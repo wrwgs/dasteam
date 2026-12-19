@@ -488,8 +488,9 @@ class _ResultsCase(_Case):
         self.store = LocalStore(self.cfg)
         self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
         self.c.load[self.c.coordinator] = _metrics(16.0, 40.0)
-        worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
-        for name in ("m2", "m3"):
+        for name in ("m2", "m3"):  # each on its own machine, of its name
+            worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)),
+                                             queue_local_name=name)
             self.c.add_worker(name, cfg=worker_cfg, work_home=self.tmp / f"home-{name}",
                               checkouts_dir=self.tmp / f"checkouts-{name}", mirror_root=str(self.tmp / f"mirror-{name}"))
         self.c.load.update({"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)})
@@ -507,7 +508,9 @@ class _ResultsCase(_Case):
         self.store.close()
         super().tearDown()
 
-    def submit(self, job_id: str, extra: list[dict] | None = None, writer: str = WRITER) -> dict:
+    def submit(self, job_id: str, extra: list[dict] | None = None, writer: str = WRITER,
+               machine: str | None = None) -> dict:
+        """`machine`: the machine it is submitted on (by default the dispatcher's)."""
         raw = {
             "workspace": str(self.ws),
             "shards": [
@@ -523,7 +526,8 @@ class _ResultsCase(_Case):
                                                                       cpu_limit_cores=None))
         snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
-        manifest["source"] = snap.manifest_source()
+        # As submit records it: its results are applied on that machine.
+        manifest["source"] = {**snap.manifest_source(), "machine": machine or self.cfg.queue_local_name}
         results.classify_writes(manifest, snap.root)
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
                               label="results", manifest=manifest)
@@ -617,6 +621,29 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertIn(f"coordinator git-upload-pack '{served}/{project}.git'", ssh_log.read_text().splitlines())
         # The workspace's index, HEAD, branch and object store are as before: only its files changed.
         self.assertEqual((_git_state(self.ws), _git(self.ws, "count-objects", "-v")), before)
+
+    def test_a_result_is_applied_by_the_worker_of_the_machine_the_job_was_submitted_on(self) -> None:
+        # Submitted on m3's machine (its workspace is there): W runs on m2, its apply on m3.
+        self.start()
+        self.submit("j5", machine="m3")
+        job = self.run_job("j5")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertEqual(self.row(job, "W")["attempt_host"], f"{REMOTE_HOST_PREFIX}m2")
+        ap = self.row(job, apply_id("W", "m3"))
+        self.assertEqual((ap["state"], ap["attempt_host"], ap["tree"]), ("done", f"{REMOTE_HOST_PREFIX}m3", "home"))
+        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
+        self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "applied")
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
+
+    def test_a_result_of_a_machine_without_a_worker_online_is_kept_for_queue_apply_there(self) -> None:
+        self.start()
+        self.submit("j6", machine="laptop")
+        job = self.run_job("j6")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertFalse([s for s in job["shards"] if s.get("instance_of") == "W"])  # no apply row
+        self.assertFalse((self.ws / "res" / "new.txt").exists())
+        self.assertIn("kept: no worker of machine laptop is online (queue apply j6 --shard W)",
+                      "\n".join(results.summaries(job)))
 
     def test_control_2_force_overwrites_the_clashing_files_and_names_them(self) -> None:
         self.start()

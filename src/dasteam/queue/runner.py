@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -244,9 +245,14 @@ def run_gate(argv: list[str]) -> int:
     if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
         ap = spec["apply"]
         try:
-            got = results.apply_result(str(ap["root"]), str(ap["bare"]), str(ap["commit"]), job=str(ap["job"]),
-                                       shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
-        except (results.ResultError, KeyError) as e:
+            with tempfile.TemporaryDirectory() as td:
+                bare = str(ap.get("bare") or "")
+                if ap.get("url"):  # on a worker: fetched from its machine's git server, as `queue apply` does
+                    bare = results.reader(str(ap["root"]), td)
+                    results.fetch(bare, str(ap["url"]), str(ap["commit"]))
+                got = results.apply_result(str(ap["root"]), bare, str(ap["commit"]), job=str(ap["job"]),
+                                           shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
+        except (results.ResultError, gittree.GitError, KeyError) as e:
             got = {"state": "error", "error": str(e)}
         print(f"dasteam results: {ap.get('shard')}: {got['state']}"
               + (f", clash in {', '.join(got.get('clashes') or [])}" if got.get("clashes") else "")

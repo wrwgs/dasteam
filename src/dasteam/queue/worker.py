@@ -33,7 +33,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, checkouts, mirror
+from . import cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
@@ -366,7 +366,16 @@ class QueueWorker:
         )
         tree: dict[str, Any] | None = None
         src = spec.get("source") if isinstance(spec.get("source"), dict) else None
-        if spec.get("tree") != "host" or src is None:
+        apply = spec.get("apply") if isinstance(spec.get("apply"), dict) else None
+        if apply is not None:
+            # An apply row of a job submitted on this machine: it runs in the submitter's workspace,
+            # with the result fetched from this machine's git server (`results`).
+            if not self.config.machine.remote:
+                apply = None
+            else:
+                spec = {**spec, "apply": {**apply, "bare": None,
+                                          "url": source.project_url(self.config.machine.remote, str(apply["project"]))}}
+        if apply is None and (spec.get("tree") != "host" or src is None):
             self._receipts[token] = {
                 "token": token, "exit_code": 127, "timed_out": False, "unit_oom": False, "oom_killed": False,
                 "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
@@ -375,11 +384,12 @@ class QueueWorker:
             }
             self._done_tokens.add(token)
             return
-        # The runner leases and prepares the job's checkout (`checkouts`), which needs the commit
-        # fetched first, and maps the checkout root into the run there.
-        tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
-                "limit": self.checkouts.limit, "source": src, "job": job_id,
-                "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
+        if apply is None:
+            # The runner leases and prepares the job's checkout (`checkouts`), which needs the
+            # commit fetched first, and maps the checkout root into the run there.
+            tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
+                    "limit": self.checkouts.limit, "source": src, "job": job_id,
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
         if shared_io and spec.get("log_path") and spec.get("out_dir"):
             log_p = Path(str(spec["log_path"]))
             out_dir = Path(str(spec["out_dir"]))
@@ -427,6 +437,7 @@ class QueueWorker:
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
             **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
                and isinstance(spec.get("writes_back"), dict) else {}),
+            **({"apply": spec["apply"]} if apply is not None else {}),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,
@@ -950,6 +961,7 @@ class QueueWorker:
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
+            "machine": self.config.queue_local_name,  # the jobs submitted here are applied here
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),

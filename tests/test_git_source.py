@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam.config import DasteamConfig, MachineConfig, load_config
+from dasteam.config import DasteamConfig, MachineConfig, default_local_name, load_config
 from dasteam.queue import gittree, results, source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
@@ -110,10 +110,13 @@ def worker_config(cfg: DasteamConfig, remote: str | Path = "ssh://coordinator/gi
     return dataclasses.replace(cfg, machine=MachineConfig(remote=str(remote)))
 
 
-def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any]) -> source.Snapshot:
+def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any],
+                     machine: str | None = None) -> source.Snapshot:
     """Record in `manifest`, as submit does, the commit of the workspace `ws` on the git server
-    `git_root` (a worker runs a shard only in a checkout of one); `ws` is made a Git checkout of
-    its files first when it is none. Promote it with `source.promote` once the job exists."""
+    `git_root` (a worker runs a shard only in a checkout of one) and the machine it was submitted
+    on (`machine`, by default this one's default name: its results are applied there); `ws` is
+    made a Git checkout of its files first when it is none. Promote it with `source.promote` once
+    the job exists."""
     if not (ws / ".git").exists():
         _git(ws, "init", "--quiet", "-b", "main")
         _git(ws, "add", "-A")
@@ -121,7 +124,7 @@ def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any]) -> sour
     snap, why = source.snapshot(ws, git_root, ensure_project=coordinator(git_root),
                                 max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
     assert snap is not None, why
-    manifest["source"] = snap.manifest_source()
+    manifest["source"] = {**snap.manifest_source(), "machine": machine or default_local_name()}
     results.classify_writes(manifest, snap.root)
     return snap
 

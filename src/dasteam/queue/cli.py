@@ -482,6 +482,7 @@ def _submit_manifest(
     queue_name: str,
     qcfg: Any,
     remote: str | None,
+    machine: str,
     manifest: dict[str, Any],
     label: str | None,
     hist: History,
@@ -492,7 +493,8 @@ def _submit_manifest(
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
-    (`jobs.submitted`)."""
+    (`jobs.submitted`). `machine`: this machine's name (`[queue] local_name`), where the job's
+    results are applied (`source["machine"]`)."""
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -557,7 +559,7 @@ def _submit_manifest(
     if snap is None:
         raise UsageError(f"no commit for this job ({why}): a job runs from a commit of its workspace; "
                          "the job is not queued")
-    manifest["source"] = snap.manifest_source()
+    manifest["source"] = {**snap.manifest_source(), "machine": machine}
     if repos:
         manifest["source"]["repositories"] = {n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
     try:  # which writes come back as results (`results`)
@@ -1331,7 +1333,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 capabilities=_defined_capabilities(store, queue_name),
             )
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+                machine=config.queue_local_name, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
@@ -1387,7 +1390,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
                         print(f"note: {w}", file=sys.stderr)
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+                machine=config.queue_local_name, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,

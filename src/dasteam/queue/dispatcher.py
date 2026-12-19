@@ -67,9 +67,11 @@ from .scheduler import (
     LOCAL_HOST,
     extract_error_lines,
     PACK_MARK,
+    APPLY_KEY,
     APPLY_MARK,
     after_closure,
     apply_id,
+    is_apply_of,
     result_writers,
     instance_host,
     instance_id,
@@ -1163,6 +1165,11 @@ class Dispatcher:
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
                                   if k in ("project", "commit", "tree", "root", "repositories")}
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
+        elif cand.spec.get("apply"):
+            # An apply row runs in the submitter's workspace on its machine, which fetches the
+            # result from its own git server (`results`, `QueueWorker`).
+            run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
+            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
 
         self._check_collection_at_start(default)
         self.events.event(
@@ -1638,7 +1645,8 @@ class Dispatcher:
             res = next((x.get("result") for x in job["shards"] if x["shard_id"] == w), None) or {}
             # What the result must be (the manifest's, not the commit's): `results.apply_result`.
             return {"apply": {"root": str(src["root"]), "bare": bare, "commit": res.get("commit"), "shard": w,
-                              "job": str(job["id"]), "paths": list(writers.get(w) or [])}}
+                              "job": str(job["id"]), "paths": list(writers.get(w) or []),
+                              "project": str(src["project"])}}
         if spec.get("instance_of"):
             return {}
         paths = writers.get(sid) or []
@@ -1717,15 +1725,26 @@ class Dispatcher:
                           worker=worker, commit=res.get("commit"), files=res.get("n_files"),
                           bytes=res.get("bytes"), error=res.get("error"), undeclared=res.get("n_undeclared"))
 
-    def _apply_rows(self, job: dict[str, Any], now: float, *, unstored: set[str]) -> list[dict[str, Any]]:
-        """The apply row `W#apply@__local__` of each done writer whose result came from another
-        host and has no apply state yet: it claims the result (`claim_result_apply`, so that a
-        `queue apply` meanwhile is refused, and one before it wins) and is added ready, on the
-        dispatcher's host (`results`). One that ended without an outcome (cancelled with its job,
-        its runner lost) leaves the result with an error, for `queue apply`. A result taken in this
-        pass (`unstored`: in the shard updates still to be written) is claimed in the next, once
-        it is in the store; the job waits for it (`job_terminal_state`). Returns the shard
-        updates."""
+    def _apply_host(self, job: dict[str, Any], online_workers: dict[str, dict[str, Any]]) -> str | None:
+        """Where the job's results are applied: the host of the machine that holds its workspace,
+        the one it was submitted on (`source["machine"]`): the dispatcher's own (`LOCAL_HOST`), or
+        the online worker that publishes that machine; None when none is online."""
+        machine = str((job["manifest"].get("source") or {}).get("machine") or "")
+        if machine == self.config.queue_local_name:
+            return LOCAL_HOST
+        return next((w for w, st in sorted(online_workers.items()) if st.get("machine") == machine), None)
+
+    def _apply_rows(self, job: dict[str, Any], now: float, online_workers: dict[str, dict[str, Any]], *,
+                    unstored: set[str]) -> list[dict[str, Any]]:
+        """The apply row `W#apply@<host>` of each done writer whose result came from another host
+        and has no apply state yet: it claims the result (`claim_result_apply`, so that a `queue
+        apply` meanwhile is refused, and one before it wins) and is added ready, on the host of
+        the machine that holds the job's workspace (`_apply_host`, `results`). When no worker of
+        that machine is online the result is kept, for `queue apply` there. One that ended
+        without an outcome (cancelled with its job, its runner lost) leaves the result with an
+        error, for `queue apply`. A result taken in this pass (`unstored`: in the shard updates
+        still to be written) is claimed in the next, once it is in the store; the job waits for it
+        (`job_terminal_state`). Returns the shard updates."""
         rows = {x["shard_id"]: x for x in job["shards"]}
         instances, updates = [], []
         for sh in list(job["shards"]):
@@ -1733,10 +1752,23 @@ class Dispatcher:
             if (sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit")
                     or sh["shard_id"] in unstored):
                 continue  # only a done writer's stored result is applied (`_take_result`)
-            aid = apply_id(sh["shard_id"])
             ap = res.get("apply")
-            if ap and not (ap.get("state") == "applying" and ap.get("owner") == aid):
+            if ap and not (ap.get("state") == "applying" and is_apply_of(ap.get("owner"), sh["shard_id"])):
                 continue  # it has its outcome, or `queue apply` holds it
+            aid = str(ap["owner"]) if ap else None
+            if aid is None:
+                host = self._apply_host(job, online_workers)
+                if host is None:  # kept, under the claim of the dispatcher (`APPLY_KEY`)
+                    machine = (job["manifest"].get("source") or {}).get("machine")
+                    if self.store.claim_result_apply(job["id"], sh["shard_id"], owner=APPLY_KEY) is None:
+                        continue
+                    stored = self.store.record_result_apply(job["id"], sh["shard_id"], {
+                        "state": "kept", "clashes": [], "reason": f"no worker of machine {machine} is online"},
+                        owner=APPLY_KEY)
+                    if stored is not None:
+                        sh["result"] = stored
+                    continue
+                aid = apply_id(sh["shard_id"], host)
             row = rows.get(aid)
             if row is not None:
                 if row["state"] in TERMINAL_SHARD_STATES:
@@ -2930,7 +2962,7 @@ class Dispatcher:
                     })
 
             # A writer's result from another host is applied home (`results`); then the DAG advances.
-            shard_updates.extend(self._apply_rows(job, now, unstored={
+            shard_updates.extend(self._apply_rows(job, now, online_workers, unstored={
                 u["shard_id"] for u in shard_updates if "result" in u}))
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))

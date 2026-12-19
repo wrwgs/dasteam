@@ -1032,22 +1032,28 @@ def pack_id(build: str, host: str) -> str:
     return f"{build}{PACK_MARK}{host}"
 
 
-# An instance row that applies writer `W`'s result to the submitter's workspace, on the dispatcher's
-# host: `W#apply@__local__` (docs/queue.md, "Writes and results back"; `instance_host` reads it).
+# An instance row that applies writer `W`'s result to the submitter's workspace, on the host of the
+# machine that holds it: `W#apply@<host>` (docs/queue.md, "Writes and results back";
+# `instance_host` reads it).
 APPLY_MARK = "#apply@"
 APPLY_KEY = "queue-apply"
 
 
-def apply_id(shard: str) -> str:
-    """The row that applies writer `shard`'s result to the submitter's workspace."""
-    return f"{shard}{APPLY_MARK}{LOCAL_HOST}"
+def apply_id(shard: str, host: str = LOCAL_HOST) -> str:
+    """The row that applies writer `shard`'s result to the submitter's workspace on `host`."""
+    return f"{shard}{APPLY_MARK}{host}"
 
 
-def apply_spec(base: dict[str, Any], workspace: str) -> dict[str, Any]:
-    """The spec of writer `base`'s apply row: one core on the dispatcher's host, the writer's
-    writes as its writes (in the workspace, so it never runs beside a writer of the same paths
-    there), its own command key."""
-    return {**base, "id": apply_id(base["id"]), "instance_of": base["id"], "kind": "task", "after": [],
+def is_apply_of(row_id: str | None, shard: str) -> bool:
+    """Whether `row_id` names an apply row of writer `shard` (on any host)."""
+    return str(row_id or "").startswith(f"{shard}{APPLY_MARK}")
+
+
+def apply_spec(base: dict[str, Any], workspace: str, host: str) -> dict[str, Any]:
+    """The spec of writer `base`'s apply row on `host`: one core, in the submitter's workspace
+    (`tree` home there), the writer's writes as its writes (so it never runs beside a writer of
+    the same paths there), its own command key."""
+    return {**base, "id": apply_id(base["id"], host), "instance_of": base["id"], "kind": "task", "after": [],
             "apply": True, "cmd": ["dasteam-apply", base["id"]], "cwd": workspace, "cores": 1,
             "expected_s": 2.0, "timeout_s": None, "long": None, "requires": [], "pools": {}, "mem_gib": 0.25,
             "mem_cap_gib": None, "idempotent": True,
@@ -1187,7 +1193,7 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for sh in job["shards"]:
         base = sh.get("instance_of")
         if base and base in specs and APPLY_MARK in sh["shard_id"]:
-            specs[sh["shard_id"]] = apply_spec(specs[base], ws)
+            specs[sh["shard_id"]] = apply_spec(specs[base], ws, instance_host(sh["shard_id"]))
             continue
         if not (base and base in specs and specs[base].get("kind") == "build"):
             continue
@@ -1251,7 +1257,7 @@ def _apply_due(sh: dict[str, Any]) -> bool:
     if sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit"):
         return False
     ap = res.get("apply") or {}
-    return not ap or (ap.get("state") == "applying" and ap.get("owner") == apply_id(sh["shard_id"]))
+    return not ap or (ap.get("state") == "applying" and is_apply_of(ap.get("owner"), sh["shard_id"]))
 
 
 def job_terminal_state(job: dict[str, Any]) -> str | None:
@@ -2948,7 +2954,9 @@ def plan(
         nonlocal running_count
         c.place(w.name)
         c.worker = w.name
-        c.tree = "home" if w.is_local else "host"
+        # An apply row runs in the submitter's workspace on its machine; every other shard on a
+        # worker in a checkout of its job's commit.
+        c.tree = "home" if w.is_local or c.spec.get("apply") else "host"
         res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
         w.active_mem_items.append(c.mem_item)
