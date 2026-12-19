@@ -73,17 +73,17 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a shard's placement.
 LOCAL_HOST = "__local__"
-# Where a write set lands: the shared workspace, or one job's checkout on one worker. Paths in
-# different checkouts, or in the workspace and a checkout, are not the same files.
-WriteScope = tuple[str, str, str]
-WORKSPACE_WRITE_SCOPE: WriteScope = ("workspace", "", "")
+# Where a write set lands: one job's tree on one host, `(job, host)`; None for a candidate not
+# placed yet. Writes exclude each other only there: paths in different jobs' trees, or on
+# different hosts, are not the same files.
+WriteScope = tuple[str, str] | None
 
 
 def _write_sets_conflict(
     scope_a: WriteScope, writes_a: list[str], scope_b: WriteScope, writes_b: list[str],
 ) -> bool:
     """Whether two declared write sets name files in the same landing tree."""
-    return scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
+    return scope_a is not None and scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
 
 
 # A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name; one on
@@ -1682,10 +1682,8 @@ class RunningShardView:
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
 
     def write_scope(self) -> WriteScope:
-        """The tree this running shard writes, including the identity of a job's checkout on a worker."""
-        if self.tree == "host" and self.worker is not None:
-            return ("host", self.job_id, self.worker)
-        return WORKSPACE_WRITE_SCOPE
+        """The tree this running shard writes: its job's on its host."""
+        return (self.job_id, self.worker if self.worker is not None else LOCAL_HOST)
 
 
 @dataclass
@@ -1763,11 +1761,9 @@ class CandidateShard:
         )
 
     def write_scope(self, host: str | None = None) -> WriteScope:
-        """Where this candidate writes on `host` (its placement when omitted)."""
+        """Where this candidate writes on `host` (its placement when omitted; None before it)."""
         landing = self.target if host is None else host
-        if landing not in (None, LOCAL_HOST):
-            return ("host", self.job_id, landing)
-        return WORKSPACE_WRITE_SCOPE
+        return None if landing is None else (self.job_id, landing)
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""

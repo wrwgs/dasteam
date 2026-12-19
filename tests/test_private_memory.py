@@ -19,6 +19,7 @@ from dasteam.queue.scheduler import (
     Accounts,
     CandidateShard,
     History,
+    LOCAL_HOST,
     PlanEstimate,
     RunningShardView,
     _WorkerState,
@@ -905,6 +906,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         self.items = [r.mem_item for r in self.running]
         self.cand = self._candidate("c", 1.0, 2.5, 0.9, 1.0, 1.8, "/trees/a", [])
         self.held = self._candidate("h", 0.4, 1.1, None, 1.0, 0.6, "/trees/c", ["out"])
+        self.held.job_id = "j2"  # its job's s2 writes `out` on its host: the shadow waits for it
         self.assertFalse(self.cfg.private_memory_admission)
         self.assertTrue(all(len(item) < 7 for item in self.items))
         self.assertGreater(mapped_tree_charge(self.parts), 0.0)
@@ -977,7 +979,7 @@ class FlagOffMatchesMain(unittest.TestCase):
                 _shadow_time(
                     self.held, self.running, self.now, cpu_avail_raw=100.0,
                     avail_room_gib=room, cfg=self.cfg, held_part=held_part,
-                    held_write_scope=self.held.write_scope(),
+                    held_write_scope=self.held.write_scope(LOCAL_HOST),
                 ),
                 self._main_shadow(room, held_part),
             )
@@ -1026,7 +1028,9 @@ class FlagOffMatchesMain(unittest.TestCase):
             rem = [p.mem_item for p in pending[i:]]
             parts = [(p.checkout, p.mapped_gib, p.mapped_resident_gib) for p in pending[i:]]
             need = _main_commitment([*rem, self.held.item_on(None)], [*parts, mapped], self.pf)
-            blocked = any(write_sets_overlap(p.writes, held_writes) for p in pending[i:] if p.writes)
+            # Writes exclude each other only within one job's tree on one host.
+            blocked = any(write_sets_overlap(p.writes, held_writes) for p in pending[i:]
+                          if p.writes and p.job_id == self.held.job_id)
             if self.held.need_cores <= cpu and need <= room_left and not blocked:
                 break
             t = r.remaining_s(self.now)

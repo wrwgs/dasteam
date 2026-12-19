@@ -525,7 +525,6 @@ def _submit_manifest(
         return EX_BUSY
     notes = [REMOTE_IGNORED] if remote_ignored else []
     notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
-    notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
     serial = checks.serial_hint(
         store.list_jobs(queue_name=queue_name, who=who, include_archived=True, limit=50),
         who=who, manifest=manifest, now=now_ts(),
@@ -854,15 +853,12 @@ def _capability_words(published: Any, probes: dict[str, str]) -> str:
     return f" has={has}" + (f" ({absent})" if absent else "")
 
 
-def _writes_waits(store: Any, job: dict[str, Any]) -> dict[str, str]:
+def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
     """For each of the job's shards waiting on `writes`: the running shard it waits for."""
     waiting = [sh["shard_id"] for sh in job["shards"] if sh["state"] == "ready" and sh.get("blocked_why") == "writes"]
-    if not waiting:
-        return {}
-    active = store.list_jobs(queue_name=job["queue_name"], active_only=True, limit=200)
     out = {}
     for sid in waiting:
-        words = checks.writes_holder(job, sid, active)
+        words = checks.writes_holder(job, sid)
         if words:
             out[sid] = words
     return out
@@ -1468,7 +1464,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                             print(f"    | {ln}")
             else:
                 print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
-                                        waits=_writes_waits(store, job)))
+                                        waits=_writes_waits(job)))
                 for ln in results.summaries(job):
                     print(f"  {ln}")
             return 0

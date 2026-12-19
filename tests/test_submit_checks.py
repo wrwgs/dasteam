@@ -382,23 +382,23 @@ class TestSubmitHints(_CliCase):
         # Another submitter's job is not part of Hector's series.
         self.assertNotIn("similar job", self.submit("Priam", cmd=("python3", "bench.py", "--seed", "9"))[2])
 
-    def test_overlapping_writes_with_another_job(self) -> None:
+    def test_overlapping_writes_with_another_job_are_no_note(self) -> None:
+        # Writes exclude each other only within one job's tree on one host (Q2).
         (self.ws / "a" / "b" / "c").mkdir(parents=True)
         q = lambda *w: self.q("submit", "--who", "Hector", "--cwd", str(self.ws), *w, "--", "true")
-        rc, out, _ = q("--writes", str(self.ws / "a" / "b" / "c"))
-        first = out.split()[0]
-        rc, out, err = q("--writes", str(self.ws / "a" / "b"))
+        q("--writes", str(self.ws / "a" / "b" / "c"))
+        rc, _, err = q("--writes", str(self.ws / "a" / "b"))
         self.assertEqual(rc, 0)
-        self.assertIn(f"writes {self.ws / 'a' / 'b'} contains job {first}'s {self.ws / 'a' / 'b' / 'c'}: "
-                      "they will not run together", err)
-        second = out.split()[0]
-        _, _, err = q("--writes", str(self.ws / "x"))
         self.assertNotIn("will not run together", err)
 
-        # `queue show` names the running shard a writes wait is for.
-        self.store.update_job_state(job_id=first, state="running", shards=[{"shard_id": "main", "state": "running"}])
-        self.store.update_job_state(job_id=second, shards=[{"shard_id": "main", "blocked_why": "writes"}])
-        self.assertIn(f"main waits for job {first}/main, which writes {self.ws / 'a' / 'b' / 'c'}", self.q("show", second)[1])
+    def test_a_writes_wait_names_the_running_shard_of_its_job(self) -> None:
+        # A shard of a job waiting for a running one of the same job (as two apply rows on one host).
+        job = {"id": "j", "manifest": {"workspace": "/ws", "shards": [
+            {"id": "W1", "writes": ["/ws/a/b/c"]}, {"id": "W2", "after": ["W1"], "writes": ["/ws/a/b"]}]},
+            "shards": [{"shard_id": "W1", "state": "running"},
+                       {"shard_id": "W2", "state": "ready", "blocked_why": "writes"}]}
+        self.assertEqual(checks.writes_holder(job, "W2"), "waits for W1, which writes /ws/a/b/c (this writes /ws/a/b)")
+        self.assertIsNone(checks.writes_holder(job, "W1"))
 
     def _record(self, key_exact: str, key_family: str, runs: int) -> None:
         for _ in range(runs):

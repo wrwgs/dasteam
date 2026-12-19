@@ -21,7 +21,10 @@ refuses a job without a commit, a shard outside the job's repositories and a wri
 cannot come back): a job with a commit records its writes as submit does, and the draw of a build
 outside the job's repositories is kept but places it inside; 78 scenarios change (313 of 2,064
 start and wait entries), 74 of them with a writing task of a job with a commit, which ran only
-on the dispatcher's host as one of a job from before results, and 4 with only builds."""
+on the dispatcher's host as one of a job from before results, and 4 with only builds. It was made
+again when writes came to exclude each other only within one job's tree on one host: 96 scenarios
+change (576 of 2,064 start and wait entries), 88 with a shard that waited for another job's
+writer, and 8 where the held shard of an aged hold, or a shard after it, waited on one."""
 
 from __future__ import annotations
 

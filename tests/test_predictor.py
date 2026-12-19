@@ -109,8 +109,10 @@ class TestPredictorSwitch(unittest.TestCase):
                 load_config(home=home, allow_unsafe_fs=True)
 
     def test_plan_decisions_are_todays_whatever_the_switch(self) -> None:
-        # The decisions main made on this scenario before the predictor existed.
-        expected = (["lint", "test1", "test2"], {"big": "mem", "build2": "writes"}, None)
+        # The decisions main made on this scenario before the predictor existed, but for build2: it
+        # waited for another job's writer of its paths (`writes`), which since one write scope per
+        # job and host is in another tree; it waits for CPU.
+        expected = (["lint", "test1", "test2"], {"big": "mem", "build2": "cpu"}, None)
         self.assertEqual(_scenario_decisions(QueueConfig()), expected)
         self.assertEqual(_scenario_decisions(QueueConfig(predictor="model")), expected)
 

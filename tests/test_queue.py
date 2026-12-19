@@ -487,11 +487,11 @@ class TestSchedulerPolicies(unittest.TestCase):
 
     def test_aged_hold_blocks_only_what_would_delay_the_held_shard(self) -> None:
         now = now_ts()
-        # A shard far past its estimate writes /a, with its timeout 100 s away; the oldest waiting
-        # shard needs /a too.
+        # A shard of job `held` far past its estimate writes /a, with its timeout 100 s away; the
+        # oldest waiting shard, of the same job, needs /a too.
         running = [
             RunningShardView(
-                job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
+                job_id="held", shard_id="s0", who="bob", team="default", prio="medium",
                 writes=["/a"], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0,
                 started_at=now - 1800, expected_s=60.0, timeout_s=1900.0,
             )
@@ -516,9 +516,10 @@ class TestSchedulerPolicies(unittest.TestCase):
             return [s.job_id for s in pr.starts], {k[0]: v for k, v in pr.blocked_reasons.items()}
 
         held = _mk_job("held", ["/a"], 4, age=1000)
+        # Another job's writes of /a are in its own tree: they wait for neither.
         starts, why = _plan([held, _mk_job("other", ["/b"], 2, age=20), _mk_job("same", ["/a"], 2, age=20)])
-        self.assertEqual(starts, ["other"])
-        self.assertEqual(why, {"held": "writes", "same": "aged-hold-writes"})
+        self.assertEqual(sorted(starts), ["other", "same"])
+        self.assertEqual(why, {"held": "writes"})
 
         # A long shard that would take the held shard's cores still waits.
         starts, why = _plan([held, _mk_job("big", ["/b"], 13, age=20)])
