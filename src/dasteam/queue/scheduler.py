@@ -10,8 +10,9 @@ Core invariants:
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
 - Exclusive draining (an approved exclusive shard waiting stops its own and lower classes from
   starting new shards on the hosts that may run it, so its host empties; remote workers continue)
-- Write-set conflict locking + named resource pools (including `exclusive`, whose shards run alone
-  on their host and wait for an architect's approval while their job's `approval` is `pending`)
+- Write-set conflict locking in each landing tree (the shared workspace or one job's tree on one
+  worker) + named resource pools (including `exclusive`, whose shards run alone on their host and
+  wait for an architect's approval while their job's `approval` is `pending`)
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
@@ -72,6 +73,19 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a job's placement (`jobs.host`).
 LOCAL_HOST = "__local__"
+# Where a write set lands: the shared workspace, or one job's tree on one worker. Paths in different
+# host trees, or in the workspace and a host tree, are not the same files.
+WriteScope = tuple[str, str, str]
+WORKSPACE_WRITE_SCOPE: WriteScope = ("workspace", "", "")
+
+
+def _write_sets_conflict(
+    scope_a: WriteScope, writes_a: list[str], scope_b: WriteScope, writes_b: list[str],
+) -> bool:
+    """Whether two declared write sets name files in the same landing tree."""
+    return scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
+
+
 # A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name; one on
 # the dispatcher's host is that host's own name.
 REMOTE_HOST_PREFIX = "worker:"
@@ -1547,6 +1561,8 @@ class RunningShardView:
     combined_typical_gib: float | None = None
     combined_bound_gib: float | None = None
     combined_mean_gib: float | None = None
+    # Where this run's writes land: the shared workspace (`home`) or its job's tree on `worker`.
+    tree: str = "home"
 
     @property
     def eff_typical_gib(self) -> float:
@@ -1565,6 +1581,12 @@ class RunningShardView:
     def remaining_s(self, now: float) -> float:
         """The time it is expected to run still (`expected_remaining_s`)."""
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
+
+    def write_scope(self) -> WriteScope:
+        """The tree this running shard writes, including the identity of a private host-tree copy."""
+        if self.tree == "host" and self.worker is not None:
+            return ("host", self.job_id, self.worker)
+        return WORKSPACE_WRITE_SCOPE
 
 
 @dataclass
@@ -1637,6 +1659,13 @@ class CandidateShard:
             0.0, e.typical_gib, e.bound_gib, e.mean_gib,
             e.combined_typical_gib, e.combined_bound_gib, e.combined_mean_gib,
         )
+
+    def write_scope(self, host: str | None = None) -> WriteScope:
+        """Where this candidate writes on `host` (its placement when omitted)."""
+        landing = self.target if host is None else host
+        if self.in_tree and landing not in (None, LOCAL_HOST):
+            return ("host", self.job_id, landing)
+        return WORKSPACE_WRITE_SCOPE
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -1812,10 +1841,11 @@ def _check_admission(
     cpu_avail: float,
     avail_room_gib: float,
     active_mem_items: list[tuple[float, ...]],
-    active_writes: list[list[str]],
+    active_writes: list[tuple[WriteScope, list[str]]],
     running_pools: dict[str, int],
     total_running_count: int,
     cfg: QueueConfig,
+    cand_write_scope: WriteScope,
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
     worker: str | None = None,
@@ -1836,8 +1866,8 @@ def _check_admission(
     if pool_why:
         return pool_why
     if cand.spec.get("writes"):
-        for ws in active_writes:
-            if write_sets_overlap(cand.spec["writes"], ws):
+        for scope, ws in active_writes:
+            if _write_sets_conflict(cand_write_scope, cand.spec["writes"], scope, ws):
                 return "writes"
     parts = [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0)]
     new_committed = _committed_with_charge(
@@ -1912,6 +1942,7 @@ def _shadow_time(
     cfg: QueueConfig,
     worker: str | None = None,
     held_part: tuple[str | None, float | None, float] | None = None,
+    held_write_scope: WriteScope,
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
@@ -1931,7 +1962,10 @@ def _shadow_time(
         if (
             held.est_on(worker).cores <= cpu
             and need_committed <= room
-            and not any(held_writes and write_sets_overlap(p.writes, held_writes) for p in pending[i:])
+            and not any(
+                held_writes and _write_sets_conflict(held_write_scope, held_writes, p.write_scope(), p.writes)
+                for p in pending[i:]
+            )
         ):
             break
         t = r.remaining_s(now)
@@ -2043,11 +2077,60 @@ class _WorkerState:
 @dataclass(frozen=True)
 class _WorkEnd:
     """One predicted end in a host's memory walk. `freed_gib` is the measured memory a running
-    shard returns to the host's room; work placed earlier in the pass has not used host memory yet."""
+    shard returns to the host's room; work placed earlier in the pass has not used host memory yet.
+    Nonnegative freed memory keeps the room monotone for the binary search in `_memory_s`."""
     at_s: float
     mem_item: tuple[float, ...]
     part: tuple[str | None, float | None, float]
     freed_gib: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.freed_gib >= 0.0:
+            raise ValueError("freed_gib must be nonnegative")
+
+
+def _memory_s(
+    w: _WorkerState | WorkerView,
+    c: CandidateShard,
+    *,
+    work: list[_WorkEnd],
+    timeline: list[tuple[int, float, float]],
+    cfg: QueueConfig,
+) -> float:
+    """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
+    now. Core drain supplies the CPU term separately; the memory check is admission's own.
+
+    Removing ended work cannot increase either commitment side or its mapped charge, and frees
+    room, so admission is monotone over the timeline. Binary search makes O(log W) admission
+    checks instead of O(W); each check still aggregates at most W items. The end-time groups and
+    their room are cached per host and work version, so the search does not scan to find them."""
+    part = candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
+    write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
+    low, high, first = 0, len(timeline) - 1, math.inf
+    while low <= high:
+        mid = (low + high) // 2
+        i, t, room = timeline[mid]
+        active = work[i:]
+        why = _check_admission(
+            c,
+            cpu_avail=math.inf,
+            avail_room_gib=room,
+            active_mem_items=[o.mem_item for o in active],
+            active_writes=[],
+            cand_write_scope=write_scope,
+            running_pools={},
+            total_running_count=len(active),
+            worker_running_count=len(active),
+            cfg=cfg,
+            worker=w.name,
+            mapped_parts=[o.part for o in active],
+            cand_part=part,
+        )
+        if why is None:
+            first, high = t, mid - 1
+        else:
+            low = mid + 1
+    return first
 
 
 def _exclusive_units(running: list[RunningShardView]) -> int:
@@ -2350,7 +2433,7 @@ def plan(
     res.blocked_reasons.update(stage1_blocked)
 
     # Track mutable global resources as we commit starts in this tick
-    active_writes = [r.writes for r in running if r.writes]
+    active_writes = [(r.write_scope(), r.writes) for r in running if r.writes]
     running_pools: dict[str, int] = {}
     for r in running:
         for pk, pv in r.pools.items():
@@ -2368,11 +2451,15 @@ def plan(
             c.ready_at,
         )
 
-    def _writes_wait(writes: list[str]) -> float:
-        """How long admission refuses a shard of `writes` (`_check_admission`): until every running
-        shard, on any host, whose write set overlaps it has ended, by its predicted remaining time."""
+    def _writes_wait(cand: CandidateShard, host: str | None) -> float:
+        """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
+        remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
+        in a host tree, do not delay it."""
+        writes = cand.spec.get("writes") or []
+        scope = cand.write_scope(host)
         return max(
-            (r.remaining_s(now) for r in running if writes and r.writes and write_sets_overlap(r.writes, writes)),
+            (r.remaining_s(now) for r in running
+             if writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes)),
             default=0.0,
         )
 
@@ -2388,9 +2475,9 @@ def plan(
     # It finishes at start + its predicted duration there; the least finish wins, an exact tie
     # the host with more free cores (then the dispatcher's host). Nothing of it is kept: an
     # unstarted shard is placed again next tick, a started one never moves.
-    # Admission's own facts bound the start from below: a shard waits until no running shard on
-    # any host writes what it writes (`_writes_wait`); a host under backpressure (CPU throttling,
-    # memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
+    # Admission's own facts bound the start from below: a shard waits until no running shard writes
+    # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
+    # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
     # running shards, never while nothing of the queue runs there (the pressure comes from
     # outside); one running an exclusive shard, nothing before its running shards have ended; one
     # draining for an exclusive shard ahead of it, nothing before that shard has run there too. A
@@ -2400,6 +2487,8 @@ def plan(
     # (`_critical_path`) and its work over the host's cores; its work holds that host from then.
     ahead: dict[str, float] = {}  # per host: the core-seconds ahead (above)
     memory_ends: dict[str, list[_WorkEnd]] = {}  # running and earlier placements, by predicted end
+    # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
+    memory_timelines: dict[str, list[tuple[int, float, float]]] = {}
     targets: dict[tuple[str, str], dict[str, Any]] = {}  # the placement of each candidate placed
     unit_targets: dict[str, dict[str, Any]] = {}  # the placement of each job placed as one unit
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
@@ -2475,36 +2564,26 @@ def plan(
             )
         return got
 
-    def _memory_s(w: _WorkerState, c: CandidateShard) -> float:
-        """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
-        now. Core drain supplies the CPU term separately; the memory check is admission's own."""
+    def _memory_timeline(w: _WorkerState) -> list[tuple[int, float, float]]:
+        """The distinct ends of this work version and the room at each, computed once per host."""
+        got = memory_timelines.get(w.host)
+        if got is not None:
+            return got
         work = _memory_work(w)
-        part = candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
-        room, i, t = w.avail_room_gib, 0, 0.0
-        while True:
-            active = work[i:]
-            why = _check_admission(
-                c,
-                cpu_avail=math.inf,
-                avail_room_gib=room,
-                active_mem_items=[o.mem_item for o in active],
-                active_writes=[],
-                running_pools={},
-                total_running_count=len(active),
-                worker_running_count=len(active),
-                cfg=cfg,
-                worker=w.name,
-                mapped_parts=[o.part for o in active],
-                cand_part=part,
-            )
-            if why is None:
-                return t
-            if not active:
-                return math.inf
-            t = active[0].at_s
-            while i < len(work) and work[i].at_s == t:
+        got = []
+        room, i, at = w.avail_room_gib, 0, 0.0
+        while i < len(work):
+            got.append((i, at, room))
+            at = work[i].at_s
+            while i < len(work) and work[i].at_s == at:
                 room += work[i].freed_gib
                 i += 1
+        got.append((len(work), at, room))
+        memory_timelines[w.host] = got
+        return got
+
+    def _memory_wait(w: _WorkerState, c: CandidateShard) -> float:
+        return _memory_s(w, c, work=_memory_work(w), timeline=_memory_timeline(w), cfg=cfg)
 
     def _record_end(w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
         """Record one chosen placement once, for the candidates placed after it. A unit uses its
@@ -2518,6 +2597,7 @@ def plan(
             candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
         ))
         work.sort(key=lambda e: e.at_s)
+        memory_timelines.pop(w.host, None)
 
     def _ahead(w: _WorkerState) -> float:
         got = ahead.get(w.host)
@@ -2559,7 +2639,7 @@ def plan(
 
     def _floor_s(w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
-        not_before = _writes_wait(c.spec.get("writes") or [])
+        not_before = _writes_wait(c, w.host)
         ends = [r.remaining_s(now) for r in w.running]
         if w.backpressure is not None:
             not_before = max(not_before, min(ends, default=math.inf))
@@ -2683,7 +2763,7 @@ def plan(
             pred: dict[str, tuple[float, float, float]] = {}
             for w in hosts:
                 run_s, core_s = _duration(shards, w)
-                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c), _memory_s(w, c)),
+                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c), _memory_wait(w, c)),
                                 run_s, core_s)
             best = _best(hosts, {h: v[0] + v[1] for h, v in pred.items()})
             start_s, run_s, core_s = pred[best.host]
@@ -2705,7 +2785,7 @@ def plan(
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
             options[w.host] = (
-                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_s(w, c)),
+                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_wait(w, c)),
                 run_s, ready_s, missing,
             )
         if all(math.isinf(v[2]) for v in options.values()):
@@ -2766,8 +2846,9 @@ def plan(
         if elig and all(excl_whys):
             return None, excl_whys[0]
         if cand.spec.get("writes"):
-            for ws in active_writes:
-                if write_sets_overlap(cand.spec["writes"], ws):
+            cand_scope = cand.write_scope()
+            for scope, ws in active_writes:
+                if _write_sets_conflict(cand_scope, cand.spec["writes"], scope, ws):
                     return None, "writes"
         if not elig:
             return None, _no_host_reason(cand)
@@ -2822,6 +2903,7 @@ def plan(
                 avail_room_gib=w.avail_room_gib,
                 active_mem_items=w.active_mem_items,
                 active_writes=active_writes,
+                cand_write_scope=cand.write_scope(w.host),
                 running_pools=running_pools,
                 total_running_count=running_count,
                 worker_running_count=w.running_count,
@@ -2859,7 +2941,7 @@ def plan(
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
         if c.spec.get("writes"):
-            active_writes.append(c.spec["writes"])
+            active_writes.append((c.write_scope(w.host), c.spec["writes"]))
         for pk, pv in (c.spec.get("pools") or {}).items():
             running_pools[pk] = running_pools.get(pk, 0) + pv
         running_jobs.add(c.job_id)
@@ -2872,13 +2954,12 @@ def plan(
         provisional[f"m:{m_key}"] = provisional.get(f"m:{m_key}", 0.0) + 5.0
 
     def _shadow_time_multi(holder: CandidateShard) -> float:
-        writes_t = _writes_wait(holder.spec.get("writes") or [])
         elig = [w for w in worker_states if _usable(w, holder)]
         if not elig:
-            return max(30.0, writes_t)
+            return max(30.0, _writes_wait(holder, holder.target))
         return min(
             max(
-                writes_t,
+                _writes_wait(holder, w.host),
                 _shadow_time(
                     holder,
                     w.running,
@@ -2889,6 +2970,7 @@ def plan(
                     worker=w.name,
                     held_part=candidate_mapped(
                         holder, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+                    held_write_scope=holder.write_scope(w.host),
                 ),
             )
             for w in elig
@@ -2940,14 +3022,16 @@ def plan(
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                 host_why.pop((c.job_id, c.shard_id), None)
                 continue
-            # Global writes conflict with an aged hold blocks same-or-lower priority across all workers.
+            # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
             if (
                 held is not None
                 and (c.job_id, c.shard_id) != res.aged_hold_for
                 and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
             ):
                 held_writes = held.spec.get("writes") or []
-                if held_writes and write_sets_overlap(c.spec.get("writes") or [], held_writes):
+                if held_writes and _write_sets_conflict(
+                    c.write_scope(), c.spec.get("writes") or [], held.write_scope(), held_writes,
+                ):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                     host_why.pop((c.job_id, c.shard_id), None)
                     continue

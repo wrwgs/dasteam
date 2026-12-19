@@ -100,6 +100,13 @@ class QueueConfig:
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
+    # The git server (`queue/source.py`): the directory of the bare repositories on the
+    # dispatcher's host (None: jobs carry no commit), and the largest untracked file and the
+    # total of the untracked files a job's commit takes; more refuses the submit.
+    git_root: str | None = None
+    submit_untracked_max_mib: float = 50.0
+    submit_untracked_total_mib: float = 500.0
+    checkout_limit: int = 4  # ready checkouts a worker with a git URL keeps (`queue/checkouts.py`)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -291,6 +298,11 @@ def _scratch_identifiers(raw: Any) -> list[ScratchIdentifier]:
     return out
 
 
+def _scratch_archive(raw: Any) -> Path | None:
+    path = raw.get("archive") if isinstance(raw, dict) else None
+    return Path(str(path)).expanduser() if path else None
+
+
 def _scratch_answerer(raw: Any) -> str | None:
     who = raw.get("answerer") if isinstance(raw, dict) else None
     return str(who).strip() or None if who else None
@@ -326,6 +338,8 @@ class DasteamConfig:
     # parent); `[[scratch.build]]` (name, beside) and `[[scratch.identifier]]` (marker, command):
     # the rules of `msg scratch report` (see `dasteam.scratch_report`).
     scratch_answerer: str | None = None
+    # `[scratch] archive`: where tier 2 writes and restore-verifies bundles of unpreserved commits.
+    scratch_archive: Path | None = None
     scratch_build: list[tuple[str, tuple[str, ...]]] = field(default_factory=lambda: list(DEFAULT_SCRATCH_BUILD))
     scratch_identifiers: list[ScratchIdentifier] = field(default_factory=list)
     # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
@@ -454,6 +468,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "tree_prepare_timeout_s",
         "tree_max_files",
         "persistent_tree_limit",
+        "submit_untracked_max_mib",
+        "submit_untracked_total_mib",
+        "checkout_limit",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -475,6 +492,12 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
     if qc.persistent_tree_limit < 0:
         raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
+    if qc.checkout_limit < 0:
+        raise ValueError(f"queues.{name}.checkout_limit must not be negative")
+    if qc.submit_untracked_max_mib <= 0:
+        raise ValueError(f"queues.{name}.submit_untracked_max_mib must be positive")
+    if qc.submit_untracked_total_mib <= 0:
+        raise ValueError(f"queues.{name}.submit_untracked_total_mib must be positive")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
@@ -538,6 +561,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.archive_transfer = _bool(name, "archive_transfer", raw["archive_transfer"])
     if qc.archive_cache_gib < 0:
         raise ValueError(f"queues.{name}.archive_cache_gib must be >= 0")
+    if "git_root" in raw:
+        qc.git_root = os.path.expanduser(str(raw["git_root"]).strip()) or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
@@ -628,6 +653,7 @@ def load_config(
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
         scratch_answerer=_scratch_answerer(merged.get("scratch")),
+        scratch_archive=_scratch_archive(merged.get("scratch")),
         scratch_build=_scratch_build(merged.get("scratch")),
         scratch_identifiers=_scratch_identifiers(merged.get("scratch")),
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]

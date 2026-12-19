@@ -39,6 +39,7 @@ import stat
 import struct
 import subprocess
 import time
+import urllib.parse
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,11 @@ from .config import DasteamConfig, ScratchIdentifier
 from .util import fmt_ts
 
 SNAPSHOT_VERSION = 2
+# The version of what a checkout's facts record (`git_state`, an identifier's answer and sides). Every
+# checkout carries it as `facts_version`; a walk reuses a previous checkout's facts only at this version,
+# and a tier-2 plan accepts only facts at this version. Bump it whenever a checkout records a new fact
+# or records one differently.
+CHECKOUT_FACTS_VERSION = 1
 CHECKOUT_DEPTH = 3
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 LARGEST_KEPT = 50
@@ -207,8 +213,9 @@ def git_key(d: str, newest_ctime: float) -> list[Any] | None:
 
 def git_state(d: str, kind: str, top: str, rules: BuildRules, cache: RunCache) -> dict[str, Any]:
     """The git facts of the checkout at `d` (`kind` worktree or clone; `top` the tree)."""
-    out: dict[str, Any] = {"head": None, "branch": None, "tracked": 0, "untracked": 0, "ignored_non_build": 0,
-                           "unpushed": 0, "stash": False, "landed": None, "remotes": [], "hosts": []}
+    out: dict[str, Any] = {"head": None, "branch": None, "branch_tips": {}, "tracked": 0, "untracked": 0,
+                           "ignored_non_build": 0, "unpushed": 0, "stash": False, "landed": None,
+                           "remotes": [], "hosts": []}
     rc, head = _git(d, "rev-parse", "-q", "--verify", "HEAD")
     out["head"] = head.strip() or None if rc == 0 else None
     rc, br = _git(d, "symbolic-ref", "-q", "--short", "HEAD")
@@ -237,7 +244,14 @@ def git_state(d: str, kind: str, top: str, rules: BuildRules, cache: RunCache) -
     rng = ["HEAD"] if kind == "worktree" else ["--branches"]
     rc, n = _git(d, "rev-list", "--count", *rng, "--not", "--remotes")
     out["unpushed"] = int(n.strip()) if rc == 0 and n.strip().isdigit() else -1
-    if kind == "clone":
+    if kind == "worktree" and out["branch"]:
+        out["branch_tips"] = {out["branch"]: out["head"]}
+    elif kind == "clone":
+        rc, refs = _git(d, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads")
+        if rc == 0:
+            out["branch_tips"] = {ln.split(None, 1)[0]: ln.split(None, 1)[1]
+                                  for ln in refs.splitlines() if len(ln.split(None, 1)) == 2}
+        rc, wl = _git(d, "worktree", "list", "--porcelain")
         out["stash"] = _git(d, "rev-parse", "-q", "--verify", "refs/stash")[0] == 0
         rc, wl = _git(d, "worktree", "list", "--porcelain")
         if rc == 0:
@@ -371,30 +385,90 @@ def _is_alternates(path: str) -> bool:
         and os.path.basename(os.path.dirname(os.path.dirname(path))) == "objects"
 
 
+def _is_worktree_gitdir(path: str) -> bool:
+    return os.path.basename(path) == "gitdir" \
+        and os.path.basename(os.path.dirname(os.path.dirname(path))) == "worktrees"
+
+
+def _read_reference_file(path: str) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise OSError("reference file is too large")
+    return os.fsdecode(data)
+
+
+def _git_config_references(path: str, rel: str, text: str) -> list[dict[str, str]]:
+    """Local remote URLs (including the bundle a checkout clones and fetches from) are dependencies."""
+    refs = []
+    remote = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            remote = line[1:].split(None, 1)[0].lower() == "remote"
+            continue
+        if not remote:
+            continue
+        match = re.match(r"url\s*=\s*(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        try:
+            words = shlex.split(match.group(1), comments=True, posix=True)
+        except ValueError:
+            continue
+        if not words:
+            continue
+        url = words[0]
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme == "file":
+            if parsed.netloc not in ("", "localhost"):
+                continue
+            target = urllib.parse.unquote(parsed.path)
+        elif parsed.scheme or re.match(r"^[^/]+@[^:]+:", url):
+            continue
+        else:
+            target = os.path.expanduser(url)
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(os.path.dirname(path)), target)
+        refs.append({"path": rel, "kind": "bundle", "entry": url, "target": os.path.realpath(target)})
+    return refs
+
+
 def entry_references(path: str, rel: str, st: os.stat_result) -> tuple[list[dict[str, str]], str | None]:
-    """Resolved targets named by a symlink or Git alternates file; never traverse through either."""
+    """Resolved targets named by symlinks and git dependency files; never traverse through either."""
     if stat.S_ISLNK(st.st_mode):
         try:
             os.readlink(path)
             return [{"path": rel, "kind": "symlink", "target": os.path.realpath(path)}], None
         except OSError:
             return [], rel
-    if stat.S_ISREG(st.st_mode) and _is_alternates(path):
-        refs = []
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as f:
-                for raw in f:
-                    entry = os.fsdecode(raw.rstrip(b"\r\n"))
-                    if not entry:
-                        continue
-                    # Git resolves a relative alternate against its object database (objects/), not info/.
-                    object_dir = os.path.dirname(os.path.dirname(path))
+    if not stat.S_ISREG(st.st_mode):
+        return [], None
+    try:
+        if _is_alternates(path):
+            refs = []
+            # Git resolves a relative alternate against its object database (objects/), not info/.
+            object_dir = os.path.dirname(os.path.dirname(path))
+            for entry in _read_reference_file(path).splitlines():
+                if entry:
                     refs.append({"path": rel, "kind": "alternates", "entry": entry,
                                  "target": os.path.realpath(os.path.join(object_dir, entry))})
-        except OSError:
-            return [], rel
-        return refs, None
+            return refs, None
+        if os.path.basename(path) == ".git":
+            text = _read_reference_file(path).strip()
+            if text.startswith("gitdir:"):
+                entry = text[len("gitdir:"):].strip()
+                return [{"path": rel, "kind": "worktree", "entry": entry,
+                         "target": os.path.realpath(os.path.join(os.path.dirname(path), entry))}], None
+        if _is_worktree_gitdir(path):
+            entry = _read_reference_file(path).strip()
+            return [{"path": rel, "kind": "worktree", "entry": entry,
+                     "target": os.path.realpath(os.path.join(os.path.dirname(path), entry))}], None
+        if os.path.basename(path) == "config" and os.path.basename(os.path.dirname(path)) == ".git":
+            return _git_config_references(path, rel, _read_reference_file(path)), None
+    except OSError:
+        return [], rel
     return [], None
 
 
@@ -402,17 +476,19 @@ def dependent_reason(ref: dict[str, Any]) -> str:
     where = f"{ref['tree']}/{ref['path']}"
     if ref.get("kind") == "unreadable":
         return f"dependent scan could not inspect {where}"
-    entry = f" entry {ref['entry']}" if ref.get("kind") == "alternates" else ""
-    return f"dependent {where}{entry} resolves into the build directory ({ref['target']})"
+    entry = f" entry {ref['entry']}" if ref.get("kind") in ("alternates", "worktree", "bundle") else ""
+    target = "tree" if ref.get("whole_tree") else "build directory"
+    return f"dependent {where}{entry} resolves into the {target} ({ref['target']})"
 
 
 def annotate_dependents(root: Path, trees: dict[str, dict[str, Any]]) -> None:
-    """Match the references retained by every tree walk against every snapshotted build directory."""
+    """Match retained references against every snapshotted build directory and whole tree."""
     real_root = os.path.realpath(root)
     builds: dict[str, tuple[str, dict[str, Any]]] = {}
     errors: list[dict[str, str]] = []
     entries = 0
     for tree, facts in trees.items():
+        facts["dependents"] = []
         entries += int(facts.get("walk_entries") or 0)
         errors.extend({"tree": tree, "path": p, "kind": "unreadable", "target": ""}
                       for p in facts.get("dependent_scan_errors") or [])
@@ -422,6 +498,8 @@ def annotate_dependents(root: Path, trees: dict[str, dict[str, Any]]) -> None:
             builds[real] = (tree, build)
     for (tree, build) in builds.values():
         build["dependents"].extend(errors)
+    for facts in trees.values():
+        facts["dependents"].extend({**e, "whole_tree": True} for e in errors)
     for tree, facts in trees.items():
         for ref in facts.get("references") or []:
             target = ref["target"]
@@ -438,8 +516,15 @@ def annotate_dependents(root: Path, trees: dict[str, dict[str, Any]]) -> None:
                 if parent == current:
                     break
                 current = parent
+            prefix = real_root + os.sep
+            if target.startswith(prefix):
+                target_tree = target[len(prefix):].split(os.sep, 1)[0]
+                if target_tree != tree and target_tree in trees:
+                    trees[target_tree]["dependents"].append({"tree": tree, **ref, "whole_tree": True})
     for facts in trees.values():
         facts["dependent_scan_entries"] = entries
+        facts["dependents"] = sorted(facts["dependents"],
+                                     key=lambda r: (r["tree"], r["path"], r.get("entry") or ""))
         for build in facts.get("build_outputs") or []:
             build["dependents"] = sorted(build["dependents"],
                                          key=lambda r: (r["tree"], r["path"], r.get("entry") or ""))
@@ -461,6 +546,14 @@ class _Checkout:
 
 def _within(rel: str, base: str) -> bool:
     return base == "." or rel == base or rel.startswith(base + os.sep)
+
+
+def counts_for_age(rel: str, st: os.stat_result) -> bool:
+    """Hardlinked files and shared git pack files cannot make a whole tree newly active."""
+    if st.st_nlink > 1:
+        return False
+    parts = rel.split(os.sep)
+    return not any(parts[i:i + 3] == [".git", "objects", "pack"] for i in range(len(parts) - 2))
 
 
 def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None = None,
@@ -605,7 +698,7 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
                 continue
             files += 1
             b = st.st_blocks * 512
-            if not build:
+            if not build and counts_for_age(erel, st):
                 newest_mtime = max(newest_mtime, st.st_mtime)
             if ecls == "pending":
                 c = checkouts[co]
@@ -656,12 +749,14 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
     for c in checkouts:
         d = top if c.rel == "." else os.path.join(top, c.rel)
         prev = prev_cos.get((c.rel, c.kind))
+        if prev is not None and prev.get("facts_version") != CHECKOUT_FACTS_VERSION:
+            prev = None  # recorded by older code: never reused
         if c.ident is None:
             key = git_key(d, c.newest_ctime)
             if prev is not None and key is not None and prev.get("key") == key:
                 facts = {k: v for k, v in prev.items() if k != "pr"}
             else:
-                facts = {"path": c.rel, "kind": c.kind, "key": key,
+                facts = {"path": c.rel, "kind": c.kind, "key": key, "facts_version": CHECKOUT_FACTS_VERSION,
                          **git_state(d, c.kind, top, rules, cache)}
             if not facts.get("landed"):
                 facts["pr"] = merged_pr(heads_of or merged_pr_heads, facts, cache)
@@ -683,7 +778,8 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
             else:
                 apparent["other"] += int(b)
                 other_files += int(n)
-        out_cos.append({"path": c.rel, "kind": c.kind, "key": key, "answer": ans,
+        out_cos.append({"path": c.rel, "kind": c.kind, "key": key, "facts_version": CHECKOUT_FACTS_VERSION,
+                        "answer": ans,
                         "sides": [{**s, "path": _join(c.rel, s["path"])} for s in sides]})
         c.agg.clear()
 
@@ -702,6 +798,8 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
         kind = "container"
     return {
         "tree": path.name, "scanned_at": time.time(), "seconds": round(time.time() - t0, 2), "kind": kind,
+        "device": int(top_st.st_dev) if top_st is not None else None,
+        "inode": int(top_st.st_ino) if top_st is not None else None,
         "files": files, "apparent": apparent, "frees": frees["build"] + frees["rest"], "frees_build": frees["build"],
         "shared": shared, "linked_elsewhere": linked_elsewhere, "unmapped": unmapped,
         "newest_mtime": newest_mtime, "other_files": other_files + unreadable, "unreadable": unreadable,
@@ -742,6 +840,7 @@ def load_snapshot(config: DasteamConfig) -> dict[str, Any] | None:
         return None
     if not isinstance(snap, dict) or snap.get("version") != SNAPSHOT_VERSION or snap.get("root") != str(config.scratch_root):
         return None
+    annotate_dependents(Path(str(config.scratch_root)), snap.get("trees") or {})
     return snap
 
 

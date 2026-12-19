@@ -27,7 +27,7 @@ from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
 from . import capabilities as caps
-from . import collection_window, workload_model
+from . import collection_window, source, workload_model
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
@@ -143,6 +143,8 @@ DEFAULT_THREAD_ENV_VARS = (
 
 # A managed service found not running is started again at most this often.
 SERVICE_RESTART_S = 60.0
+# How often the dispatcher deletes the git server's refs of ended jobs (`source.sweep`).
+SOURCE_SWEEP_S = 3600.0
 
 # A successful result held for a batch (notify policy `batch`) is mailed at the latest this long
 # after it was held, even while its submitter still has jobs in the queue.
@@ -257,6 +259,7 @@ class Dispatcher:
         self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
+        self._source_sweep_at = 0.0  # the last sweep of the git server's job refs (`_sweep_sources`)
         self._workload_run_store: RunStoreWriter | None = None
         self._workload_run_store_failed = False
         # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
@@ -684,12 +687,19 @@ class Dispatcher:
             if url in self._event_threads:
                 continue
 
-            def _watch(remote: RemoteStore = client) -> None:
+            def _watch(remote: RemoteStore = client, endpoint: str = url) -> None:
+                failed = False
+
+                def connected() -> None:
+                    nonlocal failed
+                    failed = False
+                    self._wake_serve()
+
                 while not self._stop:
                     try:
                         # Connecting also reconciles durable receipts whose event preceded the
                         # subscription; a receipt-bearing next tick is never missed on reconnect.
-                        for ev in remote.stream_events(timeout=20.0, on_connect=self._wake_serve):
+                        for ev in remote.stream_events(timeout=20.0, on_connect=connected):
                             if self._stop:
                                 return
                             key = ev.get("key")
@@ -697,8 +707,17 @@ class Dispatcher:
                                     and ev.get("queue_name") in (None, self.queue_name)
                                     and key.startswith(REMOTE_HOST_PREFIX) and key.endswith(":receipt")):
                                 self._wake_serve()
-                    except Exception:
-                        pass
+                        failed = False
+                    except Exception as exc:
+                        # A dead endpoint fails every reconnect. Report the first failure of each
+                        # connected period, without replacing the durable heartbeat fallback.
+                        if not failed:
+                            failed = True
+                            try:
+                                print(f"queue {self.queue_name}: receipt event stream {endpoint} failed; "
+                                      f"reconnecting: {exc!r}", file=sys.stderr, flush=True)
+                            except (OSError, ValueError):
+                                pass
                     if not self._stop:
                         time.sleep(2.0)
 
@@ -1140,6 +1159,8 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
+            if isinstance(job["manifest"].get("source"), dict):  # a worker with a git URL runs it in a checkout
+                run_spec["source"] = job["manifest"]["source"]
             if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
                 run_spec["persistent_tree"] = {
                     "packages": sorted({str(s["cwd"]) for s in job["manifest"]["shards"] if s.get("kind") == "build"}),
@@ -1835,6 +1856,25 @@ class Dispatcher:
         self._history_mark = (int(got["last_id"]), int(got["rewrites"]), cutoff)
         return history
 
+    def _sweep_sources(self, now: float) -> None:
+        """Every `SOURCE_SWEEP_S`, delete the git server's refs of jobs that ended and stale
+        incoming refs (`source.sweep`). A failure is logged and retried at the next sweep."""
+        if not self.qcfg.git_root or now - self._source_sweep_at < SOURCE_SWEEP_S:
+            return
+        self._source_sweep_at = now
+
+        def active(job_id: str) -> bool:
+            job = self.store.get_job(job_id=job_id)
+            return job is not None and job.get("state") in ("queued", "running")
+
+        try:
+            deleted = source.sweep(self.qcfg.git_root, active, now)
+        except (source.GitError, OSError) as e:
+            print(f"queue: git server sweep failed: {e}", file=sys.stderr, flush=True)
+            return
+        if deleted:
+            self.events.event("source_sweep", now, deleted=deleted)
+
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
         # Reap finished runner wrapper handles to avoid zombie PIDs / ResourceWarnings
@@ -1856,6 +1896,7 @@ class Dispatcher:
             hold_allow = set(hold_meta.get("allow") or [])
 
         jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        self._sweep_sources(now)
         worker_states, online_workers, prev_cmds = self._load_workers(now)
         next_runs: dict[str, dict[str, dict[str, Any]]] = {}
         next_kills: dict[str, set[str]] = {}
@@ -2238,6 +2279,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(
                                     est, job["id"], private_copy=remote_private,
                                     resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
@@ -2280,6 +2322,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
@@ -2343,6 +2386,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )

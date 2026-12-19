@@ -1,0 +1,284 @@
+"""Checkout pools (`queue/checkouts.py`): the pool's lease, reuse and eviction, the run mapped into
+a checkout, and jobs run end to end in checkouts on a worker."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.platform.containment import PosixPgidBackend
+from dasteam.platform.metrics import HostMetrics
+from dasteam.queue import checkouts, runner, source
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.worker import QueueWorker
+from dasteam.store.db import LocalStore
+
+from test_git_source import _Case, _git, _repo
+
+
+def _metrics() -> HostMetrics:
+    return HostMetrics(
+        cores_total=16, cores_effective=16.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
+        runq=1, mem_total_gib=64.0, mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0,
+        swap_used_gib=0.0, swap_out_mib_s=0.0, pressure_level="normal", boot_id="test-boot",
+        is_container=False, mem_slab_gib=0.0, mem_headroom_gib=38.0,
+    )
+
+
+class TestCheckoutPool(_Case):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ws = _repo(self.tmp / "ws", {"src.txt": "v1", ".gitignore": ".lake/\n", "doc/a": "a", "doc/b": "b"})
+        self.trees = self.tmp / "trees"
+        self.trees.mkdir()
+        self.pool = checkouts.CheckoutPool(self.trees, str(self.git_root), limit=2)
+
+    def commit(self, **files: str) -> source.Snapshot:
+        for rel, text in files.items():
+            (self.ws / rel).write_text(text)
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        assert snap is not None, why
+        return snap
+
+    def prepare(self, job: str, snap: source.Snapshot, sync: bool = True) -> tuple[Path, str]:
+        return self.pool.prepare(job, snap.project, snap.commit, sync=sync)
+
+    def test_a_checkout_is_reused_with_its_build_outputs_and_without_the_last_jobs_writes(self) -> None:
+        c1 = self.commit(**{"src.txt": "v2"})
+        path, how = self.prepare("j1", c1)
+        self.assertEqual(how, "added")
+        self.assertEqual((path / "src.txt").read_text(), "v2")
+        self.assertEqual(self.prepare("j1", c1, sync=False), (path, "reused"))  # a later shard of the job
+        (path / ".lake").mkdir()
+        (path / ".lake" / "out").write_text("built")  # an ignored build output
+        (path / "junk").write_text("left behind")  # an untracked write
+        (path / "doc" / "a").write_text("overwritten")  # a tracked write
+        self.assertEqual(self.pool.snapshots(), {"j1": c1.commit})
+        self.pool.release(set(), time.time())
+        self.assertEqual(self.pool.snapshots(), {})
+
+        c2 = self.commit(**{"src.txt": "v3"})
+        path2, how2 = self.prepare("j2", c2)
+
+        self.assertEqual((path2, how2), (path, "switched"))
+        self.assertEqual((path / "src.txt").read_text(), "v3")
+        self.assertEqual((path / ".lake" / "out").read_text(), "built")
+        self.assertFalse((path / "junk").exists())
+        self.assertEqual((path / "doc" / "a").read_text(), "a")
+        self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), c2.commit)
+
+    def test_jobs_at_once_get_their_own_checkouts_and_the_closest_is_taken(self) -> None:
+        far = self.commit(**{"doc/a": "x", "doc/b": "y", "src.txt": "far"})
+        near = self.commit(**{"doc/a": "a", "doc/b": "b", "src.txt": "near"})
+        p_far, _ = self.prepare("j-far", far)
+        p_near, _ = self.prepare("j-near", near)
+        self.assertNotEqual(p_far, p_near)
+        self.pool.release(set(), time.time())
+        # Released together: one tie on time; the checkout at `near` differs in one file from the new commit
+        nxt = self.commit(**{"src.txt": "next"})
+        self.assertEqual(self.prepare("j3", nxt), (p_near, "switched"))
+        self.pool.release({"j3"}, time.time())
+
+    def test_ready_checkouts_over_the_limit_are_evicted_least_recently_used_first(self) -> None:
+        paths = []
+        for i in range(3):
+            snap = self.commit(**{"src.txt": f"v{i}"})
+            paths.append(self.prepare(f"j{i}", snap)[0])
+        self.pool.release({"j1", "j2"}, 100.0)
+        self.pool.release({"j2"}, 200.0)
+        self.pool.release(set(), 300.0)  # three ready, limit 2: j0's goes (released first)
+        self.assertEqual([p.exists() for p in paths], [False, True, True])
+        self.assertEqual(len(list(self.trees.glob(".trash-co-*"))), 1)
+        self.assertEqual(len(self.pool.rows()), 2)
+
+    def test_a_shard_without_sync_runs_only_in_its_jobs_prepared_checkout(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        with self.assertRaisesRegex(checkouts.CheckoutError, "holds no checkout"):
+            self.prepare("j1", snap, sync=False)
+
+    def test_a_fetch_failure_is_reported(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        bad = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
+        tree = {"checkout": True, "host_trees": str(self.trees), "url": bad.url, "limit": 2, "job": "j1", "sync": True,
+                "source": snap.manifest_source()}
+        got = runner._checkout_run(tree, {"cwd": str(self.ws), "cmd": ["true"], "env": {}})
+        self.assertIsInstance(got, str)
+        self.assertIn("git fetch: fatal:", str(got))
+
+    def test_the_run_is_mapped_into_the_checkout_and_paths_outside_the_repository_stay(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        outside = self.tmp / "aptos-core"
+        tree = {"checkout": True, "host_trees": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
+                "sync": True, "source": snap.manifest_source()}
+        spec = {"cwd": str(self.ws / "doc"), "cmd": ["cat", f"{self.ws}/src.txt", f"{outside}/f"],
+                "env": {"APTOS_CORE_ROOT": str(outside), "WS": str(self.ws)}}
+        got = runner._checkout_run(tree, spec)
+        assert not isinstance(got, str), got
+        mapped, rec, how = got
+        path = rec["path"]
+        self.assertEqual((how, rec["snapshot"], rec["source_tree"]), ("added", snap.commit, snap.tree))
+        self.assertEqual(mapped["cwd"], f"{path}/doc")
+        self.assertEqual(mapped["cmd"], ["cat", f"{path}/src.txt", f"{outside}/f"])
+        self.assertEqual(mapped["env"], {"APTOS_CORE_ROOT": str(outside), "WS": path})
+
+
+BUILD = (
+    "import os, pathlib\n"
+    "pathlib.Path('out').mkdir(exist_ok=True)\n"
+    "pathlib.Path('out/x').write_text('built from ' + open('src.txt').read() + ' in ' + os.getcwd())\n"
+)
+TASK = (
+    "import os, sys\n"
+    "print('cwd', os.getcwd())\n"
+    "print('src', open('src.txt').read())\n"
+    "print('read', open('out/x').read())\n"
+    "p = os.path.join(os.environ['APTOS_CORE_ROOT'], 'Cargo.toml')\n"
+    "print('aptos', os.path.realpath(p), open(p).read())\n"
+    "print('source tree', os.environ.get('QUEUE_SOURCE_TREE'))\n"
+)
+
+
+class TestEndToEndCheckout(_Case):
+    """A job with a commit, a build B and a task T after it, placed on mac2 (a worker with a git
+    URL): both run in one checkout of the job's commit; aptos-core (outside the repository, through
+    APTOS_CORE_ROOT) is read where it is, as a host-tree run reads it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ws = _repo(self.tmp / "ws", {"src.txt": "v1", ".gitignore": "out/\n"})
+        self.aptos = self.tmp / "aptos-core"
+        self.aptos.mkdir()
+        (self.aptos / "Cargo.toml").write_text("aptos v7")
+        self.cfg = load_config(home=self.tmp / "home1")
+        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
+                                                 cpu_limit_cores=1.0, git_root=str(self.git_root))
+        self.store = LocalStore(self.cfg)
+        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        self.trees = self.tmp / "trees"
+        self.worker = QueueWorker(
+            self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
+            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
+            work_home=self.tmp / "home2", host_trees=self.trees, mirror_root=str(self.tmp / "mirror"),
+            git_url=str(self.git_root),
+        )
+
+    def tearDown(self) -> None:
+        if self.worker._trash_thread is not None:
+            self.worker._trash_thread.join(30.0)
+        self.worker._release_lock()
+        self.disp._release_lock()
+        self.store.close()
+        super().tearDown()
+
+    def submit(self, job_id: str) -> source.Snapshot:
+        raw = {
+            "workspace": str(self.ws),
+            "env": {"APTOS_CORE_ROOT": str(self.aptos)},
+            "shards": [
+                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
+                 "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
+                {"id": "T", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
+                 "cmd": [sys.executable, "-c", TASK]},
+            ],
+        }
+        manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
+                                        queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
+                                                                      cpu_limit_cores=None))
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        assert snap is not None, why
+        manifest["source"] = snap.manifest_source()
+        self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
+                              label="checkout", manifest=manifest)
+        source.promote(self.git_root, snap, job_id)
+        return snap
+
+    def run_job(self, job_id: str) -> dict:
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            self.disp.tick()
+            self.worker.tick()
+            job = self.store.get_job(job_id)
+            if job["state"] in ("done", "failed", "cancelled"):
+                self.disp.tick()
+                self.worker.tick()  # the job ended: the worker releases its checkout
+                return job
+            time.sleep(0.05)
+        self.fail(f"timed out: {json.dumps(self.store.get_job(job_id)['shards'])}")
+
+    def test_the_job_runs_in_a_checkout_of_its_commit_and_the_next_one_reuses_it(self) -> None:
+        (self.ws / "src.txt").write_text("v2")  # uncommitted: in the job's commit
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            snap = self.submit("j-co")
+            (self.ws / "src.txt").write_text("v3")  # after submit: not seen
+            job = self.run_job("j-co")
+            [row] = self.worker.checkouts.rows()
+            path = row["path"]
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+            for sid in ("B", "T"):
+                r = next(s for s in job["shards"] if s["shard_id"] == sid)
+                self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"), sid)
+            log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+            self.assertIn(f"cwd {path}\n", log)
+            self.assertIn("src v2\n", log)
+            self.assertIn(f"read built from v2 in {path}\n", log)
+            self.assertIn(f"aptos {self.aptos / 'Cargo.toml'} aptos v7\n", log)  # aptos-core where it is
+            self.assertIn(f"source tree {snap.tree}\n", log)
+            self.assertFalse((self.ws / "out").exists())  # nothing ran in the home workspace
+            starts = {e["shard"]: e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
+                      if e["ev"] == "start"}
+            self.assertEqual(starts["T"]["snapshot"], snap.commit)
+            self.assertEqual((row["state"], row["prepared"]), ("ready", snap.commit))
+
+            self.submit("j-co2")  # v3 now; the build output of the last job is still there
+            job2 = self.run_job("j-co2")
+            self.assertEqual(job2["state"], "done")
+            self.assertEqual([r["path"] for r in self.worker.checkouts.rows()], [path])
+            log2 = Path(next(s for s in job2["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+            self.assertIn("src v3\n", log2)
+
+    def aptos_line(self, job: dict) -> str:
+        log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+        return next(ln for ln in log.splitlines() if ln.startswith("aptos "))
+
+    def test_aptos_core_is_read_as_in_the_host_tree_run_of_the_same_commit(self) -> None:
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            self.submit("j-co")
+            in_checkout = self.run_job("j-co")
+            checkouts_pool, self.worker.checkouts = self.worker.checkouts, None  # the same worker on host trees
+            self.submit("j-ht")
+            in_host_tree = self.run_job("j-ht")
+            self.worker.checkouts = checkouts_pool
+        logs = [Path(next(s for s in j["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+                for j in (in_checkout, in_host_tree)]
+        self.assertIn(f"{self.trees}/.checkouts/", logs[0])
+        self.assertNotIn(".checkouts", logs[1])  # the host-tree run
+        self.assertEqual(self.aptos_line(in_checkout), self.aptos_line(in_host_tree))
+        self.assertEqual(self.aptos_line(in_checkout), f"aptos {self.aptos / 'Cargo.toml'} aptos v7")
+
+    def test_a_checkout_that_cannot_be_had_moves_the_job_home(self) -> None:
+        self.worker.checkouts = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            self.submit("j-co")
+            job = self.run_job("j-co")
+        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["mac2"]))
+        self.assertEqual({s["tree"] for s in job["shards"]}, {"home"})
+        prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
+                if e.get("ev") == "tree_preparation" and e.get("ok") is False]
+        self.assertIn("git fetch: fatal:", prep[0]["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()

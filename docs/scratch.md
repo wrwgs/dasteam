@@ -43,7 +43,9 @@ what removing the tree alone returns, a lower bound:
    an extent map (a filesystem without FIEMAP) counts by the inode rule alone (`unmapped`).
 
 Sums over trees are lower bounds of removing them together. `age` is the time since the newest
-mtime of a non-build file (build churn does not make a tree young).
+mtime of an age-counted non-build file. Build churn, files with more than one hard link, and files
+under `.git/objects/pack` do not make a tree young: their timestamps can change when a sibling tree
+or a shared Git object store is refreshed.
 
 ## Git state and landed
 
@@ -136,18 +138,106 @@ appended as one JSON line to `$DASTEAM_HOME/logs/scratch-clean.jsonl`, with remo
 reason and the plan's `frees >=` bytes for a completed removal. A skip reports zero bytes; a removal
 interrupted by an I/O error is not presented as complete.
 
+## Tier-2 plan and apply
+
+`msg scratch plan --tier 2 [--owner X] [--min-age 24h] [--out plan.json] --as NAME` plans whole
+trees whose verdict is `landed` or `build-output-only`. A clean tree with commits preserved on a
+remote also qualifies even when its head is not on the default branch. A clean checkout whose
+commits are preserved nowhere can qualify only with `[scratch] archive` configured outside the
+scratch root: the plan then requires a verified Git bundle. Dirty or untracked entries, non-build
+ignored files, stashes, other files, unknown commit state, in-use trees, foreign worktrees, and every
+foreign dependent stay excluded. The same owner/answerer rule as tier 1 applies at plan and apply.
+
+The plan records the tree's device/inode, each checkout's complete git state, preservation rule,
+required archives, apparent bytes and `frees >=`. Age uses the report's shared semantics: hardlinks
+and Git pack files are excluded at plan and during the live scan. The dependency records cover
+symlinks, Git alternates, linked-worktree `.git` files and administrative `gitdir` files, and local
+remote URLs in Git config (including the bundle from which another checkout was cloned). A reference
+from another tree into any part of the planned tree blocks it; git's own `worktree list` also keeps a
+repository hosting foreign worktrees unremovable.
+
+Each checkout's facts carry the version of the code that recorded them (`CHECKOUT_FACTS_VERSION`).
+The plan accepts only facts at the running code's version: a snapshot written by older code (for
+instance one without `branch_tips`) excludes the tree with "checkout facts predate the running code",
+and the next walk records those facts afresh instead of reusing them. A change to what a checkout
+records bumps the version.
+
+`msg scratch apply plan.json --as NAME` re-walks each candidate and refuses changed checkout heads or
+other git state, a changed verdict, age or preservation rule, a replaced tree, an open file, in-use
+state, or a new dependent. It compares the planned and the live checkouts on the facts preservation
+rests on (`PRESERVATION_FACTS`: head, branch and branch tips, tracked, untracked and non-build ignored
+entries, stash, unpushed commits, landed, merged pull request, foreign worktrees, kind, an
+identifier's answer and sides, the facts' version), the same facts the eligibility rule may read and
+no others; the walk's reuse key is not one of them, so a fetch in a shared repository between plan
+and apply, which moves that key, does not skip the tree. Linked worktrees are removed only with `git worktree remove`, followed by
+`git worktree prune`; the registered path is never recursively deleted as though it were a plain
+directory. Branches are never deleted: a worktree's branch lives in its common git directory, often the
+owner's own repository outside the scratch root, where it is tracked and where it keeps the commits,
+so apply removes the worktree, prunes its entry and leaves the branch ref.
+
+Preservation is decided per commit tip, never from HEAD alone, and by the same rule whatever the
+tree's verdict. Every tip of a checkout (HEAD of a worktree, **every local branch** of a clone)
+other than a HEAD that is landed or a merged pull request's head must be an ancestor of a remote
+default branch, or be confirmed on a server. A clone whose HEAD is landed but which holds one
+unpushed side branch is therefore not preserved: it needs a bundle of all its branches, or it stays
+excluded. The verdict `landed` does not settle this, because its `unpushed == 0` reads the local
+tracking refs: a landed clone whose side branch was deleted or force-pushed on the server since the
+last fetch is checked like any other. A stash in a
+clone excludes it (a bundle cannot hold it). The remote-tracking refs are not trusted for the
+confirmation, because they go stale: at plan and again at apply, `git ls-remote` asks the server
+whether it still has a branch at exactly the commit of a tracking ref that contains the tip. If the
+server's branch is gone or has moved, or the server cannot be reached within `REMOTE_TIMEOUT_S` (no
+prompts, no terminal), the commit is treated as preserved nowhere and needs a verified bundle.
+
+For an unpreserved checkout, apply creates a self-contained bundle of all local branches of a clone (or the
+worktree's head), clones it independently, runs `git bundle verify`, checks every expected ref and
+restored object, and records the bundle hash and successful restore in `restore.json`. A corrupt or
+mismatched existing bundle blocks removal. Reapplying the same plan can reuse a valid archive; an
+already absent tree is an idempotent skip. Remaining directories, including clones and
+build-output-only trees, use tier 1's dirfd/`O_NOFOLLOW`, one-device removal. Each result and its
+verified archives are appended to the same JSONL log. **No removal starts before every required
+bundle has passed its restore control.**
+
+## Lake cache plan (read-only)
+
+`msg scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
+per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
+`cache_prune` callers, and there is **no cache apply command**: `msg scratch apply` accepts only the
+tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
+
+The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache
+directory, requires both to be on one device, and scans only that directory's direct entries. A
+regular file needs Lake's `16 lowercase hex digits plus optional extension` name, link count 1, and
+both mtime and ctime at least the minimum age old. Atime is never read as use: it says nothing
+reliable about disuse, and even mtime and ctime are only a conservative churn grace period. Nested
+entries, `outputs/` mappings, directories, symlinks, linked files, young files, and files beyond the
+plan limit are not candidates. Every one is listed in `excluded` with its reason; the limit selects
+oldest `max(mtime, ctime)` first rather than silently widening into an unlimited plan.
+
+Each planned record has its name, device, inode, link count, mtime, ctime, apparent bytes and
+`st_blocks * 512` allocated bytes. Totals distinguish all eligible entries from those selected by
+the limit, including zero-eligible runs. They are exact accounting totals for that scan, not a
+promise of physical reclamation (shared extents need separate attribution), not a live-build
+quiescence claim, and not an apply authorization. Repeating a dry run is idempotent.
+
 ## Cost
 
 The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is linear in the
-entries of the trees walked and reads no ordinary file contents (it does read Git alternates paths).
-Dependency records are part of that same pass; planning and partial snapshot reuse add no walk.
+entries of the trees walked. It reads no source contents; dependency records do read Git alternates,
+linked-worktree metadata, and local remote URLs in Git config. Dependency records are part of that
+same pass; planning and partial snapshot reuse add no walk.
+A cache plan adds one `lstat` per direct entry of its single `artifacts/` directory and walks no other files.
+A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on,
+and none for a checkout whose tips are all a landed HEAD or ancestors of a remote default branch.
 Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
-the root. Git runs `status` (which does not descend into ignored directories) and a few ref queries
+the root: it dominates an apply's time, whatever the number of candidates (over two minutes for one
+tree on a root of 10.9M entries). Tier 2 also re-walks each candidate and clones every required bundle into a temporary
+restore directory; those checks are linear in the candidate and preserved Git objects. Git runs `status` (which does not descend into ignored directories) and a few ref queries
 per checkout; the git state and an
 identifier's answer are reused from the previous snapshot while their keys are unchanged
-(`HEAD`, the index's mtime, the repository's `FETCH_HEAD`/`packed-refs` mtimes, and the newest
-ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime),
-so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
+(`HEAD`, the index's mtime, a digest of the repository's remote-tracking refs, and the newest
+ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime)
+and they were recorded at the running code's facts version, so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
 heads cost one `gh` call per GitHub repository per walk. The report itself reads the snapshot,
 the job list and this host's `/proc`: no walk. Run whole-root walks at idle priority (`nice -n
 19 ionice -c3`, or as a queue job).
@@ -159,6 +249,8 @@ the job list and this host's `/proc`: no walk. Run whole-root walks at idle prio
 - processes of other hosts (each host's process record in the store is not built yet): the
   in-use column covers job manifests and this host's processes;
 - dependents outside the scratch root, including Git object directories reached only through a
-  redirected `.git` file outside it. The live walk is a point-in-time guard, not a lock against a
-  dependent created after its directory was visited;
-- tiers 2 (whole landed trees) and 3 (the answerer's disposition of remaining files) are later increments.
+  redirected `.git` file outside it. Git operations cover worktrees registered with the checkout,
+  but cannot discover every external consumer of a repository or bundle. The live walk is a
+  point-in-time guard, not a lock against a dependent created after its directory was visited, and
+  worktree operations and the final unlink are not one atomic transaction;
+- tier 3 (the answerer's disposition of remaining files) is a later increment.
