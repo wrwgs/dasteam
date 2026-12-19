@@ -56,21 +56,10 @@ from .shadow import ShadowScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
-from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines, result_writers,
-                        shard_specs)
+from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
+                        outside_repositories, result_writers, shard_specs)
 from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
 from .worker import WORKER_STALE_S, QueueWorker
-
-
-def _parse_tree_env(items: list[str]) -> dict[str, str]:
-    """`--tree-env NAME=VALUE` options as a mapping."""
-    out: dict[str, str] = {}
-    for item in items:
-        name, sep, value = item.partition("=")
-        if not sep or not name.strip():
-            raise UsageError(f"--tree-env takes NAME=VALUE, not {item!r}")
-        out[name.strip()] = value
-    return out
 
 
 class StrictQueueParser(argparse.ArgumentParser):
@@ -568,6 +557,10 @@ def _submit_manifest(
             if repos:
                 manifest["source"]["repositories"] = {
                     n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
+            for sid, where in outside_repositories(manifest).items():
+                notes.append(f"shard {sid} runs only on the dispatcher's host: {where} lies outside the job's "
+                             "repositories (its workspace's and its queue.toml's [repositories]); for a per-machine "
+                             "directory such as a cache, use a variable of the machine's config ([machine] env)")
             try:  # which writes come back as results (`results`)
                 results.classify_writes(manifest, snap.root)
             except source.GitError as e:
@@ -1100,8 +1093,6 @@ def build_parser() -> StrictQueueParser:
                      help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
     pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
                      help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
-    pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
-                     help="an environment variable set for the runs in checkouts (repeatable)")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
                      help="ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
@@ -1556,7 +1547,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
-                tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
                 checkout_limit=args.checkout_limit,
             )

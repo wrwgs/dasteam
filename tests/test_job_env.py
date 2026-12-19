@@ -176,7 +176,8 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         _repo(self.ws, {"queue.toml": '[env]\nrequired = ["VEREX_ROOT"]\noptional = ["APTOS_CORE_ROOT"]\n'})
         self.home.mkdir()
         (self.home / "config.toml").write_text(
-            f"[machine]\nremote = \"{self.git_root}\"\n[queues.default]\ngit_root = \"{self.git_root}\"\n")
+            f"[machine]\nremote = \"{self.git_root}\"\nenv = {{ TOOL_CACHE_DIR = \"/machine/cache\" }}\n"
+            f"[queues.default]\ngit_root = \"{self.git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.qcfg = QueueConfig(name="default", mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                 git_root=str(self.git_root))
@@ -211,10 +212,10 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
     def submit_three(self) -> None:
         self.submit("sub", {"VEREX_ROOT": "/sub/verex", "APTOS_CORE_ROOT": "/sub/aptos"})
         self.submit("none", {"VEREX_ROOT": "/sub/verex"})
-        self.submit("own", {}, shard_env={"APTOS_CORE_ROOT": "/manifest/aptos"})
+        self.submit("own", {}, shard_env={"APTOS_CORE_ROOT": "/manifest/aptos", "TOOL_CACHE_DIR": "/manifest/cache"})
 
     def assert_envs(self) -> None:
-        keep = {*self.HOST, "PATH", "HOME"}  # only these: a failure message shows no other host variable
+        keep = {*self.HOST, "PATH", "HOME", "TOOL_CACHE_DIR"}  # only these: a failure shows no other host variable
         envs = {n: {k: v for k, v in json.loads((self.root / f"{n}.json").read_text()).items() if k in keep}
                 for n in ("sub", "none", "own")}
         self.assertEqual((envs["sub"]["VEREX_ROOT"], envs["sub"]["APTOS_CORE_ROOT"]), ("/sub/verex", "/sub/aptos"))
@@ -222,6 +223,8 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         self.assertNotIn("APTOS_CORE_ROOT", envs["none"])  # not the host's /host/aptos
         self.assertEqual(envs["own"]["APTOS_CORE_ROOT"], "/manifest/aptos")  # the manifest's own value stays
         self.assertNotIn("VEREX_ROOT", envs["own"])
+        for env in envs.values():  # the machine's variables win over the shard's (`[machine] env`)
+            self.assertEqual(env.get("TOOL_CACHE_DIR"), "/machine/cache")
         for env in envs.values():  # the host's own variables still reach the shard
             self.assertEqual((env.get("PATH"), env.get("HOME")), (os.environ.get("PATH"), os.environ.get("HOME")))
 

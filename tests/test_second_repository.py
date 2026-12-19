@@ -23,6 +23,7 @@ from dasteam.queue import gittree, source
 from dasteam.queue.checkouts import CheckoutPool
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
+from dasteam.queue.scheduler import home_reasons
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
@@ -46,7 +47,7 @@ class _Case(unittest.TestCase):
         self.git_root = self.root / "git"
         self.ws = _repo(self.root / "ws", {"queue.toml": QUEUE_TOML})
         # The second repository, dirty: a tracked change and an untracked file.
-        self.paired = _repo(self.root / "paired", {"lib.txt": "committed"})
+        self.paired = _repo(self.root / "paired", {"lib.txt": "committed", ".gitignore": "target/\n"})
         (self.paired / "lib.txt").write_text("dirty")
         (self.paired / "new.txt").write_text("untracked")
         self.home.mkdir()
@@ -66,20 +67,24 @@ class _Case(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def submit(self, paired: Path | str) -> tuple[str, str]:
-        """An ad hoc job whose one shard reads the second repository, submitted with
+    def submit(self, paired: Path | str, shards: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+        """An ad hoc job (by default one shard that reads the second repository), submitted with
         `PAIRED_ROOT=paired`; its id and the submit's notes."""
-        shard = {"id": "read", "kind": "task", "after": [], "cores": 1, "expected_s": 5, "mem_gib": 0.5,
-                 "cmd": [sys.executable, "-c", READ, str(self.root / "seen.json")]}
+        rc, out, err = self.try_submit(paired, shards)
+        self.assertEqual(rc, 0, err)
+        return out.split()[0], err
+
+    def try_submit(self, paired: Path | str, shards: list[dict[str, Any]] | None = None) -> tuple[int, str, str]:
+        shards = shards or [{"id": "read", "kind": "task", "after": [], "cores": 1, "expected_s": 5, "mem_gib": 0.5,
+                             "cmd": [sys.executable, "-c", READ, str(self.root / "seen.json")]}]
         mf = self.root / "job.json"
-        mf.write_text(json.dumps({"version": 2, "workspace": str(self.ws), "shards": [shard]}))
+        mf.write_text(json.dumps({"version": 2, "workspace": str(self.ws), "shards": shards}))
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"PAIRED_ROOT": str(paired)}), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
             rc = queue_cli.run_cli(["--home", str(self.home), "submit", "--who", "Alice", "--no-notify",
                                     "--manifest", str(mf)])
-        self.assertEqual(rc, 0, err.getvalue())
-        return out.getvalue().split()[0], err.getvalue()
+        return rc, out.getvalue(), err.getvalue()
 
     def job(self, jid: str) -> dict[str, Any]:
         job = self.store.get_job(jid)
@@ -118,6 +123,22 @@ class TestSubmit(_Case):
         self.assertIn("repository paired (PAIRED_ROOT=", notes)
         self.assertIn("it runs only on the dispatcher's host", notes)
 
+    def test_a_write_or_a_cwd_outside_the_jobs_repositories_keeps_the_shard_home_with_a_note(self) -> None:
+        cache = self.root / "cache"
+        shard = {"kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
+        jid, notes = self.submit(self.paired, [
+            {**shard, "id": "w", "outputs": [str(cache)]}, {**shard, "id": "c", "cwd": str(self.root)},
+            # In the second repository it is the job's.
+            {**shard, "id": "in", "kind": "build", "cwd": str(self.paired), "outputs": [str(self.paired / "target")]}])
+        job = self.job(jid)
+        self.assertIn("source", job["manifest"])
+        for sid, where in (("w", f"a write {cache}"), ("c", f"its working directory {self.root}")):
+            self.assertIn(f"shard {sid} runs only on the dispatcher's host: {where} lies outside the job's "
+                          "repositories", notes)
+        self.assertIn("[machine] env", notes)
+        self.assertNotIn("shard in ", notes)
+        self.assertEqual(home_reasons(job), {"w": "outside", "c": "outside"})
+
     def test_a_queue_toml_naming_a_variable_it_does_not_declare_is_refused(self) -> None:
         (self.root / "bad.toml").write_text('[env]\noptional = ["A"]\n[repositories]\npaired = { env = "B" }\n')
         with self.assertRaisesRegex(UsageError, r"\[repositories\] paired names B, which \[env\] does not declare"):
@@ -125,6 +146,54 @@ class TestSubmit(_Case):
 
 
 class TestOnAWorker(_Case):
+    def run_on_worker(self, shards: list[dict[str, Any]] | None = None, after_submit: Any = None) -> tuple[str, Path]:
+        """Submit a job (`submit`) and run it to its end on an in-process worker; its id and the
+        worker's checkouts directory."""
+        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        checkouts = self.root / "w" / "checkouts"
+        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default",
+                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                             containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=checkouts)
+        disp._acquire_lock()
+        try:
+            # The dispatcher's host under swap backpressure: the shards go to the worker.
+            with mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)), \
+                    mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
+                worker.tick()
+                jid, _ = self.submit(self.paired, shards)
+                if after_submit is not None:
+                    after_submit()
+                deadline = time.time() + 60.0
+                while self.job(jid)["state"] not in ("done", "failed"):
+                    self.assertLess(time.time(), deadline, "the job did not end")
+                    disp.tick()
+                    worker.tick()
+                    time.sleep(0.1)
+        finally:
+            for p in [*disp._runner_procs, *worker._runner_procs]:
+                p.wait(timeout=30.0)
+            disp._reap_runners()
+            disp._release_lock()
+        self.assertEqual(self.job(jid)["state"], "done")
+        self.assertEqual({e.get("worker") for e in _events(disp, "end")}, {"w2"})
+        return jid, checkouts
+
+    def test_a_build_in_the_second_repository_runs_on_a_worker_and_a_later_shard_reads_its_output(self) -> None:
+        # As a Cargo build of the paired repository and a shard that runs the binary it made.
+        build = ("import os; d = os.path.join(os.environ['PAIRED_ROOT'], 'target', 'ci'); os.makedirs(d, exist_ok=True); "
+                 "open(os.path.join(d, 'move'), 'w').write('built from ' + open('lib.txt').read())")
+        use = ("import json, os, sys; p = os.path.join(os.environ['PAIRED_ROOT'], 'target', 'ci', 'move'); "
+               "json.dump({'path': p, 'text': open(p).read()}, open(sys.argv[1], 'w'))")
+        shards = [{"id": "B", "kind": "build", "after": [], "cores": 1, "expected_s": 5, "cwd": str(self.paired),
+                   "outputs": [str(self.paired / "target")], "cmd": [sys.executable, "-c", build]},
+                  {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "expected_s": 5,
+                   "cmd": [sys.executable, "-c", use, str(self.root / "used.json")]}]
+        _, checkouts = self.run_on_worker(shards)
+        used = json.loads((self.root / "used.json").read_text())
+        self.assertEqual(used["text"], "built from dirty")
+        self.assertTrue(used["path"].startswith(str(checkouts) + "/"), used["path"])
+        self.assertFalse((self.paired / "target").exists())  # the submitter's checkout is not written
+
     def test_the_job_runs_against_the_second_repositorys_state_at_submit_in_a_checkout_of_it(self) -> None:
         disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         checkouts = self.root / "w" / "checkouts"
