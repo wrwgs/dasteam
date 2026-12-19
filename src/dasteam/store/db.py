@@ -45,7 +45,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 46
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -802,7 +802,7 @@ class LocalStore:
         again: an instance row `B@H` runs build `B` on host `H` when a shard placed there needs its
         outputs. The same version writes `build_hosts` rows for the builds done in jobs before it, where
         their attempt ran (`_backfill_build_hosts`), so that they do not run again there;
-        version 44 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
+        version 46 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
         or fetched as another host's archive) and `build_hosts.source` (the source identity they
         were made from).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
@@ -938,9 +938,9 @@ class LocalStore:
             if version < 43:
                 self._backfill_build_hosts(conn)
             bh_cols = {r[1] for r in conn.execute("PRAGMA table_info(build_hosts)")}
-            if "via" not in bh_cols:  # version 44
+            if "via" not in bh_cols:  # version 46
                 conn.execute("ALTER TABLE build_hosts ADD COLUMN via TEXT")
-            if "source" not in bh_cols:  # version 44
+            if "source" not in bh_cols:  # version 46
                 conn.execute("ALTER TABLE build_hosts ADD COLUMN source TEXT")
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

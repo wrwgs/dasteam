@@ -174,7 +174,7 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual([(e["shard"], e["state"]) for e in miss], [(f"B@{LOCAL_HOST}", "skipped")])
 
 
-class TestSchema44(TempDirCase):
+class TestSchema46(TempDirCase):
     def test_upgrade_from_43_adds_how_and_from_what_outputs_came(self) -> None:
         cfg = load_config(home=self.tmp / "home43")
         LocalStore(cfg).close()
