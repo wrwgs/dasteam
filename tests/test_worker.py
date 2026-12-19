@@ -953,6 +953,12 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     return_value=_fake_metrics(cores=16.0, mem_avail_gib=0.3, mem_headroom_gib=0.2),
                 ):
                     worker.tick()
+                # A loaded worker may report that its unit died while its pressure signal is fresh.
+                # The dispatcher must retain the idempotent shard's kill target during lost-unit grace.
+                wstate = store1.get_queue_meta("default", worker_state_key("mac2"))
+                [unit] = wstate["units"].values()
+                unit["alive"] = False
+                store1.set_queue_meta("default", worker_state_key("mac2"), wstate)
                 disp.tick()
                 # Before mac2 executes kill, shard is marked ready/preempted with cleared attempt_host
                 # and MUST NOT be re-dispatched yet (zero double-execution).
