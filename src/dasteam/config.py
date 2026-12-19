@@ -90,11 +90,12 @@ class QueueConfig:
     # Optional shared directory path mounted at the same path on dispatcher + remote workers
     # (e.g. over NFSv4) for remote shard logs and $QUEUE_OUT.
     remote_dir: str | None = None
-    # Archive transfer (docs/queue.md, "Archive transfer"): a second host may get a build's
-    # outputs as one archive on `remote_dir` instead of building them, when its sources are the
-    # same. Off: outputs reach a second host only by building them there.
+    # Archive transfer (docs/queue.md, "Archive transfer"): a second build server may get a
+    # build's outputs as one archive, fetched over ssh from the server that packed it, instead of
+    # building them, when its sources are the same. Off: outputs reach a second server only by
+    # building them there.
     archive_transfer: bool = False
-    archive_cache_gib: float = 20.0  # the archives kept on `remote_dir`, least recently used out first
+    archive_cache_gib: float = 20.0  # the archives a build server keeps on its own disk, least recently used out first
     job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
     shard_cap_margin: float = 1.25
@@ -234,11 +235,16 @@ class MachineConfig:
     which a job reaches through the variable and never declares as a write.
 
     `exclusive`: this machine's build server takes exclusive shards (`pools.exclusive`), each
-    alone on it; a machine that does not say so takes none (the dispatcher's host included)."""
+    alone on it; a machine that does not say so takes none.
+
+    `ssh`: the address other machines reach this one by over ssh (`user@host`), from which they
+    fetch the build archives its build server packed (`queue/archive.py`); None: it packs none
+    for others."""
 
     remote: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     exclusive: bool = False
+    ssh: str | None = None
 
 
 def _machine_cfg(raw: Any) -> MachineConfig:
@@ -255,8 +261,12 @@ def _machine_cfg(raw: Any) -> MachineConfig:
     exclusive = raw.get("exclusive", False)
     if not isinstance(exclusive, bool):
         raise ValueError(f"machine.exclusive must be true or false, not {exclusive!r}")
+    ssh = raw.get("ssh")
+    if ssh is not None and (not isinstance(ssh, str) or not ssh.strip() or ssh.strip().startswith("-")):
+        raise ValueError(f"machine.ssh must be the address other machines reach this one by (user@host), not {ssh!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
-                         env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive)
+                         env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive,
+                         ssh=ssh.strip() if ssh else None)
 
 
 @dataclass

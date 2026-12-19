@@ -1,32 +1,43 @@
-"""A build's outputs as one archive on the queue's shared directory (docs/queue.md, "Archive
-transfer").
+"""A build's outputs as one archive, kept by the build server that packed it and fetched from it
+directly (docs/queue.md, "Archive transfer").
 
-    python -m dasteam.queue.archive pack   --dir <archives> --key <key> --root <label>=<tree>... --built-from <tree id> -- <outputs>
-    python -m dasteam.queue.archive unpack --dir <archives> --key <key> --root <label>=<tree>...
+    python -m dasteam.queue.archive pack  --dir <archives> --key <key> --root <label>=<tree>... --built-from <tree id> -- <outputs>
+    python -m dasteam.queue.archive send  --dir <archives> --key <key>
+    python -m dasteam.queue.archive fetch --from <source JSON> --key <key> --root <label>=<tree>...
 
-A second host gets a build's outputs by unpacking the archive the building host packed, instead of
-building them again, when its tree holds the same sources (`gittree`). Both run as units of the
-job (shards), packing on the building host and unpacking on the fetching one; the tree's source
-identity (the Git tree of its checkout as it is) comes from the runner (`IDENT_ENV`), which
-computes it for the tree the unit runs in.
+A second build server gets a build's outputs by fetching the archive the building server packed,
+instead of building them again, when its tree holds the same sources (`gittree`). Pack and fetch
+run as units of the job (shards), packing on the building server and fetching on the other; the
+tree's source identity (the Git tree of its checkout as it is) comes from the runner
+(`IDENT_ENV`), which computes it for the tree the unit runs in.
 
-Layout, under the queue's shared directory (`remote_dir`) mounted at one path on every host:
-- `archives/<key>.tar.zst`: a tar of the build's outputs (its declared `writes`), each named by
+Layout, under the packing server's own archive directory on its local disk (`<checkouts>/.archives`,
+`worker.ARCHIVES`); no other machine reads it as a path:
+- `<key>.tar.zst`: a tar of the build's outputs (its declared `writes`), each named by
   the repository it lies in and its path there (`rooted`): `self/<path>` in the job's own
-  repository, `repos/<name>/<path>` in its second repository `<name>`; pack and unpack get each
+  repository, `repos/<name>/<path>` in its second repository `<name>`; pack and fetch get each
   label's tree (`--root <label>=<tree>`), so an output goes back to its repository's tree on the
-  fetching host wherever that tree is. Compressed by `zstd` at level 3. Written as `archives/.tmp-<key>-<nonce>` and renamed:
-  a reader sees a whole archive or none. One archive file is one sequential stream over the mount.
-- `archives/<key>.json`, renamed into place after the archive: its size, the source identity it
-  was built from, when and by which host. Its mtime is the archive's last use (an unpack touches
-  it): the least recently used go first (`evict`).
+  fetching server wherever that tree is. Compressed by `zstd` at level 3. Written as `.tmp-<key>-<nonce>` and renamed:
+  a reader sees a whole archive or none.
+- `<key>.json`, renamed into place after the archive: its size, the source identity it
+  was built from, when and by which host. Its mtime is the archive's last use (a send touches
+  it): the least recently used go first (`evict`, run by that server's worker).
 An archive without its record is not there.
+
+Transport: the fetching server initiates. It runs `send` on the packing server over ssh, at the
+address that server's machine config names (`[machine] ssh`, `source_command`), and reads the
+stream: one line of the archive's record (`{}` when it is not there), then the archive's bytes,
+which it decompresses and extracts as they come. A torn stream (the connection or the server
+went away) fails `zstd`'s frame check or the tar's end, and the fetch is a miss.
 
 The key (`build_key`) names what a build reads and how: the source identity, its command, working
 directory, outputs and environment relative to the job's repositories; it names no job and no host.
 
-Unpack refuses (exit `ARCHIVE_MISS_EXIT`, nothing changed) when the archive is not there, or when
-the tree's identity differs from the archive's or is unknown; the queue then builds there instead.
+Fetch refuses (exit `ARCHIVE_MISS_EXIT`) when the archive is not there or cannot be read from its
+server, or when the tree's identity differs from the archive's or is unknown; the queue then builds
+there instead. After a fetch that did not succeed, every file it left is whole: the file being
+written when extraction stopped is removed (the whole files before it are what the build makes
+from the same sources, so the build that then runs there may keep them).
 Pack refuses the same way when the tree's identity at pack time differs from the one the build ran
 with (a workspace changed since its build): its outputs may be of neither. Unpacking replaces each
 file it writes (unlinks it first), so an output that is a hard link into a shared cache is never
@@ -39,23 +50,25 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import gittree
 
-# The compressor archives need on every host that packs or unpacks (docs/queue.md).
+# The compressor archives need on every host that packs or fetches (docs/queue.md).
 ZSTD = "zstd"
 # The source identity of the tree a unit runs in (a Git tree id), set by the runner.
 IDENT_ENV = "QUEUE_SOURCE_IDENT"
-# A pack or unpack that refused: the outputs are built there instead (the dispatcher's fallback).
+# A pack or fetch that refused: the outputs are built there instead (the dispatcher's fallback).
 ARCHIVE_MISS_EXIT = 65
 # The first estimates of a pack and of a fetch of 9.5 GiB of outputs, before their own history
 # (measured 2026-12-18: pack 57 s, copy 5 s and unpack 15 s).
@@ -216,57 +229,153 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
     return True, f"packed {size} bytes"
 
 
-def unpack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str],
-           ident: str | None) -> tuple[bool, str]:
-    """Unpack archive `key` into the trees `roots`, each member into the tree its name labels
-    (`rooted`), when the trees' identity `ident` equals the archive's. Returns (unpacked, what
-    happened)."""
+def send(archive_dir: str | os.PathLike[str], key: str, out: Any) -> tuple[bool, str]:
+    """Write archive `key` to the binary stream `out` for a fetching server (`fetch`): its record
+    as one JSON line, then its bytes; `{}` alone when it is not there."""
     meta = record(archive_dir, key)
     if meta is None:
+        out.write(b"{}\n")
+        out.flush()
         return False, f"archive {key} is not there"
-    if not gittree.same_sources(ident, meta.get("source")):
-        return False, f"archive {key} was built from other sources than this tree's"
+    arc_p, meta_p = paths(archive_dir, key)
+    os.utime(meta_p)  # its last use (`evict`)
+    out.write(json.dumps(meta).encode() + b"\n")
+    with open(arc_p, "rb") as src:
+        shutil.copyfileobj(src, out, 1 << 20)
+    out.flush()
+    return True, f"sent {meta.get('size')} bytes"
+
+
+def source_command(source: dict[str, Any], key: str) -> list[str]:
+    """The command that streams archive `key` from the server `source` describes (`ssh`: the
+    address its machine config names; `dir`: its archive directory; `python` and `path`: its
+    interpreter and dasteam's source tree there), run by the fetching server (`fetch`)."""
+    remote = ["env", f"PYTHONPATH={source['path']}", str(source["python"]), "-m", "dasteam.queue.archive",
+              "send", "--dir", str(source["dir"]), "--key", key]
+    return ["ssh", "-o", "BatchMode=yes", str(source["ssh"]), shlex.join(remote)]
+
+
+def _read_line(fd: int) -> bytes:
+    """One line of `fd`, read a byte at a time so that nothing after it is taken from the stream."""
+    got = bytearray()
+    while len(got) < 1 << 16:
+        b = os.read(fd, 1)
+        if not b or b == b"\n":
+            break
+        got += b
+    return bytes(got)
+
+
+def fetch(cmd: list[str], key: str, roots: dict[str, str], ident: str | None) -> tuple[bool, str]:
+    """Fetch archive `key` from the stream `cmd` writes (`send` on the packing server, through
+    `source_command`) into the trees `roots`, each member into the tree its name labels
+    (`rooted`), when the trees' identity `ident` equals the archive's. Returns (fetched, what
+    happened)."""
     missing = zstd_missing()
     if missing:
         return False, missing
-    arc_p, meta_p = paths(archive_dir, key)
-    os.utime(meta_p)  # its last use (`evict`)
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    except OSError as e:
+        return False, f"archive {key} cannot be read from its server: {e}"
+    assert proc.stdout is not None
+    ok = False
+    try:
+        try:
+            meta = json.loads(_read_line(proc.stdout.fileno()) or b"null")
+        except ValueError:
+            meta = None
+        if not isinstance(meta, dict) or not meta:
+            return False, f"archive {key} is not there"
+        if not gittree.same_sources(ident, meta.get("source")):
+            return False, f"archive {key} was built from other sources than this tree's"
+        ok, what = _extract(proc.stdout.fileno(), key, roots, int(meta.get("size") or 0), stop=proc.kill)
+    finally:
+        if not ok and proc.poll() is None:
+            proc.kill()  # refused or torn: the rest of its stream is not wanted
+        proc.stdout.close()
+        rc = proc.wait()
+    if ok and rc != 0:
+        return False, f"archive {key}: its server's stream ended with exit status {rc}"
+    return ok, what
+
+
+def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable[[], None]) -> tuple[bool, str]:
+    """Decompress the archive stream on `fd` and extract it into `roots` (`fetch`): whole when
+    exactly `size` bytes came (its record's) and both the decompressor and the tar ended well.
+    `stop` ends the stream's source, when extraction stops before its end."""
     trees = {label: str(Path(t).resolve()) for label, t in roots.items()}
     n = 0
-    with open(arc_p, "rb") as src:
-        z = subprocess.Popen([ZSTD, "-d", "-q", "-c"], stdin=src, stdout=subprocess.PIPE)
-        assert z.stdout is not None
+    z = subprocess.Popen([ZSTD, "-d", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert z.stdin is not None and z.stdout is not None
+    got = [0]
+
+    def pump() -> None:
+        """The stream into the decompressor, counted."""
         try:
-            with tarfile.open(fileobj=z.stdout, mode="r|") as tf:
-                for m in tf:
-                    got = _unroot(m.name, trees)
-                    if got is None:
-                        return False, f"archive {key} holds {m.name!r}, in none of this job's repositories"
-                    tree, rel = got
-                    if not rel:  # the tree itself
-                        continue
-                    target = tree / rel
-                    if not m.isdir() and (target.is_symlink() or target.exists()) and not target.is_dir():
-                        target.unlink()  # replace, never write through a hard link
-                    m.name = rel
-                    if m.islnk():  # a hard link names another member: the same tree's, there
-                        to = _unroot(m.linkname, trees)
-                        if to is None or to[0] != tree:
-                            return False, f"archive {key} links {m.name!r} across the job's repositories"
-                        m.linkname = to[1]
-                    tf.extract(m, tree, filter="tar")
-                    n += 1
+            while chunk := os.read(fd, 1 << 20):
+                got[0] += len(chunk)
+                z.stdin.write(chunk)  # type: ignore[union-attr]
+        except (BrokenPipeError, OSError):
+            pass
         finally:
-            z.stdout.close()
-            rc = z.wait()
+            try:
+                z.stdin.close()  # type: ignore[union-attr]
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=pump, name="archive-fetch", daemon=True)
+    feeder.start()
+    ok, what = True, ""
+    partial: Path | None = None  # the file being written, until it is whole
+    try:
+        with tarfile.open(fileobj=z.stdout, mode="r|") as tf:
+            for m in tf:
+                hit = _unroot(m.name, trees)
+                if hit is None:
+                    ok, what = False, f"archive {key} holds {m.name!r}, in none of this job's repositories"
+                    break
+                tree, rel = hit
+                if not rel:  # the tree itself
+                    continue
+                target = tree / rel
+                if not m.isdir() and (target.is_symlink() or target.exists()) and not target.is_dir():
+                    target.unlink()  # replace, never write through a hard link
+                m.name = rel
+                if m.islnk():  # a hard link names another member: the same tree's, there
+                    to = _unroot(m.linkname, trees)
+                    if to is None or to[0] != tree:
+                        ok, what = False, f"archive {key} links {m.name!r} across the job's repositories"
+                        break
+                    m.linkname = to[1]
+                partial = target if m.isfile() else None
+                tf.extract(m, tree, filter="tar")
+                partial = None
+                n += 1
+    except tarfile.TarError as e:
+        ok, what = False, f"archive {key} is torn after {n} entries: {e}"
+    finally:
+        if partial is not None:  # extraction stopped inside it (module docstring)
+            ok = False
+            partial.unlink(missing_ok=True)
+        if not ok:
+            stop()
+            z.kill()
+        z.stdout.close()
+        rc = z.wait()
+        feeder.join()
+    if not ok:
+        return ok, what
+    if got[0] != size:
+        return False, f"archive {key} is torn: {got[0]} of its {size} bytes came"
     if rc != 0:
         return False, f"{ZSTD} exited {rc} after {n} entries"
-    return True, f"unpacked {n} entries"
+    return True, f"fetched {n} entries"
 
 
 def evict(archive_dir: str | os.PathLike[str], cap_bytes: int, in_use: Iterable[str] = ()) -> list[str]:
     """Remove the least recently used archives (by their record's mtime) until those left hold at
-    most `cap_bytes`, never one of `in_use` (a pack or unpack runs on it); stray temporary files
+    most `cap_bytes`, never one of `in_use` (a pack, send or fetch uses it); stray temporary files
     older than a day go too. Returns the keys removed."""
     d = Path(archive_dir)
     if not d.is_dir():
@@ -308,22 +417,31 @@ def evict(archive_dir: str | os.PathLike[str], cap_bytes: int, in_use: Iterable[
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m dasteam.queue.archive")
-    ap.add_argument("action", choices=("pack", "unpack"))
-    ap.add_argument("--dir", required=True)
+    ap.add_argument("action", choices=("pack", "send", "fetch"))
+    ap.add_argument("--dir", help="pack, send: this server's archive directory")
+    ap.add_argument("--from", dest="source", help="fetch: the packing server, as JSON (`source_command`)")
     ap.add_argument("--key", required=True)
-    ap.add_argument("--root", action="append", required=True, metavar="LABEL=TREE",
-                    help="the tree of each repository label (`rooted`)")
+    ap.add_argument("--root", action="append", default=[], metavar="LABEL=TREE",
+                    help="pack, fetch: the tree of each repository label (`rooted`)")
     ap.add_argument("--built-from", default=None, help="pack: the source identity its build ran with")
     ap.add_argument("outputs", nargs="*")
     # Intermixed: the outputs come after the options (`pack ... -- <outputs>`), which `parse_args`
     # of Python 3.11 refuses once the action has taken the positionals (`*` matched none there).
     a = ap.parse_intermixed_args(argv)
+    if a.action == "send":
+        ok, what = send(a.dir, a.key, sys.stdout.buffer)
+        print(f"dasteam archive send {a.key}: {what}", file=sys.stderr, flush=True)
+        return 0 if ok else ARCHIVE_MISS_EXIT
     ident = os.environ.get(IDENT_ENV) or None
     roots = dict(r.split("=", 1) for r in a.root)
     if a.action == "pack":
         ok, what = pack(a.dir, a.key, roots, a.outputs, ident, a.built_from)
     else:
-        ok, what = unpack(a.dir, a.key, roots, ident)
+        src = json.loads(a.source or "{}")
+        if not (isinstance(src, dict) and all(src.get(k) for k in ("ssh", "dir", "python", "path"))):
+            ok, what = False, "its packing server publishes no address to fetch from ([machine] ssh)"
+        else:
+            ok, what = fetch(source_command(src, a.key), a.key, roots, ident)
     print(f"dasteam archive {a.action} {a.key}: {what}", flush=True)
     return 0 if ok else ARCHIVE_MISS_EXIT
 

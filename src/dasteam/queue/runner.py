@@ -240,7 +240,10 @@ def run_gate(argv: list[str]) -> int:
         else:
             os.environ.pop(archive.IDENT_ENV, None)
         argv = [str(a) for a in spec["cmd"]]
-        return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
+        if spec["archive"] == "pack":  # into this server's archive directory
+            return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
+        # From the server that packed it (`archive_from`: what its worker publishes).
+        return archive.main([argv[1], "--from", json.dumps(spec.get("archive_from") or {}), *argv[2:]])
     if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
         ap = spec["apply"]
         try:

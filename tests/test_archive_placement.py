@@ -97,12 +97,12 @@ class TestFetchOrBuild(unittest.TestCase):
     def test_the_choice_follows_the_learned_fetch_and_pack_not_the_first_estimates(self) -> None:
         # Control: with the first estimates (60 + 30 s) a fetch beats the 600 s build; with the
         # fetch rows' history (700 s), or the pack rows' (900 s), building is sooner.
-        for learned in ({"queue-archive:unpack": 700.0}, {"queue-archive:pack": 900.0}):
+        for learned in ({"queue-archive:fetch": 700.0}, {"queue-archive:pack": 900.0}):
             res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None), learned=learned)
             self.assertEqual((res.fetch, res.packs), ({}, []), learned)
             self.assertEqual({p["ready_s"] for p in res.placed.values()}, {600.0}, learned)
         res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None),
-                    learned={"queue-archive:unpack": 200.0, "queue-archive:pack": 100.0})
+                    learned={"queue-archive:fetch": 200.0, "queue-archive:pack": 100.0})
         self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
         self.assertEqual({p["ready_s"] for p in res.placed.values()}, {300.0})
 
@@ -111,7 +111,7 @@ class TestFetchOrBuild(unittest.TestCase):
         # mac3 fetches, mac2 builds.
         def estimate(history: History, c: Any, worker: str | None) -> Any:
             got = default_plan_estimate(history, c.spec)
-            if c.spec["key_exact"] == "queue-archive:unpack":
+            if c.spec["key_exact"] == "queue-archive:fetch":
                 return dataclasses.replace(got, expected_s={"mac2": 700.0, "mac3": 20.0}[str(worker)])
             return got
         for host, fetch, ready_s in (("mac2", {}, 600.0), ("mac3", {("j", "B", "mac3"): COORDINATOR}, 80.0)):

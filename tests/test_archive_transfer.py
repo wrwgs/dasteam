@@ -1,9 +1,9 @@
-"""Archive transfer end to end (docs/queue.md, "Archive transfer"): a dispatcher and a worker
-(`mac2`, with checkouts) on temporary stores, a shared directory and a Git workspace. The build B
-runs on mac2 in a checkout of the job's commit; a writing task W of the job stays home and needs B's outputs
-there, which come as the archive mac2 packs, not by building B again, when the home workspace,
-dirty as it is, holds the same sources; when one source file differs, B is built at home, also
-when that file is outside B's directory (in a path dependency of it)."""
+"""Archive transfer end to end (docs/queue.md, "Archive transfer"): a dispatcher, the
+coordinator's build server and a second one (`mac2`, whose machine names its ssh address), each
+with its own checkouts, no directory shared between them, and a Git workspace. The build B runs on
+mac2 in a checkout of the job's commit; a task W of the job runs only on the coordinator and needs
+B's outputs there, which come as the archive mac2 packs and keeps, fetched from mac2 over
+(stand-in) ssh, not by building B again."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
 
 from cluster import Cluster
-from test_archive import zstd_on_path
+from test_archive import ssh_on_path, zstd_on_path
 from test_git_source import submit_commit, worker_config
 from test_host_trees import TempDirCase, _metrics
 
@@ -67,20 +67,22 @@ class TestArchiveTransfer(TempDirCase):
         # Dirty: a tracked edit and an untracked file.
         (self.ws / "pkg/src.txt").write_text("v1")
         (self.ws / "notes.txt").write_text("untracked")
-        self.remote = self.tmp / "remote"
         self.zstd = zstd_on_path()
         self.zstd.__enter__()
+        self.ssh = ssh_on_path()
+        self.ssh.__enter__()
         self.cfg = load_config(home=self.tmp / "home1")
         self.cfg.machine = dataclasses.replace(self.cfg.machine, exclusive=True)  # W's host (mac2's is not)
         # One core here, sixteen on mac2: B goes to mac2.
         self.qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4, cpu_limit_cores=1.0,
-                                remote_dir=str(self.remote), archive_transfer=True, git_root=str(self.git_root))
+                                archive_transfer=True, git_root=str(self.git_root))
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
         self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
+        mac2 = worker_config(self.cfg, self.git_root)
+        mac2 = dataclasses.replace(mac2, machine=dataclasses.replace(mac2.machine, ssh="mac2.test"))
         self.worker = self.c.add_worker(
-            "mac2", cfg=worker_config(self.cfg, self.git_root),
-            qcfg=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, remote_dir=str(self.remote)),
+            "mac2", cfg=mac2, qcfg=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
             work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts", mirror_root=str(self.tmp / "mirror"))
         self.c.load = {self.c.coordinator: _metrics(), "mac2": _metrics()}
 
@@ -91,6 +93,7 @@ class TestArchiveTransfer(TempDirCase):
     def tearDown(self) -> None:
         self.c.close()
         self.store.close()
+        self.ssh.__exit__(None, None, None)
         self.zstd.__exit__(None, None, None)
         super().tearDown()
 
@@ -149,22 +152,41 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual(rows[("B", COORDINATOR)]["state"], "done")
         self.assertEqual(rows[("B", COORDINATOR)]["source"], rows[("B", "mac2")]["source"])
         self.assertIsNotNone(rows[("B", "mac2")]["source"])
-        # W read mac2's outputs, unpacked at home: B never ran here.
+        # W read mac2's outputs, fetched to the coordinator: B never ran there.
         self.assertIn("built from v1 in ", (self.ws / "result").read_text())
         self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
         self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{COORDINATOR}")["state"]),
                          ("done", "done"))
-        self.assertIn("unpacked", Path(self.row(job, f"B@{COORDINATOR}")["log_path"]).read_text())
+        self.assertIn("fetched", Path(self.row(job, f"B@{COORDINATOR}")["log_path"]).read_text())
         ev = [e["ev"] for e in self.events()]
         self.assertIn("archive_pack", ev)
         self.assertNotIn("archive_miss", ev)
-        self.assertEqual(len(list((self.remote / "archives").glob("*.tar.zst"))), 1)
+        # The archive is on mac2's own disk, and nowhere else.
+        self.assertEqual(len(list((self.tmp / "checkouts" / ".archives").glob("*.tar.zst"))), 1)
+        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*.tar.zst")),
+                         [p.name for p in (self.tmp / "checkouts" / ".archives").glob("*.tar.zst")])
+        # mac2's worker keeps it under its own cap: at none, it goes once no row uses it.
+        self.worker.qcfg = dataclasses.replace(self.worker.qcfg, archive_cache_gib=0.0)
+        self.worker._archives_evicted_at = 0.0
+        self.c.tick()
+        self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
+
+    def test_a_server_whose_machine_names_no_address_is_fetched_from_by_none(self) -> None:
+        # Without `[machine] ssh` no other server can reach mac2's archives: B is built again on
+        # the coordinator, and mac2 packs nothing.
+        self.worker.config = dataclasses.replace(
+            self.worker.config, machine=dataclasses.replace(self.worker.config.machine, ssh=None))
+        job = self.run_job()
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertNotIn("B#pack@mac2", [s["shard_id"] for s in job["shards"]])
+        self.assert_built_on_the_coordinator()
+        self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
 
     def test_a_pack_that_fails_builds_instead(self) -> None:
-        # The archive directory cannot be made (a file is in its place): the pack fails, the fetch
-        # waiting for it does not run, and B is built on the coordinator.
-        self.remote.mkdir()
-        (self.remote / "archives").write_text("not a directory")
+        # mac2's archive directory cannot be made (a file is in its place): the pack fails, the
+        # fetch waiting for it does not run, and B is built on the coordinator.
+        (self.tmp / "checkouts").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "checkouts" / ".archives").write_text("not a directory")
         job = self.run_job()
         self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
         self.assertEqual(self.row(job, "B#pack@mac2")["state"], "failed")
@@ -220,7 +242,7 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual((rows[("B", COORDINATOR)]["state"], rows[("B", COORDINATOR)]["via"]), ("done", None))
         self.assertNotIn(("B", "mac2"), rows)
         self.assert_built_on_the_coordinator()
-        self.assertFalse(list(self.remote.glob("archives/*.tar.zst")))
+        self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
         miss = [e for e in self.events() if e["ev"] == "archive_miss"]
         self.assertEqual([(e["shard"], e["state"], e["reason"]) for e in miss],
                          [(f"B@{COORDINATOR}", "skipped", "the outputs on mac2 were lost")])
@@ -278,7 +300,7 @@ class TestSchema46(TempDirCase):
 class TestNeedsZstd(TempDirCase):
     def test_the_dispatcher_does_not_start_without_zstd_and_names_it(self) -> None:
         cfg = load_config(home=self.tmp / "home")
-        cfg.queues["default"] = QueueConfig(remote_dir=str(self.tmp / "remote"), archive_transfer=True)
+        cfg.queues["default"] = QueueConfig(archive_transfer=True)
         store = LocalStore(cfg)
         try:
             with mock.patch("dasteam.queue.archive.shutil.which", return_value=None):

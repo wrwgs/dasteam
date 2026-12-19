@@ -71,7 +71,7 @@ from .scheduler import (
     shard_specs,
     waiting_core_s,
 )
-from .worker import WORKER_STALE_S, worker_cmd_key
+from .worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
@@ -229,7 +229,6 @@ class Dispatcher:
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
         # The source identity a build run reported with its receipt, until its row is written.
         self._run_sources: dict[tuple[str, str], dict[str, str] | None] = {}
-        self._archive_evicted_at = 0.0
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
         self._start_est: dict[tuple[str, str], tuple[int, PlanEstimate]] = {}
@@ -1268,11 +1267,11 @@ class Dispatcher:
         return row
 
     def _archive_miss_reason(self, job: dict[str, Any], spec: dict[str, Any], sh: dict[str, Any], state: str) -> str:
-        """Why fetch row `sh` (spec `spec`), ended `state`, could not unpack: its unpack refused, or
+        """Why fetch row `sh` (spec `spec`), ended `state`, did not fetch: its fetch refused, or
         its pack `B#pack@S` did not give the archive (the outputs on S were lost, it failed, it did
         not run)."""
         if state == "failed":
-            return f"the unpack refused (exit {sh.get('exit_code')}; its log says why)"
+            return f"the fetch refused (exit {sh.get('exit_code')}; its log says why)"
         pid = str((spec.get("after") or [""])[0])
         src = instance_host(pid)
         if not any((r["build_id"], r["host"]) == (spec["instance_of"], src) for r in job.get("build_hosts") or []):
@@ -1440,20 +1439,13 @@ class Dispatcher:
             self.store.update_job_state(job_id=job["id"], instances=instances)
         return updates
 
-    def _archive_dir(self) -> Path | None:
-        """Where build outputs travel between hosts as archives (`archive`): `<remote_dir>/archives`
-        when archive transfer is on and the queue has a shared directory, else None."""
-        if not self.qcfg.archive_transfer or not self.qcfg.remote_dir:
-            return None
-        return Path(self.qcfg.remote_dir).expanduser() / "archives"
-
     def _archive_fields(self, job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         """What a run of a job with builds carries for archive transfer: that the runner records the
         source identity of its tree (`source_identity`, `source_root`, `source_repositories`), and for a pack or fetch row
-        its action and the archive directory. Nothing when transfer is off."""
-        adir = self._archive_dir()
+        its action, and for a fetch where it fetches from (`archive_from`: what the packing
+        server's worker publishes, `archive.source_command`). Nothing when transfer is off."""
         shards = job["manifest"].get("shards") or []
-        if adir is None or no_build_job(shards) or spec.get("apply"):  # an apply row reads no build
+        if not self.qcfg.archive_transfer or no_build_job(shards) or spec.get("apply"):  # an apply row reads no build
             return {}
         out: dict[str, Any] = {"source_identity": True, "source_root": str(job["manifest"].get("workspace") or "")}
         src = job["manifest"].get("source")
@@ -1461,17 +1453,23 @@ class Dispatcher:
         if repos:  # their contents are part of what a build read (`gittree.joined_identity`)
             out["source_repositories"] = {str(n): str(r.get("root")) for n, r in repos.items()}
         if spec.get("archive"):
-            out.update(archive=spec["archive"], archive_dir=str(adir))
+            out["archive"] = spec["archive"]
+        if spec.get("archive") == "fetch":
+            wstate = self.store.get_queue_meta(self.queue_name, worker_state_key(str(spec["archive_host"]))) or {}
+            out["archive_from"] = wstate.get("archive") or {}
         return out
 
-    def _fetch_from(self, jobs: list[dict[str, Any]], remaining: dict[tuple[str, str], float]):
+    def _fetch_from(self, jobs: list[dict[str, Any]], remaining: dict[tuple[str, str], float],
+                    online: dict[str, dict[str, Any]]):
         """The plan's `fetch_from` (archive transfer): for a build whose outputs a host lacks, a
-        host that has them made from known sources, and when their archive is packed there (0
-        packed, a running pack's remaining time, None not started: the plan takes the pack's own
-        estimate); a host whose pack failed is none. None when transfer is off."""
-        if self._archive_dir() is None:
+        host that has them made from known sources and that other servers can fetch from (its
+        worker online and publishing its address, `[machine] ssh`), and when their archive is
+        packed there (0 packed, a running pack's remaining time, None not started: the plan takes
+        the pack's own estimate); a host whose pack failed is none. None when transfer is off."""
+        if not self.qcfg.archive_transfer:
             return None
         by_id = {j["id"]: j for j in jobs}
+        sources = {name for name, st in online.items() if (st or {}).get("archive")}
 
         def fetch_from(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
             job = by_id.get(job_id)
@@ -1480,7 +1478,8 @@ class Dispatcher:
             rows = {s["shard_id"]: s for s in job["shards"]}
             best: tuple[float, str, float | None] | None = None
             for r in job.get("build_hosts") or []:
-                if r["build_id"] != build or r["host"] == host or r["state"] != "done" or not r.get("source"):
+                if (r["build_id"] != build or r["host"] == host or r["state"] != "done" or not r.get("source")
+                        or r["host"] not in sources):
                     continue
                 pack = rows.get(pack_id(build, r["host"]))
                 if pack is None:
@@ -1500,13 +1499,11 @@ class Dispatcher:
 
         return fetch_from
 
-    def _evict_archives(self, jobs: list[dict[str, Any]], now: float) -> None:
-        """Keep the archives under `archive_cache_gib`, least recently used out first, never one a
-        pack or fetch row of an active job has yet to use (once a minute)."""
-        adir = self._archive_dir()
-        if adir is None or now - self._archive_evicted_at < 60.0:
-            return
-        self._archive_evicted_at = now
+    def _archives_in_use(self, jobs: list[dict[str, Any]]) -> list[str]:
+        """The archives a pack or fetch row of an active job has yet to use: no worker evicts them
+        (`archives_in_use` of its command). Empty when transfer is off."""
+        if not self.qcfg.archive_transfer:
+            return []
         in_use: set[str] = set()
         for job in jobs:
             specs = shard_specs(job)
@@ -1515,13 +1512,7 @@ class Dispatcher:
                 if sp.get("archive") and sh["state"] not in TERMINAL_SHARD_STATES:
                     cmd = list(sp.get("cmd") or [])
                     in_use.add(str(cmd[cmd.index("--key") + 1]))
-        try:
-            gone = archive.evict(adir, int(self.qcfg.archive_cache_gib * 2**30), in_use)
-        except OSError as e:
-            self.events.event("archive_evict_failed", now, error=str(e)[:200])
-            return
-        if gone:
-            self.events.event("archives_evicted", now, keys=gone)
+        return sorted(in_use)
 
     @staticmethod
     def _requeue_state(spec_by_id: dict[str, dict[str, Any]], rows: dict[str, dict[str, Any]], sid: str) -> str:
@@ -2267,10 +2258,11 @@ class Dispatcher:
                     ended[u["shard_id"]] = u["state"]
             spec_by_id = shard_specs(job)  # with the rows made this tick (instances, `via`)
             for sid, state in list(ended.items()):
-                # A fetch that could not unpack (no archive, other sources, its pack failed or did
-                # not run) is built there instead: never a wait for outputs that will not come.
+                # A fetch that did not fetch (no archive, other sources, its server went away, its
+                # pack failed or did not run) is built there instead: never a wait for outputs
+                # that will not come.
                 spec = spec_by_id.get(sid) or {}
-                if spec.get("archive") != "unpack" or state not in ("failed", "skipped"):
+                if spec.get("archive") != "fetch" or state not in ("failed", "skipped"):
                     continue
                 host = instance_host(sid)
                 if host not in online_workers:
@@ -2574,7 +2566,7 @@ class Dispatcher:
             hold_allow=hold_allow if not drain else set(),
             workers=worker_views,
             estimate=estimate,
-            fetch_from=self._fetch_from(plan_jobs, remaining),
+            fetch_from=self._fetch_from(plan_jobs, remaining, online_workers),
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
@@ -2644,7 +2636,7 @@ class Dispatcher:
                 started_n += 1
             self._ask_builds(jobs_by_id, plan_res.host_builds, now, plan_res.fetch)
         self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
-        self._evict_archives(plan_jobs, now)
+        archives_in_use = self._archives_in_use(plan_jobs)
         limit_acks = self._worker_limits_restored(worker_states, now)
         service_acks = self._worker_services_restarted(worker_states)
         self._sync_worker_events(online_workers)
@@ -2667,6 +2659,7 @@ class Dispatcher:
                 or sorted(pcmd.get("ack_services") or []) != new_service_ack
                 or pcmd.get("tree_jobs") != new_trees
                 or (pcmd.get("capabilities") or {}) != self._probes
+                or pcmd.get("archives_in_use") != archives_in_use
             ):
                 new_cmd: dict[str, Any] = {
                     "t": now,
@@ -2678,6 +2671,7 @@ class Dispatcher:
                     "ack_services": new_service_ack,
                     # The probes of the capabilities, which the worker runs (`capabilities.py`).
                     "capabilities": dict(self._probes),
+                    "archives_in_use": archives_in_use,
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees

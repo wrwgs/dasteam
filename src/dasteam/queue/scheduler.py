@@ -1131,8 +1131,8 @@ def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, sr
     if host == src_host:
         return _archive_spec(specs[build], pack_id(build, host), "pack", key, roots,
                              kind="task", after=[], built_from=source)
-    return _archive_spec(specs[build], instance_id(build, host), "unpack", key, roots,
-                         after=[pack_id(build, src_host)])
+    return _archive_spec(specs[build], instance_id(build, host), "fetch", key, roots,
+                         after=[pack_id(build, src_host)], archive_host=src_host)
 
 
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
@@ -2627,7 +2627,7 @@ def plan(
     def _archive_s(job_id: str, b: str, host: str, src: str) -> float | None:
         """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
         `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
-        history (`queue-archive:pack`, `queue-archive:unpack`), `PACK_FIRST_S` or `FETCH_FIRST_S`
+        history (`queue-archive:pack`, `queue-archive:fetch`), `PACK_FIRST_S` or `FETCH_FIRST_S`
         before its first run (`archive_row_spec`). None without the identity of the sources `b`
         was built from on `src`."""
         specs = _facts(job_id)[0]
