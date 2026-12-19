@@ -99,8 +99,9 @@ class TestScratchTier2(unittest.TestCase):
         _git(path, "commit", "-q", "-m", name)
         return _git(path, "rev-parse", "HEAD")
 
-    def plan(self, *, age: str = "0s", owner: str = "Priam") -> dict:
-        scratch_report.refresh(self.cfg)
+    def plan(self, *, age: str = "0s", owner: str = "Priam", refresh: bool = True) -> dict:
+        if refresh:
+            scratch_report.refresh(self.cfg)
         self.plan_no += 1
         out = self.base / f"plan-{self.plan_no}.json"
         rc, _stdout, stderr = self.msg("scratch", "plan", "--tier", "2", "--as", "Priam",
@@ -384,6 +385,52 @@ class TestScratchTier2(unittest.TestCase):
         self.assertEqual(held["status"], "skipped")
         self.assertIn("open", held["reason"])
         self.assertTrue(other.exists())
+
+    def test_fetch_in_the_common_repository_between_plan_and_apply_does_not_skip(self) -> None:
+        path = self.worktree("Priam-fetched", branch="landed")
+        plan = self.plan()
+        self.assertEqual([item["tree"] for item in plan["items"]], ["Priam-fetched"])
+        other = self.base / "other"
+        _git(self.base, "clone", "-q", str(self.remote), str(other))
+        _git(other, "checkout", "-q", "-b", "unrelated")
+        self.commit(other, "unrelated")
+        _git(other, "push", "-q", "origin", "unrelated")
+        _git(self.repo, "fetch", "-q", "origin")  # moves the shared repository's remote-tracking refs
+        [planned] = plan["items"][0]["checkouts"]
+        [live] = scratch_report.scan_tree(path, self.cfg)["checkouts"]
+        self.assertNotEqual(planned["key"], live["key"])  # the scan's reuse key moved; no preservation fact did
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "removed", result)
+        self.assertFalse(path.exists())
+
+    def test_snapshot_checkout_facts_older_than_the_code_are_not_planned(self) -> None:
+        path = self.worktree("Priam-old-facts", branch="landed")
+        scratch_report.refresh(self.cfg)
+        snapshot = scratch_report.snapshot_path(self.cfg)
+        snap = json.loads(snapshot.read_text())
+        for checkout in snap["trees"]["Priam-old-facts"]["checkouts"]:  # as recorded before branch_tips existed
+            checkout.pop("branch_tips")
+            checkout.pop("facts_version", None)
+        snapshot.write_text(json.dumps(snap))
+        blocked = self.plan(refresh=False)
+        self.assertEqual(blocked["items"], [], blocked)
+        self.assertIn("checkout facts predate the running code", blocked["excluded"][0]["reason"])
+        # the next walk rescans those facts although the checkout's reuse key is unchanged
+        plan = self.plan()
+        [item] = plan["items"]
+        self.assertEqual(item["checkouts"][0]["branch_tips"], {"landed": _git(path, "rev-parse", "HEAD")})
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "removed", result)
+
+    def test_recorded_checkout_facts_outside_preservation_are_scan_bookkeeping_only(self) -> None:
+        # A new checkout fact fails this pin: decide whether preservation rests on it (then add it to
+        # PRESERVATION_FACTS) and bump CHECKOUT_FACTS_VERSION so that older snapshots are rescanned.
+        path = self.worktree("Priam-facts", branch="landed")
+        [checkout] = scratch_report.scan_tree(path, self.cfg)["checkouts"]
+        self.assertEqual(set(checkout) - set(scratch_clean.PRESERVATION_FACTS), {"key", "remotes"})
+        self.assertEqual(scratch_report.CHECKOUT_FACTS_VERSION, 1)
+        with self.assertRaises(AssertionError):
+            scratch_clean._PreservationFacts(checkout).get("key")
 
     def test_hardlinks_and_git_packs_do_not_refresh_age_but_ordinary_metadata_does(self) -> None:
         path = self.clone("Priam-age")

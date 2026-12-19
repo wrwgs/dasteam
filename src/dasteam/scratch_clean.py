@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,46 @@ REMOTE_TIMEOUT_S = 60
 
 class GuardSkip(Exception):
     """A live condition changed after planning: skip this item, never force removal."""
+
+
+# The checkout facts tier-2 preservation rests on. `_tier2_eligibility` (with `_remote_problem` and
+# `_archive_spec`) reads a checkout only through `_PreservationFacts`, which refuses every other key, and
+# apply compares the planned and the live checkouts on exactly these keys. Scan bookkeeping (the reuse
+# `key`, whose remote-ref digest moves with every fetch in a shared repository) is not among them.
+PRESERVATION_FACTS = ("path", "kind", "facts_version", "error", "answer", "sides", "head", "branch",
+                      "branch_tips", "tracked", "untracked", "ignored_non_build", "stash", "unpushed",
+                      "landed", "pr", "hosts")
+
+
+class _PreservationFacts(Mapping[str, Any]):
+    """A checkout's facts restricted to PRESERVATION_FACTS; reading any other key is a programming error."""
+
+    def __init__(self, checkout: Mapping[str, Any]) -> None:
+        self._facts = {k: checkout[k] for k in PRESERVATION_FACTS if k in checkout}
+
+    @staticmethod
+    def _known(key: object) -> None:
+        if key not in PRESERVATION_FACTS:
+            raise AssertionError(f"tier-2 preservation read {key!r}, which is not in PRESERVATION_FACTS")
+
+    def __getitem__(self, key: str) -> Any:
+        self._known(key)
+        return self._facts[key]
+
+    def __contains__(self, key: object) -> bool:
+        self._known(key)
+        return key in self._facts
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._facts)
+
+    def __len__(self) -> int:
+        return len(self._facts)
+
+
+def preservation_facts(checkouts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The checkouts as apply compares them: each restricted to PRESERVATION_FACTS, in JSON form."""
+    return json.loads(json.dumps([dict(_PreservationFacts(c)) for c in checkouts], sort_keys=True))
 
 
 def _owns(row: dict[str, Any], caller: str) -> bool:
@@ -101,7 +142,7 @@ def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
             "totals": totals, "dependent_scan": {"entries": scan_entries, "source": "snapshot"}}
 
 
-def _archive_spec(config: DasteamConfig, tree: str, checkout: dict[str, Any]) -> dict[str, Any]:
+def _archive_spec(config: DasteamConfig, tree: str, checkout: Mapping[str, Any]) -> dict[str, Any]:
     assert config.scratch_archive is not None
     digest = hashlib.sha256((tree + "\0" + checkout["path"]).encode()).hexdigest()
     directory = config.scratch_archive / tree / digest
@@ -127,7 +168,7 @@ def _git_remote(directory: Path, *args: str) -> tuple[int, str]:
     return r.returncode, r.stdout if r.returncode == 0 else (r.stderr.strip().splitlines() or [""])[-1][:200]
 
 
-def _remote_problem(path: Path, checkout: dict[str, Any]) -> str | None:
+def _remote_problem(path: Path, checkout: Mapping[str, Any]) -> str | None:
     """None when the servers still hold every commit this checkout's remote preservation rests on.
 
     `unpushed == 0` reads the local remote-tracking refs, which go stale: a branch deleted or
@@ -213,8 +254,11 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
     # per commit tip exactly as those of a tree with unlanded work.
     archives: list[dict[str, Any]] = []
     problems: list[str] = []
-    for checkout in facts.get("checkouts") or []:
+    for recorded in facts.get("checkouts") or []:
+        checkout = _PreservationFacts(recorded)
         where = checkout.get("path") or "."
+        if checkout.get("facts_version") != scratch_report.CHECKOUT_FACTS_VERSION:
+            return None, f"{where}: checkout facts predate the running code; run msg scratch report --fresh", []
         if "answer" in checkout:
             sides = checkout.get("sides") or []
             if checkout["answer"].get("error") or not all(s.get("exact") and s.get("landed") for s in sides):
@@ -634,7 +678,7 @@ def _ensure_archive(config: DasteamConfig, item: dict[str, Any], spec: dict[str,
     return record
 
 
-def path_for_checkout(root: Path | None, tree: str, checkout: dict[str, Any]) -> Path:
+def path_for_checkout(root: Path | None, tree: str, checkout: Mapping[str, Any]) -> Path:
     if root is None:
         raise GuardSkip("scratch root is not configured")
     path, _rel = _item_path(root, {"tree": tree, "path": checkout.get("path") or "."})
@@ -708,7 +752,7 @@ def _apply_tier2(config: DasteamConfig, plan: dict[str, Any], caller: str, state
             if item.get("checkouts") is None:
                 raise GuardSkip("invalid plan item: checkout state is missing")
             facts = scratch_report.scan_tree(path, config)
-            if item["checkouts"] != facts.get("checkouts"):
+            if preservation_facts(item["checkouts"]) != preservation_facts(facts.get("checkouts") or []):
                 raise GuardSkip("checkout heads or git state changed since the plan")
             verdict, reason = scratch_report.verdict(facts, None)
             if item.get("created_verdict") != verdict:
