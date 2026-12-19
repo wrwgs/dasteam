@@ -1,10 +1,12 @@
-"""Speech input in a terminal card: a push-to-talk microphone button on the browser's own
-SpeechRecognition. The page's functions run in Node against a recogniser that records what the page
-sets and does and lets the test fire `result`, `error` and `end` events, and a terminal that records
-`paste` calls. The words heard show in the card's line and never reach the terminal; the final text
-is pasted once, without a newline, into the card that listened; one card listens at a time; every
-error says what it means; a browser without recognition, or a page that is not a secure context,
-gets a disabled button that says which; `[web] speech_lang` is validated and passed on."""
+"""Speech input in a terminal card: a microphone toggle on the browser's own SpeechRecognition. The
+page's functions run in Node against a recogniser that records what the page sets and does and lets
+the test fire `result`, `error` and `end` events, a clock the test moves, and a terminal that records
+`paste` calls. A click turns the button on, red, and it stays on until the next click; a recogniser
+that ends by itself while on is replaced and the text heard so far is kept; a recogniser that keeps
+ending at once turns it off. The words heard show in the card's line and never reach the terminal;
+the final text is pasted once, without a newline, into the card that listened; one card listens at a
+time; every error says what it means; a browser without recognition, or a page that is not a secure
+context, gets a disabled button that says which; `[web] speech_lang` is validated and passed on."""
 
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ HARNESS = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
-const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+const fn = name => (page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")) || [""])[0];
 class Node {
   constructor(tag) { this.tag = tag; this.children = []; this.textContent = ""; this.className = ""; this.title = ""; this.on = {}; this.disabled = false; }
   append(...kids) { this.children.push(...kids); }
@@ -46,7 +48,10 @@ class FakeRec {
   error(code) { this.onerror({ error: code }); }
   end() { this.onend(); }
 }
-const window = { SpeechRecognition: FakeRec, isSecureContext: true, addEventListener() {} };
+const window = { SpeechRecognition: FakeRec, isSecureContext: true, on: {}, addEventListener(kind, f) { this.on[kind] = f; } };
+// The clock the page reads, moved by the test (in ms).
+let clock = 0;
+const performance = { now: () => clock };
 // setTimeout, as a list the test runs by hand.
 const timers = [];
 const setTimeout = (f, ms) => { timers.push({ f, ms, cleared: false }); return timers.length; };
@@ -59,17 +64,25 @@ const root = { dataset: {}, style: { setProperty() {} } };
 const document = { documentElement: root, getElementById: () => ({ hidden: false }) };
 let applied = "", ownTheme = "dark", ownPalette = "nord", ownTopic = true, activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {}, memo = {};
-eval(pick(/^let speechLang = null, speechCard = null;$/m) + "\n" + pick(/^const SPEECH_ERRORS = \{.*?^\};/ms) + "\n" + pick(/^const SPEECH_STOP_MS = .*$/m) + "\n"
-     + ["speechSupport", "speechSay", "speechMic", "speechStart", "speechStop", "speechEnd", "speechCancel", "speechBlur", "termCard", "termDetach", "applySettings"].map(fn).join("\n")
-     + "\nglobalThis.S = { setLang: l => { speechLang = l; }, card: () => speechCard, applySettings, ERRORS: SPEECH_ERRORS };");
+// The page's window-level speech listeners, if it has any, are installed on the fake window.
+const winListeners = [...page.matchAll(/^window\.addEventListener\("(\w+)", (speech\w+)\);$/gm)];
+eval(pick(/^let speechLang = null, speechCard = null;$/m) + "\n" + pick(/^const SPEECH_ERRORS = \{.*?^\};/ms) + "\n"
+     + (page.match(/^const SPEECH_(?!ERRORS)\w+ = .*$/gm) || []).join("\n") + "\n"
+     + ["speechSupport", "speechSay", "speechShow", "speechMic", "speechToggle", "speechText", "speechStart", "speechListen",
+        "speechStop", "speechEnd", "speechCancel", ...winListeners.map(m => m[2]), "termCard", "termDetach", "applySettings"].map(fn).join("\n")
+     + "\nfor (const m of winListeners) window.addEventListener(m[1], eval(m[2]));"
+     + "\nglobalThis.S = { setLang: l => { speechLang = l; }, card: () => speechCard, applySettings, ERRORS: SPEECH_ERRORS,"
+     + " QUICK_MS: typeof SPEECH_QUICK_MS === 'undefined' ? 0 : SPEECH_QUICK_MS, QUICK_LIMIT: typeof SPEECH_QUICK_LIMIT === 'undefined' ? 0 : SPEECH_QUICK_LIMIT };");
 // A card with an attached terminal that records its pastes.
 const card = name => {
   const c = termCard("t", name);
   c.xt = { pastes: [], paste(text) { this.pastes.push(text); } };
   return c;
 };
-const press = c => c.mic.on.pointerdown({ preventDefault() {}, pointerId: 1 });
-const release = c => c.mic.on.pointerup({});
+const click = c => c.mic.on.click({});
+const last = () => recs[recs.length - 1];
+// The recogniser ends by itself after `ms` (silence, the browser's time limit).
+const endsAfter = (r, ms) => { clock += ms; r.end(); };
 """
 
 
@@ -89,41 +102,94 @@ for (const c of [a, b]) {
 assert.notEqual(a.mic, b.mic);
 assert.notEqual(a.heard, b.heard);
 assert.equal(a.mic.disabled, false);
-assert.match(a.mic.title, /hold to speak/);
+assert.match(a.mic.title, /click to turn on/);
 """)
 
     def test_the_recogniser_is_set_up_for_interim_results_and_the_setting_language(self) -> None:
         node(r"""
 const a = card("Ada");
-press(a);
+click(a);
 assert.equal(recs.length, 1);
 const r = recs[0];
 assert.deepEqual([r.interimResults, r.continuous, r.started, r.lang], [true, true, 1, undefined]);  // no setting: the browser's language
-assert.equal(a.mic.className, "tmic listening");
-release(a); r.end();
+click(a); r.end();
 S.setLang("de-DE");
-press(a);
+click(a);
 assert.equal(recs[1].lang, "de-DE");
+""")
+
+    def test_a_click_turns_it_on_and_the_next_click_turns_it_off_and_pastes_once(self) -> None:
+        node(r"""
+const a = card("Ada");
+click(a);
+assert.equal(recs.length, 1);
+assert.deepEqual([recs[0].started, recs[0].stopped], [1, 0]);
+assert.equal(S.card(), a);
+recs[0].result([["make it so", true]]);
+click(a);
+assert.deepEqual([recs.length, recs[0].started, recs[0].stopped], [1, 1, 1]);
+// A click while the recogniser is ending neither starts nor stops anything.
+click(a);
+assert.deepEqual([recs.length, recs[0].stopped], [1, 1]);
+assert.deepEqual(a.xt.pastes, []);
+recs[0].end();
+assert.deepEqual(a.xt.pastes, ["make it so"]);
+assert.equal(S.card(), null);
+// Ended, the next click turns it on again with a new recogniser.
+click(a);
+assert.deepEqual([recs.length, recs[1].started], [2, 1]);
+""")
+
+    def test_it_stays_on_through_pointer_release_key_release_and_blur(self) -> None:
+        node(r"""
+const a = card("Ada");
+click(a);
+for (const kind of ["pointerup", "pointercancel", "keyup", "blur"]) if (a.mic.on[kind]) a.mic.on[kind]({ key: " ", preventDefault() {} });
+if (window.on.blur) window.on.blur();  // the page loses the focus
+assert.equal(recs[0].stopped, 0);
+assert.equal(S.card(), a);
+assert.equal(a.mic.className, "tmic listening");
+""")
+
+    def test_the_on_state_is_red_and_the_off_state_is_not(self) -> None:
+        node(r"""
+const css = sel => (page.match(new RegExp("^" + sel.replace(/\./g, "\\.") + " \\{([^}]*)\\}", "m")) || ["", ""])[1];
+const on = css(".tbtns button.tmic.listening");
+assert.match(on, /background: var\(--red\)/);
+assert.match(on, /border-color: var\(--red\)/);
+assert.match(on, /color: #fff/);
+assert.match(on, /animation: micpulse/);
+assert.doesNotMatch(css(".tbtns button.tmic"), /--red/);
+const a = card("Ada");
+assert.equal(a.mic.className, "tmic");
+click(a);
+assert.equal(a.mic.className, "tmic listening");
+assert.match(a.mic.title, /click to turn off/);
+click(a);  // off at once, while the recogniser still ends
+assert.equal(a.mic.className, "tmic");
+assert.match(a.mic.title, /click to turn on/);
+recs[0].end();
+assert.equal(a.mic.className, "tmic");
 """)
 
     def test_interim_text_shows_on_the_card_and_never_reaches_the_terminal(self) -> None:
         node(r"""
 const a = card("Ada");
-press(a);
+click(a);
 const r = recs[0];
 r.result([["hello wor", false]]);
 assert.equal(a.heard.textContent, "hello wor");
 r.result([["hello world", false]]);
 assert.equal(a.heard.textContent, "hello world");
 assert.deepEqual(a.xt.pastes, []);
-release(a);
-assert.deepEqual(a.xt.pastes, []);  // released, but the recogniser has not ended: still nothing
+click(a);
+assert.deepEqual(a.xt.pastes, []);  // turned off, but the recogniser has not ended: still nothing
 """)
 
     def test_the_final_text_is_pasted_once_without_a_newline_into_that_card(self) -> None:
         node(r"""
 const a = card("Ada"), b = card("Zed");
-press(a);
+click(a);
 const r = recs[0];
 // Several results, as a continuous recogniser gives: two final, one still interim.
 r.result([["run the tests", true]]);
@@ -131,7 +197,7 @@ r.result([["run the tests", true], [" and then", true], [" commit", false]]);
 assert.equal(a.heard.textContent, "run the tests and then commit");
 assert.deepEqual(a.xt.pastes, []);
 r.result([["run the tests", true], [" and then commit", true]]);
-release(a);
+click(a);
 assert.equal(r.stopped, 1);
 r.end();
 assert.deepEqual(a.xt.pastes, ["run the tests and then commit"]);
@@ -140,35 +206,121 @@ assert.deepEqual(b.xt.pastes, []);
 assert.equal(a.heard.textContent, "");
 assert.equal(a.mic.className, "tmic");
 assert.equal(S.card(), null);
-// A second end event, a second release or the cut-off timer paste nothing again.
-r.end(); release(a);
+// A second end event or the cut-off timer paste nothing again.
+r.end();
 for (const t of timers) if (!t.cleared) t.f();
 assert.equal(a.xt.pastes.length, 1);
 // Text with spaces and a newline around it is trimmed.
-press(a);
+click(a);
 recs[1].result([["  spaced out \n", true]]);
-release(a); recs[1].end();
+click(a); recs[1].end();
 assert.deepEqual(a.xt.pastes, ["run the tests and then commit", "spaced out"]);
 """)
 
     def test_interim_text_alone_is_not_pasted(self) -> None:
         node(r"""
 const a = card("Ada");
-press(a);
+click(a);
 recs[0].result([["only interim", false]]);
-release(a); recs[0].end();
+click(a); recs[0].end();
 assert.deepEqual(a.xt.pastes, []);
 assert.equal(a.heard.textContent, "nothing was recognised");
 assert.match(a.heard.className, /\bbad\b/);
 """)
 
-    def test_a_second_card_starting_stops_the_first(self) -> None:
+    def test_a_recogniser_that_ends_by_itself_is_replaced_and_the_text_of_both_is_pasted_in_order(self) -> None:
+        node(r"""
+const a = card("Ada");
+click(a);
+recs[0].result([["first part", true], [" and more", false]]);
+endsAfter(recs[0], 8000);  // the browser ended it: a new one listens on
+assert.equal(recs.length, 2);
+assert.equal(recs[1].started, 1);
+assert.equal(recs[0].stopped, 0);
+assert.equal(S.card(), a);
+assert.equal(a.mic.className, "tmic listening");
+assert.deepEqual(a.xt.pastes, []);
+recs[1].result([["second", false]]);
+assert.equal(a.heard.textContent, "first part second");  // the line shows all heard so far
+recs[1].result([["second part", true]]);
+// A late event of the replaced recogniser changes nothing.
+recs[0].result([["stale", true]]); recs[0].end();
+assert.equal(recs.length, 2);
+endsAfter(recs[1], 60000);
+recs[2].result([["third", true]]);
+click(a);
+assert.equal(recs[2].stopped, 1);
+recs[2].end();
+assert.deepEqual(a.xt.pastes, ["first part second part third"]);
+assert.equal(recs.length, 3);
+""")
+
+    def test_no_speech_keeps_it_on_and_a_real_failure_turns_it_off_with_the_message(self) -> None:
+        node(r"""
+const a = card("Ada");
+click(a);
+recs[0].result([["kept", true]]);
+recs[0].error("no-speech");
+assert.equal(a.heard.className, "tnote tspeech");  // not said as a failure
+endsAfter(recs[0], 8000);
+assert.equal(recs.length, 2);
+assert.equal(S.card(), a);
+recs[1].error("aborted"); endsAfter(recs[1], 5000);
+assert.equal(recs.length, 3);
+assert.equal(a.mic.className, "tmic listening");
+// The microphone refused: off, said, and the text heard so far pasted; no new recogniser.
+recs[2].error("not-allowed");
+assert.equal(a.mic.className, "tmic");
+assert.equal(recs[2].stopped, 1);
+recs[2].end();
+assert.equal(recs.length, 3);
+assert.equal(S.card(), null);
+assert.equal(a.heard.textContent, S.ERRORS["not-allowed"]);
+assert.match(a.heard.className, /\bbad\b/);
+assert.deepEqual(a.xt.pastes, ["kept"]);
+""")
+
+    def test_a_recogniser_that_keeps_ending_at_once_turns_it_off(self) -> None:
+        node(r"""
+assert.ok(S.QUICK_LIMIT >= 2 && S.QUICK_MS > 0);
+const a = card("Ada");
+click(a);
+recs[0].result([["before", true]]);
+endsAfter(recs[0], 10);  // something was heard: not counted
+// Ends at once with nothing heard, one fewer than the limit, then one that lasts: the count starts again.
+for (let i = 1; i < S.QUICK_LIMIT; i++) endsAfter(last(), 10);
+endsAfter(last(), S.QUICK_MS + 1);
+assert.equal(S.card(), a);
+const n = recs.length;
+for (let i = 1; i < S.QUICK_LIMIT; i++) endsAfter(last(), 10);
+assert.equal(S.card(), a);
+endsAfter(last(), 10);  // the limit: turned off, said, and what was heard pasted
+assert.equal(recs.length, n + S.QUICK_LIMIT - 1);
+assert.equal(S.card(), null);
+assert.equal(a.mic.className, "tmic");
+assert.match(a.heard.textContent, /ended at once/);
+assert.match(a.heard.className, /\bbad\b/);
+assert.deepEqual(a.xt.pastes, ["before"]);
+// A new recogniser that cannot start turns it off as well, with the text heard so far.
+click(a);
+last().result([["heard", true]]);
+FakeRec.prototype.start = () => { throw new Error("busy"); };  // the browser refuses a new one
+endsAfter(last(), 8000);
+assert.equal(S.card(), null);
+assert.equal(a.mic.className, "tmic");
+assert.match(a.heard.textContent, /did not start.*busy/);
+assert.deepEqual(a.xt.pastes, ["before", "heard"]);
+""")
+
+    def test_a_second_card_turning_on_turns_the_first_off(self) -> None:
         node(r"""
 const a = card("Ada"), b = card("Zed");
-press(a);
+click(a);
 recs[0].result([["for ada", true]]);
-press(b);
+click(b);
 assert.equal(recs[0].stopped, 1, "the first card's recogniser is stopped");
+assert.equal(a.mic.className, "tmic");
+assert.equal(b.mic.className, "tmic listening");
 assert.equal(recs.length, 2);
 assert.equal(recs[1].started, 1);
 assert.equal(S.card(), b);
@@ -176,37 +328,28 @@ assert.equal(S.card(), b);
 recs[0].end();
 assert.deepEqual([a.xt.pastes, b.xt.pastes], [["for ada"], []]);
 assert.equal(S.card(), b);  // the first ending does not take the second's place
+assert.equal(recs.length, 2);  // nor does it listen again
 recs[1].result([["for zed", true]]);
-release(b); recs[1].end();
+click(b); recs[1].end();
 assert.deepEqual([a.xt.pastes, b.xt.pastes], [["for ada"], ["for zed"]]);
 """)
 
-    def test_closing_or_losing_the_focus_stops_the_recogniser(self) -> None:
+    def test_closing_the_card_drops_its_recogniser_and_pastes_nothing(self) -> None:
         node(r"""
-// A card that closes drops its recogniser at once: nothing is pasted, even a final text.
+// A card that closes drops its recogniser at once: nothing is pasted, even a final text, also one
+// of a recogniser already replaced.
 const a = card("Ada");
-press(a);
-recs[0].result([["too late", true]]);
+click(a);
+recs[0].result([["too", true]]);
+endsAfter(recs[0], 8000);
+recs[1].result([["late", true]]);
 speechCancel(a);
-assert.equal(recs[0].aborted, 1);
+assert.equal(recs[1].aborted, 1);
 assert.deepEqual(a.xt.pastes, []);
 assert.equal(S.card(), null);
 assert.equal(a.mic.className, "tmic");
-assert.equal(recs[0].onend, null);
-// The button losing the focus stops, and the text is pasted when the recogniser ends.
-const b = card("Zed");
-press(b);
-recs[1].result([["by blur", true]]);
-b.mic.on.blur();
-assert.equal(recs[1].stopped, 1);
-recs[1].end();
-assert.deepEqual(b.xt.pastes, ["by blur"]);
-// The page losing the focus (the window's blur) stops the card that listens.
-press(b);
-speechBlur();
-assert.equal(recs[2].stopped, 1);
-speechBlur();  // nothing listens any more than this one: a second call stops nothing again
-assert.equal(recs[2].stopped, 1);
+assert.equal(recs[1].onend, null);
+assert.equal(recs.length, 2);
 """)
 
     def test_closing_the_terminal_card_drops_its_recogniser(self) -> None:
@@ -214,7 +357,7 @@ assert.equal(recs[2].stopped, 1);
 const a = card("Ada");
 a.link = { state: "attached" }; a.xt.dispose = () => {}; a.host.replaceChildren = () => {};
 const xt = a.xt;
-press(a);
+click(a);
 recs[0].result([["unsaid", true]]);
 termDetach(a);  // the card's x
 assert.equal(recs[0].aborted, 1);
@@ -223,60 +366,30 @@ assert.equal(S.card(), null);
 assert.equal(a.speech, null);
 """)
 
-    def test_push_to_talk_by_the_pointer_and_the_keys(self) -> None:
-        node(r"""
-const a = card("Ada");
-const key = (k, repeat) => ({ key: k, repeat: !!repeat, prevented: 0, preventDefault() { this.prevented++; } });
-// Space held: one start, key repeats do not start again, the release stops.
-let ev = key(" ");
-a.mic.on.keydown(ev);
-a.mic.on.keydown(key(" ", true));
-a.mic.on.keydown(key(" ", true));
-assert.equal(recs.length, 1);
-assert.equal(recs[0].started, 1);
-assert.equal(ev.prevented, 1);  // the page does not scroll
-a.mic.on.keyup(key(" "));
-assert.equal(recs[0].stopped, 1);
-recs[0].end();
-// Enter works as Space does; another key does nothing.
-a.mic.on.keydown(key("Enter"));
-assert.equal(recs.length, 2);
-a.mic.on.keydown(key("x")); a.mic.on.keyup(key("x"));
-assert.equal(recs[1].stopped, 0);
-a.mic.on.keyup(key("Enter"));
-assert.equal(recs[1].stopped, 1);
-recs[1].end();
-// The pointer: a press starts, a cancelled pointer stops.
-press(a);
-assert.equal(recs.length, 3);
-a.mic.on.pointercancel({});
-assert.equal(recs[2].stopped, 1);
-""")
-
     def test_a_recogniser_that_never_ends_is_cut_off(self) -> None:
         node(r"""
 const a = card("Ada");
-press(a);
+click(a);
 recs[0].result([["stuck", true]]);
-release(a);
+click(a);
 assert.equal(timers.length, 1);
 assert.equal(timers[0].ms, 3000);
 timers[0].f();  // the browser never sent `end`
 assert.equal(recs[0].aborted, 1);
 assert.deepEqual(a.xt.pastes, ["stuck"]);
 assert.equal(S.card(), null);
-press(a);  // the button works again
+click(a);  // the button works again
 assert.equal(recs.length, 2);
 """)
 
     def test_every_error_says_what_it_means(self) -> None:
         node(r"""
-const codes = ["not-allowed", "no-speech", "network", "audio-capture", "service-not-allowed"];
+const codes = ["not-allowed", "network", "audio-capture", "service-not-allowed", "language-not-supported"];
 const said = new Set();
 for (const code of codes) {
   const a = card("Ada");
-  press(a);
-  const r = recs[recs.length - 1];
+  click(a);
+  const r = last();
   r.error(code);
   assert.ok(a.heard.textContent.length > 10, code);
   assert.match(a.heard.className, /\bbad\b/);
@@ -288,14 +401,15 @@ for (const code of codes) {
   assert.equal(S.card(), null);
 }
 assert.equal(said.size, codes.length, "each code has a message of its own");
-// A code the page does not know is still shown, with the code.
+// A code the page does not know is still shown, with the code, and turns it off.
 const b = card("Zed");
-press(b); recs[recs.length - 1].error("bad-grammar");
+click(b); last().error("bad-grammar");
 assert.match(b.heard.textContent, /bad-grammar/);
+assert.equal(b.mic.className, "tmic");
 // A recogniser that cannot start says so.
 window.SpeechRecognition = class extends FakeRec { start() { throw new Error("already started"); } };
 const c = card("Eve");
-press(c);
+click(c);
 assert.match(c.heard.textContent, /did not start.*already started/);
 assert.equal(S.card(), null);
 assert.equal(c.mic.className, "tmic");
@@ -304,7 +418,7 @@ assert.equal(c.mic.className, "tmic");
     def test_text_heard_before_an_error_is_still_pasted(self) -> None:
         node(r"""
 const a = card("Ada");
-press(a);
+click(a);
 recs[0].result([["half", true]]);
 recs[0].error("network");
 recs[0].end();
@@ -333,23 +447,24 @@ assert.equal(plain.mic.disabled, true);
 assert.match(plain.mic.title, /https or localhost/);
 titles.push(plain.mic.title);
 assert.notEqual(titles[0], titles[1]);
-// Pressing a disabled button (a key reaches it) starts nothing and says why.
-press(plain);
+// Clicking a disabled button (a key reaches it) starts nothing and says why.
+click(plain);
 assert.equal(recs.length, 0);
 assert.equal(plain.heard.textContent, titles[1]);
 assert.match(plain.heard.className, /\bbad\b/);
+assert.equal(plain.mic.className, "tmic");
 """)
 
     def test_speech_lang_setting_reaches_the_recogniser_through_apply_settings(self) -> None:
         node(r"""
 S.applySettings({ theme: "dark", palette: "default", speech_lang: "fr-CA", layout: {} });
 const a = card("Ada");
-press(a);
+click(a);
 assert.equal(recs[0].lang, "fr-CA");
-release(a); recs[0].end();
+click(a); recs[0].end();
 // Unset again: the browser's language.
 S.applySettings({ theme: "dark", palette: "default", speech_lang: null, layout: {} });
-press(a);
+click(a);
 assert.equal(recs[1].lang, undefined);
 """)
 

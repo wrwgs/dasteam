@@ -795,8 +795,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
-.tbtns button.tmic { user-select: none; -webkit-user-select: none; touch-action: none; }
-.tbtns button.tmic.listening { border-color: var(--red); color: var(--red); }
+.tbtns button.tmic { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
 .tbtns button.armed { border-color: var(--red); color: var(--red); }
 .tbtns button:disabled, .tmember .tstart:disabled { opacity: .5; cursor: default; }
 .tbtns label { font-size: 12px; color: var(--muted); }
@@ -2682,20 +2682,24 @@ function memberState(s, name, topic) {
 }
 // A note from a member's controls, in its terminal card and under its roster entry.
 function termNote(c, text, bad) { for (const n of [c.note, c.rowNote]) { n.textContent = text || ""; n.className = "tnote" + (bad ? " bad" : ""); } }
-// Speech input (docs/dashboard.md): a card's microphone button is push-to-talk with the browser's own
-// SpeechRecognition. The words heard show in the card's line (`c.heard`) and go nowhere else; on
-// release the final text is pasted into that card's terminal, without a newline. One card listens at
-// a time (`speechCard`); `speechLang` is `[web] speech_lang`, null: the browser's language.
+// Speech input (docs/dashboard.md): a card's microphone button is a toggle on the browser's own
+// SpeechRecognition: a click turns it on and it stays on, red, until the next click turns it off. The
+// words heard show in the card's line (`c.heard`) and go nowhere else; turned off, the final text is
+// pasted into that card's terminal, without a newline. While it is on, a recogniser that ends by itself
+// (silence, the browser's time limit) is replaced by a new one and the text heard so far is kept. One
+// card listens at a time (`speechCard`); `speechLang` is `[web] speech_lang`, null: the browser's language.
 let speechLang = null, speechCard = null;
 const SPEECH_ERRORS = {
   "not-allowed": "the microphone is blocked: allow it for this page in the browser's site settings",
-  "no-speech": "nothing was heard",
   "network": "the browser's speech service could not be reached (network)",
   "audio-capture": "no microphone was found",
   "service-not-allowed": "the browser does not allow its speech service for this page",
   "language-not-supported": "this language is not supported; check [web] speech_lang",
 };
+const SPEECH_RESTART = new Set(["no-speech", "aborted"]);  // errors that end a recogniser, not the listening
 const SPEECH_STOP_MS = 3000;  // how long a stopped recogniser may take to end before it is cut off
+const SPEECH_QUICK_MS = 1000;  // a recogniser that ends this soon after its start, with nothing heard, ended at once
+const SPEECH_QUICK_LIMIT = 3;  // recognisers in a row that end at once: the browser refuses, so the button turns off
 // The recogniser this browser offers and, when it offers none, why the button is disabled.
 function speechSupport() {
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -2704,64 +2708,101 @@ function speechSupport() {
   return { Rec, why: "" };
 }
 function speechSay(c, text, bad) { c.heard.textContent = text || ""; c.heard.className = "tnote tspeech" + (bad ? " bad" : ""); }
-// The card's button: hold it (the pointer, or Space or Enter) to listen, release it to paste.
+// The button as on (red, listening) or off.
+function speechShow(b, on) {
+  b.className = on ? "tmic listening" : "tmic";
+  b.title = on ? "click to turn off: the text heard is pasted into the terminal (no Enter)"
+                   : "click to turn on and speak; click again to turn off and paste the text into the terminal (no Enter)";
+}
+// The card's button: a click (the pointer, or Space or Enter on the focused button) turns it on or off.
 function speechMic(c) {
   const { why } = speechSupport();
-  const b = el("button", { type: "button", class: "tmic", text: "Mic",
-    title: why || "hold to speak, release to paste the text into the terminal (no Enter)",
-    onpointerdown: ev => { ev.preventDefault(); if (b.setPointerCapture) try { b.setPointerCapture(ev.pointerId); } catch (e) {} speechStart(c); },
-    onpointerup: () => speechStop(c), onpointercancel: () => speechStop(c),
-    onkeydown: ev => { if (ev.key === " " || ev.key === "Enter") { ev.preventDefault(); speechStart(c); } },
-    onkeyup: ev => { if (ev.key === " " || ev.key === "Enter") speechStop(c); },
-    onblur: () => speechStop(c), oncontextmenu: ev => ev.preventDefault() });
-  if (why) b.disabled = true;
+  const b = el("button", { type: "button", class: "tmic", text: "Mic", onclick: () => speechToggle(c) });
+  speechShow(b, false);
+  if (why) { b.title = why; b.disabled = true; }
   return b;
 }
+function speechToggle(c) {
+  const s = c.speech;
+  if (!s) speechStart(c);
+  else if (!s.stopping) speechStop(c);  // a click while the recogniser is ending does nothing
+}
+// The text heard so far: the final text of each recogniser of this listening, in order, then `more`.
+function speechText(s, more) { return [...s.parts, s.cur, more || ""].map(t => t.trim()).filter(t => t).join(" "); }
 function speechStart(c) {
-  if (c.speech) return;  // listening (a key repeat) or still ending
+  if (c.speech) return;  // listening or still ending
   const { Rec, why } = speechSupport();
   if (!Rec) { speechSay(c, why, true); return; }
   if (!c.xt) { speechSay(c, "the terminal is not attached", true); return; }
   if (speechCard && speechCard !== c) speechStop(speechCard);
-  const rec = new Rec(), s = { rec, final: "", failed: false, stopping: false, cancelled: false, timer: null };
+  const s = { rec: null, parts: [], cur: "", quick: 0, failed: false, stopping: false, cancelled: false, timer: null };
+  c.speech = s; speechCard = c;
+  speechSay(c, "");
+  if (speechListen(c, s, Rec)) speechShow(c.mic, true);
+}
+// A new recogniser for the listening `s`; false when it did not start (the listening has then ended).
+function speechListen(c, s, Rec) {
+  const rec = new Rec(), began = performance.now();
+  let heard = false;
+  s.rec = rec; s.cur = "";
   rec.interimResults = true; rec.continuous = true;
   if (speechLang) rec.lang = speechLang;
   rec.onresult = ev => {
+    if (c.speech !== s || s.rec !== rec) return;
     let fin = "", interim = "";
     for (let i = 0; i < ev.results.length; i++) {
       const r = ev.results[i];
       if (r.isFinal) fin += r[0].transcript; else interim += r[0].transcript;
     }
-    s.final = fin;
-    speechSay(c, (fin + interim).trim());
+    heard = true; s.cur = fin;
+    speechSay(c, speechText(s, interim));
   };
-  rec.onerror = ev => { s.failed = true; speechSay(c, SPEECH_ERRORS[ev.error] || `speech recognition failed (${ev.error})`, true); };
-  rec.onend = () => speechEnd(c, s);
-  c.speech = s; speechCard = c;
-  speechSay(c, "");
+  rec.onerror = ev => {
+    if (c.speech !== s || s.rec !== rec || SPEECH_RESTART.has(ev.error)) return;
+    s.failed = true;
+    speechSay(c, SPEECH_ERRORS[ev.error] || `speech recognition failed (${ev.error})`, true);
+    speechStop(c);
+  };
+  rec.onend = () => {
+    if (c.speech !== s || s.rec !== rec) return;
+    if (s.stopping) { speechEnd(c, s); return; }
+    // It ended by itself while on: keep its text and listen on with a new one.
+    s.parts.push(s.cur); s.cur = "";
+    s.quick = !heard && performance.now() - began < SPEECH_QUICK_MS ? s.quick + 1 : 0;
+    if (s.quick >= SPEECH_QUICK_LIMIT) {
+      s.failed = true;
+      speechSay(c, `speech recognition ended at once ${SPEECH_QUICK_LIMIT} times in a row: turned off`, true);
+      speechEnd(c, s);
+      return;
+    }
+    speechListen(c, s, Rec);
+  };
   try { rec.start(); } catch (e) {
+    s.failed = true;
     speechSay(c, `speech recognition did not start (${e.message || e})`, true);
-    c.speech = null; speechCard = null;
-    return;
+    speechEnd(c, s);
+    return false;
   }
-  c.mic.className = "tmic listening";
+  return true;
 }
-// The button is released (or the card or the page lost the focus): the recogniser finishes what it heard.
+// The button turns it off (or another card turns on, or a recogniser failed): the recogniser finishes
+// what it heard, and its end pastes the text.
 function speechStop(c) {
   const s = c.speech;
   if (!s || s.stopping) return;
   s.stopping = true;
+  speechShow(c.mic, false);
   try { s.rec.stop(); } catch (e) {}
   s.timer = setTimeout(() => { try { s.rec.abort(); } catch (e) {} speechEnd(c, s); }, SPEECH_STOP_MS);
 }
-// The recogniser ended: the final text, if any, is pasted into the card's terminal.
+// The listening ended: the final text, if any, is pasted into the card's terminal.
 function speechEnd(c, s) {
   if (c.speech !== s) return;
   clearTimeout(s.timer);
   c.speech = null;
   if (speechCard === c) speechCard = null;
-  c.mic.className = "tmic";
-  const text = s.final.trim();
+  speechShow(c.mic, false);
+  const text = speechText(s);
   if (text && c.xt && !s.cancelled) c.xt.paste(text);
   if (!s.failed) speechSay(c, text || s.cancelled ? "" : "nothing was recognised", !text && !s.cancelled);
 }
@@ -2775,8 +2816,6 @@ function speechCancel(c) {
   speechEnd(c, s);
   speechSay(c, "");
 }
-function speechBlur() { if (speechCard) speechStop(speechCard); }
-window.addEventListener("blur", speechBlur);
 async function termPost(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
                                 body: JSON.stringify(body) });
