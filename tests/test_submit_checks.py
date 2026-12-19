@@ -78,6 +78,17 @@ outputs = []
 nodes = ["check"]
 """
 
+NO_BUILD_ANCESTRY_ANY_KIND_RULE = """
+project = "p"
+queue = "default"
+
+[[submit.rule]]
+match = '(^| )lake env lean( |$)'
+no_build_ancestry_any_kind = true
+action = "refuse"
+message = "lean reads build outputs: name its producer in the same job"
+"""
+
 
 class _CliCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -223,6 +234,48 @@ class TestNoBuildAncestryRule(_CliCase):
         rc, _, err = self.submit_manifest(self.build(), self.check([]))
         self.assertEqual(rc, 64)
         self.assertIn("shard check: the check needs its producer in the same job", err)
+
+
+class TestNoBuildAncestryAnyKindRule(_CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.ws / "queue.toml").write_text(NO_BUILD_ANCESTRY_ANY_KIND_RULE)
+
+    def submit_manifest(self, *shards: dict) -> tuple[int, str, str]:
+        mf = self.ws / "no-build-ancestor.json"
+        mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": list(shards)}))
+        return self.q("submit", "--who", "Hector", "--manifest", str(mf))
+
+    def producer(self) -> dict:
+        return {"id": "produce", "kind": "build", "cmd": ["build"], "outputs": ["out"]}
+
+    def lean(self, after: list[str]) -> dict:
+        return {"id": "lean", "kind": "build", "cmd": ["lake", "env", "lean", "X"],
+                "after": after, "outputs": ["out"]}
+
+    def test_bare_build_kind_lean_is_refused(self) -> None:
+        rc, _, err = self.q("submit", "--who", "Hector", "--no-notify", "--cwd", str(self.ws),
+                            "--", "lake", "env", "lean", "X")
+        self.assertEqual(rc, 64)
+        self.assertIn("shard main: lean reads build outputs: name its producer in the same job", err)
+
+    def test_direct_build_ancestor_exempts_lean(self) -> None:
+        rc, _, err = self.submit_manifest(self.producer(), self.lean(["produce"]))
+        self.assertEqual(rc, 0, err)
+
+    def test_transitive_build_ancestor_exempts_lean(self) -> None:
+        prepare = {"id": "prepare", "kind": "task", "cmd": ["prepare"],
+                   "after": ["produce"], "outputs": []}
+        rc, _, err = self.submit_manifest(self.producer(), prepare, self.lean(["prepare"]))
+        self.assertEqual(rc, 0, err)
+
+    def test_condition_must_be_a_boolean(self) -> None:
+        path = self.ws / "bad-ancestor.toml"
+        path.write_text("[[submit.rule]]\nmatch = 'x'\naction = 'refuse'\nmessage = 'm'\n"
+                        "no_build_ancestry_any_kind = 'yes'\n")
+        with self.assertRaises(UsageError) as cm:
+            QueueGraph.load(path)
+        self.assertIn("'no_build_ancestry_any_kind' must be a boolean", str(cm.exception))
 
 
 class TestHighPriorityApproval(_CliCase):
