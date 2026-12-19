@@ -21,10 +21,10 @@ from typing import Any, Callable
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend, UnitStats
+from dasteam.platform.containment import UnitStats
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import dispatcher as dispatcher_mod
-from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
 from dasteam.queue.predictor import default_estimate, weights_path
@@ -33,6 +33,7 @@ from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
+from cluster import Cluster
 
 QUEUE = "default"
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
@@ -133,10 +134,12 @@ class Harness:
         self.workers: dict[str, FakeWorker] = {}
         self.plans: list[dict[str, Any]] = []
         self.err = io.StringIO()
-        self.disp = self.new_dispatcher()
+        self.c = Cluster(self.store, self.cfg, root, queue_name=QUEUE, lock=False)
+        self.c.load[self.c.coordinator] = metrics()
 
-    def new_dispatcher(self) -> Dispatcher:
-        return Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
 
     def submit(self, job_id: str, shards: list[dict], *, prio: str = "medium", who: str = "alice") -> None:
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
@@ -157,17 +160,8 @@ class Harness:
         return spy
 
     def local_settled(self) -> bool:
-        """Every local running shard has ended (its receipt is written)."""
-        for job_id in self.JOBS:
-            job = self.store.get_job(job_id)
-            if job is None:
-                continue
-            for sh in job["shards"]:
-                if sh["state"] != "running" or str(sh.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX):
-                    continue
-                if not self.disp._attempt_paths(job_id, sh["shard_id"], int(sh["attempts"]))[2].is_file():
-                    return False
-        return True
+        """Every shard running on the dispatcher's host has ended (its receipt is written)."""
+        return all(self.c.settled(j) for j in self.JOBS if self.store.get_job(j) is not None)
 
     def tick(self, *, workers: bool = True) -> dict:
         deadline = time.time() + 30.0
@@ -176,9 +170,8 @@ class Harness:
                 raise AssertionError("a local shard did not end")
             time.sleep(0.02)
         with mock.patch.object(dispatcher_mod, "plan", self._spy_plan(dispatcher_mod.plan)), \
-                mock.patch.object(self.disp.sampler, "sample", return_value=metrics()), \
                 contextlib.redirect_stderr(self.err):
-            summary = self.disp.tick()
+            summary = self.c.tick()
         if workers:
             for w in self.workers.values():
                 w.tick()
@@ -205,7 +198,7 @@ class Harness:
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
     def close(self) -> None:
-        self.disp._release_lock()
+        self.c.close()
         self.disp._predictor_switch.close()
         self.store.close()
 
@@ -287,8 +280,7 @@ class TestRestart(unittest.TestCase):
                         weights=True)
             h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, X_RECEIPT) if sid == "X0" else (10**6, None))
             try:
-                with contextlib.redirect_stderr(h.err):
-                    h.disp._acquire_lock()
+                h.c.take_lock(h.err)
                 h.workers["w1"].tick()
                 h.submit("j-x", [x_shard("X0"), x_shard("X1")])
                 h.tick()  # both start on w1
@@ -306,12 +298,9 @@ class TestRestart(unittest.TestCase):
                 x1 = h.plans[-1]["running"]["X1"]
                 self.assertEqual((x1.expected_s, x1.counted_cores, x1.typical_gib, x1.bound_gib),
                                  (60.0, 2.0, est["typical"], est["bound"]))
-                h.disp._release_lock()
 
                 # A restart: a second dispatcher on the same home reads the starts back.
-                h.disp = h.new_dispatcher()
-                with contextlib.redirect_stderr(h.err):
-                    h.disp._acquire_lock()
+                h.c.restart(h.err)
                 h.tick()
                 self.assertIn("queue default: est_restored 1/1", h.err.getvalue())
                 x1 = h.plans[-1]["running"]["X1"]

@@ -10,10 +10,7 @@ dropped: its running shards run again elsewhere, and the builds they need are ru
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-import io
-import json
 import os
 import sys
 import tempfile
@@ -24,7 +21,6 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
@@ -42,6 +38,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
+from cluster import Cluster
 
 QUEUE = "default"
 PASS = [sys.executable, "-c", "pass"]
@@ -158,12 +155,16 @@ class _Case(unittest.TestCase):
         self.cfg.queues[QUEUE] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
                                              cpu_limit_cores=self.local_cores)
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.c = Cluster(self.store, self.cfg, self.root, queue_name=QUEUE)
         self.worker = FakeTreeWorker(self.store, "mac2", cpu_budget=self.mac2_cores)
         self.worker.tick()  # online, with host trees
 
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
+
     def tearDown(self) -> None:
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         self.tmp.cleanup()
 
@@ -178,35 +179,27 @@ class _Case(unittest.TestCase):
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
                               label=job_id, manifest=with_commit(manifest, self.ws))
 
-    def local_settled(self, job_id: str) -> bool:
-        job = self.store.get_job(job_id)
-        return all(self.disp._attempt_paths(job_id, s["shard_id"], int(s["attempts"]))[2].is_file()
-                   for s in job["shards"]
-                   if s["state"] == "running" and not str(s.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX))
-
     def ticks(self, job_id: str, n: int = 40, *, worker: bool = True) -> dict:
         """Rounds of a dispatcher tick then a worker tick, each after the local shards have ended,
         until the job ends (at most `n`)."""
         for _ in range(n):
-            deadline = time.time() + 30.0
-            while not self.local_settled(job_id):
-                self.assertLess(time.time(), deadline, "a local shard did not end")
-                time.sleep(0.02)
-            sample = _metrics(self.headroom_gib, self.local_busy_pct)
-            with mock.patch.object(self.disp.sampler, "sample", return_value=sample):
-                self.disp.tick()
+            self.c.settle(job_id)
+            self.tick()
             if worker:
                 self.worker.tick()
             if self.store.get_job(job_id)["state"] in ("done", "failed", "cancelled"):
                 break
         return self.store.get_job(job_id)
 
+    def tick(self) -> None:
+        """A dispatcher tick, the dispatcher's host at `headroom_gib` and `local_busy_pct`."""
+        self.c.load[self.c.coordinator] = _metrics(self.headroom_gib, self.local_busy_pct)
+        self.c.tick()
+
     def rounds(self, n: int = 1, *, worker: bool = True) -> None:
         """`n` rounds of a dispatcher tick then a worker tick, not waiting for local shards."""
         for _ in range(n):
-            with mock.patch.object(self.disp.sampler, "sample",
-                                   return_value=_metrics(self.headroom_gib, self.local_busy_pct)):
-                self.disp.tick()
+            self.tick()
             if worker:
                 self.worker.tick()
 
@@ -224,7 +217,7 @@ class _Case(unittest.TestCase):
         return {s["shard_id"]: s for s in job["shards"]}
 
     def events(self, ev: str) -> list[dict]:
-        return [e for e in (json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()) if e["ev"] == ev]
+        return self.c.events(ev)
 
     def placed(self, job_id: str, sid: str) -> dict:
         """The plan's placement of `sid` as its start event records it."""
@@ -568,11 +561,7 @@ class TestFastHostFreesSoon(_Blocked):
         self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 100}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
-        runners = list(self.disp._runner_procs)  # L's runner: waited for below
-        self.disp._release_lock()
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.disp._acquire_lock()  # reads the starts back from the log
+        self.c.restart()  # reads the starts back from the log
         self.rounds(3)
         self.assertEqual(self.disp._est_found, 1)
         self.unbound_waiting("j", "X")
@@ -580,8 +569,6 @@ class TestFastHostFreesSoon(_Blocked):
         self.release()
         self.until(lambda: self.store.get_job("j")["state"] == "done")
         self.assertEqual((self.placed("j", "X")["host"], self.worker.started), (self.cfg.queue_local_name, []))
-        for p in runners:
-            p.wait(timeout=30.0)
 
 
 class TestLostWorker(_Case):
@@ -643,9 +630,7 @@ class _Split(_Case):
 
     def tearDown(self) -> None:
         self.flag.touch()
-        deadline = time.time() + 30.0
-        while not self.local_settled("j") and time.time() < deadline:
-            time.sleep(0.02)
+        self.c.settle("j")
         super().tearDown()
 
     def started_on_mac2(self) -> list[str]:
@@ -691,18 +676,12 @@ class TestBuildsPerHost(_Split):
         self.worker.script = {"B@mac2": [(4, {})]}
         self.until(lambda: "B@mac2" in self.worker.started)
         self.assertEqual(self.store.get_job("j")["build_hosts"][-1]["state"], "running")
-        runners = list(self.disp._runner_procs)
-        self.disp._release_lock()
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.disp._acquire_lock()
+        self.c.restart()
         job = self.finish()
         self.assertEqual(job["state"], "done")
         self.assertTrue(self.started_on_mac2())
         self.assertEqual(self.worker.started.count("B@mac2"), 1)
         self.assertEqual(len(self.events("host_build")), 1)
-        for p in runners:
-            p.wait(timeout=30.0)
 
 
 class TestLostWorkerWithARunningBuild(_Split):

@@ -18,6 +18,7 @@ from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import _add_delivered
 from dasteam.tui.top import _delivered_text
+from cluster import Cluster
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -171,18 +172,10 @@ class TestDispatcherDelivers(unittest.TestCase):
                                            wall_s=wall, exit_code=0)
         store.submit_job(job_id="job-d", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="deliver", manifest=m)
-        disp = Dispatcher(store, cfg, queue_name="testq")
-        disp._acquire_lock()
-        try:
-            for _ in range(60):
-                disp.tick()
-                if store.get_job("job-d")["state"] == "done":
-                    break
-                time.sleep(0.2)
-            disp.tick()
-        finally:
-            disp._release_lock()
-        return disp, store, spec
+        with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+            c.run("job-d")
+            c.tick()
+        return c.disp, store, spec
 
     def test_a_rated_run_delivers_its_standard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

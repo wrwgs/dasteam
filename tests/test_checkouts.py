@@ -28,6 +28,7 @@ from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 
+from cluster import Cluster
 from test_git_source import _Case, _git, _repo, _transfer_counts, coordinator, over_ssh
 
 
@@ -435,36 +436,31 @@ class _CheckoutJobCase(_Case):
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root))
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
+        self.c.load[self.c.coordinator] = _metrics()
         self.trees = self.tmp / "trees"
         self.worker: QueueWorker | None = None
 
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
+
     def make_worker(self, remote: str | None) -> QueueWorker:
         """Worker m2, on a machine whose config names the git server `remote` (None: none)."""
-        self.worker = QueueWorker(
-            self.store, dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)), name="m2",
-            queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"),
-        )
+        self.worker = self.c.add_worker(
+            "m2", cfg=dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)),
+            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"))
+        self.c.load["m2"] = _metrics()
         return self.worker
 
     def run_one(self, job_id: str) -> dict:
         """Register the worker, then submit and run one job."""
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            self.disp.tick()
-            self.worker.tick()  # registered: the dispatcher's next command names its git URL
-            self.submit(job_id)
-            return self.run_job(job_id)
+        self.c.tick()  # registered: the dispatcher's next command names its git URL
+        self.submit(job_id)
+        return self.run_job(job_id)
 
     def tearDown(self) -> None:
-        if self.worker is not None and self.worker._trash_thread is not None:
-            self.worker._trash_thread.join(30.0)
-        if self.worker is not None:
-            self.worker._release_lock()
-        if self.disp._source_sweep_thread is not None:
-            self.disp._source_sweep_thread.join(60.0)
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         super().tearDown()
 
@@ -493,12 +489,10 @@ class _CheckoutJobCase(_Case):
     def run_job(self, job_id: str) -> dict:
         deadline = time.time() + 30.0
         while time.time() < deadline:
-            self.disp.tick()
-            self.worker.tick()
+            self.c.tick()
             job = self.store.get_job(job_id)
             if job["state"] in ("done", "failed", "cancelled"):
-                self.disp.tick()
-                self.worker.tick()  # the job ended: the worker releases its checkout
+                self.c.tick()  # the job ended: the worker releases its checkout
                 return job
             time.sleep(0.05)
         self.fail(f"timed out: {json.dumps(self.store.get_job(job_id)['shards'])}")

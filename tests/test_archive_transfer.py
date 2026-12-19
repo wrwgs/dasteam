@@ -22,10 +22,11 @@ from dasteam.queue import archive
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import LOCAL_HOST, TERMINAL_SHARD_STATES
-from dasteam.queue.worker import WORKER_STALE_S, QueueWorker, worker_state_key
+from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
 
+from cluster import Cluster
 from test_archive import zstd_on_path
 from test_git_source import submit_commit, worker_config
 from test_host_trees import TempDirCase, _metrics
@@ -74,18 +75,19 @@ class TestArchiveTransfer(TempDirCase):
                                 remote_dir=str(self.remote), archive_transfer=True)
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        self.worker = QueueWorker(
-            self.store, worker_config(self.cfg, self.git_root), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, remote_dir=str(self.remote)),
-            containment=PosixPgidBackend(), work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts",
-            mirror_root=str(self.tmp / "mirror"),
-        )
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
+        self.worker = self.c.add_worker(
+            "mac2", cfg=worker_config(self.cfg, self.git_root),
+            qcfg=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, remote_dir=str(self.remote)),
+            work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts", mirror_root=str(self.tmp / "mirror"))
+        self.c.load = {self.c.coordinator: _metrics(), "mac2": _metrics()}
+
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
 
     def tearDown(self) -> None:
-        if self.worker._trash_thread is not None:
-            self.worker._trash_thread.join(30.0)
-        self.worker._release_lock()
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         self.zstd.__exit__(None, None, None)
         super().tearDown()
@@ -110,8 +112,7 @@ class TestArchiveTransfer(TempDirCase):
     def tick_until(self, cond, what: str, timeout: float = 60.0) -> dict:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            self.disp.tick()
-            self.worker.tick()
+            self.c.tick()
             job = self.store.get_job("j-at")
             if cond(job):
                 return job

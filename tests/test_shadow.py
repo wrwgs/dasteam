@@ -37,6 +37,7 @@ from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.store.db import LocalStore
+from cluster import Cluster
 
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
 D = (1.5, 3.0, 2.0, 40.0)  # a default's estimate: typical and high peak GiB, cores, expected s
@@ -155,17 +156,9 @@ class TestShadowLog(unittest.TestCase):
         store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="run", manifest=m)
         err = io.StringIO()
-        disp = self.disp = Dispatcher(store, cfg, queue_name="testq")
-        with contextlib.redirect_stderr(err):
-            disp._acquire_lock()
-            try:
-                for _ in range(100):
-                    disp.tick()
-                    if store.get_job("job-shadow")["state"] == "done":
-                        break
-                    time.sleep(0.2)
-            finally:
-                disp._release_lock()
+        with contextlib.redirect_stderr(err), Cluster(store, cfg, Path(td), queue_name="testq") as c:
+            self.disp = c.disp
+            c.run("job-shadow")
         path = cfg.logs_dir / "queue-testq-shadow.jsonl"
         lines = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         return cfg.home, lines, m, err.getvalue()

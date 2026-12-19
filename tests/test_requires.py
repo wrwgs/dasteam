@@ -62,9 +62,8 @@ class _CapCase(_Case):
 
     def setUp(self) -> None:
         super().setUp()
-        self.disp._release_lock()
         self.cfg.capabilities = {"torch": "exit 0" if self.local_has_torch else "exit 1"}
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.c.restart()  # with the probes
         self.disp._local_capabilities()
         self.assertIsNotNone(self.disp._prober.wait(30.0))  # the dispatcher host's probes have run
         self.worker = FakeCapWorker(self.store, "mac2", cpu_budget=self.mac2_cores,

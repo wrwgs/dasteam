@@ -40,6 +40,7 @@ from dasteam.queue.scheduler import (
 )
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
+from cluster import Cluster
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -905,16 +906,9 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             store = LocalStore(cfg)
             store.submit_job(job_id="build-telemetry", queue_name="testq", who="Alice", team="default",
                              prio="medium", label="build telemetry", manifest=manifest)
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp._acquire_lock()
-            try:
-                for _ in range(60):
-                    disp.tick()
-                    if store.get_job("build-telemetry")["state"] == "done":
-                        break
-                    time.sleep(0.2)
-            finally:
-                disp._release_lock()
+            with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                c.run("build-telemetry")
+            disp = c.disp
             self.assertEqual(store.get_job("build-telemetry")["state"], "done")
             events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
             [end] = [event for event in events if event["ev"] == "end"]
@@ -952,18 +946,9 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             store = LocalStore(cfg)
             store.submit_job(job_id="job-mean", queue_name="testq", who="Alice", team="default", prio="medium",
                              label="mean", manifest=m)
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(60):
-                    disp.tick()
-                    if store.get_job("job-mean")["state"] == "done":
-                        break
-                    time.sleep(0.2)
-            finally:
-                disp._release_lock()
+            with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                c.run("job-mean")
+            disp = c.disp
             [row] = store.load_shard_history(queue_name="testq")
             self.assertEqual(row["work_done"], 0)  # runner receipt reached local dispatcher history
             self.assertIsNotNone(row["mean_gib"])
@@ -1039,18 +1024,9 @@ class TestRunSeriesLog(unittest.TestCase):
             store = LocalStore(cfg)
             store.submit_job(job_id="job-series", queue_name="testq", who="Alice", team="default", prio="medium",
                              label="run", manifest=m)
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(60):
-                    disp.tick()
-                    if store.get_job("job-series")["state"] == "done":
-                        break
-                    time.sleep(0.2)
-            finally:
-                disp._release_lock()
+            with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                c.run("job-series")
+            disp = c.disp
             self.assertEqual(disp.series_log.path.name, "queue-testq-series.jsonl")
             [run] = [json.loads(ln) for ln in disp.series_log.path.read_text().splitlines()]
             self.assertEqual(
@@ -1630,20 +1606,9 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 manifest=m_to,
             )
 
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(40):
-                    disp.tick()
-                    j1 = store.get_job("job-dag-1")
-                    j2 = store.get_job("job-to-1")
-                    if j1["state"] == "done" and j2["state"] == "failed":
-                        break
-                    time.sleep(0.25)
-            finally:
-                disp._release_lock()
+            with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                c.run(["job-dag-1", "job-to-1"])
+            disp = c.disp
 
             j1 = store.get_job("job-dag-1")
             j2 = store.get_job("job-to-1")

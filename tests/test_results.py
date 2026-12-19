@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import MachineConfig, QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli, results, source
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
@@ -40,6 +39,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
+from cluster import Cluster
 from test_git_source import _Case, _git, _repo, coordinator, over_ssh
 
 BINARY = bytes(range(256)) * 4 + b"\0\r\n\xff"
@@ -497,20 +497,24 @@ class _ResultsCase(_Case):
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root),
                                                  submit_untracked_max_mib=1.0)
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
+        self.c.load[self.c.coordinator] = _metrics(16.0, 40.0)
         worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
-        self.workers = {name: QueueWorker(
-            self.store, worker_cfg, name=name, queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / f"home-{name}", checkouts_dir=self.tmp / f"checkouts-{name}",
-            mirror_root=str(self.tmp / f"mirror-{name}")) for name in ("m2", "m3")}
-        self.metrics = {"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)}
+        for name in ("m2", "m3"):
+            self.c.add_worker(name, cfg=worker_cfg, work_home=self.tmp / f"home-{name}",
+                              checkouts_dir=self.tmp / f"checkouts-{name}", mirror_root=str(self.tmp / f"mirror-{name}"))
+        self.c.load.update({"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)})
+
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
+
+    @property
+    def workers(self) -> dict[str, QueueWorker]:
+        return self.c.workers
 
     def tearDown(self) -> None:
-        for w in self.workers.values():
-            if w._trash_thread is not None:
-                w._trash_thread.join(30.0)
-            w._release_lock()
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         super().tearDown()
 
@@ -538,11 +542,7 @@ class _ResultsCase(_Case):
         return manifest
 
     def tick(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics(16.0, 40.0)):
-            self.disp.tick()
-        for name, w in self.workers.items():
-            with mock.patch.object(w.sampler, "sample", return_value=self.metrics[name]):
-                w.tick()
+        self.c.tick()
 
     def run_job(self, job_id: str, *, before: callable | None = None) -> dict:
         """Tick until the job ends; `before(job)` runs once, before every tick."""
@@ -569,7 +569,7 @@ class _ResultsCase(_Case):
         return Path(self.row(job, sid)["log_path"]).read_text()
 
     def events(self, ev: str) -> list[dict]:
-        return [e for e in map(json.loads, self.disp.events.path.read_text().splitlines()) if e.get("ev") == ev]
+        return self.c.events(ev)
 
 
 class TestResultsEndToEnd(_ResultsCase):

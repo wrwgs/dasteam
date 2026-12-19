@@ -9,7 +9,6 @@ import io
 import json
 import os
 import tempfile
-import time
 import unittest
 import uuid
 from pathlib import Path
@@ -23,6 +22,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError, now_ts
+from cluster import Cluster
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -427,17 +427,9 @@ class TestSubmitHints(_CliCase):
         self.assertNotIn("unprofiled", self.store.get_job(profiled)["manifest"]["shards"][0])
 
         # Each shard's start event says whether it was marked.
-        disp = Dispatcher(self.store, self.cfg, queue_name="default")
-        disp._acquire_lock()
-        try:
-            for _ in range(40):
-                disp.tick()
-                if not self.store.list_jobs(queue_name="default", active_only=True):
-                    break
-                time.sleep(0.25)
-        finally:
-            disp._release_lock()
-        events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+        with Cluster(self.store, self.cfg, self.ws.parent) as c:
+            c.run([j["id"] for j in self.store.list_jobs(queue_name="default", active_only=True)])
+        events = [json.loads(ln) for ln in c.disp.events.path.read_text().splitlines()]
         marks = {e["job"]: e["unprofiled"] for e in events if e["ev"] == "start"}
         self.assertEqual((marks[jid], marks[profiled]), (True, False))
 
