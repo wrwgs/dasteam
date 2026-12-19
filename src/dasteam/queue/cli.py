@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from ..util import (
     VALID_QUEUE_PRIOS,
     Conflict,
     NotFound,
+    UnknownMethod,
     UsageError,
     flatten_one_line,
     fmt_age,
@@ -36,7 +38,6 @@ from ..util import (
     wait_slice_s,
 )
 from . import blocked, cache_prune, capabilities, checks, results, source
-from .gittree import git
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -444,12 +445,24 @@ def _busy_words(busy: dict[str, Any]) -> str:
             f"(busy above {float(busy.get('busy_core_h') or 0.0):g}, room at {float(busy.get('room_core_h') or 0.0):g})")
 
 
+def _queue_project(store: Any, queue_name: str, project: str) -> str | None:
+    """Have the coordinator create `project`'s repository (`queue_project`): why it could not, or
+    None. A store daemon from before it is refused: the submit stops, as its job would carry no
+    commit."""
+    try:
+        return store.queue_project(queue_name=queue_name, project=project)
+    except UnknownMethod:
+        raise UsageError("the store daemon has no queue_project, which creates a job's repository on the "
+                         "coordinator: restart it on the current dasteam; nothing was submitted") from None
+
+
 def _submit_manifest(
     store: Any,
     args: argparse.Namespace,
     *,
     queue_name: str,
     qcfg: Any,
+    remote: str | None,
     manifest: dict[str, Any],
     label: str | None,
     hist: History,
@@ -506,8 +519,9 @@ def _submit_manifest(
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     snap = None
-    if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
-        snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
+    if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
+        snap, why = source.snapshot(manifest["workspace"], remote,
+                                    ensure_project=lambda p: _queue_project(store, queue_name, p),
                                     max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                     max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
         if snap is not None:
@@ -534,11 +548,10 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
-    if snap is not None:
-        try:
-            source.promote(qcfg.git_root, snap, jid)
-        except source.GitError as e:  # the incoming ref keeps the commit until the sweep
-            notes.append(f"the job's commit stays under {snap.incoming}: {e}")
+    if snap is not None:  # the coordinator names the job's commit (the incoming ref keeps it until the sweep)
+        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming)
+        if why is not None:
+            notes.append(f"the job's commit stays under {snap.incoming}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
@@ -649,18 +662,29 @@ def _gone(owner: str | None) -> bool:
     return False
 
 
-def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
-    """`queue apply`: each kept result of the job (or of `--shard`), applied to its workspace by
-    the same check as the dispatcher's apply (`results.apply_result`), on this host; the outcome
-    is recorded on the writer's row. `--diff` prints the patches instead. Exit 1 when a result
-    still clashes, expired or cannot be applied."""
+def _apply_results(store: Any, remote: str | None, args: argparse.Namespace) -> int:
+    """`queue apply`: each kept result of the job (or of `--shard`), fetched from the git server
+    this machine names (`remote`, its `[machine] remote`) and applied to its workspace by the same
+    check as the dispatcher's apply (`results.apply_result`), on this host; the outcome is
+    recorded on the writer's row. `--diff` prints the patches instead. Exit 1 when a result still
+    clashes, expired or cannot be applied."""
     job = store.get_job(job_id=args.job_id)
     if not job:
         raise UsageError(f"job {args.job_id!r} not found")
     src = job["manifest"].get("source")
-    if not isinstance(src, dict) or not qcfg.git_root:
+    if not isinstance(src, dict):
         raise UsageError(f"job {args.job_id} has no commit on a git server: it has no results")
-    bare = str(source.bare_path(qcfg.git_root, str(src["project"])))
+    if not remote:
+        raise UsageError(f"this machine names no git server ([machine] remote): the results of job {args.job_id} "
+                         "cannot be fetched here")
+    with tempfile.TemporaryDirectory(prefix="queue-apply-") as td:
+        bare = results.reader(str(src["root"]), td)
+        return _apply_fetched(store, job, src, bare, source.project_url(remote, str(src["project"])), args)
+
+
+def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: str, url: str,
+                   args: argparse.Namespace) -> int:
+    """`_apply_results` with each result fetched from `url` into the reader `bare` before use."""
     rows = [sh for sh in job["shards"] if not sh.get("instance_of") and isinstance(sh.get("result"), dict)
             and sh["result"].get("commit") and not sh["result"].get("home")]
     unknown = sorted(set(args.shard) - {sh["shard_id"] for sh in rows})
@@ -679,9 +703,10 @@ def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
     for sh in rows:
         sid, commit = sh["shard_id"], str(sh["result"]["commit"])
         try:
-            git("--git-dir", bare, "cat-file", "-e", f"{commit}^{{commit}}")
-        except source.GitError:
-            print(f"{sid}: the result {commit[:12]} expired on the git server", file=sys.stderr)
+            results.fetch(bare, url, commit)
+        except source.GitError as e:
+            print(f"{sid}: the result {commit[:12]} expired on the git server, or it cannot be reached: {e}",
+                  file=sys.stderr)
             rc = 1
             continue
         if args.diff:
@@ -1023,14 +1048,8 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
                      help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
                           "(default: the queue config's persistent_tree_limit, else 0)")
-    pwk.add_argument("--git-url", dest="git_url", metavar="URL",
-                     help="with --host-trees: the queue's git server as this host reaches it (a git URL or path "
-                          "whose <project>.git are the dispatcher's bare repositories); a job that names a commit "
-                          "then runs in a checkout of it instead of a host tree. Given, it wins over the URL the "
-                          "dispatcher sends (its [queues.<q>.workers.<name>] git_url, else its git_root); "
-                          "\"\": none")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
-                     help="with a git URL: ready checkouts kept from one job to the next "
+                     help="with --host-trees and the git server of this machine's [machine] remote: ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
@@ -1266,7 +1285,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 capabilities=_defined_capabilities(store, queue_name),
             )
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
@@ -1322,7 +1341,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
                         print(f"note: {w}", file=sys.stderr)
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
@@ -1434,7 +1453,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "apply":
-            return _apply_results(store, qcfg, args)
+            return _apply_results(store, config.machine.remote, args)
 
         if args.cmd == "unpin":
             print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
@@ -1488,7 +1507,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
                 persistent_trees=args.persistent_trees,
-                git_url=args.git_url,
                 checkout_limit=args.checkout_limit,
             )
             try:
@@ -1556,8 +1574,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 co = it.get("checkouts") or {}
                 cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                        f" from {co.get('url')}") if co.get("url") else ""
-                if isinstance(co.get("unusable"), dict):  # the dispatcher's git URL it did not adopt
-                    cos += f" checkouts: unusable {co['unusable'].get('url')}: {co['unusable'].get('reason')}"
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "

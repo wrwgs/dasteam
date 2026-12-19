@@ -24,7 +24,7 @@ from ..platform.containment import (
 )
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import archive, checkouts, gittree, mirror, results
+from . import archive, checkouts, gittree, mirror, results, source
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -353,7 +353,7 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     pool = None
     if in_checkout:
         pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
-        url = f"{pool.url}/{(tree.get('source') or {}).get('project')}.git"
+        url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
         alternates: list[str] = []
     else:
         url = str(wb.get("url") or "")
