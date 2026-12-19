@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import scratch, scratch_clean, scratch_report
+from .. import scratch, scratch_cache, scratch_clean, scratch_report
 from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
@@ -151,6 +151,27 @@ def _scratch_plan(store: Any, config: DasteamConfig, args: argparse.Namespace) -
     caller = getattr(args, "agent", None)
     if not caller:
         raise UsageError("--as NAME is required for `msg scratch plan`")
+    if args.cache:
+        if args.owner or args.tier != 1:
+            raise UsageError("--owner and --tier cannot be combined with --cache")
+        try:
+            age = parse_duration(args.min_age)
+            plan = scratch_cache.make_plan(
+                args.cache, min_age_s=age,
+                limit=scratch_cache.DEFAULT_LIMIT if args.limit is None else args.limit)
+            plan = scratch_cache.with_caller(plan, caller)
+        except (OSError, ValueError) as e:
+            raise UsageError(str(e)) from None
+        out = Path(args.out) if args.out else config.home / "lake-cache-plan.json"
+        scratch_clean.write_plan(plan, out)
+        if args.json:
+            _emit_json({"out": str(out), "plan": plan})
+        else:
+            print(f"Plan written by {caller}: {out}")
+            print(scratch_cache.render_plan(plan))
+        return 0
+    if args.limit is not None:
+        raise UsageError("--limit applies only with --cache")
     if config.scratch_root is None:
         raise UsageError("msg scratch needs `[scratch] root` in config.toml")
     snap = scratch_report.load_snapshot(config)
@@ -619,12 +640,14 @@ def build_parser() -> StrictParser:
     pscr.add_argument("--owner", help="only the trees of this agent (and its sub-agents)")
     pscr.add_argument("--fresh", nargs="?", const="*", metavar="TREE,...",
                       help="walk first: every tree (no value) or the trees named, then report")
-    pscp = psc_sub.add_parser("plan", help="write a dry-run plan for guarded build-output or whole-tree removal")
+    pscp = psc_sub.add_parser("plan", help="write a dry-run plan for tree cleanup or a read-only Lake cache census")
     pscp.add_argument("--tier", type=int, choices=[1, 2], default=1)
+    pscp.add_argument("--cache", metavar="DIR", help="only plan cache-only Lake artifacts under DIR; never apply")
+    pscp.add_argument("--limit", type=int, help="with --cache: cap planned files, oldest first (default: 1000)")
     pscp.add_argument("--owner", help="only consider trees of this agent (and its sub-agents)")
     pscp.add_argument("--out", help="plan JSON to write (default: $DASTEAM_HOME/scratch-tierN-plan.json)")
     pscp.add_argument("--min-age", default="24h", metavar="DURATION",
-                      help="newest age-counted mtime (tier 2: hardlinks and git packs excluded) must be this old")
+                      help="newest age-counted mtime (tier 2: hardlinks and git packs excluded; cache: mtime+ctime) must be this old")
     psca = psc_sub.add_parser("apply", help="revalidate and apply a caller-written tier-1 or tier-2 plan")
     psca.add_argument("plan_file", help="the plan JSON written by this same --as caller")
 
