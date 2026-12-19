@@ -7,10 +7,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +43,33 @@ def _repo(path: Path, files: dict[str, str]) -> Path:
     return path
 
 
+@contextlib.contextmanager
+def _transfer_counts() -> Iterator[list[tuple[str, int]]]:
+    """Object counts printed by real push/fetch subprocesses, made visible with --progress."""
+    events: list[tuple[str, int]] = []
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        operation = "push" if "push" in cmd else "fetch" if "fetch" in cmd else None
+        if operation:
+            cmd = [part for part in cmd if part != "--quiet"]
+            cmd.insert(cmd.index(operation) + 1, "--progress")
+            if operation == "fetch":
+                cmd[cmd.index("fetch"):cmd.index("fetch")] = ["-c", "fetch.unpackLimit=1"]
+            kwargs["env"] = {**(kwargs.get("env") or os.environ), "GIT_PROGRESS_DELAY": "0"}
+        result = real_run(cmd, *args, **kwargs)
+        if operation:
+            stderr = result.stderr or b""
+            stderr = os.fsdecode(stderr) if isinstance(stderr, bytes) else stderr
+            counts = re.findall(r"(?:Writing|Receiving|Unpacking) objects: 100% \((\d+)/\d+\)", stderr)
+            if counts:
+                events.append((operation, int(counts[-1])))
+        return result
+
+    with mock.patch.object(subprocess, "run", run):
+        yield events
+
+
 def _ls_tree(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
     """path -> (mode, content) of commit `rev` (the bare repository or a checkout)."""
     out: dict[str, tuple[str, str]] = {}
@@ -49,6 +78,20 @@ def _ls_tree(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
         mode, _, oid = meta.split()
         out[path] = (mode, _git(repo, "cat-file", "-p", oid))
     return out
+
+
+def _ensure_config_calls(bare: Path) -> list[tuple[str, ...]]:
+    calls: list[tuple[str, ...]] = []
+    real_git = source.git
+
+    def recording_git(*args: str, **kwargs) -> bytes:
+        if "config" in args:
+            calls.append(args)
+        return real_git(*args, **kwargs)
+
+    with mock.patch.object(source, "git", recording_git):
+        source.ensure_bare(bare)
+    return calls
 
 
 class _Case(unittest.TestCase):
@@ -117,6 +160,21 @@ class TestSnapshot(_Case):
         snap, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None
         self.assertEqual(_ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)["a.txt"], ("100644", "a2"))
+
+    def test_a_second_same_base_submit_sends_only_its_new_objects(self) -> None:
+        with _transfer_counts() as transfers:
+            (self.ws / "a.txt").write_text("a2")
+            first, why1 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                         max_untracked_total_bytes=2**30)
+            (self.ws / "a.txt").write_text("a3")
+            second, why2 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                          max_untracked_total_bytes=2**30)
+        assert first is not None, why1
+        assert second is not None, why2
+        pushes = [count for operation, count in transfers if operation == "push"]
+        self.assertEqual(len(pushes), 2, transfers)
+        self.assertGreater(pushes[0], 4)  # the repository's initial history
+        self.assertLessEqual(pushes[1], 4, transfers)  # one blob, its tree, and the commit
 
     def test_clones_of_one_repository_share_one_bare_repository(self) -> None:
         clone = self.tmp / "clone"
@@ -238,6 +296,39 @@ class TestConfig(_Case):
 
 
 class TestRefs(_Case):
+    def test_ensure_bare_writes_no_config_when_already_current(self) -> None:
+        bare = source.ensure_bare(self.git_root / "current.git")
+        config = bare / "config"
+        before = config.read_bytes()
+        got_any = subprocess.run(["git", "--git-dir", str(bare), "config", "--get",
+                                  "uploadpack.allowAnySHA1InWant"], capture_output=True, check=False)
+        self.assertEqual(got_any.returncode, 1)
+
+        for _ in range(2):  # a repeat reads the two settings and writes none
+            calls = _ensure_config_calls(bare)
+            self.assertEqual([c for c in calls if "--get" not in c], [], calls)
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_ensure_bare_migrates_legacy_config_once(self) -> None:
+        bare = source.ensure_bare(self.git_root / "legacy.git")
+        _git(bare, "config", "uploadpack.allowAnySHA1InWant", "false")
+        _git(bare, "config", "gc.pruneExpire", "never")
+        _git(bare, "config", "--unset-all", "uploadpack.allowReachableSHA1InWant")
+
+        calls = _ensure_config_calls(bare)
+        writes = [call for call in calls if "--get" not in call]
+        self.assertEqual(len(writes), 2, calls)
+        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowAnySHA1InWant").strip(), "false")
+        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowReachableSHA1InWant").strip(), "true")
+        got_expiry = subprocess.run(["git", "--git-dir", str(bare), "config", "--get", "gc.pruneExpire"],
+                                    capture_output=True, check=False)
+        self.assertEqual(got_expiry.returncode, 1, (got_expiry.stdout, got_expiry.stderr))
+        before = (bare / "config").read_bytes()
+        for _ in range(2):
+            calls = _ensure_config_calls(bare)
+            self.assertEqual([c for c in calls if "--get" not in c], [], calls)
+        self.assertEqual((bare / "config").read_bytes(), before)
+
     def test_promote_then_sweep_keeps_active_jobs_and_fresh_incoming_refs(self) -> None:
         ws = _repo(self.tmp / "ws", {"a.txt": "a"})
         snaps = []
@@ -251,14 +342,127 @@ class TestRefs(_Case):
         bare = source.bare_path(self.git_root, snaps[0].project)
         _git(bare, "update-ref", f"{source.INCOMING}1000-dead", snaps[2].commit)  # a submitter died long ago
         refs = set(_git(bare, "for-each-ref", "--format=%(refname)").split())
-        self.assertEqual(refs, {"refs/queue/j-active", "refs/queue/j-ended", snaps[2].incoming, f"{source.INCOMING}1000-dead"})
+        self.assertEqual(refs, {"refs/queue/j-active", "refs/queue/j-ended",
+                                f"refs/queue/base/{_git(ws, 'rev-parse', 'HEAD').strip()}",
+                                snaps[2].incoming, f"{source.INCOMING}1000-dead"})
         self.assertEqual(_git(bare, "rev-parse", "refs/queue/j-active").strip(), snaps[0].commit)
 
         deleted = source.sweep(self.git_root, lambda job: job == "j-active", time.time())
 
         self.assertEqual(deleted, {bare.name: 2})
         self.assertEqual(set(_git(bare, "for-each-ref", "--format=%(refname)").split()),
-                         {"refs/queue/j-active", snaps[2].incoming})
+                         {"refs/queue/j-active", f"refs/queue/base/{_git(ws, 'rev-parse', 'HEAD').strip()}", snaps[2].incoming})
+
+    def test_history_survives_all_job_ref_sweeps_and_default_expiry(self) -> None:
+        ws = _repo(self.tmp / "ws", {"a.txt": "a1"})
+        parent = _git(ws, "rev-parse", "HEAD").strip()
+        (ws / "a.txt").write_text("first snapshot")
+        with _transfer_counts() as transfers:
+            first, why1 = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+                                         max_untracked_total_bytes=2**30)
+        assert first is not None, why1
+        source.promote(self.git_root, first, "j-first")
+        bare = source.bare_path(self.git_root, first.project)
+        first_count = [n for op, n in transfers if op == "push"][0]
+        self.assertGreater(first_count, 4)
+
+        self.assertEqual(source.sweep(self.git_root, lambda job: False, time.time()), {bare.name: 1})
+        _git(bare, "gc", "--quiet", "--prune=now")
+        parent_survived = subprocess.run(["git", "--git-dir", str(bare), "cat-file", "-e", f"{parent}^{{commit}}"],
+                                         capture_output=True, check=False).returncode == 0
+        refs_after_gc = _git(bare, "for-each-ref", "--format=%(refname)").split()
+        with self.assertRaises(subprocess.CalledProcessError):
+            _git(bare, "cat-file", "-e", first.commit)
+
+        (ws / "a.txt").write_text("second snapshot")
+        with _transfer_counts() as transfers:
+            second, why2 = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+                                          max_untracked_total_bytes=2**30)
+        assert second is not None, why2
+        pushes = [n for op, n in transfers if op == "push"]
+        self.assertEqual(pushes, [3])  # one changed blob, its tree, and the snapshot commit
+        self.assertTrue(parent_survived)
+        self.assertEqual(refs_after_gc, [f"refs/queue/base/{parent}"])
+        self.assertNotEqual(_git(ws, "rev-parse", "HEAD").strip(), first.commit)  # the pinned base is genuine history
+
+    def test_base_ref_ttl_refresh_and_active_job_protection(self) -> None:
+        ws = _repo(self.tmp / "ws", {"a.txt": "real0"})
+        now = time.time()
+        parents: list[str] = []
+        snaps: list[source.Snapshot] = []
+        for i in range(3):
+            if i:
+                _git(ws, "commit", "--quiet", "-am", f"real{i}")
+            parents.append(_git(ws, "rev-parse", "HEAD").strip())
+            (ws / "a.txt").write_text(f"snapshot{i}")
+            snap, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+                                       max_untracked_total_bytes=2**30)
+            assert snap is not None, why
+            source.promote(self.git_root, snap, f"j{i}")
+            snaps.append(snap)
+        bare = source.bare_path(self.git_root, snaps[0].project)
+        records = bare.with_name(f"{bare.name}.base-last-used")
+        self.assertEqual({p.name for p in records.iterdir()}, set(parents))
+
+        # Promoting another job on the same real parent renews its durable use record.
+        with mock.patch.object(source.time, "time", return_value=now + 1000):
+            source.promote(self.git_root, snaps[2], "j2-again")
+        self.assertEqual(float((records / parents[2]).read_text()), now + 1000)
+        (records / parents[0]).write_text(str(now - 14 * 86400 - 10))
+        (records / parents[1]).write_text(str(now - 14 * 86400 - 10))
+        (records / parents[2]).write_text(str(now - 13 * 86400))
+
+        deleted = source.sweep(self.git_root, lambda job: job == "j0", now)
+        self.assertEqual(deleted, {bare.name: 4})  # three ended jobs and the other stale base
+        refs = set(_git(bare, "for-each-ref", "--format=%(refname)").split())
+        self.assertEqual(refs, {"refs/queue/j0", f"refs/queue/base/{parents[0]}",
+                                f"refs/queue/base/{parents[2]}"})
+        self.assertFalse((records / parents[1]).exists())
+
+        # Once the active job ends, even its stale base expires; a recently used base remains.
+        deleted = source.sweep(self.git_root, lambda job: False, now)
+        self.assertEqual(deleted, {bare.name: 2})
+        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").split(),
+                         [f"refs/queue/base/{parents[2]}"])
+
+    def test_protocol_v2_fetches_held_objects_with_default_gc(self) -> None:
+        ws = _repo(self.tmp / "ws", {"a.txt": "a1"})
+        (ws / "a.txt").write_text("active snapshot")
+        active, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+                                     max_untracked_total_bytes=2**30)
+        assert active is not None, why
+        source.promote(self.git_root, active, "j-active")
+        bare = source.bare_path(self.git_root, active.project)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env["GIT_TRACE_PACKET"] = "1"
+
+        def fetch_version_2(mirror: Path, commit: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", "-C", str(mirror), "-c", "protocol.version=2",
+                                   "fetch", "--quiet", str(bare), commit],
+                                  env=env, capture_output=True, check=False)
+
+        # Protocol v2 fetches held objects without unrestricted wants from older protocols.
+        _git(bare, "config", "uploadpack.allowAnySHA1InWant", "false")
+
+        mirror = self.tmp / "active.git"
+        _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
+        fetched = fetch_version_2(mirror, active.commit)
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertIn(b"fetch< version 2", fetched.stderr)
+        self.assertEqual(_git(mirror, "rev-parse", "FETCH_HEAD").strip(), active.commit)
+
+        (ws / "a.txt").write_text("unreachable snapshot")
+        unreachable, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+                                          max_untracked_total_bytes=2**30)
+        assert unreachable is not None, why
+        _git(bare, "update-ref", "-d", unreachable.incoming)
+        self.assertNotIn(unreachable.commit, _git(bare, "rev-list", "--all").split())
+        held = self.tmp / "held.git"
+        _git(self.tmp, "init", "--quiet", "--bare", str(held))
+        fetched = fetch_version_2(held, unreachable.commit)
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertIn(b"fetch< version 2", fetched.stderr)
+        self.assertEqual(_git(held, "rev-parse", "FETCH_HEAD").strip(), unreachable.commit)
 
 
 class TestSubmitCli(_Case):
@@ -295,7 +499,9 @@ class TestSubmitCli(_Case):
         src = job["manifest"]["source"]
         bare = source.bare_path(self.git_root, src["project"])
         self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname) %(objectname)").split(),
-                         [f"refs/queue/{job['id']}", src["commit"]])
+                         [f"refs/queue/{job['id']}", src["commit"],
+                          f"refs/queue/base/{_git(self.ws, 'rev-parse', 'HEAD').strip()}",
+                          _git(self.ws, "rev-parse", "HEAD").strip()])
         self.assertEqual(_ls_tree(bare, src["commit"])["a.txt"], ("100644", "a2"))
         self.assertEqual(src["root"], str(self.ws))
 
