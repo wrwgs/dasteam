@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, load_config
-from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
+from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, serve_until_signalled
 from . import websocket
 from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
 from .tmux import TmuxError
@@ -559,9 +559,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
     team = bridge.team["topic"] if bridge.team else "none yet"
     print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
     try:
-        server.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        pass
+        serve_until_signalled(server)
     finally:
         bridge.stop.set()
         server.server_close()

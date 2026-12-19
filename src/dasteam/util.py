@@ -1,12 +1,15 @@
-"""Shared utilities: validation, time formatting, hashing, atomic file I/O."""
+"""Shared utilities: validation, time formatting, hashing, atomic file I/O, serving until a signal."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
+import signal
+import socketserver
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -319,3 +322,27 @@ def flatten_one_line(text: str, max_len: int = 200) -> str:
 def die_usage(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
     raise SystemExit(EX_USAGE)
+
+
+def serve_until_signalled(server: socketserver.BaseServer, *, poll_interval: float = 0.5) -> None:
+    """Run `server.serve_forever` until SIGTERM or SIGINT, then return so the caller's cleanup runs.
+
+    A supervisor's stop, `docker stop` and `docker restart` send SIGTERM; Python has no default action
+    for it when it runs as PID 1, so a server that does not handle it is killed after the grace period.
+    Both signals stop the loop through `shutdown` (from a thread: it waits for the loop, which runs
+    here), so the process ends with the caller's status, as on Ctrl-C. The handlers are installed only
+    from the main thread (elsewhere `signal.signal` raises) and the previous ones restored on return."""
+
+    def _stop(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, name="serve-shutdown", daemon=True).start()
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous[signum] = signal.signal(signum, _stop)
+    try:
+        server.serve_forever(poll_interval=poll_interval)
+    finally:
+        for signum, handler in previous.items():
+            # None: a handler not installed from Python, which cannot be reinstalled from it.
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
