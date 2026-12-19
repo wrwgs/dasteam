@@ -296,7 +296,7 @@ class TestConfig(_Case):
 
 
 class TestRefs(_Case):
-    def test_ensure_bare_makes_no_config_calls_when_already_current(self) -> None:
+    def test_ensure_bare_writes_no_config_when_already_current(self) -> None:
         bare = source.ensure_bare(self.git_root / "current.git")
         config = bare / "config"
         before = config.read_bytes()
@@ -304,8 +304,9 @@ class TestRefs(_Case):
                                   "uploadpack.allowAnySHA1InWant"], capture_output=True, check=False)
         self.assertEqual(got_any.returncode, 1)
 
-        self.assertEqual(_ensure_config_calls(bare), [])
-        self.assertEqual(_ensure_config_calls(bare), [])
+        for _ in range(2):  # a repeat reads the two settings and writes none
+            calls = _ensure_config_calls(bare)
+            self.assertEqual([c for c in calls if "--get" not in c], [], calls)
         self.assertEqual(config.read_bytes(), before)
 
     def test_ensure_bare_migrates_legacy_config_once(self) -> None:
@@ -323,8 +324,9 @@ class TestRefs(_Case):
                                     capture_output=True, check=False)
         self.assertEqual(got_expiry.returncode, 1, (got_expiry.stdout, got_expiry.stderr))
         before = (bare / "config").read_bytes()
-        self.assertEqual(_ensure_config_calls(bare), [])
-        self.assertEqual(_ensure_config_calls(bare), [])
+        for _ in range(2):
+            calls = _ensure_config_calls(bare)
+            self.assertEqual([c for c in calls if "--get" not in c], [], calls)
         self.assertEqual((bare / "config").read_bytes(), before)
 
     def test_promote_then_sweep_keeps_active_jobs_and_fresh_incoming_refs(self) -> None:
