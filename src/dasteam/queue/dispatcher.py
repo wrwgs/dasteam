@@ -2392,6 +2392,8 @@ class Dispatcher:
                         if prev_run_spec and w_online:
                             next_runs.setdefault(wname, {})[tok] = prev_run_spec
                         active_remote_tokens.setdefault(wname, set()).add(tok)
+                        # A fresh pressure signal may still preempt this attempt during grace.
+                        remote_kill_targets[key] = (wname, tok, job, spec)
                         running_views.append(
                             RunningShardView(
                                 job_id=job["id"],
