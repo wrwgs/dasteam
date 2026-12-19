@@ -907,9 +907,13 @@ def serve_dashboard(
     server = ThreadingHTTPServer((host, port), make_handler(dash, frozenset(allowed)))
     server.daemon_threads = True
     dash.start()
-    print(f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True)
     try:
-        serve_until_signalled(server)
+        serve_until_signalled(
+            server,
+            ready=lambda: print(
+                f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True
+            ),
+        )
     finally:
         dash.close()
         server.server_close()
