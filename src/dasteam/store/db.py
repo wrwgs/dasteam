@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import time
@@ -31,11 +32,14 @@ from ..util import (
     NotFound,
     StoreBusy,
     UsageError,
+    atomic_write_bytes,
     clean_brief,
     flatten_one_line,
     task_text,
     now_ts,
     owner_name,
+    sha256_bytes,
+    sha256_file,
     validate_agent,
     validate_kind,
     validate_repo,
@@ -47,7 +51,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 49
+SCHEMA_VERSION = 50
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -142,7 +146,6 @@ CREATE TABLE IF NOT EXISTS shards (
     state       TEXT NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0,
     exit_code   INTEGER,
-    log_path    TEXT,
     peak_gib    REAL,
     cpu_s       REAL,
     wall_s      REAL,
@@ -193,6 +196,23 @@ CREATE TABLE IF NOT EXISTS build_hosts (
     source      TEXT,
     out_bytes   INTEGER,
     PRIMARY KEY (job_id, build_id, host)
+);
+
+-- The files of a shard's attempt that its worker delivers at the receipt: its log (`log`) and
+-- the files it wrote to `$QUEUE_OUT` (`out/<path>`); the coordinator's copy, which `queue
+-- show`, `queue out` and result mails read (docs/queue.md, "Logs and out files"). The bytes
+-- are files on the coordinator (`path`, under `attempts_dir`), not in the database.
+CREATE TABLE IF NOT EXISTS attempt_files (
+    job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    shard_id    TEXT NOT NULL,
+    attempt     INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    note        TEXT,
+    created_at  REAL NOT NULL,
+    PRIMARY KEY (job_id, shard_id, attempt, name)
 );
 
 CREATE TABLE IF NOT EXISTS shard_history (
@@ -830,7 +850,10 @@ class LocalStore:
         change); version 48 adds the nullable `shards.result` (a writing shard's result and the
         state of its apply); version 49 adds the nullable `build_hosts.out_bytes` (the bytes of the
         outputs a build made on the host, recorded at its end) and `shards.archive_bytes` (those of
-        the outputs an archive row packs or fetches): an archive row's first estimate.
+        the outputs an archive row packs or fetches): an archive row's first estimate; version 50
+        adds the table `attempt_files` (created by the schema script): the log and out files of
+        each attempt, delivered by its worker; and drops `shards.log_path`, the path of a log on
+        the dispatcher's host or a shared directory, which nothing reads since.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -932,6 +955,8 @@ class LocalStore:
             shcols = {r[1] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
             if "start_core_s" in shcols:  # version 29
                 conn.execute("ALTER TABLE shards DROP COLUMN start_core_s")
+            if "log_path" in shcols:  # version 50: an attempt's log is its file `log` (`attempt_files`)
+                conn.execute("ALTER TABLE shards DROP COLUMN log_path")
             if "instance_of" not in shcols:  # version 26
                 conn.execute("ALTER TABLE shards ADD COLUMN instance_of TEXT")
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
@@ -5056,7 +5081,6 @@ class LocalStore:
                     "state",
                     "attempts",
                     "exit_code",
-                    "log_path",
                     "peak_gib",
                     "cpu_s",
                     "wall_s",
@@ -5269,6 +5293,119 @@ class LocalStore:
                 """,
                 (queue_name, key, json.dumps(value), ts),
             )
+
+    @property
+    def attempts_dir(self) -> Path:
+        """Where the coordinator keeps the attempt files (`attempt_files`): beside the artifacts."""
+        return self.config.resolved_artifacts_dir.with_name("attempts")
+
+    def _attempt_file_path(self, job_id: str, shard_id: str, attempt: int, name: str) -> Path:
+        """The file of an attempt file: `<attempts_dir>/<job>/<shard>/<attempt>/<name>`; refuses
+        a name that is not `log` or `out/<relative path>` and ids that are not one path component."""
+        name = str(name)
+        parts = name.split("/")
+        if not (name == "log" or (parts[0] == "out" and len(parts) > 1
+                                  and all(p not in ("", ".", "..") for p in parts[1:]))) or "\0" in name:
+            raise UsageError(f"an attempt file is `log` or `out/<relative path>`, not {name!r}")
+        for v in (job_id, shard_id):
+            if not v or "/" in v or v in (".", "..") or "\0" in v:
+                raise UsageError(f"not a job or shard id: {v!r}")
+        return self.attempts_dir / job_id / shard_id / str(int(attempt)) / name
+
+    def attempt_caps(self, job_id: str) -> tuple[int, int]:
+        """The caps of the coordinator's copy of a job's attempt files, from this store's own config
+        of the job's queue: bytes per file (`attempt_file_cap_mib`) and per job
+        (`attempt_job_cap_mib`). Raises `NotFound` for no such job."""
+        with self._tx(write=False) as conn:
+            row = conn.execute("SELECT queue_name FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"job {job_id!r} not found")
+        qc = self.config.queue_config(str(row["queue_name"]))
+        return int(qc.attempt_file_cap_mib * 1024 * 1024), int(qc.attempt_job_cap_mib * 1024 * 1024)
+
+    def put_attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str, data: bytes | None = None, *,
+                         src: str | Path | None = None, note: str | None = None) -> dict[str, Any]:
+        """Keep a file of an attempt (`attempt_files`): its log (`log`) or a file it wrote to
+        `$QUEUE_OUT` (`out/<path>`), from `data` or moved from the file `src` (the daemon's
+        upload), written under a temporary name and renamed, its sha256 recorded, replacing one
+        of the same name. Refused (`stored` false, with the reason) when it is over the file cap,
+        or the job's files would pass the job cap (`attempt_caps`: this store's own)."""
+        dest = self._attempt_file_path(job_id, shard_id, attempt, name)
+        if src is not None:
+            digest, size = sha256_file(Path(src))
+        else:
+            data = data or b""
+            digest, size = sha256_bytes(data), len(data)
+        file_cap, job_cap = self.attempt_caps(job_id)
+        if size > file_cap:
+            if src is not None:
+                Path(src).unlink(missing_ok=True)
+            return {"stored": False, "note": f"{name}: not kept, {size} bytes over the cap of {file_cap}"}
+        with self._tx(write=False) as conn:
+            held = conn.execute(
+                "SELECT COALESCE(SUM(size), 0) FROM attempt_files WHERE job_id = ? AND NOT "
+                "(shard_id = ? AND attempt = ? AND name = ?)", (job_id, shard_id, int(attempt), name)).fetchone()[0]
+        if int(held) + size > job_cap:
+            if src is not None:
+                Path(src).unlink(missing_ok=True)
+            return {"stored": False, "note": f"{name}: not kept, the job's files would pass its cap of "
+                                             f"{job_cap} bytes"}
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src is not None:
+            os.replace(src, dest)
+        else:
+            atomic_write_bytes(dest, data or b"")
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO attempt_files(job_id, shard_id, attempt, name, path, size, sha256, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, shard_id, int(attempt), name, str(dest), size, digest, note, now_ts()))
+        return {"stored": True, "note": note}
+
+    def attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str) -> dict[str, Any] | None:
+        """The record of a file of an attempt: `path` (on the coordinator), `size`, `sha256` and
+        `note`; None when none was kept or its file is gone."""
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT path, size, sha256, note FROM attempt_files WHERE job_id = ? AND shard_id = ? AND attempt = ? "
+                "AND name = ?", (job_id, shard_id, int(attempt), name)).fetchone()
+        if row is None or not Path(row["path"]).is_file():
+            return None
+        return dict(row)
+
+    def get_attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str) -> dict[str, Any] | None:
+        """A file of an attempt (`put_attempt_file`): `data` (bytes), `size` and `note`; None when
+        none was kept."""
+        rec = self.attempt_file(job_id, shard_id, attempt, name)
+        if rec is None:
+            return None
+        try:
+            data = Path(rec["path"]).read_bytes()
+        except OSError:
+            return None
+        return {"data": data, "size": len(data), "note": rec["note"]}
+
+    def list_attempt_files(self, job_id: str, shard_id: str, attempt: int) -> list[dict[str, Any]]:
+        """The files kept of an attempt: `name`, `size`, `sha256` and `note` of each, by name."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT name, size, sha256, note FROM attempt_files WHERE job_id = ? AND shard_id = ? AND attempt = ? "
+                "ORDER BY name", (job_id, shard_id, int(attempt))).fetchall()
+        return [dict(r) for r in rows]
+
+    def sweep_attempt_files(self, ended_before: float) -> int:
+        """Remove the attempt files (records and files) of the jobs that ended before
+        `ended_before` (docs/queue.md, "Logs and out files"); the count of jobs swept."""
+        with self._tx(write=False) as conn:
+            jobs = [r["id"] for r in conn.execute(
+                "SELECT DISTINCT j.id FROM jobs j JOIN attempt_files f ON f.job_id = j.id "
+                "WHERE j.state IN ('done', 'failed', 'cancelled') AND j.ended_at IS NOT NULL AND j.ended_at < ?",
+                (float(ended_before),)).fetchall()]
+        for job_id in jobs:
+            with self._tx(write=True) as conn:
+                conn.execute("DELETE FROM attempt_files WHERE job_id = ?", (job_id,))
+            shutil.rmtree(self.attempts_dir / job_id, ignore_errors=True)
+        return len(jobs)
 
     def get_queue_meta(self, queue_name: str, key: str) -> Any:
         with self._tx(write=False) as conn:

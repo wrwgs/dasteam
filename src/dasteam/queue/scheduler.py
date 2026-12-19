@@ -3145,17 +3145,12 @@ def _host_waits_summary(
     }
 
 
-def extract_error_lines(log_path: str | Path | None, *, max_lines: int = 8, max_chars: int = 140) -> list[str]:
-    """Extract focused, deduplicated error lines from a shard log, skipping benign lines like '0 failed'."""
-    if not log_path:
+def extract_error_lines(log: str | None, *, max_lines: int = 8, max_chars: int = 140) -> list[str]:
+    """Extract focused, deduplicated error lines from a shard's log (its text, as the
+    coordinator keeps it: `attempt_files.log_text`), skipping benign lines like '0 failed'."""
+    if not log:
         return []
-    p = Path(log_path)
-    if not p.is_file():
-        return []
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
+    lines = log.splitlines()
 
     hits: list[str] = []
     seen: set[str] = set()

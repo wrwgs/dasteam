@@ -513,7 +513,7 @@ class TestResultHints(unittest.TestCase):
             "id": "j", "label": "L", "state": state, "created_at": 0.0, "started_at": 1.0, "ended_at": 2.0,
             "manifest": {"shards": [{"id": sid, "cores": c, "long": lng} for sid, c, _, _, lng in shards]},
             "shards": [{"shard_id": sid, "state": "done" if state == "done" else "failed", "wall_s": w, "cpu_s": cpu,
-                        "exit_code": 0, "log_path": None} for sid, _, w, cpu, _ in shards],
+                        "exit_code": 0} for sid, _, w, cpu, _ in shards],
         }
 
     def test_hints_each_only_when_they_apply(self) -> None:

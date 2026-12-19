@@ -19,6 +19,7 @@ from dasteam.daemon.server import start_daemon
 from dasteam.platform.metrics import HostSampler
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue import attempt_files
 from dasteam.queue.cli import run_cli
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
@@ -528,7 +529,7 @@ class TestWorkerMemoryPressure(unittest.TestCase):
 
 
 class TestEndToEndRemoteWorker(unittest.TestCase):
-    def test_e2e_http_worker_shared_remote_dir_dag_and_cli(self) -> None:
+    def test_e2e_http_worker_dag_and_cli(self) -> None:
         self._run_workload_worker(collection_only=False)
 
     def test_remote_worker_delivery(self) -> None:
@@ -562,14 +563,12 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             root = Path(os.path.realpath(td))
             home1 = root / "home1"
             home2 = root / "home2"
-            remote_dir = root / "shared-remote"
             work_dir = root / "repo"
             work_dir.mkdir(parents=True)
             (work_dir / "fixture.txt").touch()
 
             cfg1 = load_config(home=home1)
             cfg1.queues["default"] = QueueConfig(
-                remote_dir=str(remote_dir),
                 mem_reserve_gib=1.0,
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
@@ -729,9 +728,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         # one may legitimately have observed only a receipt and have no stretch to credit.
                         delivered = store1.get_queue_meta("default", "last_tick")["delivered"]
                         self.assertGreater(delivered["by_worker"]["mac2"]["unrated_s"], 0.0)
-                    # Shared remote_dir log is directly readable on dispatcher host
-                    self.assertTrue(str(tsh["log_path"]).startswith(str(remote_dir)))
-                    self.assertIn("ran on mac2", Path(tsh["log_path"]).read_text(encoding="utf-8"))
+                    # The worker delivered the log to the coordinator (`attempt_files`)
+                    self.assertIn("ran on mac2", attempt_files.log_text(store1, tsh["job_id"], tsh) or "")
                     # Receipt was acknowledged and cleared from worker state
                     wstate = store1.get_queue_meta("default", worker_state_key("mac2"))
                     self.assertEqual(wstate["receipts"], {})
@@ -831,7 +829,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             work_dir = root / "repo"
             work_dir.mkdir(parents=True)
 
-            # No remote_dir -> fallback log_tail path
             cfg1 = load_config(home=home1)
             cfg1.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
             store1 = LocalStore(cfg1)
@@ -855,7 +852,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             ):
                 worker.tick()
 
-                # 1. Failing shard without remote_dir transfers log_tail so extract_error_lines works
+                # 1. A failing shard's log reaches the coordinator, so extract_error_lines works
                 m_fail, _ = validate_manifest(
                     single_shard_manifest(
                         cmd=["python3", "-c", "import sys; print('FATAL: boom on remote'); sys.exit(7)"],
@@ -882,7 +879,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 self.assertEqual(j_fail["state"], "failed")
                 sh_fail = j_fail["shards"][0]
                 self.assertEqual(sh_fail["exit_code"], 7)
-                errs = extract_error_lines(sh_fail["log_path"])
+                errs = extract_error_lines(attempt_files.log_text(store1, "j-fail", sh_fail))
                 self.assertTrue(any("FATAL: boom on remote" in ln for ln in errs), errs)
 
                 # 2. Remote cancellation kills the process on the worker cleanly

@@ -37,7 +37,7 @@ from ..util import (
     now_ts,
     wait_slice_s,
 )
-from . import blocked, cache_prune, capabilities, checks, results, source
+from . import attempt_files, blocked, cache_prune, capabilities, checks, results, source
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -797,9 +797,10 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
 
 
 def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: int = 8,
-                      waits: dict[str, str] | None = None) -> str:
-    """The job's line, its reasons, running and failed shards (with error lines), what shards
-    waiting on writes wait for (`waits`), and, once it ended, its result hints."""
+                      waits: dict[str, str] | None = None, store: Any = None) -> str:
+    """The job's line, its reasons, running and failed shards (with error lines of their logs as
+    the coordinator keeps them, read from `store`), what shards waiting on writes wait for
+    (`waits`), and, once it ended, its result hints."""
     lines = [_format_job_oneline(job), *_reason_lines(job)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
@@ -813,10 +814,9 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: in
             rc_s = f" rc={sh['exit_code']}" if sh.get("exit_code") is not None else ""
             mem_s = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
             wall_s = f" {sh['wall_s']:.0f}s" if sh.get("wall_s") else ""
-            log_s = f" log={sh['log_path']}" if sh.get("log_path") else ""
-            lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]{log_s}")
-            if st == "failed":
-                for err in extract_error_lines(sh.get("log_path"), max_lines=tail_lines):
+            lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]")
+            if st == "failed" and store is not None:
+                for err in extract_error_lines(attempt_files.log_text(store, job["id"], sh), max_lines=tail_lines):
                     lines.append(f"    | {err}")
     if job["state"] in ("done", "failed", "cancelled"):
         lines.extend(f"  {h}" for h in checks.result_hints(job, long_step_s))
@@ -883,7 +883,7 @@ def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = 
             else:
                 rc = 1
             if not quiet:
-                print(_format_job_brief(job, long_step_s=long_step_s))
+                print(_format_job_brief(job, long_step_s=long_step_s, store=store))
             if rc == EX_BUSY:
                 print(f"queue busy: job {job_id} was denied high while the queue was busy and is refused; you get "
                       "one queue_room mail when the queue has room: then submit it once", file=sys.stderr)
@@ -999,6 +999,14 @@ def build_parser() -> StrictQueueParser:
     psh.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
     psh.add_argument("--full", action="store_true")
     psh.add_argument("--tail", type=int, default=8)
+
+    # out
+    pout = sub.add_parser("out", help="the files an attempt wrote to $QUEUE_OUT, as the coordinator keeps them: "
+                                       "their list, or one file's bytes")
+    pout.add_argument("job_id")
+    pout.add_argument("shard_id")
+    pout.add_argument("name", nargs="?", default="", help="a file's path in $QUEUE_OUT (none: list them)")
+    pout.add_argument("--attempt", type=int, default=0, help="the attempt (default: the shard's last)")
 
     # status
     pst = sub.add_parser("status", help="single-line job status")
@@ -1435,6 +1443,24 @@ def run_cli(argv: list[str] | None = None) -> int:
                         print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
             return 0
 
+        if args.cmd == "out":
+            job = store.get_job(job_id=args.job_id)
+            sh = next((s for s in (job or {}).get("shards") or [] if s["shard_id"] == args.shard_id), None)
+            if sh is None:
+                raise UsageError(f"no shard {args.shard_id!r} of job {args.job_id!r}")
+            attempt = args.attempt or int(sh.get("attempts") or 0)
+            if not args.name:
+                for f in store.list_attempt_files(args.job_id, args.shard_id, attempt):
+                    if str(f["name"]).startswith("out/"):
+                        print(f"{f['name'][4:]}\t{f['size']}" + (f"\t{f['note']}" if f.get("note") else ""))
+                return 0
+            got = store.get_attempt_file(args.job_id, args.shard_id, attempt, f"out/{args.name}")
+            if got is None:
+                raise UsageError(f"no out file {args.name!r} of {args.job_id}/{args.shard_id} attempt {attempt}")
+            sys.stdout.buffer.write(bytes(got["data"]))
+            sys.stdout.flush()
+            return 0
+
         if args.cmd == "show":
             jid, sid = (args.target.split("/", 1) + [None])[:2]
             job = store.get_job(job_id=jid)
@@ -1457,15 +1483,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                     print(
                         f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
                         f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
-                        f"wall={sh.get('wall_s')}s log={sh.get('log_path')}"
+                        f"wall={sh.get('wall_s')}s"
                     )
-                    if sh.get("log_path") and Path(sh["log_path"]).is_file():
-                        lines = Path(sh["log_path"]).read_text(encoding="utf-8", errors="replace").splitlines()
-                        for ln in lines[-args.tail :]:
-                            print(f"    | {ln}")
+                    log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
+                    for ln in (log or "").splitlines()[-args.tail:]:
+                        print(f"    | {ln}")
             else:
                 print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
-                                        waits=_writes_waits(job)))
+                                        waits=_writes_waits(job), store=store))
                 for ln in results.summaries(job):
                     print(f"  {ln}")
             return 0

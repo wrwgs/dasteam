@@ -13,7 +13,10 @@ import queue
 import signal
 import socket
 import socketserver
+import shutil
 import threading
+import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -22,7 +25,11 @@ from ..config import DasteamConfig
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
 
+# The chunk an attempt file is streamed in (`/blob`).
+BLOB_CHUNK = 1 << 20
+
 ALLOWED_RPC_METHODS = frozenset({
+    "list_attempt_files",
     "create_topic",
     "get_topic",
     "list_topics",
@@ -221,7 +228,93 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _blob_params(self) -> dict[str, str] | None:
+            """The attempt file a `/blob` request names (`job`, `shard`, `attempt`, `name` in its
+            query; `put_attempt_file`), or None when the path is another."""
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/blob":
+                return None
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            return q
+
+        def _blob(self, method: str, q: dict[str, str]) -> None:
+            """`GET /blob?...`: the file's bytes, streamed from the coordinator's file (its note in
+            `X-Dasteam-Note`), 404 when none was kept; `PUT /blob?...`: the body, streamed to a
+            file there, kept as the attempt file (JSON: `stored`, `note`). The caps are this
+            daemon's own (`attempt_caps`): a body over the file cap is refused (413) before a
+            byte of it is read, the job cap is applied by the store."""
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            try:
+                key = (str(q["job"]), str(q["shard"]), int(q["attempt"]), str(q["name"]))
+                if method == "GET":
+                    rec = store.attempt_file(*key)
+                    fh = None
+                    try:
+                        fh = open(rec["path"], "rb") if rec is not None else None
+                    except OSError:
+                        fh = None
+                    if fh is None:
+                        self._send_json(404, {"error": f"no file {key[3]} of {key[0]}/{key[1]}#{key[2]}",
+                                              "error_type": "not_found"})
+                        return
+                    with fh:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
+                        if rec.get("note"):
+                            self.send_header("X-Dasteam-Note", urllib.parse.quote(str(rec["note"])))
+                        self.end_headers()
+                        shutil.copyfileobj(fh, self.wfile, BLOB_CHUNK)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                file_cap, _ = store.attempt_caps(key[0])
+                if length > file_cap:
+                    self.close_connection = True  # its body is not read
+                    self._send_json(413, {"error": f"{key[3]}: not kept, {length} bytes over the cap of {file_cap}",
+                                          "error_type": "too_large"})
+                    return
+                incoming = store.attempts_dir / ".incoming"
+                incoming.mkdir(parents=True, exist_ok=True)
+                tmp = incoming / uuid.uuid4().hex
+                try:
+                    with open(tmp, "wb") as out:
+                        left = length
+                        while left > 0:
+                            chunk = self.rfile.read(min(BLOB_CHUNK, left))
+                            if not chunk:
+                                raise ValueError(f"the body ended {left} bytes short")
+                            out.write(chunk)
+                            left -= len(chunk)
+                    note = urllib.parse.unquote(self.headers.get("X-Dasteam-Note") or "") or None
+                    got = store.put_attempt_file(*key, src=tmp, note=note)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                self._send_json(200, {"result": got})
+            except (KeyError, ValueError) as e:
+                self._send_json(400, {"error": f"bad /blob request: {e}", "error_type": "usage"})
+            except NotFound as e:
+                self._send_json(404, {"error": str(e), "error_type": "not_found"})
+            except UsageError as e:
+                self._send_json(400, {"error": str(e), "error_type": "usage"})
+            except StoreBusy as e:
+                self._send_json(503, {"error": str(e), "error_type": "busy"})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            q = self._blob_params()
+            if q is None:
+                self._send_json(404, {"error": "not found"})
+                return
+            self._blob("PUT", q)
+
         def do_GET(self) -> None:  # noqa: N802
+            q = self._blob_params()
+            if q is not None:
+                self._blob("GET", q)
+                return
             if self.path == "/health":
                 self._send_json(200, {"ok": True, "t": now_ts()})
                 return

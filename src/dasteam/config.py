@@ -55,6 +55,8 @@ PREDICTORS = ("default", "model")
 # Queue settings that were removed, with what replaced them: a config that still sets one is not an
 # error (the parser ignores keys it does not know), but the dispatcher names it at its start.
 REMOVED_QUEUE_KEYS = {
+    "remote_dir": "removed: a worker delivers each attempt's log and $QUEUE_OUT files to the coordinator "
+                  "(`attempt_file_cap_mib`, `attempt_job_cap_mib`); no directory is shared",
     "mem_tail_k": "removed: each reservation is its command's peak quantile at 1 - mem_exceed_target "
                   "and the tails add with factor 1; set mem_exceed_target instead",
     "workers": "removed: each machine names the git server in its own [machine] remote",
@@ -99,9 +101,13 @@ class QueueConfig:
     max_starts_per_tick: int | None = None
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
     max_preemptions: int = 3
-    # Optional shared directory path mounted at the same path on dispatcher + remote workers
-    # (e.g. over NFSv4) for remote shard logs and $QUEUE_OUT.
-    remote_dir: str | None = None
+    # What a worker delivers of each attempt to the coordinator (docs/queue.md, "Logs and out
+    # files"): a file at most this large (a log over it is kept as its head and tail, with a note;
+    # an out file over it is not kept, with a note), and at most this much for all files of a job.
+    attempt_file_cap_mib: float = 64.0
+    attempt_job_cap_mib: float = 1024.0
+    # How long after its job ended the coordinator keeps an attempt's files: the history window.
+    attempt_keep_days: float = 7.0
     # Archive transfer (docs/queue.md, "Archive transfer"): a second build server may get a
     # build's outputs as one archive, fetched over ssh from the server that packed it, instead of
     # building them, when its sources are the same. Off: outputs reach a second server only by
@@ -570,6 +576,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "delivered_window_s",
         "log_archive_gib",
         "archive_cache_gib",
+        "attempt_file_cap_mib",
+        "attempt_job_cap_mib",
+        "attempt_keep_days",
         "aging_s",
         "aging_every",
         "reap_grace_s",
@@ -651,10 +660,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.workload_reservation_shadow = _bool(name, "workload_reservation_shadow", raw["workload_reservation_shadow"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
-    if "remote_dir" in raw:
-        qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "archive_transfer" in raw:
         qc.archive_transfer = _bool(name, "archive_transfer", raw["archive_transfer"])
+    for key in ("attempt_file_cap_mib", "attempt_job_cap_mib", "attempt_keep_days"):
+        if getattr(qc, key) <= 0:
+            raise ValueError(f"queues.{name}.{key} must be > 0")
     if qc.archive_cache_gib < 0:
         raise ValueError(f"queues.{name}.archive_cache_gib must be >= 0")
     if "git_root" in raw:

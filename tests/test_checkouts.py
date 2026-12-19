@@ -28,7 +28,7 @@ from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 
-from cluster import Cluster
+from cluster import Cluster, shard_log
 from test_git_source import _Case, _git, _repo, _transfer_counts, coordinator, over_ssh
 
 
@@ -645,7 +645,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
             for sid in ("B", "T"):
                 r = next(s for s in job["shards"] if s["shard_id"] == sid)
                 self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"), sid)
-            log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+            log = shard_log(self.store, job, "T")
             self.assertIn(f"cwd {path}\n", log)
             self.assertIn("src v2\n", log)
             self.assertIn(f"read built from v2 in {path}\n", log)
@@ -661,11 +661,11 @@ class TestEndToEndCheckout(_CheckoutJobCase):
             job2 = self.run_job("j-co2")
             self.assertEqual(job2["state"], "done")
             self.assertEqual([r["path"] for r in self.worker.checkouts.rows()], [path])
-            log2 = Path(next(s for s in job2["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+            log2 = shard_log(self.store, job2, "T")
             self.assertIn("src v3\n", log2)
 
     def aptos_line(self, job: dict) -> str:
-        log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+        log = shard_log(self.store, job, "T")
         return next(ln for ln in log.splitlines() if ln.startswith("aptos "))
 
     def test_aptos_core_outside_the_repository_is_read_where_it_is(self) -> None:
@@ -673,7 +673,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
             self.worker.tick()
             self.submit("j-co")
             in_checkout = self.run_job("j-co")
-        log = Path(next(s for s in in_checkout["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+        log = shard_log(self.store, in_checkout, "T")
         self.assertIn(f"{self.trees}/.checkouts/", log)
         self.assertEqual(self.aptos_line(in_checkout), f"aptos {self.aptos / 'Cargo.toml'} aptos v7")
 
@@ -703,7 +703,7 @@ def _in_checkout(test: unittest.TestCase, job: dict, trees: Path) -> bool:
     test.assertEqual(job["state"], "done", json.dumps(job["shards"]))
     t = next(s for s in job["shards"] if s["shard_id"] == "T")
     test.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"))
-    return f"cwd {trees}/.checkouts/" in Path(t["log_path"]).read_text()
+    return f"cwd {trees}/.checkouts/" in shard_log(test.store, job, "T")
 
 
 class TestWorkerRemote(_CheckoutJobCase):

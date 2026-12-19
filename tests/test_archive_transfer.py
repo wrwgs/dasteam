@@ -29,7 +29,7 @@ from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
 
-from cluster import Cluster
+from cluster import Cluster, shard_log
 from test_archive import ssh_on_path, zstd_on_path
 from test_git_source import submit_commit, worker_config
 from test_host_trees import TempDirCase, _metrics
@@ -168,7 +168,7 @@ class TestArchiveTransfer(TempDirCase):
         self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
         self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{COORDINATOR}")["state"]),
                          ("done", "done"))
-        self.assertIn("fetched", Path(self.row(job, f"B@{COORDINATOR}")["log_path"]).read_text())
+        self.assertIn("fetched", shard_log(self.store, job, f"B@{COORDINATOR}"))
         ev = [e["ev"] for e in self.events()]
         self.assertIn("archive_pack", ev)
         self.assertNotIn("archive_miss", ev)
