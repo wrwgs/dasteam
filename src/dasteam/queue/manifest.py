@@ -488,6 +488,11 @@ def normalize_cmd_keys(
 REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The manifest fields of placement that the queue accepts and ignores
 PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
+# The one line for a manifest that names `persistent_tree`: accepted and ignored, as a key that
+# lost its meaning is never a refusal (a `queue.toml` is versioned with its project, and the queue
+# runs old commits of it)
+PERSISTENT_TREE_IGNORED = ("persistent_tree is ignored: on a worker every job runs in a checkout of its commit, "
+                           "reused from job to job with its build outputs")
 
 
 def after_missing(sid: str, label: str) -> str:
@@ -689,8 +694,7 @@ def validate_manifest(
 
     pin = job_pin(raw, hosts, team=team, pin_teams=qcfg.pin_teams)
     if "persistent_tree" in raw:
-        raise UsageError("manifest 'persistent_tree' is retired: on a worker every job runs in a checkout of its "
-                         "commit, reused from job to job with its build outputs; remove it")
+        warnings.append(PERSISTENT_TREE_IGNORED)  # accepted, not copied
 
     base = (base_dir or Path.cwd()).resolve()
     ws_raw = raw.get("workspace")

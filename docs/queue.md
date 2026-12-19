@@ -263,7 +263,7 @@ The dispatcher keeps the history of finished runs from tick to tick and reads on
 
 ## Placement
 
-Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note), except a [`pin`](#pin-one-host-for-the-queues-own-tests) of the queue's own tests.
+Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note; so is a job's `persistent_tree`, with its own: a project's `queue.toml` is versioned with it, and its old commits still run), except a [`pin`](#pin-one-host-for-the-queues-own-tests) of the queue's own tests.
 
 Each tick, every ready shard goes to the host where it would finish first, and may start this tick only there, by the admission rules; nothing binds a job to a host, so one job runs on several hosts at once. For a shard s on an eligible host h:
 

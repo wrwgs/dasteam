@@ -299,6 +299,19 @@ class TestPlacement(_Case):
         self.assertEqual({sid: r["tree"] for sid, r in self.rows(job).items()}, {"t1": "host", "t2": "home"})
         self.assertEqual(self.worker.runs[0]["tree"], "host")
 
+    def test_a_manifest_naming_persistent_tree_runs_with_a_note(self) -> None:
+        """`persistent_tree` lost its meaning (every job on a worker runs in a checkout of its
+        commit): it is ignored with a note, so an old commit of a project's `queue.toml` still runs."""
+        manifest, notes = validate_manifest({"workspace": str(self.ws), "persistent_tree": True, "shards": NO_BUILD_JOB},
+                                            base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        self.assertEqual([n for n in notes if n.startswith("persistent_tree is ignored: ")], [
+            "persistent_tree is ignored: on a worker every job runs in a checkout of its commit, reused from job "
+            "to job with its build outputs"])
+        self.assertNotIn("persistent_tree", manifest)
+        self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label="j", manifest=with_commit(manifest, self.ws))
+        self.assertEqual(self.ticks("j")["state"], "done")
+
     def test_a_started_shard_never_moves(self) -> None:
         """T1 (8 cores) runs on mac2 for 3 of its ticks and T2 (8 cores) waits (`cpu`) while the
         dispatcher host is empty (an empty host admits any need): T1 runs to its end on mac2, once."""
