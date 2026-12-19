@@ -453,7 +453,7 @@ class QueueWorker:
             # Archive transfer (`archive`): that the runner records the tree's source identity,
             # and a pack or fetch row's action and archive directory (mapped into the checkout by
             # the runner).
-            **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_from") if k in spec},
+            **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_from", "output_paths") if k in spec},
             **({"archive_dir": str(self.archive_dir)} if spec.get("archive") == "pack" else {}),
             **({"build_key": spec["build_key"]} if spec.get("build_key") else {}),
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).

@@ -238,6 +238,9 @@ def run_gate(argv: list[str]) -> int:
             if ident is None:
                 print(f"dasteam archive: no source identity: {why}", flush=True)
         atomic_write_text(Path(str(spec["receipt_path"]) + ".source"), json.dumps({"ident": ident}))
+    if spec.get("output_paths") is not None:  # a build's outputs where it runs, measured at its end
+        atomic_write_text(Path(str(spec["receipt_path"]) + ".outputs"), json.dumps(
+            [os.path.join(str(spec.get("cwd") or os.getcwd()), str(p)) for p in spec["output_paths"]]))
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
@@ -659,6 +662,13 @@ def run_attempt(token_path: str | Path) -> int:
                     Path(str(receipt_path) + ".source").read_text(encoding="utf-8")).get("ident")
             except (OSError, ValueError, AttributeError):
                 receipt["source_ident"] = None
+        if spec.get("output_paths") is not None and exit_code == 0:
+            # What a pack or fetch of them will move (`archive.first_estimate_s`), where it ran.
+            try:
+                paths = json.loads(Path(str(receipt_path) + ".outputs").read_text(encoding="utf-8"))
+                receipt["output_bytes"] = archive.output_bytes([str(p) for p in paths])
+            except (OSError, ValueError, TypeError):
+                receipt["output_bytes"] = None
         nfs_meta = nfs_meta_overall(nfs.sample())
         if nfs_meta is not None:
             receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta

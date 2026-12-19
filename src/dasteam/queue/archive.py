@@ -71,10 +71,14 @@ ZSTD = "zstd"
 IDENT_ENV = "QUEUE_SOURCE_IDENT"
 # A pack or fetch that refused: the outputs are built there instead (the dispatcher's fallback).
 ARCHIVE_MISS_EXIT = 65
-# The first estimates of a pack and of a fetch of 9.5 GiB of outputs, before their own history
-# (measured 2026-12-18: pack 57 s, copy 5 s and unpack 15 s).
-PACK_FIRST_S = 60.0
-FETCH_FIRST_S = 30.0
+# The first estimate of a pack or fetch, before its own history (`first_estimate_s`): a second, and
+# its outputs' bytes at the rate measured on 2026-12-19 (9.28 GB of outputs read and compressed in
+# 13 s, unpacked in 7.5 s; a fetch streams the archive into its unpack). Outputs of unknown size
+# count as that build's.
+ARCHIVE_FIRST_S = 1.0
+PACK_BYTES_S = 9.28e9 / 13.0
+FETCH_BYTES_S = 9.28e9 / 7.5
+SEED_BYTES = 9.28e9
 # The queue's variables of one attempt: not part of what a build reads.
 _ATTEMPT_ENV = frozenset({"QUEUE_ID", "QUEUE_TOKEN", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_OUT", "QUEUE_WHO",
                           IDENT_ENV})
@@ -112,6 +116,34 @@ def _unroot(name: str, roots: dict[str, str]) -> tuple[Path, str] | None:
         if name.startswith(label + "/"):
             return Path(roots[label]), name[len(label) + 1:]
     return None
+
+
+def first_estimate_s(action: str, out_bytes: int | None) -> float:
+    """The first estimate of a pack (`action` "pack") or fetch of outputs of `out_bytes` bytes
+    (None: unknown): a second, and the bytes at its measured rate (`PACK_BYTES_S`, `FETCH_BYTES_S`)."""
+    size = SEED_BYTES if out_bytes is None else max(0, int(out_bytes))
+    return ARCHIVE_FIRST_S + size / (PACK_BYTES_S if action == "pack" else FETCH_BYTES_S)
+
+
+def output_bytes(paths: list[str]) -> int:
+    """The bytes of a build's outputs at `paths` (each a file or a directory, walked without
+    following links; one missing is none): what its archive packs."""
+    total = 0
+    for p in paths:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not os.path.isdir(p) or os.path.islink(p):
+            total += st.st_size
+            continue
+        for d, _dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(d, f)).st_size
+                except OSError:
+                    pass
+    return total
 
 
 def build_key(ident: str, cmd: Any, cwd: str, writes: Iterable[str], env: dict[str, str], roots: dict[str, str]) -> str:

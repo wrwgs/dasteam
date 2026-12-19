@@ -721,6 +721,8 @@ def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[st
     out["env"] = {str(k): rw(str(v)) for k, v in (spec.get("env") or {}).items()}
     cmd = spec.get("cmd")
     out["cmd"] = rw(cmd) if isinstance(cmd, str) else [rw(str(c)) for c in cmd or []]
+    if "output_paths" in spec:  # a build's outputs, measured at its end (`archive.output_bytes`)
+        out["output_paths"] = [rw(str(p)) for p in spec.get("output_paths") or []]
     return out
 
 

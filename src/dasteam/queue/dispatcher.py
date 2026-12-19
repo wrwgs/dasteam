@@ -232,6 +232,8 @@ class Dispatcher:
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
         # The source identity a build run reported with its receipt, until its row is written.
         self._run_sources: dict[tuple[str, str], dict[str, str] | None] = {}
+        # The bytes of the outputs each such run made (`output_bytes` of its receipt), likewise.
+        self._run_bytes: dict[tuple[str, str], int | None] = {}
         self._keys_of: dict[str, JobKeys] = {}  # `_job_keys`, cleared each tick
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
@@ -1174,9 +1176,10 @@ class Dispatcher:
                 iid = instance_id(build, host)
                 src = fetch.get((job_id, build, host))
                 # The sources of the outputs on `src` (`fetch_from` chose it for them).
-                src_ident = None if src is None else next(
-                    (r.get("source") for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, src)),
-                    None)
+                src_row = None if src is None else next(
+                    (r for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, src)), None)
+                src_ident = (src_row or {}).get("source")
+                src_bytes = (src_row or {}).get("out_bytes")  # their size, as their build recorded it
                 if src is not None:
                     pid = pack_id(build, src)
                     prow = rows.get(pid)
@@ -1185,11 +1188,11 @@ class Dispatcher:
                             instances.append({"shard_id": pid, "instance_of": build})
                             prow = rows[pid] = {"shard_id": pid, "instance_of": build, "attempts": 0}
                             job["shards"].append(prow)
-                        prow.update(state="ready", ready_at=now, archive_source=src_ident)
+                        prow.update(state="ready", ready_at=now, archive_source=src_ident, archive_bytes=src_bytes)
                         shards.append({"shard_id": pid, "state": "ready", "ready_at": now, "ended_at": None,
                                        "exit_code": None, "blocked_why": None, "attempt_host": None,
                                        "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
-                                       "archive_source": src_ident})
+                                       "archive_source": src_ident, "archive_bytes": src_bytes})
                         self.events.event("archive_pack", now, job=job_id, who=job["who"], build=build,
                                           host=src, shard=pid)
                 row = rows.get(iid)
@@ -1206,11 +1209,12 @@ class Dispatcher:
                 # A fetch waits for its pack (its `after`, `advance_dag`); a build is ready.
                 got = self._build_row(job, iid, "pending", host, now, via=None if src is None else f"fetch:{src}")
                 st = "ready" if src is None else "pending"
-                row.update(state=st, ready_at=now if src is None else None, archive_source=src_ident)
+                row.update(state=st, ready_at=now if src is None else None, archive_source=src_ident,
+                           archive_bytes=src_bytes)
                 shards.append({"shard_id": iid, "state": st, "ready_at": row["ready_at"], "ended_at": None,
                                "exit_code": None, "blocked_why": None, "attempt_host": None,
                                "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
-                               "archive_source": src_ident})
+                               "archive_source": src_ident, "archive_bytes": src_bytes})
                 if got is not None:
                     builds.append(got)
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
@@ -1259,10 +1263,11 @@ class Dispatcher:
 
     def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
                    tree: str | None = None, *, via: str | None | bool = False,
-                   source: dict[str, str] | None | bool = False) -> dict[str, Any] | None:
+                   source: dict[str, str] | None | bool = False,
+                   out_bytes: int | None | bool = False) -> dict[str, Any] | None:
         """The `build_hosts` row of the build run `sid` (a build, or an instance `B@H`) of `job` in
         `state` on `host` (`state` None: deleted), kept in `job["build_hosts"]` too; None when `sid`
-        runs no build. `via` and `source` (archive transfer): given, written; else kept."""
+        runs no build. `via`, `source` and `out_bytes` (archive transfer): given, written; else kept."""
         spec = shard_specs(job).get(sid)
         if spec is None or spec.get("kind") != "build":
             return None
@@ -1275,7 +1280,8 @@ class Dispatcher:
                        started_at=now if state == "running" else old.get("started_at"),
                        ended_at=now if state in ("done", "failed") else None,
                        via=old.get("via") if via is False else via,
-                       source=old.get("source") if source is False else source)
+                       source=old.get("source") if source is False else source,
+                       out_bytes=old.get("out_bytes") if out_bytes is False else out_bytes)
             rows.append(row)
         job["build_hosts"] = rows
         return row
@@ -1538,6 +1544,8 @@ class Dispatcher:
         if not self.qcfg.archive_transfer or no_build_job(shards) or spec.get("apply"):  # an apply row reads no build
             return {}
         out: dict[str, Any] = {"source_identity": True, "source_root": str(job["manifest"].get("workspace") or "")}
+        if spec.get("kind") == "build" and not spec.get("archive"):  # their bytes, at its end
+            out["output_paths"] = [str(w) for w in spec.get("writes") or []]
         src = job["manifest"].get("source")
         repos = (src.get("repositories") or {}) if isinstance(src, dict) else {}
         if repos:  # their contents are part of what a build read (`gittree.joined_identity`)
@@ -2118,6 +2126,7 @@ class Dispatcher:
                     )
                     if "source_ident" in rec and spec.get("kind") == "build":
                         self._run_sources[(job["id"], sid)] = rec.get("source_ident")
+                        self._run_bytes[(job["id"], sid)] = rec.get("output_bytes")
                     self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
                     self.events.event(
                         "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
@@ -2414,7 +2423,8 @@ class Dispatcher:
                 if state == "done" and not lost_host:
                     # Its outputs' sources (archive transfer): what its run reported, else unknown.
                     row = self._build_row(job, sid, "done", host, now,
-                                          source=self._run_sources.pop((job["id"], sid), None))
+                                          source=self._run_sources.pop((job["id"], sid), None),
+                                          out_bytes=self._run_bytes.pop((job["id"], sid), None))
                 elif state == "failed" and not lost_host:
                     row = self._build_row(job, sid, "failed", host, now)
                 elif state in ("ready", "pending") and spec_by_id.get(sid, {}).get("instance_of") and not lost_host:

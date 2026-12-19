@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue import archive
+from dasteam.queue.archive import output_bytes
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import TERMINAL_SHARD_STATES
+from dasteam.queue.scheduler import TERMINAL_SHARD_STATES, archive_row_spec
 from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
@@ -101,7 +105,8 @@ class TestArchiveTransfer(TempDirCase):
         raw = {
             "workspace": str(self.ws),
             "shards": [
-                # A build of 10 minutes by its declaration: fetching (60 + 30 s) is sooner.
+                # A build of 10 minutes by its declaration: fetching (a pack and a fetch of a few
+                # bytes, `archive.first_estimate_s`) is sooner.
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": "pkg", "outputs": ["pkg/out"],
                  "cores": 4, "mem_gib": 0.5, "expected_s": 600, "long": "a test build"},
                 # Exclusive: it runs only on the coordinator, whose machine allows it, and needs
@@ -152,6 +157,12 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual(rows[("B", COORDINATOR)]["state"], "done")
         self.assertEqual(rows[("B", COORDINATOR)]["source"], rows[("B", "mac2")]["source"])
         self.assertIsNotNone(rows[("B", "mac2")]["source"])
+        # The bytes of the outputs B made on mac2, recorded at its end, and carried by the pack
+        # and fetch rows: their first estimates.
+        made = len((self.ws / "result").read_bytes())
+        self.assertEqual(rows[("B", "mac2")]["out_bytes"], made)
+        self.assertEqual((self.row(job, "B#pack@mac2")["archive_bytes"], self.row(job, f"B@{COORDINATOR}")["archive_bytes"]),
+                         (made, made))
         # W read mac2's outputs, fetched to the coordinator: B never ran there.
         self.assertIn("built from v1 in ", (self.ws / "result").read_text())
         self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
@@ -293,6 +304,56 @@ class TestSchema46(TempDirCase):
                                    shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_source": "t1"}])
             pack = next(s for s in store.get_job("j1")["shards"] if s["shard_id"] == "B#pack@mac2")
             self.assertEqual((pack["state"], pack["archive_source"]), ("ready", "t1"))
+        finally:
+            store.close()
+
+
+class TestFirstEstimate(unittest.TestCase):
+    def test_a_first_pack_and_fetch_are_estimated_from_their_outputs_bytes(self) -> None:
+        specs = {"B": {"id": "B", "kind": "build", "cmd": ["make"], "cwd": "/ws", "writes": ["/ws/out"]}}
+        roots = {"self": "/ws"}
+        for got, rate in ((archive_row_spec(specs, "B", "m2", "m2", roots, "t", out_bytes=9_280_000_000), 13.0),
+                          (archive_row_spec(specs, "B", "m1", "m2", roots, "t", out_bytes=9_280_000_000), 7.5)):
+            self.assertAlmostEqual(got["expected_s"], 1.0 + rate)
+        small = archive_row_spec(specs, "B", "m2", "m2", roots, "t", out_bytes=1_000)
+        self.assertLess(small["expected_s"], 1.01)
+        # Outputs of unknown size count as the measured build's.
+        self.assertAlmostEqual(archive_row_spec(specs, "B", "m2", "m2", roots, "t")["expected_s"], 14.0)
+
+    def test_the_bytes_of_outputs_are_their_files(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d, "out")
+            (out / "a").mkdir(parents=True)
+            (out / "a/x").write_bytes(b"12345")
+            (out / "y").write_bytes(b"123")
+            os.symlink("/nowhere", out / "link")
+            Path(d, "f").write_bytes(b"1")
+            self.assertEqual(output_bytes([str(out), str(Path(d, "f")), str(Path(d, "missing"))]),
+                             9 + len("/nowhere"))
+
+
+class TestSchema49(TempDirCase):
+    def test_upgrade_from_48_adds_the_bytes_of_outputs(self) -> None:
+        cfg = load_config(home=self.tmp / "home48")
+        LocalStore(cfg).close()
+        conn = sqlite3.connect(cfg.db_path)
+        conn.execute("ALTER TABLE build_hosts DROP COLUMN out_bytes")
+        conn.execute("ALTER TABLE shards DROP COLUMN archive_bytes")
+        conn.execute("PRAGMA user_version = 48")
+        conn.commit()
+        conn.close()
+        store = LocalStore(cfg)  # migrates
+        try:
+            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+            store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
+                             label="x", manifest={"workspace": "/w", "shards": [{"id": "B", "kind": "build", "cmd": "x"}]})
+            store.update_job_state(job_id="j1", build_hosts=[
+                {"build_id": "B", "host": "mac2", "state": "done", "run": "B", "source": "t1", "out_bytes": 42}],
+                instances=[{"shard_id": "B#pack@mac2", "instance_of": "B"}],
+                shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_bytes": 42}])
+            job = store.get_job("j1")
+            self.assertEqual(job["build_hosts"][0]["out_bytes"], 42)
+            self.assertEqual(next(s for s in job["shards"] if s["shard_id"] == "B#pack@mac2")["archive_bytes"], 42)
         finally:
             store.close()
 

@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key, rooted
+from .archive import build_key, first_estimate_s, rooted
 from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
@@ -1169,27 +1169,28 @@ def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, roots: 
     """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
     (its history is its own, not the build's), the build's outputs as its writes, each named by
     its repository (`archive.rooted`; an output in none keeps its path, and the pack refuses it)."""
+    first_s = first_estimate_s(action, more.pop("out_bytes", None))
     cmd = ["dasteam-archive", action, "--key", key, *(a for label, t in roots.items() for a in ("--root", f"{label}={t}"))]
     if action == "pack":
         cmd += ["--built-from", str(more.pop("built_from")), "--",
                 *sorted(rooted(w, roots) or os.path.normpath(w) for w in base.get("writes") or [])]
     return {**base, "id": sid, "instance_of": base["id"], "archive": action, "cmd": cmd, "cores": 1,
-            "expected_s": PACK_FIRST_S if action == "pack" else FETCH_FIRST_S, "timeout_s": None, "long": None,
+            "expected_s": first_s, "timeout_s": None, "long": None,
             "key_exact": f"queue-archive:{action}", "key_family": f"queue-archive:{action}",
             "profile": f"queue-archive/{action}", "workload": None, **more}
 
 
 def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, src_host: str, roots: dict[str, str],
-                     source: str) -> dict[str, Any]:
+                     source: str, out_bytes: int | None = None) -> dict[str, Any]:
     """The row that packs build `build`'s outputs made from sources of identity `source` on
     `src_host` (`host` is `src_host`: `B#pack@S`), or that fetches them from there to `host`
-    (`B@H`, after that pack)."""
+    (`B@H`, after that pack); `out_bytes`, the outputs' bytes there, gives its first estimate."""
     key = archive_key(specs, build, roots, source)
     if host == src_host:
         return _archive_spec(specs[build], pack_id(build, host), "pack", key, roots,
-                             kind="task", after=[], built_from=source)
+                             kind="task", after=[], built_from=source, out_bytes=out_bytes)
     return _archive_spec(specs[build], instance_id(build, host), "fetch", key, roots,
-                         after=[pack_id(build, src_host)], archive_host=src_host)
+                         after=[pack_id(build, src_host)], archive_host=src_host, out_bytes=out_bytes)
 
 
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
@@ -1210,8 +1211,8 @@ def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
 def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each of the job's shards by id: the manifest's, and the spec of each instance row `B@H`
     (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`). An archive
-    row's spec comes from its own records alone: a pack `B#pack@H`'s from its `archive_source`, a
-    fetch's from its host's `build_hosts` row (`via` `fetch:<S>`) and its `archive_source`; never
+    row's spec comes from its own records alone: a pack `B#pack@H`'s from its `archive_source` and
+    `archive_bytes`, a fetch's from its host's `build_hosts` row (`via` `fetch:<S>`) and those; never
     from the source host's row, which goes when that host's outputs are lost (a pack running there
     then ends like any shard of a lost worker, and the fetch after it is built instead)."""
     specs = {s["id"]: s for s in job["manifest"]["shards"]}
@@ -1229,11 +1230,11 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         src = sh.get("archive_source")
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
             if src:
-                specs[sid] = archive_row_spec(specs, base, host, host, roots, src)
+                specs[sid] = archive_row_spec(specs, base, host, host, roots, src, sh.get("archive_bytes"))
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
         if src_host and src:  # it fetches them from the archive `src_host` packs
-            specs[sid] = archive_row_spec(specs, base, host, src_host, roots, src)
+            specs[sid] = archive_row_spec(specs, base, host, src_host, roots, src, sh.get("archive_bytes"))
         else:
             specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
@@ -2708,8 +2709,8 @@ def plan(
     def _archive_s(job_id: str, b: str, host: str, src: str) -> float | None:
         """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
         `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
-        history (`queue-archive:pack`, `queue-archive:fetch`), `PACK_FIRST_S` or `FETCH_FIRST_S`
-        before its first run (`archive_row_spec`). None without the identity of the sources `b`
+        history (`queue-archive:pack`, `queue-archive:fetch`), before its first run from the bytes of
+        the outputs on `src` (`archive.first_estimate_s`, `archive_row_spec`). None without the identity of the sources `b`
         was built from on `src`."""
         specs = _facts(job_id)[0]
         sid = pack_id(b, src) if host == src else instance_id(b, host)
@@ -2719,7 +2720,8 @@ def plan(
                         if r["build_id"] == b and r["host"] == src), None)
             if row is None or not row.get("source"):
                 return None
-            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]))
+            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]),
+                                    row.get("out_bytes"))
         return _shard_cand(job_id, sid, spec).est_on(host).expected_s
 
     def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
