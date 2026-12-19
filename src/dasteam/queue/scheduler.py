@@ -1026,6 +1026,89 @@ def pack_id(build: str, host: str) -> str:
     return f"{build}{PACK_MARK}{host}"
 
 
+# An instance row that applies writer `W`'s result to the submitter's workspace, on the dispatcher's
+# host: `W#apply@__local__` (docs/queue.md, "Writes and results back"; `instance_host` reads it).
+APPLY_MARK = "#apply@"
+APPLY_KEY = "queue-apply"
+
+
+def apply_id(shard: str) -> str:
+    """The row that applies writer `shard`'s result to the submitter's workspace."""
+    return f"{shard}{APPLY_MARK}{LOCAL_HOST}"
+
+
+def apply_spec(base: dict[str, Any], workspace: str) -> dict[str, Any]:
+    """The spec of writer `base`'s apply row: one core on the dispatcher's host, the writer's
+    writes as its writes (in the workspace, so it never runs beside a writer of the same paths
+    there), its own command key."""
+    return {**base, "id": apply_id(base["id"]), "instance_of": base["id"], "kind": "task", "after": [],
+            "apply": True, "cmd": ["dasteam-apply", base["id"]], "cwd": workspace, "cores": 1,
+            "expected_s": 2.0, "timeout_s": None, "long": None, "requires": [], "pools": {}, "mem_gib": 0.25,
+            "mem_cap_gib": None, "idempotent": True,
+            "key_exact": APPLY_KEY, "key_family": APPLY_KEY, "profile": APPLY_KEY, "workload": None}
+
+
+def result_writers(job: dict[str, Any]) -> dict[str, list[str]]:
+    """The shards of a job with a commit whose declared writes come back as a result
+    (`results`), each with those writes relative to the repository root: the tasks that declare
+    writes, all inside the repository and none ignored. Empty for a job without a commit, one
+    submitted before results (no `source["writes"]`), or one without builds (its writers run in
+    the shared workspace)."""
+    manifest = job["manifest"]
+    src = manifest.get("source")
+    shards = manifest.get("shards") or []
+    if not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or no_build_job(shards):
+        return {}
+    home = src.get("writes_home") or {}
+    return {s["id"]: list(src["writes"][s["id"]]) for s in shards
+            if s.get("kind") != "build" and s.get("writes") and s["id"] in src["writes"] and s["id"] not in home}
+
+
+def after_closure(specs: dict[str, dict[str, Any]], sid: str) -> list[str]:
+    """The shards `sid` comes after, directly or through others, in an order in which each comes
+    after the ones it comes after (the manifest's `after` is acyclic)."""
+    seen: set[str] = set()
+    order: list[str] = []
+
+    def visit(x: str) -> None:
+        for d in specs.get(x, {}).get("after") or []:
+            if d not in seen and d in specs:
+                seen.add(d)
+                visit(d)
+                order.append(d)
+    visit(sid)
+    return order
+
+
+def writes_home_wait(job: dict[str, Any], specs: dict[str, dict[str, Any]], sid: str) -> str | None:
+    """Why shard `sid` may not start in the submitter's workspace yet, None when it may: a writer
+    it comes after ran elsewhere and its result is not applied there (`writes-applying:W` while
+    its apply row has not ended, `writes-kept:W` when it was kept: the shard runs in a checkout,
+    or waits until `queue apply`)."""
+    writers = result_writers(job)
+    if not writers:
+        return None
+    rows = {s["shard_id"]: s for s in job["shards"]}
+    for w in after_closure(specs, sid):
+        if w not in writers:
+            continue
+        res = (rows.get(w) or {}).get("result")
+        if not isinstance(res, dict) or not res.get("commit") or res.get("home"):
+            continue
+        state = (res.get("apply") or {}).get("state")
+        if state == "applied":
+            continue
+        return f"writes-kept:{w}" if state in ("kept", "error") else f"writes-applying:{w}"
+    return None
+
+
+def needs_checkout(job: dict[str, Any], specs: dict[str, dict[str, Any]], sid: str) -> bool:
+    """Whether shard `sid` runs on a remote host only in a checkout: it is a writer whose writes
+    come back as a result, or comes after one (it sees that result applied there)."""
+    writers = result_writers(job)
+    return bool(writers) and (sid in writers or any(w in writers for w in after_closure(specs, sid)))
+
+
 def fetch_source(via: str | None) -> str | None:
     """The host a `build_hosts` row's outputs are fetched from (`via` `fetch:<host>`), or None
     when they are built there."""
@@ -1093,6 +1176,9 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
     for sh in job["shards"]:
         base = sh.get("instance_of")
+        if base and base in specs and APPLY_MARK in sh["shard_id"]:
+            specs[sh["shard_id"]] = apply_spec(specs[base], ws)
+            continue
         if not (base and base in specs and specs[base].get("kind") == "build"):
             continue
         sid, host = sh["shard_id"], instance_host(sh["shard_id"])
@@ -1124,14 +1210,20 @@ def home_reasons(job: dict[str, Any]) -> dict[str, str]:
     """The shards of a job that run only on the dispatcher host, by id, each with the reason: a
     build that runs or writes outside the workspace (`build-outside`: a host's copy of the
     workspace cannot hold its outputs, a Cargo target elsewhere, an artifact cache); in a job with
-    builds, a shard that is no build and declares writes (`writes`: it runs where its writes land,
-    the submitter's workspace, not a host's copy of it); and every shard after one of those,
-    directly or through others (its inputs are where that one ran). An exclusive shard is not
+    builds, a shard that is no build and declares writes: in a job with a commit only one whose
+    writes cannot come back as a result (`writes-outside`: a write outside the repository;
+    `writes-ignored`: one the checkout's ignore rules exclude), else every one (`writes`: it runs
+    where its writes land, the submitter's workspace, not a host's copy of it); and every shard
+    after one of those, directly or through others (its inputs are where that one ran). A writer
+    whose writes come back (`result_writers`) runs on any host with checkouts. An exclusive shard is not
     among them: only hosts that allow exclusive shards take it (`ineligible_reason`)."""
     manifest = job["manifest"]
     shards = manifest.get("shards") or []
     ws = str(manifest.get("workspace") or "")
     in_tree = not no_build_job(shards)
+    src = manifest.get("source")
+    by_result = isinstance(src, dict) and isinstance(src.get("writes"), dict)
+    writes_home = (src.get("writes_home") or {}) if by_result else {}
     why: dict[str, str] = {}
     for s in shards:
         if s.get("kind") == "build":
@@ -1139,7 +1231,10 @@ def home_reasons(job: dict[str, Any]) -> dict[str, str]:
                     and all(paths_inside(w, ws) for w in s.get("writes") or [])):
                 why[s["id"]] = "build-outside"
         elif in_tree and s.get("writes"):
-            why[s["id"]] = "writes"
+            if not by_result:
+                why[s["id"]] = "writes"
+            elif s["id"] in writes_home or s["id"] not in src["writes"]:
+                why[s["id"]] = str(writes_home.get(s["id"]) or "writes-outside")
     by_id = {s["id"]: s for s in shards}
     changed = True
     while changed:  # the manifest's `after` is acyclic: the fixpoint is reached
@@ -1182,6 +1277,16 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return updates
 
 
+def _apply_due(sh: dict[str, Any]) -> bool:
+    """Whether done writer `sh`'s result from another host waits for its apply row (`results`):
+    it has no apply state yet, or the row's claim."""
+    res = sh.get("result")
+    if sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit"):
+        return False
+    ap = res.get("apply") or {}
+    return not ap or (ap.get("state") == "applying" and ap.get("owner") == apply_id(sh["shard_id"]))
+
+
 def job_terminal_state(job: dict[str, Any]) -> str | None:
     """Return terminal job state if all shards are terminal, else None. Only the manifest's own
     shards decide a job's state; an instance row (a build run again on a second host) does not,
@@ -1190,6 +1295,12 @@ def job_terminal_state(job: dict[str, Any]) -> str | None:
     if not all(s in TERMINAL_SHARD_STATES for s in states):
         return None
     if any(s.get("instance_of") and s["state"] == "running" for s in job["shards"]):
+        return None
+    # A done writer's result is applied to the submitter's workspace before its job ends: its apply
+    # row is still to come (its result is not yet claimed) or has not ended.
+    if any(APPLY_MARK in s["shard_id"] and s["state"] not in TERMINAL_SHARD_STATES for s in job["shards"]):
+        return None
+    if any(_apply_due(s) for s in job["shards"]):
         return None
     if any(s == "failed" for s in states):
         return "failed"
@@ -1625,6 +1736,10 @@ class CandidateShard:
     target: str | None = None
     # Why it may run only on the local host (`home_reasons`), or None.
     home: str | None = None
+    # Why it may not start on the local host yet (`writes_home_wait`), or None.
+    home_wait: str | None = None
+    # It runs on a remote host only in a checkout (`needs_checkout`).
+    needs_checkout: bool = False
     # On a remote worker it runs in that worker's copy of the workspace (its job has builds); the
     # shard of a job that names no build runs in the shared workspace.
     in_tree: bool = True
@@ -1718,6 +1833,7 @@ class WorkerView:
     allow_exclusive: bool = False
     is_local: bool = False
     host_trees: bool = False  # it keeps per-job copies of the workspace (`queue worker --host-trees`)
+    checkouts: bool = False  # it runs a job with a commit in a checkout of it (a git URL, `checkouts`)
     cpu_budget: float = 1.0
     cpu_used: float = 0.0
     avail_room_gib: float = 0.0
@@ -2036,6 +2152,7 @@ class _WorkerState:
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
     host_trees: bool = False
+    checkouts: bool = False
     capabilities: frozenset[str] = frozenset()
 
     @property
@@ -2065,6 +2182,10 @@ class _WorkerState:
             return "no-host-trees"
         if cand.in_tree and not self.is_local and self.host in cand.tree_unusable:
             return "tree-unusable"
+        if self.is_local and cand.home_wait is not None:
+            return cand.home_wait
+        if cand.needs_checkout and not self.is_local and not self.checkouts:
+            return "no-checkouts"
         if not cand.requires <= self.capabilities:  # one set inclusion
             return "needs:" + ",".join(sorted(cand.requires - self.capabilities))
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
@@ -2291,6 +2412,7 @@ def plan(
                     max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                     exclusive_running=_exclusive_units(w.running),
                     host_trees=bool(w.host_trees),
+                    checkouts=bool(w.checkouts),
                     capabilities=frozenset(w.capabilities),
                 )
             )
@@ -2368,6 +2490,8 @@ def plan(
                     # An instance row runs its build on the host it names.
                     target=instance_host(sid) if spec.get("instance_of") else None,
                     home=home.get(sid),
+                    home_wait=writes_home_wait(job, spec_by_id, sid),
+                    needs_checkout=needs_checkout(job, spec_by_id, sid),
                     in_tree=in_tree,
                     requires=frozenset(spec.get("requires") or ()),
                     pin=_pin(job),
@@ -2533,7 +2657,8 @@ def plan(
                 job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
-                home=home.get(sid), in_tree=not no_build_job(job["manifest"]["shards"]),
+                home=home.get(sid), home_wait=writes_home_wait(job, specs, sid),
+                needs_checkout=needs_checkout(job, specs, sid), in_tree=not no_build_job(job["manifest"]["shards"]),
                 requires=frozenset(spec.get("requires") or ()),
                 pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()))
             if estimate is not None:

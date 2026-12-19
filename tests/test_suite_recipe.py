@@ -1,19 +1,36 @@
-"""The repository's full-suite queue recipes stay complete and runnable."""
+"""The repository's full-suite queue recipe stays complete and runnable."""
 
 import ast
 import json
 from pathlib import Path
+import runpy
+import tempfile
 import unittest
 
 from dasteam.queue.graph import QueueGraph
 
 
 ROOT = Path(__file__).resolve().parents[1]
+FAILED_TEST_PREFIX = "unittest.loader._FailedTest."
 
 
 def modules_in(shard: dict) -> list[str]:
     marker = shard["cmd"].index("--run")
     return shard["cmd"][marker + 1:]
+
+
+def discovered_modules(suite: unittest.TestSuite) -> set[str]:
+    """Return module names from real discovery, including its import-failure tests."""
+    modules = set()
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            modules.update(discovered_modules(test))
+        else:
+            test_id = test.id()
+            if test_id.startswith(FAILED_TEST_PREFIX):
+                test_id = test_id.removeprefix(FAILED_TEST_PREFIX)
+            modules.add(test_id.split(".", 1)[0])
+    return modules
 
 
 def source_capabilities(module: str) -> set[str]:
@@ -40,42 +57,32 @@ def source_capabilities(module: str) -> set[str]:
 class TestSuiteRecipe(unittest.TestCase):
     def sharded_manifest(self) -> dict:
         graph = QueueGraph.load(ROOT / "queue.toml")
-        manifest, _ = graph.compile_target("dasteam-suite-shards")
+        manifest, _ = graph.compile_target("dasteam-suite")
         self.assertEqual(manifest["workspace"], str(ROOT))
         return manifest
 
-    def test_dasteam_suite_recipe(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        graph = QueueGraph.load(root / "queue.toml")
-        manifest, _ = graph.compile_target("dasteam-suite")
-
-        self.assertEqual(manifest["workspace"], str(root))
-        self.assertEqual(len(manifest["shards"]), 1)
-        shard = manifest["shards"][0]
-        self.assertEqual(shard["kind"], "task")
-        self.assertEqual(shard["after"], [])
-        self.assertEqual(shard["writes"], [])
-        self.assertEqual(shard["cores"], 1)
-        self.assertEqual(shard["requires"], ["node", "torch"])
-        self.assertEqual(shard["long"], "full unittest suite")
-        self.assertEqual(shard["env"]["PYTHONPATH"], "src")
-        self.assertEqual(
-            shard["cmd"],
-            [
-                "python3",
-                "-W", "error::ResourceWarning",
-                "-W", "error::RuntimeWarning",
-                "-m", "unittest", "discover", "-s", "tests",
-            ],
-        )
-
-    def test_shards_cover_every_module_exactly_once(self) -> None:
+    def test_shards_cover_exact_unittest_discovery(self) -> None:
         shards = self.sharded_manifest()["shards"]
         self.assertGreater(len(shards), 1)
         covered = [module for shard in shards for module in modules_in(shard)]
-        discovered = sorted(path.stem for path in (ROOT / "tests").glob("test_*.py"))
+        loader = unittest.TestLoader()
+        full = loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT / "tests"))
         self.assertEqual(len(covered), len(set(covered)), "a module occurs in more than one shard")
-        self.assertEqual(set(covered), set(discovered))
+        self.assertEqual(set(covered), discovered_modules(full))
+
+    def test_discovery_coverage_includes_an_import_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "test_broken.py").write_text(
+                "import module_which_cannot_exist\n", encoding="utf-8")
+            loader = unittest.TestLoader()
+            full = loader.discover(str(tests), top_level_dir=str(tests))
+            self.assertEqual(discovered_modules(full), {"test_broken"})
+            generate = runpy.run_path(str(ROOT / "scripts" / "suite-shards"))["generate"]
+            shards = generate(root)["shards"]
+            self.assertEqual([name for shard in shards for name in modules_in(shard)], ["test_broken"])
 
     def test_shard_requirements_come_from_test_skips(self) -> None:
         for shard in self.sharded_manifest()["shards"]:
@@ -98,8 +105,9 @@ class TestSuiteRecipe(unittest.TestCase):
     def test_durations_are_valid_and_only_describe_discovered_modules(self) -> None:
         document = json.loads((ROOT / "tests" / "suite-durations.json").read_text(encoding="utf-8"))
         self.assertEqual(document["version"], 1)
-        discovered = {path.stem for path in (ROOT / "tests").glob("test_*.py")}
-        self.assertLessEqual(set(document["modules"]), discovered)
+        loader = unittest.TestLoader()
+        full = loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT / "tests"))
+        self.assertLessEqual(set(document["modules"]), discovered_modules(full))
         for module, record in document["modules"].items():
             self.assertGreaterEqual(record["seconds"], 0, module)
             self.assertGreater(record["tests"], 0, module)

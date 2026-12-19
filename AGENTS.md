@@ -31,13 +31,9 @@ PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m uni
 ```
 The tests that run Node (the dashboard JavaScript) or PyTorch skip on a host without it. Submit the whole suite through the repository's sharded recipe and require a final total with 0 skipped:
 ```bash
-queue run dasteam-suite-shards --who <name>
+queue run dasteam-suite --who <name>
 ```
 The generator discovers every `tests/test_*.py` module exactly once, derives `node` and `torch` from the tests' actual skip conditions, and first-fit-decreasing packs their measured durations into one-core groups targeting 60 seconds (30–90 seconds where module sizes allow). `tests/suite-durations.json` records each module's measured seconds and test count; regenerate it with a queue-submitted `PYTHONPATH=src scripts/suite-shards --measure --output tests/suite-durations.json` run under the strict warning flags and both capabilities. For `m` modules and `g` groups, generation costs O(`s + m log m + mg`) time, where `s` is the total test-source size, and O(`m`) memory.
 
-`dasteam-suite` remains the one-shard fallback. It requires both capabilities, allows a long run, uses the strict warning flags above, and must report 0 skipped:
-```bash
-queue run dasteam-suite --who <name>
-```
-Run these from the checkout to test: static recipes have no `tree` parameter, so the directory containing its `queue.toml` is the job workspace. A shard that runs only some test modules requires `node` when one of them runs Node, and `torch` only when one runs PyTorch.
+Run this from the checkout to test: static recipes have no `tree` parameter, so the directory containing its `queue.toml` is the job workspace. A shard that runs only some test modules requires `node` when one of them runs Node, and `torch` only when one runs PyTorch.
 For CLI changes, also smoke-test `bin/dasteam`, `bin/msg`, and `bin/queue` with `PYTHONPATH` unset.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -40,12 +41,13 @@ from ..util import (
     validate_repo,
     validate_topic,
 )
+from ..queue import source
 from ..queue.eventlog import QueueEventLog
 from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -157,6 +159,10 @@ CREATE TABLE IF NOT EXISTS shards (
     -- An archive row (a pack `B#pack@H`, or a fetch `B@H` of `via` `fetch:<host>`): the source
     -- identity of the outputs it packs or fetches (the Git tree id; docs/queue.md "Archive transfer").
     archive_source TEXT,
+    -- A writing shard of a job with a commit: its result (JSON: the result commit on the git
+    -- server, its files, the undeclared writes, and the state of its apply to the submitter's
+    -- workspace; docs/queue.md "Writes and results back").
+    result TEXT,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -816,7 +822,8 @@ class LocalStore:
         fetches); version 47 drops `jobs.host`, the host a job was bound to as one unit, which
         nothing writes since build outputs are kept per host (version 43) and nothing reads since
         every shard is placed on its own (a dispatcher from before 47 must be stopped before the
-        change).
+        change); version 48 adds the nullable `shards.result` (a writing shard's result and the
+        state of its apply).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -923,6 +930,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
             if "archive_source" not in shcols:  # version 46
                 conn.execute("ALTER TABLE shards ADD COLUMN archive_source TEXT")
+            if "result" not in shcols:  # version 48
+                conn.execute("ALTER TABLE shards ADD COLUMN result TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -4705,6 +4714,39 @@ class LocalStore:
         return [r["agent"] for r in self.who(topic=topic, include_all=False)
                 if r.get("role") == "architect" and not r.get("parent") and r["state"] not in ("done", "retired")]
 
+    def queue_project(self, *, queue_name: str, project: str) -> str | None:
+        """Create `project`'s bare repository under the queue's `git_root` on this host, the
+        coordinator's, unless it exists (`source.ensure_bare`): a submitter only pushes into it.
+        Returns why it could not, or None."""
+        git_root = self.config.queue_config(queue_name).git_root
+        if not git_root:
+            return f"queue {queue_name} has no git_root"
+        if not re.fullmatch(r"[0-9a-f]{16}", project):
+            return f"{project!r} is no project name"
+        try:
+            source.ensure_bare(source.bare_path(git_root, project))
+        except (source.GitError, OSError) as e:
+            return str(e)
+        return None
+
+    def queue_promote(self, *, queue_name: str, job_id: str, incoming: str) -> str | None:
+        """Name the commit of job `job_id`, pushed to `incoming`, as the job's (`source.promote`),
+        on this host, the coordinator's. Returns why it could not, or None."""
+        git_root = self.config.queue_config(queue_name).git_root
+        job = self.get_job(job_id)
+        src = (job or {}).get("manifest", {}).get("source")
+        if not git_root or not isinstance(src, dict):
+            return f"job {job_id} has no commit on queue {queue_name}'s git server"
+        if not incoming.startswith(source.INCOMING):
+            return f"{incoming!r} is no incoming ref"
+        snap = source.Snapshot(project=str(src["project"]), commit=str(src["commit"]), tree=str(src["tree"]),
+                               root=str(src["root"]), incoming=incoming)
+        try:
+            source.promote(git_root, snap, job_id)
+        except (source.GitError, OSError) as e:
+            return str(e)
+        return None
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._tx(write=False) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -4721,6 +4763,8 @@ class LocalStore:
                 "SELECT * FROM shards WHERE job_id = ? ORDER BY rowid ASC", (job_id,)
             ).fetchall()
             d["shards"] = [dict(s) for s in shards]
+            for s in d["shards"]:
+                s["result"] = json.loads(s["result"]) if s.get("result") else None
             d["build_hosts"] = [dict(r) for r in conn.execute(
                 "SELECT build_id, host, state, run, tree, started_at, ended_at, via, source FROM build_hosts "
                 "WHERE job_id = ? ORDER BY build_id, host", (job_id,)).fetchall()]
@@ -4770,6 +4814,52 @@ class LocalStore:
                 if j:
                     out.append(j)
             return out
+
+    def claim_result_apply(self, job_id: str, shard_id: str, *, owner: str,
+                           take_over: str | None = None) -> dict[str, Any] | None:
+        """Claim the apply of shard `shard_id`'s result for `owner` (its apply row, or a `queue
+        apply` process), in one transaction: its `apply` becomes `{state: applying, owner}` unless
+        another owner holds it (`applying`), or holds it as `take_over` (a `queue apply` process
+        that is gone). Either may come first: `queue apply` can start while a result has no apply
+        state, and the apply row claims it before it is added. Returns the result as now stored,
+        or None when another owner holds it."""
+        with self._tx(write=True) as conn:
+            result = self._result_row(conn, job_id, shard_id)
+            ap = result.get("apply") or {}
+            if ap.get("state") == "applying" and ap.get("owner") not in (owner, take_over):
+                return None
+            result["apply"] = {"state": "applying", "owner": owner, "since": now_ts(),
+                               "before": ap.get("state")}
+            self._put_result(conn, job_id, shard_id, result)
+            return result
+
+    def record_result_apply(self, job_id: str, shard_id: str, apply: dict[str, Any], *,
+                            owner: str) -> dict[str, Any] | None:
+        """Record the outcome `apply` of an apply of shard `shard_id`'s result by `owner`, if it
+        still holds the claim (`claim_result_apply`); only the result's `apply` part is written,
+        in one transaction, so nothing else of the result is lost. Returns the result as now
+        stored, or None when `owner` holds no claim (nothing written)."""
+        with self._tx(write=True) as conn:
+            result = self._result_row(conn, job_id, shard_id)
+            ap = result.get("apply") or {}
+            if ap.get("state") != "applying" or ap.get("owner") != owner:
+                return None
+            result["apply"] = apply
+            self._put_result(conn, job_id, shard_id, result)
+            return result
+
+    @staticmethod
+    def _result_row(conn: Any, job_id: str, shard_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT result FROM shards WHERE job_id = ? AND shard_id = ?",
+                           (job_id, shard_id)).fetchone()
+        if not row or not row["result"]:
+            raise UsageError(f"shard {shard_id!r} of job {job_id!r} has no result")
+        return json.loads(row["result"])
+
+    @staticmethod
+    def _put_result(conn: Any, job_id: str, shard_id: str, result: dict[str, Any]) -> None:
+        conn.execute("UPDATE shards SET result = ? WHERE job_id = ? AND shard_id = ?",
+                     (json.dumps(result, sort_keys=True), job_id, shard_id))
 
     def authorize_queue_hold(self, *, by: str, action: str) -> str:
         """Authorize `hold` or `resume` as `by`, returning the actor's display name. Admission is
@@ -4953,10 +5043,12 @@ class LocalStore:
                     "attempt_host",
                     "tree",
                     "archive_source",
+                    "result",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")
-                        sh_params.append(sh[col])
+                        val = sh[col]
+                        sh_params.append(json.dumps(val, sort_keys=True) if col == "result" and val is not None else val)
                 if sh_sets:
                     sh_params.extend([job_id, sh["shard_id"]])
                     conn.execute(

@@ -7,11 +7,15 @@ through a temporary index and a temporary object directory, so the submitter's i
 branch and object store are never written), the tree whose name is the checkout's source identity
 (`gittree.identity`). The commit's parent is `HEAD`.
 
-The git server is one bare repository per project under the queue's `git_root` on the dispatcher's
-host. A project is named by the smallest root commit of `HEAD`'s history, so every clone and
-worktree of one repository shares one object store. Submit pushes the commit to
-`refs/queue/incoming/<time>-<nonce>` before the job is inserted (so a job never names a commit the
-server lacks), then moves that ref to `refs/queue/<job>` once the store has assigned the id. The
+The git server is one bare repository per project under the queue's `git_root` on the coordinator
+(the host of the store). Every other machine reaches it at its own `[machine] remote`: an `ssh://`
+(or any git) URL, or the directory itself where the machine sees it (the fast path: git copies by
+path); the project's repository is `project_url`. A project is named by the smallest root commit of `HEAD`'s history, so
+every clone and worktree of one repository shares one object store. The submitter only pushes: the
+coordinator creates a project's repository (`ensure_bare`, asked through the store before the push)
+and names the job's commit (`promote`, asked through the store once the job is inserted). Submit
+pushes the commit to `refs/queue/incoming/<time>-<nonce>` before the job is inserted (so a job never
+names a commit the server lacks), then the coordinator moves that ref to `refs/queue/<job>`. The
 server keeps the snapshot's real parent as `refs/queue/base/<parent>`, with an atomic per-base
 last-used file beside the bare repository. The dispatcher's sweep (`sweep`) deletes
 `refs/queue/<job>` of jobs no longer active, incoming refs older than `INCOMING_TTL_S`, and base
@@ -48,6 +52,7 @@ from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, write_tre
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
 BASE_REFS = f"{JOB_REFS}base/"
+RESULT_REFS = f"{JOB_REFS}results/"  # a writing shard's result (`results.RESULT_REFS`)
 INCOMING_TTL_S = 86400.0
 BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
@@ -81,6 +86,11 @@ def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
     return Path(git_root) / f"{project}.git"
 
 
+def project_url(remote: str | os.PathLike[str], project: str) -> str:
+    """The bare repository of `project` at the git server a machine reaches at `remote`."""
+    return f"{os.fspath(remote).rstrip('/')}/{project}.git"
+
+
 def _base_used_path(bare: Path, parent: str) -> Path:
     """The durable, atomically replaced last-use record of one history-base ref."""
     return bare.with_name(f"{bare.name}.base-last-used") / parent
@@ -89,14 +99,16 @@ def _base_used_path(bare: Path, parent: str) -> Path:
 def ensure_bare(path: Path) -> Path:
     """The bare repository at `path`, created on first use. Protocol-v2 fetches may name any
     object still held (a want is not a protection boundary), and ordinary garbage collection uses
-    git's default expiry. An existing repository is written only to migrate legacy settings: a
-    repeat call reads two settings and writes none."""
+    git's default expiry. Pushes do not start their own gc: the dispatcher owns it. An existing
+    repository is written only to migrate legacy settings: a repeat call reads three settings and
+    writes none."""
     if not (path / "HEAD").is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}-", dir=path.parent))
         try:
             git("init", "--quiet", "--bare", str(tmp))
             git("--git-dir", str(tmp), "config", "receive.denyNonFastForwards", "false")
+            git("--git-dir", str(tmp), "config", "receive.autogc", "false")
             try:
                 os.rename(tmp, path)  # atomic: a concurrent creator's repository wins
             except OSError:
@@ -105,6 +117,10 @@ def ensure_bare(path: Path) -> Path:
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        git("--git-dir", str(path), "config", "--get", "receive.autogc")
+    except GitError:
+        git("--git-dir", str(path), "config", "receive.autogc", "false")
     try:
         git("--git-dir", str(path), "config", "--get", "uploadpack.allowReachableSHA1InWant")
     except GitError:
@@ -158,10 +174,13 @@ def project_of(root: str) -> str:
     return min(roots)[:16]
 
 
-def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str], *,
+def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,
+             ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
-    under `git_root` (module docstring); else None and the reason the job has no commit.
+    at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
+    before the push (it returns why it could not, or None); else None and the reason the job has no
+    commit.
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
     root, why = toplevel(workspace)
@@ -182,7 +201,9 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
                 f"{_mib(max_untracked_total_bytes)} limit for a job's commit (submit_untracked_total_mib); "
                 "add them to .gitignore or commit them")
         project = project_of(root)
-        bare = ensure_bare(bare_path(git_root, project))
+        refused = ensure_project(project)
+        if refused is not None:
+            return None, f"the coordinator has no repository for project {project}: {refused}"
         with tempfile.TemporaryDirectory(prefix="queue-snapshot-") as td:
             tree, env = write_tree(root, td)
             if tree is None:
@@ -192,7 +213,7 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
                          env=env).decode().strip()
             incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
             git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                "push", "--quiet", "--no-verify", str(bare), f"{commit}:{incoming}", env=env)
+                "push", "--quiet", "--no-verify", project_url(remote, project), f"{commit}:{incoming}", env=env)
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None
@@ -215,10 +236,13 @@ def job_ref(job: str) -> str:
     return f"{JOB_REFS}{job}"
 
 
-def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float) -> dict[str, int]:
-    """Delete inactive-job refs, incoming refs older than `INCOMING_TTL_S`, and base refs unused
-    for `BASE_TTL_S` in every bare repository. A base directly under an active job is retained
-    regardless of age. Returns the count of refs deleted per repository name."""
+def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float, *,
+          results_kept: Callable[[str], bool] | None = None) -> dict[str, int]:
+    """Delete inactive-job refs, incoming refs older than `INCOMING_TTL_S`, base refs unused
+    for `BASE_TTL_S`, and the result refs (`refs/queue/results/<job>/...`) of jobs whose results
+    need not stay (`results_kept` false: none is waiting to be applied, or the wait expired) in
+    every bare repository. A base directly under an active job is retained regardless of age.
+    Returns the count of refs deleted per repository name."""
     out: dict[str, int] = {}
     root = Path(git_root)
     if not root.is_dir():
@@ -230,8 +254,16 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
             continue
         gone: list[str] = []
         active: list[str] = []
+        kept: dict[str, bool] = {}
         for ref in refs:
             if ref.startswith(BASE_REFS):
+                continue
+            if ref.startswith(RESULT_REFS):
+                job = ref[len(RESULT_REFS):].split("/", 1)[0]
+                if job not in kept:
+                    kept[job] = results_kept(job) if results_kept is not None else is_active(job)
+                if not kept[job]:
+                    gone.append(ref)
                 continue
             if ref.startswith(INCOMING):
                 stamp = ref[len(INCOMING):].split("-", 1)[0]

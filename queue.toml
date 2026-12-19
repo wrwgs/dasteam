@@ -3,26 +3,9 @@ version = 1
 project = "dasteam"
 queue   = "default"
 
-[nodes.dasteam-suite]
-after      = []
-kind       = "task"
-cmd        = ["python3", "-W", "error::ResourceWarning", "-W", "error::RuntimeWarning", "-m", "unittest", "discover", "-s", "tests"]
-env        = { PYTHONPATH = "src" }
-outputs    = []
-cores      = 1
-expected_s = 360
-long       = "full unittest suite"
-requires   = ["torch", "node"]
-profile    = "test/dasteam-suite"
-idempotent = true
-
-[recipes.dasteam-suite]
-label = "Dasteam full unittest suite (strict warnings, Node and torch; one-shard fallback)"
-nodes = ["dasteam-suite"]
-
-[generators.dasteam-suite-shards]
+[generators.dasteam-suite]
 cmd = ["python3", "${QUEUE_TOML_DIR}/scripts/suite-shards"]
 
-[recipes.dasteam-suite-shards]
+[recipes.dasteam-suite]
 label     = "Dasteam full unittest suite (strict warnings, measured module shards)"
-generator = "dasteam-suite-shards"
+generator = "dasteam-suite"

@@ -1,10 +1,9 @@
 """A worker's checkout pools: the trees a job with a commit (`source`) runs in on a remote host.
 
-With a git URL (the dispatcher's `git_root` or its `[queues.<q>.workers.<name>] git_url`, sent in
-the worker's command; `--git-url` wins) and `--host-trees DIR`, a worker runs every shard of a job
-that names a commit, where it would otherwise run in a host tree (`mirror`, Writable trees), in a
-checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
-(`<project>.git`), fetched from `<git-url>/<project>.git`, and a pool of worktrees of that mirror
+With the git server its machine's config names (`[machine] remote`) and `--host-trees DIR`, a
+worker runs every shard of a job that names a commit, where it would otherwise run in a host tree
+(`mirror`, Writable trees), in a checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
+(`<project>.git`), fetched from `<remote>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
 serialises its preparation.
@@ -35,16 +34,15 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote, urlsplit
 
 from ..util import atomic_write_text
 from .gittree import GitError, gc_auto, git
+from .source import project_url
 
 DIR = ".checkouts"
 TABLE = ".checkouts.json"
@@ -53,20 +51,6 @@ CHECKOUT_REFS = "refs/dasteam/checkouts/"
 
 class CheckoutError(Exception):
     """A job's checkout cannot be prepared or is not the one its job's shards ran in."""
-
-
-def unreachable(url: str) -> str | None:
-    """Why the git server `url` cannot be used, None when it can or cannot be told: only a local
-    path (or `file://`) is probed, for being a directory. A remote URL (`ssh://`, `https://`,
-    `git://`, `host:path`) is not, since a repository under it can only be named with a project,
-    which a worker does not have before a job names one."""
-    if url.startswith("file://"):
-        path = unquote(urlsplit(url).path)
-    elif "://" in url or re.match(r"[^/]*:", url):
-        return None
-    else:
-        path = url
-    return None if Path(path).is_dir() else f"{path} is not a directory on this host"
 
 
 def _valid_name(value: object, n: int) -> bool:
@@ -130,7 +114,7 @@ class CheckoutPool:
                 git("--git-dir", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}")
             except GitError:
                 fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                         f"{self.url}/{project}.git", commit)
+                         project_url(self.url, project), commit)
                 try:
                     git(*fetch)
                 except GitError:
@@ -195,7 +179,10 @@ class CheckoutPool:
                     cid = uuid.uuid4().hex[:16]
                     row = {"id": cid, "project": project, "path": str(self.dir / project / cid), "prepared": None}
                     rows.append(row)
-                row.update(state="leased", job=job, commit=commit, last_used=time.time())
+                # What the job's shards did to it (`results`): the results applied, the shards that
+                # ran in it and the undeclared writes reported, for this lease only.
+                row.update(state="leased", job=job, commit=commit, last_used=time.time(), applied=[], runs={},
+                           undeclared=[])
             elif row.get("commit") != commit:
                 raise CheckoutError(f"job {job} holds a checkout of {row.get('commit')}, not {commit}")
             path = Path(row["path"])
@@ -230,6 +217,42 @@ class CheckoutPool:
             return path, how
         finally:
             os.close(fd)
+
+    @contextmanager
+    def job_lock(self, job: str) -> Iterator[str]:
+        """The id of the checkout job `job` holds here, under that checkout's lock: the lock its
+        preparation holds, so that a result applied to it, or made of it, sees no other shard of
+        the job change its index (`results`). Raises `CheckoutError`."""
+        cid = next((str(r["id"]) for r in self.rows() if r.get("state") == "leased" and r.get("job") == job), None)
+        if cid is None:
+            raise CheckoutError(f"job {job} holds no checkout on this host")
+        fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield cid
+        finally:
+            os.close(fd)
+
+    def lease_record(self, cid: str) -> dict[str, Any]:
+        """The lease fields of checkout `cid` (`applied`, `runs`, `undeclared`)."""
+        with self._locked() as rows:
+            row = next((r for r in rows if r["id"] == cid), {})
+            return {k: row.get(k) for k in ("applied", "runs", "undeclared")}
+
+    def note(self, cid: str, *, applied: list[str] | None = None, run: tuple[str, float, float | None] | None = None,
+             undeclared: list[str] | None = None) -> None:
+        """Record on checkout `cid`'s lease: results now applied to it, a shard's run (its start,
+        and its end once it ended), undeclared writes reported."""
+        with self._locked() as rows:
+            row = next((r for r in rows if r["id"] == cid), None)
+            if row is None:
+                return
+            if applied:
+                row["applied"] = [*(row.get("applied") or []), *applied]
+            if run is not None:
+                row["runs"] = {**(row.get("runs") or {}), run[0]: [run[1], run[2]]}
+            if undeclared:
+                row["undeclared"] = [*(row.get("undeclared") or []), *undeclared]
 
     def release(self, keep_jobs: set[str], now: float) -> None:
         """Return the checkouts of jobs not in `keep_jobs` to `ready` (one never prepared for its

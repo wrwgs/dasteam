@@ -47,6 +47,37 @@ action = "prio"
 prio = "low"
 """
 
+NO_BUILD_ANCESTRY_RULE = """
+project = "p"
+queue = "default"
+
+[[submit.rule]]
+match = '^check generated.file$'
+no_build_ancestry = true
+action = "refuse"
+message = "the check needs its producer in the same job"
+
+[nodes.produce]
+kind = "build"
+cmd = ["build", "generated.file"]
+outputs = ["out"]
+
+[nodes.prepare]
+kind = "task"
+cmd = ["prepare"]
+after = ["produce"]
+outputs = []
+
+[nodes.check]
+kind = "task"
+cmd = ["check", "generated.file"]
+after = ["prepare"]
+outputs = []
+
+[recipes.check]
+nodes = ["check"]
+"""
+
 
 class _CliCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -97,6 +128,7 @@ class TestSubmitRules(_CliCase):
             "action = \"warn\"\nmessage = \"m\"": "needs 'match'",
             "action = \"warn\"\nmatch = 'x'": "needs a 'message'",
             "action = \"warn\"\nmatch = 'x'\nmessage = \"m\"\nwhen = 'y'": "unknown key",
+            "action = \"warn\"\nmatch = 'x'\nmessage = \"m\"\nno_build_ancestry = 'yes'": "must be a boolean",
         }
         for body, words in bad.items():
             p = self.ws / "bad.toml"
@@ -149,6 +181,48 @@ class TestSubmitRules(_CliCase):
         # No queue.toml for the workspace: nothing is checked.
         (self.ws / "queue.toml").unlink()
         self.assertEqual(self.q("submit", "--who", "Hector", "--manifest", str(mf))[0], 0)
+
+
+class TestNoBuildAncestryRule(_CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.ws / "queue.toml").write_text(NO_BUILD_ANCESTRY_RULE)
+
+    def submit_manifest(self, *shards: dict) -> tuple[int, str, str]:
+        mf = self.ws / "no-build-ancestry.json"
+        mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": list(shards)}))
+        return self.q("submit", "--who", "Hector", "--manifest", str(mf))
+
+    def build(self) -> dict:
+        return {"id": "produce", "kind": "build", "cmd": ["build", "generated.file"], "outputs": ["out"]}
+
+    def check(self, after: list[str]) -> dict:
+        return {"id": "check", "kind": "task", "cmd": ["check", "generated.file"],
+                "after": after, "outputs": []}
+
+    def test_bare_matching_command_is_refused(self) -> None:
+        rc, _, err = self.submit("Hector", cmd=("check", "generated.file"))
+        self.assertEqual(rc, 64)
+        self.assertIn("shard main: the check needs its producer in the same job", err)
+
+    def test_direct_build_ancestor_exempts_a_manifest_shard(self) -> None:
+        rc, _, err = self.submit_manifest(self.build(), self.check(["produce"]))
+        self.assertEqual(rc, 0, err)
+
+    def test_intermediate_build_ancestor_exempts_a_recipe_shard(self) -> None:
+        rc, _, err = self.q("--file", str(self.ws / "queue.toml"), "run", "--who", "Hector", "--no-notify", "check")
+        self.assertEqual(rc, 0, err)
+
+    def test_matching_build_shard_is_not_selected(self) -> None:
+        build = self.build()
+        build["cmd"] = ["check", "generated.file"]
+        rc, _, err = self.submit_manifest(build)
+        self.assertEqual(rc, 0, err)
+
+    def test_unrelated_build_does_not_exempt_a_shard(self) -> None:
+        rc, _, err = self.submit_manifest(self.build(), self.check([]))
+        self.assertEqual(rc, 64)
+        self.assertIn("shard check: the check needs its producer in the same job", err)
 
 
 class TestHighPriorityApproval(_CliCase):
