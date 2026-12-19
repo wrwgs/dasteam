@@ -4771,13 +4771,40 @@ class LocalStore:
                     out.append(j)
             return out
 
-    def request_cancel(self, job_id: str, shard_id: str | None = None) -> dict[str, Any]:
+    def authorize_queue_hold(self, *, by: str, action: str) -> str:
+        """Authorize `hold` or `resume` as `by`, returning the actor's display name. Admission is
+        queue-wide, so an active manager or architect of any team may act; a developer may not."""
+        if action not in ("hold", "resume"):
+            raise UsageError(f"unknown queue hold action {action!r}")
+        by_key, by_disp = validate_agent(by)
+        roles = ",".join("?" for _ in STAFFING_ROLES)
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                f"SELECT s.role FROM sessions s, json_each(s.topics_json) t "
+                f"WHERE s.agent = ? AND s.state = 'active' AND s.role IN ({roles}) "
+                "ORDER BY s.heartbeat_at DESC LIMIT 1",
+                (by_key, *STAFFING_ROLES),
+            ).fetchone()
+        if not row:
+            raise UsageError(f"queue {action} is for a manager or architect of any team: a hold stops every team's "
+                             "work and needs the owner's approval; ask yours")
+        return by_disp
+
+    def request_cancel(self, job_id: str, shard_id: str | None = None, by: str | None = None) -> dict[str, Any]:
+        """Request cancellation, optionally as `by`. A named actor must be the job's submitter, or
+        a manager or architect of its team; the CLI always names one. Internal cancellation and the
+        owner's authenticated dashboard retain their existing path without an actor."""
+        by_key, by_disp = validate_agent(by) if by is not None else (None, None)
+        ts = now_ts()
         with self._tx(write=True) as conn:
             row = conn.execute(
-                "SELECT state, cancel_shards_json FROM jobs WHERE id = ?", (job_id,)
+                "SELECT queue_name, who, team, state, cancel_shards_json FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
+            if by_key is not None and not self._may_change_job(conn, row, by_key):
+                raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
+                                 f"{row['team']}, cancels job {job_id}")
             if shard_id is None:
                 conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job_id,))
             else:
@@ -4788,7 +4815,10 @@ class LocalStore:
                     "UPDATE jobs SET cancel_shards_json = ? WHERE id = ?",
                     (json.dumps(cur_list), job_id),
                 )
-            return {"job_id": job_id, "shard_id": shard_id, "requested": True}
+        if by_disp is not None:
+            QueueEventLog(self.config.logs_dir, row["queue_name"]).event(
+                "cancel", ts, job=job_id, shard=shard_id, who=row["who"], by=by_disp, requested=True)
+        return {"job_id": job_id, "shard_id": shard_id, "requested": True, "by": by_disp}
 
     def change_job_prio(self, *, job_id: str, prio: str, old: str, by: str, approval: str | None,
                         approved_by: str | None, reason: str | None = None, as_owner: bool = False) -> dict[str, Any]:

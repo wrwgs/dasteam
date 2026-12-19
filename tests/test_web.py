@@ -171,12 +171,12 @@ const store = new Map();
 const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) };
 const card = {}, isTouch = false, memo = {};
 let ui, snap = null;
-const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
+const fresh = () => { ui = { topic: null, openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
                               openAsleep: new Set() }; };
 const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
-eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
+eval([fn("el"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
       fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -185,10 +185,10 @@ const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
 const rosterLine = page.match(/^  section\("roster", .*$/m)[0];
 const managedLine = page.match(/^  const managed = term\.teams[^;]*;/m)[0];  // the managed teams' members: none here
 globalThis.render = () => { const s = snap; eval(managedLine + rosterLine); };
-const member = (agent, parent = null, status = "") =>
-  ({ agent, agent_key: agent.toLowerCase(), parent, topics: ["t1"], role: "member", state: "listening", cli: "claude", age_s: 5, status });
+const member = (agent, parent = null, status = "", topic = "t1") =>
+  ({ agent, agent_key: agent.toLowerCase(), parent, topics: [topic], role: "member", state: "listening", cli: "claude", age_s: 5, status });
 const roster = (status = "") => [member("Hector", null, "lead"), member("Hector.a", "hector", status), member("Hector.b", "hector", "lead too"),
-  member("Hector.b.c", "hector.b", "lead"), member("Priam"), member("Priam.x", "priam"), member("Zed")];
+  member("Hector.b.c", "hector.b", "lead", "t2"), member("Priam"), member("Priam.x", "priam"), member("Zed")];
 const show = s => { snap = { roster: s }; render(); };
 const names = () => byId.roster.all().filter(n => n.className === "name").map(n => n.textContent);
 const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className === "name" && x.textContent === name));
@@ -223,9 +223,9 @@ assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
 toggle("Hector").on.click(click);
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
 assert.deepEqual(JSON.parse(store.get("dasteam-roster-open")), []);
-// The count is of the sub-agents the filter shows: "lead" leaves Hector, Hector.b and Hector.b.c.
-ui.query = "lead"; render();
-assert.deepEqual(names(), ["Hector"]);
+// The count is of the sub-agents the team filter shows: t1 leaves Hector.a and Hector.b, not Hector.b.c (t2).
+ui.topic = "t1"; render();
+assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
 assert.deepEqual(state("Hector"), ["▸ 2 sub-agents", "false", "2 sub-agents"]);
 // A new page load reads the stored choice: Priam open at once.
 store.set("dasteam-roster-open", JSON.stringify(["priam"]));
@@ -610,7 +610,7 @@ assert.equal(cssColor("--term"), "#d0d8e2");
     def test_page_snapshot_message_and_events(self) -> None:
         status, page = self.get("/")
         self.assertEqual(status, 200)
-        self.assertIn(b"<title>dasteam top</title>", page)
+        self.assertIn(b"<title>dasteam</title>", page)
         self.assertLess(page.index(b'id="disk"'), page.index(b'id="swap"'))
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")
