@@ -57,6 +57,18 @@ An explicit `--home` names a store: only `--url` or that home's own `config.toml
 
 Opening the store migrates it forward in place under `PRAGMA user_version`, in one write transaction, so concurrent openers apply a step once. Steps are additive (a column, an index, a table) or drop only what nothing reads, so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. The `_migrate` docstring in `db.py` lists every version.
 
+### Deploying a change that migrates
+
+Every process that opens the store with the new code migrates it, and `queue`, `msg` and `dasteam` on every host run the one shared checkout: pulling the checkout is the moment of the migration, not the dispatcher's restart. A new schema must never meet an old dispatcher (a step may drop a column the old code still reads). The procedure, in order:
+
+1. Back up the store and the config while it is quiet: the store with sqlite's online backup from `python3 -I` (`Connection.backup`), then `PRAGMA integrity_check` on the copy, the config copied, both mode 600, in the state directory under a name with the date.
+2. `queue hold --reason ...` (staff only): running jobs finish, nothing new starts. Wait until no shard is running.
+3. Stop the dispatcher (`dasteam_ctrl down dispatcher`), or do the pull and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then pull.
+4. Start the dispatcher (`dasteam_ctrl up dispatcher`), then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
+5. `queue resume`.
+
+A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.
+
 ## Artifacts
 
 A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) and replaced by a preview, the path and its SHA-256; `--attach FILE` stores attachments the same way. `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. `path_maps = [{ from = "...", to = "..." }]` lets the other side of a bridge resolve the paths natively.
