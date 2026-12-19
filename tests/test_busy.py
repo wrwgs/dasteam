@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -328,6 +329,12 @@ class TestDispatcherAdmission(_BusyCase):
         return self.store.get_queue_meta("default", "last_tick")["busy"]
 
     def test_busy_episode_room_mail_and_counts(self) -> None:
+        # 2026-12-18 23:59:59 PST: pin every owner of a now_ts alias so a real midnight
+        # cannot reset the daily counters halfway through this scenario.
+        fixed = datetime(2026, 12, 19, 7, 59, 59, tzinfo=timezone.utc).timestamp()
+        self.cfg.timezone = "America/Los_Angeles"
+        for owner in (__name__, "dasteam.queue.cli", "dasteam.store.db", "dasteam.queue.dispatcher"):
+            self.enterContext(mock.patch(f"{owner}.now_ts", return_value=fixed))
         # HOLD: nothing starts, so the submitted work stays waiting.
         self.store.set_queue_meta("default", "hold", {"active": True, "reason": "test", "allow": [], "at": now_ts()})
         jobs = [self.submit("Paris")[1].split()[0] for _ in range(2)]  # 8 core-h > 6
