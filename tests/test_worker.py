@@ -549,6 +549,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_e2e_http_worker_shared_remote_dir_dag_and_cli(self) -> None:
         self._run_workload_worker(collection_only=False)
 
+    def test_build_closure_mixed_workers(self) -> None:
+        self._run_workload_worker(collection_only=False, mixed_build_hosts=True)
+
     def test_collection_only_restart_and_optional_shadow_failure(self) -> None:
         predict = ShadowRecorder.predict
         failures = []
@@ -569,7 +572,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_collection_expiry_and_restart_finish_remote_receipt(self) -> None:
         self._run_workload_worker(collection_only=True, stop_during_run="expire")
 
-    def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "") -> None:
+    def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "",
+                             mixed_build_hosts: bool = False) -> None:
         if not hasattr(time, "CLOCK_BOOTTIME"):
             self.enterContext(mock.patch("dasteam.queue.collection_window._elapsed_ns", time.monotonic_ns))
         with tempfile.TemporaryDirectory() as td:
@@ -670,8 +674,24 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             },
                         ],
                     }
+                    if mixed_build_hosts:
+                        local_build_dir = root / "local-build"
+                        local_build_dir.mkdir()
+                        raw["shards"].insert(0, {
+                            "id": "build_local",
+                            "kind": "build",
+                            "cmd": ["python3", "-c", "print('built locally')"],
+                            "cwd": str(local_build_dir),
+                            "outputs": [str(local_build_dir / "built")],
+                            "cores": 1,
+                            "mem_gib": 0.1,
+                            "no_writes": True,
+                        })
+                        raw["shards"][1]["outputs"] = [str(work_dir / "remote-built")]
+                        raw["shards"][1]["no_writes"] = True
                     manifest, _ = validate_manifest(raw, base_dir=work_dir, queue_cfg=cfg1.queue_config("default"))
                     size_inputs(manifest)
+                    task_spec = next(s for s in manifest["shards"] if s["id"] == "task1")
                     rstore.submit_job(
                         job_id="j-e2e",
                         queue_name="default",
@@ -698,8 +718,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                         if tsh["state"] == "running" and tsh.get("attempt_host") == f"{REMOTE_HOST_PREFIX}mac2":
                             if not saw_remote_running:
-                                self.assertEqual(rstore.get_job(job_id="j-e2e")["manifest"]["shards"][1],
-                                                 manifest["shards"][1])
+                                remote_manifest = rstore.get_job(job_id="j-e2e")["manifest"]
+                                self.assertEqual(next(s for s in remote_manifest["shards"] if s["id"] == "task1"),
+                                                 task_spec)
                                 # Restore the attempt while the worker still owns it.
                                 disp._release_lock()
                                 if stop_during_run == "stop":
@@ -718,7 +739,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                     self.assertFalse(disp._collection_open())
                                 self.assertIsNotNone(disp._workload_neighbours)
                                 other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
-                                self.assertIn(manifest["shards"][1]["key_workload"],
+                                self.assertIn(task_spec["key_workload"],
                                               [tokens[0] for tokens in other_tokens if tokens])
                             saw_remote_running = True
                             # Dispatcher must NOT treat worker:mac2 as a foreign dispatcher
@@ -738,6 +759,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                     self.assertEqual((job["host"], bsh["attempt_host"], tsh["attempt_host"]),
                                      (None, f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
+                    if mixed_build_hosts:
+                        local_bsh = next(s for s in job["shards"] if s["shard_id"] == "build_local")
+                        self.assertFalse(str(local_bsh["attempt_host"]).startswith(REMOTE_HOST_PREFIX))
                     self.assertTrue(saw_remote_running)
                     self.assertTrue(saw_cpu_used)
                     # mac2 delivered (unrated: the commands have no standards yet)
@@ -752,7 +776,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # History was recorded for the remote shard too
                     hist_rows = store1.load_shard_history(queue_name="default")
                     self.assertGreaterEqual(len(hist_rows), 2)
-                    remote_key = manifest["shards"][1]["key_exact"]
+                    remote_key = task_spec["key_exact"]
                     self.assertEqual([r["work_done"] for r in hist_rows if r["key_exact"] == remote_key], [0])
                     # The remote shard's resource series reached the dispatcher's series log
                     runs = [json.loads(ln) for ln in disp.series_log.path.read_text(encoding="utf-8").splitlines()]
@@ -760,6 +784,10 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(remote_run["worker"], "mac2")
                     self.assertTrue(remote_run["series"]["mem_gib"])
                     events = [json.loads(line) for line in disp.events.path.read_text().splitlines()]
+                    [closure] = [event for event in events if event["ev"] == "build_closure"]
+                    expected_closure = (None, False, 2) if mixed_build_hosts else ("mac2", True, 1)
+                    self.assertEqual((closure["host"], closure["single_host"], closure["build_shards"]),
+                                     expected_closure)
                     [tree_prep] = [event for event in events if event.get("shard") == "build1"
                                    and event["ev"] == "tree_preparation"]
                     self.assertTrue(tree_prep["ok"])
@@ -768,7 +796,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     [start, end] = [event for event in events if event.get("shard") == "task1"
                                     and event["ev"] in {"start", "end"}]
                     self.assertEqual([start["ev"], end["ev"]], ["start", "end"])
-                    expected = manifest["shards"][1]
+                    expected = task_spec
                     for record in (start, end, remote_run):
                         self.assertEqual((record["job"], record["shard"], record["attempt"], record["worker"]),
                                          ("j-e2e", "task1", 1, "mac2"))
@@ -825,7 +853,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertIsNone(disp._workload_run_store)
                     self.assertIsNone(disp._workload_switch)
                     self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
-                    self.assertIn("delivered 0 s / 5 min (+", frame)
+                    if not mixed_build_hosts:
+                        self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
                 if worker._trash_thread is not None:
                     worker._trash_thread.join(30.0)
@@ -953,6 +982,12 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     return_value=_fake_metrics(cores=16.0, mem_avail_gib=0.3, mem_headroom_gib=0.2),
                 ):
                     worker.tick()
+                # A loaded worker may report that its unit died while its pressure signal is fresh.
+                # The dispatcher must retain the idempotent shard's kill target during lost-unit grace.
+                wstate = store1.get_queue_meta("default", worker_state_key("mac2"))
+                [unit] = wstate["units"].values()
+                unit["alive"] = False
+                store1.set_queue_meta("default", worker_state_key("mac2"), wstate)
                 disp.tick()
                 # Before mac2 executes kill, shard is marked ready/preempted with cleared attempt_host
                 # and MUST NOT be re-dispatched yet (zero double-execution).

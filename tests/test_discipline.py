@@ -231,6 +231,42 @@ class TestDiscipline(unittest.TestCase):
         return TeamMonitor(self.store, self.cfg, manager="Priam", topic="team-t", mem_alert_gib=0.0,
                            listener_grace_s=1e9, **kw)
 
+    def test_slow_monitor_check_logs_its_duration(self) -> None:
+        clock = mock.Mock()
+        clock.monotonic.side_effect = lambda: clock.now
+        clock.now = 0.0
+        mon = self.monitor()
+
+        def check_once() -> list[dict]:
+            clock.now += 1.25
+            return [{}, {}]
+
+        mon.check_once = check_once  # type: ignore[method-assign]
+        err = io.StringIO()
+        with mock.patch("time.monotonic", clock.monotonic), redirect_stderr(err):
+            mon.run(once=True)
+        self.assertEqual(err.getvalue().splitlines(), ["dasteam monitor: check took 1.25 s (fired 2)"])
+
+    def test_monitor_duration_summary_has_the_right_p90(self) -> None:
+        clock = mock.Mock()
+        clock.monotonic.side_effect = lambda: clock.now
+        clock.now = 0.0
+        mon = self.monitor()
+        durations = iter((i / 100.0 for i in range(1, 101)))
+
+        def check_once() -> list[dict]:
+            clock.now += next(durations)
+            return []
+
+        mon.check_once = check_once  # type: ignore[method-assign]
+        err = io.StringIO()
+        with mock.patch("time.monotonic", clock.monotonic), redirect_stderr(err):
+            for _ in range(100):
+                mon.run(once=True)
+        self.assertEqual(err.getvalue().splitlines(), [
+            "dasteam monitor: 100 checks: p50 0.50 s, p90 0.90 s, max 1.00 s",
+        ])
+
     def test_leftover_subagents_are_removed_unless_working(self) -> None:
         for name in ("Hector.done", "Hector.queued", "Hector.listening"):
             self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="x")
