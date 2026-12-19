@@ -59,7 +59,7 @@ const localStorage = {
 const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
-eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "submitAdd", "addBrowse", "termGet", "termPost"].map(fn).join("\n"));
+eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addPromptNote", "addSync", "submitAdd", "addBrowse", "termGet", "termPost"].map(fn).join("\n"));
 const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {
@@ -118,7 +118,7 @@ assert.deepEqual([addCard(t).f.cwd.value, addCard(u).f.cwd.value, addCard(u).f.h
 
 // Reset immediately restores and remembers the team template. An unchanged template stays add-only:
 // the bridge fills it on the host, exactly as before remembered prompts were introduced.
-const reset = button(first.form, /reset.*team.*template/i);
+const reset = button(first.form, /reset to the team's template/i);
 assert.ok(reset, "the prompt has a visible reset-to-template control");
 await reset.on.click();
 assert.equal(first.f.prompt.value, "Template for {name}");
@@ -174,6 +174,7 @@ class TestDirectoryBridge(unittest.TestCase):
         self.root = Path(self.tmp.name)
         bridge = Bridge.__new__(Bridge)
         bridge.team = {"bridge_token": "bridge-secret"}
+        bridge.mg = mock.Mock(host="teamhost")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_bridge_handler(bridge))
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
@@ -214,8 +215,8 @@ class TestDirectoryBridge(unittest.TestCase):
         self.assertEqual(self.dirs(str(work), "wrong")[0], 403)
         code, res = self.dirs(str(work))
         self.assertEqual(code, 200, res)
-        self.assertEqual((res["path"], res["parent"], res["entries"], res["truncated"]),
-                         (str(work), str(self.root), ["Alpha", "beta"], False))
+        self.assertEqual((res["host"], res["path"], res["parent"], res["entries"], res["truncated"]),
+                         ("teamhost", str(work), str(self.root), ["Alpha", "beta"], False))
         self.assertNotIn("never return file contents", json.dumps(res))
         self.assertEqual(self.dirs("work")[0], 400)
         self.assertEqual(self.dirs(str(work / "secret.txt"))[0], 400)

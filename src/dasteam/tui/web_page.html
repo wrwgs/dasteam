@@ -815,6 +815,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
 .taddform textarea { min-height: 4.5em; resize: vertical; width: 100%; }
+.taddform .tbridge { grid-column: 1 / -1; padding: 0; }
 .taddform .tactions { grid-column: 2; display: flex; gap: 8px; align-items: center; }
 .taddform .tcwd { display: flex; gap: 6px; align-items: center; }
 .taddform .tcwd input { flex: 1; }
@@ -3749,18 +3750,22 @@ function addCard(team) {
     ...(team.proxies || []).map(x => el("option", { value: x, text: x }))]);
   const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
   f.cli.addEventListener("change", proxyable); proxyable();
-  const saved = addSaved(team), template = team.prompt_template || "";
-  f.host = el("select", { name: "host" }, [el("option", { value: "", text: "this machine" }),
-    ...(team.ssh_hosts || []).map(x => el("option", { value: x, text: x }))]);
-  f.host.value = saved.host || "";
+  // The first prompt shows the template the host fills in: the team's, else the built-in one.
+  const saved = addSaved(team), own = !!team.prompt_template;
+  const template = team.prompt_template || team.default_prompt_template || "";
+  f.host = el("select", { name: "host" }, el("option", { value: "", text: "this machine" }));
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = saved.prompt === null ? template : saved.prompt;
   f.cwd = input("cwd", { required: "", placeholder: "absolute, same path on each host", value: saved.cwd });
-  const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null };
-  a.reset = el("button", { type: "button", text: "Reset to team template", onclick: () => {
+  const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null,
+              templateName: own ? "the team's template" : "the built-in template (the team has none of its own)" };
+  a.promptNote = el("span", { class: "muted" });
+  f.prompt.addEventListener("input", () => addPromptNote(a));
+  a.reset = el("button", { type: "button", text: own ? "Reset to the team's template" : "Reset to the built-in template", onclick: () => {
     f.prompt.value = template;
     a.saved = { cwd: a.saved.cwd, prompt: null, host: a.saved.host };
     addWrite(team.topic, a.saved);
+    addPromptNote(a);
   } });
   a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the team's host",
                             onclick: () => addBrowse(a) });
@@ -3773,36 +3778,68 @@ function addCard(team) {
   a.dirPath = el("span", { class: "mono" });
   a.dirList = el("div", { class: "tdirlist" });
   a.dirNote = el("span", { class: "muted" });
+  a.dirWhere = el("div", { class: "muted" });
   a.picker = el("div", { class: "tdirpicker" },
-    el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirList, a.dirNote);
+    el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirWhere, a.dirList, a.dirNote);
   a.picker.hidden = true;
   a.note = el("span", { class: "muted" });
   a.button = el("button", { type: "submit", text: "Add member" });
+  a.bridgeNote = el("div", { class: "tnote bad tbridge" });
   const row = (label, field) => [el("label", { text: label }), field];
-  a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
+  a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } }, a.bridgeNote,
     // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
     row("Run on", f.host),
     row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
-    row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset)),
+    row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset, a.promptNote)),
     row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
   a.box = a.form;
+  addPromptNote(a);
+  addSync(a, team);
   return a;
 }
+// Whether the first prompt is the template (sent as none: the host fills it in) or the user's text.
+function addPromptNote(a) {
+  a.promptNote.textContent = a.f.prompt.value.trim() === a.template.trim()
+    ? `${a.templateName}, filled in on the host` : "edited: this text is the first prompt";
+}
+// What the form takes from each snapshot: the SSH hosts as configured now (the selection kept while
+// it is one of them), and whether the team's bridge can serve the form: it is online and runs the
+// code of its checkout. A bridge started before an update answers Browse and Add as the old code
+// did; it reports no code state when it is older than the check itself.
+function addSync(a, team) {
+  a.team = team;
+  const f = a.f, hosts = team.ssh_hosts || [];
+  if (f.host.children.slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
+    const want = f.host.value || addSaved(team).host || "";
+    f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
+    f.host.value = hosts.includes(want) ? want : "";
+  }
+  const code = team.bridge_code, restart = `restart it there: dasteam_ctrl restart managed`;
+  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam_ctrl up managed`
+    : !code ? `the bridge on ${team.host} runs code older than this dashboard (it reports no code state), so Browse and Add may fail: ${restart}`
+    : !code.current ? `the bridge on ${team.host} runs code older than its checkout, so Browse and Add may fail: ${restart}` : "";
+}
+// The directory picker lists on the team's host (the bridge's); a member on an SSH host runs in the
+// same path there. It starts at the working directory given (the last used one), else at the home
+// directory, and at the home directory when the given one cannot be listed.
 async function addBrowse(a, path = null) {
   if (path === null && !a.picker.hidden) { a.picker.hidden = true; return; }
   a.picker.hidden = false;
-  const generation = ++a.dirGeneration;
+  const generation = ++a.dirGeneration, given = a.f.cwd.value.trim();
+  const start = path === null ? (given.startsWith("/") ? given : "") : path;
   a.dirList.replaceChildren(); a.dirNote.textContent = "loading…";
   a.dirSelect.disabled = true; a.dirUp.disabled = true;
   try {
-    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: path === null ? a.saved.cwd : path });
+    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: start });
     if (generation !== a.dirGeneration) return;
     a.cwdPath = res.path; a.dirParent = res.parent;
     a.dirPath.textContent = res.path;
+    const on = a.f.host.value;
+    a.dirWhere.textContent = res.host ? `directories on ${res.host}` + (on && on !== res.host ? `; ${on} runs the member in the same path` : "") : "";
     a.dirUp.disabled = !res.parent; a.dirSelect.disabled = false;
     for (const name of res.entries) {
       const to = (res.path === "/" ? "" : res.path) + "/" + name;
@@ -3810,7 +3847,13 @@ async function addBrowse(a, path = null) {
     }
     a.dirNote.textContent = res.truncated ? "more directories are not shown" : "";
   } catch (e) {
-    if (generation === a.dirGeneration) { a.dirPath.textContent = ""; a.dirNote.textContent = String(e.message || e); }
+    if (generation !== a.dirGeneration) return;
+    if (path === null && start) {
+      await addBrowse(a, "");
+      if (a.cwdPath !== null) a.dirNote.textContent = `${start}: ${e.message || e}; showing the home directory`;
+      return;
+    }
+    a.cwdPath = null; a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = String(e.message || e);
   }
 }
 async function submitAdd(a) {
@@ -3828,6 +3871,7 @@ async function submitAdd(a) {
     a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host };
     addWrite(a.team.topic, a.saved);
     a.note.textContent = "";
+    addPromptNote(a);
     f.name.value = ""; f.model.value = ""; f.args.value = "";
     if (activePopup === "addmember") setPopup(null);
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
@@ -3881,7 +3925,7 @@ function termSync(s) {
     term.add = addCard(team);
     document.getElementById("addbody").replaceChildren(term.add.box);
     setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
-  }
+  } else if (team) addSync(term.add, team);
 }
 function render() {
   if (!snap) return;
