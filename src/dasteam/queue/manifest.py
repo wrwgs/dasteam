@@ -511,10 +511,18 @@ def unknown_pin_host(host: str, known: Collection[str]) -> str:
     return f"pin {host!r}: not a host of this queue (hosts: {names})"
 
 
-def job_pin(raw: dict[str, Any], hosts: Collection[str] | None) -> dict[str, str] | None:
+def pin_refused_team(team: str) -> str:
+    """The refusal of a pin from a job whose team is not in the queue's `pin_teams`."""
+    return (f"pin refused: team {team!r} is not in this queue's pin_teams "
+            "(a pin is for the queue's own tests; ordinary work never names a host)")
+
+
+def job_pin(raw: dict[str, Any], hosts: Collection[str] | None, *, team: str | None = None,
+            pin_teams: Collection[str] = ()) -> dict[str, str] | None:
     """The job's `pin` and `pin_reason` (top level) as stored: `{"host", "reason"}` (the reason on
-    one line), None without a pin. A pin without a reason, a reason without a pin, or (with
-    `hosts`, the queue's hosts by name) a host not among them is refused."""
+    one line), None without a pin. A pin without a reason, a reason without a pin, (with `team`,
+    the job's team) a team not in `pin_teams`, or (with `hosts`, the queue's hosts by name) a
+    host not among them is refused."""
     host, reason = raw.get("pin"), raw.get("pin_reason")
     if host is None and reason is None:
         return None
@@ -526,6 +534,8 @@ def job_pin(raw: dict[str, Any], hosts: Collection[str] | None) -> dict[str, str
     if not reason:
         raise UsageError(f"pin {host!r} needs a reason (--pin-reason, or 'pin_reason' in the manifest): "
                          "a pin is for the queue's own tests; ordinary work never names a host")
+    if team is not None and team not in pin_teams:
+        raise UsageError(pin_refused_team(team))
     if hosts is not None and host not in hosts:
         raise UsageError(unknown_pin_host(host, hosts))
     return {"host": host, "reason": reason}
@@ -648,6 +658,7 @@ def validate_manifest(
     label: str | None = None,
     capabilities: Collection[str] | None = None,
     hosts: Collection[str] | None = None,
+    team: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate & normalize a Job Manifest into canonical JSON.
 
@@ -664,7 +675,8 @@ def validate_manifest(
     each name once) only when it names one, so a shard without it is stored as before.
 
     A job may state `pin` (a host's name) with `pin_reason` (top level; `job_pin`): its shards are
-    placed only on that host. With `hosts` (the queue's hosts by name) a host not among them is
+    placed only on that host. With `team` (the job's team) a pin is refused unless the team is in
+    the queue's `pin_teams`; with `hosts` (the queue's hosts by name) a host not among them is
     refused; the normalized manifest keeps `pin` (`{"host", "reason"}`) only when it names one.
 
     Returns (normalized_manifest, warnings). Raises UsageError on invalid schema/DAG/rules.
@@ -676,7 +688,7 @@ def validate_manifest(
     if ver not in (1, 2):
         raise UsageError(f"unsupported manifest version {ver!r} (expected 1 or 2)")
 
-    pin = job_pin(raw, hosts)
+    pin = job_pin(raw, hosts, team=team, pin_teams=qcfg.pin_teams)
     persistent_tree = raw.get("persistent_tree", False)
     if not isinstance(persistent_tree, bool):
         raise UsageError("manifest 'persistent_tree' must be a boolean")

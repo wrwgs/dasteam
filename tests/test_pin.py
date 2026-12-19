@@ -3,17 +3,20 @@
 on that host, by the filter that places a shard only where its `requires` are
 (`ineligible_reason`), even where another host would finish sooner. The reason is required; a
 host that is neither the dispatcher's nor a registered worker is refused at submit; while the
-pinned host is offline the shards wait with the reason in `queue show`. The pin is kept in the
-job's manifest, shown by `queue show` and in each start event."""
+pinned host is offline the shards wait with the reason in `queue show`. Only a job whose team
+is in the queue's `pin_teams` may pin. The pin is kept in the job's manifest, shown by `queue
+show` and in each start event."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import time
 import unittest
 
+from dasteam.config import QueueConfig, _merge_queue_cfg
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
@@ -24,10 +27,16 @@ from test_requires import _CapCase, _SubmitCase
 WHY = "dasteam's own placement test"
 
 
+def pinning(qcfg: QueueConfig) -> QueueConfig:
+    """The queue's config with the jobs' team (`default`) in `pin_teams`."""
+    return dataclasses.replace(qcfg, pin_teams=["default"])
+
+
 class _PinCase(_Case):
     def submit_pinned(self, job_id: str, shards: list[dict], host: str) -> None:
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards, "pin": host, "pin_reason": WHY},
-                                        base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+                                        base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
+                                        check_paths=False, team="default")
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
                               label=job_id, manifest=manifest)
 
@@ -87,7 +96,8 @@ class TestPinnedHostMayNotRunIt(_CapCase):
     def test_the_shard_waits_with_the_pinned_hosts_reason(self) -> None:
         manifest, _ = validate_manifest({"workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
                                          "shards": self.requiring(NO_BUILD_JOB, t1=["torch"])},
-                                        base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+                                        base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
+                                        check_paths=False, team="default")
         self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
                               label="j", manifest=manifest)
         self.until(lambda: self.rows(self.store.get_job("j"))["t2"]["state"] == "done")
@@ -99,8 +109,14 @@ class TestPinnedHostMayNotRunIt(_CapCase):
 
 
 class TestSubmit(_SubmitCase):
+    # The submitter's team (Hector is in no team: `default`) may pin in this queue.
+    pin_teams: list[str] | None = ["default"]
+
     def setUp(self) -> None:
         super().setUp()
+        self.home.mkdir(exist_ok=True)
+        teams = "" if self.pin_teams is None else f"pin_teams = {json.dumps(self.pin_teams)}\n"
+        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\n{teams}")
         self.dispatcher_defines({})  # the dispatcher published its host's name
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
 
@@ -170,10 +186,70 @@ class TestSubmit(_SubmitCase):
         self.assertEqual(self.pinned()[0], 0)
         self.assertNotIn("pin", self.stored()["manifest"])
 
+    def test_a_team_in_pin_teams_may_pin_and_its_job_is_its_team(self) -> None:
+        self.store.create_topic("placement")
+        self.store.join_session(session_id="h", agent="Hector", topics=["placement"], status="testing")
+        self.write_pin_teams(["placement"])
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        self.assertEqual((self.stored()["team"], self.stored()["manifest"]["pin"]["host"]), ("placement", "mac2"))
+
+    def test_a_team_outside_pin_teams_is_refused_naming_the_rule(self) -> None:
+        self.store.create_topic("verex")
+        self.store.join_session(session_id="h", agent="Hector", topics=["verex"], status="testing")
+        self.write_pin_teams(["placement"])
+        rc, err = self.pinned("--pin", "mac2", "--pin-reason", WHY)
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("pin refused: team 'verex' is not in this queue's pin_teams (a pin is for the queue's own tests; "
+                      "ordinary work never names a host)", err)
+        self.nothing_stored()
+        path = self.root / "m.json"  # a manifest's pin alike
+        path.write_text(json.dumps({"label": "m", "workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
+                                    "shards": [{"id": "t", "cmd": ["true"], "after": []}]}))
+        rc, err = self.submit("--manifest", str(path))
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("pin refused: team 'verex'", err)
+        self.nothing_stored()
+
+    def test_a_team_outside_pin_teams_submits_unpinned_work_as_before(self) -> None:
+        self.write_pin_teams(["placement"])
+        self.assertEqual(self.pinned()[0], 0)
+        self.assertNotIn("pin", self.stored()["manifest"])
+
+    def write_pin_teams(self, teams: list[str]) -> None:
+        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\npin_teams = {json.dumps(teams)}\n")
+
     def test_a_pin_must_be_a_host_name(self) -> None:
         with self.assertRaisesRegex(UsageError, "'pin' must be a host name"):
             validate_manifest({"workspace": str(self.ws), "pin": ["mac2"], "pin_reason": WHY,
                                "shards": [{"id": "t", "cmd": "x", "after": []}]}, base_dir=self.ws, check_paths=False)
+
+
+class TestSubmitWithoutPinTeams(_SubmitCase):
+    """`pin_teams` unset (the default, none): every pin is refused, also from the `default` team."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dispatcher_defines({})
+        self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
+
+    def test_every_pin_is_refused(self) -> None:
+        for config in (f"[queues.{QUEUE}]\n", f"[queues.{QUEUE}]\npin_teams = []\n"):
+            self.home.mkdir(exist_ok=True)
+            (self.home / "config.toml").write_text(config)
+            rc, err = self.submit("--cwd", str(self.ws), "--no-writes", "--after", "none",
+                                  "--pin", "mac2", "--pin-reason", WHY, "--", "true")
+            self.assertEqual(rc, EX_USAGE)
+            self.assertIn("pin refused: team 'default' is not in this queue's pin_teams", err)
+            self.assertEqual(self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10), [])
+
+
+class TestPinTeamsConfig(unittest.TestCase):
+    def test_pin_teams_is_a_list_of_team_names(self) -> None:
+        self.assertEqual(QueueConfig().pin_teams, [])
+        self.assertEqual(_merge_queue_cfg("q", {"pin_teams": ["a", "b"]}).pin_teams, ["a", "b"])
+        for bad in ("a", ["a", ""], [1]):
+            with self.assertRaisesRegex(ValueError, "queues.q.pin_teams must be a list of team names"):
+                _merge_queue_cfg("q", {"pin_teams": bad})
 
 
 if __name__ == "__main__":

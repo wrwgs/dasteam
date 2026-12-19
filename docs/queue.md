@@ -242,6 +242,7 @@ Each host runs the probes at its start (the dispatcher for its own host; each wo
 A test of the queue itself (dasteam's own tests: placement, a worker's behaviour) may need its job on one named host. Only those name a host; ordinary work never does, as placement is the queue's. The job states it at the top of its manifest, `"pin": "<host>"` with `"pin_reason": "<why>"` (single command, or over a manifest's: `--pin HOST --pin-reason WHY`). Every shard of the job is placed only on that host: the pin is a host filter in the same place as `requires` (a host that is not the pinned one is not eligible), so the pinned host is chosen even where another would finish sooner, and the shard still meets that host's own rules (its capabilities, host trees, what it accepts).
 
 - **The reason is required**: a pin without `pin_reason` (or with an empty one), and a reason without a pin, are refused at submit.
+- **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
 - **The host must be the queue's**: the dispatcher's host (by the name it publishes, `queue workers`) or a registered worker, online or not; any other name is refused at submit, naming the hosts.
 - **An offline host makes the job wait**, as a shard whose capabilities no online host has does (`queue show`: `pinned to mac2: it is not online`, glyph `⚙`); when the pinned host is online but may not run a shard whatever the load, the shard waits with that host's reason (`pinned to mac2, which may not run it: it lacks torch`).
 - **Recorded on the job**: the manifest keeps `pin` (`{"host", "reason"}`), `queue show` prints `pinned to <host>: <reason>`, and every start event of the job carries `pin`.
@@ -448,6 +449,7 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
+| `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-host-for-the-queues-own-tests) a host |
 | `services` | `[]` | Shared services (names, or `[queues.<q>.services.<name>]` tables) |
 | `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](#archive-transfer) of build outputs over `remote_dir`; its cache cap |

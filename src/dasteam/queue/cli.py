@@ -1204,10 +1204,12 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.pin_reason is not None:
                 raw["pin_reason"] = args.pin_reason
 
+            pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
             manifest, warns = validate_manifest(
                 raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
                 capabilities=_defined_capabilities(store, queue_name),
-                hosts=_queue_hosts(store, queue_name) if raw.get("pin") is not None else None,
+                hosts=_queue_hosts(store, queue_name) if pinned else None,
+                team=_team(store, args, _resolve_who(store, args.who)) if pinned else None,
             )
             if args.verbose:
                 for w in warns:
