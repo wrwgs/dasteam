@@ -85,6 +85,22 @@ class TestServeUntilSignalled(unittest.TestCase):
         serve_until_signalled(server, poll_interval=0.05)
         self.assertEqual({s: signal.getsignal(s) for s in before}, before)
 
+    def test_a_signal_in_ready_stops_the_loop_once_it_runs(self) -> None:
+        # `ready` is what the servers print their startup line from: a supervisor sends SIGTERM on reading
+        # it, so the handlers must already be installed there (otherwise the default action kills the process).
+        server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: None)
+        self.addCleanup(server.server_close)
+        called: list[bool] = []
+
+        def ready() -> None:
+            called.append(True)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        serve_until_signalled(server, poll_interval=0.05, ready=ready)
+        self.assertEqual(called, [True])
+        self.assertEqual({s: signal.getsignal(s) for s in before}, before)
+
 
 if __name__ == "__main__":
     unittest.main()
