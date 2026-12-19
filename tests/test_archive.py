@@ -1,0 +1,184 @@
+"""Build outputs as one archive on the shared directory (`archive`): pack, unpack, eviction."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from dasteam.queue import archive, gittree
+
+
+def _git(ws: Path, *args: str) -> None:
+    subprocess.check_output(["git", "-C", str(ws), "-c", "user.name=Queue Test", "-c", "user.email=q@example.com",
+                             "-c", "commit.gpgsign=false", *args], stderr=subprocess.STDOUT)
+
+
+def _checkout(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    _git(root, "init", "--quiet")
+    _git(root, "add", ".")
+    _git(root, "commit", "--quiet", "-m", "source")
+    return root
+
+
+SOURCES = {"pkg/A.lean": "def a := 1", "pkg/lean-toolchain": "v4", "dep/B.lean": "def b := 2", ".gitignore": ".lake\n"}
+DIRS = ["dep", "pkg"]
+OUTPUTS = ["pkg/.lake"]
+
+
+class ArchiveCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.archives = self.tmp / "remote" / "archives"
+        # The building tree: a dirty workspace (an edit and an untracked file), built.
+        self.home = _checkout(self.tmp / "home", SOURCES)
+        (self.home / "pkg/A.lean").write_text("def a := 3")
+        (self.home / "pkg/New.lean").write_text("def n := 4")
+        (self.home / "pkg/.lake/build/lib").mkdir(parents=True)
+        (self.home / "pkg/.lake/build/lib/A.olean").write_bytes(b"olean-A" * 100)
+        (self.home / "pkg/.lake/build/lib/New.olean").write_bytes(b"olean-N")
+        self.built_from = self.ident(self.home)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def ident(self, root: Path) -> dict[str, str]:
+        got, why = gittree.identity(root, DIRS)
+        self.assertIsNone(why)
+        assert got is not None
+        return got
+
+    def target(self, changes: dict[str, str] | None = None) -> Path:
+        """Another tree with the home workspace's sources as they are (plus `changes`)."""
+        files = {**SOURCES, "pkg/A.lean": "def a := 3", "pkg/New.lean": "def n := 4", **(changes or {})}
+        return _checkout(self.tmp / f"target-{len(list(self.tmp.iterdir()))}", files)
+
+    def key(self) -> str:
+        return archive.build_key(self.built_from, DIRS, ["lake", "build"], str(self.home / "pkg"),
+                                 [str(self.home / "pkg/.lake")], {"PATH": "/bin", "QUEUE_TOKEN": "t"}, str(self.home))
+
+    def pack(self) -> tuple[bool, str]:
+        return archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), self.built_from, DIRS)
+
+
+class TestPackUnpack(ArchiveCase):
+    def test_a_dirty_tree_ships(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        tgt = self.target()
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        self.assertTrue(ok, what)
+        for rel in ("pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/New.olean"):
+            self.assertEqual((tgt / rel).read_bytes(), (self.home / rel).read_bytes())
+        src_st, tgt_st = (self.home / OUTPUTS[0] / "build/lib/A.olean").stat(), (tgt / OUTPUTS[0] / "build/lib/A.olean").stat()
+        self.assertEqual(int(src_st.st_mtime), int(tgt_st.st_mtime))
+
+    def test_a_tree_differing_in_one_source_file_does_not(self) -> None:
+        self.assertTrue(self.pack()[0])
+        tgt = self.target({"dep/B.lean": "def b := 5"})
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        self.assertFalse(ok)
+        self.assertIn("other sources", what)
+        self.assertFalse((tgt / "pkg/.lake").exists())
+
+    def test_an_unknown_identity_does_not(self) -> None:
+        self.assertTrue(self.pack()[0])
+        tgt = self.target()
+        self.assertFalse(archive.unpack(self.archives, self.key(), tgt, None, DIRS)[0])
+
+    def test_a_lost_archive_is_a_miss(self) -> None:
+        self.assertTrue(self.pack()[0])
+        tar_p, _ = archive.paths(self.archives, self.key())
+        tar_p.unlink()
+        tgt = self.target()
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        self.assertFalse(ok)
+        self.assertIn("not there", what)
+
+    def test_pack_refuses_a_workspace_changed_since_its_build(self) -> None:
+        (self.home / "dep/B.lean").write_text("def b := 9")
+        ok, what = self.pack()
+        self.assertFalse(ok)
+        self.assertIn("changed since its build", what)
+        self.assertIsNone(archive.record(self.archives, self.key()))
+        self.assertFalse(self.archives.exists() and any(self.archives.iterdir()))
+
+    def test_unpack_replaces_files_and_never_writes_through_a_hard_link(self) -> None:
+        self.assertTrue(self.pack()[0])
+        tgt = self.target()
+        cache = self.tmp / "cache-object"
+        cache.write_bytes(b"cached")
+        (tgt / "pkg/.lake/build/lib").mkdir(parents=True)
+        os.link(cache, tgt / "pkg/.lake/build/lib/A.olean")
+        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)[0])
+        self.assertEqual(cache.read_bytes(), b"cached")
+        self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
+
+    def test_the_key_names_no_host_tree_and_no_attempt(self) -> None:
+        tgt = self.target()
+        theirs = archive.build_key(self.ident(tgt), DIRS, ["lake", "build"], str(tgt / "pkg"), [str(tgt / "pkg/.lake")],
+                                   {"PATH": "/bin", "QUEUE_TOKEN": "other"}, str(tgt))
+        self.assertEqual(theirs, self.key())
+
+    def test_command_line_exit_status(self) -> None:
+        env = {**os.environ, archive.IDENT_ENV: json.dumps(self.ident(self.home)),
+               "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
+        base = [sys.executable, "-m", "dasteam.queue.archive"]
+        common = ["--dir", str(self.archives), "--key", self.key(), "--dirs", ",".join(DIRS)]
+        rc = subprocess.run([*base, "pack", *common, "--root", str(self.home), "--built-from",
+                             json.dumps(self.built_from), "--", *OUTPUTS], env=env, capture_output=True).returncode
+        self.assertEqual(rc, 0)
+        tgt = self.target({"dep/B.lean": "other"})
+        miss = subprocess.run([*base, "unpack", *common, "--root", str(tgt)],
+                              env={**env, archive.IDENT_ENV: json.dumps(self.ident(tgt))}, capture_output=True)
+        self.assertEqual(miss.returncode, archive.ARCHIVE_MISS_EXIT, miss.stdout)
+
+
+class TestEvict(ArchiveCase):
+    def _archive(self, key: str, size: int, used: float) -> None:
+        self.archives.mkdir(parents=True, exist_ok=True)
+        tar_p, meta_p = archive.paths(self.archives, key)
+        tar_p.write_bytes(b"x" * size)
+        meta_p.write_text(json.dumps({"key": key, "size": size}))
+        os.utime(meta_p, (used, used))
+
+    def test_the_cap_evicts_the_least_recently_used_and_keeps_one_in_use(self) -> None:
+        now = time.time()
+        self._archive("old", 400, now - 300)
+        self._archive("busy", 400, now - 200)
+        self._archive("mid", 400, now - 100)
+        self._archive("new", 400, now)
+        gone = archive.evict(self.archives, 900, in_use={"busy"})
+        self.assertEqual(gone, ["old", "mid"])
+        self.assertIsNone(archive.record(self.archives, "old"))
+        self.assertIsNotNone(archive.record(self.archives, "busy"))
+        self.assertIsNotNone(archive.record(self.archives, "new"))
+
+    def test_an_unpack_makes_an_archive_recent(self) -> None:
+        self.assertTrue(self.pack()[0])
+        _, meta_p = archive.paths(self.archives, self.key())
+        os.utime(meta_p, (time.time() - 1000, time.time() - 1000))
+        self._archive("newer", 10, time.time() - 500)
+        tgt = self.target()
+        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)[0])
+        size = archive.record(self.archives, self.key())["size"]  # type: ignore[index]
+        self.assertEqual(archive.evict(self.archives, size), ["newer"])
+
+    def test_a_record_without_its_archive_is_dropped(self) -> None:
+        self._archive("k", 10, time.time())
+        archive.paths(self.archives, "k")[0].unlink()
+        archive.evict(self.archives, 10**9)
+        self.assertFalse(archive.paths(self.archives, "k")[1].exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
