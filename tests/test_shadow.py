@@ -38,7 +38,7 @@ from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.store.db import LocalStore
-from cluster import Cluster
+from cluster import COORDINATOR, Cluster
 from test_git_source import commit_workspace
 
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)

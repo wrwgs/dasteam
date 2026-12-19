@@ -1409,14 +1409,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             if tick:
                 hold_s = hold_s or (" [HOLD]" if tick.get("hold") else "")
                 hold_s += _waiting_words(tick)
-                slab = tick.get("mem_slab_gib")
-                slab_s = f" slab {slab:.1f}G" if slab is not None else ""
-                workers_map = tick.get("workers") or {}
-                w_s = f" | workers={len(workers_map)}" if workers_map else ""
+                # The workers' together (`last_tick.workers`): the scheduler's counted cores of their
+                # budgets, and their memory available.
+                workers_map = [w for w in (tick.get("workers") or {}).values() if isinstance(w, dict)]
+                used = sum(float(w.get("cpu_used") or 0.0) for w in workers_map)
+                budget = sum(float(w.get("cpu_budget") or 0.0) for w in workers_map)
+                avail = sum(float(w.get("mem_avail_gib") or 0.0) for w in workers_map)
                 print(
                     f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
-                    f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
-                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room){w_s}"
+                    f"| cpu {used:.1f}/{budget:.1f} | mem {avail:.1f}G avail | workers={len(workers_map)}"
                 )
             elif hold_s:
                 print(f"queue={queue_name}{hold_s}")

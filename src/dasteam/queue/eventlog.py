@@ -48,7 +48,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
-`shard`, `attempt`, `worker` (null on the dispatcher's host), `who`, `key_exact`, `key_family`,
+`shard`, `attempt`, `worker` (null in an event from before every shard ran on a worker), `who`, `key_exact`, `key_family`,
 `kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `peak_at_s`, `started_at`, the `end` event's
 `nfs_meta_ops_s` and `nfs_meta_exec_ms` when present, and `series`:
 `interval_s` and, one value per slot of that many seconds from the start, `mem_gib` (largest

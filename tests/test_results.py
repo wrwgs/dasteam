@@ -33,7 +33,6 @@ from dasteam.queue.scheduler import (
     _WorkerState,
     job_terminal_state,
     shard_specs,
-    writes_home_wait,
 )
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
@@ -443,25 +442,11 @@ class TestPlacement(unittest.TestCase):
         specs = shard_specs(job)
         cand = CandidateShard(job_id="j1", shard_id="S", who="a", team="t", prio="medium", spec=specs["S"],
                               ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, has_commit=True)
-        base = dict(name="m2", allow_exclusive=False, is_local=False,
+        base = dict(name="m2", allow_exclusive=False,
                     cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, active_mem_items=[],
                     running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertEqual(_WorkerState(**base, checkouts=False).ineligible_reason(cand, None), "no-checkouts")
         self.assertIsNone(_WorkerState(**base, checkouts=True).ineligible_reason(cand, None))
-
-    def test_a_shard_after_a_writer_that_ran_elsewhere_waits_home_until_its_result_is_applied(self) -> None:
-        rows = [{"shard_id": "B", "state": "done"}, {"shard_id": "W", "state": "done",
-                                                      "result": {"commit": "r" * 40, "n_files": 1}},
-                {"shard_id": "S", "state": "ready"}]
-        job = _job(SHARDS[:3], rows)
-        specs = shard_specs(job)
-        self.assertEqual(writes_home_wait(job, specs, "S"), "writes-applying:W")
-        rows[1]["result"]["apply"] = {"state": "kept", "clashes": ["res/b.txt"]}
-        self.assertEqual(writes_home_wait(job, specs, "S"), "writes-kept:W")
-        rows[1]["result"]["apply"] = {"state": "applied"}
-        self.assertIsNone(writes_home_wait(job, specs, "S"))
-        rows[1]["result"] = {"commit": "r" * 40, "home": True, "apply": {"state": "applied"}}
-        self.assertIsNone(writes_home_wait(job, specs, "S"))  # it ran home: its writes are there
 
     def test_a_job_ends_only_once_its_apply_rows_have_ended(self) -> None:
         rows = [{"shard_id": s, "state": "done"} for s in ("B", "W", "S")]

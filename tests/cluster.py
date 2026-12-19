@@ -14,17 +14,22 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from unittest import mock
 
 from dasteam.config import DasteamConfig, QueueConfig
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.scheduler import RunningShardView, WorkerView, host_capacity
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
 TERMINAL = ("done", "failed", "cancelled")
+COORDINATOR = "coordinator"  # the coordinator's build server
+# A job's commit as submit records it (`source.Snapshot.manifest_source`), for a job given to
+# `plan` directly: a worker runs a shard only in a checkout of one.
+COMMIT = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": "/ws"}
 GIT_ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
@@ -62,6 +67,23 @@ def metrics(*, swap_out_mib_s: float = 0.0, headroom_gib: float = 38.0, busy_pct
 BUSY = metrics(swap_out_mib_s=8.0)  # a host that starts nothing
 
 
+def worker_view(cfg: QueueConfig, name: str = "h", *, cores_effective: float, outside_busy_cores: float = 0.0,
+                mem_headroom_gib: float = 0.0, queue_mem_room_gib: float | None = None,
+                running: Iterable[RunningShardView] = (), capabilities: Iterable[str] = (),
+                allow_exclusive: bool = True, backpressure: str | None = None) -> WorkerView:
+    """The dispatcher's view of build server `name` (with checkouts) whose worker measured this
+    load, as it publishes it (`host_capacity`), running `running` (views naming it), for `plan`
+    without a cluster."""
+    running = list(running)
+    assert all(r.worker == name for r in running), "a running view names the worker it runs on"
+    budget, room = host_capacity(cfg, cores_effective=cores_effective, outside_busy_cores=outside_busy_cores,
+                                 mem_headroom_gib=mem_headroom_gib, queue_mem_room_gib=queue_mem_room_gib)
+    return WorkerView(name=name, allow_exclusive=allow_exclusive, checkouts=True, cpu_budget=budget,
+                      cpu_used=sum(r.counted_cores for r in running), avail_room_gib=room, running=running,
+                      backpressure=backpressure, max_starts=cfg.start_limit(queue_mem_room_gib),
+                      capabilities=frozenset(capabilities))
+
+
 class Cluster:
     """The dispatcher of `queue_name` on `store`, the coordinator's build server `coordinator`
     (unless `coordinator` is False) and the build servers `add_worker` adds, under `root`. Use as
@@ -75,7 +97,7 @@ class Cluster:
         self.disp = Dispatcher(store, cfg, queue_name=queue_name, **dispatcher)
         if lock:
             self.disp._acquire_lock()
-        self.coordinator = "coordinator"
+        self.coordinator = COORDINATOR
         self.workers: dict[str, QueueWorker] = {}
         self.load: dict[str, HostMetrics] = {}
         if coordinator:

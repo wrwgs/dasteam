@@ -17,7 +17,7 @@ from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.scheduler import Accounts, History, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
-from cluster import git_server_toml, git_workspace
+from cluster import COORDINATOR, git_server_toml, git_workspace, worker_view
 
 
 class TestQueuePrio(unittest.TestCase):
@@ -87,8 +87,8 @@ class TestQueuePrio(unittest.TestCase):
 
         def first_start() -> list[str]:
             jobs = self.store.list_jobs(queue_name="default", active_only=True)
-            pr = plan(jobs=jobs, running=[], cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
-                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts())
+            pr = plan(jobs=jobs, running=[],
+                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts(), workers=[worker_view(cfg, COORDINATOR, cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=[])])
             return [s.job_id for s in pr.starts]
 
         self.assertEqual(first_start(), [older])  # room for one: the older job of the same class
@@ -118,8 +118,8 @@ class TestQueuePrio(unittest.TestCase):
 
         def first_start() -> list[tuple[str, str]]:
             jobs = self.store.list_jobs(queue_name="default", active_only=True)
-            pr = plan(jobs=jobs, running=[], cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
-                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts())
+            pr = plan(jobs=jobs, running=[],
+                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts(), workers=[worker_view(cfg, COORDINATOR, cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=[])])
             return [(s.job_id, s.shard_id) for s in pr.starts]
 
         self.assertEqual(first_start(), [(jid, "s2")])

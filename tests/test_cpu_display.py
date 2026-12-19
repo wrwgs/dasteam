@@ -3,6 +3,8 @@ a shard counts once it has a measured rate. The scheduler's own CPU numbers do n
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import socket
 import sys
@@ -17,12 +19,14 @@ from unittest import mock
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue import cli
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect
 from dasteam.tui.top import Style, _format_workers_line, _job_worker_tag, fmt_cores, render_frame
+from cluster import Cluster, metrics
 from test_git_source import submit_commit, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -241,6 +245,34 @@ class TestRemoteShardCpu(_QueueCase):
             self.finish(self.worker)
         finally:
             self.disp._release_lock()
+
+
+class TestStatusHeader(unittest.TestCase):
+    def test_the_header_counts_the_workers_capacity_and_no_host_of_the_dispatchers(self) -> None:
+        # The coordinator's worker (8 cores) and m2 (16 cores); the dispatcher's own machine runs
+        # no shard, so `queue list` shows the cores and memory of the workers together.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, git_root=str(root / "git"))
+            store = LocalStore(cfg)
+            try:
+                with Cluster(store, cfg, root, lock=False) as c:
+                    c.add_worker("m2", cfg=c.coordinator_config())
+                    c.load["m2"] = metrics(cores=16)
+                    c.tick_workers()
+                    c.tick()
+                    states = [store.get_queue_meta("default", worker_state_key(n)) for n in (c.coordinator, "m2")]
+                    budget = sum(float(st["cpu_budget"]) for st in states)
+                    avail = sum(float(st["mem_avail_gib"]) for st in states)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(cli.run_cli(["--home", str(root / "home"), "list"]), 0)
+                header = out.getvalue().splitlines()[0]
+                self.assertGreater(budget, 0.0)
+                self.assertIn(f"| cpu 0.0/{budget:.1f} | mem {avail:.1f}G avail | workers=2", header)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

@@ -38,7 +38,8 @@ from . import cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .services import MachineServices
-from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
+from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_admission_backpressure,
+                        reclaim_thrashing)
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -880,22 +881,15 @@ class QueueWorker:
         queue_busy = self._queue_cpu.busy_cores()
         queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
-        cpu_budget = max(1.0, self.qcfg.target_cpu * metrics.cores_effective - outside_busy)
-        if self.qcfg.cpu_limit_cores is not None and self.qcfg.cpu_limit_cores > 0:
-            cpu_budget = min(cpu_budget, float(self.qcfg.cpu_limit_cores))
-
         headroom = float(metrics.mem_headroom_gib or 0.0)
         queue_mem_room = self.containment.queue_mem_room_gib()
         queue_working_set = self.containment.queue_working_set_gib()
         queue_priv = self.containment.queue_mem_priv_gib()
         if queue_priv is None:
             queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
-        host_avail = headroom - self.qcfg.mem_reserve_gib
-        avail_room = (
-            min(host_avail, queue_mem_room - self.qcfg.mem_cgroup_reserve_gib)
-            if queue_mem_room is not None
-            else host_avail
-        )
+        cpu_budget, avail_room = host_capacity(self.qcfg, cores_effective=metrics.cores_effective,
+                                               outside_busy_cores=outside_busy, mem_headroom_gib=headroom,
+                                               queue_mem_room_gib=queue_mem_room)
 
         mem_psi = self.containment.queue_mem_pressure()
         cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)

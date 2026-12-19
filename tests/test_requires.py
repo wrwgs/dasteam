@@ -23,7 +23,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import LOCAL_HOST, Accounts, History, PlanEstimate, WorkerView, plan
+from dasteam.queue.scheduler import Accounts, History, PlanEstimate, WorkerView, plan
 from dasteam.queue.worker import QueueWorker, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
@@ -166,12 +166,11 @@ class TestNoRequiresPlacesAsBefore(unittest.TestCase):
             def est(cand: Any, worker: str | None) -> PlanEstimate:
                 return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=float(cand.spec["cores"]),
                                     expected_s=60.0 * (0.5 if worker == "mac2" else 1.0))
-            workers = [WorkerView(name=LOCAL_HOST, allow_exclusive=True,
-                                  is_local=True, cpu_budget=4.0, avail_room_gib=20.0, capabilities=caps),
+            workers = [WorkerView(name="coordinator", allow_exclusive=True, checkouts=True,
+                                  cpu_budget=4.0, avail_room_gib=20.0, capabilities=caps),
                        WorkerView(name="mac2", checkouts=True, cpu_budget=6.0,
                                   avail_room_gib=20.0, capabilities=caps)]
-            res = plan(jobs=json.loads(json.dumps(jobs)), running=[], cores_effective=16.0, outside_busy_cores=0.0,
-                       mem_headroom_gib=20.0, accounts=Accounts(), history=History(),
+            res = plan(jobs=json.loads(json.dumps(jobs)), running=[], accounts=Accounts(), history=History(),
                        cfg=QueueConfig(max_starts_per_tick=8), now=200.0, workers=workers, estimate=est)
             return ([(c.job_id, c.shard_id, c.worker) for c in res.starts], res.placed, res.blocked_reasons)
 

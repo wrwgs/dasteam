@@ -28,7 +28,6 @@ from dasteam.queue.workload_model import NAMESPACE
 from dasteam.queue.collection_window import arm, permit_path, stop
 from dasteam.queue.shadow import ShadowRecorder
 from dasteam.queue.scheduler import (
-    LOCAL_HOST,
     Accounts,
     History,
     PlanResult,
@@ -49,6 +48,7 @@ from dasteam.tui.snapshot import collect as collect_snapshot
 from dasteam.tui.top import Style, render_frame
 from dasteam.util import now_ts
 from test_git_source import submit_commit, worker_config
+from cluster import COORDINATOR
 
 
 def _fake_metrics(
@@ -172,16 +172,16 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "manifest": {"shards": [spec], "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40,
                                                       "root": "/ws"},
                          # A build's job is pinned to the dispatcher's host (its placement name): only it runs it.
-                         **({"pin": {"host": LOCAL_HOST, "reason": "test"}} if kind == "build" else {})},
+                         **({"pin": {"host": COORDINATOR, "reason": "test"}} if kind == "build" else {})},
             "shards": [{"shard_id": sid, "state": "ready", "ready_at": ready_at}],
         }
 
     def test_build_stays_local_and_task_balances_to_remote(self) -> None:
         cfg = QueueConfig(max_starts_per_tick=4)
         local = WorkerView(
-            name=LOCAL_HOST,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=10.0,
             cpu_used=8.0,  # 2 cores free: the build takes them, the task would wait here
             avail_room_gib=10.0,
@@ -189,7 +189,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -202,25 +201,22 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = plan(
             jobs=jobs,
             running=[],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=20.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=110.0,
-            workers=[local, remote],
+            workers=[local, remote]
         )
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed[("j1", "b1")], LOCAL_HOST)
+        self.assertEqual(placed[("j1", "b1")], COORDINATOR)
         self.assertEqual(placed[("j2", "t1")], "mac2")
 
     def _local(self, running: list[RunningShardView] | None = None, **kw) -> WorkerView:
         running = running or []
         args = dict(
-            name=LOCAL_HOST,
+            name=COORDINATOR,
             allow_exclusive=True,
-            is_local=True,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=sum(r.counted_cores for r in running),
             avail_room_gib=24.0,
@@ -234,7 +230,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         args = dict(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=sum(r.counted_cores for r in running),
@@ -250,21 +245,17 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             job_id=jid, shard_id="r", who="bob", team="default", prio="medium",
             writes=writes or [], pools=pools or {}, bound_gib=2.0, mem_gib=1.0, counted_cores=2.0,
             started_at=90.0, expected_s=60.0, worker=worker,
-            tree="home" if worker in (None, LOCAL_HOST) else "host",  # a worker runs it in a checkout
         )
 
-    def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView] | None):
+    def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView]):
         return plan(
             jobs=jobs,
             running=running,
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=24.0,
             accounts=Accounts(),
             history=History(),
             cfg=QueueConfig(max_starts_per_tick=8),
             now=110.0,
-            workers=workers,
+            workers=workers
         )
 
     def test_writes_in_a_checkout_hold_only_it_and_exclusive_is_per_host(self) -> None:
@@ -281,10 +272,10 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         # The writer runs in its own job's checkout on mac2: the write lock j0 holds in its
         # checkout there does not hold it.
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_HOST, ("j_wr", "wr1"): "mac2", ("j_ok", "ok1"): "mac2"})
+        self.assertEqual(placed, {("j_ex", "ex1"): COORDINATOR, ("j_wr", "wr1"): "mac2", ("j_ok", "ok1"): "mac2"})
 
     def test_waiting_exclusive_drains_only_its_host(self) -> None:
-        local_busy = self._running("j0", LOCAL_HOST)
+        local_busy = self._running("j0", COORDINATOR)
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_t", "t1", kind="task"),
@@ -295,12 +286,12 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         # A task of the lead's class moves to the remote worker; a strictly higher class still
         # starts on the draining host.
-        self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): LOCAL_HOST})
+        self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): COORDINATOR})
         self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
         self.assertEqual(res.blocked_reasons[("j_b", "b1")], "drain-for-exclusive")
 
     def test_running_exclusive_blocks_only_its_host(self) -> None:
-        local_ex = self._running("j0", LOCAL_HOST, pools={"exclusive": 1})
+        local_ex = self._running("j0", COORDINATOR, pools={"exclusive": 1})
         jobs = [
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_b", "b1", kind="build", prio="high"),
@@ -328,42 +319,40 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = self._plan(jobs, [remote_running], [self._local(), self._remote([remote_running])])
         # The local host is empty, so either the exclusive shard or the higher-class build starts
         # there; a start committed this tick counts against the host, so not both.
-        self.assertEqual([c.worker for c in res.starts], [LOCAL_HOST])
+        self.assertEqual([c.worker for c in res.starts], [COORDINATOR])
         (waiting,) = {("j_ex", "ex1"), ("j_hi", "hi1")} - {(c.job_id, c.shard_id) for c in res.starts}
         self.assertEqual(res.blocked_reasons[waiting], "pool:exclusive")
         res = self._plan(jobs[:1], [remote_running], [self._local(), self._remote([remote_running])])
-        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_ex", LOCAL_HOST)])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_ex", COORDINATOR)])
 
     def test_single_host_exclusive_drains_the_whole_queue(self) -> None:
-        busy = self._running("j0", None)
+        busy = self._running("j0", COORDINATOR)
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_lo", "lo1", kind="task", prio="low"),
             self._make_job("j_hi", "hi1", kind="task", prio="high"),
         ]
-        for workers in (None, [self._local([busy])]):
-            res = self._plan(jobs, [busy], workers)
-            self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_hi", "hi1")])
-            self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
-            self.assertEqual(res.blocked_reasons[("j_t", "t1")], "drain-for-exclusive")
-            self.assertEqual(res.blocked_reasons[("j_lo", "lo1")], "drain-for-exclusive")
+        res = self._plan(jobs, [busy], [self._local([busy])])
+        self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_hi", "hi1")])
+        self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
+        self.assertEqual(res.blocked_reasons[("j_t", "t1")], "drain-for-exclusive")
+        self.assertEqual(res.blocked_reasons[("j_lo", "lo1")], "drain-for-exclusive")
         # A running exclusive shard holds every candidate, of any class, ahead of a write lock.
-        ex = self._running("j0", None, pools={"exclusive": 1}, writes=["/tmp/x"])
+        ex = self._running("j0", COORDINATOR, pools={"exclusive": 1}, writes=["/tmp/x"])
         jobs = [*jobs[1:], self._make_job("j_w", "w1", kind="task", writes=["/tmp/x/y"])]
-        for workers in (None, [self._local([ex])]):
-            res = self._plan(jobs, [ex], workers)
-            self.assertEqual(res.starts, [])
-            for key in (("j_t", "t1"), ("j_lo", "lo1"), ("j_hi", "hi1"), ("j_w", "w1")):
-                self.assertEqual(res.blocked_reasons[key], "pool:exclusive")
+        res = self._plan(jobs, [ex], [self._local([ex])])
+        self.assertEqual(res.starts, [])
+        for key in (("j_t", "t1"), ("j_lo", "lo1"), ("j_hi", "hi1"), ("j_w", "w1")):
+            self.assertEqual(res.blocked_reasons[key], "pool:exclusive")
 
     def test_local_backpressure_and_build_aged_hold_do_not_stall_remote_tasks(self) -> None:
         cfg = QueueConfig(aging_s=100.0, max_starts_per_tick=4)
         # Local has backpressure -> build waits on reclaim, task runs on healthy remote
         local_bp = WorkerView(
-            name=LOCAL_HOST,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=16.0,
             cpu_used=0.0,
             avail_room_gib=20.0,
@@ -372,7 +361,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote_ok = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -385,14 +373,11 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = plan(
             jobs=jobs,
             running=[],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=20.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=110.0,
-            workers=[local_bp, remote_ok],
+            workers=[local_bp, remote_ok]
         )
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt", "mac2")])
         self.assertEqual(res.blocked_reasons[("jb", "b1")], "reclaim")
@@ -411,7 +396,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = self._plan_aged_hold(task_mem_gib=2.0)
         self.assertEqual(res.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual(res.shadow_s, 150.0)
-        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {LOCAL_HOST: 210.0, "mac2": 60.0})
+        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {COORDINATOR: 210.0, "mac2": 60.0})
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", "mac2")])
 
     def _plan_aged_hold(self, *, task_mem_gib: float) -> PlanResult:
@@ -422,7 +407,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote_ok = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -434,9 +418,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             started_at=100.0, expected_s=300.0, worker=None,
         )
         local_tight = WorkerView(
-            name=LOCAL_HOST,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=16.0,
             cpu_used=4.0,
             avail_room_gib=4.0,
@@ -449,14 +433,11 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         return plan(
             jobs=jobs,
             running=[local_busy],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=10.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=250.0,
-            workers=[local_tight, remote_ok],
+            workers=[local_tight, remote_ok]
         )
 
 

@@ -11,6 +11,7 @@ from dasteam.config import QueueConfig, exclusion_text, load_config
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.predictor import DefaultPredictor, PredictorSwitch, ShardQuery, ShardNeed, weights_path
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, plan
+from cluster import COMMIT, COORDINATOR, worker_view
 
 NOW = 1_000_000.0
 
@@ -36,7 +37,7 @@ def _job(jid: str, key: str, family: str, *, prio: str = "medium", cores: int = 
         spec["mem_gib"] = mem_gib
     return {"id": jid, "who": jid, "team": "default", "prio": prio, "state": "queued",
             "created_at": NOW - age, "cancel_requested": False, "cancel_shards": [],
-            "manifest": {"shards": [spec]},
+            "manifest": {"source": COMMIT, "shards": [spec]},
             "shards": [{"shard_id": "s1", "state": "ready", "ready_at": NOW - age}]}
 
 
@@ -45,7 +46,7 @@ def _scenario_decisions(cfg: QueueConfig) -> tuple[list[str], dict[str, str], tu
     competing for CPU, memory and a write set. Returns plan()'s starts, waits and aged hold."""
     running = [RunningShardView(job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
                                 writes=["target"], pools={}, bound_gib=12.0, mem_gib=6.0, counted_cores=6.0,
-                                started_at=NOW - 100.0, expected_s=300.0, typical_gib=11.0, mean_gib=4.5)]
+                                started_at=NOW - 100.0, expected_s=300.0, typical_gib=11.0, mean_gib=4.5, worker=COORDINATOR)]
     jobs = [
         _job("build2", "p|build", "p|cargo", cores=6, writes=["target"]),
         _job("test1", "p|test", "p|cargo", cores=2, age=50.0),
@@ -53,8 +54,8 @@ def _scenario_decisions(cfg: QueueConfig) -> tuple[list[str], dict[str, str], tu
         _job("lint", "p|lint", "p|lint", cores=1, age=400.0),
         _job("big", "p|new", "p|new", cores=8, age=30.0, mem_gib=30.0),
     ]
-    pr = plan(jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=48.0,
-              accounts=Accounts(), history=_history(), cfg=cfg, now=NOW)
+    pr = plan(jobs=jobs, running=running,
+              accounts=Accounts(), history=_history(), cfg=cfg, now=NOW, workers=[worker_view(cfg, COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=48.0, running=running)])
     return ([s.job_id for s in pr.starts], {j: why for (j, _), why in sorted(pr.blocked_reasons.items())},
             pr.aged_hold_for)
 
@@ -175,7 +176,7 @@ class TestPredictorCommand(unittest.TestCase):
                 return [ShardNeed(1.0, 2.0, 1.0, 1.0, 10.0, 20.0, 3.0, 4.0) for _ in shards]
 
         def job(jid: str, hosts: list[str | None]) -> dict:
-            return {"id": jid, "manifest": {"shards": [
+            return {"id": jid, "manifest": {"source": COMMIT, "shards": [
                         {"id": f"s{i}", "cmd": ["bash", "-c", f"cargo test -p {jid}"], "key_exact": "k",
                          "key_family": "k"} for i in range(len(hosts))]},
                     "shards": [{"shard_id": f"s{i}", "state": "running", "started_at": NOW - 30.0,

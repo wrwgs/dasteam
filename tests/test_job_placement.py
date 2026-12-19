@@ -24,7 +24,6 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
-    LOCAL_HOST,
     Accounts,
     CandidateShard,
     History,
@@ -37,7 +36,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
-from cluster import Cluster
+from cluster import COORDINATOR, Cluster
 
 QUEUE = "default"
 PASS = [sys.executable, "-c", "pass"]
@@ -380,14 +379,13 @@ class TestBackpressure(unittest.TestCase):
              "shards": [{"shard_id": "q1", "state": "ready", "ready_at": 150.0}]}
         p1 = RunningShardView(job_id="P", shard_id="p1", who="alice", team="default", prio="medium", writes=[],
                               pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0, started_at=200.0,
-                              expected_s=600.0)
-        workers = [WorkerView(name=LOCAL_HOST, allow_exclusive=True,
-                              is_local=True, cpu_budget=4.0, cpu_used=1.0, avail_room_gib=20.0, running=[p1]),
+                              expected_s=600.0, worker=COORDINATOR)
+        workers = [WorkerView(name=COORDINATOR, allow_exclusive=True, checkouts=True,
+                              cpu_budget=4.0, cpu_used=1.0, avail_room_gib=20.0, running=[p1]),
                    WorkerView(name="mac2", checkouts=True, cpu_budget=8.0,
                               cpu_used=sum(r.counted_cores for r in mac2_running), avail_room_gib=20.0,
                               running=mac2_running, backpressure=mac2_backpressure)]
-        return plan(jobs=[p, q], running=[p1, *mac2_running], cores_effective=16.0, outside_busy_cores=0.0,
-                    mem_headroom_gib=20.0, accounts=Accounts(), history=History(),
+        return plan(jobs=[p, q], running=[p1, *mac2_running], accounts=Accounts(), history=History(),
                     cfg=QueueConfig(max_starts_per_tick=8), now=200.0, workers=workers)
 
     def test_a_throttled_host_is_chosen_when_its_load_ends_soon(self) -> None:
@@ -404,7 +402,7 @@ class TestBackpressure(unittest.TestCase):
         """mac2 reclaims memory with nothing of the queue running there: no end of work there says
         when it admits again, so Q starts here now."""
         res = self.plan("reclaim", [])
-        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", LOCAL_HOST)])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", COORDINATOR)])
 
 
 class TestTie(_Case):

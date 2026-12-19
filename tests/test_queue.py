@@ -29,13 +29,14 @@ from dasteam.queue.scheduler import (
     RunningShardView,
     committed_mem_gib,
     extract_error_lines,
+    host_capacity,
     pick_memory_victim,
     plan,
     shard_mem_cap_gib,
 )
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
-from cluster import Cluster
+from cluster import COMMIT, COORDINATOR, Cluster, worker_view
 from test_git_source import submit_commit
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -423,14 +424,14 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=1.0, mem_gib=1.0, counted_cores=1.0,
-                started_at=now - 10, expected_s=30.0,
+                started_at=now - 10, expected_s=30.0, worker=COORDINATOR,
             )
             for i in range(8)
         ]
         job = {
             "id": "next", "who": "alice", "team": "default", "prio": "medium", "state": "queued",
             "created_at": now, "cancel_requested": False, "cancel_shards": [],
-            "manifest": {"shards": [{
+            "manifest": {"source": COMMIT, "shards": [{
                 "id": "s1", "cores": 1, "expected_s": 30.0, "writes": [], "pools": {},
                 "key_exact": "k|next", "key_family": "k|cmd",
             }]},
@@ -439,8 +440,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         starts = {}
         for name, cfg in (("default", QueueConfig()), ("capped", QueueConfig(job_cap=8))):
             pr = plan(
-                jobs=[job], running=running, cores_effective=32.0, outside_busy_cores=0.0,
-                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg, now=now,
+                jobs=[job], running=running, accounts=Accounts(), history=History([]), cfg=cfg, now=now, workers=[worker_view(cfg, COORDINATOR, cores_effective=32.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)]
             )
             starts[name] = [s.job_id for s in pr.starts]
         self.assertEqual(starts, {"default": ["next"], "capped": []})
@@ -452,7 +452,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": prio, "state": "queued",
                 "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{
+                "manifest": {"source": COMMIT, "shards": [{
                     "id": "s1", "cores": cores, "expected_s": 600.0, "writes": [],
                     "pools": {}, "key_exact": f"k|{jid}", "key_family": "k|cmd",
                 }]},
@@ -463,14 +463,13 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
-                started_at=now - 1800, expected_s=60.0,
+                started_at=now - 1800, expected_s=60.0, worker=COORDINATOR,
             )
         ]
 
         def _plan(jobs: list) -> tuple:
             pr = plan(
-                jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0,
-                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+                jobs=jobs, running=running, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)]
             )
             return sorted(s.job_id for s in pr.starts), pr.aged_hold_for
 
@@ -493,7 +492,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id="held", shard_id="s0", who="bob", team="default", prio="medium",
                 writes=["/a"], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0,
-                started_at=now - 1800, expected_s=60.0, timeout_s=1900.0,
+                started_at=now - 1800, expected_s=60.0, timeout_s=1900.0, worker=COORDINATOR,
             )
         ]
 
@@ -501,7 +500,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": "medium", "state": "queued",
                 "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{
+                "manifest": {"source": COMMIT, "shards": [{
                     "id": "s1", "cores": cores, "expected_s": 600.0, "writes": writes,
                     "pools": pools or {}, "key_exact": f"k|{jid}", "key_family": "k|cmd",
                 }]},
@@ -510,8 +509,7 @@ class TestSchedulerPolicies(unittest.TestCase):
 
         def _plan(jobs: list, cfg: QueueConfig | None = None) -> tuple:
             pr = plan(
-                jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0,
-                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg or QueueConfig(), now=now,
+                jobs=jobs, running=running, accounts=Accounts(), history=History([]), cfg=cfg or QueueConfig(), now=now, workers=[worker_view(cfg or QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)]
             )
             return [s.job_id for s in pr.starts], {k[0]: v for k, v in pr.blocked_reasons.items()}
 
@@ -543,7 +541,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=20.0, mem_gib=20.0, counted_cores=2.0,
-                started_at=now - 900, expected_s=150.0,
+                started_at=now - 900, expected_s=150.0, worker=COORDINATOR,
             )
             for i in (1, 2)
         ]
@@ -556,7 +554,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": "medium", "state": "queued",
                 "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{
+                "manifest": {"source": COMMIT, "shards": [{
                     "id": "s1", "cores": 1, "expected_s": expected_s, "writes": [], "pools": {},
                     "key_exact": f"k|{jid}", "key_family": f"k|{jid}",
                 }]},
@@ -565,8 +563,8 @@ class TestSchedulerPolicies(unittest.TestCase):
 
         pr = plan(
             jobs=[_mk_job("big", 60.0, 1000), _mk_job("short", 120.0, 20), _mk_job("long", 5000.0, 20)],
-            running=running, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=30.0,
-            accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now,
+            running=running,
+            accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=30.0, running=running)]
         )
         self.assertEqual(pr.aged_hold_for, ("big", "s1"))
         self.assertEqual([s.job_id for s in pr.starts], ["short"])  # it ends long before memory frees
@@ -580,26 +578,23 @@ class TestSchedulerPolicies(unittest.TestCase):
         job = {
             "id": "big", "who": "a", "team": "default", "prio": "medium", "state": "queued",
             "created_at": now, "cancel_requested": False, "cancel_shards": [],
-            "manifest": {"shards": [{"id": "s1", "cores": 1, "expected_s": 60.0, "writes": [], "pools": {},
+            "manifest": {"source": COMMIT, "shards": [{"id": "s1", "cores": 1, "expected_s": 60.0, "writes": [], "pools": {},
                                      "key_exact": "k|big", "key_family": "k|big"}]},
             "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now}],
         }
         running = [RunningShardView(job_id="r", shard_id="s1", who="b", team="default", prio="medium", writes=[],
-                                    pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0, started_at=now, expected_s=60.0)]
+                                    pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0, started_at=now, expected_s=60.0, worker=COORDINATOR)]
         def starts(room: float | None) -> list[str]:
-            pr = plan(jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=60.0,
-                      accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now, queue_mem_room_gib=room)
+            pr = plan(jobs=[job], running=running,
+                      accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=60.0, queue_mem_room_gib=room, running=running)])
             return [s.job_id for s in pr.starts]
         self.assertEqual(starts(None), ["big"])  # the host has room
         self.assertEqual(starts(5.0), [])  # but not under the queue's limit
         self.assertEqual(starts(30.0), ["big"])
 
-        # cpu_limit_cores caps plan().cpu_budget below target_cpu * cores_effective
-        pr_cpu = plan(
-            jobs=[job], running=[], cores_effective=30.0, outside_busy_cores=0.0, mem_headroom_gib=60.0,
-            accounts=Accounts(), history=hist, cfg=QueueConfig(target_cpu=0.85, cpu_limit_cores=20.0), now=now,
-        )
-        self.assertEqual(pr_cpu.cpu_budget, 20.0)
+        # cpu_limit_cores caps a worker's budget below target_cpu * cores_effective
+        self.assertEqual(host_capacity(QueueConfig(target_cpu=0.85, cpu_limit_cores=20.0), cores_effective=30.0,
+                                       outside_busy_cores=0.0, mem_headroom_gib=60.0, queue_mem_room_gib=None)[0], 20.0)
 
     def test_statistical_admission_and_instant_crash_filtering(self) -> None:
         now = now_ts()
@@ -636,14 +631,14 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=12.0, typical_gib=6.0, mem_gib=1.0,
-                counted_cores=1.0, started_at=now - 10, expected_s=60.0,
+                counted_cores=1.0, started_at=now - 10, expected_s=60.0, worker=COORDINATOR,
             )
             for i in range(3)
         ]
         job = {
             "id": "j4", "who": "alice", "team": "default", "prio": "medium", "state": "queued",
             "created_at": now, "cancel_requested": False, "cancel_shards": [],
-            "manifest": {"shards": [{
+            "manifest": {"source": COMMIT, "shards": [{
                 "id": "s1", "cores": 1, "expected_s": 60.0, "writes": [], "pools": {},
                 "key_exact": "k|a", "key_family": "k|f",
             }]},
@@ -651,9 +646,8 @@ class TestSchedulerPolicies(unittest.TestCase):
         }
         # Host headroom 44G - reserve 4G = 40G avail_room; 3 running + 1 new needs ~36G committed (< 40G)
         pr = plan(
-            jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
-            mem_headroom_gib=44.0, accounts=Accounts(), history=h,
-            cfg=QueueConfig(mem_reserve_gib=4.0), now=now,
+            jobs=[job], running=running, accounts=Accounts(), history=h,
+            cfg=QueueConfig(mem_reserve_gib=4.0), now=now, workers=[worker_view(QueueConfig(mem_reserve_gib=4.0), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=44.0, running=running)]
         )
         self.assertEqual([s.job_id for s in pr.starts], ["j4"])
 
@@ -664,7 +658,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": prio, "state": "queued",
                 "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{
+                "manifest": {"source": COMMIT, "shards": [{
                     "id": "s1", "cores": cores, "expected_s": expected_s, "writes": [], "pools": {},
                     "key_exact": f"k|{jid}", "key_family": f"k|{jid}",
                 }]},
@@ -675,7 +669,7 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
-                started_at=now - 10, expected_s=60.0,
+                started_at=now - 10, expected_s=60.0, worker=COORDINATOR,
             )
         ]
         # A medium shard aged 200s (< 2 * aging_s=360s) does NOT hold; aged 400s DOES hold medium/low,
@@ -686,15 +680,13 @@ class TestSchedulerPolicies(unittest.TestCase):
         med_new = _mk_job("m2", "medium", 2, age=5)
 
         pr1 = plan(
-            jobs=[med_200, med_new], running=running, cores_effective=16.0, outside_busy_cores=0.0,
-            mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+            jobs=[med_200, med_new], running=running, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)]
         )
         self.assertIsNone(pr1.aged_hold_for)
         self.assertEqual([s.job_id for s in pr1.starts], ["m2"])
 
         pr2 = plan(
-            jobs=[med_400, high_new, med_new], running=running, cores_effective=16.0, outside_busy_cores=0.0,
-            mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+            jobs=[med_400, high_new, med_new], running=running, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)]
         )
         self.assertEqual(pr2.aged_hold_for, ("med", "s1"))
         self.assertEqual([s.job_id for s in pr2.starts], ["hi"])  # high bypasses medium hold
@@ -706,12 +698,12 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id="r1", shard_id="s1", who="b", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=15.0, typical_gib=15.0, mem_gib=1.0,
-                counted_cores=1.0, started_at=now - 10, expected_s=40.0,  # remaining 30s
+                counted_cores=1.0, started_at=now - 10, expected_s=40.0, worker=COORDINATOR,  # remaining 30s
             ),
             RunningShardView(
                 job_id="r2", shard_id="s1", who="b", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=15.0, typical_gib=15.0, mem_gib=1.0,
-                counted_cores=1.0, started_at=now - 10, expected_s=210.0,  # remaining 200s
+                counted_cores=1.0, started_at=now - 10, expected_s=210.0, worker=COORDINATOR,  # remaining 200s
             ),
         ]
         # avail_room = 20 - 8 = 12G; committed(r1,r2) = 28G (raw room = -16G).
@@ -721,13 +713,11 @@ class TestSchedulerPolicies(unittest.TestCase):
             {"key_exact": "k|held", "key_family": "k|held", "anon_gib": 8.0, "mean_cores": 1.0, "wall_s": 60.0, "exit_code": 0},
         ])
         pr3 = plan(
-            jobs=[_mk_job("held", "high", 1, age=300)], running=oversub_running, cores_effective=16.0,
-            outside_busy_cores=0.0, mem_headroom_gib=20.0, accounts=Accounts(), history=hist_big,
-            cfg=QueueConfig(mem_reserve_gib=8.0), now=now,
+            jobs=[_mk_job("held", "high", 1, age=300)], running=oversub_running, accounts=Accounts(), history=hist_big,
+            cfg=QueueConfig(mem_reserve_gib=8.0), now=now, workers=[worker_view(QueueConfig(mem_reserve_gib=8.0), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0, running=oversub_running)]
         )
         self.assertEqual(pr3.aged_hold_for, ("held", "s1"))
         self.assertEqual(pr3.shadow_s, 200.0)
-        self.assertLess(pr3.mem_room_raw_gib, 0.0)
 
         # Start pacing: max_starts_per_tick limits launches per tick and marks unblocked remainders `pace`
         # without overwriting real blockers (here an exclusive job still awaiting approval; an
@@ -736,23 +726,21 @@ class TestSchedulerPolicies(unittest.TestCase):
         excl_blocked = {
             "id": "jexcl", "who": "jexcl", "team": "default", "prio": "high", "state": "queued",
             "created_at": now - 10, "cancel_requested": False, "cancel_shards": [], "approval": "pending",
-            "manifest": {"shards": [{
+            "manifest": {"source": COMMIT, "shards": [{
                 "id": "s1", "cores": 1, "expected_s": 30.0, "writes": [], "pools": {"exclusive": 1},
                 "key_exact": "k|jexcl", "key_family": "k|jexcl",
             }]},
             "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - 10}],
         }
         pr4 = plan(
-            jobs=[*many, excl_blocked], running=[running[0]], cores_effective=32.0, outside_busy_cores=0.0,
-            mem_headroom_gib=128.0, accounts=Accounts(), history=History([]),
-            cfg=QueueConfig(max_starts_per_tick=4), now=now,
+            jobs=[*many, excl_blocked], running=[running[0]], accounts=Accounts(), history=History([]),
+            cfg=QueueConfig(max_starts_per_tick=4), now=now, workers=[worker_view(QueueConfig(max_starts_per_tick=4), COORDINATOR, cores_effective=32.0, outside_busy_cores=0.0, mem_headroom_gib=128.0, running=[running[0]])]
         )
         self.assertEqual(len(pr4.starts), 4)
         for room, expected in ((None, 4), (100.0, 6), (0.0, 0)):
             with self.subTest(queue_room=room):
-                automatic = plan(jobs=many, running=[], cores_effective=32, outside_busy_cores=0,
-                                 mem_headroom_gib=128, queue_mem_room_gib=room, accounts=Accounts(),
-                                 history=History([]), cfg=QueueConfig(), now=now)
+                automatic = plan(jobs=many, running=[], accounts=Accounts(),
+                                 history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=32, outside_busy_cores=0, mem_headroom_gib=128, queue_mem_room_gib=room, running=[])])
                 self.assertEqual(len(automatic.starts), expected)
         self.assertEqual(pr4.blocked_reasons[("jexcl", "s1")], "approval")  # not clobbered by pace
         self.assertEqual(list(pr4.blocked_reasons.values()).count("pace"), 2)
@@ -786,6 +774,7 @@ class TestSchedulerPolicies(unittest.TestCase):
                 "cancel_requested": False,
                 "cancel_shards": [],
                 "manifest": {
+                    "source": COMMIT,
                     "shards": [{
                         "id": "s1",
                         "cores": 2,
@@ -804,29 +793,26 @@ class TestSchedulerPolicies(unittest.TestCase):
             RunningShardView(
                 job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=2.0, mem_gib=1.0, counted_cores=2.0,
-                started_at=now - 10, expected_s=30.0,
+                started_at=now - 10, expected_s=30.0, worker=COORDINATOR,
             )
         ]
         j_excl = _mk_job("j-excl", "alice", "high", pools={"exclusive": 1})
         pr = plan(
-            jobs=[j_excl], running=running, cores_effective=8.0, outside_busy_cores=0.0,
-            mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+            jobs=[j_excl], running=running, accounts=accts, history=hist, cfg=cfg, now=now, workers=[worker_view(cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, running=running)]
         )
         self.assertEqual(pr.starts, [])
         self.assertEqual(pr.blocked_reasons[("j-excl", "s1")], "pool:exclusive")
 
         # When queue is empty, exclusive shard starts immediately
         pr2 = plan(
-            jobs=[j_excl], running=[], cores_effective=8.0, outside_busy_cores=0.0,
-            mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+            jobs=[j_excl], running=[], accounts=accts, history=hist, cfg=cfg, now=now, workers=[worker_view(cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, running=[])]
         )
         self.assertEqual([s.job_id for s in pr2.starts], ["j-excl"])
 
         # Until an architect approves, it waits even on an empty machine, holding nothing back.
         pr3 = plan(
-            jobs=[{**j_excl, "approval": "pending"}, _mk_job("j-small", "bob", "medium")], running=[],
-            cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, accounts=accts,
-            history=hist, cfg=cfg, now=now,
+            jobs=[{**j_excl, "approval": "pending"}, _mk_job("j-small", "bob", "medium")], running=[], accounts=accts,
+            history=hist, cfg=cfg, now=now, workers=[worker_view(cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, running=[])]
         )
         self.assertEqual([s.job_id for s in pr3.starts], ["j-small"])
         self.assertEqual(pr3.blocked_reasons[("j-excl", "s1")], "approval")
@@ -837,9 +823,10 @@ class TestSchedulerPolicies(unittest.TestCase):
         pr4 = plan(
             jobs=[j_med_excl, _mk_job("j-small", "bob", "medium"), _mk_job("j-low", "bob", "low"),
                   _mk_job("j-high", "carol", "high")],
-            running=running, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0,
+            running=running,
             accounts=accts, history=hist, cfg=QueueConfig(job_cap=8, target_cpu=1.0, mem_reserve_gib=4.0,
-                                                          pools={"exclusive": 1}), now=now,
+                                                          pools={"exclusive": 1}), now=now, workers=[worker_view(QueueConfig(job_cap=8, target_cpu=1.0, mem_reserve_gib=4.0,
+                                                          pools={"exclusive": 1}), COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, running=running)]
         )
         self.assertEqual([s.job_id for s in pr4.starts], ["j-high"])  # a higher class still starts
         self.assertEqual(pr4.blocked_reasons[("j-mexcl", "s1")], "pool:exclusive")
@@ -847,8 +834,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(pr4.blocked_reasons[("j-low", "s1")], "drain-for-exclusive")
         # Once the machine is empty the exclusive shard starts, and alone.
         pr5 = plan(
-            jobs=[j_med_excl, _mk_job("j-small", "bob", "medium")], running=[], cores_effective=8.0,
-            outside_busy_cores=0.0, mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+            jobs=[j_med_excl, _mk_job("j-small", "bob", "medium")], running=[], accounts=accts, history=hist, cfg=cfg, now=now, workers=[worker_view(cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, running=[])]
         )
         self.assertEqual([s.job_id for s in pr5.starts], ["j-mexcl"])
         self.assertEqual(pr5.blocked_reasons[("j-small", "s1")], "drain-for-exclusive")

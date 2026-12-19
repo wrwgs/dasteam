@@ -10,8 +10,8 @@ Core invariants:
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
 - Exclusive draining (an approved exclusive shard waiting stops its own and lower classes from
   starting new shards on the hosts that may run it, so its host empties; remote workers continue)
-- Write-set conflict locking in each landing tree (the shared workspace or one job's tree on one
-  worker) + named resource pools (including `exclusive`, whose shards run alone on their host and
+- Write-set conflict locking in each landing tree (one job's tree on one worker) + named
+  resource pools (including `exclusive`, whose shards run alone on their host and
   wait for an architect's approval while their job's `approval` is `pending`)
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
@@ -23,8 +23,8 @@ Core invariants:
   are there, and memory the first predicted end at which admission accepts its memory there; an
   exact tie goes to the host with more free cores. It is placed again each tick until
   it starts. Every job has a commit and every shard lies in its job's repositories (submit
-  refuses any other, `checks.submit_refusals`); on a remote worker every shard runs in a
-  checkout of its job's commit.
+  refuses any other, `checks.submit_refusals`); every shard runs on a worker in a checkout of
+  its job's commit, but an apply row, which runs in the submitter's workspace.
 - Build outputs per host (a job's `build_hosts` rows, `build_outputs`): a shard placed
   where the outputs of the builds before it are not waits (`host-build`) while they are built
   there; `PlanResult.host_builds` asks for each once per (job, build, host), and the build's
@@ -32,8 +32,7 @@ Core invariants:
 - Capabilities: a shard is placed only on a host whose capabilities (the installed software its
   probes found, `capabilities.py`) hold every name it `requires`; while no online host has them, it waits with the reason
   `needs:<names>` (`needs_reason`). A shard that requires nothing is placed as before
-- Pin: a job that names a host (`manifest["pin"]`, `plan(local_name=...)` resolving the
-  dispatcher's own name) is placed only there, by the same filter (`ineligible_reason`); while
+- Pin: a job that names a worker (`manifest["pin"]`) is placed only there, by the same filter (`ineligible_reason`); while
   that host is offline its shards wait (`pinned:<host>`), and while it may not run one whatever
   the load, with its reason there (`pinned:<host>:<reason>`)
 """
@@ -71,8 +70,6 @@ def effective_prio(job: dict[str, Any]) -> str:
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 # The states of a shard whose current attempt has started (a requeued one is `ready` or `pending`)
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
-# The local host (the dispatcher's) in the plan's worker list and in a shard's placement.
-LOCAL_HOST = "__local__"
 # Where a write set lands: one job's tree on one host, `(job, host)`; None for a candidate not
 # placed yet. Writes exclude each other only there: paths in different jobs' trees, or on
 # different hosts, are not the same files.
@@ -86,16 +83,15 @@ def _write_sets_conflict(
     return scope_a is not None and scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
 
 
-# A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name; one on
-# the dispatcher's host is that host's own name.
+# A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name (a
+# record from before every shard ran on a worker has the dispatcher's host name alone).
 REMOTE_HOST_PREFIX = "worker:"
 
 
 def run_host(attempt_host: str | None) -> str:
-    """The host a shard row's attempt runs or ran on, from its `attempt_host`: LOCAL_HOST or a
-    worker's name."""
-    h = str(attempt_host or "")
-    return h[len(REMOTE_HOST_PREFIX):] if h.startswith(REMOTE_HOST_PREFIX) else LOCAL_HOST
+    """The worker a shard row's attempt runs or ran on, from its `attempt_host` (an old record's
+    host name as it is)."""
+    return str(attempt_host or "").removeprefix(REMOTE_HOST_PREFIX)
 
 
 MEMORY_KILL_EXIT = 3
@@ -157,28 +153,25 @@ def mapped_tree_charge(parts: Any) -> float:
     return sum(max(0.0, exp - res) for exp, res in acc.values())
 
 
-def candidate_mapped(
-    cand: "CandidateShard", *, worker: str | None, is_local: bool,
-) -> tuple[str | None, float | None, float]:
-    """The candidate's part of `mapped_tree_charge` on `worker`. On a remote worker a job runs in
-    its own checkout and maps its own copy, so its checkout does not share a charge with another
+def candidate_mapped(cand: "CandidateShard", *, worker: str | None) -> tuple[str | None, float | None, float]:
+    """The candidate's part of `mapped_tree_charge` on `worker`. On a worker a job runs in its
+    own checkout and maps its own copy, so its checkout does not share a charge with another
     job; a running shard there is charged under the same key (`running_charge`)."""
     est = cand.est_on(worker)
     if est.mapped_gib is None or not est.checkout:
         return (None, None, 0.0)
-    key = est.checkout if is_local else f"{cand.job_id}:{est.checkout}"
-    return (key, float(est.mapped_gib), 0.0)
+    return (f"{cand.job_id}:{est.checkout}", float(est.mapped_gib), 0.0)
 
 
 def running_charge(
-    est: "PlanEstimate", job_id: str, *, private_copy: bool, resident: float,
+    est: "PlanEstimate", job_id: str, *, resident: float,
 ) -> tuple[str | None, float | None, float]:
     """A running shard's `(checkout, expected mapped, resident mapped)` from the estimate recorded
-    at its start. No expected mapped: it stays on the combined reservation and adds no charge."""
+    at its start, its key its job's own checkout (`candidate_mapped`). No expected mapped: it stays
+    on the combined reservation and adds no charge."""
     if est.mapped_gib is None or not est.checkout:
         return (None, None, 0.0)
-    key = f"{job_id}:{est.checkout}" if private_copy else est.checkout
-    return (key, float(est.mapped_gib), max(0.0, float(resident)))
+    return (f"{job_id}:{est.checkout}", float(est.mapped_gib), max(0.0, float(resident)))
 
 
 class History:
@@ -1012,7 +1005,7 @@ def busy_after(active: bool, waiting_core_h: float, cfg: QueueConfig) -> bool:
 # ------------------------------------------------------------------
 
 def instance_id(build: str, host: str) -> str:
-    """The shard row that runs build `build` again on `host` (LOCAL_HOST or a worker's name) for a
+    """The shard row that runs build `build` again on `host` (a worker's name) for a
     shard placed there: `B@H` (`@` is in no shard id and no worker name)."""
     return f"{build}@{host}"
 
@@ -1087,28 +1080,6 @@ def after_closure(specs: dict[str, dict[str, Any]], sid: str) -> list[str]:
                 order.append(d)
     visit(sid)
     return order
-
-
-def writes_home_wait(job: dict[str, Any], specs: dict[str, dict[str, Any]], sid: str) -> str | None:
-    """Why shard `sid` may not start in the submitter's workspace yet, None when it may: a writer
-    it comes after ran elsewhere and its result is not applied there (`writes-applying:W` while
-    its apply row has not ended, `writes-kept:W` when it was kept: the shard runs in a checkout,
-    or waits until `queue apply`)."""
-    writers = result_writers(job)
-    if not writers:
-        return None
-    rows = {s["shard_id"]: s for s in job["shards"]}
-    for w in after_closure(specs, sid):
-        if w not in writers:
-            continue
-        res = (rows.get(w) or {}).get("result")
-        if not isinstance(res, dict) or not res.get("commit") or res.get("home"):
-            continue
-        state = (res.get("apply") or {}).get("state")
-        if state == "applied":
-            continue
-        return f"writes-kept:{w}" if state in ("kept", "error") else f"writes-applying:{w}"
-    return None
 
 
 def fetch_source(via: str | None) -> str | None:
@@ -1366,6 +1337,21 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
         "mean_known": len(known),
         "committed_gib": round(committed, 2),
     }
+
+
+def host_capacity(cfg: QueueConfig, *, cores_effective: float, outside_busy_cores: float,
+                  mem_headroom_gib: float, queue_mem_room_gib: float | None) -> tuple[float, float]:
+    """A build server's CPU budget and the memory room of its shards (what its worker publishes,
+    `cpu_budget` and `avail_room_gib`): `target_cpu` of its cores less what runs outside the queue,
+    at least one core and at most `cpu_limit_cores`; its headroom less `mem_reserve_gib`, within
+    the room under the queue's cgroup limit (`queue_mem_room_gib`) less `mem_cgroup_reserve_gib`."""
+    cpu_budget = max(1.0, cfg.target_cpu * cores_effective - outside_busy_cores)
+    if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
+        cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
+    room = mem_headroom_gib - cfg.mem_reserve_gib
+    if queue_mem_room_gib is not None:
+        room = min(room, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)
+    return cpu_budget, room
 
 
 def memory_short(headroom_gib: float, queue_mem_room_gib: float | None, cfg: QueueConfig) -> bool:
@@ -1644,10 +1630,10 @@ class RunningShardView:
     counted_cores: float
     started_at: float
     expected_s: float
+    worker: str  # the worker it runs on
     timeout_s: float | None = None
     typical_gib: float | None = None
     idempotent: bool = False
-    worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
     # Private admission: the charge key (git checkout, or the job workspace when cwd is
     # outside one; already prefixed by the job for a checkout on a worker), the expected mapped size frozen
@@ -1660,8 +1646,6 @@ class RunningShardView:
     combined_typical_gib: float | None = None
     combined_bound_gib: float | None = None
     combined_mean_gib: float | None = None
-    # Where this run's writes land: the shared workspace (`home`) or its job's tree on `worker`.
-    tree: str = "home"
 
     @property
     def eff_typical_gib(self) -> float:
@@ -1682,8 +1666,8 @@ class RunningShardView:
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
 
     def write_scope(self) -> WriteScope:
-        """The tree this running shard writes: its job's on its host."""
-        return (self.job_id, self.worker if self.worker is not None else LOCAL_HOST)
+        """The tree this running shard writes: its job's on its worker."""
+        return (self.job_id, self.worker)
 
 
 @dataclass
@@ -1702,25 +1686,24 @@ class CandidateShard:
     typical_gib: float = 0.0
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
-    # The host it may start on (LOCAL_HOST or a worker's name): an instance row's own, else None
-    # until the plan's placement pass sets the host it chose this tick.
+    # The worker it may start on: an instance row's own, else None until the plan's placement pass
+    # sets the one it chose this tick.
     target: str | None = None
-    # Why it may not start on the local host yet (`writes_home_wait`), or None.
-    home_wait: str | None = None
-    # Its job names a commit (`manifest["source"]`): on a remote worker it runs in a checkout of
-    # it. Submit queues no job without one; a worker takes none (`no-commit`).
+    # Its job names a commit (`manifest["source"]`): on a worker it runs in a checkout of it.
+    # Submit queues no job without one; a worker takes none (`no-commit`).
     has_commit: bool = False
     # The capabilities it requires (its `requires`): it runs only on a host that has every one.
     requires: frozenset[str] = frozenset()
-    # The host its job is pinned to (`manifest["pin"]`, as a placement name: `LOCAL_HOST` for the
-    # dispatcher's), or None: it is placed only there.
+    # The worker its job is pinned to (`manifest["pin"]`), or None: it is placed only there.
     pin: str | None = None
     # The workers whose checkout of its job's commit could not be had (`jobs.tree_unusable`).
     tree_unusable: frozenset[str] = frozenset()
     # The placement pass's choice for it, for the start event: host, predicted start, run and
     # finish there, and each eligible host's predicted finish.
     placed: dict[str, Any] | None = field(default=None, repr=False, compare=False)
-    tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
+    # Where it runs once placed: `host`, its job's checkout on the worker; for an apply row
+    # (`apply_spec`), `home`: the submitter's workspace, on the worker of its machine.
+    tree: str = "host"
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
     # The estimate on each worker (by name), asked lazily at its first use and kept for the plan:
     # None, the one `est` for every worker.
@@ -1791,11 +1774,10 @@ class CandidateShard:
 
 @dataclass
 class WorkerView:
-    """Capacity snapshot of one execution host (local dispatcher or a remote `queue worker`)."""
+    """Capacity snapshot of one build server (a `queue worker`, the coordinator's included)."""
 
     name: str
     allow_exclusive: bool = False
-    is_local: bool = False
     checkouts: bool = False  # it runs a job's shards in checkouts of its commit (`checkouts`)
     cpu_budget: float = 1.0
     cpu_used: float = 0.0
@@ -1813,12 +1795,6 @@ class PlanResult:
     blocked_reasons: dict[tuple[str, str], str] = field(default_factory=dict)
     aged_hold_for: tuple[str, str] | None = None
     shadow_s: float | None = None  # under an aged hold: when the held shard is expected to fit
-    cpu_budget: float = 0.0
-    cpu_used: float = 0.0
-    mem_room_gib: float = 0.0
-    mem_room_raw_gib: float = 0.0
-    committed_typ_gib: float = 0.0
-    committed_tail_gib: float = 0.0
     # The hosts (worker names) draining for a waiting exclusive shard this tick.
     draining: list[str | None] = field(default_factory=list)
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
@@ -2096,9 +2072,8 @@ def _stage1_jobcap_filter(
 
 @dataclass
 class _WorkerState:
-    name: str | None
+    name: str
     allow_exclusive: bool
-    is_local: bool
     cpu_budget: float
     cpu_avail_raw: float
     cpu_avail: float
@@ -2118,7 +2093,7 @@ class _WorkerState:
     @property
     def host(self) -> str:
         """Its name in a job's placement."""
-        return LOCAL_HOST if self.is_local else str(self.name)
+        return self.name
 
     def admits_when_empty(self, cand: CandidateShard, cfg: QueueConfig) -> bool:
         """Whether this host admits `cand` once its running shards have ended: its memory fits the
@@ -2127,7 +2102,7 @@ class _WorkerState:
         room = self.avail_room_gib + sum(r.mem_gib for r in self.running)
         if room >= 1.0:
             return True
-        part = candidate_mapped(cand, worker=self.name, is_local=self.is_local)
+        part = candidate_mapped(cand, worker=self.name)
         return _committed_with_charge([cand.item_on(self.name)], [part], cfg.mem_pending_factor) <= room
 
     def eligible(self, cand: CandidateShard) -> bool:
@@ -2136,15 +2111,13 @@ class _WorkerState:
     def ineligible_reason(self, cand: CandidateShard, target: str | None) -> str | None:
         """Why `cand`, to start on `target` (None: anywhere), may not start here whatever the
         load, None when it may (the reasons `PlanResult.host_waits` counts)."""
-        # On a remote worker every shard runs in a checkout of its job's commit.
-        if not self.is_local and not cand.has_commit:
+        # On a worker every shard runs in a checkout of its job's commit.
+        if not cand.has_commit:
             return "no-commit"
-        if not self.is_local and not self.checkouts:
+        if not self.checkouts:
             return "no-checkouts"
-        if not self.is_local and self.host in cand.tree_unusable:
+        if self.host in cand.tree_unusable:
             return "tree-unusable"
-        if self.is_local and cand.home_wait is not None:
-            return cand.home_wait
         if not cand.requires <= self.capabilities:  # one set inclusion
             return "needs:" + ",".join(sorted(cand.requires - self.capabilities))
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
@@ -2186,8 +2159,8 @@ def _memory_s(
     room, so admission is monotone over the timeline. Binary search makes O(log W) admission
     checks instead of O(W); each check still aggregates at most W items. The end-time groups and
     their room are cached per host and work version, so the search does not scan to find them."""
-    part = candidate_mapped(c, worker=w.name, is_local=w.is_local)
-    write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
+    part = candidate_mapped(c, worker=w.name)
+    write_scope = c.write_scope(w.name)
     low, high, first = 0, len(timeline) - 1, math.inf
     while low <= high:
         mid = (low + high) // 2
@@ -2224,11 +2197,11 @@ def _secs(s: float) -> float | None:
     return None if math.isinf(s) else round(s, 1)
 
 
-def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float, int]:
+def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float]:
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
     cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
-    part = candidate_mapped(cand, worker=ws.name, is_local=ws.is_local)
+    part = candidate_mapped(cand, worker=ws.name)
     new_comm = _committed_with_charge(
         [*ws.active_mem_items, cand.item_on(ws.name)],
         [*ws.mapped_parts, part],
@@ -2236,8 +2209,7 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     )
     mem_after = max(0.0, ws.avail_room_gib - new_comm)
     mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
-    # On exact ties, slightly prefer remote workers so the local host keeps headroom for builds & agents.
-    return (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6), 0 if ws.is_local else 1)
+    return (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6))
 
 
 def build_outputs(
@@ -2270,28 +2242,18 @@ def plan(
     history: History,
     cfg: QueueConfig,
     now: float,
+    workers: list[WorkerView],
     hold_allow: set[str] | None = None,
-    workers: list[WorkerView] | None = None,
-    cores_effective: float = 0.0,
-    outside_busy_cores: float = 0.0,
-    mem_headroom_gib: float = 0.0,
-    queue_mem_room_gib: float | None = None,
     estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
-    capabilities: frozenset[str] = frozenset(),
     fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
-    local_name: str | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
-    `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
-    `workers`: the capacity views of the build servers (`queue worker`s) online; when omitted
-    (the scheduler's own tests), plans against one host described by `cores_effective`,
-    `outside_busy_cores`, `mem_headroom_gib` and `queue_mem_room_gib`.
+    `workers`: the capacity views of the build servers (`queue worker`s, the coordinator's
+    included) online; `running` holds the shards running on them (each names its worker).
     `estimate`: a candidate's estimate on a worker (by name), the queue's predictor's
     (`Predictor.plan_estimate`), asked at its first use for that pair; when omitted, the default's
     from `history` (`default_plan_estimate`), one for every worker. `history` also gives the
     measured peak a started shard's kill cap is set from (containment, not planning).
-    `capabilities`: the local host's, when `workers` is omitted (else each view's own).
-    `local_name`: the dispatcher host's name, which a job's pin (`manifest["pin"]`) may name.
     Where a job's build outputs are is its `build_hosts` rows (`build_outputs`): a host that lacks
     them may build them (`ready_s`), each shard is placed on its own, and `PlanResult.host_builds`
     names the builds a placement needs on a host.
@@ -2302,89 +2264,34 @@ def plan(
     building it there, by the pack's and the fetch's own estimates on their hosts (`PlanResult.fetch`;
     a pack the job has no row for is asked once, `PlanResult.packs`)."""
     host_builds = build_outputs(jobs, running, now)
-    worker_states: list[_WorkerState] = []
-    if workers is None:
-        cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
-        if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
-            cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
-        cpu_used = sum(r.counted_cores for r in running)
-        cpu_avail_raw = cpu_budget - cpu_used
-        host_avail = mem_headroom_gib - cfg.mem_reserve_gib
-        avail_room = (
-            min(host_avail, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)
-            if queue_mem_room_gib is not None
-            else host_avail
+    worker_states = [
+        _WorkerState(
+            name=w.name,
+            allow_exclusive=bool(w.allow_exclusive),
+            cpu_budget=max(1.0, float(w.cpu_budget)),
+            cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
+            cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
+            avail_room_gib=float(w.avail_room_gib),
+            active_mem_items=[r.mem_item for r in w.running],
+            mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
+            running=list(w.running),
+            running_count=len(w.running),
+            backpressure=w.backpressure,
+            max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
+            exclusive_running=_exclusive_units(w.running),
+            checkouts=bool(w.checkouts),
+            capabilities=frozenset(w.capabilities),
         )
-        worker_states.append(
-            _WorkerState(
-                name=None,
-                allow_exclusive=True,
-                is_local=True,
-                cpu_budget=cpu_budget,
-                cpu_avail_raw=cpu_avail_raw,
-                cpu_avail=max(0.0, cpu_avail_raw),
-                avail_room_gib=avail_room,
-                active_mem_items=[r.mem_item for r in running],
-                mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running],
-                running=list(running),
-                running_count=len(running),
-                backpressure=None,
-                max_starts=cfg.start_limit(queue_mem_room_gib),
-                exclusive_running=_exclusive_units(running),
-                capabilities=frozenset(capabilities),
-            )
-        )
-        primary = worker_states[0]
-    else:
-        for w in workers:
-            c_avail_raw = float(w.cpu_budget) - float(w.cpu_used)
-            worker_states.append(
-                _WorkerState(
-                    name=w.name,
-                    allow_exclusive=bool(w.allow_exclusive),
-                    is_local=bool(w.is_local),
-                    cpu_budget=max(1.0, float(w.cpu_budget)),
-                    cpu_avail_raw=c_avail_raw,
-                    cpu_avail=max(0.0, c_avail_raw),
-                    avail_room_gib=float(w.avail_room_gib),
-                    active_mem_items=[r.mem_item for r in w.running],
-                    mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
-                    running=list(w.running),
-                    running_count=len(w.running),
-                    backpressure=w.backpressure,
-                    max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
-                    exclusive_running=_exclusive_units(w.running),
-                    checkouts=bool(w.checkouts),
-                    capabilities=frozenset(w.capabilities),
-                )
-            )
-        primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)
-
-    if primary is not None:
-        committed, typ_pend, tail_pend = host_commitment(
-            primary.active_mem_items, primary.mapped_parts, cfg.mem_pending_factor,
-        )
-        mem_room_raw = primary.avail_room_gib - committed
-        p_cpu_budget = primary.cpu_budget
-        p_cpu_used = primary.cpu_budget - primary.cpu_avail_raw
-    else:
-        typ_pend = tail_pend = mem_room_raw = p_cpu_budget = p_cpu_used = 0.0
-
-    res = PlanResult(
-        cpu_budget=round(p_cpu_budget, 2),
-        cpu_used=round(p_cpu_used, 2),
-        mem_room_gib=round(max(0.0, mem_room_raw), 2),
-        mem_room_raw_gib=round(mem_room_raw, 2),
-        committed_typ_gib=round(typ_pend, 2),
-        committed_tail_gib=round(tail_pend, 2),
-    )
+        for w in workers
+    ]
+    res = PlanResult()
 
     jobs_by_id = {job["id"]: job for job in jobs}
 
     def _pin(job: dict[str, Any]) -> str | None:
-        """The host the job is pinned to as a placement name (`LOCAL_HOST` for the dispatcher's)."""
+        """The worker the job is pinned to."""
         host = (job["manifest"].get("pin") or {}).get("host")
-        return None if host is None else LOCAL_HOST if host == local_name else str(host)
+        return None if host is None else str(host)
 
     # Build ready candidate list
     candidates: list[CandidateShard] = []
@@ -2430,7 +2337,6 @@ def plan(
                     est=est if estimate is None else None,
                     # An instance row runs its build on the host it names.
                     target=instance_host(sid) if spec.get("instance_of") else None,
-                    home_wait=writes_home_wait(job, spec_by_id, sid),
                     has_commit=has_commit,
                     requires=frozenset(spec.get("requires") or ()),
                     pin=_pin(job),
@@ -2552,7 +2458,7 @@ def plan(
     # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`), and
     # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
     # It finishes at start + its predicted duration there; the least finish wins, an exact tie
-    # the host with more free cores (then the dispatcher's host). Nothing of it is kept: an
+    # the host with more free cores. Nothing of it is kept: an
     # unstarted shard is placed again next tick, a started one never moves.
     # Admission's own facts bound the start from below: a shard waits until no running shard writes
     # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
@@ -2593,7 +2499,6 @@ def plan(
                 job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
-                home_wait=writes_home_wait(job, specs, sid),
                 has_commit=isinstance(job["manifest"].get("source"), dict),
                 requires=frozenset(spec.get("requires") or ()),
                 pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()))
@@ -2643,7 +2548,7 @@ def plan(
         work = _memory_work(w)
         work.append(_WorkEnd(
             end_s, c.item_on(w.name),
-            candidate_mapped(c, worker=w.name, is_local=w.is_local),
+            candidate_mapped(c, worker=w.name),
         ))
         work.sort(key=lambda e: e.at_s)
         memory_timelines.pop(w.host, None)
@@ -2756,7 +2661,7 @@ def plan(
         return src, max(0.0, float(packed_in)), fetch_s
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
-        return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail, not w.is_local))
+        return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail))
 
     def _ask(c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
@@ -2912,8 +2817,8 @@ def plan(
                     cfg=cfg,
                     worker=w.name,
                     mapped_parts=w.mapped_parts,
-                    cand_part=candidate_mapped(cand, worker=w.name, is_local=w.is_local),
-                    held_part=candidate_mapped(held_cand, worker=w.name, is_local=w.is_local),
+                    cand_part=candidate_mapped(cand, worker=w.name),
+                    held_part=candidate_mapped(held_cand, worker=w.name),
                 )
             ):
                 refuse(w, "aged-hold")
@@ -2932,7 +2837,7 @@ def plan(
                 cfg=cfg,
                 worker=w.name,
                 mapped_parts=w.mapped_parts,
-                cand_part=candidate_mapped(cand, worker=w.name, is_local=w.is_local),
+                cand_part=candidate_mapped(cand, worker=w.name),
             )
             if why is None:
                 admitting.append(w)
@@ -2951,13 +2856,11 @@ def plan(
         nonlocal running_count
         c.place(w.name)
         c.worker = w.name
-        # An apply row runs in the submitter's workspace on its machine; every other shard on a
-        # worker in a checkout of its job's commit.
-        c.tree = "home" if w.is_local or c.spec.get("apply") else "host"
+        c.tree = "home" if c.spec.get("apply") else "host"
         res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
         w.active_mem_items.append(c.mem_item)
-        w.mapped_parts.append(candidate_mapped(c, worker=w.name, is_local=w.is_local))
+        w.mapped_parts.append(candidate_mapped(c, worker=w.name))
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
@@ -2989,7 +2892,7 @@ def plan(
                     avail_room_gib=w.avail_room_gib,
                     cfg=cfg,
                     worker=w.name,
-                    held_part=candidate_mapped(holder, worker=w.name, is_local=w.is_local),
+                    held_part=candidate_mapped(holder, worker=w.name),
                     held_write_scope=holder.write_scope(w.host),
                 ),
             )
@@ -3086,7 +2989,7 @@ def _host_waits_summary(
     waiting for approval), each as `[count, estimated cores]`: the plan's `PlanEstimate.cores`
     on the relevant host where it has one, else the declared cores. `ready` counts all of them,
     `untargeted` those without a host to start on this tick (not bound and not placed); and per
-    host (`LOCAL_HOST` or a worker's name), `eligible` those it could take (bound to it, or not
+    host (a worker's name), `eligible` those it could take (bound to it, or not
     bound and allowed here whatever the load), `target` those bound or placed onto it, `started`
     those planned to start there, and `why` every other one by the reason it did not start there:
     why it could not run there whatever the load (`ineligible_reason`), else `target-other-host`

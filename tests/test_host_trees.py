@@ -24,10 +24,11 @@ from dasteam.queue import mirror
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
-from dasteam.queue.scheduler import LOCAL_HOST, PlanResult
+from dasteam.queue.scheduler import PlanResult
 from dasteam.queue.mirror import rewrite_run_spec
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from test_shard_placement import COMMIT, _history, _plan, _running, _spec, _view
+from cluster import COORDINATOR
 
 
 def _metrics(*, cores: float = 16.0, busy_pct: float = 5.0) -> HostMetrics:
@@ -377,17 +378,17 @@ class TestSchema(TempDirCase):
             store.update_job_state(
                 job_id="j1", instances=[{"shard_id": "B@mac2", "instance_of": "B"}],
                 shards=[{"shard_id": "B@mac2", "state": "ready", "ready_at": 1.0}],
-                build_hosts=[{"build_id": "B", "host": "__local__", "state": "done", "run": "B", "tree": "home"},
+                build_hosts=[{"build_id": "B", "host": "coordinator", "state": "done", "run": "B", "tree": "host"},
                              {"build_id": "B", "host": "mac2", "state": "pending", "run": "B@mac2"}],
                 tree_unusable=["w3"])
             job = store.get_job("j1")
             self.assertEqual([(s["shard_id"], s["state"], s["instance_of"]) for s in job["shards"]],
                              [("B", "ready", None), ("B@mac2", "ready", "B")])
             self.assertEqual([(r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]],
-                             [("B", "__local__", "done", "B"), ("B", "mac2", "pending", "B@mac2")])
+                             [("B", "coordinator", "done", "B"), ("B", "mac2", "pending", "B@mac2")])
             self.assertEqual(job["tree_unusable"], ["w3"])
             store.update_job_state(job_id="j1", build_hosts=[{"build_id": "B", "host": "mac2", "state": None}])
-            self.assertEqual([r["host"] for r in store.get_job("j1")["build_hosts"]], ["__local__"])
+            self.assertEqual([r["host"] for r in store.get_job("j1")["build_hosts"]], ["coordinator"])
             with store._tx(write=True) as c:
                 c.execute("DELETE FROM jobs WHERE id = 'j1'")
             self.assertEqual(store.query_sql("SELECT COUNT(*) AS n FROM build_hosts")[0]["n"], 0)
@@ -432,14 +433,14 @@ class TestSchema(TempDirCase):
                 [(r["build_id"], r["host"], r["state"], r["run"], r["tree"], r["started_at"], r["ended_at"])
                  for r in live["build_hosts"]],
                 [("B1", "mac2", "done", "B1", "host", 10.0, 20.0), ("B2", "mac2", "done", "B2", "host", 11.0, 20.0),
-                 ("B6", LOCAL_HOST, "done", "B6", "home", 1.0, 2.0)])
+                 ("B6", "box", "done", "B6", "home", 1.0, 2.0)])  # an old record: the host it ran on
             self.assertEqual(ended["build_hosts"], [])
 
             def placed(task: str) -> PlanResult:
                 # The job with its builds and that one task to place.
                 job = {**live, "shards": [s for s in live["shards"] if s["shard_id"][0] == "B" or s["shard_id"] == task]}
                 # The dispatcher host is full for 30 minutes: the shard goes to mac2.
-                workers = [_view(LOCAL_HOST, 22.0, _running(LOCAL_HOST, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
+                workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
                 return _plan([job], workers, history=_history(600.0))
 
             res = placed("T1")
@@ -449,9 +450,9 @@ class TestSchema(TempDirCase):
             self.assertEqual([c.shard_id for c in res.starts], ["T1"])
             # A build done without a recorded host has no row: it runs again where the shard goes.
             self.assertEqual(placed("T2").host_builds, [("live", "B5", "mac2")])
-            # A build done at home: placed on the dispatcher host, nothing is asked.
+            # A build done on the dispatcher's host before: placed on that host's worker, nothing is asked.
             res = _plan([{**live, "shards": [s for s in live["shards"] if s["shard_id"] in ("B6", "T3")]}],
-                        [_view(LOCAL_HOST, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
+                        [_view("box", 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
                         history=_history(600.0))
             self.assertEqual((res.host_builds, [c.shard_id for c in res.starts]), ([], ["T3"]))
         finally:

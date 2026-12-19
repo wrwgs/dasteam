@@ -22,7 +22,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError, now_ts
-from cluster import Cluster, git_server_toml, git_workspace
+from cluster import COMMIT, COORDINATOR, Cluster, git_server_toml, git_workspace, worker_view
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -336,18 +336,17 @@ class TestHighPriorityApproval(_CliCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": "high", "approval": approval, "state": "queued",
                 "created_at": now - 200, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{"id": "s1", "cores": 15, "expected_s": 60.0, "writes": [], "pools": {},
+                "manifest": {"source": COMMIT, "shards": [{"id": "s1", "cores": 15, "expected_s": 60.0, "writes": [], "pools": {},
                                          "key_exact": f"k|{jid}", "key_family": "k|cmd"}]},
                 "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - 200}],
             }
 
         running = [RunningShardView(job_id="r", shard_id="s1", who="bob", team="default", prio="medium", writes=[],
                                     pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
-                                    started_at=now - 60, expected_s=600.0)]
+                                    started_at=now - 60, expected_s=600.0, worker=COORDINATOR)]
 
         def _plan(job: dict) -> tuple:
-            pr = plan(jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
-                      mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now)
+            pr = plan(jobs=[job], running=running, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)])
             return pr.aged_hold_for, pr.blocked_reasons.get((job["id"], "s1"))
 
         # High holds the machine after aging_s (180 s); medium only after twice that.

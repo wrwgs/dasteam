@@ -94,12 +94,12 @@ def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
 
 
 def _mapped_fields(
-    est: PlanEstimate, job_id: str, *, private_copy: bool, resident: float,
+    est: PlanEstimate, job_id: str, *, resident: float,
 ) -> dict[str, Any]:
     """The running view's checkout key, expected mapped size and resident mapped size.
 
     A missing sample is resident 0, which over-charges the tree rather than dropping it."""
-    checkout, mapped, res = running_charge(est, job_id, private_copy=private_copy, resident=resident)
+    checkout, mapped, res = running_charge(est, job_id, resident=resident)
     return {"checkout": checkout, "mapped_gib": mapped, "mapped_resident_gib": res}
 
 
@@ -2133,9 +2133,8 @@ class Dispatcher:
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
                             worker=wname,
-                            tree=str(sh.get("tree") or "home"),
                             **_mapped_fields(
-                                est, job["id"], private_copy=True,
+                                est, job["id"],
                                 resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
                             ),
                         )
@@ -2176,8 +2175,7 @@ class Dispatcher:
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
                             worker=wname,
-                            tree=str(sh.get("tree") or "home"),
-                            **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
+                            **_mapped_fields(est, job["id"], resident=0.0),
                         )
                     )
                     continue
@@ -2242,8 +2240,7 @@ class Dispatcher:
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
                             worker=wname,
-                            tree=str(sh.get("tree") or "home"),
-                            **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
+                            **_mapped_fields(est, job["id"], resident=0.0),
                         )
                     )
 
@@ -2510,7 +2507,6 @@ class Dispatcher:
                 WorkerView(
                     name=wname,
                     allow_exclusive=bool(wstate.get("exclusive")),
-                    is_local=False,
                     checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
@@ -2742,12 +2738,6 @@ class Dispatcher:
             "started": started_n,
             "waiting": len(plan_res.blocked_reasons),
             "waits": waits,
-            "cpu_budget": plan_res.cpu_budget,
-            "cpu_used": plan_res.cpu_used,
-            "mem_room_gib": plan_res.mem_room_gib,
-            "mem_room_raw_gib": plan_res.mem_room_raw_gib,
-            "committed_typ_gib": plan_res.committed_typ_gib,
-            "committed_tail_gib": plan_res.committed_tail_gib,
             "aged_hold": list(plan_res.aged_hold_for) if plan_res.aged_hold_for else None,
             "shadow_s": plan_res.shadow_s,
             "hold": hold_allow is not None,
@@ -2791,9 +2781,6 @@ class Dispatcher:
             "t": now,
             "running_shards": len(running_views) + started_n,
             "started": started_n,
-            "cpu_budget": plan_res.cpu_budget,
-            "cpu_used": plan_res.cpu_used,
-            "mem_room_gib": plan_res.mem_room_gib,
             "hold": bool(hold_allow is not None),
             "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()} for j, by_host in job_cpu_by_host.items()},
             "stalled": stalled,
