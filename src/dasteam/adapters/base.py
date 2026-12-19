@@ -16,12 +16,14 @@ class CliSessionContext:
     cli: str                   # supported CLI name or script
     session_id: str | None     # top-level session identifier
     thread_id: str | None      # per-thread identifier (Codex)
+    is_subagent: bool = False  # a child sharing its parent's top-level session identifier
 
 
 # The variables `detect_cli_session` reads: they name the agent session a process runs in.
 AGENT_SESSION_ENV = (
     "GROK_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
     "ANTIGRAVITY_CONVERSATION_ID",
     "CODEX_SESSION_ID",
     "CODEX_THREAD_ID",
@@ -44,7 +46,8 @@ def detect_cli_session() -> CliSessionContext:
     if sid := env["GROK_SESSION_ID"].strip():
         return CliSessionContext(cli="grok", session_id=sid, thread_id=None)
     if env["CLAUDE_CODE_SESSION_ID"]:
-        return CliSessionContext(cli="claude", session_id=env["CLAUDE_CODE_SESSION_ID"].strip(), thread_id=None)
+        return CliSessionContext(cli="claude", session_id=env["CLAUDE_CODE_SESSION_ID"].strip(), thread_id=None,
+                                 is_subagent=bool(env["CLAUDE_CODE_CHILD_SESSION"]))
     if env["ANTIGRAVITY_CONVERSATION_ID"]:
         return CliSessionContext(cli="agy", session_id=env["ANTIGRAVITY_CONVERSATION_ID"].strip(), thread_id=None)
     if env["CODEX_SESSION_ID"] or env["CODEX_THREAD_ID"]:

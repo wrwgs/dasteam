@@ -2164,11 +2164,11 @@ class LocalStore:
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
-        `cli`, `model`, `effort`, `joined_at`."""
+        `cli`, `model`, `effort`, `joined_at`, `parent_session` (the CLI conversation it runs in)."""
         parent_key, _ = validate_agent(parent)
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at FROM sessions "
+                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at, parent_session FROM sessions "
                 "WHERE parent_agent = ? AND state = 'active'",
                 (parent_key,),
             ).fetchall()

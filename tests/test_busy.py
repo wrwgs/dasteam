@@ -116,6 +116,22 @@ class _BusyCase(unittest.TestCase):
         return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), "--cores", "16",
                       "--expected", "900", "--long", "a test", *extra, "--", "true")
 
+    def submit_detected(self, *extra: str) -> tuple[int, str, str]:
+        """The same job without an explicit submitter: identity comes from the CLI session."""
+        return self.q("submit", "--no-writes", "--after", "none", "--cwd", str(self.ws), "--cores", "16",
+                      "--expected", "900", "--long", "a test", *extra, "--", "true")
+
+    def join_subagent(self, name: str = "Hector.step") -> None:
+        self.store.join_session(session_id="h-sub", agent=name, topics=[], status="testing")
+
+    def detect_as_parent(self) -> None:
+        os.environ.update({"CLAUDE_CODE_SESSION_ID": "h", "DASTEAM_AS": "Hector"})
+        os.environ.pop("QUEUE_WHO", None)
+
+    def detect_as_subagent(self) -> None:
+        self.detect_as_parent()  # inherited, exactly as a CLI sub-agent starts
+        os.environ["CLAUDE_CODE_CHILD_SESSION"] = "1"
+
     def set_busy(self, active: bool = True, age_s: float = 0.0) -> None:
         self.store.set_queue_meta("default", "last_tick", {"t": now_ts() - age_s, "busy": {
             "active": active, "waiting_core_h": 9.0, "busy_core_h": 8.0, "room_core_h": 4.0}})
@@ -128,6 +144,74 @@ class _BusyCase(unittest.TestCase):
 
 
 class TestAdmission(_BusyCase):
+    def test_subagent_session_records_itself_and_receives_the_room_mail(self) -> None:
+        self.join_subagent()
+        self.detect_as_subagent()
+        self.set_busy()
+        rc, _, _ = self.submit_detected("--label", "subagent suite")
+        self.assertEqual(rc, EX_BUSY)
+        self.assertEqual([(w["who"], w["topic"]) for w in self.store.room_waiters(queue_name="default")],
+                         [("Hector.step", "t")])
+        Dispatcher(self.store, self.cfg, queue_name="default")._mail_room(0.0)
+        room = self.mail("queue_room")
+        self.assertEqual(len(room), 1)
+        self.assertEqual(room[0]["to"], ["Hector.step"])
+        self.assertIn("subagent suite", room[0]["body"])
+
+    def test_member_session_records_the_member_over_inherited_agent_environment(self) -> None:
+        self.detect_as_parent()
+        os.environ["DASTEAM_AS"] = "Priam"  # ambient inheritance is not an explicit queue override
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "t"))
+
+    def test_subagent_session_is_the_default_result_recipient(self) -> None:
+        self.join_subagent()
+        self.detect_as_subagent()
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Hector.step", "t"))
+
+        rc, out, _ = self.submit_detected("--notify", "Priam")
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Priam", "t"))
+
+    def test_explicit_submitter_overrides_win_and_ambient_agent_does_not(self) -> None:
+        self.join_subagent()
+        self.detect_as_subagent()
+        os.environ["QUEUE_WHO"] = "Paris"
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Paris")
+
+        rc, out, _ = self.submit_detected("--who", "Priam")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Priam")
+
+        os.environ.pop("QUEUE_WHO")
+        os.environ["DASTEAM_AS"] = "Priam"
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Hector.step")
+
+        os.environ.pop("CLAUDE_CODE_CHILD_SESSION")
+        os.environ["DASTEAM_AS"] = "Hector.step"
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Hector.step")
+
+    def test_an_ambiguous_subagent_session_is_refused_not_credited_to_its_parent(self) -> None:
+        self.join_subagent()
+        self.store.join_session(session_id="h-sub-2", agent="Hector.other", topics=[], status="testing")
+        self.detect_as_subagent()
+        rc, _, err = self.submit_detected()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--who", err)
+        self.assertEqual(self.active_jobs(), [])
+
     def test_a_busy_queue_refuses_with_76_and_subscribes_the_submitter(self) -> None:
         self.set_busy()
         rc, out, err = self.submit("Hector", "--label", "suite")

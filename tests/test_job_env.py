@@ -40,14 +40,17 @@ class TestAgentSessionList(unittest.TestCase):
     def test_list_is_what_detect_cli_session_reads(self) -> None:
         self.assertEqual(
             set(AGENT_SESSION_ENV),
-            {"GROK_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
-             "CODEX_SESSION_ID", "CODEX_THREAD_ID", "DASTEAM_SESSION_ID", "DASTEAM_CLI"},
+            {"GROK_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+             "ANTIGRAVITY_CONVERSATION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "DASTEAM_SESSION_ID", "DASTEAM_CLI"},
         )
         for var in AGENT_SESSION_ENV:
             with mock.patch.dict(os.environ, {k: "" for k in AGENT_SESSION_ENV}):
                 if var == "DASTEAM_CLI":  # a name only next to a session id
                     os.environ.update({"DASTEAM_SESSION_ID": "sid", "DASTEAM_CLI": "mycli"})
                     self.assertEqual(detect_cli_session().cli, "mycli")
+                elif var == "CLAUDE_CODE_CHILD_SESSION":  # a marker only next to its parent's session id
+                    os.environ.update({"CLAUDE_CODE_SESSION_ID": "sid", var: "1"})
+                    self.assertTrue(detect_cli_session().is_subagent)
                 else:
                     os.environ[var] = "sid"
                     self.assertEqual(detect_cli_session().session_id, "sid", var)

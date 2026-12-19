@@ -80,6 +80,8 @@ A job's result is mailed to its submitter: a failure at once, successes together
 | Someone else should get the result | `--notify <Name> [--on-fail-only]` | "Queued" or "saw job X" mail |
 | No joined session in this shell | `--who <Name>` (or `QUEUE_WHO`) | A job without a submitter: it is refused |
 
+Identity precedence is `--who`, `QUEUE_WHO`, the active registered CLI session, then `DASTEAM_AS`. A uniquely registered CLI sub-agent owns its submit and notifications; inherited `DASTEAM_AS` does not redirect them to its parent, and an ambiguous sub-agent submit is refused rather than guessed. `--notify` independently chooses the result recipient.
+
 ## What the tool tells you
 - **A refusal** naming a `queue.toml` rule: run what it says instead. Override only with `--allow "<reason>"`; the reason is stored with the job.
 - **At submit:** "3rd similar job in 10 min" (submit them as one manifest); "writes X contains job J's Y" (they will not run together); "`long` dropped".

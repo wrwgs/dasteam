@@ -83,18 +83,58 @@ def _waiter(store: Any) -> str | None:
         return None
 
 
+def _session_who(store: Any, ctx: Any) -> str | None:
+    """The active session's identity, including a sub-agent inside its parent's CLI session.
+
+    Claude sub-agents inherit the parent's session id and mark that inheritance with
+    CLAUDE_CODE_CHILD_SESSION. Their `msg join --subagent-id` registration is the only
+    authoritative name: a unique registered child identifies the caller, while several are
+    ambiguous and must be named explicitly rather than credited to their parent.
+    """
+    if not ctx.session_id:
+        return None
+    sess = store.get_session(session_id=ctx.session_id)
+    if not sess or sess.get("state") != "active":  # a retired session is no one to act as
+        return None
+    if sess.get("parent_agent"):
+        return sess["agent_disp"]
+    children = [s for s in store.subagent_sessions(parent=sess["agent_disp"])
+                if s.get("parent_session") == ctx.session_id]
+    ambient = os.environ.get("DASTEAM_AS", "")
+    named = next((c for c in children if c["agent"].lower() == ambient.lower()), None)
+    if named:
+        return named["agent"]
+    if not getattr(ctx, "is_subagent", False):
+        return sess["agent_disp"]
+    if not children:
+        raise UsageError(
+            f"submitter unknown: CLI session {ctx.session_id} is a sub-agent without an active msg registration; "
+            "pass --who NAME or set QUEUE_WHO"
+        )
+    if len(children) == 1:
+        return children[0]["agent"]
+    names = ", ".join(sorted(c["agent"] for c in children))
+    raise UsageError(
+        f"submitter ambiguous: CLI session {ctx.session_id} has active sub-agents {names}; "
+        "pass --who NAME or set QUEUE_WHO"
+    )
+
+
 def _resolve_who(store: Any, explicit: str | None) -> str:
+    """Resolve the submitter once for ownership, refusals, approvals and default result mail.
+
+    Explicit --who and QUEUE_WHO win. Otherwise the active CLI session wins over DASTEAM_AS,
+    which is ambient inherited state, not a queue-specific override; DASTEAM_AS remains the
+    fallback for a script or caller without an active registered session.
+    """
     if explicit:
         return explicit
     if os.environ.get("QUEUE_WHO"):
         return os.environ["QUEUE_WHO"]
+    if who := _session_who(store, detect_cli_session()):
+        return who
     if os.environ.get("DASTEAM_AS"):
         return os.environ["DASTEAM_AS"]
-    ctx = detect_cli_session()
-    if ctx.session_id:
-        sess = store.get_session(session_id=ctx.session_id)
-        if sess and sess.get("state") == "active":  # a retired session is no one to act as
-            return sess["agent_disp"]
     raise UsageError(
         "submitter unknown: pass --who NAME (or set QUEUE_WHO / DASTEAM_AS, or submit from a joined msg session)"
     )
