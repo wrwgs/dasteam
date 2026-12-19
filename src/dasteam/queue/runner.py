@@ -22,7 +22,7 @@ from ..platform.containment import (
 )
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import checkouts, mirror, source
+from . import archive, checkouts, gittree, mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -179,7 +179,8 @@ def run_gate(argv: list[str]) -> int:
             try:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
                                          max_files=int(spec.get("tree_max_files", 60000)),
-                                         generation=bool(tree.get("generation")))
+                                         generation=bool(tree.get("generation")),
+                                         source_identity=bool(spec.get("source_identity")))
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
@@ -208,8 +209,33 @@ def run_gate(argv: list[str]) -> int:
         if tree.get("checkout"):
             tree_prep_record.update(path=rec["path"], snapshot=rec["snapshot"])
 
+    # The source identity of the tree it runs in, for archive transfer (`archive`, `gittree`): a
+    # checkout's is its job's commit tree (the same Git tree of the whole workspace, taken at
+    # submit); a host tree's is from its sync (its sources are read-only links, so it holds for the
+    # tree's life); the workspace's is as it is now. Recorded beside the receipt (`run_attempt`).
+    ident: str | None = None
+    if spec.get("source_identity"):
+        if tree and tree.get("checkout"):
+            got = (tree.get("source") or {}).get("tree")
+            ident = got if isinstance(got, str) and got else None
+        elif tree:
+            got = rec.get("source_ident")
+            ident = got if isinstance(got, str) else None
+        else:
+            ident, why = gittree.identity(str(spec.get("source_root") or spec.get("cwd") or os.getcwd()))
+            if ident is None:
+                print(f"dasteam archive: no source identity: {why}", flush=True)
+        atomic_write_text(Path(str(spec["receipt_path"]) + ".source"), json.dumps({"ident": ident}))
+
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
+    if spec.get("archive"):  # a pack or fetch of build outputs, run here (`archive`)
+        if ident is not None:
+            os.environ[archive.IDENT_ENV] = ident
+        else:
+            os.environ.pop(archive.IDENT_ENV, None)
+        argv = [str(a) for a in spec["cmd"]]
+        return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
     cmd = _substitute_jobs(spec["cmd"], int(spec.get("cores", 1)))
     # The job is not the agent session that started the dispatcher: what it submits is credited to
     # the job's submitter (a token from before the spec carried one has none to set). The shard's
@@ -251,7 +277,7 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")))
         mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
-    except (checkouts.CheckoutError, source.GitError, mirror.MirrorError, OSError) as e:
+    except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree")}, how
 
@@ -488,6 +514,12 @@ def run_attempt(token_path: str | Path) -> int:
                     tree_preparation = {"duration_s": round(wall_s, 3), "file_count": None,
                                         "ok": False, "reason": "tree preparation ended without a result"}
             receipt["tree_preparation"] = tree_preparation
+        if spec.get("source_identity"):
+            try:
+                receipt["source_ident"] = json.loads(
+                    Path(str(receipt_path) + ".source").read_text(encoding="utf-8")).get("ident")
+            except (OSError, ValueError, AttributeError):
+                receipt["source_ident"] = None
         nfs_meta = nfs_meta_overall(nfs.sample())
         if nfs_meta is not None:
             receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta

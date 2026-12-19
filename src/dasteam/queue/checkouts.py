@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..util import atomic_write_text
-from .source import GitError, git
+from .gittree import GitError, git
 
 DIR = ".checkouts"
 TABLE = ".checkouts.json"
