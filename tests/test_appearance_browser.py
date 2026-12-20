@@ -20,6 +20,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_team_select_filter_reload_and_phone(self) -> None:
         subprocess.run(["node", "-e", TEAM_SELECT_BROWSER, str(PAGE)], check=True, env=os.environ)
 
+    def test_add_member_team_choice(self) -> None:
+        subprocess.run(["node", "-e", ADD_MEMBER_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_files_dialog_and_terminal_file_links(self) -> None:
         subprocess.run(["node", "-e", FILES_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
@@ -1256,6 +1259,58 @@ const team = page => page.evaluate(() => [ui.topic, document.getElementById("tea
 const loaded = async page => {  // the first snapshot rendered: its cards placed in the columns
   await page.waitForFunction(() => snap && [...document.querySelector("main").children].some(w => w._box && w._box.children.length));
 };
+"""
+
+ADD_MEMBER_BROWSER = STATE_SERVER + r"""
+(async () => {
+  snapshot.managed[1].host = "west";
+  snapshot.managed[1].prompt_template = "Welcome to beta";
+  for (const t of snapshot.managed) t.bridge_code = { current: true };
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    for (const width of [1440, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+      page.setDefaultTimeout(5000);
+      await page.goto(`http://127.0.0.1:${server.address().port}/`); await loaded(page);
+      const button = page.locator("#termaddbtn"), choice = page.locator("#addteam");
+      await button.click();
+      check(await page.isVisible("#addcard") && !await choice.count(), "single team uses its existing form");
+      await page.click("#addclose");
+      if (width === 390) await page.click("#filterbtn");
+      await page.selectOption("#teamselect", "");
+      if (width === 390) await page.click("#filterclose");
+      const shots = process.env.DASTEAM_ADD_MEMBER_SHOTS;
+      if (shots) await page.screenshot({ path: path.join(shots, `add-member-${width}.png`) });
+      await button.click();
+      assert.deepEqual(await choice.locator("option").allTextContents(), ["alpha", "beta"]);
+      assert.equal(await choice.inputValue(), "alpha");
+      await choice.selectOption("beta");
+      assert.ok(await choice.evaluate(e => e === document.activeElement));
+      assert.ok(await page.locator("#addcard").evaluate(e => e.scrollWidth <= e.clientWidth));
+      const cwd = page.locator("#addbody [name=cwd]");
+      await cwd.fill("/work/beta");
+      await page.evaluate(() => termSync({ ...snap, managed: [...snap.managed].reverse() }));
+      assert.equal(await choice.inputValue(), "beta");
+      assert.equal(await cwd.inputValue(), "/work/beta");
+      assert.equal(await page.inputValue("#addbody textarea"), "Welcome to beta");
+      assert.match(await page.textContent("#addhost"), /west/);
+      assert.equal(await page.inputValue("#teamselect"), "");
+      if (shots) await page.screenshot({ path: path.join(shots, `add-member-popup-${width}.png`) });
+      await page.route("**/term/*/add", route => route.fulfill({ json: {} }));
+      const request = page.waitForRequest(/\/term\/.*\/add$/);
+      await page.click("#addbody button[type=submit]");
+      assert.equal(new URL((await request).url()).pathname, "/term/beta/add");
+      await page.waitForSelector("#addcard", { state: "hidden" });
+      await page.evaluate(() => termSync({ ...snap, managed: [] }));
+      assert.ok(await button.isHidden());
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
 """
 
 STATE_BROWSER = STATE_SERVER + r"""
