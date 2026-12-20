@@ -56,13 +56,10 @@ One process runs four roles. Each keeps its own lock and runs on a thread of its
   has been free for 60 s (longer than a `dasteam restart serve`), so a restarting holder takes it
   back first. A `serve` that finds a role's lock free at its start takes it at once. The monitor,
   one per store, thus fails over to the `serve` of another host.
-- Each role reads and writes through a store of its own, opened when the role starts and closed
-  when it ends.
 - A role not wanted here is asked again every 5 s: a managed team created or rehosted here later
   gets its bridge without a restart.
 - A role that raises is logged and runs again alone after a back-off (1 s, doubling to 60 s); the
-  others go on.
-- SIGTERM and SIGINT are handled once, in the main thread: every role stops and releases its lock.
+  others go on. SIGTERM stops every role and releases its lock.
 - The by-hand commands (`dasteam monitor`, `dasteam recovery`, `dasteam top --http`,
   `dasteam managed serve`) take the same locks: while `serve` holds one, the command refuses to
   start and names the holder, and while the command runs, `serve`'s role waits as standby.
@@ -90,12 +87,6 @@ checks to change with the holder. `dasteam status` names the host that holds the
 | `worker` | nothing while it is back within 30 s | units run on in their cgroups and are attached again; a longer absence marks the worker stale and loses its shards |
 | `trainer` | training pauses | the dispatcher keeps the last weights |
 | `daemon` | every remote client's calls | clients retry; a worker silent for 30 s is stale |
-
-The dispatcher, the worker, the trainer and the store server stay processes of their own: the
-dispatcher's tick is CPU work that would stall the dashboard and the bridge under one
-interpreter lock, and it is restarted and drained on its own; the worker runs as the worker user
-and owns the host's queue cgroups; the trainer is the only process that imports PyTorch; the
-store server should not share the process that dashboard updates restart.
 
 ## Logs
 
@@ -130,42 +121,9 @@ with a dasteam from before the floor, which migrates it, then with the current o
 ([store.md](store.md#migrations)).
 
 **The live checkout has no branch checked out.** Its `HEAD` is detached at the deployed commit
-and moves only by a deploy's `git switch --detach`: a tool that resets a checked-out branch
-(a stacked-PR tool run from another worktree of the same repository) would otherwise put
-unreleased code under every `queue` and `msg` call. A `reference-transaction` hook in the live
-checkout's `.git/hooks` (not in the repository) can log every committed move of `HEAD` or a
-branch made from inside it, with the process and its ancestors; it reads `/proc` only, calls no
-git and no network, and always exits 0:
-
-```sh
-#!/bin/sh
-# Tripwire for the live dasteam checkout: appends one line per committed move of HEAD or a
-# branch made from inside LIVE (time, ref, old -> new, pid, user, the ancestor command lines).
-# It reads /proc only, calls no git and no network, and always exits 0.
-LIVE="${DASTEAM_LIVE_CHECKOUT:?the live checkout}"
-LOG="${DASTEAM_LIVE_CHECKOUT_LOG:?the log file}"
-[ "$1" = "committed" ] || { cat >/dev/null; exit 0; }
-[ "$(pwd -P)" = "$LIVE" ] || { cat >/dev/null; exit 0; }
-chain=""
-p=$PPID
-n=0
-while [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 4 ]; do
-  c=$(tr '\0\n' '  ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-200)
-  chain="$chain [$p: $c]"
-  p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
-  n=$((n + 1))
-done
-while read -r old new ref; do
-  case "$ref" in
-    HEAD|refs/heads/*)
-      printf '%s ref=%s %s -> %s pid=%s user=%s chain:%s\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$ref" "$old" "$new" "$PPID" "${USER:-$(id -un)}" "$chain" \
-        >> "$LOG" 2>/dev/null
-      ;;
-  esac
-done
-exit 0
-```
+and moves only by a deploy's `git switch --detach`, so a tool that moves a branch cannot put
+unreleased code under every `queue` and `msg` call. A `reference-transaction` hook in its
+`.git/hooks` can log each committed move of `HEAD` or a branch made from inside it.
 
 ## Reboots and drains
 

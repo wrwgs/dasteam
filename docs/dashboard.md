@@ -26,7 +26,7 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([monitor.md](monitor.md#github-watches)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), each its full list, filtered by the selected team.
 
-Each of these is a card in the user's columns: a column's right edge sizes it, a card's bottom edge sizes the card, a card's header (a long press on a touch screen) moves it, **+ Column** immediately after **reset layout** adds a column, and the browser keeps the arrangement. When the cards do not fit, the page scrolls; a card's content scrolls inside it. On a phone the Team card and the terminal cards are in the page's flow and the others are popups. The details are in [Layout](#layout).
+Each of these is a card the user sizes and places in columns ([Layout](#layout)).
 
 For each managed team, the browser remembers the **Run on** choice, working directory and edited first prompt of the last member added and prefills them next time; the initial choice is this machine, and the other choices come from the team's `ssh_hosts` as configured now (a change of `config.toml` shows with the next refresh). The first prompt shows the template the host fills in, the team's or else the built-in one, and says which, or that it was edited; **Reset to the team's template** (or **to the built-in template**) restores it without changing the remembered host. **Browse** chooses a directory through the guarded dashboard-to-bridge route described in [managed.md](managed.md#terminals-on-the-web-page), starting at the directory in the field, else the home directory, on the team's host; paths must exist at the same absolute path on the selected execution host, whose environment is assumed already configured. When the team's bridge is offline, or runs older code than its checkout (not restarted after an update), the popup says so with the command that restarts it. Tests of the SSH command builder and form never make a real SSH connection.
 
@@ -124,17 +124,6 @@ A record of another form is not used: the browser starts from the default.
 ### Phone
 
 A page at most 760 px wide has one column, as cards in the page's flow at their natural height: the Team roster, and under it the open terminal cards, full width, with no sizing and no dragging. The other cards open as popups behind the header's buttons, and the file card is a bottom sheet. The phone neither changes nor uses the saved arrangement.
-
-### Implementation
-
-- **The model.** Functions of the record in the page, each returning a new record: `layoutDefault`, `layoutReconcile` (the cards shown: those not shown leave, keeping their places, `layoutHide`; those shown come in, `layoutShow`), `layoutMove`, `layoutTidy` (the empty columns, applied by each function that can empty one), `layoutAddColumn`, `layoutSizeColumn`, `layoutSizeCard`, `layoutOpen`, `layoutForget`, `layoutReset`, `layoutLoad`, and `layoutPhone` for a phone's column; the minimum sizes are `CARD_MIN`. Node tests drive them (`tests/test_layout.py`), and the keyed roster with its terminal cards (`tests/test_terminal_cards.py`).
-- **Applying.** `layoutUpdate` brings the record to the cards shown, saves it when it changed, and `applyLayout` places the cards: a card keeps its node and moves only when its column or its place in it changed (the longest run already in order stays: `layoutOrder`, which the keyed roster uses for its rows too), so an open terminal keeps its connection and scrollback. A card not shown waits in a hidden area. A Node test drives it with a small DOM.
-- **Dragging.** Sizing and moving use pointer events; a long press on touch takes the job menu's `LONG_PRESS_MS` and `PRESS_SLOP_PX`, and while a card is dragged the finger does not scroll the page. Each change is saved when the pointer is let go.
-
-### Not in this design
-
-- Arrangements kept on the server or shared between browsers.
-- Moving cards when the window's width changes.
 
 ## Settings (`[web]`)
 
@@ -238,7 +227,7 @@ The page sends `POST /api/jobs/prio` `{"id", "prio"}` and `POST /api/jobs/cancel
 | `[free L7=1,L6=2]`, `[free 0]`, `[standby]` | roster | free slots by level ([team.md](team.md#levels-and-free-slots)) |
 | `[>= NNm]` | roster | the status is stale |
 | `[down: usage limit, resets 17:00 PST]` | roster | the CLI stopped on a failure ([team.md](team.md#members-down-and-takeover)) |
-| `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([queue.md](scheduling.md#the-scheduler)); hover for words |
+| `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([scheduling.md](scheduling.md#the-scheduler)); hover for words |
 | `◔` `▤` | host chips | backpressure: CPU throttled, memory reclaim |
 | `offline` | host chips | no heartbeat for 30 s (the chip stays an hour) |
 | `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |

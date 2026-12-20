@@ -1,136 +1,85 @@
 # Workers: what a machine needs to run shards
 
-A **worker** (`queue worker`) is the build server of one queue on one machine. Every machine that
-runs shards has one, the coordinator's included; the dispatcher places shards and runs none. This
-page states what a machine needs to be a worker, in the order of setting one up. The terms
+What a machine needs to be a worker (`queue worker`), in the order of setting one up. The terms
 **machine** and **host** are defined in [deployment.md](deployment.md#machine-and-host).
-
-## Contents
-
-- [What a worker is](#what-a-worker-is)
-- [Prerequisites](#prerequisites)
-- [The store connection](#the-store-connection)
-- [The git remote](#the-git-remote)
-- [The checkouts directory](#the-checkouts-directory)
-- [Config](#config)
-- [Archive transfer over ssh](#archive-transfer-over-ssh)
-- [Containment](#containment)
-- [Capabilities](#capabilities)
-- [Shared services](#shared-services)
-- [Starting it](#starting-it)
-- [Checking it](#checking-it)
-- [Stopping and draining](#stopping-and-draining)
-- [Worked example: two machines](#worked-example-two-machines)
 
 ## What a worker is
 
-One process per queue per machine. It runs every shard placed on it in a checkout of its job's
-commit, fetched from the queue's git server; it shares no directory with the coordinator. The dispatcher stays the single scheduler and the only writer of the store; it places shards and runs none. A worker publishes its capacity, running units, backpressure and unacknowledged receipts (`worker:<name>:state`); the dispatcher writes declarative `run`, `kill` and acknowledgement commands (`worker:<name>:cmd`), which the worker reconciles on its heartbeat (2 s, and on the daemon's push events). A worker connected over HTTP advertises that daemon as `events_url` once its event subscription is connected; the dispatcher writes its commands through the same daemon so their publication generates the push, with the ordinary store write and heartbeat as fallback. A runner's exit closes its inherited exit pipe and wakes the worker to publish the durable receipt at once; the heartbeat remains the fallback, including for a runner rehydrated after a worker restart. After a state write carrying newly published receipts succeeds, the worker writes `worker:<name>:receipt` with their tokens; the dispatcher subscribes to these small arrival events and takes the receipts from the authoritative worker state, rather than treating routine telemetry as new work.
-
-What it does besides running shards:
-
-- The shards of a job are placed one by one, each on the host where it would finish first by the work queued ahead of it there and the time until the build outputs it needs are there ([queue.md](scheduling.md#placement)), so one job runs on several hosts at once. A build runs again on each host where a shard that needs its outputs is placed, once per host ([queue.md](scheduling.md#build-outputs-per-machine)): outputs reach a second host only by being built there.
-- It publishes its machine's name (`[machine] name`) and runs the apply rows of the jobs submitted there, in the submitter's workspace, fetching each result from its own `[machine] remote` ([queue.md](queue.md#writes-and-results-back)); every other shard runs in a checkout.
-- It starts and keeps the shared services of its machine's config (`[queues.<q>.services.<name>]`, [queue.md](scheduling.md#shared-services-and-local-servers)), finds them outside its own shards, and reports their memory in its heartbeat; the dispatcher runs none.
-- It takes exclusive shards only when its machine config says so, `[machine] exclusive = true` (a quiet host for benchmarks); it publishes that. The coordinator's worker needs it too to take them.
-- Other build servers fetch the build archives it packs from its own disk over ssh, at the address its machine config names, `[machine] ssh = "user@host"` ([queue.md](scheduling.md#archive-transfer)); it publishes that with its archive directory (`<checkouts>/.archives`), which it keeps under `archive_cache_gib`. Without it, its outputs reach other servers only by building them there.
-- It has its own CPU and memory settings (`--target-cpu`, `--cpu-limit`, `--mem-limit`, `--mem-reserve`, `--mem-cgroup-reserve`, `--mem-kill`, `--max-starts`), probes the dispatcher's `[capabilities]`, and owns its host's queue cgroups only with `--host-cgroups`.
-- A worker delivers each attempt's log and `$QUEUE_OUT` files to the coordinator at the receipt ([queue.md](queue.md#logs-and-out-files)); no directory is shared, and the receipt carries the log's tail for the live views.
-- A worker silent for 30 s is stale: its shards are lost (an idempotent shard is retried, any other fails with 137), and it reaps its stale units when it reconnects.
-- `queue workers` lists the workers with their state and capabilities; the dashboard shows a chip per host, which opens its card ([dashboard.md](dashboard.md#the-machine-card)).
+A worker is the build server of one queue on one machine: it runs the shards the dispatcher places
+there, each in a checkout of its job's commit fetched from the queue's git server. It shares no
+directory with the coordinator, and every machine that runs shards has one, the coordinator's
+included. It publishes its capacity, its running shards and their results, and takes the
+dispatcher's commands through the store. How it and the dispatcher work together, and how it
+keeps its checkouts, is in [scheduling.md](scheduling.md#workers-and-checkouts).
 
 ## Prerequisites
 
-- Python 3.11 or later, `git`, and a dasteam checkout or install whose `bin` is on `PATH`
+- Python 3.11 or later, `git`, and a dasteam install whose `bin` is on `PATH`
   ([deployment.md](deployment.md#shared-installs)).
-- `zstd`, when the queue transfers build archives (`archive_transfer = true` under
-  `[queues.<q>]`): a dispatcher with archive transfer on refuses to start without it.
-- An ssh client, and an ssh server reachable by the other workers, for
-  [archive transfer](#archive-transfer-over-ssh).
-- Linux with cgroup v2 for kernel-enforced limits ([containment](#containment)); on macOS and
-  wherever cgroups are read-only, shards are contained by process groups, without memory limits.
-- The toolchains the queue's capabilities probe for ([capabilities](#capabilities)).
+- For [archive transfer](#archive-transfer-over-ssh): `zstd`, an ssh client, and an ssh server
+  the other workers reach.
+- Linux with cgroup v2 for memory limits ([containment](#containment)); elsewhere shards are
+  contained by process groups.
+- The software the queue's shards require ([capabilities](#capabilities)).
 
 ## The store connection
 
 A worker on another machine reaches the coordinator's store through its store server
 ([deployment.md](deployment.md#the-store-server)): `DASTEAM_URL=http://<coordinator>:7742` and
-the server's bearer token in `DASTEAM_TOKEN` (or `url` and `daemon_token` in the user config
-`~/.config/dasteam/config.toml`, mode 600; `--url` and `--token` on the command line win).
-`DASTEAM_HOME` stays a local directory of the worker's machine: its config, its logs and its
-attempts' scratch files live there, never on a shared volume. The coordinator's own worker opens
-the store directly.
+its bearer token in `DASTEAM_TOKEN` (or `url` and `daemon_token` in the config). `DASTEAM_HOME`
+stays a local directory of the worker's machine, never a shared volume. The coordinator's own
+worker opens the store directly.
 
 ## The git remote
 
-`[machine] remote` names the coordinator's bare repositories as this machine reaches them: an
-`ssh://` URL (or any git URL), or the directory itself where this machine sees it, which git reads
-by path. The worker fetches each job's commit from `<remote>/<project>.git` and pushes a writer's
-result there, so the account it runs as needs read and push access to them
-([deployment.md](deployment.md#git-server-and-checkouts)). A worker without a remote takes no shard.
+`[machine] remote` names the coordinator's bare repositories as this machine reaches them: a git
+URL, or the directory where this machine sees them. The worker fetches each job's commit and pushes
+a writer's result there, so its account needs read and push access
+([deployment.md](deployment.md#git-server-and-checkouts)). Without it the worker does not start.
 
 ## The checkouts directory
 
-`[machine] checkouts` (or `--checkouts DIR`) is where the worker keeps its mirrors and checkouts.
-Put it on local disk with room for the ready checkouts of each project (`checkout_limit` of them,
-4 by default, times the project's size with its build outputs) and its archives
-(`archive_cache_gib`, 20 by default).
+`[machine] checkouts` (or `--checkouts DIR`; required) is where the worker keeps a mirror of each
+project, its checkouts of the jobs' commits, and the archives it packs for other workers. Put it on
+local disk with room for the checkouts running jobs hold, plus at most `checkout_limit` ready ones
+per project (4 by default; `[queues.<q>.worker] checkout_limit` or `--checkout-limit`), each the
+project's size with its build outputs; and for the archives, at most `archive_cache_gib` (20 GiB by
+default, set on the coordinator). A per-machine directory a shard needs (a tool cache) goes into
+`[machine] env`.
 
-- **Checkouts.** Under `--checkouts DIR` (in `DIR/.checkouts/`) the worker keeps per project a bare mirror fetched from `<remote>/<project>.git` and a pool of worktrees of it (table `DIR/.checkouts.json`). A prepared checkout's commit is named by `refs/dasteam/checkouts/<checkout id>` in that mirror while it is leased or ready, updated when the checkout switches, and deleted at eviction. These refs are the mirror's `have` side of fetch negotiation. A checkout is of one source identity: a job that returns no results joins the leased checkout of its identity when there is one, so every job of that identity on the host runs in it ([queue.md](scheduling.md#build-outputs-per-machine)); a job whose writers return results has its own. Otherwise the job's first shard on the host fetches the commit (only the objects the mirror lacks) and leases the ready checkout of the project that holds the build outputs it relies on, else the one of its identity, else the one with the fewest files differing from it (ties: the most recently used), else adds one; a checkout is switched only when no job holds it, and then it is switched with `checkout --force` and cleaned with `clean -ffd`, which removes the last job's tracked and untracked writes and keeps ignored files, so `.lake` and `target` stay and the next build is incremental. Later shards of the job reuse it; the checkout root takes the place of the submitter's repository root in the shard's working directory, environment and command, and `QUEUE_SOURCE_TREE` is the commit's tree. A second repository of the job ([queue.md](queue.md#jobs-shards-and-manifests), "Second repositories") has a checkout of its own beside it, its root mapped the same way. Submit refuses a shard whose working directory or a declared write lies outside its job's repositories ([queue.md](queue.md#jobs-shards-and-manifests), "Nothing but its repositories"); a per-machine directory (a tool cache) is a variable of the machine's config instead, `[machine] env = { NAME = "<dir>" }`, which every shard the machine runs gets over its own value.
-- **Pool size.** As many checkouts of a project are leased as jobs of it run on the host at once. When a job ends its checkout goes back to ready; ready ones over `--checkout-limit` (else the queue's `checkout_limit`, default 4) go, least recently used first, and so does one whose preparation never finished.
-- **Failures.** A checkout that cannot be fetched or prepared exits 69: the job runs no more shards on that worker, its outputs there are dropped and its shards are placed again on the other hosts ([queue.md](scheduling.md#build-outputs-per-machine)).
-- **What a checkout loses**: git keeps the executable bit and symbolic links, not other modes, owners, empty directories or extended attributes.
-
-**Lake caches.** `[machine] cache_dirs` (or `--cache-dir`, repeatable) lists Lake artifact caches
-of this host that the worker prunes every 10 minutes under `[machine] cache_cap` GiB each
-(`--cache-cap`). Lake itself has no selective eviction. The current `queue.cache_prune` implementation is unchanged
-by the read-only cache planner in [scratch.md](scratch.md#lake-cache-plan-read-only). Its callers
-are per host: the dispatcher host's monitor handles `[monitor] lake_caches`, and each worker handles
-its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam scratch gc --cache DIR`
-invokes the same pruner directly. Together these callers cover only the directories configured on
-each host; the monitor does not enumerate or prune a worker's cache.
-
-The current rule is cap-driven (`lake_cache_cap_gib` or `--cache-cap`, default 200 GiB), so it does
-nothing while the walked artifact size is within the cap. Over it, link-count-1 entries whose newest
-of **atime**, mtime and ctime is at least one hour old are removed, least recently used first.
-Linked entries and `outputs/` mappings stay; inability to meet the cap raises
-`lake_cache_over_cap`, and per-entry results go to `<logs>/lake-cache-prune.log` (a worker's:
-`lake-cache-prune-<name>.log`). This timestamp is called last use by the current implementation,
-but atime is not a reliable use record, and ctime can refresh when the last external hard link is
-removed.
-
-The read-only planner is a census (`dasteam scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
+**Lake caches.** Each directory in `[machine] cache_dirs` (or `--cache-dir`, repeatable) is a
+Lake artifact cache the worker prunes every 10 minutes under `[machine] cache_cap` GiB
+(`--cache-cap`, 200 by default). While a cache's artifacts are over the cap, the pruner removes
+those no tree links (link count 1) and unused for at least an hour, least recently used first;
+when that cannot bring it under the cap it raises `lake_cache_over_cap`. Each removal is logged in
+`<logs>/lake-cache-prune-<name>.log`. The monitor prunes the coordinator's caches the same way
+(`[monitor] lake_caches`, [monitor.md](monitor.md#settings)), and `dasteam scratch gc --cache DIR`
+runs the pruner once; what a cache holds is in [scratch.md](scratch.md#lake-cache-plan-read-only).
 
 ## Config
 
 A complete minimal `config.toml` of a worker machine (its own `$DASTEAM_HOME`):
 
 ```toml
-url = "http://coordinator.example:7742"     # the coordinator's store server
-daemon_token = "<token>"                     # or DASTEAM_TOKEN
+url = "http://coordinator.example:7742"       # the coordinator's store server
+daemon_token = "<token>"                      # or DASTEAM_TOKEN
 
 [machine]
-name = "builder2"                            # this machine's name; default: its short host name
+name = "builder2"                             # default: the short host name
 remote = "ssh://git@coordinator.example/srv/dasteam-git"
 checkouts = "/var/cache/dasteam/checkouts"
-cache_dirs = ["/var/cache/lake"]             # optional: Lake caches to prune
-cache_cap = 200                              # GiB per cache
-ssh = "dasteam-builder2"                     # the Host alias other workers fetch archives from
-env = {{ LAKE_CACHE_DIR = "/var/cache/lake" }} # every shard run here gets it
-exclusive = false                            # true: takes exclusive shards, each alone
+cache_dirs = ["/var/cache/lake"]              # Lake caches to prune
+cache_cap = 200                               # GiB per cache
+ssh = "dasteam-builder2"                      # the Host alias other workers fetch archives from
+env = { LAKE_CACHE_DIR = "/var/cache/lake" }  # every shard run here gets it
+exclusive = false                             # true: takes exclusive shards, each alone
 
-[queues.default.worker]                      # this machine is a build server of `default`
+[queues.default.worker]                       # this machine is a build server of `default`
 checkout_limit = 4
-
-[queues.default.services.sccache]            # a shared service this worker keeps
-cmd = ["sccache", "--start-server"]
-env = {{ SCCACHE_DIR = "/var/cache/sccache" }}
 ```
 
-What the coordinator's config holds instead, and a worker never copies: the queue's limits and
-scheduling settings (`[queues.<q>]`), the capability probes (`[capabilities]`), `git_root` and
-`pin_teams`. The dispatcher sends what a worker needs with its commands, so one change on the
-coordinator reaches every worker.
+The queue's limits and scheduling settings (`[queues.<q>]`), `[capabilities]`, `git_root` and
+`pin_teams` are the coordinator's: the dispatcher sends a worker what it needs with its commands.
 
 ## Archive transfer over ssh
 
@@ -139,60 +88,44 @@ as an archive fetched over ssh, when that is sooner than building them there
 ([scheduling.md](scheduling.md#archive-transfer)). Each worker:
 
 1. **Has its own key pair** for fetching, e.g. `~/.ssh/dasteam-worker` (`ssh-keygen -t ed25519`).
-2. **Lets the peers fetch from it, and nothing else.** Each peer's public key goes into this
-   worker's `~/.ssh/authorized_keys`, restricted to the forced command:
+2. **Lets the peers fetch from it, and nothing else**: each peer's public key goes into its
+   `~/.ssh/authorized_keys` with the forced command, which runs only the archive send a fetching
+   worker asks for and refuses anything else with exit 126 (`dasteam install` links it):
 
    ```
    restrict,command="/path/to/dasteam/bin/dasteam-archive-send" ssh-ed25519 AAAA... peer
    ```
 
-   `dasteam-archive-send` runs only the one command a fetching worker sends
-   (`archive.source_command`: `python3 -m dasteam.queue.archive send --dir <dir> --key <hex>`)
-   and refuses anything else with exit 126; it opens no shell and no forwarding.
-   `dasteam install --bin-dir ~/.local/bin` links it beside `dasteam`, `msg` and `queue`.
-3. **Names each peer by a `Host` alias** in `~/.ssh/config`, the name the peer's `[machine] ssh`
-   gives:
+3. **Names each peer by a `Host` alias** in `~/.ssh/config` (with `IdentityFile` its key and
+   `IdentitiesOnly yes`), the alias the peer's `[machine] ssh` gives: see the
+   [worked example](#worked-example-two-machines).
+4. **Names its own alias** in `[machine] ssh`; the worker publishes it.
 
-   ```
-   Host dasteam-builder1
-     HostName builder1.example
-     User builder
-     IdentityFile ~/.ssh/dasteam-worker
-     IdentitiesOnly yes
-   ```
-
-4. **Publishes its own address**, `[machine] ssh`, with its archive directory
-   (`<checkouts>/.archives`), in its worker state.
-
-**Testing one fetch.** `ssh -o BatchMode=yes dasteam-builder1 true` must fail with
-`dasteam-archive-send: refused: not the archive send command` (exit 126): the key is accepted and
-the forced command holds. A real fetch shows as an archive row of a job (`queue show <id>`) and
-as a `build_hosts` row whose `via` is `fetch:<source host>`.
+**Testing the setup.** `ssh -o BatchMode=yes dasteam-mac1 true` from each peer must fail with
+exit 126 and `refused: not the archive send command`: the key is accepted and the forced command
+holds. No single command tests a real fetch: `queue show <id>` shows one as an archive row of a
+job whose shard ran on another machine than the build it needs (`via` `fetch:<source machine>`).
 
 ## Containment
 
-On Linux with cgroup v2, run `bin/dasteam-cgroup-setup` as the user the worker runs as, after
-each boot or container start: it moves the root's processes to `init`, enables the cpu, memory
-and pids controllers, weights agents 4:1 above the queue and delegates `dasteam` to the user,
-asking for sudo only when there is something to set up. In a container the cgroups must be
-writable (`--security-opt writable-cgroups=true`, or the runtime's equivalent). The worker then runs each shard in a cgroup under `dasteam/work/<queue>-w-<name>`
-with its memory cap ([scheduling.md](scheduling.md#containment)). It writes the queue's
-cgroup limits only when it owns them: `--host-cgroups`, or `[local] host_cgroups = true` in its
-home's own `config.toml`.
+On Linux with cgroup v2, run `bin/dasteam-cgroup-setup` as the worker's user after each boot or
+container start (it asks for sudo only when there is something to set up); a container needs
+writable cgroups (`--security-opt writable-cgroups=true`, or its runtime's equivalent). The worker
+then runs each shard in a cgroup of its own at its memory cap
+([scheduling.md](scheduling.md#containment)), and sets the queue's cgroup limits only with
+`--host-cgroups` or `[local] host_cgroups = true` in its home's own `config.toml`.
 
 ## Capabilities
 
-The coordinator's `[capabilities]` (name to probe command; exit 0: present) are sent to every
-worker, which runs the probes and publishes what it found; a shard that `requires` a capability
-is placed only on a worker that has it ([queue.md](queue.md#requires-capabilities-of-a-machine)).
-Install what the queue's shards require; `queue workers` lists each worker's capabilities.
+Each worker runs the coordinator's capability probes and publishes what it has; a shard that
+`requires` a name runs only where it is ([queue.md](queue.md#requires-capabilities-of-a-machine)).
+Install what the queue's shards require; `queue workers` lists what each worker has.
 
 ## Shared services
 
-A process the shards of a machine share (a compile server) is the machine's: a
-`[queues.<q>.services.<name>]` table with `cmd` (and optional `env`, `procs`) is a service the
-worker starts outside every shard and starts again whenever it is gone, reporting its memory in
-its heartbeat ([scheduling.md](scheduling.md#shared-services-and-local-servers)).
+A process the shards of a machine share (a compile server) is declared in that machine's config,
+`[queues.<q>.services.<name>]` with `cmd` (and optional `env`, `procs`); the worker keeps it running
+outside every shard ([scheduling.md](scheduling.md#shared-services-and-local-servers)).
 
 ## Starting it
 
@@ -206,9 +139,8 @@ queue worker --queue default
 queue worker --queue default --target-cpu 0.9 --cpu-limit 17 --mem-limit 48
 ```
 
-The command-line flags (`--name`, `--checkouts`, `--cache-dir`, `--cache-cap`,
-`--checkout-limit`, and the CPU and memory overrides) each replace their one value. The log of a
-worker `dasteam up` started is `$DASTEAM_HOME/logs/worker-<queue>-<host>.log`.
+Each flag (`--name`, `--checkouts`, `--cache-dir`, `--cache-cap`, `--checkout-limit`, the CPU and
+memory overrides) replaces its one value. Its log is `$DASTEAM_HOME/logs/worker-<queue>-<host>.log`.
 
 ## Checking it
 
@@ -218,34 +150,51 @@ queue workers --json              # with its checkout pool and the git URL it us
 dasteam status worker             # the local worker's lock holder
 ```
 
-A pinned test job places shards on one worker (`queue submit --pin <machine>`, for teams in
-`pin_teams`); the dashboard's machine card shows each worker's load
-([dashboard.md](dashboard.md#the-machine-card)).
+The dashboard's machine card shows each worker's load ([dashboard.md](dashboard.md#the-machine-card)).
 
 ## Stopping and draining
 
-`dasteam down worker` (or SIGTERM) stops a worker; its running units go on in their cgroups and
-are attached again when it is back. A worker silent for 30 s is stale: its shards are lost (an
-idempotent shard is retried, any other fails with 137). Before a reboot of a worker's machine,
-let its shards end first: hold the queue (`queue hold --reason ...`) or wait until
-`queue workers` shows nothing running there, then stop it
-([operations.md](operations.md#reboots-and-drains)).
+`dasteam down worker` (or SIGTERM) stops a worker; its running shards go on and are attached
+again when it is back within 30 s, else they are lost (an idempotent shard runs again, any other
+fails with 137). Before a reboot of its machine, hold the queue (`queue hold --reason ...`) or
+wait until `queue workers` shows nothing running there ([operations.md](operations.md#reboots-and-drains)).
 
 ## Worked example: two machines
 
-One possible setup, from the owner's development containers: two Macs, each running a Linux
-container.
+A development setup with two Macs, each running one Linux container as its worker's host. The
+coordinator, `mac1`, runs the store server, the dispatcher and a worker, with the bare
+repositories on its disk. `mac2` runs only a worker, mounts nothing of `mac1`'s and reaches the
+store with `DASTEAM_URL` and `DASTEAM_TOKEN`. Each container runs an sshd; its start script
+installs the machine's key pair, the peer's public key with the forced command and the peer's
+alias, then runs `bin/dasteam-cgroup-setup` and `dasteam up`. What each is given:
 
-- **The coordinator machine** runs the store, the dispatcher and its own worker in one container
-  (its `[queues.default.worker]` table names the machine). The bare repositories live on its
-  disk; its `[machine] remote` is that directory.
-- **The second machine** runs only a worker container. Its start script mounts nothing of the
-  coordinator's workspace: it reads the token from `~/.config/dasteam/token`, sets
-  `DASTEAM_URL` to the coordinator's store server, writes a `[machine]` config with the git
-  server as an `ssh://` remote and a local checkouts volume, runs `bin/dasteam-cgroup-setup`, and
-  starts `queue worker --queue default` with its CPU and memory flags. The container runs its own
-  sshd for archive transfer.
-- **Archive transfer**: a script run at each container's start installs that machine's key pair,
-  puts the peer's public key into `authorized_keys` with
-  `restrict,command="<dasteam>/bin/dasteam-archive-send"`, and writes one `Host` alias per
-  machine (`dasteam-<machine>`), which each machine's `[machine] ssh` names.
+```toml
+# mac1: $DASTEAM_HOME/config.toml
+daemon.listen = "0.0.0.0:7742"
+queues.default = { git_root = "/srv/dasteam-git", archive_transfer = true, worker = {} }
+[machine]
+name = "mac1"
+remote = "/srv/dasteam-git"                    # the bare repositories, by path
+checkouts = "/var/cache/dasteam/checkouts"
+ssh = "dasteam-mac1"                           # mac2's alias for mac1
+```
+
+```toml
+# mac2: $DASTEAM_HOME/config.toml
+url = "http://mac1.example:7742"
+queues.default.worker = {}
+[machine]
+name = "mac2"
+remote = "ssh://builder@mac1.example/srv/dasteam-git"
+checkouts = "/var/cache/dasteam/checkouts"
+ssh = "dasteam-mac2"                           # mac1's alias for mac2
+```
+
+```
+# mac1: ~/.ssh/config                 # mac2: ~/.ssh/config
+Host dasteam-mac2                     Host dasteam-mac1
+  HostName mac2.example                 HostName mac1.example
+  User builder                          User builder
+  IdentityFile ~/.ssh/dasteam-worker    IdentityFile ~/.ssh/dasteam-worker
+  IdentitiesOnly yes                    IdentitiesOnly yes
+```

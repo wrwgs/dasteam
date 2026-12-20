@@ -66,7 +66,7 @@ Measured on a three-week multi-agent production workload (6-10 concurrent top-le
 - **Listeners** (`msg wait`, `dasteam watch`, the `recovery` service for Codex, the Claude channel) block outside the model and end their CLI's wait only for actionable mail.
 - **Hooks** run at each turn end (Stop) and at sub-agent start and stop: they hold a member that has no listener or unread mail, register sub-agents, and record the session's model and transcript.
 - **The dispatcher** (`queue serve`) is the only scheduler and the only writer of queue state; remote **workers** publish their state and carry out its commands.
-- **`dasteam serve`** runs four roles in one process, each with its own lock: **the monitor** turns conditions into deduplicated alerts and polls GitHub; **recovery** keeps Codex listeners alive; **the dashboard** gathers one snapshot and renders it as a web page (or, by hand, in a terminal); a managed team's terminal **bridge**. They are I/O-bound loops; the dispatcher, the worker and the trainer stay processes of their own ([docs/operations.md](docs/operations.md#what-a-restart-interrupts)).
+- **`dasteam serve`** runs four roles in one process, each with its own lock: **the monitor** turns conditions into deduplicated alerts and polls GitHub; **recovery** keeps Codex listeners alive; **the dashboard** gathers one snapshot and renders it as a web page (or, by hand, in a terminal); a managed team's terminal **bridge**. They are I/O-bound loops. The dispatcher, the worker, the trainer and the store server stay processes of their own: the dispatcher's tick is CPU work that would stall those loops under one interpreter lock, the worker owns the host's queue cgroups, the trainer alone imports PyTorch, and the store server outlives the restarts of the dashboard ([docs/operations.md](docs/operations.md#what-a-restart-interrupts)).
 - **The trainer** (optional, PyTorch) learns a model of shard resource use from the run logs, outside the dispatcher.
 - **Managed teams** (optional) give every root member a tmux session on the team's host; a terminal **bridge** there attaches the dashboard's terminal cards to them.
 
@@ -74,29 +74,22 @@ A typical task: the manager adds a task (`msg task add`), which mails the owner;
 
 ### Repository layout
 
-The packages and their modules (one line per package):
+The packages and what each holds:
 
 ```
 bin/                 launchers (dasteam, msg, queue, dasteam-archive-send) and dasteam-cgroup-setup
-src/dasteam/
-  (top level)        cli.py, cli_common.py, config.py, github_usage.py, identity.py, levels.py, util.py
-  adapters/          base.py, claude_channel.py, codex.py, grok.py, install.py, launch.py, stop_hook.py,
-                     subagent_hook.py, transcript.py
-  daemon/            github.py, monitor.py, recovery.py, roles.py, serve.py, server.py, watch.py
-  managed/           bridge.py, cli.py, team.py, tmux.py, websocket.py
-  msg/               cli.py, service.py
-  platform/          containment.py, local_guard.py, metrics.py, process.py, singleton.py
-  queue/             archive.py, archive_send.py, attempt_files.py, blocked.py, cache_prune.py, calibration.py,
-                     capabilities.py, checkout.py, checkouts.py, checks.py, cli.py, collection_window.py, delivered.py,
-                     dispatcher.py, estimator.py, eventlog.py, gittree.py, graph.py, manifest.py, mem_spread.py,
-                     model_status.py, model_weights.py, predictor.py, queue_cpu.py, results.py, rewrite.py, rundata.py,
-                     runner.py, runrecord.py, runstore.py, scheduler.py, services.py, shadow.py, source.py,
-                     train_status.py, worker.py, workload_model.py
-  scratch/           cache.py, clean.py, cli.py, report.py
-  store/             alerts.py, artifacts.py, client.py, common.py, db.py, mail.py, managed.py, questions.py, queue.py,
-                     sessions.py, tasks.py
-  train/             holdout.py, init.py, model.py, serve.py
-  tui/               snapshot.py, top.py, web.py
+src/dasteam/         the `dasteam` command, configuration, identity, levels
+  adapters/          one adapter per CLI: hooks, transcripts, install, launch command lines
+  daemon/            dasteam up/serve, the store server, monitor, GitHub watches, recovery
+  managed/           managed teams: commands, tmux, the terminal bridge
+  msg/               the mailbox command and its waiting and formatting
+  platform/          metrics, containment, locks and processes per platform
+  queue/             manifests, the scheduler, dispatcher, worker, runner, checkouts and git
+                     server, archives, the predictor and its records
+  scratch/           dasteam scratch: report, plans, apply
+  store/             the SQLite store (one module per domain) and its remote client
+  train/             the trainer (PyTorch)
+  tui/               the dashboard: snapshot, terminal view, web page
 skills/              team/ and queue/: SKILL.md and references/
 docs/                one page per part (see the README)
 tests/               unittest suite, one module per feature
@@ -213,7 +206,7 @@ Details: [docs/monitor.md](docs/monitor.md), [docs/dashboard.md](docs/dashboard.
 
 | Part | Where |
 |---|---|
-| Store tables and methods (`create_managed_team`, `add_managed_member`, `update_managed_member_start_token`, `cli_session`, `end_turn`, ...), schema versions 37, 38, 39, 41, 42, 43, 44 and 45 | `store/db.py` |
+| Store tables and methods (`create_managed_team`, `add_managed_member`, `update_managed_member_start_token`, `cli_session`, `end_turn`, ...) | `store/db.py` |
 | The commands, moving a running member, the first prompt, join enforcement (`join_refusal`, called by `msg join`) | `managed/team.py`, `managed/cli.py` |
 | The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
 | The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`, the gateway `PROXIES`) | `adapters/launch.py` |

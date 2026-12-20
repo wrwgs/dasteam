@@ -98,7 +98,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, GitHub pull request and workflow run watches, the `[monitor]` settings |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, cards and layout, `[web]` settings, remote access, mail and owner questions |
 | [docs/queue.md](docs/queue.md) | Jobs, manifests and `queue.toml`, checks, priorities, `after`, `requires`, `pin`, results, logs, the queue settings |
-| [docs/scheduling.md](docs/scheduling.md) | The scheduler, placement, builds per host, archive transfer, admission control, the CPU budget, memory protection, containment |
+| [docs/scheduling.md](docs/scheduling.md) | The scheduler, placement, builds per machine, archive transfer, admission control, the CPU budget, memory protection, containment, workers and checkouts, the git server |
 | [docs/prediction.md](docs/prediction.md) | History, memory reservation, admission, the predictor, the model and its trainer, calibration, workload identity |
 | [docs/store.md](docs/store.md) | The SQLite store, its tables, the store server, artifacts, queries and the top-level settings |
 | [docs/deployment.md](docs/deployment.md) | Machine and host, deployment topologies, the store server, shared installs, `[machine]`, the git server |

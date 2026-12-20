@@ -80,7 +80,7 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `wait_debounce_s`, `wait_max_debounce_s` | 2, 5 | Burst coalescing of `msg wait` |
 | `listener_stale_s`, `who_stale_s` | 90, 1500 | A listener's heartbeat age at which it is gone; activity age at which a member is silent |
 | `allow_unsafe_fs` | false | See above |
-| `[scratch] root` | | Scratch trees ([team.md](scratch.md#scratch-trees)) |
+| `[scratch] root` | | Scratch trees ([scratch.md](scratch.md#scratch-trees)) |
 | `[scratch] answerer`, `[[scratch.build]]`, `[[scratch.identifier]]` | none, built-in rules, none | Who answers for trees whose owner chain ended; build output and identifier rules of `dasteam scratch report` ([scratch.md](scratch.md)) |
 | `[brief] cards` | `[]` | Project files appended to every `msg brief` |
 | `[levels]` | built in | Levels by model ([team.md](team.md#levels-and-free-slots)) |

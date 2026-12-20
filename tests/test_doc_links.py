@@ -1,6 +1,7 @@
 """The documentation's relative links resolve: every link in docs/, skills/, README.md and
 DESIGN.md to a file of the repository names one that exists, and every `#anchor` names a heading
-of its page (GitHub's anchor rules). Links that leave the repository are not followed. The code
+of its page (GitHub's anchor rules), and a label that is a page name (`[queue.md](...)`) names the
+page the link goes to. Links that leave the repository are not followed. The code
 cites pages too: every `docs/<page>.md` in src/, tests/ and bin/ names a page that exists, and a
 section it quotes (`docs/scheduling.md, "Placement"`) is one of that page's headings."""
 
@@ -11,7 +12,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)")
+LINK = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)\s]+)\)")
+PAGE_LABEL = re.compile(r"`?([\w./-]+\.md)`?")
 # `docs/<page>.md`, optionally followed by `, "<section>"`; a section may wrap onto the next line
 # of a comment (its `#` or `//` is then not part of the name).
 CITE = re.compile(r'\bdocs/([\w-]+\.md)`?(?:,\s*"([^"]+)")?')
@@ -55,26 +57,29 @@ def anchors(page: Path) -> set[str]:
     return out
 
 
-def links(page: Path) -> list[tuple[int, str]]:
+def links(page: Path) -> list[tuple[int, str, str]]:
     out, fence = [], False
     for no, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
         if line.lstrip().startswith("```"):
             fence = not fence
             continue
         if not fence:
-            out += [(no, m.group(1)) for m in LINK.finditer(line)]
+            out += [(no, m.group(1), m.group(2)) for m in LINK.finditer(line)]
     return out
 
 
 def broken() -> list[str]:
     bad = []
     for page in pages():
-        for no, target in links(page):
+        for no, label, target in links(page):
             if re.match(r"^[a-z][a-z0-9+.-]*:", target):  # http:, mailto:, ...: outside the repository
                 continue
             path, _, anchor = target.partition("#")
             dest = (page.parent / path).resolve() if path else page
             where = f"{page.relative_to(ROOT)}:{no}: {target}"
+            named = PAGE_LABEL.fullmatch(label)
+            if named and Path(named.group(1)).name != dest.name:
+                bad.append(f"{where}: labelled {label}, goes to {dest.name}")
             if not dest.exists():
                 bad.append(f"{where}: no such file")
             elif anchor and dest.suffix == ".md" and anchor not in anchors(dest):
