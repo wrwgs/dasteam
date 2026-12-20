@@ -1923,8 +1923,8 @@ function machineHistory(w, kind, color) {
   const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
   const values = sr && sr[kind] ? sr[kind].filter(v => v != null) : [];
   if (!values.length) return null;
-  const label = kind === "cpu" ? "CPU load" : "memory available";
-  return el("span", { title: `${w.name}: ${label}, snapshot history at 30-second steps` },
+  const label = kind === "cpu" ? "CPU load" : "free memory";
+  return el("span", { title: `${w.name}: ${label}, last hour, 30 s steps` },
             sparkNode(values, ms.slots, Math.max(0, ...values), color, 84, 16));
 }
 const SWAP_WINDOW_S = 60, SWAP_BUCKETS = SWAP_WINDOW_S / 30;
@@ -1932,21 +1932,25 @@ function workerSwapAverage(w) {
   if (w.online === false) return null;
   const sr = snap.machine_series && (snap.machine_series.machines[w.queue] || {})[w.name];
   const values = sr && sr.swap ? sr.swap.slice(-SWAP_BUCKETS).filter(v => v != null) : [];
+  const allZero = values.length > 0 && values.every(v => v === 0);
+  if (w.swap_out_mib_s === 0 || allZero)
+    return el("span", { title: "swap-out: zero in the measured samples and current averaging window", text: "Swap 0" });
   if (!values.length) return null;  // no interval estimate yet: do not invent one from a single current tick
   const mean = values.reduce((a, b) => a + b, 0) / values.length;
-  return el("span", { title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(2)} GiB/min avg` });
+  return el("span", { title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(1)} GiB/min avg` });
 }
 function workerChipMeasures(w) {
   if (w.online === false)
     return el("span", { class: "wmetrics" }, el("span", { class: "wstale", text: w.seen_t == null ? "offline: no current measurements" : `offline: last heartbeat ${age(snap.t - w.seen_t)} ago; no current measurements` }));
   const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
   const cpu = pct == null ? null : el("span", { title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
-  const parts = machineMemoryParts(w).filter(p => p[1] != null);
-  const memory = parts.length ? el("span", { class: "wmem", title: "current memory distribution", text: parts.map(([k, v]) => `${MEM_WORDS[k]} ${gib(v)}`).join(" · ") }) : null;
+  const parts = machineMemoryParts(w).filter(p => p[1] != null), distribution = [];
+  for (const [k, value] of parts) distribution.push(el("span", { text: `${MEM_WORDS[k]} ${gib(value)}` }));
+  if (parts.length) distribution.push(machineHistory(w, "mem", "--cyan"));
+  const memory = distribution.length ? el("span", { class: "wmem", title: "current memory distribution" }, distribution) : null;
   const disk = w.disk_summary == null ? null : el("span", { title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
   const swap = workerSwapAverage(w);
-  return el("span", { class: "wmetrics" }, cpu, machineHistory(w, "cpu", "--accent"), memory,
-             machineHistory(w, "mem", "--cyan"), disk, swap);
+  return el("span", { class: "wmetrics" }, cpu, machineHistory(w, "cpu", "--accent"), memory, disk, swap);
 }
 // The dashboard worker already has its metrics locally; reuse its worker entry when present instead
 // of publishing or drawing it twice. The machine's queue-local identity, not a hostname, decides it.

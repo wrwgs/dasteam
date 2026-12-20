@@ -336,7 +336,7 @@ assert.equal(text(initial[0]).includes("25% CPU of 4c"), true);
 assert.equal(text(initial[0]).includes("Disk 100g/500g free"), true);
 for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G"])
   assert.ok(text(initial[0]).includes(part), `${part}: ${text(initial[0])}`);
-assert.ok(text(initial[0]).includes("90.00 GiB/min avg"), "both 1024 and 2048 MiB/s average to 90 GiB/min");
+assert.ok(text(initial[0]).includes("90.0 GiB/min avg"), "both 1024 and 2048 MiB/s average to 90 GiB/min");
 assert.ok(initial[0].all().some(n => n.attrs.title && n.attrs.title.includes("60 seconds")), "the average's tooltip names its window");
 assert.equal(text(initial[0]).includes("0.0c/"), false, "missing queue budgets are not invented");
 for (const row of initial) assert.equal(row.all().filter(n => n.tag === "svg").length, 2, "separate CPU and available-memory curves");

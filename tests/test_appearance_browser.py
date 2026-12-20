@@ -638,11 +638,15 @@ const snapshot = {
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
                        busy_cores: 2, cores_effective: 8, mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0,
                        queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free" }],
-           model: {} },
+           model: { panel: { chip: { text: "Model", compact: "Model", title: "Predictor status" },
+                              badge: "Normal", sentence: "Predictor status", state: "normal" } } },
   machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100,
     machines: { default: { dashboard: { cpu: wave(0.35, 0.2), mem: wave(25, 7), swap },
                            "worker-b": { cpu: wave(0.5, 0.25), mem: wave(20, 8), swap } } } },
-  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [], mail: null, questions: [],
+  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [],
+  mail: { as: "Viewer", messages: [] },
+  questions: [{ id: 7, topic: "alpha", state: "waiting_agent", task_id: null, text: "Example question",
+                options: [], asker: "Worker", created_at: 1900, time: "12:29", thread: [] }],
 };
 const server = http.createServer((req, res) => {
   if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
@@ -667,7 +671,7 @@ const server = http.createServer((req, res) => {
     const desktop = await page.locator("#qworkers").textContent();
     for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G",
                         "Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G",
-                        "Disk 100g/500g free", "Disk 50g/100g free", "90.00 GiB/min avg"])
+                        "Disk 100g/500g free", "Disk 50g/100g free", "90.0 GiB/min avg"])
       check(desktop.includes(part), `queue contains ${part}`);
     check(await page.locator("#qworkers svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
     check((await page.locator("#qworkers svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
@@ -701,8 +705,27 @@ const server = http.createServer((req, res) => {
     check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
     const box = await page.locator("#sec-queue").boundingBox();
     check(box.x >= 0 && box.x + box.width <= 390, "the full Queue sheet fits the phone viewport");
+    const cpuTitle = await page.locator(".wentry .wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
+    check(cpuTitle === "dashboard: CPU load, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
+    const freeTitle = await page.locator(".wentry .wmem").first().locator("xpath=./span[contains(., 'Free 20G')]/following-sibling::*[1]").getAttribute("title");
+    check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "the free-memory history follows Free 20G and names last hour at 30 s steps");
+    check(desktop.includes("90.0 GiB/min avg") && !desktop.includes("90.00 GiB/min avg"),
+          "averaged swap is shown with one decimal");
+    const swapTooltip = await page.locator(".wmetrics [title^='swap-out: mean']").getAttribute("title");
+    check(swapTooltip.includes("60 seconds"), "swap tooltip names the averaging window");
+    await page.click("#sec-queue .sheet-close");
+    const headerControls = ["queuebtn", "modelchip", "mailbtn", "qbtn"];
+    const chipsVisible = await Promise.all(headerControls.map(id => page.locator(`#${id}`).isVisible()));
+    check(chipsVisible.every(Boolean), "Queue, model, Mail and Questions chips are visible beside compact host load");
     await capture("worker-metrics-390.png");
-    console.log(`Worker metrics Chromium checks: ${checks}/24`);
+    const zero = structuredClone(snapshot);
+    zero.queue.workers[1].swap_out_mib_s = 0;
+    zero.machine_series.machines.default["worker-b"].swap = [0, 0];
+    await page.evaluate(s => accept(s), zero);
+    const zeroRow = page.locator(".wentry").filter({ hasText: "worker-b" });
+    check((await zeroRow.textContent()).includes("Swap 0") && !(await zeroRow.textContent()).includes("GiB/min avg"),
+          "a measured zero is just Swap 0, not a zero rate and unit noise");
+    console.log(`Worker metrics Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
