@@ -10,11 +10,13 @@ reads the stream of `send` run here, as the packing server runs it for an ssh co
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -280,24 +282,67 @@ class TestPackUnpack(ArchiveCase):
         os.symlink("A.olean", self.home / "pkg/.lake/build/lib/Alias.olean")
 
         self.assertTrue(self.pack()[0])
+        packed, _ = archive.paths(self.archives, self.key())
+        data = subprocess.check_output([archive.ZSTD, "-d", "-c"], input=packed.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+            link = tf.getmember(f"self/{outputs[1]}")
+            self.assertTrue(link.islnk())
+            self.assertEqual(link.linkname, f"self/{outputs[0]}")
+
         tgt = self.target()
         ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertTrue(ok, what)
         for rel in outputs:
-            fetched = tgt / rel
-            source = self.home / rel
-            source_alias = self.home / "pkg/.lake/build/lib/Alias.olean"
+            fetched, source = tgt / rel, self.home / rel
             self.assertEqual(fetched.read_bytes(), b"cache-copy")
             self.assertNotEqual(fetched.stat().st_ino, source.stat().st_ino)
             self.assertTrue(stat.S_IMODE(fetched.stat().st_mode) & stat.S_IWUSR)
             self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o444)
-            self.assertTrue(source_alias.is_symlink())
-            fetched_alias = tgt / "pkg/.lake/build/lib/Alias.olean"
-            self.assertTrue(fetched_alias.is_symlink())
-            self.assertEqual(os.readlink(fetched_alias), "A.olean")
-            fetched.write_bytes(b"downstream build wrote this output")
+        source_alias = self.home / "pkg/.lake/build/lib/Alias.olean"
+        fetched_alias = tgt / "pkg/.lake/build/lib/Alias.olean"
+        self.assertTrue(source_alias.is_symlink())
+        self.assertTrue(fetched_alias.is_symlink())
+        self.assertEqual(os.readlink(fetched_alias), "A.olean")
         self.assertNotEqual((tgt / outputs[0]).stat().st_ino, (tgt / outputs[1]).stat().st_ino)
         self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o444)
+        (tgt / outputs[0]).write_bytes(b"downstream build wrote this output")
+        self.assertEqual((tgt / outputs[1]).read_bytes(), b"cache-copy")
+        self.assertEqual(cache.read_bytes(), b"cache-copy")
+
+    def test_fetch_copies_hardlink_members_from_an_existing_archive(self) -> None:
+        original, alias = "pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/Alias.olean"
+        content = b"cached output"
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w") as tf:
+            file = tarfile.TarInfo(f"self/{original}")
+            file.mode = 0o544
+            file.mtime = 123456
+            file.size = len(content)
+            tf.addfile(file, io.BytesIO(content))
+            link = tarfile.TarInfo(f"self/{alias}")
+            link.type = tarfile.LNKTYPE
+            link.linkname = file.name
+            link.mode = file.mode
+            link.mtime = file.mtime
+            tf.addfile(link)
+
+        arc_p, meta_p = archive.paths(self.archives, self.key())
+        self.archives.mkdir(parents=True)
+        data = subprocess.check_output([archive.ZSTD, "-c"], input=tar.getvalue())
+        arc_p.write_bytes(data)
+        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from}))
+
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        a, b = tgt / original, tgt / alias
+        self.assertNotEqual(a.stat().st_ino, b.stat().st_ino)
+        for fetched in (a, b):
+            self.assertEqual(fetched.read_bytes(), content)
+            self.assertEqual(stat.S_IMODE(fetched.stat().st_mode), 0o744)
+            self.assertEqual(fetched.stat().st_mtime, file.mtime)
+        b.write_bytes(b"modified output")
+        self.assertEqual(a.read_bytes(), content)
 
     def test_a_pack_does_not_wait_for_the_disk(self) -> None:
         # The archive is reproducible and a torn one is refused at the fetch: no fsync.
