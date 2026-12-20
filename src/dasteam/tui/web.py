@@ -29,7 +29,7 @@ from typing import Any
 from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
 from ..managed import websocket
-from ..managed.bridge import RAW_CSP
+from ..managed.bridge import FILE_BODY_MAX, RAW_CSP
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
@@ -478,8 +478,7 @@ class Dashboard:
         return str(team["bridge_url"]), str(team["bridge_token"])
 
     def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
-        """Relay a control or an add (a POST of `body`), or a file read (a GET), to the team's
-        bridge: its status and answer."""
+        """Relay a JSON request to the team's bridge and return its status and answer."""
         status, _ctype, raw = self.bridge_request(topic, path, body, timeout)
         if body is not None:
             self.wake.set()  # show the new session state soon
@@ -692,6 +691,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     try:
                         if m.group(3) in ("file", "list"):
                             code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
+                            if m.group(3) == "file" and code == 200 and not dash.ui["as"] and "version" in res:
+                                del res["version"]
+                                res["edit_error"] = "Set [web] as to edit files"
                             self._json(res, code)
                             return
                         code, ctype, body = dash.bridge_request(m.group(1).lower(), where, None, timeout=30.0)
@@ -776,20 +778,33 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 return
             path = self.path.split("?", 1)[0]
             control = re.fullmatch(TERM_RE.pattern + "/control", path)
+            save = re.fullmatch(TERM_RE.pattern + "/file", path)
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel") and not control and not add and not shell_open and not shell_close:
+                            "/api/jobs/cancel") and not any((control, save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= 2 * SEND_MAX:
+                if not 0 < size <= (FILE_BODY_MAX if save else 2 * SEND_MAX):
                     raise UsageError("message too long" if size else "empty request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
+                if save:
+                    fields = {k: req.get(k) for k in ("path", "text", "version")}
+                    fields["as"] = dash._acting_owner("saving a file")
+                    try:
+                        code, res = dash.bridge_call(save.group(1).lower(), f"/file/{save.group(2)}",
+                                                     fields, timeout=30.0)
+                    except Conflict as e:
+                        # A file version conflict arrives as a 409 response from the bridge itself.
+                        self._json({"error": str(e)}, 502)
+                        return
+                    self._json(res, code)
+                    return
                 if control:
                     action, fresh = req.get("action"), req.get("fresh", False)
                     if action not in CONTROLS or not isinstance(fresh, bool):

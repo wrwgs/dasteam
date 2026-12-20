@@ -602,6 +602,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #sec-file { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
   #sec-file .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  #sec-file .fbtn { min-height: 36px; }
   #modelcard h3 { font-size: 12.5px; }
   .mwin button { font-size: 14.5px; padding: 6px 14px; }
   .mlink, #modelcard .mctl { font-size: 14px; }
@@ -812,7 +813,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-/* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in the
+/* A file a terminal names (a path in its output or a file:// link): at its line, in the
    file card, placed and sized like the other cards (docs/dashboard.md, "Layout"). */
 #sec-file { outline: none; }
 #sec-file > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
@@ -820,8 +821,18 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 :is(#sec-file, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
 #sec-file .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
-#sec-file .fbtn:hover { border-color: var(--accent); }
+#sec-file .fbtn:hover:not(:disabled) { border-color: var(--accent); }
+#sec-file .fbtn:disabled { color: var(--muted); cursor: default; }
 #sec-file #fileinfo { margin-right: auto; font-weight: 400; }
+#fileactions:not([hidden]) { display: inline-flex; gap: 6px; }
+#filedirty { color: var(--text); font-weight: 500; }
+#sec-file.editing #filebody { display: flex; flex-direction: column; }
+.fedit { display: block; box-sizing: border-box; width: 100%; flex: 1 1 auto; min-height: 12rem; resize: none;
+  border: 0; padding: 10px 14px; background: var(--bg); color: var(--text); outline-offset: -2px;
+  font: 14px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.fedit:focus { outline: 2px solid var(--accent); }
+.feditstatus { padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.feditstatus .fbtn { margin: 4px 8px 0 0; }
 #filepath a { color: var(--accent); text-decoration: none; } #filepath a:hover { text-decoration: underline; }
 /* The file explorer. */
 .flist { display: flex; flex-direction: column; padding: 4px 0; }
@@ -986,7 +997,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-file" aria-label="file" tabindex="-1"><h2><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><span id="filepath"></span><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-file" aria-label="file" tabindex="-1"><h2>
+  <button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button>
+  <span id="filepath"></span><span class="faint" id="fileinfo"></span>
+  <span id="filedirty" role="status" hidden>Unsaved changes</span>
+  <button type="button" class="fbtn" id="filemode" hidden></button>
+  <button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button>
+  <button type="button" class="fbtn" id="fileedit" hidden>Edit</button>
+  <span id="fileactions" hidden><button type="button" class="fbtn" id="filesave" aria-keyshortcuts="Control+S Meta+S">Save</button><button type="button" class="fbtn" id="filediscard">Discard</button></span>
+  <button type="button" class="x" id="fileclose" title="close (Esc)">×</button>
+</h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 </div>
 <div id="layoutline" hidden></div>
 <aside id="modelcard" aria-label="the model's status">
@@ -3183,7 +3203,7 @@ async function termPost(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
                                 body: JSON.stringify(body) });
   const res = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(res.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
   return res;
 }
 async function termGet(path, params) {
@@ -3417,22 +3437,33 @@ function termFileLinks(c) {
   };
 }
 // The file card: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
-// relative path is taken from the member's working directory. Read-only; at most the first MiB.
+// relative path is taken from the member's working directory. Versioned source can be edited.
 // A Markdown file shows rendered (with a Source view): its links open in the card (Back returns),
 // its images come from the same host (`/raw`), and a line number lands on the block holding it.
 // It shows a file or, as the file explorer, a directory (`kind`); Back walks both.
-const fileView = { open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [] };
+const fileView = { open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [], edit: null };
 const fileHere = () => fileView.kind === "dir" ? { kind: "dir", path: fileView.path } : { kind: "file", path: fileView.path, at: fileView.at, mode: fileView.mode };
 function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, or a fresh start
-  if (opts.push && fileView.path) fileView.history.push(fileHere());
-  else if (!opts.back) fileView.history = [];
-  fileView.card = c;
+  if (!fileCanLeave()) return null;
+  if (opts.back) fileView.history.pop();
+  else if (opts.push && fileView.path) fileView.history.push(fileHere());
+  else fileView.history = [];
+  Object.assign(fileView, { card: c, res: null, edit: null });
+  fileEditControls();
+  for (const id of ["filemode", "filefiles"]) document.getElementById(id).hidden = true;
+  document.getElementById("fileback").hidden = !fileView.history.length;
   setFileOpen(true);
   return ++fileView.seq;
 }
 // The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
 // be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
+  if (!on) {
+    if (!fileCanLeave()) return;
+    Object.assign(fileView, { edit: null, res: null, seq: fileView.seq + 1 });
+    fileEditControls();
+    replace("filebody");
+  }
   // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
   // opener (layoutUpdate). A link followed in the open card leaves it where it is.
   if (on !== fileView.open) layoutApply(r => layoutLeave(r, "file"));
@@ -3685,14 +3716,14 @@ function fileResolve(rel) {
   }
   return "/" + out.join("/");
 }
-const fileUrl = (c, kind, params) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}?` + new URLSearchParams(params);
+const fileRoute = (c, kind) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
+const fileUrl = (c, kind, params) => fileRoute(c, kind) + "?" + new URLSearchParams(params);
 async function openFile(c, path, at, opts = {}) {
   const seq = fileGo(c, opts);
+  if (seq === null) return;
   setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
   try {
-    const r = await fetch(fileUrl(c, "file", { path }), { headers: { "X-Dasteam-Token": snap.token } });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(res.error || r.statusText);
+    const res = await termGet(fileRoute(c, "file"), { path });
     if (seq !== fileView.seq) return;
     Object.assign(fileView, { kind: "file", path: res.path, text: res.text, res, at, mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
     await renderFile(opts.anchor);
@@ -3706,11 +3737,10 @@ async function openFile(c, path, at, opts = {}) {
 // member's working directory; a directory opens in place, a file in the card.
 async function openDir(c, path, opts = {}) {
   const seq = fileGo(c, opts);
+  if (seq === null) return;
   setText("filepath", path || "…"); setText("fileinfo", "loading…"); replace("filebody");
   try {
-    const r = await fetch(fileUrl(c, "list", { path }), { headers: { "X-Dasteam-Token": snap.token } });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(res.error || r.statusText);
+    const res = await termGet(fileRoute(c, "list"), { path });
     if (seq !== fileView.seq) return;
     Object.assign(fileView, { kind: "dir", path: res.path, res });
     renderDir();
@@ -3751,19 +3781,23 @@ function renderDir() {
 }
 async function renderFile(anchor) {
   const v = fileView, seq = v.seq, md = isMarkdown(v.path);
+  fileEditControls();
   document.getElementById("filefiles").hidden = false;
   const lines = v.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   setText("filepath", v.path);
-  setText("fileinfo", `${lines.length} lines` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
-                      + (v.at ? ` · line ${v.at}` : ""));
+  setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
+                      + (v.at ? ` · line ${v.at}` : "") + (v.res.edit_error ? ` · ${v.res.edit_error}` : ""));
   document.getElementById("fileback").hidden = !v.history.length;
   const modeBtn = document.getElementById("filemode");
   modeBtn.hidden = !md; modeBtn.textContent = v.mode === "rendered" ? "Source" : "Rendered";
   const body = document.getElementById("filebody");
   if (md && v.mode === "rendered") {
     let lib;
-    try { lib = await loadMarkdown(); } catch (e) { replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) })); return; }
+    try { lib = await loadMarkdown(); } catch (e) {
+      if (seq === v.seq) replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+      return;
+    }
     if (seq !== v.seq) return;
     const view = mdRender(lib, v.text);
     replace("filebody", view);
@@ -3780,6 +3814,7 @@ async function renderFile(anchor) {
       if (lang) html = hlSplit(hl.highlight(v.text, { language: lang, ignoreIllegals: true }).value).slice(0, lines.length);
     } catch (e) { html = null; }  // shown plain
   }
+  if (seq !== v.seq) return;
   const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => {
     const line = el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1 });
     if (html) line.innerHTML = html[i] + "\n"; else line.textContent = t + "\n";  // highlight.js escapes the text
@@ -3789,11 +3824,110 @@ async function renderFile(anchor) {
   const hit = v.at && pre.children[Math.min(v.at, lines.length) - 1];
   if (hit) hit.scrollIntoView({ block: "center" }); else body.scrollTop = 0;
 }
+const fileChanged = () => Boolean(fileView.edit && fileView.edit.editor.value !== fileView.edit.original);
+const FILE_CONFLICT_MESSAGE = "The file changed on disk. Your unsaved changes are still here.";
+function fileCanLeave() {
+  return !fileView.edit?.busy && (!fileChanged() || window.confirm("Discard your unsaved changes?"));
+}
+window.addEventListener("beforeunload", e => {
+  if (!fileChanged()) return;
+  e.preventDefault();
+  e.returnValue = true;
+});
+function fileEditControls() {
+  const v = fileView, edit = v.edit, changed = fileChanged();
+  document.getElementById("sec-file").classList.toggle("editing", Boolean(edit));
+  document.getElementById("fileedit").hidden = Boolean(edit) || v.kind !== "file" || v.mode !== "source" || !v.res?.version || v.res.truncated;
+  document.getElementById("fileactions").hidden = !edit;
+  document.getElementById("filedirty").hidden = !changed;
+  document.getElementById("filesave").disabled = !changed || Boolean(edit?.busy || edit?.conflict);
+  document.getElementById("filediscard").disabled = Boolean(edit?.busy);
+}
+function fileStartEdit() {
+  const v = fileView;
+  const editor = el("textarea", { class: "fedit", "aria-label": "File source", wrap: "soft", rows: 14,
+                                  spellcheck: "false", autocapitalize: "off", oninput: () => {
+    const edit = v.edit;
+    // A copy notice (including a pending clipboard operation) describes an older draft.
+    if (edit.conflict) edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
+    fileEditControls();
+  } });
+  editor.value = v.text;
+  const status = el("div", { class: "feditstatus", hidden: true });
+  // A textarea exposes LF. Keep CRLF on save when the original uses it throughout.
+  const crlf = v.text.includes("\r\n") && !/[\r\n]/.test(v.text.replaceAll("\r\n", ""));
+  v.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false };
+  ++v.seq;  // A completed highlight request must not replace the editor.
+  replace("filebody", status, editor);
+  fileEditControls();
+  editor.focus();
+}
+function fileEndEdit(res = fileView.res) {
+  Object.assign(fileView, { edit: null, res, path: res.path, text: res.text });
+  ++fileView.seq;
+  renderFile();
+  (document.getElementById("fileedit").hidden ? document.getElementById("sec-file")
+                                           : document.getElementById("fileedit")).focus();
+}
+function fileEditStatus(edit, message, actions = []) {
+  edit.status.replaceChildren(el("div", { role: "status", text: message }), ...actions);
+  edit.status.hidden = false;
+}
+async function fileCopyEdit(edit) {
+  const status = edit.status.firstChild;
+  try {
+    await navigator.clipboard.writeText(edit.editor.value);
+    status.textContent = "Changes copied. Reload to see the file on disk.";
+  } catch (e) {
+    if (fileView.edit !== edit || status !== edit.status.firstChild) return;
+    edit.editor.focus();
+    edit.editor.select();
+    status.textContent = "Changes selected. Use your device’s copy command.";
+  }
+}
+async function fileSave(reload = false) {
+  const v = fileView, edit = v.edit;
+  if (!edit || edit.busy || (reload ? !fileCanLeave() : !fileChanged() || edit.conflict)) return;
+  const route = fileRoute(v.card, "file"), path = v.path;
+  let text = edit.editor.value;
+  if (edit.crlf) text = text.replaceAll("\n", "\r\n");
+  edit.busy = true;
+  edit.editor.readOnly = true;
+  fileEditStatus(edit, reload ? "Reloading…" : "Saving…");
+  fileEditControls();
+  try {
+    const res = reload ? await termGet(route, { path }) : await termPost(route, { path, text, version: v.res.version });
+    fileEndEdit(res);
+  } catch (e) {
+    if (e.status === 409) edit.conflict = true;
+    const actions = edit.conflict ? [
+      el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(true) }),
+      el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) })
+    ] : [];
+    const message = e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e);
+    fileEditStatus(edit, message, actions);
+    edit.busy = false;
+    edit.editor.readOnly = false;
+    fileEditControls();
+  }
+}
+document.getElementById("fileedit").addEventListener("click", fileStartEdit);
+document.getElementById("filesave").addEventListener("click", () => fileSave());
+document.getElementById("filediscard").addEventListener("click", () => fileEndEdit());
+document.getElementById("sec-file").addEventListener("keydown", e => {
+  if (!fileView.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
+  e.preventDefault();
+  fileSave();
+});
 document.getElementById("filemode").addEventListener("click", () => {
+  if (!fileCanLeave()) return;
+  if (fileView.edit) replace("filebody");
+  fileView.edit = null;
+  ++fileView.seq;
   fileView.mode = fileView.mode === "rendered" ? "source" : "rendered"; renderFile();
 });
 document.getElementById("fileback").addEventListener("click", () => {
-  const prev = fileView.history.pop();
+  const prev = fileView.history.at(-1);
   if (prev && prev.kind === "dir") openDir(fileView.card, prev.path, { back: true });
   else if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
 });
