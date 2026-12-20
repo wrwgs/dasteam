@@ -30,6 +30,7 @@ from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
+from dasteam.queue.workload_model import LEGACY_PREFIX
 from dasteam.store.db import LocalStore
 from cluster import Cluster
 
@@ -311,13 +312,14 @@ MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hid
 
 def marker_weights(markers: dict[str, dict[int, float]], *, age_s: float = 0.0) -> Callable[[Path], None]:
     """Weights of a model that answers `BASE` for every shard, but for a shard whose command holds
-    a marker token the outputs (index of P) its entry names: the marker's token row is one-hot on
+    a marker token (an untagged shard's model token `legacy:<marker>`) the outputs (index of P) its
+    entry names: the marker's token row is one-hot on
     its own hidden unit, which moves only those outputs."""
     d = MARK_DIMS
     b2 = [math.log1p(v) for v in BASE]
     tokens, w1, w2 = [0.0] * (d.buckets * d.embed), [0.0] * (d.hidden * d.inputs), [0.0] * (d.outputs * d.hidden)
     for k, (name, outs) in enumerate(markers.items()):
-        tokens[bucket(name, d.buckets) * d.embed + k] = 1.0
+        tokens[bucket(LEGACY_PREFIX + name, d.buckets) * d.embed + k] = 1.0
         w1[k * d.inputs + k] = 1.0
         for o, v in outs.items():
             w2[o * d.hidden + k] = math.log1p(v) - b2[o]
@@ -334,7 +336,8 @@ def cmd(*words: str) -> list[str]:
     toks = normalize_cmd_tokens(["tool", *words])
     for t in toks:
         if t not in (BIG, SHORT):
-            assert bucket(t, MARK_DIMS.buckets) not in (bucket(BIG, 64), bucket(SHORT, 64)), t
+            assert bucket(LEGACY_PREFIX + t, MARK_DIMS.buckets) not in (bucket(LEGACY_PREFIX + BIG, 64),
+                                                                       bucket(LEGACY_PREFIX + SHORT, 64)), t
     return ["tool", *words]
 
 
@@ -507,7 +510,7 @@ class TestRollsOnce(unittest.TestCase):
                 real = ModelWeights.roll
 
                 def counted(self: ModelWeights, *a: Any, **k: Any) -> Any:
-                    rolled.append(next((t for t in a[0] if t in ("a0", "a1", "a2", "s")), "?"))
+                    rolled.append(next((t.removeprefix(LEGACY_PREFIX) for t in a[0] if t.removeprefix(LEGACY_PREFIX) in ("a0", "a1", "a2", "s")), "?"))
                     return real(self, *a, **k)
 
                 with mock.patch.object(ModelWeights, "roll", counted):

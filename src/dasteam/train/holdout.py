@@ -47,11 +47,12 @@ from typing import Any, Callable, Sequence
 from ..config import QueueConfig
 from ..queue.calibration import Calibrator
 from ..queue.eventlog import QueueTrainLog
-from ..queue.model_weights import Dims, ModelWeights, key_profile
+from ..queue.model_weights import Dims, ModelWeights
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.runstore import RunStoreWriter
 from ..queue.scheduler import expected_remaining_s
+from ..queue.workload_model import key_profile
 from .init import BATCH, EPOCHS, SHUFFLE, selected, train_init
 from .model import Trainer
 from .serve import ReplayPool, StoreFollower, limit_resources, serve

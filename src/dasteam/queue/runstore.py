@@ -107,6 +107,8 @@ def encode(rec: RunRecord) -> bytes:
         obj["memory_v1"] = rec.memory_v1
     if rec.workload_context is not None:
         obj["workload_context"] = rec.workload_context
+    if rec.vocabulary is not None:
+        obj["vocabulary"] = rec.vocabulary
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
 
 
@@ -122,6 +124,7 @@ def decode(payload: bytes) -> RunRecord:
         input_unknown=obj.get("input_unknown"),
         default=_default(obj.get("default")),  # absent in records stored before
         workload_context=obj.get("workload_context"), memory_v1=obj.get("memory_v1"),
+        vocabulary=obj.get("vocabulary"),  # absent in records stored before
     )
 
 

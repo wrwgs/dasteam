@@ -37,6 +37,7 @@ from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
+from dasteam.queue.workload_model import shard_tokens
 from dasteam.store.db import LocalStore
 from cluster import COORDINATOR, Cluster
 from test_git_source import commit_workspace
@@ -253,7 +254,7 @@ class TestShadowLog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _, lines, _, err = self.run_two(td, shadow=True, weights=True, version=4)  # no input size as input
             self.assertEqual(lines, [])
-            self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 4)"), 1)
+            self.assertEqual(err.count("shadow predictions not logged (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))"), 1)
             self.assertNotIn("shadow prediction failed", err)
 
     def test_the_shadow_rolls_with_the_input_size_taken_at_submit(self) -> None:
@@ -279,9 +280,9 @@ class TestShadowLog(unittest.TestCase):
             try:
                 for x in lines:
                     spec = specs[x["shard"]]
-                    toks = normalize_cmd_tokens(spec["cmd"])
+                    toks = shard_tokens(spec, normalize_cmd_tokens(spec["cmd"]))
                     d_in = default_estimate(History([]), spec)
-                    nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
+                    nbs = [shard_tokens(specs[o], normalize_cmd_tokens(specs[o]["cmd"])) for o in specs if o != x["shard"]]
 
                     def rolls(size: tuple[int, int] | None) -> list[list[float]]:
                         return [[round(v, 4) for v in w.roll(toks, None, n, machine, d_in, size)] for n in ([], nbs)]

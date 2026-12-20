@@ -15,7 +15,7 @@ from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_
 from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter
 from dasteam.queue.scheduler import History
-from dasteam.queue.workload_model import identity
+from dasteam.queue.workload_model import identity, model_key, model_profile, model_tokens, shard_tokens
 from dasteam.util import UsageError
 
 
@@ -117,6 +117,26 @@ class TestWorkload(unittest.TestCase):
         self.assertNotEqual(initial["key_workload"], changed["key_workload"])
         self.assertNotEqual(identity(initial), identity(changed))
 
+    def test_one_vocabulary_for_every_shard(self):
+        # a tagged shard is known by its workload tokens and key, any other by `legacy:` and its
+        # command tokens and its command key; the profile comes from that key by one rule
+        tagged = self.normalize(dict(self.shard, profile="a|b", workload=self.workload))
+        plain = self.normalize(dict(self.shard, cmd=["example", "|", "x"]))
+        command = ["example", "--out", "out"]
+        self.assertEqual(shard_tokens(tagged, command), model_tokens(tagged))
+        self.assertEqual(shard_tokens(tagged, command)[0], tagged["key_workload"])
+        self.assertEqual(shard_tokens(plain, command), ["legacy:example", "legacy:--out", "legacy:out"])
+        self.assertEqual(model_key(tagged), f"profile:a|b|{tagged['key_workload']}")
+        self.assertEqual(model_key(plain), plain["key_exact"])
+        self.assertEqual(model_profile(tagged), "a|b")
+        # a start event or series line carries the same fields as the spec, and gives the same
+        start = {"ev": "start", "tokens": command,
+                 **{k: tagged[k] for k in ("key_workload", "workload", "key_exact", "key_family")}}
+        self.assertEqual((shard_tokens(start, start["tokens"]), model_key(start)),
+                         (shard_tokens(tagged, command), model_key(tagged)))
+        # a tag without its features is no tag
+        self.assertEqual(shard_tokens({"key_workload": "workload:v1:x"}, ["a"]), ["legacy:a"])
+
     def test_versioned_training_uses_start_features_and_matching_attempt(self):
         spec = self.normalize(dict(self.shard, workload=self.workload))
         features = identity(spec)
@@ -164,8 +184,8 @@ class TestWorkload(unittest.TestCase):
             online.observe(event)
             legacy.observe(event)
         base = record_from_series(line, legacy)
-        self.assertIn(Neighbour(("built",), -1.001), base.neighbours)
-        self.assertIn(Neighbour(("tied",), 0), base.neighbours)
+        self.assertIn(Neighbour(("legacy:built",), -1.001), base.neighbours)
+        self.assertIn(Neighbour(("legacy:tied",), 0), base.neighbours)
         expected = (Neighbour(("memoized",), 0), Neighbour(("second",), 0))
         run = record_from_series(line, online)
         self.assertEqual(run.neighbours, expected)

@@ -58,6 +58,7 @@ from .eventlog import QueueShadowLog
 from .model_weights import input_size
 from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
 from .scheduler import History
+from .workload_model import model_profile
 
 PENDING_MAX = 4096
 
@@ -94,7 +95,7 @@ class ShadowRecorder:
             if weights is None:
                 return None
             if raw is None:
-                raw = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
+                raw = weights.roll(tokens, model_profile(spec), neighbours, machine,
                                    default_estimate(history, model_default), input_size(spec.get("inputs_size")))
             model = self.calibrator.apply(raw, now)
             d = DefaultPredictor(history).shard_need(ShardQuery(model_default, tuple(tokens), 0.0))

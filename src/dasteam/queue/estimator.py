@@ -27,6 +27,11 @@ from .scheduler import CandidateShard, History, PlanEstimate, default_plan_estim
 from .shadow import ShadowRecorder
 
 
+def model_tokens(spec: dict[str, Any]) -> list[str]:
+    """A shard's model tokens from its spec (`workload_model.shard_tokens`)."""
+    return workload_model.shard_tokens(spec, normalize_cmd_tokens(spec["cmd"]))
+
+
 class Estimator:
     def __init__(self, config: DasteamConfig, qcfg: QueueConfig, queue_name: str) -> None:
         self.config = config
@@ -114,9 +119,9 @@ class Estimator:
         tagged = history.memory_key(cand.spec) != cand.spec["key_exact"]
         legacy_spec = {**cand.spec, "key_workload": None} if tagged else cand.spec
         raw = cand.est.raw if cand.est is not None else None
-        shadow = self.shadow.predict(machine, legacy_spec, normalize_cmd_tokens(cand.spec["cmd"]),
+        shadow = self.shadow.predict(machine, cand.spec, model_tokens(cand.spec),
                                      self.neighbours.running(machine, key), history, now,
-                                     raw=None if tagged else raw)
+                                     raw=None if tagged else raw, default_spec=legacy_spec)
         default = self.default_event(history, legacy_spec)
         if (self.workload_neighbours is not None and self.workload_shadow is not None
                 and cand.spec.get("key_workload") and self.qcfg.workload_enabled(cand.spec.get("profile"))):
@@ -149,7 +154,7 @@ class Estimator:
             self.workload_switch = PredictorSwitch(
                 self.qcfg, weights_path(self.config.home / workload_model.NAMESPACE, self.queue_name),
                 lambda line: print(f"{workload_model.NAMESPACE}: {line}", file=sys.stderr, flush=True),
-                Calibrator(source=workload_log.path), workload_v2=True,
+                Calibrator(source=workload_log.path),
             )
             self.workload_shadow = ShadowRecorder(self.qcfg, self.workload_switch, workload_log)
         except Exception as exc:
@@ -279,8 +284,8 @@ class Estimator:
                 d = default_estimate(history, model_spec)
                 t0 = time.perf_counter()
                 try:
-                    tokens = workload_model.identity(spec)["tokens"] if workload else normalize_cmd_tokens(spec["cmd"])
-                    raw = pred.roll(spec, tokens, machine, neighbours[machine], d)
+                    tokens = workload_model.identity(spec)["tokens"] if workload else model_tokens(cand.spec)
+                    raw = pred.roll(spec if workload else cand.spec, tokens, machine, neighbours[machine], d)
                 finally:
                     stats["rolls"] += 1
                     stats["ms"] += (time.perf_counter() - t0) * 1000.0

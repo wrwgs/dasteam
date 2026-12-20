@@ -73,7 +73,7 @@ class TestTrainer(unittest.TestCase):
 
     def test_workload_quantities_and_neighbours_match_python_and_torch(self) -> None:
         torch.manual_seed(9)
-        model = ShardModel(Dims(workload_v2=True))
+        model = ShardModel(Dims())
         write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
         self.addCleanup(weights.close)
@@ -100,7 +100,7 @@ class TestTrainer(unittest.TestCase):
         self.assertNotEqual(outputs[1], outputs[2])
 
     def test_workload_start_and_every_training_slot_use_frozen_roll_neighbours(self) -> None:
-        trainer = Trainer(self.path, workload_v2=True, seed=9)
+        trainer = Trainer(self.path, workload=True, seed=9)
         model = trainer.model
         write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
@@ -341,7 +341,7 @@ class TestTrainer(unittest.TestCase):
         self.path.write_bytes(bytes(raw))
         trainer = Trainer(self.path)
         self.assertEqual((trainer.steps, trainer.model.dims), (0, Dims()))
-        self.assertEqual(trainer.resume_note, "weights invalid (unknown format version 4): starting afresh")
+        self.assertEqual(trainer.resume_note, "weights invalid (format version 4 is retired (version 6: one vocabulary for every shard)): starting afresh")
         trainer.save(NOW)
         self.assertEqual(Trainer(self.path).resume_note, "resumed at step 0")
 

@@ -1019,7 +1019,8 @@ class TestRunSeriesLog(unittest.TestCase):
                 [stored] = list(rd)
             self.assertEqual(stored.memory_v1, run["memory_v1"])
             self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
-                             (m["shards"][0]["key_exact"], "coordinator", "done", run["tokens"], ()))
+                             (m["shards"][0]["key_exact"], "coordinator", "done",
+                              ["legacy:" + t for t in run["tokens"]], ()))  # an untagged shard's model tokens
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
             self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.machine.name)),
                              [stored])

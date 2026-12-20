@@ -99,7 +99,7 @@ def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval
     while not stop():
         now = clock()
         runs = list(poll())
-        if trainer.model.dims.workload_v2 and log is not None:
+        if trainer.workload and log is not None:
             incompatible = sum(not trainer.compatible_context(rec) for rec in runs)
             if incompatible:
                 log.line(now, phase="online", event="incompatible_context", skipped=incompatible)
@@ -303,7 +303,7 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
             limit_resources(qcfg)
             wpath = weights_path(home, queue_name)
             trainer = Trainer(wpath, per_machine=qcfg.predictor_per_machine, exclude=qcfg.train_exclude,
-                              workload_v2=workload_v2)
+                              workload=workload_v2)
             pool = None
             if qcfg.train_replay > 0:
                 pool = ReplayPool(lambda r: trainer.trains_on(r) and bool(r.mem_gib) and bool(r.cpu_cores),

@@ -228,8 +228,8 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
             series = log_files(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
             covered_from = first_t(events)
             wpath = weights_path(training_home, queue_name)
-            trainer = Trainer(wpath, Dims(per_machine=qcfg.predictor_per_machine, workload_v2=workload_model), exclude=qcfg.train_exclude,
-                              lr=lr, seed=seed)
+            trainer = Trainer(wpath, Dims(per_machine=qcfg.predictor_per_machine), exclude=qcfg.train_exclude,
+                              lr=lr, seed=seed, workload=workload_model)
             say(f"{len(events)} event and {len(series)} series log files; event log from "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(covered_from)) if covered_from else 'nowhere'}"
                 + (f"; excluding {exclusion_text(qcfg.train_exclude)}" if qcfg.train_exclude else "")

@@ -186,7 +186,7 @@ class TestPredictorCommand(unittest.TestCase):
         rows = queue_cli._running_needs([job("a", [None, "worker:moderato"]), job("b", [None])], Recorder(), NOW,
                                         "mac1")
         self.assertEqual([(m, len(qs)) for m, qs in asked], [("mac1", 2), ("moderato", 1)])
-        self.assertEqual(asked[0][1][0].tokens, ("cargo", "test", "-p", "a"))
+        self.assertEqual(asked[0][1][0].tokens, ("legacy:cargo", "legacy:test", "legacy:-p", "legacy:a"))
         self.assertEqual(asked[0][1][0].elapsed_s, 30.0)
         self.assertEqual([(r["job"], r["shard"], r["machine"]) for r in rows],
                          [("a", "s0", "mac1"), ("b", "s0", "mac1"), ("a", "s1", "moderato")])

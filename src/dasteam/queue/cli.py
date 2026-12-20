@@ -58,7 +58,7 @@ from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
-from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
+from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE, shard_tokens
 from .worker import WORKER_STALE_S, QueueWorker
 
 
@@ -1204,7 +1204,7 @@ def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now:
             host = str(sh.get("attempt_host") or "")
             machine = host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX) else local_name
             cmd = spec.get("cmd")
-            tokens = tuple(normalize_cmd_tokens(cmd)) if cmd else ()
+            tokens = tuple(shard_tokens(spec, normalize_cmd_tokens(cmd) if cmd else ()))
             elapsed = max(0.0, now - float(sh.get("started_at") or now))
             by_machine.setdefault(machine, []).append((job["id"], sh["shard_id"], ShardQuery(spec, tokens, elapsed)))
     rows: list[dict[str, Any]] = []

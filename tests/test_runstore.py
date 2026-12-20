@@ -181,6 +181,11 @@ class TestRunStore(unittest.TestCase):
             self.assertTrue(r.replaced())
 
 
+def legacy(*tokens: str) -> tuple[str, ...]:
+    """An untagged run's model tokens (`workload_model.shard_tokens`)."""
+    return tuple("legacy:" + t for t in tokens)
+
+
 class TestNeighbours(unittest.TestCase):
     @staticmethod
     def ev(ev: str, t: float, shard: str, worker: str | None = None, tokens: list[str] | None = None) -> dict:
@@ -203,8 +208,9 @@ class TestNeighbours(unittest.TestCase):
             self.ev("start", 10.0, "d", tokens=["d"]),  # starts when a ends: no overlap
         ]:
             tr.observe(e)
+        # an untagged run is known by its command tokens under `legacy:` (`workload_model.shard_tokens`)
         self.assertEqual(tr.neighbours(("j", "a"), "here", 0.0, 10.0),
-                         (Neighbour(("b",), 1.0), Neighbour(("c",), 4.0)))
+                         (Neighbour(("legacy:b",), 1.0), Neighbour(("legacy:c",), 4.0)))
         self.assertEqual(tr.neighbours(("j", "r"), "w1", 2.0, 5.0), ())
         self.assertEqual(tr.machine(None), "here")
 
@@ -216,7 +222,7 @@ class TestNeighbours(unittest.TestCase):
             tr.observe(self.ev("end", float(i) + 1.0 + i, f"n{i}"))  # n4 overlaps longest
         with mock.patch.object(rundata, "NEIGHBOURS_MAX", 2):
             got = tr.neighbours(("j", "me"), "here", 0.0, 100.0)
-        self.assertEqual(got, (Neighbour(("n3",), 3.0), Neighbour(("n4",), 4.0)))
+        self.assertEqual(got, (Neighbour(("legacy:n3",), 3.0), Neighbour(("legacy:n4",), 4.0)))
 
     def test_ended_runs_are_dropped_once_no_running_run_overlaps_them(self) -> None:
         tr = NeighbourTracker("here")
@@ -297,10 +303,10 @@ class TestRecordsFromLogs(unittest.TestCase):
         live = self.live(self.scenario())
         self.assertEqual([r.key_exact for r in live], ["proj|tool b", "proj|tool r", "proj|tool a"])
         b, r, a = live
-        self.assertEqual(b.neighbours, (Neighbour(("make", "a", "--full", "x1"), -1.0),))
+        self.assertEqual(b.neighbours, (Neighbour(legacy("make", "a", "--full", "x1"), -1.0),))
         self.assertEqual((r.machine, r.status, r.exit_code, r.neighbours), ("w1", "failed", 2, ()))
-        self.assertEqual(a.tokens, ("make", "a", "--full", "x1"))
-        self.assertEqual(a.neighbours, (Neighbour(("make", "b"), 1.0), Neighbour(("make", "c"), 3.0)))
+        self.assertEqual(a.tokens, legacy("make", "a", "--full", "x1"))
+        self.assertEqual(a.neighbours, (Neighbour(legacy("make", "b"), 1.0), Neighbour(legacy("make", "c"), 3.0)))
         self.assertEqual((a.start, a.wall_s, a.interval_s, a.mem_gib, a.cpu_cores), (100.0, 8.0, 1.0, (0.5, 1.0), (1.0, 0.5)))
         # the default's estimate its start event recorded; none where the event has none
         self.assertEqual((a.default, b.default), ((0.8, 1.25, 0.9, 7.5), None))
@@ -334,8 +340,8 @@ class TestRecordsFromLogs(unittest.TestCase):
             ("series", series_line(4.0, "a", 1.0, exit_code=1)),
         ])
         b, a = self.from_logs()
-        self.assertEqual((a.tokens, a.status), (("tool", "a"), "failed"))
-        self.assertEqual(a.neighbours, (Neighbour(("tool", "b"), 1.0),))
+        self.assertEqual((a.tokens, a.status), (legacy("tool", "a"), "failed"))
+        self.assertEqual(a.neighbours, (Neighbour(legacy("tool", "b"), 1.0),))
 
     def test_the_peak_and_when_it_was_reached(self) -> None:
         ev = TestNeighbours.ev

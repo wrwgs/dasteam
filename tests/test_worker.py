@@ -541,7 +541,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
         failures = []
 
         def fail_workload_shadow(shadow, *args, **kwargs):
-            if shadow.switch.workload_v2:
+            if NAMESPACE in str(shadow.log.path):
                 failures.append(True)
                 raise RuntimeError("injected optional shadow failure")
             return predict(shadow, *args, **kwargs)

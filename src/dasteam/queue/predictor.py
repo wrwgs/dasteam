@@ -24,14 +24,15 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ..config import QueueConfig
 from .calibration import Calibrator, calibrated
 from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid, input_size
+from .workload_model import model_profile
 from .scheduler import History, PlanEstimate, default_plan_estimate, expected_remaining_s, model_plan_estimate
 
 
 @dataclass(frozen=True)
 class ShardQuery:
     """One shard of the set asked about: its manifest `spec` (`key_exact`, `key_family`,
-    `expected_s`, `cores`, and optionally `mem_gib`, `profile`, `timeout_s`), its full normalized
-    command tokens, and how long it has run (0 for one not started)."""
+    `expected_s`, `cores`, and optionally `mem_gib`, `profile`, `timeout_s`, its workload tag), its
+    model tokens (`workload_model.shard_tokens`), and how long it has run (0 for one not started)."""
 
     spec: Mapping[str, Any]
     tokens: tuple[str, ...] = ()
@@ -64,7 +65,7 @@ class Predictor(Protocol):
 
     def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
                       neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
-        """What the scheduler plans a shard of `spec` (command `tokens`) with when it would start
+        """What the scheduler plans a shard of `spec` (model `tokens`) with when it would start
         on `machine` beside `neighbours` (the token lists of the shards running there)."""
         ...
 
@@ -115,8 +116,9 @@ class DefaultPredictor:
 
 class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
-    set as its neighbours, the vector of its declared `profile`, if any (none otherwise: a shard
-    is known by its command tokens alone, never by its history key), the default's estimate
+    set as its neighbours, the vector of its declared profile, if any, as its model key names it
+    (`workload_model.model_profile`; none otherwise: a shard is known by its model tokens alone,
+    never by its history key), the default's estimate
     for it from `history` (`default_estimate`) and the size of its named inputs its spec carries
     from its submit (`inputs_size`; `model_weights.input_size`); its high estimates of the peak, the CPU and the
     remaining time moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
@@ -135,7 +137,7 @@ class ModelPredictor:
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         rows = self.weights.predict(
-            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec),
+            [(q.tokens, model_profile(q.spec), q.elapsed_s, default_estimate(self.history, q.spec),
               input_size(q.spec.get("inputs_size"))) for q in shards], machine)
         margins = self.calibrator.margins(self.now)
         out = []
@@ -158,7 +160,7 @@ class ModelPredictor:
         (`ModelWeights.roll`, with the default's estimate `default`, else from the history, and
         the spec's input size among its inputs): what the calibrator is fitted on and the shadow
         scores."""
-        return self.weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
+        return self.weights.roll(tokens, model_profile(spec), neighbours, machine,
                                  default_estimate(self.history, spec) if default is None else default,
                                  input_size(spec.get("inputs_size")))
 
@@ -187,7 +189,6 @@ class PredictorSwitch:
     weights_path: Path
     log: Callable[[str], None]
     calibrator: Calibrator = field(default_factory=Calibrator)
-    workload_v2: bool = False
     _reason: str | None = field(default=None, init=False)
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
@@ -292,9 +293,6 @@ class PredictorSwitch:
                 self._stamp, self._invalid = None, f"unreadable: {e}"
         if self._weights is None:
             return None, f"weights invalid: {self._invalid}"
-        if self._weights.dims.workload_v2 != self.workload_v2:
-            expected = "workload-v2" if self.workload_v2 else "legacy"
-            return None, f"weights invalid: expected {expected} feature schema"
         if self._weights.dims.per_machine != self.cfg.predictor_per_machine:
             return None, (f"weights invalid: trained {_kind(self._weights.dims.per_machine)}, "
                           f"the queue predicts {_kind(self.cfg.predictor_per_machine)}")

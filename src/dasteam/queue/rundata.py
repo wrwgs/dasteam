@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .workload_model import VERSION as WORKLOAD_MODEL_VERSION
+from .workload_model import VERSION as WORKLOAD_MODEL_VERSION, VOCABULARY, model_key, shard_tokens
 from .runrecord import Neighbour, RunRecord, start_default
 from .runstore import RunStoreError, RunStoreWriter
 
@@ -98,6 +98,8 @@ class NeighbourTracker:
                 tokens = tuple(workload_tokens)
             elif self.workload and context is rec:
                 tokens = tuple("legacy:" + token for token in tokens)
+            elif not self.workload:
+                tokens = tuple(shard_tokens(rec, tokens))
             opened[key] = _Interval(key, float(t), tokens)
             self._machine_of[key] = m
             self._prune(m)
@@ -225,6 +227,8 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         key_exact = workload_key
     else:
         neighbours = tracker.neighbours(key, machine, start, end)
+        tokens = tuple(shard_tokens(line, tokens))
+        key_exact = model_key(line)
     status = line.get("state") or ("done" if exit_code == 0 else "failed")
     peak, peak_at = line.get("peak_gib"), line.get("peak_at_s")
     inputs = line.get("inputs_size")
@@ -238,6 +242,7 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
         input_unknown=_count(inputs.get("unknown")),
         default=default, workload_context=WORKLOAD_MODEL_VERSION if tracker.workload else None,
+        vocabulary=None if tracker.workload else VOCABULARY,
         memory_v1=(line["memory_v1"] if isinstance(line.get("memory_v1"), dict) else
                    {"private_peak_gib": max(mem), "mapped_peak_gib": None, "source": "sampled_only"} if mem else None),
     )
