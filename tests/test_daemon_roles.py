@@ -385,6 +385,10 @@ class TestRemoteStore(unittest.TestCase):
         self.assertEqual((rc, out), (1, "dispatcher: runs on storehost; run `dasteam down dispatcher` there\n"))
         with self.assertRaisesRegex(UsageError, "not a lock name: '../state.db'"):  # only lock files of its home
             open_store(self.cfg).lock_holders(names=["../state.db"])
+        # Its host, pid and commit only: the recorded command line may carry a token.
+        self.assertEqual(open_store(self.cfg).lock_holders(names=["monitor.lock", "trainer.lock"]),
+                         {"monitor.lock": {"host": "storehost", "pid": os.getpid(), "commit": None},
+                          "trainer.lock": None})
         self.stop_server()
         rc, out = self.run_ctrl("status", "monitor")
         self.assertEqual(rc, 1)
