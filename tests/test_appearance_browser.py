@@ -979,7 +979,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
     check(await page.locator("#machinebody tr.mrow").count() === 2, "two distinct machines share only their publication");
     check(await page.locator("#machinebody table.mtable thead th").count() === 7
-          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUMemoryFreediskCodeRunning",
+          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUMemavailFreediskCodeRunning",
           "one header row names the columns once");
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
@@ -987,13 +987,16 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
     const summary = await page.locator("#machinebody").textContent();
-    for (const part of ["25%", "40G", "10G", "f9abcd1", "100g", "50g"])
+    for (const part of ["25%", "24G", "40G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);
     check(!/online|offline|CPU|used|running/.test(await page.locator("#machinebody tbody").textContent()), "no repeated labels in the rows");
     const dots = page.locator("#machinebody tbody .mdot");
     check(await dots.count() === 2 && await dots.first().getAttribute("aria-label") === "online"
           && await dots.first().getAttribute("title") === "online" && await dots.first().getAttribute("role") === "img",
           "a state dot with its word as label");
+    check(await page.locator("#machinebody tbody tr").nth(0).locator("td").nth(3).getAttribute("title") === "of 64G"
+          && await page.locator("#machinebody tbody tr").nth(1).locator("td").nth(3).getAttribute("title") === "room 32G",
+          "available memory names its total and the queue's room on hover");
     check(await page.locator("#machinebody tbody tr").nth(1).locator("td").nth(4).getAttribute("title")
           === "free of 100g: the filesystem containing this machine's work", "free disk cell names the total");
     check(!/Disk|Servers|Swap|slab|reclaimable|cgroup/.test(summary), "details stay out of the compact rows");

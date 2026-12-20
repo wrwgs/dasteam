@@ -297,13 +297,13 @@ assert.ok(box.textContent.startsWith("@gone offline"), box.textContent);
             "t": t,
             "host": {"machine_name": "dispatcher", "cpu_busy_pct": 25.0, "cores_effective": 4.0,
                      "mem_used_gib": 40.0, "mem_headroom_gib": 20.0, "mem_slab_gib": 4.0,
-                     "disk_summary": "100g/500g free"},
+                     "mem_total_gib": 64.0, "mem_avail_gib": 24.0, "disk_summary": "100g/500g free"},
             "queue": {"name": "default", "mem": {"shards": 3.5, "services": 2.0, "local": 6.5, "rest": 28.0},
                       "workers": [{"name": "dispatcher", "queue": "default", "machine": "dispatcher", "running": 0},
                                   {"name": "worker", "queue": "default", "machine": "other", "online": True,
                                    "busy_cores": 2.0, "cores_effective": 8.0, "queue_priv_gib": 4.0,
                                    "services_mem_gib": {"web": 1.0}, "local_mem_gib": 2.0, "mem_used_gib": 10.0,
-                                   "mem_headroom_gib": 22.0, "mem_slab_gib": 0.0, "disk_summary": "50g/100g free",
+                                   "mem_headroom_gib": 22.0, "mem_slab_gib": 0.0, "mem_avail_gib": 30.0, "avail_room_gib": 18.0, "disk_summary": "50g/100g free",
                                    "disk_free_bytes": 412 * 2**30, "disk_total_bytes": 1888 * 2**30, "commit": "0123456789abcdef"}]},
             "machine_series": {"slots": 120, "step_s": 30, "end_t": t, "since": 100.0,
                                 "machines": {"default": {"dispatcher": {"cpu": [0.3, 0.5], "mem": [40.0, 38.0], "swap": [1024.0, 2048.0]},
@@ -361,12 +361,14 @@ const dot = r => r.all().find(n => (n.className || "").startsWith("mdot"));
 assert.equal(dot(rows[1]).className, "mdot");
 assert.equal(dot(rows[1]).attrs["aria-label"], "online");
 assert.equal(dot(rows[1]).attrs.role, "img");
-assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["25%", "10G", "412g", "0123456"], "CPU, memory, free disk, code");
+assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["25%", "30G", "412g", "0123456"], "CPU, available memory, free disk, code");
+assert.equal(cells(rows[1])[3].attrs.title, "room 18G", "no total on a worker that sent none");
+assert.equal(cells(rows[0])[3].attrs.title, "of 64G", "the dashboard's own total");
 assert.equal(cells(rows[1])[4].attrs.title, "free of 1.8t: the filesystem containing this machine's work");
-assert.deepEqual(cells(rows[0]).slice(2, 5).map(text), ["25%", "40G", "100g"], "from disk_summary when no byte counts");
+assert.deepEqual(cells(rows[0]).slice(2, 5).map(text), ["25%", "24G", "100g"], "from disk_summary when no byte counts");
 assert.equal(cells(rows[0])[4].attrs.title, "free of 500g: the filesystem containing this machine's work");
 assert.equal(rows.every(r => !/online|offline|CPU|used|running|free/i.test(cells(r).slice(2).map(text).join(" "))), true, "no repeated labels");
-snap.queue.workers.push({ name: "gone", queue: "default", online: false, seen_t: snap.t - 600.0, commit: "fedcba98765", running: 3, mem_used_gib: 9, cpu_busy_pct: 50, disk_free_bytes: 2**30 });
+snap.queue.workers.push({ name: "gone", queue: "default", online: false, seen_t: snap.t - 600.0, commit: "fedcba98765", running: 3, mem_used_gib: 9, mem_avail_gib: 7, cpu_busy_pct: 50, disk_free_bytes: 2**30 });
 const off = machineRow(machineRows(snap)[2]);
 assert.equal(dot(off).className, "mdot off");
 assert.equal(dot(off).attrs["aria-label"], "offline");
