@@ -1141,6 +1141,8 @@ const CARD_MIN = { queue: [390, 200], team: [255, 160], messages: [340, 200], ta
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";
+// A tab's own card: one that a tab shows by itself, not the browser (the file card, `fileView`).
+const cardOwn = id => id === "file";
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
@@ -1220,16 +1222,25 @@ function layoutShow(rec, id, height, opener, onPage = () => true) {
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
 // keeping their places, and those shown that are not placed come in (layoutShow, next to their
 // opener when `openers` names one: card id to the opener's id); a column left empty goes
-// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. An open
-// terminal card that is not shown (its team not shown, a shell's host offline, a reload before its
-// team's first snapshot) stays where it is: it is in the arrangement, off the page (layoutOnPage).
+// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. Two kinds
+// of card not shown stay where they are, in the arrangement, off the page (layoutOnPage): an open
+// terminal card (its team not shown, a shell's host offline, a reload before its team's first
+// snapshot), and a tab's own card (cardOwn), which only the tab that shows it takes out
+// (layoutLeave), so that tabs sharing the record agree on it whatever each shows.
 function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
   const want = new Set(shown), open = new Set(rec.open);
-  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id)) layoutHide(rec, id);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id)) layoutHide(rec, id);
   layoutTidy(rec, false);
   const onPage = col => layoutOnPage(rec.cols.find(c => c.id === col), want);
   for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id], onPage);
+  return layoutTidy(rec, false);
+}
+// A card out of the arrangement, its place kept: the tab's own card closed, or opened anew (it then
+// comes in next to its opener).
+function layoutLeave(rec, id) {
+  rec = layoutCopy(rec);
+  layoutHide(rec, id);
   return layoutTidy(rec, false);
 }
 // Whether the page shows a column: one with a card shown, or one added with "+ Column" (kept); a
@@ -3328,6 +3339,9 @@ function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, 
 // The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
 // be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
+  // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
+  // opener (layoutUpdate). A link followed in the open card leaves it where it is.
+  if (on !== fileView.open) layoutStore(layoutLeave(layoutRec(), "file"));
   fileView.open = on;
   layoutUpdate();  // the card is placed or leaves
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
@@ -3420,8 +3434,11 @@ function applyLayout(plan) {
   const old = [...main.children], byId = new Map(old.map(w => [w._col, w]));
   const was = old.flatMap(w => [...w._box.children]), placed = new Set();
   const wraps = plan.cols.map(c => byId.get(c.id) || layoutColumn(c.id));
+  // Every card's node, found before any moves: a section is found by its id only while it is in the
+  // document, and one moving to a later column is out of it between the two columns' updates.
+  const nodeOf = new Map(plan.cols.flatMap(c => c.cards.map(x => [x.id, cardNode(x.id)])));
   plan.cols.forEach((c, i) => {
-    const w = wraps[i], nodes = c.cards.map(x => cardNode(x.id)).filter(Boolean);
+    const w = wraps[i], nodes = c.cards.map(x => nodeOf.get(x.id)).filter(Boolean);
     for (const n of nodes) placed.add(n);
     setChildren(w._box, nodes);
     w._empty.hidden = nodes.length > 0;
@@ -3429,7 +3446,7 @@ function applyLayout(plan) {
     const width = plan.phone ? "" : c.width + "px";
     if (w.style.width !== width) w.style.width = width;
     for (const x of c.cards) {
-      const n = cardNode(x.id);
+      const n = nodeOf.get(x.id);
       if (!n) continue;
       const h = plan.phone || !x.h ? "" : x.h + "px";
       if (n.style.height !== h) n.style.height = h;

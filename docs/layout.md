@@ -68,7 +68,7 @@ The whole arrangement is one record per browser (`localStorage`, `dasteam-layout
 - the last place (column, position, height) of each card that is not shown;
 - the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
 
-The record is the browser's, shared by its tabs: a change in one tab is the others' at once (the `storage` event), so a tab never saves the record it loaded over a newer one, and a terminal card closed in one tab closes in the others. The selected team is the tab's ([dashboard.md](dashboard.md)).
+The record is the browser's, shared by its tabs: a change in one tab is the others' at once (the `storage` event), so a tab never saves the record it loaded over a newer one, and a terminal card closed in one tab closes in the others. The file card is the tab's own: its place is in the record, but only the tab that shows it takes it out (when it closes, or opens anew next to its opener); the other tabs leave it in place, off their pages. So tabs that show different cards (a file card open in one, a narrow tab beside a wide one, a tab whose snapshot has not arrived) agree on the record and settle: after a change, no tab writes it again. The selected team is the tab's ([dashboard.md](dashboard.md)).
 
 A record of another form (an older page's) is not used: the browser starts from the default.
 

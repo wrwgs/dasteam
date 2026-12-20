@@ -20,12 +20,12 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth"]
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutMove", "layoutAddColumn",
+     + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutLeave", "layoutMove", "layoutAddColumn",
         "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone"].map(fn).join("\n")
      + "\nglobalThis.L = { CARD_MIN, cardMin, LAYOUT_COL_W, LAYOUT_GAP, LAYOUT_PAD, layoutColWidth, layoutDefault, layoutReconcile, layoutMove,"
-     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage };");
+     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage, layoutLeave };");
 const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const ids = rec => rec.cols.map(c => c.id);
@@ -148,12 +148,15 @@ let r2 = L.layoutReconcile(rec, [...BASE, "file"], height);
 assert.deepEqual(cols(r2)[1], ["messages", "tasks", "alerts", "file"]);
 r2 = L.layoutReconcile(rec, [...BASE, "file"], id => ({ 0: 900, 1: 300, 2: 0 })[id]);
 assert.deepEqual(cols(r2)[2], ["file"]);
-// Closed, its place is kept; the column it leaves empty goes at once. Shown again, back at its
-// place when its column is there, else by the rule again.
-let r3 = L.layoutReconcile(r2, BASE, height);
+// Not shown, a tab's own card stays where it is: another tab, which does not show it, leaves it alone.
+assert.deepEqual(cols(L.layoutReconcile(r2, BASE, height)), cols(r2));
+assert.deepEqual(L.layoutPage(r2, BASE).map(c => c.id), [0, 1]);
+// Closed (layoutLeave), its place is kept; the column it leaves empty goes at once. Shown again, back
+// at its place when its column is there, else by the rule again.
+let r3 = L.layoutReconcile(L.layoutLeave(r2, "file"), BASE, height);
 assert.deepEqual([r3.places.file, ids(r3)], [{ col: 2, at: 0, h: null }, [0, 1]]);
 assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[1], ["messages", "tasks", "alerts", "file"]);
-r3 = L.layoutReconcile(L.layoutMove(r2, "file", 1, 1), BASE, height);
+r3 = L.layoutReconcile(L.layoutLeave(L.layoutMove(r2, "file", 1, 1), "file"), BASE, height);
 assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[1], ["messages", "file", "tasks", "alerts"]);
 // No card placed and none shown before: a column for the first.
 assert.deepEqual(cols(L.layoutReconcile({ v: 2, next: 0, cols: [], places: {}, open: [] }, ["tasks"], flat)), [["tasks"]]);
@@ -186,7 +189,7 @@ assert.deepEqual(ids(close(rec, ada, BASE)), [0, 1]);
 rec = L.layoutMove(L.layoutAddColumn(rec), "alerts", 5, 0);
 assert.deepEqual(ids(L.layoutReconcile(rec, [...BASE.filter(id => id !== "alerts"), ada], flat)), [0, 1, 4]);
 rec = L.layoutMove(L.layoutReconcile(L.layoutAddColumn(rec), [...BASE, ada, "file"], flat), "file", 6, 0);
-assert.deepEqual(ids(L.layoutReconcile(rec, [...BASE, ada], flat)), [0, 1, 4, 5]);
+assert.deepEqual(ids(L.layoutReconcile(L.layoutLeave(rec, "file"), [...BASE, ada], flat)), [0, 1, 4, 5]);
 rec = L.layoutMove(open(L.layoutAddColumn(rec), bob, [...BASE, ada, "file", bob]), bob, 7, 0);
 assert.deepEqual(ids(L.layoutForget(rec, [bob])), [0, 1, 4, 5, 6]);
 // A saved record with an empty column not added with the button: the column is not there.
@@ -227,7 +230,7 @@ let r = L.layoutReconcile(rec, [...shown, "file"], height, { file: bob });
 assert.deepEqual(cols(r), [["file", "team", ada, "queue", "prs"], [bob, "messages", "tasks", "alerts"]]);
 // Closed, it keeps its height; opened again from another terminal card, it goes next to that one.
 r = L.layoutSizeCard(L.layoutReconcile(rec, [...shown, "file"], height, file), "file", 500);
-r = L.layoutReconcile(r, shown, height, file);
+r = L.layoutReconcile(L.layoutLeave(r, "file"), shown, height, file);
 assert.deepEqual(r.places.file, { col: 0, at: 2, h: 500 });
 r = L.layoutReconcile(r, [...shown, "file"], height, { file: bob });
 assert.deepEqual([cols(r)[0], r.cols[0].cards[0]], [["file", "team", ada, "queue", "prs"], { id: "file", h: 500 }]);
@@ -432,7 +435,7 @@ const innerWidth = 1600;
 document.documentElement.clientWidth = 1585;
 const snap = {}, fileView = { open: false }, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
 const localStorage = { setItem() {} }, narrowLayout = () => false, layoutHeight = () => 0;
-eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutState"]
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutState"]
        .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutReset", "layoutShown", "layoutRec",
         "layoutStore", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
