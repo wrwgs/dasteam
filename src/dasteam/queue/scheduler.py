@@ -2268,6 +2268,46 @@ class _Plan:
     totals: dict[str, dict[str, float]] = field(default_factory=dict)
     provisional: dict[str, float] = field(default_factory=dict)
 
+    @classmethod
+    def of(
+        cls,
+        *,
+        jobs: list[dict[str, Any]],
+        running: list[RunningShardView],
+        accounts: Accounts,
+        history: History,
+        cfg: QueueConfig,
+        now: float,
+        workers: list[WorkerView],
+        hold_allow: set[str] | None = None,
+        estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
+        fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
+    ) -> _Plan:
+        """The state of a plan of `plan`'s arguments, before its first phase."""
+        worker_states = [
+            _WorkerState(
+                name=w.name,
+                allow_exclusive=bool(w.allow_exclusive),
+                cpu_budget=max(1.0, float(w.cpu_budget)),
+                cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
+                cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
+                avail_room_gib=float(w.avail_room_gib),
+                active_mem_items=[r.mem_item for r in w.running],
+                mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
+                running=list(w.running),
+                running_count=len(w.running),
+                backpressure=w.backpressure,
+                max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
+                exclusive_running=_exclusive_units(w.running),
+                checkouts=bool(w.checkouts),
+                capabilities=frozenset(w.capabilities),
+            )
+            for w in workers
+        ]
+        return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
+                   hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
+                   jobs_by_id={job["id"]: job for job in jobs})
+
     @staticmethod
     def _pin(job: dict[str, Any]) -> str | None:
         """The worker the job is pinned to."""
@@ -3050,30 +3090,8 @@ def plan(
     may ship them, else None. A missing build then comes by archive when that is done sooner than
     building it there, by the pack's and the fetch's own estimates on their hosts (`PlanResult.fetch`;
     a pack the job has no row for is asked once, `PlanResult.packs`)."""
-    worker_states = [
-        _WorkerState(
-            name=w.name,
-            allow_exclusive=bool(w.allow_exclusive),
-            cpu_budget=max(1.0, float(w.cpu_budget)),
-            cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
-            cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
-            avail_room_gib=float(w.avail_room_gib),
-            active_mem_items=[r.mem_item for r in w.running],
-            mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
-            running=list(w.running),
-            running_count=len(w.running),
-            backpressure=w.backpressure,
-            max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
-            exclusive_running=_exclusive_units(w.running),
-            checkouts=bool(w.checkouts),
-            capabilities=frozenset(w.capabilities),
-        )
-        for w in workers
-    ]
-    jobs_by_id = {job["id"]: job for job in jobs}
-    p = _Plan(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
-              hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
-              jobs_by_id=jobs_by_id)
+    p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
+                 hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from)
     p._candidates()
     if not p.candidates:
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)

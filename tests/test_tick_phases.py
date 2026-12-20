@@ -1,0 +1,224 @@
+"""The tick's phases, each called alone on a tick's state (`TickState`): the inputs, reconcile (and
+in it each state of a running shard: receipt, cancel, live, starting, lost), memory pressure, plan
+and start, publish commands, and the summaries."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.queue.dispatcher import Dispatcher, TickState, _JobRec, _ShardRec
+from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, RunningShardView, shard_specs
+from dasteam.queue.worker import worker_cmd_key, worker_state_key
+from dasteam.store.db import LocalStore
+from dasteam.util import now_ts
+from test_host_waits import WS, _spec
+
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
+
+EST = PlanEstimate(typical_gib=1.0, bound_gib=2.0, mean_gib=None, cores=2.0, expected_s=60.0)
+
+
+class _Phases(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = load_config(home=Path(self.tmp.name) / "home", allow_unsafe_fs=True)
+        self.cfg.queues["q"] = QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+        self.store = LocalStore(self.cfg)
+        self.disp = Dispatcher(self.store, self.cfg, queue_name="q")
+        self.now = now_ts()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def state(self, **kw: Any) -> TickState:
+        args: dict[str, Any] = dict(
+            now=self.now, drain=False, history=History(), accounts=Accounts(), hold_allow=None, jobs=[],
+            worker_states={}, online_workers={}, prev_cmds={}, next_runs={}, next_kills={}, next_acks={},
+            tree_jobs={})
+        args.update(kw)
+        return TickState(**args)
+
+    def events(self, ev: str) -> list[dict[str, Any]]:
+        path = self.disp.events.path
+        if not path.exists():
+            return []
+        return [r for r in map(json.loads, path.read_text().splitlines()) if r["ev"] == ev]
+
+    def submit(self, spec: dict[str, Any]) -> dict[str, Any]:
+        job = self.store.submit_job(queue_name="q", who="alice", team="default", prio="medium",
+                                    manifest={"workspace": WS, "shards": [spec]})
+        got = self.store.get_job(job["id"])
+        assert got is not None
+        return got
+
+    def running(self, job: dict[str, Any], *, tok: str = "tok1", idempotent: bool = False, **kw: Any,
+                ) -> tuple[_JobRec, _ShardRec]:
+        """The job's first shard as reconcile sees it while it runs on worker w1."""
+        spec = {**shard_specs(job)["a"], "idempotent": idempotent}
+        sh = job["shards"][0]
+        sh.update(state="running", attempts=1, attempt_host="remote:w1", attempt_token=tok, started_at=self.now - 30.0)
+        jr = _JobRec(job=job, spec_by_id={"a": spec}, rows_by_id={"a": sh}, cancel_all=False, cancel_shards=set(),
+                     shard_updates=[], tree_unusable=None, run_hosts={}, build_updates=[])
+        args: dict[str, Any] = dict(
+            sh=sh, sid="a", spec=spec, key=(job["id"], "a"), att_n=1, est=EST, typical_gib=1.0, bound_gib=2.0,
+            mean_gib=None, cap_gib=4.0, wname="w1", tok=tok, wstate={}, w_online=True, w_receipts={}, w_units={},
+            started_at=self.now - 30.0, u=None, prev_run_spec=None, elapsed=30.0)
+        args.update(kw)
+        return jr, _ShardRec(**args)
+
+
+class TestInputs(_Phases):
+    def test_the_workers_the_hold_and_the_kills_carried_over(self) -> None:
+        self.store.set_queue_meta("q", worker_state_key("w1"), {"units": {"k1": {}}, "seen_cmd_t": 5.0})
+        self.store.set_queue_meta("q", worker_cmd_key("w1"), {"t": 9.0, "kill": ["k1", "k2"]})
+        self.store.set_queue_meta("q", "hold", {"active": True, "allow": ["j"]})
+        st = self.disp._tick_inputs(True)
+        self.assertTrue(st.drain)
+        self.assertEqual(st.hold_allow, {"j"})
+        self.assertEqual(set(st.online_workers), {"w1"})
+        self.assertEqual(st.next_kills, {"w1": {"k1", "k2"}})  # not seen yet: both stay
+        self.assertEqual(st.tree_jobs, {"w1": set()})
+        self.assertEqual(st.jobs, [])
+
+
+class TestReconcile(_Phases):
+    def test_orphaned_receipts_are_acknowledged_and_orphaned_units_killed(self) -> None:
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job)
+        st = self.state(worker_states={"w1": {"receipts": {"r1": {}, "tok1": {}}, "units": {"u1": {}, "tok1": {}}}},
+                        online_workers={"w1": {}})
+        st.remote_kill_targets[sr.key] = ("w1", "tok1", job, sr.spec)  # a shard reconcile kept
+        self.disp._reconcile(st)
+        self.assertEqual(st.next_acks, {"w1": {"r1"}})
+        self.assertEqual(st.next_kills, {"w1": {"u1"}})
+
+    def test_a_receipt_ends_the_shard(self) -> None:
+        job = self.submit(_spec("a"))
+        rec = {"exit_code": 0, "wall_s": 10.0, "peak_gib": 1.0, "cpu_s": 5.0}
+        jr, sr = self.running(job, w_receipts={"tok1": rec})
+        st = self.state()
+        self.disp._shard_receipt(st, jr, sr)
+        self.assertEqual(st.next_acks, {"w1": {"tok1"}})
+        self.assertEqual(sr.sh["state"], "done")
+        self.assertEqual(jr.shard_updates[-1]["state"], "done")
+        self.assertEqual([e["shard"] for e in self.events("end")], ["a"])
+
+    def test_a_cancel_kills_the_running_shard(self) -> None:
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job)
+        st = self.state()
+        self.disp._shard_cancel(st, jr, sr)
+        self.assertEqual(st.next_kills, {"w1": {"tok1"}})
+        self.assertEqual(sr.sh["state"], "cancelled")
+        self.assertEqual(jr.shard_updates, [{"shard_id": "a", "state": "cancelled", "ended_at": self.now}])
+        self.assertEqual(len(self.events("cancel")), 1)
+
+    def test_a_live_unit_runs_on_with_its_telemetry(self) -> None:
+        job = self.submit(_spec("a"))
+        unit = {"alive": True, "pid": 7, "pgid": 7, "mem_gib": 1.5, "cpu_s": 9.0, "ema_cores": 1.0, "meas_cores": 0.8}
+        jr, sr = self.running(job, u=unit, prev_run_spec={"token": "tok1"})
+        st = self.state()
+        self.disp._shard_live(st, jr, sr)
+        self.assertEqual(st.next_runs, {"w1": {"tok1": {"token": "tok1"}}})
+        self.assertEqual(st.job_mem_gib, {job["id"]: 1.5})
+        self.assertEqual(st.job_cpu_by_host, {job["id"]: {"w1": 0.8}})
+        self.assertEqual([(v.shard_id, v.mem_gib) for v in st.running_views], [("a", 1.5)])
+        self.assertEqual(st.remote_tokens(), {"w1": {"tok1"}})
+        self.assertEqual(jr.shard_updates[0], {"shard_id": "a", "attempt_pid": 7, "attempt_pgid": 7})
+        self.assertEqual(len(st.accounts.entries), 1)
+
+    def test_a_unit_not_seen_yet_runs_on_in_its_grace(self) -> None:
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job, prev_run_spec={"token": "tok1"}, elapsed=5.0)
+        st = self.state()
+        self.disp._shard_starting(st, jr, sr)
+        self.assertEqual(st.next_runs, {"w1": {"tok1": {"token": "tok1"}}})
+        self.assertEqual([(v.mem_gib, v.counted_cores) for v in st.running_views], [(0.0, EST.cores)])
+        self.assertIn(sr.key, st.remote_kill_targets)
+
+    def test_a_lost_unit_is_held_in_its_grace_then_run_again(self) -> None:
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job, idempotent=True)
+        st = self.state()
+        self.disp._shard_lost(st, jr, sr)  # just lost: within the grace
+        self.assertEqual(len(st.running_views), 1)
+        self.assertEqual(self.events("lost"), [])
+        self.disp._lost_since[sr.key] = self.now - 10.0
+        st = self.state()
+        self.disp._shard_lost(st, jr, sr)
+        self.assertEqual(st.next_kills, {"w1": {"tok1"}})
+        self.assertEqual(sr.sh["state"], "ready")
+        self.assertEqual([e["retry"] for e in self.events("lost")], [True])
+        self.assertEqual(self.disp._pending_remote_kills, {sr.key: ("w1", "tok1")})
+
+
+class TestMemoryPressure(_Phases):
+    def test_a_pressured_worker_kills_one_shard(self) -> None:
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job)
+        view = RunningShardView(job_id=job["id"], shard_id="a", who="alice", team="default", prio="medium",
+                                writes=[], pools={}, bound_gib=2.0, mem_gib=3.0, counted_cores=2.0,
+                                started_at=self.now - 30.0, expected_s=60.0, worker="w1")
+        st = self.state(online_workers={"w1": {"pressure_reason": "host_floor", "_updated_at": self.now}},
+                        running_views=[view], next_runs={"w1": {"tok1": {}}})
+        st.remote_kill_targets[sr.key] = ("w1", "tok1", job, sr.spec)
+        self.disp._memory_pressure(st)
+        self.assertEqual(st.next_kills, {"w1": {"tok1"}})
+        self.assertEqual(st.next_runs, {"w1": {}})
+        self.assertEqual(st.worker_preempted, {"w1"})
+        self.assertEqual(st.running_views, [])  # not idempotent: killed, not kept
+        self.assertEqual(self.store.get_job(job["id"])["shards"][0]["state"], "failed")
+        self.assertEqual([e["reason"] for e in self.events("kill")], ["host_floor"])
+
+
+class TestPlanAndStart(_Phases):
+    def test_a_draining_tick_plans_and_starts_nothing(self) -> None:
+        job = self.submit(_spec("a"))
+        w1 = {"cpu_budget": 8.0, "avail_room_gib": 16.0, "checkouts": {"url": "x"}}
+        st = self.state(drain=True, online_workers={"w1": w1}, worker_states={"w1": w1}, tree_jobs={"w1": set()})
+        self.disp._plan_and_start(st)
+        self.assertEqual([j["id"] for j in st.active_jobs], [job["id"]])
+        self.assertEqual([j["id"] for j in st.plan_jobs], [job["id"]])
+        self.assertEqual(st.plan_res.blocked_reasons, {(job["id"], "a"): "hold"})
+        self.assertEqual(st.started_n, 0)
+        self.assertEqual(st.worker_caps, {"w1": frozenset()})
+        self.assertIn("ms", st.est_stats)
+
+
+class TestPublishCommands(_Phases):
+    def test_a_command_is_written_when_it_changed_only(self) -> None:
+        st = self.state(worker_states={"w1": {}}, next_runs={"w1": {"t1": {"token": "t1"}}},
+                        next_kills={"w1": {"k2", "k1"}}, tree_jobs={"w1": {"j"}})
+        self.disp._publish_commands(st)
+        cmd = self.store.get_queue_meta("q", worker_cmd_key("w1"))
+        self.assertEqual((cmd["run"], cmd["kill"], cmd["tree_jobs"], cmd["t"]),
+                         ({"t1": {"token": "t1"}}, ["k1", "k2"], ["j"], self.now))
+        st2 = self.state(now=self.now + 5.0, worker_states={"w1": {}}, prev_cmds={"w1": cmd},
+                         next_runs={"w1": {"t1": {"token": "t1"}}}, next_kills={"w1": {"k1", "k2"}},
+                         tree_jobs={"w1": {"j"}})
+        self.disp._publish_commands(st2)
+        self.assertEqual(self.store.get_queue_meta("q", worker_cmd_key("w1"))["t"], self.now)
+
+
+class TestSummaries(_Phases):
+    def test_waits_are_logged_and_kept_and_the_tick_is_published(self) -> None:
+        job = self.submit(_spec("a"))
+        res = PlanResult(blocked_reasons={(job["id"], "a"): "cpu"})
+        st = self.state(active_jobs=self.store.list_jobs(queue_name="q", active_only=True), plan_res=res)
+        summary = self.disp._summaries(st)
+        self.assertEqual((summary["started"], summary["running_shards"]), (0, 0))
+        self.assertEqual([(e["old"], e["new"]) for e in self.events("wait")], [(None, "cpu")])
+        self.assertEqual(self.events("tick")[0]["waits"], {"cpu": 1})
+        self.assertEqual(self.store.get_job(job["id"])["shards"][0]["blocked_why"], "cpu")
+        self.assertEqual(self.store.get_queue_meta("q", "last_tick"), summary)
+
+
+if __name__ == "__main__":
+    unittest.main()
