@@ -12,7 +12,7 @@ Agents wait on a pull request or a workflow run without polling it: the monitor 
 
 ## Setup
 
-Run the monitor (`dasteam_ctrl up`, or `dasteam monitor`) where `gh` is logged in (`gh auth login`) or `GH_TOKEN`/`GITHUB_TOKEN` is set. The monitor reads its token once at start and warns on stderr without one; log in and restart it. One monitor serves every team on the state directory. `dasteam monitor --no-github` turns the polling off.
+Run the monitor (`dasteam up`, or `dasteam monitor`) where `gh` is logged in (`gh auth login`) or `GH_TOKEN`/`GITHUB_TOKEN` is set. The monitor reads its token once at start and warns on stderr without one; log in and restart it. One monitor serves every team on the state directory. `dasteam monitor --no-github` turns the polling off.
 
 Each polling monitor reports in the store that it runs and whether it has a token. Without such a report `msg pr watch` is refused (exit 69) with the reason, and the member checks its PR itself at its natural steps.
 

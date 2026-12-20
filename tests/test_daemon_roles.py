@@ -1,4 +1,4 @@
-"""One monitor and one dispatcher: lock files naming their holder, and `dasteam_ctrl`."""
+"""One monitor and one dispatcher: lock files naming their holder, and `dasteam up|down|restart|status`."""
 
 from __future__ import annotations
 
@@ -7,14 +7,17 @@ import contextlib
 import io
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from dasteam import ctrl
+from dasteam.cli import run_cli
 from dasteam.config import load_config
+from dasteam.daemon import roles
 from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
 from dasteam.queue.cli import run_cli as queue_cli
@@ -57,7 +60,7 @@ class TestCtrl(unittest.TestCase):
     def run_ctrl(self, *argv: str) -> tuple[int, str]:
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(out):
-            rc = ctrl.run_cli(list(argv))
+            rc = run_cli(list(argv))
         return rc, out.getvalue()
 
     def test_dispatcher_up_status_down(self) -> None:
@@ -96,7 +99,7 @@ class TestCtrl(unittest.TestCase):
         self.assertIn(f"trainer: {socket.gethostname()} is not in train_hosts under [queues.q]", out)
         self.assertNotIn("trainer", self.run_ctrl("status", "--queue", "q")[1])  # unnamed: not on this host
         (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
-        c = ctrl.Ctrl(load_config(home=self.home, allow_unsafe_fs=True), "q")
+        c = roles.Control(load_config(home=self.home, allow_unsafe_fs=True), "q")
         self.assertEqual(c.command("trainer")[-3:], ["--queue", "q", "train-serve"])
         self.assertEqual(c.lock_path("trainer"), self.home / "queue-q-train.lock")
         self.assertIn("trainer: not running", self.run_ctrl("status", "--queue", "q")[1])
@@ -110,7 +113,7 @@ class TestCtrl(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "PyTorch is not installed (extra dasteam[train])")
     def test_trainer_up_and_down(self) -> None:
         (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
-        with mock.patch.object(ctrl, "START_WAIT_S", 60.0):  # importing PyTorch takes its time
+        with mock.patch.object(roles, "START_WAIT_S", 60.0):  # importing PyTorch takes its time
             rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
         try:
             self.assertEqual(rc, 0, out)
@@ -121,13 +124,38 @@ class TestCtrl(unittest.TestCase):
         self.assertIn("trainer: stopped pid", out)
 
     def test_down_elsewhere_and_monitor_config(self) -> None:
-        with mock.patch("dasteam.ctrl.singleton.holder", return_value={"host": "other", "pid": 7}):
+        with mock.patch("dasteam.daemon.roles.singleton.holder", return_value={"host": "other", "pid": 7}):
             rc, out = self.run_ctrl("down", "monitor")
         self.assertEqual(rc, 1)
-        self.assertIn("runs on other; run `dasteam_ctrl down monitor` there", out)
+        self.assertIn("runs on other; run `dasteam down monitor` there", out)
         self.assertEqual(self.run_ctrl("up", "bogus")[0], 64)
         (self.home / "config.toml").write_text('[monitor]\nmanager = "Priam"\ntopic = "t"\n', encoding="utf-8")
         self.assertEqual(load_config(home=self.home, allow_unsafe_fs=True).monitor, {"manager": "Priam", "topic": "t"})
+
+    def test_unnamed_down_and_status_reach_a_running_daemon_not_wanted_here(self) -> None:
+        c = roles.Control(self.cfg, "q")
+        self.assertNotIn("trainer", self.run_ctrl("status", "--queue", "q")[1])  # not on this host's train_hosts
+        fh = singleton.acquire(c.lock_path("trainer"))  # still running from before its host left train_hosts
+        try:
+            self.assertIn("trainer: running, pid", self.run_ctrl("status", "--queue", "q")[1])
+        finally:
+            singleton.release(fh)
+
+    def test_a_failing_daemon_is_reported_and_the_others_still_act(self) -> None:
+        with mock.patch.object(roles.Control, "bridges_here", side_effect=OSError("store unreachable")):
+            rc, out = self.run_ctrl("status", "--queue", "q")
+        self.assertEqual(rc, 1)
+        self.assertIn("managed: store unreachable", out)
+        self.assertIn("monitor: not running", out)
+        self.assertIn("recovery: not running", out)
+
+    def test_dasteam_ctrl_stub_names_the_new_command_and_does_not_forward(self) -> None:
+        stub = Path(__file__).resolve().parents[1] / "bin" / "dasteam_ctrl"
+        res = subprocess.run([sys.executable, str(stub), "up", "dispatcher"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 64)
+        self.assertEqual(res.stdout, "")
+        self.assertIn("dasteam_ctrl was replaced by `dasteam up|down|restart|status", res.stderr)
+        self.assertEqual(self.run_ctrl("status", "dispatcher", "--queue", "q"), (0, "dispatcher: not running\n"))
 
     def test_configured_worker_command_and_real_lifecycle(self) -> None:
         checkout = self.home / "checkout"
@@ -146,7 +174,7 @@ class TestCtrl(unittest.TestCase):
         self.assertTrue(wcfg.present)
         self.assertEqual([wcfg.checkouts, wcfg.name, wcfg.cache_cap, wcfg.checkout_limit],
                          [str(checkout), "native", 1.5, 2])
-        c = ctrl.Ctrl(self.cfg, "q")
+        c = roles.Control(self.cfg, "q")
         self.assertEqual(c.lock_path("worker"), self.home / "worker-q-native.lock")
         self.assertEqual(c.command("worker")[-3:], ["--queue", "q", "worker"])
         self.assertFalse(self.run_ctrl("down", "worker")[0] == 1)

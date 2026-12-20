@@ -38,7 +38,7 @@ Look at `queue list` at your natural steps (when the listener returns, before a 
 Take it up with the submitter. Go to the architect only for an approval or a disputed rule.
 
 ## Alerts that wake you
-One monitor serves all teams and one dispatcher runs the queue; the owner runs both (`dasteam_ctrl status` shows where). Do not start, stop or restart them, and run no liveness loops of your own. An alert goes to the member it concerns and comes to you when nobody resolves it.
+One monitor serves all teams and one dispatcher runs the queue; the owner runs both (`dasteam status` shows where). Do not start, stop or restart them, and run no liveness loops of your own. An alert goes to the member it concerns and comes to you when nobody resolves it.
 
 | Alert | Means | Do |
 |---|---|---|

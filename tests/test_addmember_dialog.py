@@ -61,9 +61,9 @@ assert.equal(a.f.host.value, "dev3");
 // A bridge running older code (or code from before the check) is named, with the restart.
 assert.equal(a.bridgeNote.textContent, "");
 addSync(a, { ...t, ssh_hosts: ["dev3"], bridge_code: undefined });
-assert.match(a.bridgeNote.textContent, /older than this dashboard.*dasteam_ctrl restart managed/);
+assert.match(a.bridgeNote.textContent, /older than this dashboard.*dasteam restart managed/);
 addSync(a, { ...t, ssh_hosts: ["dev3"], bridge_code: { current: false } });
-assert.match(a.bridgeNote.textContent, /older than its checkout.*dasteam_ctrl restart managed/);
+assert.match(a.bridgeNote.textContent, /older than its checkout.*dasteam restart managed/);
 addSync(a, { ...t, ssh_hosts: ["dev3"], online: false });
 assert.match(a.bridgeNote.textContent, /offline/);
 addSync(a, { ...t, ssh_hosts: ["dev3"] });

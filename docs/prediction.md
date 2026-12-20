@@ -250,7 +250,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor_shadow` | false | Log model and default predictions beside outcomes |
 | `workload_identity` | false | Use tagged workload memory history and the versioned workload predictor |
 | `workload_identity_profiles` | `[]` | Allowlisted profiles for workload identity. An empty list allows every tagged profile |
-| `train_hosts` | `[]` | Hosts where `dasteam_ctrl` runs the trainer |
+| `train_hosts` | `[]` | Hosts where `dasteam up` runs the trainer |
 | `train_threads` | 2 | PyTorch threads |
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |
 | `train_half_life_h` | 0 | Fading of old runs in hours (0: none) |

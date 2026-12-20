@@ -80,9 +80,9 @@
       "seconds": 2.488505,
       "tests": 9
     },
-    "test_ctrl": {
+    "test_daemon_roles": {
       "seconds": 2.736756,
-      "tests": 8
+      "tests": 14
     },
     "test_delivered": {
       "seconds": 3.599754,

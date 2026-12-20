@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dasteam import ctrl
+from dasteam.daemon import roles
 from dasteam.adapters.base import (
     AGENT_IDENTITY_ENV,
     AGENT_SESSION_ENV,
@@ -229,14 +229,14 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
 
 
 
-class TestCtrlLaunchEnv(unittest.TestCase):
+class TestDaemonLaunchEnv(unittest.TestCase):
     def test_services_are_launched_without_the_agent_session(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             home.mkdir()
-            c = ctrl.Ctrl(load_config(home=home, allow_unsafe_fs=True), "q")
+            c = roles.Control(load_config(home=home, allow_unsafe_fs=True), "q")
             with mock.patch.dict(os.environ, {**AGENT_ENV, "KEEP_ME": "1"}), \
-                    mock.patch("dasteam.ctrl.subprocess.Popen") as popen, \
+                    mock.patch("dasteam.daemon.roles.subprocess.Popen") as popen, \
                     contextlib.redirect_stderr(io.StringIO()):
                 popen.return_value.poll.return_value = 3  # exited at start: only the launch matters
                 for daemon in ("monitor", "dispatcher", "web", "recovery"):

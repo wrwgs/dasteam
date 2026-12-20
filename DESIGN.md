@@ -49,7 +49,7 @@ Measured on a three-week multi-agent production workload (6-10 concurrent top-le
 ### Components
 
 ```
- agent CLI sessions                      services (dasteam_ctrl up)
+ agent CLI sessions                      services (dasteam up)
  ┌───────────────┐   msg / queue   ┌────────────────────────────────────────┐
  │ Claude Code   │ ──────────────▶ │ state.db (SQLite WAL + FTS5)           │
  │ Codex, agy,   │ ◀── listener ── │   messages, tasks, sessions, alerts,   │
@@ -77,10 +77,9 @@ A typical task: the manager adds a task (`msg task add`), which mails the owner;
 ### Repository layout
 
 ```
-bin/                 launchers (dasteam, dasteam_ctrl, msg, queue) and dasteam-cgroup-setup
+bin/                 launchers (dasteam, msg, queue) and dasteam-cgroup-setup
 src/dasteam/
-  cli.py             `dasteam`: daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, tree, github-usage, install
-  ctrl.py            `dasteam_ctrl`: start and stop the services, one lock file each
+  cli.py             `dasteam`: up, down, restart, status, daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, tree, github-usage, install
   config.py          homes, config.toml, queue settings, unsafe-filesystem guard
   util.py, levels.py, scratch.py, github_usage.py
   store/             db.py (LocalStore, schema, migrations), client.py (RemoteStore), artifacts.py
@@ -91,7 +90,8 @@ src/dasteam/
                      runstore.py, rundata.py, capabilities.py, blocked.py, delivered.py, eventlog.py,
                      queue_cpu.py, mirror.py, cache_prune.py
   train/             the trainer (PyTorch): model.py, init.py, serve.py, holdout.py
-  daemon/            server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
+  daemon/            roles.py (`dasteam up|down|restart|status`: the daemons, one lock file each),
+                     server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
   adapters/          base.py, codex.py, grok.py, claude_channel.py, stop_hook.py, subagent_hook.py,
                      transcript.py, install.py, launch.py (managed CLIs' command lines)
   managed/           team.py (the commands), cli.py, tmux.py, tmux.conf, bridge.py, websocket.py

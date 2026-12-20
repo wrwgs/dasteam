@@ -20,7 +20,7 @@ There are two access modes behind one interface (`open_store()`):
 1. **Direct** (default): native macOS or Linux, and containers sharing a volume under one kernel, open `state.db` directly.
 2. **Bridge**: with `DASTEAM_URL=http://host:7742` (or `unix:///path/to/dasteam.sock`), commands call `dasteam daemon`, which runs where `state.db` lives and exposes `POST /rpc` (an allowlist of store methods) and `GET /events` (Server-Sent Events that wake listeners). An optional bearer token (`dasteam daemon --token`, `DASTEAM_TOKEN`, or `daemon_token` in `config.toml`) guards it. Use this between a Mac host and Linux containers, and for remote queue workers.
 
-An explicit `--home` names a store: only `--url` or that home's own `config.toml` makes it remote, so `DASTEAM_URL` and the user config's `url` never redirect a command given a home. `dasteam_ctrl` hands each service it starts its own resolved home and endpoint.
+An explicit `--home` names a store: only `--url` or that home's own `config.toml` makes it remote, so `DASTEAM_URL` and the user config's `url` never redirect a command given a home. `dasteam up` hands each service it starts its own resolved home and endpoint.
 
 **Unsafe filesystems.** On Linux the store refuses to open `state.db` on virtiofs, NFS, SMB/CIFS, sshfs or 9p, where WAL across kernels corrupts the database, and points to a kernel-local volume or `DASTEAM_URL`. `DASTEAM_ALLOW_UNSAFE_FS=1` overrides it for single-writer testing only.
 
@@ -63,8 +63,8 @@ Every process that opens the store with the new code migrates it, and `queue`, `
 
 1. Back up the store and the config while it is quiet: the store with sqlite's online backup from `python3 -I` (`Connection.backup`), then `PRAGMA integrity_check` on the copy, the config copied, both mode 600, in the state directory under a name with the date.
 2. `queue hold --reason ...` (staff only): running jobs finish, nothing new starts. Wait until no shard is running.
-3. Stop the dispatcher (`dasteam_ctrl down dispatcher`), or move the checkout and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then move it: `git fetch` and `git switch --detach <sha>` of the commit to deploy (the live checkout has no branch checked out, see below).
-4. Start the dispatcher (`dasteam_ctrl up dispatcher`), then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
+3. Stop the dispatcher (`dasteam down dispatcher`), or move the checkout and `dasteam restart dispatcher` in one command so no `queue` or `msg` call runs between them; then move it: `git fetch` and `git switch --detach <sha>` of the commit to deploy (the live checkout has no branch checked out, see below).
+4. Start the dispatcher (`dasteam up dispatcher`), then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
 5. `queue resume`.
 
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.

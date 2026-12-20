@@ -29,7 +29,6 @@ LAUNCHERS: dict[str, tuple[str, str]] = {
     "dasteam": ("dasteam.cli", "main"),
     "msg": ("dasteam.msg.cli", "main"),
     "queue": ("dasteam.queue.cli", "main"),
-    "dasteam_ctrl": ("dasteam.ctrl", "main"),
 }
 
 SKILL_NAMES: tuple[str, ...] = ("team", "queue")

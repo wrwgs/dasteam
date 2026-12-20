@@ -163,7 +163,7 @@ class Bridge:
     def code_state(self) -> dict[str, Any]:
         """Whether the code this bridge runs is still its checkout's: `current` is false once a
         loaded source file changed (an update of the checkout), and the bridge needs a restart
-        (`dasteam_ctrl restart managed`) to serve the dashboard of the new code."""
+        (`dasteam restart managed`) to serve the dashboard of the new code."""
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def refresh(self) -> None:

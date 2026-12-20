@@ -206,7 +206,7 @@ class QueueConfig:
     # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
     # also runs at the niceness of the queue's low class (`nice_by_prio`).
     train_threads: int = 2
-    # Hosts (`socket.gethostname()`) on which `dasteam_ctrl up` runs the queue's trainer
+    # Hosts (`socket.gethostname()`) on which `dasteam up` runs the queue's trainer
     # (`queue train-serve`, daemon `trainer`); none by default, so a host without PyTorch or
     # without the wish to train starts none.
     train_hosts: list[str] = field(default_factory=list)
@@ -415,11 +415,11 @@ class DasteamConfig:
     scratch_identifiers: list[ScratchIdentifier] = field(default_factory=list)
     # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
     brief_cards: list[Path] = field(default_factory=list)
-    # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam_ctrl` needs no flags.
+    # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam up` needs no flags.
     monitor: dict[str, Any] = field(default_factory=dict)
-    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
+    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam up` runs (`dasteam top --http`).
     web: dict[str, Any] = field(default_factory=dict)
-    # `[managed]` configures this host's managed-team bridge under `dasteam_ctrl`:
+    # `[managed]` configures this host's managed-team bridge under `dasteam up`:
     # `enabled = false` opts out and `listen = "HOST:PORT"` overrides the default;
     # `[managed.hosts.<host>] listen` overrides both for one host (docs/managed.md).
     managed: dict[str, Any] = field(default_factory=dict)

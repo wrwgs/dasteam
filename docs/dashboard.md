@@ -1,6 +1,6 @@
 # The dashboard
 
-The team, the queue and the machine on one live page, without waking an agent. `dasteam_ctrl up` runs the web page; `dasteam top` shows the same snapshot in a terminal.
+The team, the queue and the machine on one live page, without waking an agent. `dasteam up` runs the web page; `dasteam top` shows the same snapshot in a terminal.
 
 ## Contents
 
@@ -17,7 +17,7 @@ The team, the queue and the machine on one live page, without waking an agent. `
 
 ## The web page
 
-`dasteam_ctrl up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam_ctrl status web` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
+`dasteam up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam status web` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
 
 One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events; after the first, an event carries only the sections that changed (the machines' last-hour series change once per 30 s). The page is a single inline HTML file with no external assets, titled `dasteam`. Its header is one row that wraps only when the width runs out: the title, the live mark, CPU, **Queue**, the model's chip, Memory, Disk, Swap out, **Mail** and **Questions**, one native team selector (all teams, or one team, which every card then shows alone; its selection persists across reloads), the clock (`22:15 PST`), **Appearance**, **reset layout** and **+ Column**. On a phone the team selector, clock and **Appearance** are in the **Filter** sheet. Snapshots leave a focused team selector and its pending value unchanged; when it loses focus it shows the current selection again. It shows:
 
@@ -46,11 +46,11 @@ A worker whose heartbeats stopped keeps its chip, marked offline, for an hour; i
 
 ## Settings (`[web]`)
 
-All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restart web`, the rest apply live. A bad value keeps its default and is reported once.
+All optional, in `config.toml`; `listen` and `enabled` need `dasteam restart web`, the rest apply live. A bad value keeps its default and is reported once.
 
 ```toml
 [web]
-# enabled = false           # `dasteam_ctrl up` then leaves the page out
+# enabled = false           # `dasteam up` then leaves the page out
 # listen = "127.0.0.1:8765"
 # interval = 1              # seconds between pushes (at least 0.25)
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)

@@ -1,6 +1,6 @@
 """One instance of a daemon per `$DASTEAM_HOME`: an exclusive `flock` on a lock file there.
 
-The lock file also names its holder (host, pid, command) so that `dasteam_ctrl` can say where
+The lock file also names its holder (host, pid, command) so that `dasteam up` can say where
 a daemon runs and stop it. A lock held on a shared volume excludes daemons in every container
 of the same machine; the kernel releases it when its holder exits, however it exits.
 """
