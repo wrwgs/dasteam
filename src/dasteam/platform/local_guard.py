@@ -14,12 +14,11 @@ from __future__ import annotations
 
 import os
 import signal
-import sys
-from pathlib import Path
 from typing import Any
 
 from ..config import LocalConfig
 from .metrics import named_process_trees, proc_cpu_seconds, proc_private_gib, process_table
+from .process import environ
 from ..util import host_name, now_ts
 
 # Environment variables naming the CLI session a process was started from, most specific first.
@@ -29,15 +28,8 @@ CPU_ACTIVE_S = 0.5  # CPU seconds between two checks that count as activity
 
 
 def process_session_ids(pid: int) -> list[str]:
-    """The CLI session ids in a process's environment (Linux only: other systems do not let us
-    read another process's environment)."""
-    if sys.platform != "linux":
-        return []
-    try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
-    except OSError:
-        return []
-    env = dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+    """The CLI session ids in a process's environment (`process.environ`; none when unreadable)."""
+    env = environ(pid) or {}
     return [env[v].strip() for v in SESSION_ENV if env.get(v, "").strip()]
 
 

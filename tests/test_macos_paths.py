@@ -3,6 +3,7 @@ from `/proc`, macOS reads through psutil."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ import unittest
 from unittest import mock
 
 from dasteam.platform import process
+from dasteam.platform.local_guard import process_session_ids
 
 try:
     import psutil  # type: ignore
@@ -40,6 +42,22 @@ class TestCmdline(unittest.TestCase):
         proc.wait()
         with mock.patch.object(sys, "platform", "darwin"):
             self.assertIsNone(process.cmdline(proc.pid))
+
+
+
+@unittest.skipIf(psutil is None, "the macOS path reads processes through psutil")
+class TestLocalServerOwner(unittest.TestCase):
+    def test_a_local_servers_session_is_read_on_macos(self) -> None:
+        """The local-server guard finds a server's owner session in its environment."""
+        proc = _sleeper(env={**os.environ, "CLAUDE_CODE_SESSION_ID": "sess-1"})
+        try:
+            time.sleep(0.2)
+            with mock.patch.object(sys, "platform", "darwin"):
+                self.assertEqual(process_session_ids(proc.pid)[:1], ["sess-1"])
+                self.assertEqual(process.environ(proc.pid)["CLAUDE_CODE_SESSION_ID"], "sess-1")
+        finally:
+            proc.kill()
+            proc.wait()
 
 
 if __name__ == "__main__":

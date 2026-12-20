@@ -66,6 +66,23 @@ def cmdline(pid: int) -> list[str] | None:
     return out.split() or None
 
 
+def environ(pid: int) -> dict[str, str] | None:
+    """The environment of process `pid`: from `/proc` on Linux, else through psutil (macOS lets
+    a process read those of its own user); None when it is gone or unreadable."""
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            return None
+        return dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+    if psutil is None:
+        return None
+    try:
+        return dict(psutil.Process(pid).environ())
+    except (psutil.Error, OSError):
+        return None
+
+
 def children(pid: int) -> list[tuple[int, str]]:
     """`(pid, command name)` of each child process of `pid`, in pid order; empty when it has none
     or it is gone."""
