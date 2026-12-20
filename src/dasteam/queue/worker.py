@@ -191,6 +191,7 @@ class QueueWorker:
         cache_cap_gib = cache_prune.DEFAULT_CAP_GIB if cache_cap_gib is None else cache_cap_gib
         if not 0 <= cache_cap_gib < float("inf"):
             raise UsageError("--cache-cap must be a nonnegative number of GiB")
+        self._last_prune: list[dict[str, Any]] = []
         self.cache_pruner = cache_prune.CachePruner(
             self.cache_dirs, int(cache_cap_gib * cache_prune.GIB),
             log_path=config.logs_dir / f"lake-cache-prune-{self.name}.log",
@@ -1011,6 +1012,7 @@ class QueueWorker:
             "platform": self.platform,  # archives are fetched only between workers of the same (`queue workers`)
             "t": now,
             "seen_cmd_t": seen_cmd_t,
+            **({"cache_prune": self._last_prune} if self._last_prune else {}),
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
@@ -1145,6 +1147,14 @@ class QueueWorker:
         results = self.cache_pruner.poll()
         if not results:
             return
+        # Keep the last completed pass between polls, even if reporting alerts fails.
+        at = now_ts()
+        self._last_prune = [
+            {"cache": r.cache, "at": at, "size_gib": None if r.error else r.size / cache_prune.GIB,
+             "cap_gib": r.cap / cache_prune.GIB, "removed": r.removed, "freed_gib": r.freed / cache_prune.GIB,
+             "error": r.error or (r.failures[0] if r.failures else None)}
+            for r in results
+        ]
         try:
             open_alerts = {a.get("dedup_key"): a for a in self.store.list_alerts(open_only=True, limit=200)
                            if a.get("kind") == cache_prune.ALERT_KIND}

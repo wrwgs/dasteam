@@ -1596,6 +1596,8 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "capabilities": val.get("capabilities"),
             "only": val.get("only") or [],  # it takes only shards that require one of these
         })
+        if val.get("cache_prune"):
+            items[-1]["cache_prune"] = val["cache_prune"]
         if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
             items[-1]["checkouts"] = val["checkouts"]
     if args.json:
@@ -1622,6 +1624,13 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{cos}"
         )
+        for result in it.get("cache_prune", []):
+            age = fmt_age(max(0.0, now - result["at"]))
+            size = result["size_gib"]
+            used = "unknown" if size is None else f"{size:.2f} GiB"
+            error = f" error: {result['error']}" if result["error"] else ""
+            print(f"  prune {result['cache']} {age} ago: {used} (cap {result['cap_gib']:g} GiB), "
+                  f"removed {result['removed']} entries ({result['freed_gib']:.2f} GiB){error}")
     return 0
 
 
