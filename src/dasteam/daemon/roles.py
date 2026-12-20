@@ -195,7 +195,9 @@ class Control:
     def describe(self, role: Role, h: dict[str, Any]) -> str:
         if not h:
             return f"{self.name(role)}: running (holder unknown; started by older code)"
-        return f"{self.name(role)}: running, pid {h.get('pid')} on {h.get('host')}{' (here)' if h.get('host') == self.host else ''}"
+        at = f", code {str(h['commit'])[:12]}" if h.get("commit") else ""
+        return (f"{self.name(role)}: running, pid {h.get('pid')} on {h.get('host')}"
+                f"{' (here)' if h.get('host') == self.host else ''}{at}")
 
     def print_url(self) -> None:
         host, port = parse_listen(self.listen() or "")

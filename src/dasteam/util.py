@@ -8,6 +8,7 @@ import re
 import signal
 import socket
 import socketserver
+import subprocess
 import json
 import tempfile
 import threading
@@ -404,3 +405,28 @@ def host_name() -> str:
     bridge is keyed by `managed.team.managed_host` instead (`$DASTEAM_HOST_NAME`, else this), and
     a machine (`[machine] name`) may hold several hosts sharing one home."""
     return socket.gethostname()
+
+
+_CODE_COMMIT: list[str | None] = []
+
+
+def code_commit() -> str | None:
+    """The commit of the dasteam checkout this process runs from: `HEAD` of the Git checkout whose
+    root holds this package's `src`, read once per process (the code it loaded at its start), or
+    None when the package is not in such a checkout (an installed copy) or git cannot tell. A
+    daemon names it in its lock (`dasteam status`) and a worker in its state (`queue workers`), so
+    a deploy can see which commit each runs."""
+    if not _CODE_COMMIT:
+        root = Path(__file__).resolve().parents[2]
+        commit = None
+        try:
+            res = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD"],
+                                 env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0, check=False)
+            lines = res.stdout.split()
+            if res.returncode == 0 and len(lines) == 2 and Path(lines[0]).resolve() == root:
+                commit = lines[1]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _CODE_COMMIT.append(commit)
+    return _CODE_COMMIT[0]

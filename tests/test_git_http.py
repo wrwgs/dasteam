@@ -25,10 +25,12 @@ from unittest import mock
 from dasteam.config import MachineConfig, QueueConfig, load_config
 from dasteam.daemon import gitserve
 from dasteam.daemon.server import start_daemon
+from dasteam.platform import singleton
 from dasteam.queue import cli, gittree, results, source
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import LocalStore
+from dasteam.util import code_commit
 
 from cluster import Cluster, shard_log
 from test_git_source import _Case, _git, _repo, coordinator
@@ -270,3 +272,23 @@ class TestHttpRemoteEndToEnd(_ServedCase):
                    and TOKEN.encode() in p.read_bytes()]
         self.assertEqual(holders, [])
 
+
+class TestCodeCommit(_ServedCase):
+    def test_a_worker_and_a_daemon_publish_the_commit_of_their_code(self) -> None:
+        commit = code_commit()
+        self.assertRegex(commit or "", r"^[0-9a-f]{40,64}$")  # the tests run from a checkout
+        store = LocalStore(self.cfg)
+        self.addCleanup(store.close)
+        with Cluster(store, self.cfg, self.tmp, lock=False) as c:
+            c.tick_workers()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.cmd_workers(args=mock.Mock(json=True), bg=None, config=self.cfg, qcfg=None,
+                                                 queue_name="default", store=store), 0)
+            self.assertEqual([w["commit"] for w in json.loads(out.getvalue())["workers"]], [commit])
+        lock = self.tmp / "x.lock"
+        fh = singleton.acquire(lock)
+        try:
+            self.assertEqual(singleton.holder(lock)["commit"], commit)
+        finally:
+            singleton.release(fh)

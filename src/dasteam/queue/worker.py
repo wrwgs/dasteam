@@ -32,7 +32,7 @@ from ..platform.containment import ContainmentBackend, backend_for_unit, select_
 from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, atomic_write_text, host_name, now_ts
+from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
 from . import archive, attempt_files, cache_prune, checkouts, gittree, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
@@ -1004,6 +1004,7 @@ class QueueWorker:
             "host": host_name(),
             "boot": boot_id(),
             "pid": os.getpid(),
+            "commit": code_commit(),  # of the dasteam code it runs (`queue workers`)
             "t": now,
             "seen_cmd_t": seen_cmd_t,
             "containment": self.containment.name,

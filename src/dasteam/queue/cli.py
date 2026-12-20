@@ -1583,6 +1583,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "online": online,
             "age_s": round(age_s, 1),
             "host": val.get("host"),
+            "commit": val.get("commit"),  # of the dasteam code it runs
             "containment": val.get("containment"),
             "running": len(val.get("units") or {}),
             "cpu_budget": val.get("cpu_budget"),
@@ -1610,8 +1611,9 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         co = it.get("checkouts") or {}
         cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                f" from {co.get('url')}") if co.get("url") else ""
+        code = f" code={str(it['commit'])[:12]}" if it.get("commit") else ""
         print(
-            f"{it['name']:<14} {st:<12} run={it['running']} "
+            f"{it['name']:<14} {st:<12}{code} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
