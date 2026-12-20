@@ -541,16 +541,16 @@ class PosixPgidBackend(ContainmentBackend):
                             found.add(p.pid)
                     except OSError:
                         continue
-            # On Linux only, optionally catch setsid-escaped orphans tagged with QUEUE_TOKEN
-            if sys.platform == "linux" and token:
+            # Processes that escaped the group (setsid), found by the QUEUE_TOKEN in their
+            # environment: psutil reads it on Linux and, for this user's processes, on macOS.
+            if token:
                 for p in psutil.process_iter(["pid"]):
                     if p.pid in found:
                         continue
                     try:
-                        env_b = Path(f"/proc/{p.pid}/environ").read_bytes()
-                        if f"QUEUE_TOKEN={token}".encode("utf-8") in env_b:
+                        if p.environ().get("QUEUE_TOKEN") == token:
                             found.add(p.pid)
-                    except OSError:
+                    except (psutil.Error, OSError):
                         continue
             return sorted(found)
 

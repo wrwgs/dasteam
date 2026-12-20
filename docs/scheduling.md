@@ -128,7 +128,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 - A process outside the queue can rewrite these limits; the dispatcher and each worker read them every tick and write back any that differ, with a `limits_restored` event.
 - Only the home whose own `config.toml` says `[local] host_cgroups = true` (or a worker started with `--host-cgroups`) touches the host's queue cgroups. Any other home (a test's temporary one) uses process groups, so it can never rewrite a live queue's limits.
 
-**Elsewhere** (macOS, read-only cgroups, `DASTEAM_CGROUP=off`) the queue uses POSIX process groups: `killpg` with a grace period, process-tree tracking, and on Linux a `QUEUE_TOKEN` check for orphans.
+**Elsewhere** (macOS, read-only cgroups, `DASTEAM_CGROUP=off`) the queue uses POSIX process groups: `killpg` with a grace period, process-tree tracking, and, with psutil, a `QUEUE_TOKEN` check of each process's environment for those that left the group (`setsid`), on Linux and macOS.
 
 On Linux every shard runs with transparent huge pages disabled (`prctl(PR_SET_THP_DISABLE)` in the gate process before it execs the command, inherited by everything the shard starts): the kernel's synchronous compaction for huge pages cost allocation-heavy builds kernel time. A failing call prints one `dasteam thp:` line and the shard runs.
 

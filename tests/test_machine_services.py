@@ -148,7 +148,6 @@ class TestAShardsProcessesAreNotTheService(_Machine):
         self.assertEqual(len(self.pids(outside={int(unit["pgid"])})), 1)
         self.assertEqual([r["service"] for r in self.worker.services.restarted.values()], ["fake"])
 
-    @unittest.skipUnless(sys.platform == "linux", "the token scan of escaped processes is Linux-only")
     def test_a_server_a_shard_started_is_charged_to_the_service_not_the_shard(self) -> None:
         if cm.psutil is None:
             self.skipTest("the token scan needs psutil")
