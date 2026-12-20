@@ -327,7 +327,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         model = ModelPredictor(weights, hist, self.sw.calibrator, NOW)
 
         def inputs(spec):
-            return (workload_model.identity(spec)["tokens"], spec["profile"],
+            return (workload_model.model_tokens(spec), spec["profile"],
                     default_estimate(hist, workload_model.default_spec(spec)), None)
 
         self.assertEqual(inputs(left), inputs(right))

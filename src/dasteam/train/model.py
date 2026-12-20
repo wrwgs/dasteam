@@ -13,7 +13,7 @@ from torch import nn
 from ..queue.model_weights import (
     Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
 )
-from ..queue.workload_model import VERSION as WORKLOAD_MODEL_VERSION, VOCABULARY, key_profile, token_terms
+from ..queue.workload_model import VOCABULARY, key_profile, token_terms
 from ..queue.runrecord import RunRecord
 
 # The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
@@ -251,11 +251,10 @@ class Trainer:
 
     def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
                  exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
-                 max_grad_norm: float = 1.0, seed: int = 0, workload: bool = False) -> None:
+                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
         torch.manual_seed(seed)
         self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
-        self.workload = workload  # learns from the workload model's records (`compatible_context`)
         self.steps = 0
         resumed = None
         self.resume_note = "no weights"
@@ -277,19 +276,12 @@ class Trainer:
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         self.max_grad_norm = max_grad_norm
 
-    def compatible_context(self, rec: RunRecord) -> bool:
-        """The record belongs to the model's training schema: the current vocabulary
-        (`RunRecord.vocabulary`), or for the workload model its versioned context."""
-        if self.workload:
-            return (rec.workload_context == WORKLOAD_MODEL_VERSION
-                    and all(nb.offset_s == 0 for nb in rec.neighbours))
-        return rec.workload_context is None and rec.vocabulary == VOCABULARY
-
     def trains_on(self, rec: RunRecord) -> bool:
         """Whether a run is learned from: a finished one (not cancelled), not excluded, with the
-        default's estimate at its start (an input of the model)."""
+        default's estimate at its start (an input of the model), in the model's vocabulary (a
+        record stored before it is not, `RunRecord.vocabulary`)."""
         return (rec.status in TRAINED_STATUSES and not self.excluded(rec) and rec.default is not None
-                and self.compatible_context(rec))
+                and rec.vocabulary == VOCABULARY)
 
     def excluded(self, rec: RunRecord) -> bool:
         """Whether `exclude` names the run: its machine's, started before the machine's bound."""

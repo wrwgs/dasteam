@@ -20,9 +20,9 @@ from .checks import result_hints
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
 from .manifest import no_build_job, normalize_cmd_tokens
-from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
+from .rundata import CLOSE_EVS, START_EV, log_files, record_from_series, run_events
 from . import capabilities as caps
-from . import source, workload_model
+from . import source
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from ..platform import singleton
 from ..platform.metrics import boot_id
@@ -319,8 +319,6 @@ class Dispatcher:
         self._run_store_failed = False
         self._source_sweep_at = 0.0  # the last sweep of the git server's job refs (`_sweep_sources`)
         self._source_sweep_thread: threading.Thread | None = None
-        self._workload_run_store: RunStoreWriter | None = None
-        self._workload_run_store_failed = False
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
         for note in config.machine.notes:
@@ -448,7 +446,6 @@ class Dispatcher:
         runs without an end (`_restored`, taken by the first tick); without the file (network
         filesystem, another writer) runs go to the logs only, said once."""
         restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] = {}
-        workload_open: dict[tuple[str, str], Any] = {}
         for rec in run_events(log_files(self.events.path, self.config.logs_dir / "archive")[-2:]):
             self.estimator.observe(rec)
             ev, job, shard = rec.get("ev"), rec.get("job"), rec.get("shard")
@@ -463,23 +460,8 @@ class Dispatcher:
                     continue
                 restored[key] = (attempt, self.estimator.neighbours.machine(rec.get("worker")),
                                  PlanEstimate.from_event(rec.get("est")), shadow if isinstance(shadow, dict) else None)
-                workload_open.pop(key, None)
-                payload = rec.get("workload_model")
-                if isinstance(payload, dict) and payload.get("version") == workload_model.VERSION:
-                    workload_open[key] = rec
             elif ev in CLOSE_EVS:
                 restored.pop(key, None)
-                workload_open.pop(key, None)
-        est = self.estimator
-        if workload_open and est.workload_neighbours is None:
-            # workload_identity may have been switched off since these starts. Keep receipt handling alive.
-            est.init_workload()
-            if est.workload_neighbours is not None:
-                for rec in workload_open.values():
-                    est.workload_neighbours.observe(rec)
-        for key, rec in workload_open.items():
-            attempt, machine, _, _ = restored[key]
-            est.hold_workload(key, attempt, machine, rec["workload_model"])
         self._restored = restored
         if self.log_archive is not None:
             self.log_archive.kick()
@@ -487,13 +469,6 @@ class Dispatcher:
             self.run_store = RunStoreWriter(runs_path(self.config.home, self.queue_name))
         except (RunStoreError, OSError) as e:
             print(f"queue: run-data file not written: {e}", file=sys.stderr, flush=True)
-
-        if est.workload_neighbours is not None:
-            try:
-                self._workload_run_store = RunStoreWriter(
-                    runs_path(self.config.home / workload_model.NAMESPACE, self.queue_name))
-            except Exception as exc:
-                est.note_failure("open training store", exc)
 
     def _observe_live_event(self, rec: dict[str, Any]) -> None:
         """Record memory incidents for the monitor, without replaying them on restart."""
@@ -517,36 +492,20 @@ class Dispatcher:
             print(f"queue {self.queue_name}: could not record memory incident: {exc}", file=sys.stderr, flush=True)
 
     def _store_run(self, line: dict[str, Any]) -> None:
-        """Store the finished run in each enabled training stream."""
-        est = self.estimator
-        if self.run_store is not None:
-            self._append_run(self.run_store, est.neighbours, line, "_run_store_failed")
-        if (self._workload_run_store is not None and est.workload_neighbours is not None
-                and est.workload_neighbours.has_workload_start(line)):
-            try:
-                self._append_run(self._workload_run_store, est.workload_neighbours, line,
-                                 "_workload_run_store_failed")
-            except Exception as exc:
-                est.note_failure("write training record", exc)
-
-    def _append_run(self, writer: RunStoreWriter, tracker: NeighbourTracker, line: dict[str, Any],
-                    failure_attr: str) -> None:
-        rec = record_from_series(line, tracker)
+        """Store the finished run's record (`record_from_series`, with the neighbours the tracker
+        knows now) in the run-data file."""
+        if self.run_store is None:
+            return
+        rec = record_from_series(line, self.estimator.neighbours)
         if rec is None:
-            if tracker.workload:
-                self.events.event("workload_training_drop", float(line["t"]), job=line["job"], shard=line["shard"],
-                                  attempt=line["attempt"], reason="missing compatible start or series")
             return
         try:
-            stored = writer.append(rec)
-            if tracker.workload and not stored:
-                self.events.event("workload_training_drop", float(line["t"]), job=line["job"], shard=line["shard"],
-                                  attempt=line["attempt"], reason="run-store slot capacity")
-            setattr(self, failure_attr, False)
+            self.run_store.append(rec)
+            self._run_store_failed = False
         except OSError as e:
-            if not getattr(self, failure_attr):
+            if not self._run_store_failed:
                 print(f"queue: run-data file write failed: {e}", file=sys.stderr, flush=True)
-            setattr(self, failure_attr, True)
+            self._run_store_failed = True
 
     @staticmethod
     def _tokens(spec: dict[str, Any]) -> list[str]:
@@ -675,12 +634,6 @@ class Dispatcher:
         if self.run_store is not None:
             self.run_store.close()
             self.run_store = None
-        if self._workload_run_store is not None:
-            try:
-                self._workload_run_store.close()
-            except Exception as exc:
-                self.estimator.note_failure("close training store", exc)
-            self._workload_run_store = None
         self.estimator.close()
         try:
             self.store.delete_queue_meta(self.queue_name, "dispatcher_lease")

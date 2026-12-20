@@ -58,7 +58,7 @@ from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
-from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE, shard_tokens
+from .workload_model import shard_tokens
 from .worker import WORKER_STALE_S, QueueWorker
 
 
@@ -1101,7 +1101,6 @@ def build_parser() -> StrictQueueParser:
     ppr.add_argument("--machines", action="store_true", help="the accuracy for each machine too")
     ppr.add_argument("--details", action="store_true", help="the exact figures, for developers")
     pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
-    pts.add_argument("--workload-model", action="store_true", help="train on the separate workload-v2 run store")
     pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
     pti = sub.add_parser("train-init", help="train the queue's model afresh on its logs and write the weights "
                                             "(needs the extra dasteam[train]; refused while train-serve runs)")
@@ -1109,8 +1108,6 @@ def build_parser() -> StrictQueueParser:
     pti.add_argument("--batch", type=int, default=32, help="runs per gradient step (default: 32)")
     pti.add_argument("--shuffle", type=int, default=4096, help="runs held to shuffle the order (default: 4096)")
     pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
-    pti.add_argument("--workload-model", action="store_true",
-                     help="train the separate workload-v2 model from versioned tagged start records")
     pti.add_argument("--include-unmatched", action="store_true",
                      help="also learn from runs that started before the event log (with no neighbours)")
     pte = sub.add_parser("train-eval", help="score a training setting on the most recent runs of the queue's logs, "
@@ -1758,12 +1755,7 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
         return EX_UNAVAILABLE
     if args.cmd == "train-serve":
-        namespace = WORKLOAD_MODEL_NAMESPACE if args.workload_model else ""
-        home = config.home / namespace
-        if args.workload_model:
-            home.mkdir(parents=True, exist_ok=True)
-        return run_train_serve(home, config.logs_dir / namespace, qcfg, interval_s=args.interval,
-                               workload_v2=args.workload_model)
+        return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
     if args.cmd == "train-eval":
         return run_train_eval(
             Path(args.logs) if args.logs else config.logs_dir, queue_name, config.machine.name, qcfg,
@@ -1774,7 +1766,7 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             as_json=bool(args.json))
     return run_train_init(config.home, config.logs_dir, queue_name, config.machine.name, qcfg,
                           epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
-                          include_unmatched=args.include_unmatched, workload_model=args.workload_model)
+                          include_unmatched=args.include_unmatched)
 
 
 # Each command's function, by command name.

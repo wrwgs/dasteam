@@ -39,7 +39,7 @@ class RunRecord:
     interval_s: float  # seconds per series slot
     mem_gib: tuple[float, ...]  # memory series, GiB per slot
     cpu_cores: tuple[float, ...]  # CPU series, cores per slot
-    neighbours: tuple[Neighbour, ...]  # legacy overlaps or a versioned workload roll snapshot
+    neighbours: tuple[Neighbour, ...]  # the runs that overlapped it on its machine
     # The run's memory peak (its receipt: the largest memory sampled, or the largest child's
     # maximum resident set, which a slot's samples can miss) and when the sampled peak was
     # reached (seconds from the start); None when the line has none.
@@ -55,7 +55,6 @@ class RunRecord:
     # (`DEFAULT_FIELDS`: typical and high peak memory GiB, cores, expected seconds, from the
     # history of the runs finished before it); None when the event has none.
     default: tuple[float, float, float, float] | None = None
-    workload_context: int | None = None  # version of a validated decision-time context
     # The model vocabulary its tokens and neighbours are in (`workload_model.VOCABULARY`, of a record
     # made now); None for a record stored before one vocabulary served every shard, which is not
     # learned from.

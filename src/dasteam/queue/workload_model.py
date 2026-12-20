@@ -16,7 +16,6 @@ import math
 from typing import Any, Iterator, Mapping, Sequence
 
 
-VERSION = 3
 NAMESPACE = "workload-v2-roll"
 # The version of this vocabulary, which a run record names (`RunRecord.vocabulary`): a record
 # stored before it, in another vocabulary, is not learned from.
@@ -74,11 +73,6 @@ def model_tokens(spec: Mapping[str, Any]) -> list[str]:
         tokens.append(_token("quantity-present", key))
         tokens.append(_token("quantity-value", [key, math.log1p(value)]))
     return tokens
-
-
-def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
-    return {"version": VERSION, "tokens": model_tokens(spec),
-            "key_exact": f"profile:{spec['profile']}|{spec['key_workload']}"}
 
 
 def default_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
