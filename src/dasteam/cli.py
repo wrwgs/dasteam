@@ -22,6 +22,7 @@ from . import github_usage
 from .daemon.github import QUOTA_FLOOR
 from .daemon.monitor import configured_monitor
 from .platform import singleton
+from .platform.service import install_service, remove_service
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
 from .managed.cli import add_parser as add_managed_parser
@@ -163,11 +164,15 @@ def build_parser() -> StrictMetaParser:
     add_managed_parser(sub)
 
     # install
-    pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
+    pin = sub.add_parser("install", help="install tools, skills, Stop hooks & login service (supports shared --prefix)")
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
     pin.add_argument("--bin-dir", help="directory to symlink dasteam/msg/queue into (e.g. ~/.local/bin)")
     pin.add_argument("--editable", action="store_true", help="symlink <prefix> to this repo checkout instead of copying")
     pin.add_argument("--cli", action="append", choices=(*SUPPORTED_CLIS, "all", "none"), default=[])
+    pin.add_argument("--service", action="store_true",
+                     help="install login startup service (macOS LaunchAgent; Linux prints start-script guidance)")
+    pin.add_argument("--remove-service", action="store_true",
+                     help="unload and remove the macOS LaunchAgent service")
     pin.add_argument("--dry-run", action="store_true")
 
     return p
@@ -244,22 +249,37 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "install":
-        if "none" in args.cli:
-            targets: list[str] = []
-        elif args.cli:
-            targets = args.cli
-        elif args.prefix and not args.bin_dir:
-            # Staging a shared prefix alone defaults to staging only unless --cli is passed
-            targets = []
-        else:
-            targets = ["all"]
-        actions = install_cli_integrations(
-            targets,
-            prefix=args.prefix,
-            bin_dir=args.bin_dir,
-            editable=args.editable,
-            dry_run=args.dry_run,
-        )
+        if args.service and args.remove_service:
+            raise UsageError("pass either --service or --remove-service, not both")
+        actions: list[str] = []
+        service_only = (args.service or args.remove_service) and not (args.cli or args.prefix or args.bin_dir)
+        if not service_only:
+            if "none" in args.cli:
+                targets: list[str] = []
+            elif args.cli:
+                targets = args.cli
+            elif args.prefix and not args.bin_dir:
+                # Staging a shared prefix alone defaults to staging only unless --cli is passed
+                targets = []
+            else:
+                targets = ["all"]
+            actions.extend(install_cli_integrations(
+                targets,
+                prefix=args.prefix,
+                bin_dir=args.bin_dir,
+                editable=args.editable,
+                dry_run=args.dry_run,
+            ))
+        try:
+            if args.service:
+                actions.extend(install_service(config, dry_run=args.dry_run))
+            elif args.remove_service:
+                actions.extend(remove_service(dry_run=args.dry_run))
+        except (OSError, RuntimeError) as e:
+            for a in actions:
+                print(a)
+            print(f"dasteam install: {e}", file=sys.stderr)
+            return 1
         for a in actions:
             print(a)
         return 0
