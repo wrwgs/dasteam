@@ -33,6 +33,7 @@ BLOB_CHUNK = 1 << 20
 
 ALLOWED_RPC_METHODS = frozenset({
     "list_attempt_files",
+    "lock_holders",
     "create_topic",
     "get_topic",
     "list_topics",

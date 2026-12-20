@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -17,11 +18,13 @@ from unittest import mock
 
 from dasteam.cli import run_cli
 from dasteam.config import load_config
-from dasteam.daemon import roles
+from dasteam.daemon import roles, serve
+from dasteam.daemon.server import start_daemon
 from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
 from dasteam.queue.cli import run_cli as queue_cli
-from dasteam.util import host_name
+from dasteam.store.client import open_store
+from dasteam.util import UsageError, host_name
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -306,6 +309,87 @@ class TestCtrl(unittest.TestCase):
         (self.home / "config.toml").write_text("", encoding="utf-8")
         self.assertIn("no worker configured under [queues.default.worker", self.run_ctrl("up", "worker")[1])
         self.assertNotIn("worker q", self.run_ctrl("status", "--queue", "q")[1])
+
+
+class TestRemoteStore(unittest.TestCase):
+    """A host whose store is remote (`url`, a home of its own): the daemons that are one per store
+    run on the store's host, not here, and `status` here shows them as the store server reports them."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store_home = Path(tmp.name) / "store"
+        self.home = Path(tmp.name) / "host"
+        self.store_home.mkdir()
+        self.home.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {"DASTEAM_HOME": str(self.home), "DASTEAM_ALLOW_UNSAFE_FS": "1"}))
+        for var in ("DASTEAM_URL", "DASTEAM_TOKEN"):
+            os.environ.pop(var, None)
+        self.srv, _ = start_daemon(load_config(home=self.store_home, allow_unsafe_fs=True),
+                                   host="127.0.0.1", port=0, token="tok")
+        self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        (self.home / "config.toml").write_text(
+            f'url = "{self.url}"\ndaemon_token = "tok"\n'
+            f'[queues.q]\ntrain_hosts = ["{host_name()}"]\n[daemon]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
+        self.cfg = load_config(allow_unsafe_fs=True)
+        # The store host's monitor and dispatcher, under their locks in the store's home.
+        with mock.patch("dasteam.platform.singleton.host_name", return_value="storehost"), \
+                mock.patch("dasteam.platform.singleton.code_commit", return_value=None):
+            for name in ("monitor.lock", "dispatcher-q.lock"):
+                fh = singleton.acquire(self.store_home / name)
+                self.addCleanup(singleton.release, fh)
+        self.addCleanup(self.run_ctrl, "down", "dispatcher", "--queue", "q")  # one started here, before the rule
+
+    def stop_server(self) -> None:
+        if self.thread.is_alive():
+            self.srv.shutdown()
+            self.srv.server_close()
+            self.thread.join(timeout=2.0)
+
+    def run_ctrl(self, *argv: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            rc = run_cli(list(argv))
+        return rc, out.getvalue()
+
+    def test_one_per_store_daemons_are_not_wanted_here(self) -> None:
+        c = roles.Control(self.cfg, "q")
+        for role in ("monitor", "dispatcher", "trainer", "daemon"):
+            self.assertFalse(c.selected(roles.ROLES[role], "up"), role)
+        self.assertTrue(c.selected(roles.ROLES["recovery"], "up"))
+        rc, out = self.run_ctrl("up", "dispatcher", "--queue", "q")  # the store's: no second one under this home
+        self.assertEqual((rc, out), (0, f"dispatcher: running, pid {os.getpid()} on storehost\n"))
+        self.assertIsNone(singleton.holder(c.lock_path("dispatcher")))
+        rc, out = self.run_ctrl("up", "trainer", "--queue", "q")  # on none: refused here all the same
+        self.assertEqual((rc, out), (1, f"trainer: not on a host whose store is remote ({self.url}): one per store, "
+                                        "it runs on the store's host\n"))
+        self.assertIsNone(singleton.holder(c.lock_path("trainer")))
+        lock, why = serve.RoleRunner(self.cfg, roles.Control(self.cfg, "default"), roles.ROLES["monitor"])._take()
+        self.addCleanup(singleton.release, lock)
+        self.assertIsNone(lock)
+        self.assertEqual(why, f"not wanted here (monitor: not on a host whose store is remote ({self.url}): "
+                              "one per store, it runs on the store's host)")
+
+    def test_status_shows_the_stores_holders_or_that_it_cannot_see_them(self) -> None:
+        rc, out = self.run_ctrl("status", "monitor", "dispatcher", "trainer", "--queue", "q")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), [f"monitor: running, pid {os.getpid()} on storehost",
+                                            f"dispatcher: running, pid {os.getpid()} on storehost",
+                                            "trainer: not running"])
+        self.assertIn(f"dispatcher: running, pid {os.getpid()} on storehost",
+                      self.run_ctrl("status", "--queue", "q")[1])  # unnamed: the store's holders are shown
+        rc, out = self.run_ctrl("down", "dispatcher", "--queue", "q")
+        self.assertEqual((rc, out), (1, "dispatcher: runs on storehost; run `dasteam down dispatcher` there\n"))
+        with self.assertRaisesRegex(UsageError, "not a lock name: '../state.db'"):  # only lock files of its home
+            open_store(self.cfg).lock_holders(names=["../state.db"])
+        self.stop_server()
+        rc, out = self.run_ctrl("status", "monitor")
+        self.assertEqual(rc, 1)
+        self.assertTrue(out.startswith(f"monitor: cannot see its holder through the store server at {self.url} ("),
+                        out)
 
 
 class TestEventAlertsExpire(unittest.TestCase):

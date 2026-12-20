@@ -79,8 +79,8 @@ class RoleRunner:
     def _take(self) -> tuple[Any, str]:
         """The role's lock when it is wanted here and the lock may be taken; else None and why it waits."""
         try:
-            if not self.role.wanted(self.control):
-                return None, f"not wanted here ({self.role.refusal(self.control) or 'its wanted check says no'})"
+            if not self.control.wanted(self.role):
+                return None, f"not wanted here ({self.control.refusal(self.role) or 'its wanted check says no'})"
         except Exception as e:  # the store unreachable: ask again next time
             return None, f"cannot tell whether it is wanted here ({type(e).__name__}: {e})"
         path = self.role.lock(self.control)

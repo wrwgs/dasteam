@@ -21,6 +21,10 @@ ones running here.
   default.
 - The store server (`dasteam daemon`, one per store) where `[daemon] listen` is configured.
 
+The monitor, the dispatchers, the trainer and the store server are one per store (`per_store`): on
+a host whose store is remote (`url`) they are not wanted, and `status` and `down` there read their
+holders from the store server (`LocalStore.lock_holders`).
+
 Each daemon and each role of `serve` is one row of `ROLES`: its lock, its command (a role of
 `serve`: its body), its log, whether it is wanted here and what `up` says when it is not. Without
 names, the commands act on the daemons wanted here and, for `down` and `status`, also on any other
@@ -86,6 +90,7 @@ class Role:
     shows_link: bool = False  # prints the dashboard's link when running here
     body: Callable[[Any, Control, threading.Event], Any] | None = None
     runs: tuple[str, ...] = ()  # the roles this daemon runs (`serve`): its `status` shows them
+    per_store: bool = False  # one per store: it runs on the store's host, never on one whose store is remote
 
 
 INNER = ("monitor", "recovery", "web", "managed")
@@ -98,7 +103,8 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          log=lambda c: f"serve-{c.host}.log",
          runs=INNER),
     Role("monitor", False,
-         lock=lambda c: c.config.home / "monitor.lock",  # one per store
+         lock=lambda c: c.config.home / "monitor.lock",
+         per_store=True,
          body=lambda store, c, stop: configured_monitor(store, c.config).run(stop=stop)),
     Role("recovery", False,
          lock=lambda c: recovery_lock(c.config),
@@ -120,7 +126,8 @@ ROLES: dict[str, Role] = {r.name: r for r in (
     Role("dispatcher", True,
          lock=lambda c: c.config.home / f"dispatcher-{c.queue}.lock",
          command=lambda c: ["queue", "--queue", c.queue, "serve"],
-         log=lambda c: f"dispatcher-{c.queue}.log"),
+         log=lambda c: f"dispatcher-{c.queue}.log",
+         per_store=True),
     Role("worker", True,
          lock=lambda c: c.config.home / f"worker-{c.queue}-{c.config.queue_config(c.queue).worker.name or c.host}.lock",
          command=lambda c: ["queue", "--queue", c.queue, "worker"],
@@ -133,13 +140,15 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          command=lambda c: ["queue", "--queue", c.queue, "train-serve"],
          log=lambda c: f"trainer-{c.queue}.log",
          wanted=lambda c: c.host in c.config.queue_config(c.queue).train_hosts,
-         refusal=lambda c: f"{c.name(ROLES['trainer'])}: {c.host} is not in train_hosts under [queues.{c.queue}] in config.toml"),
+         refusal=lambda c: f"{c.name(ROLES['trainer'])}: {c.host} is not in train_hosts under [queues.{c.queue}] in config.toml",
+         per_store=True),
     Role("daemon", False,
-         lock=lambda c: c.config.home / "daemon.lock",  # one per store
+         lock=lambda c: c.config.home / "daemon.lock",
          command=lambda c: ["dasteam", "daemon", *c.daemon_endpoint()],
          log=lambda c: "daemon.log",
          wanted=lambda c: bool(c.config.daemon.get("listen")),
-         refusal=lambda c: "daemon: no `listen` under [daemon] in config.toml"),
+         refusal=lambda c: "daemon: no `listen` under [daemon] in config.toml",
+         per_store=True),
 )}
 
 
@@ -192,6 +201,29 @@ class Control:
             if isinstance(store, LocalStore):
                 store.close()
 
+    def elsewhere(self, role: Role) -> bool:
+        """Whether `role` is one per store and this host's store is remote: it runs on the store's host."""
+        return role.per_store and bool(self.config.url)
+
+    def wanted(self, role: Role) -> bool:
+        return not self.elsewhere(role) and role.wanted(self)
+
+    def refusal(self, role: Role) -> str:
+        if self.elsewhere(role):
+            return (f"{self.name(role)}: not on a host whose store is remote ({self.config.url}): "
+                    "one per store, it runs on the store's host")
+        return role.refusal(self)
+
+    def holder(self, role: Role) -> dict[str, Any] | None:
+        """The holder of `role`'s lock (`singleton.holder`); for one that runs elsewhere, as the store server reports it."""
+        if not self.elsewhere(role):
+            return singleton.holder(role.lock(self))
+        name = role.lock(self).name
+        try:
+            return open_store(self.config).lock_holders(names=[name])[name]
+        except ERRORS as e:
+            raise RuntimeError(f"cannot see its holder through the store server at {self.config.url} ({e})") from e
+
     def describe(self, role: Role, h: dict[str, Any]) -> str:
         if not h:
             return f"{self.name(role)}: running (holder unknown; started by older code)"
@@ -206,9 +238,9 @@ class Control:
     def selected(self, role: Role, action: str) -> bool:
         """Whether a command naming no daemon acts on this one: wanted here or, for `down` and `status`,
         its lock has a holder (on any host)."""
-        if action in ("down", "status") and singleton.holder(role.lock(self)) is not None:
+        if action in ("down", "status") and self.holder(role) is not None:
             return True
-        return role.wanted(self)
+        return self.wanted(role)
 
     def act(self, action: str, role: str) -> int:
         if action == "restart":
@@ -218,7 +250,7 @@ class Control:
 
     def status(self, role: str) -> int:
         r = ROLES[role]
-        h = singleton.holder(r.lock(self))
+        h = self.holder(r)
         print(self.describe(r, h) if h is not None else f"{self.name(r)}: not running")
         if r.shows_link and h is not None and self.listen() and h.get("host") in (None, self.host):
             self.print_url()
@@ -236,14 +268,14 @@ class Control:
         r = ROLES[role]
         if r.body is not None:
             raise UsageError(f"{role} runs inside `serve`: use `dasteam up serve`")
-        h = singleton.holder(r.lock(self))
+        h = self.holder(r)
         if h is not None:
             print(self.describe(r, h))
             if r.shows_link and h.get("host") == self.host:
                 self.print_url()
             return 0
-        if not r.wanted(self):
-            print(r.refusal(self), file=sys.stderr)
+        if not self.wanted(r):
+            print(self.refusal(r), file=sys.stderr)
             return 1
         logs = self.config.logs_dir
         logs.mkdir(parents=True, exist_ok=True)
@@ -274,8 +306,7 @@ class Control:
         r = ROLES[role]
         if r.body is not None:
             raise UsageError(f"{role} runs inside `serve`: use `dasteam down serve`")
-        path = r.lock(self)
-        h = singleton.holder(path)
+        h = self.holder(r)
         if h is None:
             print(f"{self.name(r)}: not running")
             return 0
@@ -289,9 +320,9 @@ class Control:
         except ProcessLookupError:
             pass
         deadline = time.time() + STOP_WAIT_S
-        while time.time() < deadline and singleton.holder(path) is not None:
+        while time.time() < deadline and self.holder(r) is not None:
             time.sleep(0.2)
-        if singleton.holder(path) is not None:
+        if self.holder(r) is not None:
             print(f"{self.name(r)}: pid {pid} still running after {STOP_WAIT_S:.0f}s", file=sys.stderr)
             return 1
         print(f"{self.name(r)}: stopped pid {pid}")
