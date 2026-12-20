@@ -279,6 +279,9 @@ class MachineConfig:
     own name. `checkouts`, `cache_dirs`, `cache_cap`: this machine's worker data (its checkout
     directory, its Lake caches and their size cap in GiB), whatever queue its worker serves.
 
+    `keep_awake`: on macOS, `dasteam serve` and `queue worker` hold a sleep assertion while they
+    run (`/usr/bin/caffeinate -i -s -w <pid>`); default true, no-op on other platforms.
+
     `notes`: the older settings read in their place, said once where a daemon starts."""
 
     remote: str | None = None
@@ -290,6 +293,7 @@ class MachineConfig:
     checkouts: str | None = None
     cache_dirs: list[str] = field(default_factory=list)
     cache_cap: float | None = None
+    keep_awake: bool = True
     notes: list[str] = field(default_factory=list)
 
 
@@ -344,12 +348,16 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
     ssh = raw.get("ssh")
     if ssh is not None and (not isinstance(ssh, str) or not ssh.strip() or ssh.strip().startswith("-")):
         raise ValueError(f"machine.ssh must be the address other machines reach this one by (user@host), not {ssh!r}")
+    keep_awake = raw.get("keep_awake", True)
+    if not isinstance(keep_awake, bool):
+        raise ValueError(f"machine.keep_awake must be true or false, not {keep_awake!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
                          env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive,
                          only=sorted({n.strip() for n in only}),
                          ssh=ssh.strip() if ssh else None, name=(name or "").strip() or default_local_name(),
                          checkouts=os.path.expanduser(checkouts) if checkouts else None,
-                         cache_dirs=[os.path.expanduser(d) for d in dirs], cache_cap=cap, notes=notes)
+                         cache_dirs=[os.path.expanduser(d) for d in dirs], cache_cap=cap,
+                         keep_awake=keep_awake, notes=notes)
 
 
 @dataclass

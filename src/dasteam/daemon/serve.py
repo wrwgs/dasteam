@@ -26,6 +26,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..platform import singleton
+from ..platform.keepawake import KeepAwake
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import handle_stop_signals
@@ -125,17 +126,18 @@ def serve(config: DasteamConfig, *, stop: threading.Event | None = None, roles: 
     runners = [RoleRunner(config, control, r) for r in (roles if roles is not None else [ROLES[n] for n in INNER])]
     stop = stop if stop is not None else threading.Event()
     threads = [threading.Thread(target=r.loop, name=f"serve-{r.role.name}", daemon=True) for r in runners]
-    with handle_stop_signals(stop.set):
+    with KeepAwake(enabled=config.machine.keep_awake):
+        with handle_stop_signals(stop.set):
+            for t in threads:
+                t.start()
+            say(f"started on {control.host}: {', '.join(r.role.name for r in runners)}")
+            while not stop.wait(1.0):
+                pass
+        for r in runners:
+            r.stop.set()
+        deadline = time.monotonic() + JOIN_S
         for t in threads:
-            t.start()
-        say(f"started on {control.host}: {', '.join(r.role.name for r in runners)}")
-        while not stop.wait(1.0):
-            pass
-    for r in runners:
-        r.stop.set()
-    deadline = time.monotonic() + JOIN_S
-    for t in threads:
-        t.join(max(0.0, deadline - time.monotonic()))
+            t.join(max(0.0, deadline - time.monotonic()))
     left = [t.name for t in threads if t.is_alive()]
     say(f"stopped{'; still running: ' + ', '.join(left) if left else ''}")
     return 0

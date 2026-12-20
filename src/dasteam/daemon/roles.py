@@ -50,9 +50,9 @@ from ..config import DasteamConfig
 from ..managed.bridge import configured_listen, serve_bridge
 from ..managed.bridge import lock_name as bridge_lock_name
 from ..managed.team import managed_host
-from ..platform import singleton
+from ..platform import keepawake, singleton
 from ..queue.predictor import train_lock_path
-from ..store.client import open_store
+from ..store.client import RemoteStore, open_store
 from ..store.db import LocalStore
 from ..tui.web import lock_name, page_url, parse_listen, serve_dashboard, terminal_link
 from ..util import StoreBusy, UsageError, host_name
@@ -228,8 +228,14 @@ class Control:
         if not h:
             return f"{self.name(role)}: running (holder unknown; started by older code)"
         at = f", code {str(h['commit'])[:12]}" if h.get("commit") else ""
+        here = h.get("host") == self.host
+        awake = ""
+        if here and role.name in ("serve", "worker") and isinstance(h.get("pid"), int):
+            cpid = keepawake.active_pid(h["pid"])
+            if cpid is not None:
+                awake = f", keep-awake (pid {cpid})"
         return (f"{self.name(role)}: running, pid {h.get('pid')} on {h.get('host')}"
-                f"{' (here)' if h.get('host') == self.host else ''}{at}")
+                f"{' (here)' if here else ''}{at}{awake}")
 
     def print_url(self) -> None:
         host, port = parse_listen(self.listen() or "")
@@ -337,6 +343,12 @@ def run(config: DasteamConfig, action: str, roles: list[str], queue: str | None 
     inner = [r for r in roles if ROLES[r].body is not None]
     if inner and action != "status":
         raise UsageError(f"{inner[0]} runs inside `serve`: use `dasteam {action} serve`")
+    if action == "up" and config.url:
+        try:
+            RemoteStore(config, config.url).health()
+        except ERRORS as e:
+            print(f"dasteam up: store server at {config.url} is unreachable ({e})", file=sys.stderr)
+            return 1
     queues = [queue] if queue else sorted(config.queues) or ["default"]
     controls = [Control(config, q, named=len(queues) > 1) for q in queues]
     rc = 0

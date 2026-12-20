@@ -28,6 +28,7 @@ from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
+from ..platform.keepawake import KeepAwake
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from ..platform.metrics import (DiskSpace, HostSampler, boot_id, cpu_seconds_readable, machine_metric_fields,
                                 mapped_file_sample, platform_id, process_table)
@@ -1200,56 +1201,61 @@ class QueueWorker:
 
     def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
         self._acquire_lock()
-        self.services.start_all()
-        print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
-        for note in self.config.machine.notes:
-            print(f"queue worker {self.name}: {note}", file=sys.stderr, flush=True)
-        self._rehydrate_existing()
-        if not once:
-            self._start_sse_watcher()
-
-        def _on_sig(_s: int, _f: Any) -> None:
-            self._stop = True
-            self._wake_serve()
-
-        prev_term = signal.getsignal(signal.SIGTERM)
-        prev_int = signal.getsignal(signal.SIGINT)
+        keep_awake = KeepAwake(enabled=self.config.machine.keep_awake and not once)
+        keep_awake.start()
         try:
-            signal.signal(signal.SIGTERM, _on_sig)
-            signal.signal(signal.SIGINT, _on_sig)
-        except ValueError:
-            pass
+            self.services.start_all()
+            print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
+            for note in self.config.machine.notes:
+                print(f"queue worker {self.name}: {note}", file=sys.stderr, flush=True)
+            self._rehydrate_existing()
+            if not once:
+                self._start_sse_watcher()
 
-        try:
-            while not self._stop:
-                try:
-                    self.tick()
-                except (StoreBusy, RuntimeError, OSError) as e:
-                    if once:
-                        raise
-                    print(f"queue worker {self.name}: transient store error, retrying: {e}", file=sys.stderr, flush=True)
-                if once:
-                    return 0
-                self._rest(interval_s)
-            return 0
-        finally:
-            self._stop = True
-            self._wake_serve()
+            def _on_sig(_s: int, _f: Any) -> None:
+                self._stop = True
+                self._wake_serve()
+
+            prev_term = signal.getsignal(signal.SIGTERM)
+            prev_int = signal.getsignal(signal.SIGINT)
             try:
-                signal.signal(signal.SIGTERM, prev_term)
-                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, _on_sig)
+                signal.signal(signal.SIGINT, _on_sig)
             except ValueError:
                 pass
-            if self.stop_shards_on_exit:
-                for entry in list(self._units.values()):
+
+            try:
+                while not self._stop:
                     try:
-                        self._kill_unit_entry(entry, grace_s=3.0)
+                        self.tick()
+                    except (StoreBusy, RuntimeError, OSError) as e:
+                        if once:
+                            raise
+                        print(f"queue worker {self.name}: transient store error, retrying: {e}", file=sys.stderr, flush=True)
+                    if once:
+                        return 0
+                    self._rest(interval_s)
+                return 0
+            finally:
+                self._stop = True
+                self._wake_serve()
+                try:
+                    signal.signal(signal.SIGTERM, prev_term)
+                    signal.signal(signal.SIGINT, prev_int)
+                except ValueError:
+                    pass
+                if self.stop_shards_on_exit:
+                    for entry in list(self._units.values()):
+                        try:
+                            self._kill_unit_entry(entry, grace_s=3.0)
+                        except Exception:
+                            pass
+                    self._units.clear()
+                if not self._units and not self._receipts:
+                    try:
+                        self.store.delete_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
                     except Exception:
                         pass
-                self._units.clear()
-            if not self._units and not self._receipts:
-                try:
-                    self.store.delete_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
-                except Exception:
-                    pass
+        finally:
+            keep_awake.stop()
             self._release_lock()
