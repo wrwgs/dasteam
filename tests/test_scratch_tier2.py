@@ -32,7 +32,7 @@ def _git(cwd: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-class TestScratchTier2(unittest.TestCase):
+class _ScratchTier2Base(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
@@ -120,6 +120,24 @@ class TestScratchTier2(unittest.TestCase):
         lines = before.read_text().splitlines()
         return [json.loads(line) for line in lines[len(old):]]
 
+
+class TestScratchTier2Facts(_ScratchTier2Base):
+    def test_recorded_checkout_facts_outside_preservation_are_scan_bookkeeping_only(self) -> None:
+        # A new checkout fact fails this pin: decide whether preservation rests on it (then add it to
+        # PRESERVATION_FACTS) and bump CHECKOUT_FACTS_VERSION so that older snapshots are rescanned.
+        path = self.worktree("Priam-facts", branch="landed")
+        [checkout] = scratch_report.scan_tree(path, self.cfg)["checkouts"]
+        self.assertEqual(set(checkout) - set(scratch_clean.PRESERVATION_FACTS), {"key", "remotes"})
+        self.assertEqual(scratch_report.CHECKOUT_FACTS_VERSION, 1)
+        with self.assertRaises(AssertionError):
+            scratch_clean._PreservationFacts(checkout).get("key")
+
+
+@unittest.skipUnless(
+    scratch_report.processes_visible(),
+    "dasteam scratch tier-2 plan/apply refuse where /proc processes cannot be listed",
+)
+class TestLinuxScratchTier2(_ScratchTier2Base):
     def test_landed_worktree_uses_git_remove_keeps_its_branch_and_is_idempotent(self) -> None:
         path = self.worktree("Priam-landed", branch="landed")
         _write(path / ".lake" / "build" / "artifact", "reproducible")
@@ -421,16 +439,6 @@ class TestScratchTier2(unittest.TestCase):
         self.assertEqual(item["checkouts"][0]["branch_tips"], {"landed": _git(path, "rev-parse", "HEAD")})
         [result] = self.apply(plan)
         self.assertEqual(result["status"], "removed", result)
-
-    def test_recorded_checkout_facts_outside_preservation_are_scan_bookkeeping_only(self) -> None:
-        # A new checkout fact fails this pin: decide whether preservation rests on it (then add it to
-        # PRESERVATION_FACTS) and bump CHECKOUT_FACTS_VERSION so that older snapshots are rescanned.
-        path = self.worktree("Priam-facts", branch="landed")
-        [checkout] = scratch_report.scan_tree(path, self.cfg)["checkouts"]
-        self.assertEqual(set(checkout) - set(scratch_clean.PRESERVATION_FACTS), {"key", "remotes"})
-        self.assertEqual(scratch_report.CHECKOUT_FACTS_VERSION, 1)
-        with self.assertRaises(AssertionError):
-            scratch_clean._PreservationFacts(checkout).get("key")
 
     def test_hardlinks_and_git_packs_do_not_refresh_age_but_ordinary_metadata_does(self) -> None:
         path = self.clone("Priam-age")

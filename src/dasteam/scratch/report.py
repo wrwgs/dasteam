@@ -904,6 +904,15 @@ def process_ids(proc: Path | None = None) -> list[str]:
                               "cleanup refuses where it cannot see what uses a tree") from None
 
 
+def processes_visible(proc: Path | None = None) -> bool:
+    """Whether this host's processes can be listed from `proc`; False where scratch report/plan/apply refuse."""
+    try:
+        process_ids(proc)
+        return True
+    except ProcessesUnseen:
+        return False
+
+
 def processes_using(root: Path, proc: Path | None = None) -> set[str]:
     """The trees under `root` that a process of this host has its cwd or an open file in."""
     proc = PROC if proc is None else proc
