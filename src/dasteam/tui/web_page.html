@@ -273,6 +273,15 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
 .wmem, .wstale { overflow-wrap: anywhere; }
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
+#machinebody .wentry { display: block; padding: 6px 12px; }
+#machinebody .wentry + .wentry { border-top: 1px solid var(--line); margin-top: 6px; }
+#machinebody .wentry:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+#machinebody .chead { font-weight: 650; margin-bottom: 4px; }
+#machinebody .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
+#machinebody .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px;
+  margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); font-size: 11px; }
+#machinebody .kv dt { color: var(--faint); }
+#machinebody .kv dd { margin: 0; overflow-wrap: anywhere; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -675,8 +684,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .err { padding: 6px 12px 0; font-size: 14px; }
 
   /* Popup sheets (Queue, PRs, Tasks, Messages, Alerts). */
-  #sec-queue, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts { display: none; }
+  #sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts { display: none; }
   body[data-popup="queue"] #sec-queue,
+  body[data-popup="machines"] #sec-machines,
   body[data-popup="prs"] #sec-prs,
   body[data-popup="tasks"] #sec-tasks,
   body[data-popup="messages"] #sec-messages,
@@ -685,10 +695,10 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; margin: 0; overflow: hidden;
     box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
-  #sec-queue > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
+  #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
   #sec-queue .workersbar { flex: 0 0 auto; padding: 10px 14px; gap: 8px; }
-  :is(#sec-queue, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-file) > .cbody {
+  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-file) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
@@ -989,6 +999,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-file" aria-label="file" tabindex="-1"><h2><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><span id="filepath"></span><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -1027,7 +1038,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 "use strict";
 const HIST = 180;
 const ui = { topic: null, openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set(), machineFocus: null };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -1149,7 +1160,7 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
+const CARD_MIN = { queue: [390, 200], machines: [390, 200], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";
@@ -1157,7 +1168,7 @@ const cardFills = id => String(id).startsWith("term:") || id === "file";
 const cardOwn = id => id === "file";
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
-const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
+const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
 const termId = (topic, key) => `term:${topic}/${key}`;
 const layoutCopy = rec => JSON.parse(JSON.stringify(rec));
 // A column's minimum width: its widest card's, at least a new column's; its width: the user's, at
@@ -1816,11 +1827,12 @@ function jobWorkerBadge(j) {
 // the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
 // Backpressure is its glyph from the blocked-reason table, with the words as tooltip and label
 // (a reason outside the table: its name). A host whose heartbeats stopped: its name, offline.
-// A click or tap opens the host's card (`machineCard`).
+// A click or tap reveals the shared Machines card and focuses that worker's section.
 function workerChip(w) {
-  const open = ["machine:" + w.queue + ":" + w.name, () => machineCard(w)];
+  const open = ev => { ev.stopPropagation(); machineShow(w); };
+  const key = "machine:" + w.queue + ":" + w.name;
   if (w.online === false) {
-    return el("span", { class: "wchip off", card: open, onclick: ev => pinCard(ev) },
+    return el("button", { type: "button", class: "wchip off", "data-machine": key, onclick: open },
       nameToken("@" + w.name, { class: "wn" }), el("span", { class: "muted", text: "offline" }));
   }
   const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
@@ -1830,7 +1842,7 @@ function workerChip(w) {
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
   const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
-  return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
+  return el("button", { type: "button", class: "wchip", title: tip, "data-machine": key, onclick: open },
     nameToken("@" + w.name, { class: "wn" }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
     load + mem ? valueToken(load + mem) : null,
@@ -1838,10 +1850,8 @@ function workerChip(w) {
       : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
 }
 
-// A machine's card: what the snapshot has on it (`snapshot.local_machine`, `remote_machines`,
-// `machine_jobs`), the jobs running on it, and its queue CPU and memory available over the last
-// hour (`machine_series`). A row whose value is unknown is left out (`kv`); an offline machine
-// shows when it was last heard from and what does not change between heartbeats.
+// Each worker's section in the one Machines card. The compact measurements and these detail rows
+// are one rendering of the shared worker record, not a second machine model or a separate popup.
 function machineCard(w) {
   const on = w.online !== false, t = snap.t, plural = (n, x) => `${n} ${x}${n === 1 ? "" : "s"}`;
   const seen = w.seen_t != null ? `${age(t - w.seen_t)} ago` : null;
@@ -1860,7 +1870,7 @@ function machineCard(w) {
     ["Queue CPU now", on && w.cpu_meas != null ? valueToken(`${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "")) : null],
     ["CPU throttled", on && w.throttled_cores > 0 ? valueToken(cores(w.throttled_cores)) : null],
     ["Memory available", on && w.mem_avail_gib != null ? valueToken(gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "")) : null],
-    ["Swap out", on && w.swap_out_mib_s != null ? valueToken(`${w.swap_out_mib_s.toFixed(1)} MiB/s`) : null],
+    ["Swap out (average)", on ? workerSwapAverage(w) : null],
     ["Backpressure", on ? (w.backpressure ? w.backpressure_words || w.backpressure : "none") : null],
     ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
     ["Running", on && w.running != null ? valueToken(plural(w.running, "shard")) : null],
@@ -1870,7 +1880,7 @@ function machineCard(w) {
       j.mem_gib != null ? gib(j.mem_gib) : null].filter(x => x != null && x !== "").join(" · ");
     return el("div", {}, nameToken(j.id), j.label, j.label != null && j.label !== "" && specs ? " · " : null, valueToken(specs));
   })) : null;
-  return [head, rows, on ? machineMemory(w) : null, jobs, machineLoad(w)];
+  return [head, workerChipMeasures(w), rows, jobs];
 }
 
 const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers", rest: "Rest",
@@ -1969,12 +1979,36 @@ function workerChipMeasures(w) {
 }
 // The dashboard worker already has its metrics locally; reuse its worker entry when present instead
 // of publishing or drawing it twice. The machine's queue-local identity, not a hostname, decides it.
-function machineWorkerRows(s) {
+function machineRows(s) {
   const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.machine_name);
   const head = { ...(local || { name: s.host.machine_name, queue: s.queue.name, online: true }),
                  ...s.host, mem: s.queue.mem, local: true };
   const rows = [{ worker: head, chip: workerChip(local || head) }, ...workers.filter(w => w !== local).map(w => ({ worker: w, chip: workerChip(w) }))];
-  return rows.map(({ worker, chip }) => el("div", { class: "wentry" }, chip, workerChipMeasures(worker)));
+  return rows;
+}
+
+// One placeable card for all workers, rather than a popup for each one. Its chip action reveals
+// it at the chosen worker. Unlike a queue chip, it is not a separate machine card in the arrangement.
+function renderMachines(s) {
+  const rows = machineRows(s).map(({ worker }) => el("div", {
+    class: "wentry", id: "machine:" + worker.queue + ":" + worker.name, tabindex: -1,
+  }, machineCard(worker)));
+  setText("machinecount", rows.length ? String(rows.length) : "");
+  replace("machinebody", rows.length ? rows : el("div", { class: "empty", text: "no reported machines" }));
+}
+function machineShow(w) {
+  const id = "machine:" + w.queue + ":" + w.name;
+  hideCard();
+  ui.machineFocus = id;
+  layoutHas.add("machines");
+  if (narrowLayout()) setPopup("machines");
+  else {
+    setPopup(null);
+    if (!layoutFind(layoutRec(), "machines")) layoutChange(r => layoutShow(r, "machines"));
+    else layoutUpdate();
+  }
+  const row = document.getElementById(id);
+  if (row) { row.scrollIntoView({ block: "nearest" }); row.focus({ preventScroll: true }); }
 }
 
 function renderJobs(s) {
@@ -2001,9 +2035,9 @@ function renderJobs(s) {
   } else {
     setText("qextra", "");
   }
-  const workers = machineWorkerRows(s), qworkers = document.getElementById("qworkers");
+  const workers = machineRows(s), qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
-  replace("qworkers", workers);
+  replace("qworkers", workers.map(({ chip }) => el("div", { class: "wentry" }, chip)));
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {
@@ -4531,6 +4565,7 @@ function render() {
   renderHeader(s);
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
+  section("machines", [s.queue, s.host, s.machine_series, ui.machineFocus, Math.floor(s.t / 60)], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.

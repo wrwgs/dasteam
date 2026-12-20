@@ -130,13 +130,21 @@ const server = http.createServer((req, res) => {
       if (width < 760 && !(await page.locator("#sec-queue").isVisible())) await page.click("#queuebtn");
       if (await page.locator("tr.detail").count() === 0) await page.locator("tr.row.job").first().click();
       await page.locator("tr.detail").waitFor();
+      const workerSummary = await page.locator("#qworkers .wn").nth(1).evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace,
+          lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(workerSummary.text === "@" + snapshot.queue.workers[1].name && workerSummary.whiteSpace === "nowrap" && workerSummary.lines === 1,
+            `${width}: the worker host chip keeps its identifier on one line`);
       await page.locator(".wchip").nth(1).click();
-      await page.waitForFunction(() => card.key === "machine:default:worker.host.identifier" && card.box.classList.contains("on"));
+      await page.waitForFunction(() => document.activeElement.id === "machine:default:worker.host.identifier"
+        && document.getElementById("sec-machines").getClientRects().length > 0
+        && !document.getElementById("card").classList.contains("on"));
       const fields = await page.evaluate(({ agent, team, machine }) => {
         const specs = [["member name", "#sec-team .member .name", agent],
                        ["team name", "#sec-team .team", team],
-                       ["worker name", "#qworkers .wn", "@" + machine],
-                       ["machine name", "#card .chead .num", "@" + machine]];
+                       ["machine name", "#sec-machines .chead .num", "@" + machine]];
         return specs.flatMap(([what, selector, text]) => [...document.querySelectorAll(selector)]
           .filter(n => n.textContent.includes(text) && n.getClientRects().length)
           .map(n => {
@@ -145,15 +153,15 @@ const server = http.createServer((req, res) => {
                      lines: new Set([...r.getClientRects()].map(x => x.y)).size,
                      rects: [...r.getClientRects()].map(x => ({ x: x.x, y: x.y, width: x.width, height: x.height })) };
           }));
-      }, { agent, team, machine: "worker.host.identifier" });
-      check((await page.locator("#card .kv dd [data-name-token]").allTextContents()).some(text => text === "node, kvm"),
+      }, { agent, team, machine: snapshot.queue.workers[1].name });
+      check((await page.locator("#sec-machines .kv dd [data-name-token]").allTextContents()).some(text => text === "node, kvm"),
             `${width}: a capability identifier keeps the shared identifier rule`);
-      check(fields.length === 4, `${width}: every member/team/worker/machine identifier is rendered (${JSON.stringify(fields)})`);
+      check(fields.length === 3, `${width}: every member/team/machine identifier is rendered (${JSON.stringify(fields)})`);
       for (const field of fields) {
         check(field.whiteSpace === "nowrap", `${width}: ${field.what} cannot break inside its identifier`);
         check(field.lines === 1, `${width}: ${field.what} is a single rendered line (${JSON.stringify(field)})`);
       }
-      const measurements = await page.locator("#jobs .num:not([data-name-token]), #qworkers .num:not([data-name-token]), #card .num:not([data-name-token]), #qworkers [title='machine CPU load']").evaluateAll(nodes => nodes.filter(n => n.getClientRects().length && n.childNodes.length === 1 && n.firstChild.nodeType === Node.TEXT_NODE).map(n => ({
+      const measurements = await page.locator("#jobs .num:not([data-name-token]), #qworkers .num:not([data-name-token]), #sec-machines .num:not([data-name-token]), #qworkers [title='machine CPU load']").evaluateAll(nodes => nodes.filter(n => n.getClientRects().length && n.childNodes.length === 1 && n.firstChild.nodeType === Node.TEXT_NODE).map(n => ({
         text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace, overflow: getComputedStyle(n).textOverflow,
         lines: (() => { const r = document.createRange(); r.selectNode(n.firstChild);
                         return new Set([...r.getClientRects()].map(x => x.y)).size; })() })));
@@ -163,7 +171,8 @@ const server = http.createServer((req, res) => {
         check(metric.lines === 1, `${width}: ${metric.text} does not become multiple lines`);
       }
       await page.evaluate(() => hideCard());
-      if (width <= 520 && await page.locator("#sec-queue").isVisible()) await page.locator("#sec-queue .sheet-close").click();
+      if (width <= 520 && await page.locator("#sec-machines").isVisible()) await page.locator("#sec-machines .sheet-close").click();
+      else if (width <= 520 && await page.locator("#sec-queue").isVisible()) await page.locator("#sec-queue .sheet-close").click();
       if (width <= 520 && !(await page.locator("#sec-tasks").isVisible())) await page.click("#tasksbtn");
       await page.locator("#sec-tasks").waitFor({ state: "visible" });
       const prose = await page.locator("#sec-tasks .title").first().evaluate(n => {
@@ -186,8 +195,8 @@ const server = http.createServer((req, res) => {
         text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace }));
       check(opaqueId.text.includes(jobId) && opaqueId.title.includes(jobId) && opaqueId.whiteSpace === "nowrap",
             `${width}: a long opaque job identifier protects a resource identifier with a full tooltip`);
-      check(await page.locator(".wchip").nth(1).getAttribute("data-card") === "machine:default:worker.host.identifier",
-            `${width}: the remote machine chip opens its own identifier record`);
+      check(await page.locator(".wchip").nth(1).getAttribute("data-machine") === "machine:default:worker.host.identifier",
+            `${width}: the remote machine chip focuses its section in the Machines card`);
       if (width === 320) {
         check(names.textWidth > names.width && names.overflow === "ellipsis" && names.title === agent,
               "at 320 px the long member name elides with its complete title, never a mid-word split");
@@ -789,21 +798,25 @@ const wave = (base, amplitude) => Array.from({ length: 120 }, (_, i) => base + a
 const swap = [...Array(118).fill(null), 1024, 2048];
 const snapshot = {
   t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "metrics-token", page: "metrics-test",
-  ui: { layout: { top: ["queue", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
+  ui: { layout: { top: ["queue", "machines", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
   host: { machine_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 0, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
            workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
-                       busy_cores: 2, cores_effective: 8, mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0,
-                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free" }],
+                       busy_cores: 2, cores_effective: 8, cpu_meas: 2.5, cpu_used: 3.0, cpu_budget: 4,
+                       mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 40, avail_room_gib: 32,
+                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free",
+                       containment: "cgroup", capabilities: ["lean", "cargo"], host: "cargo.example", seen_t: 1999 }],
            model: { panel: { chip: { text: "Model", compact: "Model", title: "Predictor status" },
                               badge: "Normal", sentence: "Predictor status", state: "normal" } } },
   machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100,
     machines: { default: { dashboard: { cpu: wave(0.35, 0.2), mem: wave(25, 7), swap },
                            "worker-b": { cpu: wave(0.5, 0.25), mem: wave(20, 8), swap } } } },
-  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [],
+  roster: [{ agent: "Ares", agent_key: "ares", role: "developer", state: "listening", topics: ["alpha"], age_s: 5, cli: "claude", model: "opus" },
+           { agent: "Bob", agent_key: "bob", role: "developer", state: "listening", topics: ["beta"], age_s: 5, cli: "claude", model: "opus" }],
+  jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [],
   mail: { as: "Viewer", messages: [] },
   questions: [{ id: 7, topic: "alpha", state: "waiting_agent", task_id: null, text: "Example question",
                 options: [], asker: "Worker", created_at: 1900, time: "12:29", thread: [] }],
@@ -817,24 +830,30 @@ const server = http.createServer((req, res) => {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
-    const page = await browser.newPage();
+    const context = await browser.newContext(), page = await context.newPage();
     page.on("pageerror", error => console.error("Page error:", error));
     await page.route("**/events*", route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(s => accept(s), snapshot);
-    check(await page.locator(".wentry").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
+    check(await page.locator("#machinebody .wentry").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#qworkers .wmetrics").count() === 0
+          && (await page.locator("#qworkers").textContent()).includes("@worker-b"), "Queue keeps only host chips, not machine metric rows");
     check(((await page.locator("#qworkers").textContent()).match(/@dashboard/g) || []).length === 1,
           "the dashboard worker is not duplicated");
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
-    const desktop = await page.locator("#qworkers").textContent();
+    const desktop = await page.locator("#machinebody").textContent();
     for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G",
                         "Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G",
                         "Disk 100g/500g free", "Disk 50g/100g free", "90.0 GiB/min avg"])
-      check(desktop.includes(part), `queue contains ${part}`);
-    check(await page.locator("#qworkers svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
-    check((await page.locator("#qworkers svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
+      check(desktop.includes(part), `Machines contains ${part}`);
+    for (const detail of ["cgroup", "lean, cargo", "4.0c", "8.0c (its cores)",
+                          "2.5c measured · 3.0c counted", "40G · room 32G"])
+      check(desktop.includes(detail), `worker detail includes ${detail}`);
+    check(await page.locator("#machinebody svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
+    check((await page.locator("#machinebody svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
           "history curves reference the active palette variable, not a raw hex variable name");
     const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
     if (dir) fs.mkdirSync(dir, { recursive: true });
@@ -847,11 +866,11 @@ const server = http.createServer((req, res) => {
 
     await page.evaluate(s => accept(s), {
       ...snapshot, queue: { ...snapshot.queue, workers: [...snapshot.queue.workers,
-        { name: "stale", queue: "default", online: false, seen_t: 1900 }] },
+        { name: "stale", queue: "default", online: false, seen_t: 1900, containment: "cgroup", capabilities: ["node"] }] },
       machine_series: { ...snapshot.machine_series, machines: { ...snapshot.machine_series.machines,
         default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
     });
-    const stale = page.locator(".wentry").last();
+    const stale = page.locator("#machinebody .wentry").last();
     check((await stale.textContent()).includes("last heartbeat 2m ago; no current measurements")
           && await stale.locator("svg").count() === 0, "stale worker shows age, not stale numbers or history");
     check(!(await stale.textContent()).includes("99999") && !(await stale.textContent()).includes("99G"),
@@ -859,32 +878,98 @@ const server = http.createServer((req, res) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.click("#queuebtn");
     await page.locator("#sec-queue").waitFor({ state: "visible" });
-    check(await page.locator(".wentry").count() === 3 && await page.locator("#qworkers svg.wspark").count() === 4,
-          "the phone Queue sheet preserves both complete machine rows and stale distinction");
-    const bounds = await page.locator(".wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
+    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
+    await page.locator("#sec-machines").waitFor({ state: "visible" });
+    check(await page.locator("#machinebody .wentry").count() === 3 && await page.locator("#machinebody svg.wspark").count() === 4,
+          "a Queue chip opens the unified phone card with both active machines and the offline worker");
+    check(await page.evaluate(() => document.activeElement.id === "machine:default:worker-b" && !document.getElementById("card").classList.contains("on")),
+          "the chip focuses worker-b without opening the former machine popup");
+    const bounds = await page.locator("#machinebody .wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
     check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
-    const box = await page.locator("#sec-queue").boundingBox();
-    check(box.x >= 0 && box.x + box.width <= 390, "the full Queue sheet fits the phone viewport");
-    const cpuTitle = await page.locator(".wentry .wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
+    const box = await page.locator("#sec-machines").boundingBox();
+    check(box.x >= 0 && box.x + box.width <= 390, "the full Machines sheet fits the phone viewport");
+    const cpuTitle = await page.locator("#machinebody .wentry .wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
     check(cpuTitle === "dashboard: CPU load, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
-    const freeTitle = await page.locator(".wentry .wmem").first().locator("xpath=./span[contains(., 'Free 20G')]/following-sibling::*[1]").getAttribute("title");
+    const freeTitle = await page.locator("#machinebody .wentry .wmem").first().locator("xpath=./span[contains(., 'Free 20G')]/following-sibling::*[1]").getAttribute("title");
     check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "the free-memory history follows Free 20G and names last hour at 30 s steps");
     check(desktop.includes("90.0 GiB/min avg") && !desktop.includes("90.00 GiB/min avg"),
           "averaged swap is shown with one decimal");
     const swapTooltip = await page.locator(".wmetrics [title^='swap-out: mean']").getAttribute("title");
     check(swapTooltip.includes("60 seconds"), "swap tooltip names the averaging window");
-    await page.click("#sec-queue .sheet-close");
+    await capture("worker-metrics-390.png");
+    await page.click("#sec-machines .sheet-close");
     const headerControls = ["queuebtn", "modelchip", "mailbtn", "qbtn"];
     const chipsVisible = await Promise.all(headerControls.map(id => page.locator(`#${id}`).isVisible()));
     check(chipsVisible.every(Boolean), "Queue, model, Mail and Questions chips are visible beside compact host load");
-    await capture("worker-metrics-390.png");
+    await capture("header-controls-390.png");
     const zero = structuredClone(snapshot);
     zero.queue.workers[1].swap_out_mib_s = 0;
     zero.machine_series.machines.default["worker-b"].swap = [0, 0];
     await page.evaluate(s => accept(s), zero);
-    const zeroRow = page.locator(".wentry").filter({ hasText: "worker-b" });
+    const zeroRow = page.locator("#machinebody .wentry").filter({ hasText: "worker-b" });
     check((await zeroRow.textContent()).includes("Swap 0") && !(await zeroRow.textContent()).includes("GiB/min avg"),
           "a measured zero is just Swap 0, not a zero rate and unit noise");
+    // The card menu can hide Machines; an explicit chip focus reveals it without a new popup.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(s => accept(s), snapshot);
+    await page.evaluate(() => {
+      snap.ui = { ...snap.ui, layout: { ...snap.ui.layout, top: snap.ui.layout.top.filter(id => id !== "machines") } };
+      applySettings(snap.ui);
+      render();
+    });
+    const hidden = await page.evaluate(() => ({ has: layoutHas.has("machines"), popup: document.body.dataset.popup,
+      visible: document.getElementById("sec-machines").getClientRects().length > 0,
+      parent: document.getElementById("sec-machines").parentElement.id, placed: layoutFind(layoutRec(), "machines") }));
+    check(!(await page.locator("#sec-machines").isVisible())
+          && await page.locator("#sec-machines").evaluate(n => n.parentElement.id === "area-hidden"),
+          `the layout card menu can hide the Machines card (${JSON.stringify(hidden)})`);
+    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
+    const focused = await page.evaluate(() => ({ focused: document.activeElement.id, popup: document.body.dataset.popup,
+      cards: document.querySelectorAll("#sec-machines").length, known: layoutHas.has("machines") }));
+    check(focused.focused === "machine:default:worker-b" && focused.popup === "" && focused.cards === 1 && focused.known,
+          "a worker click reveals one persistent card and focuses it without a popup");
+    await page.evaluate(() => {
+      const col = layoutRec().cols.at(-1).id;
+      layoutChange(r => layoutMove(r, "machines", col, 0, layoutShown(r)));
+      layoutChange(r => layoutSizeColumn(r, col, 0));
+    });
+    const width = await page.locator("#sec-machines").evaluate(n => ({ card: n.getBoundingClientRect().width,
+      column: n.closest(".lcol").getBoundingClientRect().width }));
+    check(Math.abs(width.card - 390) < 1 && Math.abs(width.column - 390) < 1,
+          "Machines clamps to the same minimum as Queue at its independent placement");
+    const beforeClick = await page.evaluate(() => JSON.stringify(layoutRec()));
+    await page.click("#qworkers .wentry .wchip");
+    check(await page.evaluate(() => JSON.stringify(layoutRec())) === beforeClick,
+          "focusing another worker does not move the card or rewrite its arrangement");
+    const columns = () => page.evaluate(() => JSON.stringify(layoutRec().cols));
+    await page.selectOption("#teamselect", "alpha");
+    await page.evaluate(() => {
+      const col = layoutRec().cols.at(-1).id;
+      layoutChange(r => layoutMove(r, "machines", col, 0, layoutShown(r)));
+      layoutChange(r => layoutSizeColumn(r, col, 0));
+    });
+    const alphaColumns = await columns();
+    await page.selectOption("#teamselect", "beta");
+    check(await columns() !== alphaColumns, "beta does not inherit alpha's personal arrangement");
+    await page.selectOption("#teamselect", "alpha");
+    check(await columns() === alphaColumns, "alpha restores its manual Machines placement and minimum width");
+    await page.reload();
+    await page.evaluate(s => accept(s), snapshot);
+    check(await columns() === alphaColumns, "the manual per-team Machines placement survives a reload");
+    const other = await page.context().newPage();
+    other.on("pageerror", error => console.error("Page error in the other tab:", error));
+    await other.route("**/events*", route => route.abort());
+    await other.goto(`http://127.0.0.1:${server.address().port}/`);
+    await other.evaluate(s => accept(s), snapshot);
+    await other.selectOption("#teamselect", "alpha");
+    await page.evaluate(() => layoutChange(r => layoutMove(r, "machines", layoutRec().cols[0].id, 0, layoutShown(r))));
+    await other.waitForFunction(() => {
+      const p = layoutFind(layoutRec(), "machines"); return p && p[1] === 0;
+    });
+    const sharedColumns = await columns();
+    await other.selectOption("#teamselect", "beta");
+    check(await columns() === sharedColumns, "the other tab adopts the shared move without changing the original record");
+    await other.close();
     console.log(`Worker metrics Chromium checks: ${checks}`);
   } finally {
     await browser.close();
