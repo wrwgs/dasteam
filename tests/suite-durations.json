@@ -280,6 +280,10 @@
       "seconds": 7.298517,
       "tests": 29
     },
+    "test_serve": {
+      "seconds": 6.589,
+      "tests": 8
+    },
     "test_shadow": {
       "seconds": 25.655892,
       "tests": 19
