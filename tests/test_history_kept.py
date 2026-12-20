@@ -100,7 +100,7 @@ class Setup:
 
     def close(self) -> None:
         self.disp._release_lock()
-        self.disp._predictor_switch.close()
+        self.disp.estimator.switch.close()
         self.store.close()
 
 

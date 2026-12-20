@@ -21,6 +21,7 @@ from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue.estimator import Estimator
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
@@ -122,10 +123,10 @@ class FakeTreeWorker:
 
 
 def _scaled_estimates(factors: dict[str, float]) -> Any:
-    """A stand-in for `Dispatcher._plan_estimator`: the default's estimate with the declared cores
+    """A stand-in for `Estimator._plan_estimator`: the default's estimate with the declared cores
     (the default's for a command without history is 2), and its expected seconds scaled by
     `factors["mac2"]` on mac2 and by `factors["home"]` on the coordinator."""
-    def make(self: Dispatcher, pred: Any, src: str, history: History, attempts: Any, stats: Any) -> Any:
+    def make(self: Estimator, pred: Any, src: str, history: History, attempts: Any, stats: Any) -> Any:
         def est(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             d = default_plan_estimate(history, cand.spec)
             return dataclasses.replace(d, cores=float(cand.spec["cores"]),
@@ -147,7 +148,7 @@ class _Case(unittest.TestCase):
     factors: dict[str, float] = {"home": 1.0, "mac2": 1.0}
 
     def setUp(self) -> None:
-        patcher = mock.patch.object(Dispatcher, "_plan_estimator", _scaled_estimates(self.factors))
+        patcher = mock.patch.object(Estimator, "_plan_estimator", _scaled_estimates(self.factors))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
