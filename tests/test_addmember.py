@@ -64,7 +64,7 @@ const localStorage = {
 const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
-eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addPromptNote", "addSync", "submitAdd", "addBrowse", "termGet", "termPost"].map(fn).join("\n"));
+eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
 const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {
@@ -135,7 +135,7 @@ assert.equal(posted.at(-1)[1].prompt, null);
 
 // Browse starts at the remembered directory. Directories descend, Up returns, and Select fills cwd.
 await first.browse.on.click();
-assert.equal(calls.at(-1)[0], "term/t/dirs?path=%2Fwork%2Ft");
+assert.equal(calls.at(-1)[0], "term/t/dirs?path=%2Fwork%2Ft&host=box");  // lists on the host it runs on
 assert.equal(calls.at(-1)[1].headers["X-Dasteam-Token"], snap.token);
 assert.equal(first.picker.hidden, false);
 assert.deepEqual([...first.dirList.children].map(n => n.textContent), ["docs", "src"]);
@@ -272,7 +272,8 @@ class TestDirectoryDashboardRelay(unittest.TestCase):
         self.server.server_close()
         self.thread.join(5)
 
-    def get(self, *, token: str | None = "page-secret", origin: str | None = None, host: str = "localhost") -> tuple[int, dict]:
+    def get(self, *, token: str | None = "page-secret", origin: str | None = None, host: str = "localhost",
+            host_query: str = "") -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             headers = {"Host": f"{host}:{self.port}"}
@@ -280,7 +281,7 @@ class TestDirectoryDashboardRelay(unittest.TestCase):
                 headers["X-Dasteam-Token"] = token
             if origin:
                 headers["Origin"] = origin
-            conn.request("GET", "/term/alpha/dirs?path=%2Fwork", headers=headers)
+            conn.request("GET", f"/term/alpha/dirs?path=%2Fwork{host_query}", headers=headers)
             response = conn.getresponse()
             body = response.read()
             try:
@@ -300,3 +301,14 @@ class TestDirectoryDashboardRelay(unittest.TestCase):
         code, res = self.get(origin=self.origin)
         self.assertEqual((code, res["entries"]), (200, ["src"]))
         self.assertEqual(self.dash.calls, [("alpha", "/dirs?path=%2Fwork", None, 30.0)])
+
+    def test_relay_passes_the_ssh_host_with_the_same_grammar_check(self) -> None:
+        code, _ = self.get(origin=self.origin, host_query="&host=dev2")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.dash.calls[-1], ("alpha", "/dirs?path=%2Fwork&host=dev2", None, 30.0))
+        count = len(self.dash.calls)
+        for bad in ("a%20b", "dev2%3Bid", "-oProxyCommand%3Dx%20y", "u%40h"):
+            code, res = self.get(origin=self.origin, host_query=f"&host={bad}")
+            self.assertEqual(code, 400, bad)
+            self.assertIn("invalid SSH host", res["error"])
+        self.assertEqual(len(self.dash.calls), count)

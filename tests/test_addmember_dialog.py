@@ -68,24 +68,42 @@ addSync(a, { ...t, ssh_hosts: ["dev3"], online: false });
 assert.match(a.bridgeNote.textContent, /offline/);
 addSync(a, { ...t, ssh_hosts: ["dev3"] });
 
-// Browse: never used starts at home; a directory that is gone falls back to home; the listing says
-// on which host it reads and that an SSH host runs the member in the same path.
+// Browse lists on the host chosen under Run on (dev3 here), which it sends; never used starts at home;
+// a directory that is gone falls back to home; the listing says on which host it reads.
 a.f.cwd.value = "";
 await a.browse.on.click();
-assert.equal(calls.at(-1)[0], "term/o/dirs?path=");
+assert.equal(calls.at(-1)[0], "term/o/dirs?path=&host=dev3");
 assert.equal(a.dirPath.textContent, "/home/user");
 await a.browse.on.click();  // closes
 a.f.cwd.value = "/gone";
 await a.browse.on.click();
-assert.deepEqual(calls.slice(-2).map(c => c[0]), ["term/o/dirs?path=%2Fgone", "term/o/dirs?path="]);
+assert.deepEqual(calls.slice(-2).map(c => c[0]), ["term/o/dirs?path=%2Fgone&host=dev3", "term/o/dirs?path=&host=dev3"]);
 assert.equal(a.dirPath.textContent, "/home/user");
 assert.match(a.dirNote.textContent, /^\/gone: .*showing the home directory$/);
 await a.browse.on.click();
 a.f.cwd.value = "/srv";
 await a.browse.on.click();
-assert.equal(a.dirWhere.textContent, "directories on dev2; dev3 runs the member in the same path");
+assert.equal(a.dirWhere.textContent, "directories on dev2");
 await a.dirSelect.on.click();
 assert.equal(a.f.cwd.value, "/srv");
+
+// Changing Run on closes the picker and forgets its path; this machine sends no host.
+await a.browse.on.click();
+assert.equal(a.picker.hidden, false);
+assert.equal(a.cwdPath, "/srv");
+a.f.host.value = "";
+a.f.host.on.change();
+assert.equal(a.picker.hidden, true);
+assert.equal(a.cwdPath, null);
+assert.equal(a.dirPath.textContent, "");
+assert.equal(a.dirList.children.length, 0);
+a.f.cwd.value = "";
+await a.browse.on.click();
+assert.equal(calls.at(-1)[0], "term/o/dirs?path=");
+await a.browse.on.click();
+a.f.host.value = "dev3";
+a.f.host.on.change();
+a.f.cwd.value = "/srv";
 
 // The owner's form: name blank, CLI chosen, role, a working directory, host dev3: it is sent whole.
 a.f.name.value = ""; a.f.role.value = "developer";
