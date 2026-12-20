@@ -117,13 +117,13 @@ assert.equal(select.value, "team40");
 const openOptions = select.children;
 document.activeElement = select;
 select.value = "team03";  // the user's pending choice while the native popup is open
-ui.topic = "team17"; s.roster[0].topics.push("newteam");
+ui.topic = "team17"; s.managed = [{ topic: "newteam", members: [] }, { topic: "team17" }];
 renderFilters(s);
 assert.strictEqual(select.children, openOptions, "a refresh leaves the open option list alone");
 assert.equal(select.value, "team03", "a refresh does not reset the open selection");
 document.activeElement = null; renderFilters(s);
 assert.equal(select.value, "team17", "blur reconciles the committed topic");
-assert.equal(select.children.length, 42, "blur also reconciles newly arrived teams");
+assert.deepEqual(select.children.map(o => o.value), ["", "newteam", ...teams], "blur includes empty managed teams once");
 """, str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")

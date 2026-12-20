@@ -1728,6 +1728,7 @@ function renderFilters(s) {
   const topics = new Set();
   for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
   for (const m of s.messages) topics.add(m.topic);
+  for (const t of s.managed || []) topics.add(t.topic);  // even before the first member joins
   if (ui.topic) topics.add(ui.topic);  // a saved team may not be in this snapshot yet
   const sorted = [...topics].sort(), signature = JSON.stringify(sorted), select = document.getElementById("teamselect");
   // A live native popup keeps its own pending value and open option list. Reconcile on blur instead.
@@ -4628,10 +4629,10 @@ function termSync(s) {
   term.teams = teams;
   const destination = term.add && teams.find(t => t.topic === term.add.team.topic);
   // Close a stale form instead of silently redirecting an in-progress submission.
-  if (term.add && (!destination || !!term.add.choice !== !ui.topic)) {
+  const stale = term.add && (!destination || !!term.add.choice !== !ui.topic);
+  if (stale) {
     term.add = null;
     document.getElementById("addbody").replaceChildren();
-    if (activePopup === "addmember") setPopup(null);
   }
   document.getElementById("termaddbtn").hidden = !teams.length;
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
@@ -4679,13 +4680,15 @@ function termSync(s) {
   if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
   if (term.add) addSync(term.add, destination);
   else if (teams.length) addShow(teams[0]);
+  // Closing renders again. Finish updating the destination before that nested render.
+  if (stale && activePopup === "addmember") setPopup(null);
 }
 function render() {
   if (!snap) return;
   const s = snap;
   applySettings(s.ui);
   renderHeader(s);
-  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
+  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("machines", [s.queue, s.host, s.machine_series], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));

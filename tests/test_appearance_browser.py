@@ -1302,7 +1302,24 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       await page.click("#addbody button[type=submit]");
       assert.equal(new URL((await request).url()).pathname, "/term/beta/add");
       await page.waitForSelector("#addcard", { state: "hidden" });
-      await page.evaluate(() => termSync({ ...snap, managed: [] }));
+      // Only managed teams changed. No roster entry or message mentions this team yet.
+      await page.evaluate(() => accept({ ...snap, managed: [...snap.managed,
+        { topic: "empty", host: "east", online: true, members: [], shells: [] }] }));
+      await button.click();
+      await page.evaluate(() => accept({ ...snap, managed: snap.managed.filter(t => t.topic !== "beta") }));
+      assert.ok(await page.isHidden("#addcard"));
+      if (width === 390) await page.click("#filterbtn");
+      assert.deepEqual(await page.locator("#teamselect option").allTextContents(), ["all teams", "alpha", "beta", "empty"]);
+      await page.selectOption("#teamselect", "empty");
+      if (width === 390) await page.click("#filterclose");
+      assert.equal(await page.textContent("#rcount"), "0");
+      assert.equal(await page.textContent("#termhost"), "on east");
+      assert.ok(await button.isVisible() && await page.isVisible("#roster .tshellbtn"));
+      if (shots) await page.screenshot({ path: path.join(shots, `empty-team-${width}.png`) });
+      await button.click();
+      assert.match(await page.textContent("#addhost"), /east/);
+      await page.evaluate(() => accept({ ...snap, managed: [] }));
+      assert.ok(await page.isHidden("#addcard"));
       assert.ok(await button.isHidden());
       await page.close();
     }
