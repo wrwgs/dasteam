@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import shlex
 import sqlite3
 import tempfile
@@ -248,6 +249,73 @@ class TestRemoteJoinRule(SSHMemberCase):
                 self.assertIsNone(self.refusal("Remote", token=current))
                 argv = self.mg.tmux.respawn.call_args.args[2]
                 self.assertIn(f"DASTEAM_MANAGED_START={current}", shlex.split(argv[-1]))
+
+
+def thread_env(argv: list[str]) -> dict[str, str]:
+    """What Codex sets in the tool commands of the thread `argv` starts (its per-thread
+    `shell_environment_policy.set`): all a tool command in the shared server has of the member."""
+    prefix = "shell_environment_policy.set."
+    return {value[len(prefix):].split("=", 1)[0]: json.loads(value.split("=", 1)[1])
+            for flag, value in zip(argv, argv[1:]) if flag == "-c" and value.startswith(prefix)}
+
+
+class TestCodexThreadJoin(SSHMemberCase):
+    """A Codex member's `msg join` runs in the host's shared server, which has none of the member's
+    environment: it joins by what `managed run` gives its thread, and a thread started any other way
+    is refused."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.add_managed_member(topic="alpha", name="Local", cli="codex", role="developer", cwd="/w",
+                                      start_token="local-start")
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="codex", role="developer", cwd="/w",
+                                      host="box", start_token="current-start")
+
+    def run_member(self, name: str, env: dict[str, str]) -> dict[str, str]:
+        """The tool environment of the thread `dasteam managed run NAME` starts, run in the environment
+        its pane gives it."""
+        mg = Managed(self.store, self.config, tmux=mock.Mock(), host="box", env=env)
+        with mock.patch("dasteam.managed.team.os.chdir"), \
+                mock.patch("dasteam.managed.team.os.execvpe") as execvpe, redirect_stdout(io.StringIO()):
+            mg.run("alpha", name, fresh=True)
+        return thread_env(execvpe.call_args.args[1])
+
+    def test_run_on_host_thread_carries_the_current_start_token_and_joins(self) -> None:
+        # The SSH line sets DASTEAM_MANAGED and this start's token inline (`run_argv`).
+        tool = self.run_member("Remote", {"DASTEAM_MANAGED": "alpha/Remote", "DASTEAM_MANAGED_START": "current-start"})
+        self.assertEqual(tool["DASTEAM_MANAGED"], "alpha/Remote")
+        self.assertEqual(tool["DASTEAM_MANAGED_START"], "current-start")
+        self.assertIsNone(join_refusal(self.store, "Remote", ["alpha"], tool))
+        # A thread started outside its session: by hand (nothing of the member), or by an earlier start.
+        self.assertIsNotNone(join_refusal(self.store, "Remote", ["alpha"], {}))
+        self.store.update_managed_member_start_token(topic="alpha", name="Remote", start_token="next-start")
+        self.assertIsNotNone(join_refusal(self.store, "Remote", ["alpha"], tool))
+
+    def test_a_thread_without_a_url_resolves_the_store_as_its_client_does(self) -> None:
+        # The client's environment has no DASTEAM_URL (`run` removes it); the server's may have one.
+        self.config.url = None
+        tool = self.run_member("Local", {"DASTEAM_URL": "http://server:1", "TMUX": "/tmp/t/dasteam,123,4"})
+        self.assertEqual(tool["DASTEAM_URL"], "")
+        base = Path(self.tmp.name)
+        clean = {"XDG_CONFIG_HOME": str(base / "xdg"), "DASTEAM_HOME": str(base)}
+        with mock.patch.dict("os.environ", clean, clear=False):
+            os.environ.pop("DASTEAM_URL", None)
+            unset = load_config(allow_unsafe_fs=True).url
+            with mock.patch.dict("os.environ", {"DASTEAM_URL": tool["DASTEAM_URL"]}):
+                self.assertEqual(load_config(allow_unsafe_fs=True).url, unset)
+            with mock.patch.dict("os.environ", {"DASTEAM_URL": "http://server:1"}):
+                self.assertNotEqual(load_config(allow_unsafe_fs=True).url, unset)  # what it would reach without
+
+    def test_local_thread_carries_its_session_not_the_token_and_joins(self) -> None:
+        tool = self.run_member("Local", {"DASTEAM_MANAGED_START": "local-start", "TMUX": "/tmp/t/dasteam,123,4"})
+        self.assertEqual(tool["DASTEAM_MANAGED"], "alpha/Local")
+        self.assertEqual(tool["TMUX"], "/tmp/t/dasteam,123,4")
+        self.assertNotIn("DASTEAM_MANAGED_START", tool)  # its join checks the socket, not the token
+        self.assertEqual(tool["DASTEAM_URL"], "")  # no URL here: not the server's
+        self.assertIsNone(join_refusal(self.store, "Local", ["alpha"], tool))
+        # A thread started outside its session: by hand, or in another tmux server.
+        self.assertIsNotNone(join_refusal(self.store, "Local", ["alpha"], {}))
+        self.assertIsNotNone(join_refusal(self.store, "Local", ["alpha"], {**tool, "TMUX": "/tmp/t/default,123,4"}))
 
 
 class TestBridgeAndDashboard(SSHMemberCase):

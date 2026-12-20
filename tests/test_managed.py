@@ -357,7 +357,8 @@ class TestManagedTmux(unittest.TestCase):
             if flag == "-c" and value.startswith(prefix):
                 name, toml = value[len(prefix):].split("=", 1)
                 tool[name] = json.loads(toml)
-        self.assertEqual(tool, {k: client[k] for k in MEMBER_ENV if k in client and k != MANAGED_START_ENV})
+        self.assertEqual(tool, {"DASTEAM_URL": "",  # none in the client: empty, which is unset
+                                **{k: client[k] for k in MEMBER_ENV if k in client and k != MANAGED_START_ENV}})
         self.assertEqual(tool[MANAGED_ENV], "alpha/Ares")
         self.assertEqual(tool["TMUX"], client["TMUX"])
         self.assertIsNone(join_refusal(self.h.store, "Ares", ["alpha"], tool))

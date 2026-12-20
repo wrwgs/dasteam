@@ -876,6 +876,9 @@ class Managed:
         # token only for a member with an execution host, the one `join_refusal` checks it for: an
         # option is on the CLI's command line, which every user of the host can read.
         tool_env = {k: env[k] for k in MEMBER_ENV if k in env and (k != MANAGED_START_ENV or m.get("host"))}
+        # Without a URL here the server's own DASTEAM_URL would reach them: an empty one is unset to
+        # `load_config`, so they resolve the store as the CLI's own processes do.
+        tool_env.setdefault("DASTEAM_URL", "")
         argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [], proxy=m.get("proxy"),
                               tool_env=tool_env)
         how = f"resuming {resume}" if resume else "reset" if reset else "fresh"
