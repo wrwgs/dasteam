@@ -140,7 +140,7 @@ class ShardModel(nn.Module):
 
     def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
         """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
-        running beside it (its neighbours started at or before it) as neighbours: what the shadow
+        running beside it (its neighbours started at or before it) as neighbours: what the outcome log
         asks of a shard it starts, and the first row of `run_loss`."""
         if not recs:
             return torch.zeros(0, self.dims.outputs)

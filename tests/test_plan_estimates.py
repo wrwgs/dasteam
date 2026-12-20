@@ -1,6 +1,6 @@
 """The scheduler's estimates through the dispatcher's real ticks (`Dispatcher.tick()`): a running
 shard keeps the estimate made at its start, which its `start` event records (`est`) and a
-restarted dispatcher reads back with the shadow's predictions; under `default` the scheduling
+restarted dispatcher reads back with the predictions for the outcome log; under `default` the scheduling
 is what it was (the control)."""
 
 from __future__ import annotations
@@ -172,8 +172,8 @@ class Harness:
     def events(self) -> list[dict]:
         return [json.loads(x) for x in self.disp.events.path.read_text().splitlines()]
 
-    def shadow_lines(self) -> list[dict]:
-        p = self.cfg.logs_dir / f"queue-{QUEUE}-shadow.jsonl"
+    def outcome_lines(self) -> list[dict]:
+        p = self.cfg.logs_dir / f"queue-{QUEUE}-outcomes.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
     def close(self) -> None:
@@ -249,13 +249,13 @@ class TestDefaultUnchanged(unittest.TestCase):
 
 
 # ------------------------------------------------------------------
-# Test 5: a restart keeps the running shards' estimates and their shadow lines
+# Test 5: a restart keeps the running shards' estimates and their outcome lines
 # ------------------------------------------------------------------
 
 class TestRestart(unittest.TestCase):
     def test_5_a_restarted_dispatcher_plans_with_the_start_estimates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            h = Harness(Path(td), QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, predictor_shadow=True),
+            h = Harness(Path(td), QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                         weights=True)
             h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, X_RECEIPT) if sid == "X0" else (10**6, None))
             try:
@@ -271,7 +271,7 @@ class TestRestart(unittest.TestCase):
                 est = start["est"]
                 self.assertEqual((est["src"], est["raw"], est["expected_s"], est["cores"], est["mean"]),
                                  ("default", None, 60.0, 2.0, None))
-                self.assertEqual(sorted(start["shadow"]), ["default", "model", "raw", "steps"])
+                self.assertEqual(sorted(start["predicted"]), ["default", "model", "raw", "steps"])
                 # The history of X now says 100 s, 4 cores, a mean of 2 GiB (one run: no mean yet
                 # under 3 runs); X1 keeps what it started with.
                 x1 = h.plans[-1]["running"]["X1"]
@@ -285,16 +285,16 @@ class TestRestart(unittest.TestCase):
                 x1 = h.plans[-1]["running"]["X1"]
                 self.assertEqual((x1.expected_s, x1.counted_cores, x1.typical_gib, x1.bound_gib, x1.mean_gib),
                                  (60.0, 2.0, est["typical"], est["bound"], None))
-                # X1 ends after the restart: its shadow line is written with the start's predictions.
+                # X1 ends after the restart: its outcome line is written with the start's predictions.
                 w1 = h.workers["w1"]
                 tok = next(iter(w1.units))
                 w1.units[tok].update(left=1, receipt=X_RECEIPT)
                 for _ in range(2):
                     h.tick()
                 self.assertEqual(h.store.get_job("j-x")["state"], "done")
-                lines = {x["shard"]: x for x in h.shadow_lines()}
+                lines = {x["shard"]: x for x in h.outcome_lines()}
                 self.assertEqual(sorted(lines), ["X0", "X1"])
-                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default")}, start["shadow"])
+                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default")}, start["predicted"])
                 self.assertEqual((lines["X1"]["attempt"], lines["X1"]["machine"], lines["X1"]["state"]), (1, "w1", "done"))
             finally:
                 h.close()
@@ -343,19 +343,19 @@ def cmd(*words: str) -> list[str]:
 
 
 def calibrate(h: Harness, runs: int = 50) -> None:
-    """A shadow log whose last `runs` scored runs give the calibrator margins of 0 (outcome = the
+    """An outcome log whose last `runs` scored runs give the calibrator margins of 0 (outcome = the
     raw high estimate): the model's high estimates are its raw ones."""
-    p = h.cfg.logs_dir / f"queue-{QUEUE}-shadow.jsonl"
+    p = h.cfg.logs_dir / f"queue-{QUEUE}-outcomes.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     t = time.time() - 60.0
     p.write_text("".join(json.dumps({"t": t, "state": "done", "raw": [1.0] * 8, "actual": [1.0] * 4}) + "\n"
                          for _ in range(runs)))
 
 
-def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float]], *, shadow: bool = False,
+def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float]], *,
                   runs: int = 50, age_s: float = 0.0, **cfg: Any) -> Harness:
     h = Harness(root, QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, predictor=predictor,
-                                  predictor_shadow=shadow, **cfg), write=marker_weights(markers, age_s=age_s))
+                                  **cfg), write=marker_weights(markers, age_s=age_s))
     calibrate(h, runs)
     return h
 
@@ -500,7 +500,7 @@ class TestDeclaredMemory(unittest.TestCase):
 class TestRolls(unittest.TestCase):
     def test_4_one_roll_per_candidate_and_worker_memoized(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            h = model_harness(Path(td), "model", {BIG: {7: 30.0}}, shadow=True)
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
             try:
                 filled(h)
                 n = 3
@@ -538,9 +538,9 @@ class TestRolls(unittest.TestCase):
                     h.tick()
                     h.tick()
                 ev = start_events(h, "S")[-1]
-                line = next(x for x in h.shadow_lines() if x.get("shard") == "S")
+                line = next(x for x in h.outcome_lines() if x.get("shard") == "S")
                 self.assertEqual(line["raw"], [round(v, 4) for v in ev["est"]["raw"]])
-                self.assertEqual(ev["shadow"]["raw"], line["raw"])
+                self.assertEqual(ev["predicted"]["raw"], line["raw"])
             finally:
                 h.close()
 

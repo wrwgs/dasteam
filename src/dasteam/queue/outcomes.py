@@ -1,8 +1,8 @@
-"""Shadow predictions: the learned model beside the default predictor, deciding nothing.
+"""The outcome log: the model's and the default's predictions beside each outcome.
 
-With the queue's `predictor_shadow` on and valid weights, the dispatcher asks both predictors
-about each shard it starts, with the shards then running on its machine as its neighbours, and
-writes, when the shard ends, one line to the shadow log (`eventlog.QueueShadowLog`):
+Whenever valid weights exist, whatever predictor is in force, the dispatcher has both predictors
+predict each shard it starts, with the shards then running on its machine as its neighbours, and
+writes, when the shard ends, one line to the outcome log (`eventlog.QueueOutcomeLog`):
 
     {"t", "job", "shard", "attempt", "machine", "state", "steps",
      "actual": [memory mean, memory peak, CPU, wall s],
@@ -17,14 +17,16 @@ spec, `model_weights.input_size`, among its inputs); for the
 default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
 mean cores, also as the high value; its expected time, also as the high value; its typical peak
 and its bound). `steps` is the weights' training steps. With `predictor = model` the model's roll
-is the one the scheduler planned the start with (`Dispatcher._plan_estimator`), taken, not rolled
-again; else the shadow rolls (its neighbours then also the shards started earlier in the tick).
+is the one the scheduler planned the start with (`Estimator._plan_estimator`), taken, not rolled
+again; else it is rolled at the start (its neighbours then also the shards started earlier in the
+tick). The calibrator, `queue predictor`, the dashboard's Model card and `model_status` read the
+log; `queue train-eval` scores held-out runs the same way (`train.holdout`).
 
 Calibration (`calibration.Calibrator`, split conformal on a trailing window): `raw` is the
 model's roll, and `model` the same with each high estimate of the peak, the CPU and the remaining
 time moved by the margin of the window at the start. Only runs that ended before the start enter
 the window. The calibrator is the dispatcher's one (`PredictorSwitch.calibrator`), which the model
-predictor applies too: the shadow adds a run to it when the run's line is written, and it reads
+predictor applies too: the recorder adds a run to it when the run's line is written, and it reads
 its window back from this log at its first use.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
@@ -35,13 +37,13 @@ the window's scores, once per change of the window (runs added or aged out), els
 additions; at its end one line of about 400 bytes and one entry of three scores in the window,
 which holds the runs of the last CAL_WINDOW_S seconds (about 2,300 runs an hour at the load of
 12-13). The window is read back from the log once, at its first use after the dispatcher starts
-(at most SHADOW_ROTATE_BYTES and one previous file, its lines of the last CAL_WINDOW_S seconds
+(at most OUTCOME_ROTATE_BYTES and one previous file, its lines of the last CAL_WINDOW_S seconds
 kept).
-The predictions made at a shard's start are recorded in its `start` event (`shadow`: `steps`,
+The predictions made at a shard's start are recorded in its `start` event (`predicted`: `steps`,
 `model`, `raw`, `default`), so a restarted dispatcher reads them back (`Dispatcher._open_run_store`)
 and still writes the line of a shard that ends after the restart.
 The predictions wait in a map of at most PENDING_MAX shards (a shard that never ends with a
-receipt is dropped oldest first). The log is bounded: SHADOW_ROTATE_BYTES and one previous file.
+receipt is dropped oldest first). The log is bounded: OUTCOME_ROTATE_BYTES and one previous file.
 """
 
 from __future__ import annotations
@@ -52,9 +54,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..config import QueueConfig
 from .calibration import SCORED_STATES
-from .eventlog import QueueShadowLog
+from .eventlog import QueueOutcomeLog
 from .model_weights import input_size
 from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
 from .scheduler import History
@@ -67,11 +68,11 @@ def _r(v: float | None) -> float | None:
     return None if v is None else round(float(v), 4)
 
 
-class ShadowRecorder:
-    """The dispatcher's shadow predictions: `start` when a shard starts, `end` when it ends."""
+class OutcomeRecorder:
+    """The dispatcher's predictions for the outcome log: `predict` when a shard starts, `end` when
+    it ends."""
 
-    def __init__(self, cfg: QueueConfig, switch: PredictorSwitch, log: QueueShadowLog) -> None:
-        self.cfg = cfg
+    def __init__(self, switch: PredictorSwitch, log: QueueOutcomeLog) -> None:
         self.switch = switch
         self.calibrator = switch.calibrator  # the one the model predictor applies too
         self.log = log
@@ -82,14 +83,12 @@ class ShadowRecorder:
     def predict(self, machine: str, spec: Mapping[str, Any], tokens: Sequence[str],
                 neighbours: Sequence[Sequence[str]], history: History, now: float,
                 raw: Sequence[float] | None = None) -> dict[str, Any] | None:
-        """The shadow's predictions for a shard about to start on `machine` beside `neighbours`, as
-        its `start` event records them (`shadow`: `steps`, `model`, `raw`, `default`); None when
-        the shadow is off, without valid weights, or when the prediction fails (said once). `raw`:
-        the model's roll the scheduler planned the start with, taken instead of a second roll."""
-        if not self.cfg.predictor_shadow:
-            return None
+        """The predictions for a shard about to start on `machine` beside `neighbours`, as its
+        `start` event records them (`predicted`: `steps`, `model`, `raw`, `default`); None without
+        valid weights, or when the prediction fails (said once). `raw`: the model's roll the
+        scheduler planned the start with, taken instead of a second roll."""
         try:
-            weights = self.switch.shadow_weights(now)
+            weights = self.switch.outcome_weights(now)
             if weights is None:
                 return None
             if raw is None:
@@ -99,16 +98,16 @@ class ShadowRecorder:
             d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
             default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,
                        d.peak_hi_gib)
-        except Exception as e:  # never fail a tick over a shadow prediction
+        except Exception as e:  # never fail a tick over a logged prediction
             if str(e) != self._failed:
-                print(f"queue: shadow prediction failed: {e!r}", file=sys.stderr, flush=True)
+                print(f"queue: model prediction for the outcome log failed: {e!r}", file=sys.stderr, flush=True)
             self._failed = str(e)
             return None
         return {"steps": weights.steps, "model": [_r(v) for v in model], "raw": [_r(v) for v in raw],
                 "default": [_r(v) for v in default]}
 
     def hold(self, key: tuple[str, str], attempt: int, machine: str, pred: Mapping[str, Any]) -> None:
-        """Keep `pred` (`predict`'s, or a `start` event's `shadow` read back after a restart) for
+        """Keep `pred` (`predict`'s, or a `start` event's `predicted` read back after a restart) for
         the shard's attempt on `machine` until it ends."""
         try:
             entry = (int(attempt), str(machine), int(pred["steps"]), [_r(v) for v in pred["model"]],
@@ -129,9 +128,9 @@ class ShadowRecorder:
         if state in SCORED_STATES:  # the window takes the line's numbers, as when read back
             try:  # before the line is written: a first read-back here must not count the run twice
                 self.calibrator.add(now, raw, (_r(mem_peak_gib), _r(cores), _r(wall_s)))
-            except Exception as e:  # never fail a tick over a shadow prediction
+            except Exception as e:  # never fail a tick over the calibration
                 if str(e) != self._failed:
-                    print(f"queue: shadow calibration failed: {e!r}", file=sys.stderr, flush=True)
+                    print(f"queue: calibration failed: {e!r}", file=sys.stderr, flush=True)
                 self._failed = str(e)
         self.log.line(now, job=key[0], shard=key[1], attempt=attempt, machine=machine, state=state, steps=steps,
                       actual=[_r(mem_mean_gib), _r(mem_peak_gib), _r(cores), _r(wall_s)], model=model, raw=raw,
@@ -141,7 +140,7 @@ class ShadowRecorder:
         return len(self._pending)
 
 
-# --- the model's accuracy, scored from the shadow log ----------------------------------------
+# --- the model's accuracy, scored from the outcome log ----------------------------------------
 
 METRICS = ("peak", "cpu", "rem")  # peak memory over the run (GiB), CPU (cores), remaining time (s)
 WINDOWS = (("hour", 3600.0), ("day", 86400.0))
@@ -149,7 +148,7 @@ RECOMPUTE_S = 60.0
 
 
 def score_line(x: Mapping[str, Any]) -> tuple[float, str, tuple[float, ...], tuple[bool, ...]] | None:
-    """A shadow line's errors: (t, machine, absolute errors, coverage), errors and coverage as
+    """An outcome line's errors: (t, machine, absolute errors, coverage), errors and coverage as
     (model peak, CPU, remaining; default peak, CPU, remaining), each error that of the median
     prediction and each coverage whether the outcome stayed at or below the high one: the peak
     memory's against the run's peak, CPU's against its mean cores, remaining time's against its
@@ -234,14 +233,14 @@ def hourly(entries: Sequence[tuple[float, str, tuple[float, ...], tuple[bool, ..
     return out
 
 
-class ShadowScore:
-    """The model's accuracy from the shadow log at `path`, kept current by reading only what was
+class OutcomeScore:
+    """The model's accuracy from the outcome log at `path`, kept current by reading only what was
     appended since the last call (following a rotation into the previous file): the scored runs
     of the last `keep_s` seconds are held (a tuple of 14 numbers each), and `summary`
     recomputes the windows, the hourly coverage (`hourly`) and the time the current weights'
     first scored run was logged (`live_since`) at most every RECOMPUTE_S seconds (one pass over
     the held runs, sorting each window's errors). The first call reads the log whole (at most
-    SHADOW_ROTATE_BYTES and one previous file)."""
+    OUTCOME_ROTATE_BYTES and one previous file)."""
 
     def __init__(self, path: Path, keep_s: float = WINDOWS[-1][1]) -> None:
         self.path = Path(path)

@@ -48,10 +48,10 @@ from .manifest import (
     validate_manifest,
 )
 from .calibration import Calibrator
-from .eventlog import QueueEventLog, shadow_log_path
+from .eventlog import QueueEventLog, outcome_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
-from .shadow import ShadowScore, accuracy_lines
+from .outcomes import OutcomeScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
@@ -1706,7 +1706,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`predictor`."""
     now = now_ts()
     switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
-                             Calibrator(source=shadow_log_path(config.logs_dir, queue_name)))
+                             Calibrator(source=outcome_log_path(config.logs_dir, queue_name)))
     try:
         status = switch.status(now)
         info = switch.info(now)
@@ -1716,7 +1716,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     finally:
         switch.close()
     training = read_status(status_path(config.home, queue_name))
-    score = ShadowScore(shadow_log_path(config.logs_dir, queue_name))
+    score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name))
     accuracy = score.summary(now, born=(training or {}).get("born"))
     status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
     mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
@@ -1727,11 +1727,11 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                           "training": training, "panel": status_panel, "running": rows}, indent=2))
     else:
         print(f"queue {queue_name}: predictor {status}")
-        if any(accuracy.values()) or qcfg.predictor_shadow or training:
+        if any(accuracy.values()) or "steps" in info or training:
             for line in text_lines(status_panel, window=args.window, machines=args.machines):
                 print(f"  {line}")
         if args.details and any(accuracy.values()):
-            print(f"  details: model ({mode}; {weights}) against the default, from the shadow log: "
+            print(f"  details: model ({mode}; {weights}) against the default, from the outcome log: "
                   f"model|default median absolute error, share at or below the high prediction")
             for line in accuracy_lines(accuracy):
                 print(f"    {line}")

@@ -95,7 +95,7 @@ class TestTrainEval(unittest.TestCase):
 
     def test_the_high_estimates_are_calibrated_on_the_scored_runs_that_ended_before_the_start(self) -> None:
         # 40 runs of 10 s train; 40 scored, one every 5 s, each 12 s long: a run's window holds the
-        # scored runs that ended by its start (two fewer than started), as the shadow's would
+        # scored runs that ended by its start (two fewer than started), as the outcome log's would
         rng = random.Random(9)
         runs = [_run(A, 100.0 * i, 10.0, 1.0) for i in range(40)]
         runs += [_run(A, 5000.0 + 5.0 * i, 12.0, 1.0 + rng.random()) for i in range(40)]

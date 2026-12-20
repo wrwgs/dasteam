@@ -6,11 +6,11 @@ margin, in `log1p` units: the margin that would have made the high estimate cove
 `ceil((n + 1) * 0.9)`-th smallest of the scores `log1p(outcome) - log1p(raw high)` of those n
 runs; negative when the raw high estimate covered more), with none before `CAL_MIN_RUNS` runs.
 A run is scored by the raw (uncalibrated) roll at its start (`ModelWeights.roll`) against its
-outcome, as the shadow log records both (`shadow.py`).
+outcome, as the outcome log records both (`outcomes.py`).
 
-One `Calibrator` per dispatcher, held by its `PredictorSwitch`: the shadow adds each scored run
-when its line is written, and both the shadow and the model predictor (`ModelPredictor`) apply
-its margins at the tick's time, so the two calibrate by the same window. Given the shadow log
+One `Calibrator` per dispatcher, held by its `PredictorSwitch`: the outcome log adds each scored run
+when its line is written, and both the log and the model predictor (`ModelPredictor`) apply
+its margins at the tick's time, so the two calibrate by the same window. Given the outcome log
 as its `source`, it reads the window back from the log once, at its first use (a dispatcher's
 restart, `queue predictor`); `queue train-eval` fills one in its replay of the history.
 
@@ -55,7 +55,7 @@ class Calibrator:
     `log1p(outcome) - log1p(raw high)` per calibrated output, and the margin per output that
     makes `level` of them covered. `add` takes a run when its end has passed; `margins(now)`
     counts only the runs that ended at or before `now` and after `now - window_s`. With a
-    `source` (the shadow log), the first `add` or `margins` reads the window back from it."""
+    `source` (the outcome log), the first `add` or `margins` reads the window back from it."""
 
     def __init__(self, window_s: float = CAL_WINDOW_S, min_runs: int = CAL_MIN_RUNS, level: float = CAL_LEVEL,
                  source: Path | None = None) -> None:
@@ -115,7 +115,7 @@ class Calibrator:
 
 
 def window_from_lines(cal: Calibrator, lines: Iterable[Mapping[str, Any]], now: float) -> None:
-    """Fill `cal` from shadow lines (in log order): each scored run of the window before `now`
+    """Fill `cal` from outcome lines (in log order): each scored run of the window before `now`
     with its raw prediction (`raw`; in a line written before calibration, `model`, which was
     the raw one) and its outcome."""
     for x in lines:
@@ -132,7 +132,7 @@ def window_from_lines(cal: Calibrator, lines: Iterable[Mapping[str, Any]], now: 
 
 
 def read_lines(path: Path) -> Iterable[dict[str, Any]]:
-    """The lines of the shadow log, the previous file first, skipping what does not parse."""
+    """The lines of the outcome log, the previous file first, skipping what does not parse."""
     for p in (path.with_name(path.name + ".1"), path):
         try:
             with p.open("rb") as f:

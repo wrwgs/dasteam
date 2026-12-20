@@ -362,9 +362,9 @@ class TestModelPredictorSwitch(unittest.TestCase):
         os.replace(old, self.path)
         for t in range(3):
             self.assertIsInstance(self.sw.predictor(self.hist, NOW + t), DefaultPredictor)
-            self.assertIsNone(self.sw.shadow_weights(NOW + t))
+            self.assertIsNone(self.sw.outcome_weights(NOW + t))
         self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))",
-                                       "queue qm: shadow predictions not logged (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))"])
+                                       "queue qm: model predictions not logged (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))"])
         write_weights(self.path, TINY, _params(TINY, 8), written_at=NOW, steps=4)  # the retrain
         self.assertIsInstance(self.sw.predictor(self.hist, NOW + 4), ModelPredictor)
 

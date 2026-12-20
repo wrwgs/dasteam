@@ -2,7 +2,7 @@
 `queue predictor`, and `dasteam top` show the same panel, built here once from plain data.
 
 Inputs: the predictor's info (`PredictorSwitch.info`, from the dispatcher's last tick), the
-shadow log's scores (`shadow.ShadowScore`: per window and machine, and by hour), and the
+outcome log's scores (`outcomes.OutcomeScore`: per window and machine, and by hour), and the
 trainer's status file (`train_status`). Nothing here reads a file.
 
 The words: the high estimate "holds" for a run when its real value stayed at or below it; the
@@ -122,7 +122,7 @@ def _cell(metric: str, c: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def table(group: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The rows of one window's group (`shadow.summarize`): per metric its label, the model's and
+    """The rows of one window's group (`outcomes.summarize`): per metric its label, the model's and
     the default's typical error and share with its verdict, and the plain reading."""
     return [{"key": k, "label": label, "model": _cell(k, group["model"][k]), "default": _cell(k, group["default"][k]),
              "reading": reading(k, group["model"][k], group["default"][k])} for k, label in ROWS]
@@ -130,13 +130,14 @@ def table(group: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def state(info: Mapping[str, Any] | None) -> str:
     """`active` while the model decides, `not-ready` while it is set to but has no usable weights,
-    `shadowing` while it only predicts beside the default, `off` otherwise."""
+    `shadowing` while it only predicts beside the default (valid weights, `predictor` default; its
+    predictions go to the outcome log), `off` otherwise."""
     info = info or {}
     if info.get("predictor") == "model":
         return "active"
     if info.get("setting") == "model":
         return "not-ready"
-    return "shadowing" if info.get("shadow") else "off"
+    return "shadowing" if "steps" in info else "off"
 
 
 def _excluded_text(exclude: Mapping[str, float | None], tz: str | None) -> str:

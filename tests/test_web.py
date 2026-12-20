@@ -370,7 +370,7 @@ assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 shards on prest
         status = {"runs": 52426, "by_machine": {"allegro": 29745, "moderato": 22681}, "exclude": {"moderato": 1797152602.0},
                   "first_start": 1797169206.978, "last_step_at": now - 8, "born": now - 7200, "steps": 5433,
                   "loss_hourly": [[now - 7200 - now % 3600, 0.5, 5], [now - now % 3600, 0.3, 3]]}
-        p = panel({"setting": "default", "shadow": True, "predictor": "default", "steps": 5433, "written_at": now - 8},
+        p = panel({"setting": "default", "predictor": "default", "steps": 5433, "written_at": now - 8},
                   summary, hourly, status, None, now, "America/Los_Angeles")
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""

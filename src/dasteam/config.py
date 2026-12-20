@@ -196,9 +196,8 @@ class QueueConfig:
     # decides: the model knows every tagged shard by its workload tokens either way.
     workload_identity: bool = False
     workload_identity_profiles: list[str] = field(default_factory=list)
-    # Shadow logging: with valid weights, the dispatcher also asks the model about each shard it
-    # starts and logs the prediction next to the default's and the outcome when the shard ends
-    # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
+    # Not read: with valid weights the dispatcher always logs the model's prediction beside the
+    # default's and the outcome (`<logs>/queue-<name>-outcomes.jsonl`, `queue/outcomes.py`).
     predictor_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
     # worker's name, or `[machine] name` for the dispatcher's host): `{ <machine> = "all" }`

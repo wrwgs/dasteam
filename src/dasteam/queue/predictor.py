@@ -4,7 +4,7 @@ A queue's `predictor` setting picks the implementation: `default` answers from t
 history exactly as the scheduler estimates today (`History`), `model` from the learned model's
 weights file (`model_weights`), with the default applying while there are no valid weights;
 the model's high estimates calibrated by the margins of the queue's one `Calibrator`
-(`calibration.py`), the same the shadow applies, except the high peak: with either predictor the
+(`calibration.py`), the same the outcome log applies, except the high peak: with either predictor the
 reservation of a shard's peak is its command's spread on its typical peak
 (`History.mem_reservation_gib`, `mem_spread.py`), the calibrated high peak only while the history has
 no spread. `plan()` plans with the predictor's `plan_estimate` (`PlanEstimate`),
@@ -122,7 +122,7 @@ class ModelPredictor:
     for it from `history` (`default_estimate`) and the size of its named inputs its spec carries
     from its submit (`inputs_size`; `model_weights.input_size`); its high estimates of the peak, the CPU and the
     remaining time moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
-    margins the shadow applies at that time (none before the calibrator has enough runs).
+    margins the outcome log applies at that time (none before the calibrator has enough runs).
 
     Work beyond the forward pass, per call: the margins (cached by the calibrator, recomputed
     only when its window changed), then per shard three `log1p` and three `expm1`."""
@@ -182,8 +182,8 @@ class PredictorSwitch:
     checksum, unknown format version, trained per machine for a machine-generic queue or the
     other way round) the default applies, and each change of that reason is logged (`log`) once.
     `calibrator` is the queue's one calibrator (`calibration.py`): the model predictor applies its
-    margins and the shadow (`shadow.ShadowRecorder`) both applies them and adds the runs it scores;
-    given the shadow log as its source it reads its window back from it at its first use."""
+    margins and the outcome log (`outcomes.OutcomeRecorder`) both applies them and adds the runs it scores;
+    given the outcome log as its source it reads its window back from it at its first use."""
 
     cfg: QueueConfig
     weights_path: Path
@@ -193,7 +193,7 @@ class PredictorSwitch:
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
     _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
-    _shadow_reason: str | None = field(default="", init=False)
+    _outcome_reason: str | None = field(default="", init=False)
     _plan_reason: str | None = field(default=None, init=False)  # why a valid model does not plan (uncalibrated)
 
     def predictor(self, history: History, now: float) -> Predictor:
@@ -231,23 +231,22 @@ class PredictorSwitch:
         """The version of the weights file in use (inode, mtime, size), None without one."""
         return self._stamp
 
-    def shadow_weights(self, now: float) -> ModelWeights | None:
-        """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;
+    def outcome_weights(self, now: float) -> ModelWeights | None:
+        """The valid weights for the predictions of the outcome log (`outcomes.py`), whatever predictor is in force;
         None without them, each change of the reason logged once."""
         weights, reason = self._current(now)
         why = None if weights is not None else reason
-        if why != self._shadow_reason:
-            self._shadow_reason = why
-            self.log(f"queue {self.cfg.name}: shadow predictions " + ("logged" if why is None else f"not logged ({why})"))
+        if why != self._outcome_reason:
+            self._outcome_reason = why
+            self.log(f"queue {self.cfg.name}: model predictions " + ("logged" if why is None else f"not logged ({why})"))
         return weights
 
     def info(self, now: float) -> dict[str, Any]:
         """The predictor in force and its weights, as plain data (the dispatcher's last tick):
         `predictor` (`default`, or `model` when valid weights apply), `setting`, `per_machine`,
-        `shadow`, and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`."""
+        and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`."""
         weights, reason = self._current(now)
         out: dict[str, Any] = {"setting": self.cfg.predictor, "per_machine": self.cfg.predictor_per_machine,
-                               "shadow": self.cfg.predictor_shadow,
                                "predictor": "model" if self.cfg.predictor == "model" and weights is not None else "default"}
         if weights is None:
             out["reason"] = reason

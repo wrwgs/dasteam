@@ -1,13 +1,13 @@
 """The estimates the dispatcher plans and starts shards with (`Estimator`).
 
 Two predictors, the default and the learned model, the model behind its `PredictorSwitch` and
-beside its `ShadowRecorder`, and the neighbour tracker its rolls read. One model decides for
+beside its `OutcomeRecorder`, and the neighbour tracker its rolls read. One model decides for
 every shard, tagged or not: memory, CPU and remaining time, each shard known by its model
 tokens (`workload_model.shard_tokens`). The default's estimate the model takes as input and the
 `start` event records is the default's own, on the shard's memory key (`History.memory_key`),
 computed once (`default_event`). The dispatcher's tick asks four things of it: `prepare` (this
 tick's estimator), `estimate` (a shard on a worker, for `plan()`), `on_start` (the `start`
-event's estimate fields and shadow predictions) and `on_end` (score an outcome).
+event's estimate fields and the predictions logged with the outcome) and `on_end` (log it).
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from . import workload_model
 from .calibration import Calibrator
-from .eventlog import QueueShadowLog
+from .eventlog import QueueOutcomeLog
 from .manifest import normalize_cmd_tokens
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .rundata import NeighbourTracker
 from .scheduler import CandidateShard, History, PlanEstimate, default_plan_estimate
-from .shadow import ShadowRecorder
+from .outcomes import OutcomeRecorder
 
 
 def model_tokens(spec: dict[str, Any]) -> list[str]:
@@ -41,13 +41,14 @@ class Estimator:
         # The runs on each machine, from the event log as it is written, for the neighbours of
         # each run record and roll.
         self.neighbours = NeighbourTracker(config.machine.name)
-        # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
-        # One calibrator for both: the shadow adds the runs it scores, both apply its margins.
-        shadow_log = QueueShadowLog(config.logs_dir, queue_name)
+        # The model's and the default's predictions, logged with each outcome (`outcomes.py`).
+        # One calibrator for the plan and the log: the log adds the runs it scores, both apply
+        # its margins.
+        outcome_log = QueueOutcomeLog(config.logs_dir, queue_name)
         self.switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name),
                                       lambda line: print(line, file=sys.stderr, flush=True),
-                                      Calibrator(source=shadow_log.path))
-        self.shadow = ShadowRecorder(qcfg, self.switch, shadow_log)
+                                      Calibrator(source=outcome_log.path))
+        self.outcomes = OutcomeRecorder(self.switch, outcome_log)
         # The plan's estimates of waiting shards by (weights version, job, shard, attempt, machine or
         # the default's source, history version): kept from tick to tick while the shard waits in
         # that attempt (`_plan_estimator`); the model's with its raw roll and the margins applied.
@@ -77,22 +78,22 @@ class Estimator:
 
     def on_start(self, history: History, cand: CandidateShard, key: tuple[str, str],
                  now: float) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        """The shadow's predictions for a start and the `start` event's default fields. The shadow
-        predicts before the start event, which records its predictions; the model's roll the
-        shard was planned with is its own (no second roll)."""
+        """The predictions for a start, logged with its outcome, and the `start` event's default
+        fields. They are made before the start event, which records them; the model's roll the
+        shard was planned with is taken (no second roll)."""
         machine = str(cand.worker)
         raw = cand.est.raw if cand.est is not None else None
-        shadow = self.shadow.predict(machine, cand.spec, model_tokens(cand.spec),
-                                     self.neighbours.running(machine, key), history, now, raw=raw)
-        return shadow, self.default_event(history, cand.spec)
+        predicted = self.outcomes.predict(machine, cand.spec, model_tokens(cand.spec),
+                                          self.neighbours.running(machine, key), history, now, raw=raw)
+        return predicted, self.default_event(history, cand.spec)
 
-    def started(self, key: tuple[str, str], attempt: int, machine: str, shadow: dict[str, Any] | None) -> None:
-        """Hold the predictions of a start the dispatcher made, to score at its end (`on_end`)."""
-        if shadow is not None:
-            self.shadow.hold(key, attempt, machine, shadow)
+    def started(self, key: tuple[str, str], attempt: int, machine: str, predicted: dict[str, Any] | None) -> None:
+        """Hold the predictions of a start the dispatcher made, to log with its outcome (`on_end`)."""
+        if predicted is not None:
+            self.outcomes.hold(key, attempt, machine, predicted)
 
     def on_end(self, key: tuple[str, str], attempt: int, **result: Any) -> None:
-        self.shadow.end(key, attempt, **result)
+        self.outcomes.end(key, attempt, **result)
 
     def close(self) -> None:
         """Close the weights file."""

@@ -536,15 +536,15 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_remote_worker_delivery(self) -> None:
         self._run_workload_worker(restart_dispatcher=False)
 
-    def test_restart_and_optional_shadow_failure(self) -> None:
+    def test_restart_and_failing_outcome_prediction(self) -> None:
         failures = []
 
-        def fail_shadow(switch, *args, **kwargs):
+        def fail_prediction(switch, *args, **kwargs):
             failures.append(True)
-            raise RuntimeError("injected optional shadow failure")
+            raise RuntimeError("injected failure of the logged prediction")
 
-        # a shadow prediction that fails gives no prediction: the shards start and run
-        with mock.patch.object(PredictorSwitch, "shadow_weights", fail_shadow):
+        # a logged prediction that fails gives none: the shards start and run
+        with mock.patch.object(PredictorSwitch, "outcome_weights", fail_prediction):
             self._run_workload_worker()
         self.assertTrue(failures)
 
@@ -563,7 +563,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
                 workload_identity=True,
-                predictor_shadow=True,
             )
             home1.mkdir(parents=True, exist_ok=True)
             store1 = LocalStore(cfg1)
