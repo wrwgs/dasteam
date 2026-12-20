@@ -444,7 +444,8 @@ class Managed:
             raise UsageError(f"{host} does not answer: no complete reply within {SSH_DIRS_TIMEOUT_S:g} s "
                              f"(or more than {SSH_DIRS_MAX_BYTES >> 10} KiB)")
         if rc == 1:
-            raise NotFound(f"{path or '~'}: no such directory on {host}")
+            said = reason.removeprefix("dasteam managed:").strip()  # why the host refused: missing, permission, a symlink
+            raise NotFound(f"{path or '~'} on {host}: {said}" if said else f"{path or '~'}: no such directory on {host}")
         if rc in (2, 64):
             raise UsageError(f"{host} runs older dasteam code: it has no `managed dirs` (update it there)")
         if rc == 127:
@@ -507,8 +508,8 @@ class Managed:
                 raise UsageError(f"--cwd {cwd}: give an absolute directory (a path on {host})")
             try:
                 self.remote_dirs(team["topic"], host, cwd)
-            except NotFound:
-                raise UsageError(f"--cwd {cwd}: no such directory on {host}") from None
+            except NotFound as e:
+                raise UsageError(f"--cwd {e}") from None
         self._need_server(start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
@@ -639,7 +640,7 @@ class Managed:
             self._attach(team, member, running, wait_s=wait_s, say=say)
             return
         note = f"{name}: waiting for the running CLI (pid {running['cli_pid']}) to be between turns, to move it here"
-        self.tmux.new_session(name, member["cwd"], [sys.executable, "-c", f"print({note!r})"])
+        self.tmux.new_session(name, self._pane_cwd(member), [sys.executable, "-c", f"print({note!r})"])
         say(note)
         deadline = time.monotonic() + wait_s
         while True:
@@ -682,7 +683,7 @@ class Managed:
                              f"terminal) and `dasteam managed add` it again")
         thread = str(running.get("thread_id") or "")
         note = f"{name}: waiting for its thread {thread} to be idle, to attach it here (no process is ended)"
-        self.tmux.new_session(name, member["cwd"], [sys.executable, "-c", f"print({note!r})"])
+        self.tmux.new_session(name, self._pane_cwd(member), [sys.executable, "-c", f"print({note!r})"])
         say(note)
         deadline = time.monotonic() + wait_s
         while True:

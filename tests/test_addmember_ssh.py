@@ -458,9 +458,21 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
 
     def test_refused_when_the_host_says_there_is_no_such_directory(self) -> None:
         with self.assertRaisesRegex(UsageError, f"--cwd {self.ABSENT}: no such directory on box"):
-            self.add(mock.Mock(return_value=(1, b"", "dasteam managed: gone")))
+            self.add(mock.Mock(return_value=(1, b"", "")))
         self.assertIsNone(self.store.managed_member(topic="alpha", name="Hermes"))
         self.mg.tmux.new_session.assert_not_called()
+
+    def test_the_hosts_own_reason_reaches_add_and_the_bridge(self) -> None:
+        line = f"dasteam managed: {self.ABSENT} is not a directory without symbolic links"
+        with self.assertRaises(UsageError) as caught:
+            self.add(mock.Mock(return_value=(1, b"", line)))
+        self.assertEqual(str(caught.exception), f"--cwd {self.ABSENT} on box: {line[len('dasteam managed: '):]}")
+        self.assertNotIn("no such directory", str(caught.exception))
+        bridge = Bridge.__new__(Bridge)
+        bridge.mg = self.mg
+        with mock.patch.object(Managed, "run_bounded", mock.Mock(return_value=(1, b"", line))):
+            with self.assertRaisesRegex(NotFound, f"^{self.ABSENT} on box: {self.ABSENT} is not a directory without symbolic"):
+                bridge.directories(self.ABSENT, "box")
 
     def test_refused_with_one_line_when_the_host_does_not_answer(self) -> None:
         cases = [((255, b"", "ssh: connect to host box port 22: Connection timed out"), "box does not answer: ssh: connect"),
@@ -513,6 +525,16 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
         self.mg.restore()
         started = {c.args[0]: c.args[1] for c in tmux.new_session.call_args_list}
         self.assertEqual(started, {"Remote": home, "Local": self.tmp.name})
+        # The waiting session of a move or attach also starts in the home directory (none of it is the host's path).
+        remote = self.store.managed_member(topic="alpha", name="Remote")
+        for step, running in ((self.mg._move, {"cli_pid": 99999999, "thread_id": ""}),
+                              (self.mg._attach, {"cli_pid": 0, "thread_id": "t1"})):
+            tmux.reset_mock()
+            try:
+                step(self.mg.team(), remote, running, wait_s=0, say=lambda text: None)
+            except Exception:  # nothing runs: only where the waiting session started matters
+                pass
+            self.assertEqual(tmux.new_session.call_args.args[:2], ("Remote", home), step.__name__)
         tmux.session_name.side_effect = None
         tmux.session_name.return_value = "Remote"
         tmux.reset_mock()
@@ -562,7 +584,7 @@ class TestListingOnTheExecutionHost(SSHMemberCase):
 
     def test_missing_directory_is_not_found_and_failures_are_one_line(self) -> None:
         with self.assertRaisesRegex(NotFound, "/gone: no such directory on box"):
-            self.dirs((1, b"", "x"), path="/gone")
+            self.dirs((1, b"", ""), path="/gone")
         with self.assertRaisesRegex(UsageError, "^box does not answer: Permission denied"):
             self.dirs((255, b"", "Permission denied (publickey)."))
         with self.assertRaisesRegex(UsageError, "older dasteam code"):
