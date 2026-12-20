@@ -941,7 +941,7 @@ const snapshot = {
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 2048, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
-           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
+           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0, cpu_meas: 1, cpu_budget: 4 },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
                        draining: true, commit: "f9abcd123456", checkouts: { ready: 1, checkouts: 3, limit: 8 },
                        backpressure: "cpu_throttled", backpressure_words: "CPU throttled", backpressure_glyph: "◔",
@@ -979,7 +979,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
     check(await page.locator("#machinebody tr.mrow").count() === 2, "two distinct machines share only their publication");
     check(await page.locator("#machinebody table.mtable thead th").count() === 7
-          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUMemavailFreediskCodeRunning",
+          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUFreememFreediskCodeRunning",
           "one header row names the columns once");
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
@@ -987,7 +987,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
     const summary = await page.locator("#machinebody").textContent();
-    for (const part of ["25%", "24G", "40G", "f9abcd1", "100g", "50g"])
+    for (const part of ["1/4c", "24G", "3/4c", "40G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);
     check(!/online|offline|CPU|used|running/.test(await page.locator("#machinebody tbody").textContent()), "no repeated labels in the rows");
     const dots = page.locator("#machinebody tbody .mdot");
@@ -1008,7 +1008,14 @@ const server = http.createServer((req, res) => {
     };
     await assertMark("◔", "backpressure: CPU throttled");
     await assertMark("◇", "draining for a waiting exclusive shard");
-    check(/0\s*◔\s*◇$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators follow the count");
+    check(/^◔\s*◇\s*0$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators precede the count");
+    // Header and cells of the numeric columns end at the same right edge in every row (content, not box).
+    const edges = await page.locator("#machinebody table").evaluate(t => [2, 3, 4, 6].map(i => {
+      const right = c => { const r = document.createRange(); r.selectNodeContents(c); return Math.round(r.getBoundingClientRect().right); };
+      const cells = [t.tHead.rows[0].cells[i], ...[...t.tBodies[0].rows].map(r => r.cells[i])];
+      return cells.filter(c => c.textContent.trim()).map(right);
+    }));
+    check(edges.every(col => col.length > 1 && col.every(x => Math.abs(x - col[0]) <= 1)), "numeric columns align with their headers: " + JSON.stringify(edges));
     check(await page.locator("#machinebody tr.mrow").first().locator("td.mrun [aria-label]").count() === 0,
           "healthy row has no marks");
     const heights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));

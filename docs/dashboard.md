@@ -24,7 +24,7 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 
 - **Team**: the roster with each member's role, CLI, model and level, a remote execution host when its managed registration has one, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open. In a managed team, the selected one or each in the all-teams view, a click on a member opens its terminal card ([managed.md](managed.md#terminals-on-the-web-page)); the card also names a remote execution host. After its members, a managed team has its plain shells and **+ Terminal**, which opens a login shell in `$HOME` on the team's host in a card of its own, beside the member cards; its **×** ends the shell ([managed.md](managed.md#plain-shells)).
 - **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory, plus its running/ready summary and the model's status chip ([prediction.md](prediction.md#the-models-status)).
-- **[Machines](#the-machines-card)** is one table with a row per worker: a state dot (green online, red offline; the word is its hover title and screen-reader label), the machine name, CPU load, available memory (hover: its total and the queue's room in it), free disk, the short code commit and the running shard count, with the columns named once in the header. Free disk is the filesystem of that machine's dasteam home, the total on hover. An offline machine keeps its dot, name and code, and its other cells are empty. As the card narrows, Code hides first, then Running.
+- **[Machines](#the-machines-card)** is one table with a row per worker: a state dot (green online, red offline; the word is its hover title and screen-reader label), the machine name, the queue's CPU share as measured/budget cores (`4/20c`, as `queue workers` prints it; `4c` without a budget; hover: one decimal, what the queue counts and the machine's own load), free memory (hover: its total and the queue's room in it), free disk, the short code commit and the running shard count, with the columns named once in the header. Free disk is the filesystem of that machine's dasteam home, the total on hover. An offline machine keeps its dot, name and code, and its other cells are empty. As the card narrows, Code hides first, then Running.
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([monitor.md](monitor.md#github-watches)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), each its full list, filtered by the selected team.
 
@@ -60,7 +60,7 @@ A card is a section of the page with a header, a body and a size. Its width is i
 | Card | Min width | Min height | Content |
 |---|---|---|---|
 | Queue | 390 px | 200 px | the queue summary, model status and job rows |
-| Machines | 390 px | 80 px | state dot, name, CPU load, available memory, free disk, code and running shards (Code, then Running, hide when narrow) |
+| Machines | 390 px | 80 px | state dot, name, the queue's CPU cores, free memory, free disk, code and running shards (Code, then Running, hide when narrow) |
 | Team (roster) | 340 px | 160 px | the navigator ([below](#team-roster-as-a-navigator)) |
 | Messages | 340 px | 200 px | the full list, filtered |
 | Tasks | 340 px | 160 px | the full list |

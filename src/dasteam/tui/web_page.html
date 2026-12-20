@@ -273,10 +273,13 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 table.mtable { width: 100%; border-collapse: collapse; font-size: 11px; }
 table.mtable th { font-weight: 400; font-size: 10px; color: var(--faint); text-align: right; padding: 4px 6px; white-space: nowrap; }
 table.mtable td { padding: 5px 6px; text-align: right; white-space: nowrap; vertical-align: baseline; }
+table.mtable :is(th, td):nth-child(n+3) { text-align: right; padding-left: 6px; padding-right: 6px; }
 table.mtable tr + tr td { border-top: 1px solid var(--line); }
 table.mtable :is(th, td):nth-child(1) { width: 1%; padding-left: 12px; text-align: center; }
 table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; max-width: 0; width: 100%; }
-table.mtable :is(th, td):last-child { padding-right: 12px; }
+table.mtable :is(th, td):nth-child(7) { padding-right: 12px; }
+@container (max-width: 520px) { table.mtable :is(th, td):nth-child(5) { padding-right: 12px; } }
+@container (max-width: 340px) { table.mtable :is(th, td):nth-child(4) { padding-right: 12px; } }
 table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 .mdot.off { background: var(--red); }
@@ -1903,25 +1906,38 @@ function machineAvailTitle(w) {
   return parts.length ? parts.join(" · ") : null;
 }
 
-// One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Mem avail, Free
+// The CPU cell: the queue's share, as `queue workers` prints it: measured cores over the worker's CPU
+// budget ("4/20c", whole cores; "4c" without a budget). The title has one decimal, what the queue counts
+// and the machine's own load.
+function machineCpuCell(w) {
+  if (w.cpu_meas == null) return [null, null];
+  const budget = w.cpu_budget > 0 ? w.cpu_budget : null, pct = machineCPU(w);
+  const title = "queue shards: " + (budget != null ? `${w.cpu_meas.toFixed(1)} of ${budget.toFixed(1)} cores measured` : `${w.cpu_meas.toFixed(1)} cores measured`)
+    + (w.cpu_used != null ? ` · ${w.cpu_used.toFixed(1)} counted` : "") + (pct != null ? ` · machine load ${pct.toFixed(0)}%` : "");
+  return [budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`, title];
+}
+
+// One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Free mem, Free
 // disk, Code, Running. An offline machine keeps its dot, name and code; its live cells are empty.
 function machineRow(w) {
-  const on = w.online !== false, cpu = machineCPU(w);
+  const on = w.online !== false;
   const exclusive = machineExclusive(w), pressure = w.backpressure_words || w.backpressure;
   const mark = (text, label, color) => el("span", { class: color, title: label, "aria-label": label, role: "img", text });
   const [free, freeTitle] = on ? machineDisk(w) : [null, null];
+  const [cpuText, cpuTitle] = on ? machineCpuCell(w) : [null, null];
   const live = (text, attrs = {}) => el("td", { class: "num", ...attrs, text: on && text != null ? text : null });
   return el("tr", { class: "mrow" },
     el("td", {}, stateDot(on)),
     el("td", {}, workerChip(w)),
-    live(cpu != null ? cpu.toFixed(0) + "%" : null),
+    live(cpuText, { title: cpuTitle }),
     live(w.mem_avail_gib != null ? gib(w.mem_avail_gib) : null, { title: machineAvailTitle(w) }),
     live(free, { title: freeTitle }),
     el("td", { class: "num mcode faint", text: w.commit ? String(w.commit).slice(0, 7) : null }),
     el("td", { class: "num mrun" }, ...(on ? [
-      w.running != null ? String(w.running) : null,
-      pressure ? [" ", mark(w.backpressure_glyph || "[" + pressure + "]", "backpressure: " + pressure, "yellow")] : null,
-      exclusive ? [" ", mark(w.exclusive ? "◆" : "◇", exclusive, "red")] : null] : [])));
+      // The marks come first so the counts of every row end at the same right edge, under the header.
+      pressure ? [mark(w.backpressure_glyph || "[" + pressure + "]", "backpressure: " + pressure, "yellow"), " "] : null,
+      exclusive ? [mark(w.exclusive ? "◆" : "◇", exclusive, "red"), " "] : null,
+      w.running != null ? String(w.running) : null] : [])));
 }
 
 function machineCard(w) {
@@ -2039,7 +2055,7 @@ function renderMachines(s) {
   const focused = document.activeElement?.dataset?.card;
   const rows = machineRows(s).map(machineRow);
   setText("machinecount", String(rows.length));
-  const heads = ["State", "Machine", "CPU", "Mem avail", "Free disk", "Code", "Running"];
+  const heads = ["State", "Machine", "CPU", "Free mem", "Free disk", "Code", "Running"];
   const th = (text, i) => el("th", { scope: "col", class: i === 5 ? "mcode" : i === 6 ? "mrun" : null },
     i === 0 ? el("span", { class: "srtext", text }) : text);
   replace("machinebody", el("table", { class: "mtable" },
