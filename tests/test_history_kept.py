@@ -231,23 +231,18 @@ class TestAdvance(unittest.TestCase):
 
     def test_global_memory_samples_are_reused_and_invalidated_by_advance(self) -> None:
         h = History([self.row(float(i)) for i in range(20)])
-        view = h.workload_view()
         with mock.patch.object(h, "_typical_row", wraps=h._typical_row) as typical:
             self.assertEqual(h.mem_profile_gib("cold", "cold-f")[0], 1.0)
             self.assertEqual(typical.call_count, 20)
             h.mem_profile_gib("other-cold", "other-f")
             self.assertEqual(typical.call_count, 20)
         self.assertEqual(h.mem_bound_gib("cold", "cold-f"), (2.0, "global-p95"))
-        self.assertEqual(view.mem_profile_gib("cold", "cold-f")[0], 1.0)
-        self.assertEqual(view.mem_bound_gib("cold", "cold-f"), (2.0, "global-p95"))
 
         self.assertTrue(h.advance([self.row(float(20 + i), peak=10.0) for i in range(20)], cutoff=0.0))
-        for got in (h, view):
-            self.assertEqual(got.mem_profile_gib("cold", "cold-f")[0], 10.0)
-            self.assertEqual(got.mem_profile_gib("cold", "cold-f")[2], "global-dist")
-            self.assertEqual(got.mem_bound_gib("cold", "cold-f"), (10.0, "global-p95"))
-            fresh = History(got.rows)
-            self.assertEqual(got.mem_profile_gib("cold", "cold-f"), fresh.mem_profile_gib("cold", "cold-f"))
+        self.assertEqual(h.mem_profile_gib("cold", "cold-f")[0], 10.0)
+        self.assertEqual(h.mem_profile_gib("cold", "cold-f")[2], "global-dist")
+        self.assertEqual(h.mem_bound_gib("cold", "cold-f"), (10.0, "global-p95"))
+        self.assertEqual(h.mem_profile_gib("cold", "cold-f"), History(h.rows).mem_profile_gib("cold", "cold-f"))
 
 
 if __name__ == "__main__":

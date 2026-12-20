@@ -13,7 +13,6 @@ The queue admits and places work by predicted memory, CPU and time. This page co
 - [The trainer](#the-trainer)
 - [Shadow predictions and calibration](#shadow-predictions-and-calibration)
 - [Tagged workload identity](#tagged-workload-identity)
-- [Workload reservation shadow](#workload-reservation-shadow)
 - [Evaluating by replay](#evaluating-by-replay)
 - [The model's status](#the-models-status)
 - [Settings](#settings)
@@ -114,8 +113,7 @@ profile and ordered items digest for exact memory history. Their memory estimate
 still uses the existing family and global fallbacks, censoring, reservation target,
 and declaration handling. CPU and duration estimates, shard kill caps, execution
 commands, build keys, and legacy log fields use their existing inputs. Untagged
-shards stay on the legacy path. The earlier `workload_reservation_shadow` comparison
-runs only while `workload_identity` is off.
+shards stay on the legacy path.
 
 With the model selected, tagged shards use a separate workload-v2 predictor for
 memory. Its input includes the digest, item tokens, named category tokens,
@@ -129,19 +127,14 @@ default input. Admission and containment continue to use the legacy shard
 cap. Commands and output destinations are absent from the tagged
 shard's own feature list. Untagged neighbours use a namespaced legacy token list.
 
-Set `workload_model_collect = true` while leaving `workload_identity = false`
-to collect evidence before the rollout. It uses the same profile allowlist.
-Admission, placement, and the estimates frozen at each start remain on the
-legacy path. After the legacy planner selects starts, the collector records
-their canonical training inputs and any prospective workload estimate beside
-the chosen legacy estimate. An optional prediction failure leaves the start
-and its available training inputs intact. Collection scores available
-workload weights for calibration even when legacy shadow logging is off.
+The workload model collects its training inputs where `workload_identity` and
+`workload_identity_profiles` enable it. An optional prediction failure leaves the start
+and its available training inputs intact.
 
 #### Fixed collection window
 
-New versioned records require a local permit in addition to the collection
-or rollout setting. The operator defines one absolute UTC deadline before
+New versioned records require a local permit in addition to
+`workload_identity`. The operator defines one absolute UTC deadline before
 starting the dispatcher. Create the permit in the dispatcher's own clock
 namespace and native state directory. For example, from the approved
 checkout:
@@ -201,7 +194,7 @@ before launching the prior release. Retained workload starts and series
 still support offline reconstruction in the newer release. The permit
 does not change admission, placement, or the ordinary tagged history rows.
 
-Both collection and rollout record a versioned `workload_model` entry with
+Workload identity records a versioned `workload_model` entry with
 each eligible start. The entry records the exact neighbour token lists used in
 the workload roll, including any context retained with a cached prediction.
 Both online training records and the offline rebuild use that snapshot at
@@ -227,58 +220,9 @@ legacy-derived default inputs. Version 2 uses fresh checkpoints and its
 own training and calibration paths.
 
 To roll back, set `workload_identity = false` and restart the dispatcher. New
-starts select the legacy model and memory keys. Leave collection on if
-more evidence is needed. To stop collecting, also set
-`workload_model_collect = false`. Running attempts retain the
+starts select the legacy model and memory keys, and collection stops. Running attempts retain the
 estimate recorded at their start. Both history keys remain available for later
 use, and no database rewrite or legacy weight reset is needed.
-
-## Workload reservation shadow
-
-Set `workload_reservation_shadow = true` under a queue to compare memory
-reservations before selected shards launch. The switch defaults to false.
-A shard qualifies when it carries `workload` metadata and the active model
-supplied its planning estimate. The comparison reuses that model roll and
-calibration. It first recomputes the bound from the production legacy
-history and checks it against the actual plan. Only a matching legacy
-bound gets a workload result.
-
-The workload branch substitutes the exact workload's retained rows into the
-production reservation function. Family and global history, the effective
-legacy memory cap, the shard's memory declaration, and the model's
-prediction stay fixed. The branch uses the production censoring and
-order-statistic rules. It does not reroll the model, change starts,
-modify queue state or write new training data.
-
-Exact observations come from successful production history writes seen by
-this dispatcher. The shadow keeps at most 512 workload digests and 64
-observations per digest, expiring evidence older than the production
-history window and excluding completions from the current tick. Capacity
-evicts the least recently observed digest or the oldest row of a retained
-digest. Restart begins an empty index. The shadow does not reconstruct old
-workloads from legacy history. Its family and global inputs are the live
-production history even during this cold period. Workload coverage may be
-incomplete after restart, eviction, or truncation.
-
-The event log records `workload_reservation_shadow` alongside launched
-attempts, joined by job, shard and attempt. A compared row gives the actual
-bound, the legacy parity bound, the workload bound, the fixed cap, observed
-row and censor counts, rank-bound use, retention counters, and comparison
-time. Other statuses give the reason for an absent result. The shadow
-compares workloads that have waited longest for a comparison first, with
-one opportunity per distinct eligible identity before it spends budget on
-duplicates. A reproducible permutation changes each selection round to
-break equal-age ties and choose the representative for a repeated digest.
-It keeps selection order for up to 2,048 recently eligible identities.
-Launch order follows the production plan. Selection can lose continuity
-when identities leave the selection cache or the dispatcher restarts.
-
-A tick performs at most eight comparisons, and starts another comparison only while its
-accumulated comparison time is below 4 ms. One comparison can cross that
-soft time limit. An exception escaping the shadow's observation, setup,
-comparison entry or event emission disables the comparison for that
-dispatcher process. Production history writes and shard transitions continue.
-Candidates that did not launch have no row.
 
 ## Evaluating by replay
 
@@ -305,9 +249,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor_per_machine` | false | A model vector per machine |
 | `predictor_shadow` | false | Log model and default predictions beside outcomes |
 | `workload_identity` | false | Use tagged workload memory history and the versioned workload predictor |
-| `workload_model_collect` | false | Collect versioned workload training and prospective estimates while leaving legacy planning in force when workload identity is off |
 | `workload_identity_profiles` | `[]` | Allowlisted profiles for workload identity. An empty list allows every tagged profile |
-| `workload_reservation_shadow` | false | Compare legacy and workload-keyed memory reservations for model-planned starts |
 | `train_hosts` | `[]` | Hosts where `dasteam_ctrl` runs the trainer |
 | `train_threads` | 2 | PyTorch threads |
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |

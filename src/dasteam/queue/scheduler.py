@@ -40,7 +40,6 @@ Core invariants:
 from __future__ import annotations
 
 import functools
-import copy
 import math
 import os
 import re
@@ -190,7 +189,6 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
-        self._identity_views: dict[tuple[str, ...], History] = {}
         self._reset_private_windows()
         self.private_spread = MemSpread(
             self.cfg.mem_exceed_target, peak="private_peak_v1_gib",
@@ -207,32 +205,8 @@ class History:
             self._by_family.setdefault(r["key_family"], []).append(r)
 
     def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
-        workload = row.get("key_workload") if (self.cfg.workload_identity or self.cfg.workload_model_collect) else None
+        workload = row.get("key_workload") if self.cfg.workload_identity else None
         return (row["key_exact"], workload) if workload else (row["key_exact"],)
-
-    def workload_view(self) -> History:
-        """Share the current rows and fits while selecting workload memory keys for comparisons.
-
-        One view per identity selection, kept across ticks. Its private windows follow the
-        shared rows; they are not the production history's, because the identity changes
-        which key a row is filed under."""
-        if self.cfg.workload_identity:
-            return self
-        key = tuple(self.cfg.workload_identity_profiles)
-        view = self._identity_views.get(key)
-        if view is not None:
-            return view
-        view = copy.copy(self)
-        view.cfg = copy.copy(self.cfg)
-        view.cfg.workload_identity = True
-        view._identity_views = {}
-        view._global_sample_cache = {}
-        view._reset_private_windows()
-        view.private_spread = MemSpread(
-            view.cfg.mem_exceed_target, peak="private_peak_v1_gib",
-            typical=view._planned_private_typical)
-        self._identity_views[key] = view
-        return view
 
     def memory_key(self, spec: dict[str, Any]) -> str:
         if self.cfg.workload_enabled(spec.get("profile")):
@@ -282,7 +256,7 @@ class History:
             dropped_families = [k for k in gone_family if k not in self._by_family]
             self.spread.forget(gone_keys, dropped_families)
             self.private_spread.forget(gone_keys, dropped_families)
-            self._forget_adjusted_flag()
+            self._has_adjusted = None
             for k in gone_keys:
                 self._peaks.pop(k, None)
         appended: list[dict[str, Any]] = []
@@ -295,9 +269,9 @@ class History:
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
         if new_rows:
-            self._forget_adjusted_flag()
+            self._has_adjusted = None
         if dropped_rows or appended:
-            self._forget_global_samples()
+            self._global_sample_cache.clear()
             self._advance_private(dropped_rows, appended)
         return True
 
@@ -415,19 +389,14 @@ class History:
 
     def _valid_memory_sample(self, r: dict[str, Any]) -> bool:
         """Skip successful reported no-ops only for memory; failures remain evidence."""
-        noop = (self.cfg.exclude_noop_build_memory and r.get("work_done") is not None
-                and r.get("work_done") == 0 and r.get("exit_code") == 0 and not self._censored(r))
+        noop = (r.get("work_done") is not None and r.get("work_done") == 0 and r.get("exit_code") == 0
+                and not self._censored(r))
         return self._valid_mem_row(r) and not noop
 
     def _typical_row(self, r: dict[str, Any]) -> bool:
         """A run its command's typical values are measured on: a valid one not ended by a memory
         path (whose measurements stop at the kill)."""
         return self._valid_memory_sample(r) and not self._censored(r)
-
-    def _forget_global_samples(self) -> None:
-        self._global_sample_cache.clear()
-        for view in self._identity_views.values():
-            view._global_sample_cache.clear()
 
     def _global_samples(self, *, typical: bool) -> list[dict[str, Any]]:
         """The history's last 200 valid memory samples, or only those not ended by a memory path."""
@@ -543,18 +512,6 @@ class History:
         peak = r.get("private_peak_v1_gib")
         return None if peak is None else float(peak)
 
-    def _forget_adjusted_flag(self) -> None:
-        """Drop the cached adjusted-figure flag on this history and on each workload view.
-
-        The flag is a bool. A view is a shallow copy, so it keeps whatever value it had
-        when the parent advances unless this clears it too. The view's private fits stay:
-        a fit is rebuilt when the version of the runs it was made from changes, and a fit
-        whose runs did not change is left. `_peaks` and `_checkout_cache` are the parent's
-        dicts; the copy does not own them."""
-        self._has_adjusted = None
-        for view in self._identity_views.values():
-            view._has_adjusted = None
-
     def _history_has_adjusted(self) -> bool:
         """Whether this history holds an `rss_adjusted` mapped figure.
 
@@ -652,15 +609,10 @@ class History:
         return peak, self._adjusted_mapped(r) is not None
 
     def _advance_private(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
-        """Fold `appended` and release `dropped` on this history and on each kept identity view.
+        """Fold `appended` and release `dropped`.
 
         A dropped row that added a private peak or an adjusted mapped figure was in the
         prior of later rows, so the next lookup rebuilds. Any other drop leaves the windows."""
-        self._advance_private_self(dropped, appended)
-        for view in self._identity_views.values():
-            view._advance_private_self(dropped, appended)
-
-    def _advance_private_self(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
         if self._private_anchor is None:
             return
         expected = len(self.rows) - len(appended) + len(dropped)
@@ -759,7 +711,7 @@ class History:
         else None (keep today's combined reservation and add no tree charge).
 
         Off unless `private_memory_admission` is set. The profile itself is
-        `private_admission_profile`, which a start records even then."""
+        `private_admission_profile`."""
         if not self.cfg.private_memory_admission:
             return None
         return self.private_admission_profile(spec)
@@ -799,35 +751,6 @@ class History:
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
         reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
         return typical, max(typical, round(reserved, 3), self.censored_private_floor_gib(spec)), source, mapped
-
-    def private_shadow(self, spec: dict[str, Any], actual_bound_gib: float,
-                       actual_src: str | None) -> dict[str, Any]:
-        """The private reservation a start would have used, beside the one it did use.
-
-        Recorded on every start while `private_memory_admission` is off, so a replay can see
-        the decision admission did not apply. `status` is `reserved` when the level qualifies
-        and there is a charge key (`checkout.charge_key`: the git checkout, else the job
-        workspace); otherwise `unavailable`. `checkout` records that key. A missing profile
-        leaves the private numbers None; no charge key leaves `checkout` None. The flag does
-        not change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
-        private peak cannot exceed the overall peak, and the reservation this start used
-        is an upper bound on that peak. The typical is the private median, not that cap."""
-        profile = self.private_admission_profile(spec)
-        _git, checkout = charge_key(spec.get("cwd"), spec.get("workspace"), self._checkout_cache)
-        typical = bound = source = mapped = None
-        if profile is not None:
-            typical, bound, source, mapped = profile
-            bound = min(float(bound), float(actual_bound_gib))
-        return {
-            "status": "reserved" if profile is not None and checkout is not None else "unavailable",
-            "typical_gib": typical,
-            "bound_gib": bound,
-            "source": source,
-            "checkout": checkout,
-            "mapped_gib": mapped,
-            "actual_bound_gib": actual_bound_gib,
-            "actual_src": actual_src,
-        }
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family

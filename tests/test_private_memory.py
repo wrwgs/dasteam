@@ -459,10 +459,6 @@ class PrivateProfile(unittest.TestCase):
             )
             self.assertEqual(cand.mem_item[1], est.bound_gib)
             self.assertAlmostEqual(committed_mem_gib([cand.mem_item], pending_factor=1.0)[0], est.bound_gib)
-            shadow = off.private_shadow(spec, combined, "history")
-            self.assertEqual(shadow["status"], "reserved")
-            self.assertEqual(shadow["bound_gib"], combined)
-            self.assertEqual(shadow["typical_gib"], profile[0])
             pred = [0.4, 0.4, 1.0, 1.0, 30.0, 30.0, 0.4, 0.5]
             model_off = model_plan_estimate(pred, pred, spec, off)
             model_on = model_plan_estimate(pred, pred, spec, on)
@@ -502,9 +498,6 @@ class PrivateProfile(unittest.TestCase):
                 (est_b.checkout, est_b.mapped_gib, 0.0),
             ])
             self.assertEqual(one, est_a.mapped_gib)
-            shadow = History(rows).private_shadow(spec_a, 40.0, "history")
-            self.assertEqual(shadow["status"], "reserved")
-            self.assertEqual(shadow["checkout"], os.path.realpath(bare))
             cand = CandidateShard(
                 "job", "s", "t", "default", "medium", spec_a, 0.0, est_a.bound_gib, 1.0, 30.0,
                 est=est_a,
@@ -526,7 +519,7 @@ class PrivateProfile(unittest.TestCase):
                 (git_b.checkout, git_b.mapped_gib, 0.0),
             ]), one)
 
-    def test_shadow_records_the_private_profile_while_the_flag_is_off(self) -> None:
+    def test_the_private_profile_is_computed_while_the_flag_is_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
             rows = _stamp(_prior() + self._adjusted())
@@ -534,35 +527,17 @@ class PrivateProfile(unittest.TestCase):
             on = History(rows, QueueConfig(private_memory_admission=True))
             spec = _spec(tmp)
             self.assertIsNone(off.shard_private_profile(spec))
-            shadow = off.private_shadow(spec, 4.0, "model")
             profile = on.shard_private_profile(spec)
             self.assertIsNotNone(profile)
-            assert profile is not None
-            self.assertEqual(shadow["status"], "reserved")
-            self.assertEqual(
-                (shadow["typical_gib"], shadow["bound_gib"], shadow["source"], shadow["mapped_gib"]),
-                profile)
-            self.assertEqual(shadow["checkout"], os.path.realpath(tmp))
-            self.assertEqual((shadow["actual_bound_gib"], shadow["actual_src"]), (4.0, "model"))
+            self.assertEqual(off.private_admission_profile(spec), profile)
 
-    def test_shadow_without_a_checkout_names_the_profile_and_stays_unavailable(self) -> None:
-        hist = History(_stamp(_prior() + self._adjusted()), QueueConfig())
-        shadow = hist.private_shadow(_spec("/no/such/checkout"), 4.0, "model")
-        self.assertEqual(shadow["status"], "unavailable")
-        self.assertIsNotNone(shadow["typical_gib"])
-        self.assertIsNone(shadow["checkout"])
-
-    def test_shadow_is_unavailable_without_a_private_profile(self) -> None:
+    def test_no_private_profile_without_a_private_spread_fit(self) -> None:
         rows = _stamp([
             _row("k|child", "k|f", anon=4.0, private=peak, mapped=3.0, source="rss_adjusted")
             for peak in (1.0, 2.0, 8.0)
         ])
         hist = History(rows, QueueConfig())
-        shadow = hist.private_shadow(_spec("/tmp"), 4.0, "history")
-        self.assertEqual(shadow["status"], "unavailable")
-        self.assertIsNone(shadow["typical_gib"])
-        self.assertIsNone(shadow["bound_gib"])
-        self.assertIsNone(shadow["mapped_gib"])
+        self.assertIsNone(hist.private_admission_profile(_spec("/tmp")))
 
     def test_appended_rows_fold_without_rebuilding_the_private_windows(self) -> None:
         rows = _stamp(_prior() + self._adjusted())
@@ -605,10 +580,7 @@ class PrivateProfile(unittest.TestCase):
         hist = History(list(rows), cfg)
         spec = _spec(None)
         hist.shard_private_profile(spec)
-        view = hist.workload_view()
-        view.private_admission_profile(spec)
         windows = hist._private_exact_peaks
-        view_windows = view._private_exact_peaks
         cutoff = rows[len(plain)]["recorded_at"]
         self.assertTrue(hist.advance([], cutoff))
         kept = rows[len(plain):]
@@ -617,42 +589,18 @@ class PrivateProfile(unittest.TestCase):
         self.assertEqual(hist._private_spread("k|child", "k|f"), fresh._private_spread("k|child", "k|f"))
         self.assertIs(hist._private_exact_peaks, windows)
         self.assertFalse(hist._private_dirty)
-        self.assertIs(view._private_exact_peaks, view_windows)
-        self.assertEqual(
-            view.private_admission_profile(spec),
-            History(kept, QueueConfig(workload_identity=True)).private_admission_profile(spec))
 
-    def test_workload_view_keeps_its_private_spread(self) -> None:
-        rows = _stamp(_prior() + self._adjusted())
-        hist = History(list(rows), QueueConfig())
-        first = hist.workload_view()
-        second = hist.workload_view()
-        self.assertIs(first, second)
-        self.assertIsNot(first.private_spread, hist.private_spread)
-        spec = _spec(None)
-        self.assertEqual(first.private_admission_profile(spec), hist.private_admission_profile(spec))
-        extra = _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
-        extra["recorded_at"] = rows[-1]["recorded_at"] + 1.0
-        extra["typ_gib"] = 1.0
-        self.assertTrue(hist.advance([extra], 0.0))
-        kept = hist.workload_view()
-        self.assertIs(kept, first)
-        self.assertEqual(
-            kept.private_admission_profile(spec),
-            History(rows + [extra], QueueConfig(workload_identity=True)).private_admission_profile(spec))
-
-    def test_a_kept_view_does_not_drop_a_fit_whose_version_stands(self) -> None:
+    def test_an_advance_does_not_drop_a_fit_whose_version_stands(self) -> None:
         """An advance inside one global-fit bucket leaves that cached fit in place.
 
-        The adjusted-figure flag is cleared on the view. The fit is not: its version
-        still names the same runs, and dropping it would refit on the next lookup."""
+        The adjusted-figure flag is cleared. The fit is not: its version still names the
+        same runs, and dropping it would refit on the next lookup."""
         rows = _stamp(_prior() + self._adjusted(n=15))
         for i, row in enumerate(rows):
             row["id"] = i + 1
         hist = History(list(rows), QueueConfig())
-        view = hist.workload_view()
-        view.private_admission_profile(_spec(None))
-        kept = view.private_spread._global
+        hist.private_admission_profile(_spec(None))
+        kept = hist.private_spread._global
         self.assertIsNotNone(kept)
         extra = _row("k|sib", "k|f", anon=4.0, private=8.0, mapped=1.5, source="rss_adjusted")
         extra["id"] = rows[-1]["id"] + 1
@@ -660,15 +608,15 @@ class PrivateProfile(unittest.TestCase):
         extra["typ_gib"] = 8.0
         self.assertEqual(extra["id"] // 200, rows[-1]["id"] // 200)
         self.assertTrue(hist.advance([extra], 0.0))
-        self.assertIsNone(view._has_adjusted)
-        self.assertIs(view.private_spread._global, kept)
+        self.assertIsNone(hist._has_adjusted)
+        self.assertIs(hist.private_spread._global, kept)
 
-    def test_a_kept_workload_view_matches_a_fresh_one_after_advance(self) -> None:
-        """A view kept across ticks matches one built from the rows after the advance.
+    def test_a_kept_history_matches_a_fresh_one_after_advance(self) -> None:
+        """A history kept across ticks matches one built from the rows after the advance.
 
         The dropped rows and the appended rows each include a private peak and an
-        adjusted mapped figure. The view was already queried, so its copied
-        adjusted-figure flag is full when the parent advances."""
+        adjusted mapped figure. The history was already queried, so its adjusted-figure
+        flag is full when it advances."""
         sampled = [
             _row("k|samp", "k|f", anon=2.0, private=0.3, mapped=None, source="sampled_only")
             for _ in range(10)
@@ -676,7 +624,6 @@ class PrivateProfile(unittest.TestCase):
         rows = _stamp(_prior() + self._adjusted(n=15) + sampled)
         cfg = QueueConfig(private_memory_admission=True)
         hist = History(list(rows), cfg)
-        view = hist.workload_view()
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
             specs = [
@@ -685,9 +632,9 @@ class PrivateProfile(unittest.TestCase):
                 _spec(tmp, key="k|sib"),
             ]
             for spec in specs:
-                view.shard_private_profile(spec)
-                view.private_shadow(spec, 4.0, "model")
-            self.assertTrue(view._has_adjusted)
+                hist.shard_private_profile(spec)
+                hist.private_admission_profile(spec)
+            self.assertTrue(hist._has_adjusted)
             added = []
             for i in range(10):
                 row = _row("k|sib", "k|f", anon=4.0, private=8.0, mapped=1.5, source="rss_adjusted")
@@ -695,11 +642,11 @@ class PrivateProfile(unittest.TestCase):
                 row["typ_gib"] = 8.0
                 added.append(row)
             self.assertTrue(hist.advance(added, rows[10]["recorded_at"]))
-            self.assertIsNone(view._has_adjusted)
-            fresh = History(list(hist.rows), hist.cfg).workload_view()
+            self.assertIsNone(hist._has_adjusted)
+            fresh = History(list(hist.rows), hist.cfg)
             for spec in specs:
-                self.assertEqual(view.shard_private_profile(spec), fresh.shard_private_profile(spec))
-                self.assertEqual(view.private_shadow(spec, 4.0, "model"), fresh.private_shadow(spec, 4.0, "model"))
+                self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
+                self.assertEqual(hist.private_admission_profile(spec), fresh.private_admission_profile(spec))
             self.assertIsNotNone(fresh.shard_private_profile(specs[0]))
 
 

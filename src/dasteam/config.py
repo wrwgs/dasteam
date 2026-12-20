@@ -62,6 +62,12 @@ REMOVED_QUEUE_KEYS = {
     "workers": "removed: each machine names the git server in its own [machine] remote",
     "tree_max_files": "removed: a worker runs every shard in a checkout of its job's commit, not a host tree",
     "persistent_tree_limit": "removed: a worker's checkouts are kept from job to job (checkout_limit)",
+    "exclude_noop_build_memory": "removed: a successful reported no-op never enters the memory history "
+                                 "(what `true` did)",
+    "workload_model_collect": "removed: the workload model collects where workload_identity and "
+                              "workload_identity_profiles enable it",
+    "workload_reservation_shadow": "removed: the comparison of legacy and workload-keyed reservations "
+                                   "ran only with workload_identity off",
 }
 
 
@@ -164,7 +170,6 @@ class QueueConfig:
     predictor: str = "default"
     # Keep CPU and duration on the selected predictor while choosing memory independently.
     memory_predictor: str = "model"  # model, or history-only
-    exclude_noop_build_memory: bool = False
     # Reserve a qualifying shard by the spread of its private peaks, and charge mapped files
     # once per checkout on the host. Off: admission stays on the combined peak (`anon_gib`)
     # and ignores `memory_v1`. No private spread fit keeps the combined reservation.
@@ -177,13 +182,11 @@ class QueueConfig:
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
     workload_identity: bool = False  # separate tagged exact memory history and predictor
-    workload_model_collect: bool = False
     workload_identity_profiles: list[str] = field(default_factory=list)
     # Shadow logging: with valid weights, the dispatcher also asks the model about each shard it
     # starts and logs the prediction next to the default's and the outcome when the shard ends
     # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
     predictor_shadow: bool = False
-    workload_reservation_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
     # worker's name, or `[queue] local_name` for the dispatcher's host): `{ <machine> = "all" }`
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
@@ -221,10 +224,6 @@ class QueueConfig:
     def workload_enabled(self, profile: str | None) -> bool:
         """Whether this profile can use its admitted workload identity."""
         return self.workload_identity and (
-            not self.workload_identity_profiles or profile in self.workload_identity_profiles)
-
-    def workload_collects(self, profile: str | None) -> bool:
-        return (self.workload_identity or self.workload_model_collect) and (
             not self.workload_identity_profiles or profile in self.workload_identity_profiles)
 
     def room_threshold_core_h(self) -> float:
@@ -609,10 +608,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor = str(raw["predictor"]).strip()
         if qc.predictor not in PREDICTORS:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
-    if "exclude_noop_build_memory" in raw:
-        if not isinstance(raw["exclude_noop_build_memory"], bool):
-            raise ValueError(f"queues.{name}.exclude_noop_build_memory must be a boolean")
-        qc.exclude_noop_build_memory = raw["exclude_noop_build_memory"]
     if "private_memory_admission" in raw:
         qc.private_memory_admission = _bool(name, "private_memory_admission", raw["private_memory_admission"])
     if "memory_predictor" in raw:
@@ -641,8 +636,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
     if "workload_identity" in raw:
         qc.workload_identity = _bool(name, "workload_identity", raw["workload_identity"])
-    if "workload_model_collect" in raw:
-        qc.workload_model_collect = _bool(name, "workload_model_collect", raw["workload_model_collect"])
     if "workload_identity_profiles" in raw:
         profiles = raw["workload_identity_profiles"]
         if not isinstance(profiles, list) or any(not isinstance(profile, str) or not profile for profile in profiles):
@@ -650,8 +643,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.workload_identity_profiles = profiles.copy()
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
-    if "workload_reservation_shadow" in raw:
-        qc.workload_reservation_shadow = _bool(name, "workload_reservation_shadow", raw["workload_reservation_shadow"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "archive_transfer" in raw:
