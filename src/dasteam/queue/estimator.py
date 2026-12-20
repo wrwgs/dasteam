@@ -34,7 +34,7 @@ class Estimator:
         self.queue_name = queue_name
         # The runs on each machine, from the event log as it is written, for the neighbours of
         # each run record and roll; the workload model's tracker exists while it does.
-        self.neighbours = NeighbourTracker(config.queue_local_name)
+        self.neighbours = NeighbourTracker(config.machine.name)
         self.workload_neighbours: NeighbourTracker | None = None
         self._failures: set[str] = set()
         # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
@@ -149,7 +149,7 @@ class Estimator:
     def init_workload(self) -> None:
         try:
             workload_log = QueueShadowLog(self.config.logs_dir / workload_model.NAMESPACE, self.queue_name)
-            self.workload_neighbours = NeighbourTracker(self.config.queue_local_name, workload=True)
+            self.workload_neighbours = NeighbourTracker(self.config.machine.name, workload=True)
             self.workload_switch = PredictorSwitch(
                 self.qcfg, weights_path(self.config.home / workload_model.NAMESPACE, self.queue_name),
                 lambda line: print(f"{workload_model.NAMESPACE}: {line}", file=sys.stderr, flush=True),

@@ -1021,7 +1021,7 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
                              (m["shards"][0]["key_exact"], "coordinator", "done", run["tokens"], ()))
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
-            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.queue_local_name)),
+            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.machine.name)),
                              [stored])
             spec = m["shards"][0]
             self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),

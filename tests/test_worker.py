@@ -774,7 +774,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
                         self.assertEqual(trained.machine, "mac2")
                         [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
-                                                      cfg1.queue_local_name, workload=True)
+                                                      cfg1.machine.name, workload=True)
                         self.assertEqual(rebuilt, trained)
                         self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
                                          start["workload_model"]["neighbours"])

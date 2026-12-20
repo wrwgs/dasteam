@@ -53,7 +53,6 @@ import json
 import os
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tarfile
@@ -64,6 +63,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import gittree
+from ..util import host_name
 
 # The compressor archives need on every host that packs or fetches (docs/queue.md).
 ZSTD = "zstd"
@@ -254,7 +254,7 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
         size = tmp.stat().st_size
         os.replace(tmp, arc_p)
         meta = {"key": key, "size": size, "source": ident, "outputs": sorted(set(outputs)),
-                "packed_at": round(time.time(), 3), "host": socket.gethostname()}
+                "packed_at": round(time.time(), 3), "host": host_name()}
         meta_tmp = d / f".tmp-{key}-{uuid.uuid4().hex[:8]}.json"
         meta_tmp.write_text(json.dumps(meta), encoding="utf-8")
         os.replace(meta_tmp, meta_p)

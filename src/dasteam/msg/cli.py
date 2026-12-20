@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 import re
-import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,6 +23,7 @@ from ..store.client import open_store
 from .. import identity
 from ..cli_common import StrictParser, run
 from ..util import (
+    host_name,
     STAFFING_ROLES,
     VALID_ROLES,
     VALID_TASK_KINDS,
@@ -761,7 +761,7 @@ def cmd_join(*, args, cmd, config, store, tz) -> int | None:
     if not agent:
         raise UsageError("--as NAME is required for `msg join`")
     topics = list(args.topic or [])
-    hostname = socket.gethostname()
+    hostname = host_name()
     is_sub = "." in agent
     if args.subagent and not is_sub:
         raise UsageError("a sub-agent is named <member>.<name>")

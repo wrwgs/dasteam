@@ -34,7 +34,6 @@ import json
 import os
 import re
 import shlex
-import socket
 import stat
 import struct
 import subprocess
@@ -47,7 +46,7 @@ from typing import Any
 
 from .. import scratch
 from ..config import DasteamConfig, ScratchIdentifier
-from ..util import fmt_ts
+from ..util import fmt_ts, host_name
 
 SNAPSHOT_VERSION = 2
 # The version of what a checkout's facts record (`git_state`, an identifier's answer and sides). Every
@@ -870,7 +869,7 @@ def refresh(config: DasteamConfig, trees: Iterable[str] | None = None,
         if trees is None:
             snap["trees"] = {n: snap["trees"][n] for n in names}
         annotate_dependents(root, snap["trees"])
-        snap.update({"host": socket.gethostname().split(".", 1)[0], "walked_at": time.time(),
+        snap.update({"host": host_name().split(".", 1)[0], "walked_at": time.time(),
                      "walk_seconds": round(time.time() - t0, 1), "walked": len(names),
                      "cap_sys_admin": has_cap_sys_admin(), "notes": cache.notes})
         tmp = snapshot_path(config).with_suffix(".tmp")
@@ -1022,7 +1021,7 @@ def in_use_now(store: Any, root: Path) -> dict[str, str]:
     """Tree -> why it is in use: a queued or running job's manifest, or a process of this host."""
     used = {t: "named by a queued or running job" for t in scratch.in_use(store, root)}
     for t in processes_using(root):
-        used.setdefault(t, f"a process on {socket.gethostname().split('.', 1)[0]} uses it")
+        used.setdefault(t, f"a process on {host_name().split('.', 1)[0]} uses it")
     return used
 
 

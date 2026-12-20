@@ -6,7 +6,6 @@ import argparse
 import dataclasses
 import json
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from ..store.db import LocalStore
 from .. import identity
 from ..cli_common import StrictParser, run
 from ..util import (
+    host_name,
     EX_BUSY,
     EX_TEMPFAIL,
     EX_UNAVAILABLE,
@@ -455,7 +455,7 @@ def _submit_manifest(
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
-    (`jobs.submitted`). `machine`: this machine's name (`[queue] local_name`), where the job's
+    (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
     results are applied (`source["machine"]`)."""
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
@@ -654,7 +654,7 @@ def _gone(owner: str | None) -> bool:
     """Whether the `queue apply` process `owner` (`queue apply:<host>:<pid>`) of this host is gone,
     so that its claim on a result may be taken over (`claim_result_apply`)."""
     parts = (owner or "").split(":")
-    if len(parts) != 3 or parts[0] != "queue apply" or parts[1] != socket.gethostname():
+    if len(parts) != 3 or parts[0] != "queue apply" or parts[1] != host_name():
         return False
     try:
         os.kill(int(parts[2]), 0)
@@ -725,7 +725,7 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
             sys.stdout.buffer.write(results.diff_text(bare, commit))
             sys.stdout.flush()
             continue
-        owner = f"queue apply:{socket.gethostname()}:{os.getpid()}"
+        owner = f"queue apply:{host_name()}:{os.getpid()}"
         held = (sh["result"].get("apply") or {}).get("owner")
         claimed = store.claim_result_apply(job["id"], sid, owner=owner, take_over=held if _gone(held) else None)
         if claimed is None:
@@ -1161,7 +1161,7 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) 
             out = args.out or path
             events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
             series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
-            stored, dropped = rebuild(out, events, series, config.queue_local_name)
+            stored, dropped = rebuild(out, events, series, config.machine.name)
             print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
                   f"{len(series)} series log files")
             return 0
@@ -1288,7 +1288,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     )
     return _submit_manifest(
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-        machine=config.queue_local_name, manifest=manifest,
+        machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
         remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
     )
@@ -1347,7 +1347,7 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                 print(f"note: {w}", file=sys.stderr)
     return _submit_manifest(
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-        machine=config.queue_local_name, manifest=manifest,
+        machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label"), hist=hist,
         rules_graph=_rules_graph(args, bg, manifest["workspace"]),
         remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
@@ -1695,7 +1695,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name),
                                         dataclasses.replace(qcfg, workload_identity=False)), now)
         rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
-                              config.queue_local_name)
+                              config.machine.name)
     finally:
         switch.close()
     training = read_status(status_path(config.home, queue_name))
@@ -1744,13 +1744,13 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                                workload_v2=args.workload_model)
     if args.cmd == "train-eval":
         return run_train_eval(
-            Path(args.logs) if args.logs else config.logs_dir, queue_name, config.queue_local_name, qcfg,
+            Path(args.logs) if args.logs else config.logs_dir, queue_name, config.machine.name, qcfg,
             half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
             replay=qcfg.train_replay if args.replay is None else args.replay,
             cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
             epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
             as_json=bool(args.json))
-    return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
+    return run_train_init(config.home, config.logs_dir, queue_name, config.machine.name, qcfg,
                           epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                           include_unmatched=args.include_unmatched, workload_model=args.workload_model)
 

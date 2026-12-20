@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import select
 import signal
-import socket
 import stat
 import sys
 import time
@@ -19,7 +18,7 @@ from ..store.client import RemoteStore
 from ..store.common import classify_peer_listeners
 from ..store.db import LocalStore
 from ..platform.local_guard import LocalServerGuard
-from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, now_ts, validate_topic
+from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, host_name, now_ts, validate_topic
 
 # A status is stale once its member has kept working this long after setting it. Activity is
 # the session's last turn (msg commands, turn ends via the Stop hook); a member idling in a wait
@@ -308,7 +307,7 @@ def wait_for_mail(
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
-    my_host = socket.gethostname()
+    my_host = host_name()
     my_pid = os.getpid()
     init_ppid = os.getppid()
     listener_id = f"{my_host}-{my_pid}-{uuid.uuid4().hex[:8]}"

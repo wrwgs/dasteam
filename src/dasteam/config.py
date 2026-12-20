@@ -73,12 +73,23 @@ REMOVED_QUEUE_KEYS = {
 
 @dataclass
 class WorkerSettings:
+    """`[queues.<q>.worker]`: its presence makes this machine a build server of the queue, and
+    `checkout_limit` bounds its ready checkouts. The name and the machine data are `[machine]`'s
+    (`machine`), whichever queue the worker serves."""
+
     present: bool = False
     checkouts: str | None = None
     name: str | None = None
     cache_dirs: list[str] = field(default_factory=list)
     cache_cap: float | None = None
     checkout_limit: int | None = None
+
+    def machine(self, machine: MachineConfig) -> None:
+        """Take the machine's name and worker data (`[machine]`, or the older settings read in its stead)."""
+        self.name = machine.name
+        self.checkouts = machine.checkouts
+        self.cache_dirs = list(machine.cache_dirs)
+        self.cache_cap = machine.cache_cap
 
 
 @dataclass
@@ -188,7 +199,7 @@ class QueueConfig:
     # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
     predictor_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
-    # worker's name, or `[queue] local_name` for the dispatcher's host): `{ <machine> = "all" }`
+    # worker's name, or `[machine] name` for the dispatcher's host): `{ <machine> = "all" }`
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
     # Held as machine -> epoch bound, None for all.
     train_exclude: dict[str, float | None] = field(default_factory=dict)
@@ -206,7 +217,7 @@ class QueueConfig:
     # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
     # also runs at the niceness of the queue's low class (`nice_by_prio`).
     train_threads: int = 2
-    # Hosts (`socket.gethostname()`) on which `dasteam up` runs the queue's trainer
+    # Hosts (`util.host_name`) on which `dasteam up` runs the queue's trainer
     # (`queue train-serve`, daemon `trainer`); none by default, so a host without PyTorch or
     # without the wish to train starts none.
     train_hosts: list[str] = field(default_factory=list)
@@ -257,19 +268,64 @@ class MachineConfig:
 
     `ssh`: the address other machines reach this one by over ssh (`user@host`), from which they
     fetch the build archives its build server packed (`queue/archive.py`); None: it packs none
-    for others."""
+    for others.
+
+    `name`: this machine's one name (`machine_name`): where the jobs submitted here are applied,
+    what its worker is called, what the dashboard and the run records call the dispatcher's host;
+    by default its short host name. A container is not a machine: what is one per container (the
+    dashboard, listener recovery, a managed team's bridge, a session's host) keeps the container's
+    own name. `checkouts`, `cache_dirs`, `cache_cap`: this machine's worker data (its checkout
+    directory, its Lake caches and their size cap in GiB), whatever queue its worker serves.
+
+    `notes`: the older settings read in their place, said once where a daemon starts."""
 
     remote: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     exclusive: bool = False
     ssh: str | None = None
+    name: str = field(default_factory=lambda: default_local_name())
+    checkouts: str | None = None
+    cache_dirs: list[str] = field(default_factory=list)
+    cache_cap: float | None = None
+    notes: list[str] = field(default_factory=list)
 
 
-def _machine_cfg(raw: Any) -> MachineConfig:
-    if raw is None:
-        return MachineConfig()
+def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> MachineConfig:
+    """`[machine]`, with the older places of its name and worker data read in its stead (each said
+    in `notes`): `[queue] local_name` and a `[queues.<q>.worker]` table's `name`, `checkouts`,
+    `cache_dirs` and `cache_cap`."""
+    raw = {} if raw is None else raw
     if not isinstance(raw, dict):
         raise ValueError("machine must be a table [machine]")
+    notes: list[str] = []
+    workers = [(str(q), t["worker"]) for q, t in sorted((queues_raw or {}).items())
+               if isinstance(t, dict) and isinstance(t.get("worker"), dict)]
+    name = raw.get("name")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError(f"machine.name must be a non-empty string, not {name!r}")
+    if name is None and isinstance(queue_raw, dict) and str(queue_raw.get("local_name") or "").strip():
+        name = str(queue_raw["local_name"])
+        notes.append("[queue] local_name is read as [machine] name")
+    data: dict[str, Any] = {k: raw[k] for k in ("checkouts", "cache_dirs", "cache_cap") if k in raw}
+    for q, w in workers:
+        if name is None and w.get("name"):
+            name = w["name"]
+            notes.append(f"[queues.{q}.worker] name is read as [machine] name")
+        elif w.get("name") and w["name"] != name:
+            notes.append(f"[queues.{q}.worker] name {w['name']!r} is not read: the worker is [machine] name {name!r}")
+        for key in ("checkouts", "cache_dirs", "cache_cap"):
+            if key in w and key not in data:
+                data[key] = w[key]
+                notes.append(f"[queues.{q}.worker] {key} is read as [machine] {key}")
+    checkouts = data.get("checkouts")
+    if checkouts is not None and (not isinstance(checkouts, str) or not checkouts.strip()):
+        raise ValueError("machine.checkouts must be a non-empty string")
+    dirs = data.get("cache_dirs", [])
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip() for d in dirs):
+        raise ValueError("machine.cache_dirs must be a list of strings")
+    cap = data.get("cache_cap")
+    if cap is not None and ((type(cap) not in (int, float)) or not math.isfinite(cap) or cap < 0):
+        raise ValueError("machine.cache_cap must be a nonnegative finite number")
     remote = raw.get("remote")
     if remote is not None and not isinstance(remote, str):
         raise ValueError(f"machine.remote must be a git URL or a directory, not {remote!r}")
@@ -284,7 +340,9 @@ def _machine_cfg(raw: Any) -> MachineConfig:
         raise ValueError(f"machine.ssh must be the address other machines reach this one by (user@host), not {ssh!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
                          env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive,
-                         ssh=ssh.strip() if ssh else None)
+                         ssh=ssh.strip() if ssh else None, name=(name or "").strip() or default_local_name(),
+                         checkouts=os.path.expanduser(checkouts) if checkouts else None,
+                         cache_dirs=[os.path.expanduser(d) for d in dirs], cache_cap=cap, notes=notes)
 
 
 @dataclass
@@ -426,9 +484,6 @@ class DasteamConfig:
     # `enabled = false` opts out and `listen = "HOST:PORT"` overrides the default;
     # `[managed.hosts.<host>] listen` overrides both for one host (docs/managed.md).
     managed: dict[str, Any] = field(default_factory=dict)
-    # `[queue] local_name`: what the dashboard calls the dispatcher's own host, beside its remote
-    # workers (default: this machine's short host name).
-    queue_local_name: str = field(default_factory=default_local_name)
     # `[levels]`: the level of each model (and effort), authoritative (see `dasteam.levels`).
     levels: LevelTable = field(default_factory=lambda: LevelTable.from_config(None))
     # `[capabilities]`: name -> probe command (exit 0: present), the installed software a shard
@@ -468,11 +523,6 @@ def default_home() -> Path:
     if xdg:
         return Path(xdg).expanduser() / "dasteam"
     return Path.home() / ".local" / "share" / "dasteam"
-
-
-def _queue_local_name(raw: Any) -> str:
-    name = str(raw.get("local_name") or "").strip() if isinstance(raw, dict) else ""
-    return name or default_local_name()
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -719,10 +769,12 @@ def load_config(
               or bool(merged.get("allow_unsafe_fs", False)))
     )
 
+    machine = _machine_cfg(merged.get("machine"), merged.get("queue"), merged.get("queues"))
     queues: dict[str, QueueConfig] = {}
     for qname, qraw in (merged.get("queues") or {}).items():
         if isinstance(qraw, dict):
             queues[str(qname)] = _merge_queue_cfg(str(qname), qraw)
+            queues[str(qname)].worker.machine(machine)
 
     return DasteamConfig(
         home=resolved_home,
@@ -740,7 +792,7 @@ def load_config(
         allow_unsafe_fs=unsafe_flag,
         queues=queues,
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
-        machine=_machine_cfg(merged.get("machine")),
+        machine=machine,
         scratch_root=_scratch_root(merged.get("scratch")),
         scratch_answerer=_scratch_answerer(merged.get("scratch")),
         scratch_archive=_scratch_archive(merged.get("scratch")),
@@ -752,7 +804,6 @@ def load_config(
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
         daemon=dict(merged["daemon"]) if isinstance(merged.get("daemon"), dict) else {},
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
-        queue_local_name=_queue_local_name(merged.get("queue")),
         levels=LevelTable.from_config(merged.get("levels")),
         capabilities=parse_capabilities(merged.get("capabilities")),
     )

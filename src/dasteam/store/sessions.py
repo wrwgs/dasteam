@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sqlite3
 import uuid
 from typing import Any
@@ -19,6 +18,7 @@ from ..levels import (
     session_level,
 )
 from ..util import (
+    host_name,
     CAPACITY_EXEMPT_ROLES,
     flatten_one_line,
     now_ts,
@@ -97,7 +97,7 @@ class SessionsMixin:
             if slug not in canon_topics:
                 canon_topics.append(slug)
 
-        host_val = host or socket.gethostname()
+        host_val = host or host_name()
         ts = now_ts()
         parent_session = None
         with self._tx(write=True) as conn:
@@ -717,7 +717,7 @@ class SessionsMixin:
                         host, pid, status, state, last_turn_at, heartbeat_at, retired_at, status_at
                     ) VALUES (?, ?, ?, ?, 'script', 'member', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (sid, agent_key, agent_disp, parent, json.dumps(topics_list), socket.gethostname(), os.getpid(),
+                    (sid, agent_key, agent_disp, parent, json.dumps(topics_list), host_name(), os.getpid(),
                      clean, state, ts, ts, ts if state == "done" else None, ts),
                 )
                 self._record_status(conn, session_id=sid, agent_key=agent_key, agent_disp=agent_disp,
@@ -1257,7 +1257,7 @@ class SessionsMixin:
         so a member that does not end a turn can still be moved (`dasteam managed add`)."""
         agent_key, _ = validate_agent(agent)
         canon_topics = [validate_topic(t)[0] for t in topics]
-        host_val = host or socket.gethostname()
+        host_val = host or host_name()
         pid_val = pid if pid is not None else os.getpid()
         ts = now_ts()
         self._check_replaced(conn, session_id)
@@ -1349,7 +1349,7 @@ class SessionsMixin:
         queue. `require_session` (a queued wait of a joined member): `gone` when that session is
         no longer active. `cli_pid`: as for `register_listener`."""
         agent_key, _ = validate_agent(agent)
-        host_val = host or socket.gethostname()
+        host_val = host or host_name()
         pid_val = pid if pid is not None else os.getpid()
         ts = now_ts()
         with self._tx(write=True) as conn:
@@ -1378,7 +1378,7 @@ class SessionsMixin:
             for r in conn.execute(
                 "SELECT * FROM listener_waiters WHERE agent = ? AND waiter_id != ?", (agent_key, listener_id)
             ).fetchall():
-                if r["host"] == socket.gethostname() and not _pid_alive_local(r["pid"]):
+                if r["host"] == host_name() and not _pid_alive_local(r["pid"]):
                     conn.execute("DELETE FROM listener_waiters WHERE waiter_id = ?", (r["waiter_id"],))
                 elif not session_id or r["session_id"] in (session_id, None, ""):
                     others.append(r)
@@ -1447,7 +1447,7 @@ class SessionsMixin:
         stale_s: float | None = None,
     ) -> list[dict[str, Any]]:
         cutoff = now_ts() - (stale_s if stale_s is not None else self.config.listener_stale_s)
-        local_host = socket.gethostname()
+        local_host = host_name()
         clauses = ["heartbeat_at >= ?"]
         params: list[Any] = [cutoff]
         if session_id:
@@ -1512,7 +1512,7 @@ class SessionsMixin:
                 f"SELECT topic, owner, COUNT(*) FROM tasks WHERE state IN ({','.join('?' for _ in WIP_STATES)}) "
                 f"GROUP BY topic, owner", WIP_STATES)} if limits else {}
 
-        local_host = socket.gethostname()
+        local_host = host_name()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
         for lr in lrows:
             ld = dict(lr)

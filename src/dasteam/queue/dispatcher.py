@@ -7,7 +7,6 @@ import math
 import os
 import selectors
 import signal
-import socket
 import sys
 import threading
 import time
@@ -29,7 +28,7 @@ from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
 from ..store.db import LocalStore
-from ..util import StoreBusy, atomic_write_text, day_start, now_ts
+from ..util import StoreBusy, atomic_write_text, day_start, host_name, now_ts
 from . import archive, attempt_files, results
 from .estimator import Estimator
 from .scheduler import (
@@ -196,6 +195,8 @@ class Dispatcher:
         self._workload_run_store_failed = False
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
+        for note in config.machine.notes:
+            print(f"queue {queue_name}: {note}", file=sys.stderr, flush=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
@@ -429,7 +430,7 @@ class Dispatcher:
             self.queue_name,
             "dispatcher_lease",
             {
-                "host": socket.gethostname(),
+                "host": host_name(),
                 "boot": boot_id(),
                 "pid": os.getpid(),
                 "t": now_ts(),
@@ -2470,7 +2471,7 @@ class Dispatcher:
             ):
                 new_cmd: dict[str, Any] = {
                     "t": now,
-                    "dispatcher_host": socket.gethostname(),
+                    "dispatcher_host": host_name(),
                     "run": new_run,
                     "kill": new_kill,
                     "ack_receipts": new_ack,

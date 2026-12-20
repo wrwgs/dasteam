@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import io
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +22,7 @@ from dasteam.msg.cli import run_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_TEMPFAIL
+from dasteam.util import EX_TEMPFAIL, host_name
 
 DEADLINE_S = 20.0  # an upper bound for a condition to appear, never a measured delay
 
@@ -55,7 +54,7 @@ class ListenerCase(unittest.TestCase):
     def stand_in(self, listener_id: str = "first", *, pid: int | None = None) -> None:
         """A live listener of Worker's session (this process stands in for it)."""
         self.store.register_listener(listener_id=listener_id, agent="Worker", topics=["t"], session_id="s-1",
-                                     host=socket.gethostname(), pid=pid or os.getpid())
+                                     host=host_name(), pid=pid or os.getpid())
 
     def waiters(self) -> list[str]:
         return [r["waiter_id"] for r in self.store.query_sql("SELECT waiter_id FROM listener_waiters")]
@@ -186,7 +185,7 @@ class TestQueuedWait(ListenerCase):
 
         # No listener of its own agent is live, so it would claim at once: stand one in for it.
         self.store.register_listener(listener_id="sub-first", agent="Worker.sub", topics=["t"], session_id="sub-1",
-                                     host=socket.gethostname(), pid=os.getpid())
+                                     host=host_name(), pid=os.getpid())
         th = threading.Thread(target=run, daemon=True)
         th.start()
         until(lambda: self.store.query_sql("SELECT 1 FROM listener_waiters WHERE agent = 'worker.sub'"), "queueing")
@@ -200,7 +199,7 @@ class TestQueuedWait(ListenerCase):
         # thread runs again (a loaded host): the wait still ends as a removed session's wait.
         self.store.join_session(session_id="sub-1", agent="Worker.sub", topics=["t"])
         self.store.register_listener(listener_id="sub-first", agent="Worker.sub", topics=["t"], session_id="sub-1",
-                                     host=socket.gethostname(), pid=os.getpid())
+                                     host=host_name(), pid=os.getpid())
         left = threading.Event()
         get_session = self.store.get_session
 
@@ -240,7 +239,7 @@ class TestQueuedWait(ListenerCase):
         with self.store._tx(write=True) as conn:  # a waiter row alone: nobody listens
             conn.execute(
                 "INSERT INTO listener_waiters(waiter_id, session_id, agent, host, pid, queued_at, heartbeat_at) "
-                "VALUES ('w', 's-1', 'worker', ?, ?, 0, 0)", (socket.gethostname(), os.getpid()))
+                "VALUES ('w', 's-1', 'worker', ?, ?, 0, 0)", (host_name(), os.getpid()))
         self.assertEqual(listening(), [False])
         self.stand_in()
         self.assertEqual(listening(), [True])
@@ -255,7 +254,7 @@ class TestQueuedWaitRemote(ListenerCase):
             remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
             local = self.store
             local.register_listener(listener_id="first", agent="Worker", topics=["t"], session_id="s-1",
-                                    host=socket.gethostname(), pid=os.getpid())
+                                    host=host_name(), pid=os.getpid())
             out: dict[str, Any] = {}
             b = self.start_wait("b", out, store=remote, timeout_s=DEADLINE_S)
             until(lambda: local.query_sql("SELECT 1 FROM listener_waiters"), "the wait to queue")

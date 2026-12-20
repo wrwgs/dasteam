@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import re
-import socket
 import tempfile
 import time
 import unittest
@@ -18,6 +17,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect
+from dasteam.util import host_name
 
 os.environ["DASTEAM_CGROUP"] = "off"
 
@@ -49,7 +49,7 @@ class TestJobOrder(unittest.TestCase):
                               label=job_id, manifest=m, approval=approval)
         if running:
             self.store.update_job_state(job_id=job_id, state="running", shards=[
-                {"shard_id": "s0", "state": "running", "started_at": time.time(), "attempt_host": socket.gethostname()}])
+                {"shard_id": "s0", "state": "running", "started_at": time.time(), "attempt_host": host_name()}])
         time.sleep(0.002)  # distinct created_at
 
     def order(self, cpu: dict[str, float] | None = None) -> list[str]:

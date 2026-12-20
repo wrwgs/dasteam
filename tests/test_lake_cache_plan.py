@@ -6,7 +6,6 @@ import contextlib
 import io
 import json
 import os
-import socket
 import tempfile
 import time
 import unittest
@@ -17,6 +16,7 @@ from dasteam.scratch import cache as scratch_cache
 from dasteam.config import load_config
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.db import LocalStore
+from dasteam.util import host_name
 
 
 HEX = "0123456789abcdef"
@@ -130,7 +130,7 @@ class TestLakeCachePlan(unittest.TestCase):
         payload = json.loads(out.read_text())
         self.assertEqual(payload["kind"], "lake-cache-plan")
         self.assertEqual(payload["version"], 1)
-        self.assertEqual(payload["host"], socket.gethostname().split(".", 1)[0])
+        self.assertEqual(payload["host"], host_name().split(".", 1)[0])
         self.assertEqual(payload["caller"], "Priam")
         self.assertEqual(payload["totals"]["planned_apparent_bytes"], 777)
         self.assertIn("dry run", stdout.getvalue())

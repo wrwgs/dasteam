@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -52,7 +51,7 @@ from ..queue.predictor import train_lock_path
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..tui.web import lock_name, page_url, parse_listen, serve_dashboard, terminal_link
-from ..util import StoreBusy, UsageError
+from ..util import StoreBusy, UsageError, host_name
 from .monitor import configured_monitor
 from .recovery import Recovery
 from .recovery import lock_path as recovery_lock
@@ -151,7 +150,7 @@ class Control:
         self.config = config
         self.queue = queue
         self.named = named  # several dispatchers: say which
-        self.host = socket.gethostname()
+        self.host = host_name()
 
     def name(self, role: Role) -> str:
         return f"{role.name} {self.queue}" if role.per_queue and self.named else role.name

@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
 import sys
 import tempfile
 import threading
@@ -16,7 +15,7 @@ from ..config import DasteamConfig
 from ..msg.service import _guard_local
 from ..platform.local_guard import LocalServerGuard
 from ..platform import singleton
-from ..util import UsageError, handle_stop_signals, validate_topic
+from ..util import UsageError, handle_stop_signals, host_name, validate_topic
 
 NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check --status \"...\"` (add "
           "`--free L6=1`, your free slots by level, unless you are an architect) and handle it.")
@@ -25,7 +24,7 @@ CHANNEL_NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `
 
 
 def directory(config: DasteamConfig) -> Path:
-    return config.home / "recovery" / socket.gethostname()
+    return config.home / "recovery" / host_name()
 
 
 def lock_path(config: DasteamConfig) -> Path:
@@ -65,7 +64,7 @@ def register(store, config, agent, topics, sid, thread, socket_path, manager, wa
     session = store.get_session(session_id=sid)
     if (not session or session["state"] != "active" or session["cli"] != "codex"
             or session["agent"] != agent.lower() or session.get("parent_agent")
-            or session["host"] != socket.gethostname()
+            or session["host"] != host_name()
             or (session.get("thread_id") or sid) != thread):
         raise UsageError("recovery requires this host's active Codex root session and its original thread")
     if not singleton.holder(lock_path(config)):
@@ -96,11 +95,11 @@ class Recovery:
     def reconcile(self, path):
         reg = json.loads(path.read_text())
         sid = reg["sid"]
-        key = f"codex-recovery-{socket.gethostname()}-{path.stem}"
+        key = f"codex-recovery-{host_name()}-{path.stem}"
         cursor = path.with_suffix(".cursor")
         session = self.store.get_session(session_id=sid)
         if (not session or session["state"] != "active" or session["cli"] != "codex"
-                or session["host"] != socket.gethostname() or session["agent"] != reg["agent"]
+                or session["host"] != host_name() or session["agent"] != reg["agent"]
                 or session.get("parent_agent") or (session.get("thread_id") or sid) != reg["thread"]):
             self.release(key)
             path.unlink(missing_ok=True)
@@ -123,7 +122,7 @@ class Recovery:
                 return
             if not previous or previous[1] != reg or not self.store.heartbeat_listener(listener_id=key)["ok"]:
                 self.store.register_listener(listener_id=key, agent=reg["agent"], topics=reg["topics"],
-                                             mode=reg["mode"], session_id=sid, host=socket.gethostname(), pid=os.getpid())
+                                             mode=reg["mode"], session_id=sid, host=host_name(), pid=os.getpid())
             self.listeners[key] = now, reg
             if key not in self.guards:
                 self.guards[key] = LocalServerGuard(self.store, self.config.local, session_id=sid)

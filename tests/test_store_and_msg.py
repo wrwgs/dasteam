@@ -18,7 +18,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import MIGRATION_FLOOR, SCHEMA_VERSION, LocalStore
-from dasteam.util import EX_USAGE, StoreBusy, UsageError
+from dasteam.util import EX_USAGE, StoreBusy, UsageError, host_name
 
 
 class TestStoreAndMsg(unittest.TestCase):
@@ -282,7 +282,6 @@ class TestStoreAndMsg(unittest.TestCase):
         import io
         import json
         import os
-        import socket
         from contextlib import redirect_stderr, redirect_stdout
         from unittest import mock
 
@@ -295,7 +294,7 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store.join_session(session_id="s-1", agent="Worker", topics=["one"])
         # A listener already runs for the session (this live process stands in for it).
         self.store.register_listener(listener_id="first", agent="Worker", topics=["one"], mode="direct",
-                                     session_id="s-1", host=socket.gethostname(), pid=os.getpid())
+                                     session_id="s-1", host=host_name(), pid=os.getpid())
         # A second wait queues behind it (here it ends at its timeout) and leaves the live listener alone.
         started = time.monotonic()
         rc, _ = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",

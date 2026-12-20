@@ -1,5 +1,12 @@
 # Daemons: what runs on a machine
 
+A **machine** is one host with its build server, named `[machine] name` (by default its short
+host name; [machines.md](machines.md)). A **container** is one of the environments on it that
+share the machine's `$DASTEAM_HOME`. What is one per container is keyed by its host name
+(`util.host_name`): the `serve`, web and recovery locks, the recovery directory, a session's host,
+a lock's holder and the hosts a queue's `train_hosts` names; a managed team's bridge is keyed by
+`$DASTEAM_HOST_NAME`, else the host name (`managed_host`).
+
 `dasteam up` starts the daemons wanted on this host, detached, with logs in
 `$DASTEAM_HOME/logs`; `dasteam down`, `restart` and `status` act on them. Each holds a lock file
 in `$DASTEAM_HOME` that names its host and pid, so a second one, in any container sharing that

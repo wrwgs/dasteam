@@ -14,14 +14,13 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import sys
 from pathlib import Path
 from typing import Any
 
 from ..config import LocalConfig
 from .metrics import named_process_trees, proc_cpu_seconds, proc_private_gib, process_table
-from ..util import now_ts
+from ..util import host_name, now_ts
 
 # Environment variables naming the CLI session a process was started from, most specific first.
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "DASTEAM_SESSION_ID")
@@ -60,7 +59,7 @@ class LocalServerGuard:
         self.session_id = session_id
         self.orphans = orphans
         self.sender = sender
-        self.host = socket.gethostname()
+        self.host = host_name()
         self.report_name = f"local:{self.host}:{'orphans' if orphans else session_id}"
         self.state: dict[str, list[float]] | None = None  # root pid -> [cpu, active_at, stopping_at]
         self.fresh_s = 120.0

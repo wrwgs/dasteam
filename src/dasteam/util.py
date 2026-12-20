@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import signal
+import socket
 import socketserver
 import json
 import tempfile
@@ -394,3 +395,12 @@ def split_csv(values: list[str] | None) -> list[str]:
 def emit_json(obj: Any) -> None:
     """A command's `--json` output."""
     print(json.dumps(obj, indent=2, default=str))
+
+
+def host_name() -> str:
+    """This host's name, `socket.gethostname()`: what a container's own state is keyed and
+    checked by (the serve, web and recovery locks, the recovery directory, a session's and a
+    listener's host, a lock's holder, the hosts a queue's `train_hosts` names). A managed team's
+    bridge is keyed by `managed.team.managed_host` instead (`$DASTEAM_HOST_NAME`, else this), and
+    a machine (`[machine] name`) may hold several hosts sharing one home."""
+    return socket.gethostname()

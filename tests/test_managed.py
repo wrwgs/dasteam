@@ -293,7 +293,7 @@ class TestManagedTmux(unittest.TestCase):
         self.assertEqual(mg.host, "dev2")
         self.assertEqual(Managed(self.h.store, self.h.config, tmux=self.h.tmux, env=self.h.env).host,
                          socket.gethostname())
-        self.h.config.queue_local_name = "allegro"  # shared by every container: not the host
+        self.h.config.machine.name = "allegro"  # shared by every container: not the host
         self.assertEqual(mg.create("alpha")["host"], "dev2")
         self.assertEqual(mg.list()[0]["host"], "dev2")
         # a second container configured with the same name is the same host: refused
@@ -1319,7 +1319,7 @@ class TestDaemonRoles(unittest.TestCase):
 
             cfg.managed.clear()
             store.create_topic("alpha")
-            cfg.queue_local_name = "allegro"  # shared by every container: a team keyed by it is not here
+            cfg.machine.name = "allegro"  # shared by every container: a team keyed by it is not here
             store.create_managed_team(host="allegro", topic="alpha", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
             store.rehost_managed_team(old="allegro", host="dev2")
