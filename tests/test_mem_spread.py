@@ -170,9 +170,8 @@ class TestFloor(unittest.TestCase):
 class TestRankBound(unittest.TestCase):
     """The order-statistic bound (`mem_spread.rank_bound`): once a command's window holds enough
     clean runs, `r = ceil((1 - alpha) (n + 1))`, the `r`-th smallest of its peak sizes (`Fit.
-    rank_size_gib`) is the reservation in place of the t quantile and the floor (defined exactly
-    when the `r`-th smallest score `Fit.rank_s` is). #115 reserved the score bound scaled from the
-    planned typical; `TestRankSize` pins why the size's own bound replaced it."""
+    rank_size_gib`) is the reservation in place of the t quantile and the floor. `TestRankSize`
+    pins why the size bound replaced the score bound."""
 
     KEY, FAM = "p|tool c", "p|tool"
 
@@ -183,7 +182,7 @@ class TestRankBound(unittest.TestCase):
         """What the t gives with the same fit and floor (the reservation below 49 clean runs)."""
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None
-        t = mem_spread.reservation_gib(typ, f._replace(rank_s=None, rank_size_gib=None), h.spread.alpha)
+        t = mem_spread.reservation_gib(typ, f._replace(rank_size_gib=None), h.spread.alpha)
         return max(typ, min(t, h.mem_cap_gib(self.KEY, self.FAM)))
 
     def test_a_fifty_clean_runs_reserve_their_order_statistic(self) -> None:
@@ -200,11 +199,24 @@ class TestRankBound(unittest.TestCase):
         self.assertLess(sizes[-1], 5.0)
         self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 5.0), 5.0)
 
+    def test_command_fit_computes_only_the_peak_size_bound(self) -> None:
+        runs = _command(random.Random(1), self.KEY, self.FAM, 50, 1000)
+        h = self._hist(runs)
+        with mock.patch.object(mem_spread, "rank_bound", wraps=mem_spread.rank_bound) as bound:
+            f = h.mem_spread(self.KEY, self.FAM)
+        bound.assert_called_once()
+        sizes, censored_count, alpha = bound.call_args.args
+        self.assertCountEqual(sizes, [r["anon_gib"] for r in runs])
+        self.assertEqual(censored_count, 0)
+        self.assertEqual(alpha, h.spread.alpha)
+        assert f is not None
+        self.assertEqual(f.rank_size_gib, max(sizes))
+
     def test_b_48_clean_runs_keep_the_t(self) -> None:
         h = self._hist(_command(random.Random(1), self.KEY, self.FAM, 48, 1000))
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None
-        self.assertIsNone(f.rank_s)  # r = ceil(0.98 * 49) = 49 > 48
+        self.assertIsNone(f.rank_size_gib)  # r = ceil(0.98 * 49) = 49 > 48
         self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), self._t_reservation(h, 4.0))
 
     def test_c_one_kill_in_the_window_keeps_the_t(self) -> None:
@@ -212,11 +224,11 @@ class TestRankBound(unittest.TestCase):
         h = self._hist([*_command(random.Random(1), self.KEY, self.FAM, 49, 1000), kill])
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None and f.n == 50
-        self.assertIsNone(f.rank_s)  # r = 50 > 49 uncensored: the kill counts as +inf
+        self.assertIsNone(f.rank_size_gib)  # r = 50 > 49 uncensored: the kill counts as +inf
         self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), self._t_reservation(h, 4.0))
         # once the kill has left the window (50 clean runs after it), the bound is back
         later = self._hist([kill, *_command(random.Random(2), self.KEY, self.FAM, 50, 10000)])
-        self.assertIsNotNone(later.mem_spread(self.KEY, self.FAM).rank_s)  # type: ignore[union-attr]
+        self.assertIsNotNone(later.mem_spread(self.KEY, self.FAM).rank_size_gib)  # type: ignore[union-attr]
 
     def test_d_the_floor_is_under_the_size_bound(self) -> None:
         """Updated from #115 ("the floor still applies": planned at 3 GiB the score bound scaled
@@ -257,7 +269,7 @@ class TestRankBound(unittest.TestCase):
         self.assertGreaterEqual(share, 0.02 - 0.005)
 
     def test_f_the_bound_is_made_once_per_run_end(self) -> None:
-        """A fit makes both bounds, of the scores and of the sizes (two sorts; #115 made one)."""
+        """A command fit caches the size bound until the next run is recorded."""
         h = self._hist(_command(random.Random(1), self.KEY, self.FAM, 60, 1000))
         calls = [0]
         real = mem_spread.rank_bound
@@ -267,26 +279,26 @@ class TestRankBound(unittest.TestCase):
             return real(*a, **k)
         with mock.patch.object(mem_spread, "rank_bound", counting):
             first = h.mem_reservation_gib(self.KEY, self.FAM, 4.0)
-            self.assertEqual(calls[0], 2)
+            self.assertEqual(calls[0], 1)
             for _ in range(100):
                 self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), first)
-            self.assertEqual(calls[0], 2)  # nothing recorded: no sort, the cached bound
+            self.assertEqual(calls[0], 1)  # nothing recorded: no sort, the cached bound
             h.advance([_row(h.rows[-1]["id"] + 1, self.KEY, self.FAM, 9.0, 4.0)], 0.0)
             self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), 9.0, places=12)  # the new largest size
-            self.assertEqual(calls[0], 4)
+            self.assertEqual(calls[0], 2)
 
     def test_g_edges_of_the_rank(self) -> None:
         rb = mem_spread.rank_bound
-        scores = [float(i) for i in range(1, 101)]
+        peaks = [float(i) for i in range(1, 101)]
         self.assertIsNone(rb([], 0, 0.02))
-        self.assertIsNone(rb(scores[:48], 0, 0.02))  # r = 49 > 48
-        self.assertEqual(rb(scores[:49], 0, 0.02), 49.0)  # r = ceil(0.98 * 50) = 49: the largest
-        self.assertEqual(rb(scores[:50], 0, 0.02), 50.0)  # r = 50: the largest
-        self.assertIsNone(rb(scores[:49], 1, 0.02))  # n = 50, a censored score: r = 50 > 49
-        self.assertEqual(rb(scores, 0, 0.02), 99.0)  # n = 100: r = ceil(98.98) = 99, the second largest
-        self.assertEqual(rb(scores[:99], 1, 0.02), 99.0)  # the censored one is the largest; r = 99 <= 99
-        self.assertEqual(rb(list(reversed(scores[:50])), 0, 0.02), 50.0)  # order of the runs does not matter
-        self.assertEqual(rb(scores[:19], 0, 0.05), 19.0)  # alpha 5 %: n >= 19, r = ceil(0.95 * 20) = 19
+        self.assertIsNone(rb(peaks[:48], 0, 0.02))  # r = 49 > 48
+        self.assertEqual(rb(peaks[:49], 0, 0.02), 49.0)  # r = ceil(0.98 * 50) = 49: the largest
+        self.assertEqual(rb(peaks[:50], 0, 0.02), 50.0)  # r = 50: the largest
+        self.assertIsNone(rb(peaks[:49], 1, 0.02))  # n = 50, a censored peak: r = 50 > 49
+        self.assertEqual(rb(peaks, 0, 0.02), 99.0)  # n = 100: r = ceil(98.98) = 99, the second largest
+        self.assertEqual(rb(peaks[:99], 1, 0.02), 99.0)  # the censored one is the largest; r = 99 <= 99
+        self.assertEqual(rb(list(reversed(peaks[:50])), 0, 0.02), 50.0)  # order of the runs does not matter
+        self.assertEqual(rb(peaks[:19], 0, 0.05), 19.0)  # alpha 5 %: n >= 19, r = ceil(0.95 * 20) = 19
 
 
 class TestRankSize(unittest.TestCase):
@@ -363,7 +375,7 @@ class TestRankSize(unittest.TestCase):
         h = self._hist(rows)
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None and f.n == 50
-        self.assertIsNone(f.rank_s)
+        self.assertIsNone(f.rank_size_gib)
         for typ in (0.14, 1.0, 4.0):
             self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, typ), self._t_reservation(h, rows, typ),
                                    places=12)
@@ -374,7 +386,7 @@ class TestRankSize(unittest.TestCase):
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None and f.n == 48
         self.assertEqual(self._r(48), 49)  # r > n: undefined
-        self.assertIsNone(f.rank_s)
+        self.assertIsNone(f.rank_size_gib)
         for typ in (0.14, 1.0, 4.0):
             self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, typ), self._t_reservation(h, rows, typ),
                                    places=12)
@@ -391,17 +403,17 @@ class TestRankSize(unittest.TestCase):
         self.assertEqual(h.shard_reservation_gib({"key_exact": self.KEY, "key_family": self.FAM, "mem_cap_gib": cap}, 2.0),
                          cap)
         f = h.mem_spread(self.KEY, self.FAM)
-        assert f is not None and f.rank_s is not None
+        assert f is not None and f.rank_size_gib is not None
         self.assertEqual(f.rank_size_gib, largest)
 
-    def test_e_the_size_bound_is_defined_exactly_when_the_score_bound_is(self) -> None:
-        cases = [self._bimodal(n, seed=n) for n in (30, 48, 49, 50, 60)]
-        cases.append([*self._bimodal(49), _row(9000, self.KEY, self.FAM, 6.5, 6.0, censored=True)])
-        cases.append([_row(900, self.KEY, self.FAM, 6.5, 6.0, censored=True), *self._bimodal(50)])  # left the window
-        for rows in cases:
-            f = self._hist(rows).mem_spread(self.KEY, self.FAM)
-            assert f is not None
-            self.assertEqual(f.rank_size_gib is None, f.rank_s is None)
+    def test_e_the_size_bound_uses_the_last_fifty_scored_runs(self) -> None:
+        for n in (49, 50, 60):
+            with self.subTest(n=n):
+                rows = self._bimodal(n, seed=n)
+                rows[0]["anon_gib"] = 10.0  # the largest peak leaves the window at n = 60
+                f = self._hist(rows).mem_spread(self.KEY, self.FAM)
+                assert f is not None
+                self.assertEqual(f.rank_size_gib, max(row["anon_gib"] for row in rows[-50:]))
 
 
 class TestFallbackChain(unittest.TestCase):
@@ -454,7 +466,7 @@ class TestExceedanceTarget(unittest.TestCase):
         for c in range(120):
             bound = h.mem_reservation_gib(f"s|cmd {c}", f"s|fam {c}", 4.0)
             assert bound is not None
-            self.assertIsNone(h.mem_spread(f"s|cmd {c}", f"s|fam {c}").rank_s)  # type: ignore[union-attr]
+            self.assertIsNone(h.mem_spread(f"s|cmd {c}", f"s|fam {c}").rank_size_gib)  # type: ignore[union-attr]
             for _ in range(50):
                 peak = math.expm1(math.log1p(4.0) + 0.05 + 0.1 * t_draw())
                 past += peak > bound

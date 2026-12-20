@@ -45,9 +45,8 @@ uncensored runs (`rank_bound`). If the command's runs are exchangeable, a next r
 with a chance of at most `(n + 1 - r) / (n + 1) <= alpha`, for any distribution. At alpha 2 %
 that needs `n >= 49` and no censored run in the window, and at `n = 50` it is the largest value,
 passed with a chance of 1 / 51 = 1.96 %. The command's fit carries it for its peak sizes
-(`Fit.rank_size_gib`, GiB) and for its scores (`Fit.rank_s`, `log1p` units), defined together
-(the same `r` over the same runs), else None (then the t applies); a family's and the global fit
-carry none.
+(`Fit.rank_size_gib`, GiB), else None (then the t applies); a family's and the global fit carry
+none.
 
 The reservation takes the bound of the sizes, not the bound of the scores scaled from the
 typical: that assumes `peak / typ` is one distribution across runs, and it is not for a key that
@@ -112,15 +111,14 @@ _ND = NormalDist()
 class Fit(NamedTuple):
     """A fitted score distribution: location and scale (`log1p` units) of the t (or normal), and
     the number of scored runs it was fitted on (the pseudo-runs not counted); for a command's own
-    fit, its floor (`floor_gib`, GiB) and its order-statistic bounds of the scores (`rank_s`,
-    `log1p` units) and of the sizes (`rank_size_gib`, GiB), both None while its window has too few
-    uncensored runs; else None."""
+    fit, its floor (`floor_gib`, GiB) and the order-statistic bound of its peak sizes
+    (`rank_size_gib`, GiB). The bound is None while its window has too few uncensored runs.
+    Family and global fits have neither a floor nor a size bound."""
 
     loc: float
     scale: float
     n: int
     floor_gib: float | None = None
-    rank_s: float | None = None
     rank_size_gib: float | None = None
 
 
@@ -296,8 +294,8 @@ def floor_gib(sizes: Sequence[float], alpha: float) -> float | None:
 
 def rank_bound(uncensored: Sequence[float], n_censored: int, alpha: float) -> float | None:
     """The order-statistic bound of a command's runs (module docstring, "Order-statistic bound"),
-    of their scores or of their sizes: of the `n` values, `uncensored` and `n_censored` censored
-    ones counted as `+inf`, the `r`-th smallest, `r = ceil((1 - alpha) (n + 1))`; None when `r` is
+    the `r`-th smallest of their peaks, `r = ceil((1 - alpha) (n + 1))`. The `n` runs include
+    `uncensored` peaks and `n_censored` censored peaks counted as `+inf`. The bound is None when `r` is
     above the number of uncensored values (too few runs, or a censored one among the top
     `n + 1 - r`). Cost: a sort of the uncensored values. (`(1 - alpha) (n + 1)` is ceiled with a
     guard of 1e-9, as `floor_gib`.)"""
@@ -438,9 +436,8 @@ class MemSpread:
     def command_fit(self, key_exact: str, rows: Sequence[Row] | None, fam: tuple[tuple[Any, ...], Fit | None],
                     valid: Callable[[Row], bool]) -> Fit | None:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
-        their sizes (`floor_gib`) and the order-statistic bounds of their scores (`rank_s`) and of
-        their sizes (`rank_size_gib`), defined together (the same `r` over the same runs); the
-        family's without one."""
+        their sizes (`floor_gib`) and the order-statistic bound of their peak sizes
+        (`rank_size_gib`). With no scored runs, use the family's fit."""
         version = (_version(rows), fam[0])
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
@@ -451,7 +448,6 @@ class MemSpread:
             own = fit(unc, cen, f, nu=self.nu)
             assert own is not None  # a prior and scores: a fit
             f = own._replace(floor_gib=floor_gib(unc_sizes + cen_sizes, self.alpha),
-                             rank_s=rank_bound(unc, len(cen), self.alpha),
                              rank_size_gib=rank_bound(unc_sizes, len(cen_sizes), self.alpha))
         self._cmd[key_exact] = (version, f)
         return f
