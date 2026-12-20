@@ -32,8 +32,25 @@ class TestFetchFromAKeyedServer(unittest.TestCase):
                "build_hosts": [{"build_id": "B", "host": "allegro", "state": "done", "via": "key", "source": "t1"}]}
         fake = object.__new__(Dispatcher)
         fake.qcfg = QueueConfig(archive_transfer=True)
-        fetch_from = Dispatcher._fetch_from(fake, [job], {}, {"allegro": {"archive": {"ssh": "allegro"}}})
+        online = {"allegro": {"archive": {"ssh": "allegro"}, "platform": "Linux-aarch64"},
+                  "moderato": {"platform": "Linux-aarch64"}}
+        fetch_from = Dispatcher._fetch_from(fake, [job], {}, online)
         self.assertEqual(fetch_from("j", "B", "moderato"), ("allegro", None))
+
+
+class TestFetchOnlyBetweenLikePlatforms(unittest.TestCase):
+    def test_a_fetch_is_offered_only_between_workers_of_the_same_platform(self) -> None:
+        job = {"id": "j", "shards": [{"shard_id": "B", "state": "done"}],
+               "build_hosts": [{"build_id": "B", "host": "allegro", "state": "done", "source": "t1"}]}
+        fake = object.__new__(Dispatcher)
+        fake.qcfg = QueueConfig(archive_transfer=True)
+        allegro = {"archive": {"ssh": "allegro"}, "platform": "Linux-aarch64"}
+        for mac, offered in [({"platform": "Linux-aarch64"}, ("allegro", None)),
+                             ({"platform": "Darwin-arm64"}, None),
+                             ({}, None)]:  # a worker that publishes none (older code) is like none
+            with self.subTest(mac=mac):
+                fetch_from = Dispatcher._fetch_from(fake, [job], {}, {"allegro": allegro, "mac": mac})
+                self.assertEqual(fetch_from("j", "B", "mac"), offered)
 
 
 if __name__ == "__main__":

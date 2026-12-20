@@ -29,7 +29,8 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, process_table
+from ..platform.metrics import (DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, platform_id,
+                                process_table)
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
@@ -151,6 +152,7 @@ class QueueWorker:
         if checkout_limit is None:
             checkout_limit = worker_cfg.checkout_limit
         self.name = validate_worker_name(name or config.machine.name)
+        self.platform = platform_id()  # published: archives come only from workers of the same
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -1006,6 +1008,7 @@ class QueueWorker:
             "boot": boot_id(),
             "pid": os.getpid(),
             "commit": code_commit(),  # of the dasteam code it runs (`queue workers`)
+            "platform": self.platform,  # archives are fetched only between workers of the same (`queue workers`)
             "t": now,
             "seen_cmd_t": seen_cmd_t,
             "containment": self.containment.name,

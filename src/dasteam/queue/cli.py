@@ -1584,6 +1584,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "age_s": round(age_s, 1),
             "host": val.get("host"),
             "commit": val.get("commit"),  # of the dasteam code it runs
+            "platform": val.get("platform"),  # archives are fetched only between workers of the same
             "containment": val.get("containment"),
             "running": len(val.get("units") or {}),
             "cpu_budget": val.get("cpu_budget"),
@@ -1614,8 +1615,9 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                f" from {co.get('url')}") if co.get("url") else ""
         code = f" code={str(it['commit'])[:12]}" if it.get("commit") else ""
         only = f" only={','.join(it['only'])}" if it["only"] else ""
+        plat = f" {it['platform']}" if it.get("platform") else ""
         print(
-            f"{it['name']:<14} {st:<12}{code} run={it['running']} "
+            f"{it['name']:<14} {st:<12}{code}{plat} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{cos}"

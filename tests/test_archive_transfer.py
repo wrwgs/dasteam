@@ -7,7 +7,9 @@ B's outputs there, which come as the archive mac2 packs and keeps, fetched from 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import subprocess
@@ -20,6 +22,7 @@ from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.archive import output_bytes
+from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import TERMINAL_SHARD_STATES, archive_row_spec
@@ -190,6 +193,25 @@ class TestArchiveTransfer(TempDirCase):
         self.assertNotIn("B#pack@mac2", [s["shard_id"] for s in job["shards"]])
         self.assert_built_on_the_coordinator()
         self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
+
+    def test_a_server_of_another_platform_is_fetched_from_by_none(self) -> None:
+        # mac2 runs on another system or architecture: its outputs serve nothing on the
+        # coordinator, which builds B itself; mac2 packs nothing. `queue workers` shows each one's.
+        self.worker.platform = "Other-arch"
+        job = self.run_job()
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertEqual([s["shard_id"] for s in job["shards"] if "#pack@" in s["shard_id"]], [])
+        rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
+        self.assertEqual({h: (r["state"], r["via"]) for (b, h), r in rows.items()},
+                         {"mac2": ("done", None), COORDINATOR: ("done", None)})  # built on each platform
+        self.assert_built_on_the_coordinator()
+        self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli(["--home", str(self.tmp / "home1"), "workers"]), 0)
+        lines = {ln.split()[0]: ln for ln in out.getvalue().splitlines() if ln.split()}
+        self.assertIn(" Other-arch ", lines["mac2"])
+        self.assertIn(f" {self.c.workers[COORDINATOR].platform} ", lines[COORDINATOR])
 
     def test_a_pack_that_fails_builds_instead(self) -> None:
         # mac2's archive directory cannot be made (a file is in its place): the pack fails, the
