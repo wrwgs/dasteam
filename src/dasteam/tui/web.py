@@ -343,8 +343,10 @@ class Dashboard:
         except UsageError:
             return None
         events = t.get("events") or []
+        tm = self.store.task_messages(task_id=task_id, limit=TASK_MESSAGES)
         return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS),
-                "messages": [_popup_message(m) for m in self.store.task_messages(task_id=task_id)[-TASK_MESSAGES:]]}
+                "messages": [_popup_message(m) for m in tm["messages"]],
+                "earlier_messages": max(0, tm["total"] - len(tm["messages"]))}
 
     def dismiss_alert(self, alert_id: int) -> dict[str, Any]:
         result = self.store.dismiss_alert(alert_id=alert_id)

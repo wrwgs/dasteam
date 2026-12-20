@@ -854,12 +854,15 @@ class MailMixin:
         with self._tx(write=False) as conn:
             return self._hydrate_messages(conn, [int(i) for i in ids])
 
-    def task_messages(self, *, task_id: int) -> list[dict[str, Any]]:
-        """The messages about a task (mail with its `task_id`), oldest first."""
+    def task_messages(self, *, task_id: int, limit: int = 30) -> dict[str, Any]:
+        """The latest `limit` messages about a task (mail with its `task_id`), oldest first, and
+        `total`, how many there are (`idx_messages_task` serves both)."""
         with self._tx(write=False) as conn:
+            total = conn.execute("SELECT COUNT(*) FROM messages WHERE task_id = ?", (int(task_id),)).fetchone()[0]
             ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM messages WHERE task_id = ? ORDER BY id ASC", (int(task_id),)).fetchall()]
-            return sorted(self._hydrate_messages(conn, ids), key=lambda m: m["id"])
+                "SELECT id FROM messages WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+                (int(task_id), max(0, int(limit)))).fetchall()]
+            return {"messages": sorted(self._hydrate_messages(conn, ids), key=lambda m: m["id"]), "total": total}
 
     def get_thread(self, message_id: int) -> list[dict[str, Any]]:
         with self._tx(write=False) as conn:

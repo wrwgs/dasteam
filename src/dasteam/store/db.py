@@ -235,6 +235,8 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_topic_seq ON messages(topic, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender, created_at);
+-- A task's messages (the dashboard's task popup). Additive: the schema script runs at every open.
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
 
 CREATE TABLE IF NOT EXISTS message_recipients (
     message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
