@@ -514,6 +514,9 @@ def collect(
 
     # Teams that still have a member who has not left or retired: a finished team's tasks and
     # alerts stay in the store but are not shown.
+    # Topics archived with `msg topic archive`: their mails stay in the feed and searchable, but the
+    # page's team selector leaves them out.
+    archived = sorted(t["name"] for t in store.list_topics(include_archived=True) if t.get("archived_at") is not None)
     live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
 
     used = mem_used_gib(m)
@@ -542,6 +545,7 @@ def collect(
                     "capacity": capacity_text(r)}
                    for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
+        "archived_topics": archived,
         "messages": shape_messages(msgs, config, bodies=bodies),
     }
     if mail_as:
