@@ -632,6 +632,10 @@ class Dispatcher:
             self._wake.clear()
 
     def _release_lock(self) -> None:
+        """Release this dispatcher's resources after its source writer has stopped."""
+        if self._source_sweep_thread is not None:
+            self._source_sweep_thread.join()
+            self._source_sweep_thread = None
         if self.run_store is not None:
             self.run_store.close()
             self.run_store = None
