@@ -31,7 +31,7 @@ from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV,
-                                  MANAGED_START_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
+                                  MANAGED_START_ENV, MEMBER_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
@@ -50,6 +50,19 @@ from http.server import BaseHTTPRequestHandler
 def remote(home: str | None = None) -> list[str]:  # of `home`, the one a fake pane runs with, else the process's
     sock = Path(home) / ".codex" / "app-server-control" / "app-server-control.sock" if home else default_codex_socket()
     return ["--remote", f"unix://{sock}"]
+
+
+def cli_args(argv: str) -> list[str]:
+    """A recorded Codex command line without the options that set its tool commands' environment
+    (`test_codex_tool_commands_are_in_the_members_session` checks those)."""
+    args = argv.splitlines()
+    keep: list[str] = []
+    while args:
+        if args[0] == "-c" and len(args) > 1 and args[1].startswith("shell_environment_policy.set."):
+            del args[:2]
+        else:
+            keep.append(args.pop(0))
+    return keep
 
 RESUME_PROMPT = ('Your session was restarted: re-arm your listener (background `msg wait --status "..." --free <your free slots>`) '
                  "and continue.")
@@ -273,6 +286,11 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(codex.launch_argv("hi", "T1", proxy="staging"),
                          ["codex", "--proxy=staging", "resume", "T1", "hi"])  # a gateway session runs without the shared server
         self.assertNotIn("--remote", codex.launch_argv("hi", None, proxy="prod"))
+        # Codex sets its tool commands' environment by options (they run in the shared server);
+        # a CLI that runs them below itself passes them on by inheritance.
+        self.assertEqual(codex.launch_argv("hi", "T1", tool_env={"A": 'x"y'}),
+                         ["codex", "resume", *remote(), "-c", 'shell_environment_policy.set.A="x\\"y"', "T1", "hi"])
+        self.assertEqual(claude.launch_argv("hi", None, tool_env={"A": "x"}), ["claude", "hi"])
         self.assertEqual(agy.launch_argv("hi", None, proxy="prod"), ["agy", "--proxy=prod", "--prompt-interactive", "hi"])
         with self.assertRaisesRegex(ValueError, "grok is not launched through the LLM gateway launcher"):
             grok.launch_argv("hi", None, proxy="prod")
@@ -324,6 +342,28 @@ class TestManagedTmux(unittest.TestCase):
         self.assertIn("alpha is managed on dev2 (was h1)", out.getvalue())
         self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "dev2")
 
+    def test_codex_tool_commands_are_in_the_members_session(self) -> None:
+        """Codex runs a thread's tool commands in the host's shared server, whose environment is not
+        the client's: the member's session reaches them only through the thread's
+        `shell_environment_policy.set`, so its first `msg join` passes `join_refusal`."""
+        self.mg.create("alpha")
+        self.add("Ares", cli="codex")
+        argv = self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines()
+        client = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "codex-Ares.env").splitlines()
+                      if "=" in line)
+        prefix = "shell_environment_policy.set."
+        tool = {}  # what Codex sets in a tool command over the server's environment, here none of the member's
+        for flag, value in zip(argv, argv[1:]):
+            if flag == "-c" and value.startswith(prefix):
+                name, toml = value[len(prefix):].split("=", 1)
+                tool[name] = json.loads(toml)
+        self.assertEqual(tool, {"DASTEAM_URL": "",  # none in the client: empty, which is unset
+                                **{k: client[k] for k in MEMBER_ENV if k in client and k != MANAGED_START_ENV}})
+        self.assertEqual(tool[MANAGED_ENV], "alpha/Ares")
+        self.assertEqual(tool["TMUX"], client["TMUX"])
+        self.assertIsNone(join_refusal(self.h.store, "Ares", ["alpha"], tool))
+        self.assertIsNotNone(join_refusal(self.h.store, "Ares", ["alpha"], {}))  # the server's own environment
+
     def test_create_add_list_attach_remove_destroy(self) -> None:
         team = self.mg.create("alpha", "You are {name} ({role}) of {team} on {host} in {cwd}.")
         self.assertTrue(team["server_started"])
@@ -335,7 +375,7 @@ class TestManagedTmux(unittest.TestCase):
         self.add("Ares", cli="codex", prompt="Only for Ares")
         argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
         self.assertEqual(argv, ["--model", "opus", "--flag", f"You are Hermes (developer) of alpha on h1 in {self.h.work}."])
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Only for Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Only for Ares"])
         env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
         self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
         self.assertEqual(env[MANAGED_START_ENV],
@@ -571,12 +611,12 @@ class TestLifecycle(unittest.TestCase):
         self.mg.add("Hermes", cli="codex", role="developer", cwd=str(self.h.work),
                     model="m", args=["--no-alt-screen"], prompt="First input")
         self.argv = self.h.out / "codex-Hermes.argv"
-        self.assertEqual(self.next_argv(), [*remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "First input"])
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), [*remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "First input"])
         self.h.store.join_session(session_id="SESSION", thread_id="THREAD", agent="Hermes",
                                   topics=["alpha"], cli="codex", host=socket.gethostname())
         self.argv.unlink()
         self.mg.restart("Hermes")
-        self.assertEqual(self.next_argv(),
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)),
                          ["resume", *remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "THREAD",
                           "Welcome back, Hermes of alpha."])
 
@@ -769,7 +809,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
         self.assertIn("close its old terminal", " ".join(said))
         self.assertNotIn("ending its running CLI", " ".join(said))
 
@@ -784,7 +824,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(m["moved"])
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])
         self.assertIn("close its old terminal", " ".join(said))
 
     def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
@@ -1057,12 +1097,12 @@ class TestBridge(unittest.TestCase):
         self.assertEqual((code, res.get("started")), (200, True), res)
         self.assertIn("Rejoin alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
         code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "explode"}, token=self.token)
-        self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset)"))
+        self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset, remove)"))
 
         code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hi Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hi Ares"])
         code, res = http_json(self.url, "POST", "/add", {"name": "Iris", "cli": "agy", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi", "proxy": "prod"},
                               token=self.token)
@@ -1084,6 +1124,19 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("does not run", res["error"])
         self.assertFalse(self.h.tmux.running())
+
+    def test_bridge_remove_keeps_the_active_refusal_and_removes_asleep(self) -> None:
+        self.h.store.join_session(session_id="S-Hermes", agent="Hermes", topics=["alpha"], cli="claude", host="h1")
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Hermes has not retired (`msg retire --as Hermes`, or `remove --force`)", res["error"])
+        self.assertIsNotNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.h.store.leave_session(session_id="S-Hermes", done_status="DONE")
+        self.mg.stop("Hermes")
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove", "fresh": False}, token=self.token)
+        self.assertEqual((code, res["name"]), (200, "Hermes"), res)
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
 
     def test_file_reads_a_named_text_file_read_only(self) -> None:
         (self.h.work / "src").mkdir()
@@ -1457,7 +1510,7 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
                          self.dash.token)
         self.assertEqual((code, res.get("name")), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hello Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hello Ares"])
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
 

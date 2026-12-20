@@ -40,7 +40,7 @@ The Team card lists the members and leads to their terminals; it holds no termin
 
 - **Rows.** One row per member: name, role, CLI and model, last seen, status. Sub-agents fold under their parent.
 - **Managed members.** In a managed team shown (the selected one, or each in the all-teams view, while the page has the token), a member's row also shows its session state (running, exited, no session) and a terminal mark, filled while its terminal card is open. A managed member that is not on the roster (stopped, or never joined) has a row too, after the others.
-- **Asleep members.** Members whose CLI does not run are dimmed and folded under `▸ N asleep` at the end of the team; whether a team's fold is open is kept per browser. Each keeps its **Start** button.
+- **Asleep members.** Members whose CLI does not run are dimmed and folded under `▸ N asleep` at the end of the team; whether a team's fold is open is kept per browser. Each keeps its **Start** button. **Remove** is available on its row and exited terminal card, asks to confirm the member's name, and refuses an active member with the backend's reason. On success both the row and terminal card disappear with the next managed snapshot.
 - **One list.** The roster is one list, whatever the card's width.
 - **Click.** A click on a managed member's row opens its terminal card, or brings it into view and gives it the keys when it is open. A click on another row does nothing.
 - **Kept across refreshes.** The roster is keyed by team and member: a snapshot updates the rows in place and moves only those whose place changed, so it does not flicker.

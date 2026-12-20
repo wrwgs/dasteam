@@ -35,6 +35,9 @@ from .tmux import SOCKET, Tmux
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
 MANAGED_ENV = "DASTEAM_MANAGED"
 MANAGED_START_ENV = "DASTEAM_MANAGED_START"  # the credential of the registration's latest pane start
+# What places a process in a member's session, as `join_refusal` reads it, and the store `run` gives it:
+# `run` passes them to the member's tool commands where they do not inherit its CLI's environment.
+MEMBER_ENV = (MANAGED_ENV, MANAGED_START_ENV, "TMUX", "DASTEAM_HOME", "DASTEAM_URL")
 HOST_NAME_ENV = "DASTEAM_HOST_NAME"  # what a host is called (a container's name), else its host name
 # The placeholders of the prompt templates (first, resume, reset). `level` and `free` are the
 # member's as its last session of its CLI recorded them, `listener` the command that arms a
@@ -45,7 +48,7 @@ DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name}
                   "and follow the team skill.")
 DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener ({listener}) and continue."
 # The lifecycle controls of a member (`dasteam managed`, the bridge, the dashboard's terminal cards).
-CONTROLS = ("start", "stop", "restart", "reset")
+CONTROLS = ("start", "stop", "restart", "reset", "remove")
 DEFAULT_RESET_TEMPLATE = (
     "Your session was reset: a new conversation, your earlier context is gone. Rejoin {team} as {name} with role "
     "{role} (`msg join --as {name} --topic {team} --role {role}`), level {level}, free slots {free} as last "
@@ -862,7 +865,6 @@ class Managed:
             prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
-        argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [], proxy=m.get("proxy"))
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
         env[MANAGED_ENV] = f"{team['topic']}/{m['name']}"
         env["DASTEAM_HOME"] = str(self.config.home)
@@ -870,6 +872,15 @@ class Managed:
             env["DASTEAM_URL"] = self.config.url
         else:
             env.pop("DASTEAM_URL", None)
+        # The member's tool commands (its `msg join` first) are in its session as its CLI is. The start
+        # token only for a member with an execution host, the one `join_refusal` checks it for: an
+        # option is on the CLI's command line, which every user of the host can read.
+        tool_env = {k: env[k] for k in MEMBER_ENV if k in env and (k != MANAGED_START_ENV or m.get("host"))}
+        # Without a URL here the server's own DASTEAM_URL would reach them: an empty one is unset to
+        # `load_config`, so they resolve the store as the CLI's own processes do.
+        tool_env.setdefault("DASTEAM_URL", "")
+        argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [], proxy=m.get("proxy"),
+                              tool_env=tool_env)
         how = f"resuming {resume}" if resume else "reset" if reset else "fresh"
         print(f"dasteam managed: {m['name']} ({m['cli']}, {how}) in {m['cwd']} at "
               f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
@@ -883,5 +894,5 @@ class Managed:
 
 
 __all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV",
-           "MANAGED_START_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name",
+           "MANAGED_START_ENV", "MEMBER_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name",
            "run_model"]

@@ -11,6 +11,7 @@ import time
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -667,6 +668,16 @@ assert.equal(cssColor("--term"), "#ccd4df");
             return r.status, json.loads(r.read() or b"{}")
         finally:
             conn.close()
+
+    def test_remove_control_forwards_to_the_existing_bridge_path(self) -> None:
+        with mock.patch.object(self.dash, "bridge_call", return_value=(200, {"name": "Ares"})) as call:
+            status, res = self.post({"action": "remove", "fresh": False}, self.dash.token,
+                                    path="/term/t1/Ares/control")
+        self.assertEqual((status, res), (200, {"name": "Ares"}))
+        call.assert_called_once_with("t1", "/control/Ares", {"action": "remove", "fresh": False}, timeout=60.0)
+        with mock.patch.object(self.dash, "bridge_call", return_value=(400, {"error": "Ares has not retired"})) as call:
+            status, res = self.post({"action": "remove"}, self.dash.token, path="/term/t1/Ares/control")
+        self.assertEqual((status, res["error"]), (400, "Ares has not retired"))
 
     def test_close_waits_for_the_refresh_in_progress(self) -> None:
         # A refresh reads the store and config.toml in the home (opening the database creates its
