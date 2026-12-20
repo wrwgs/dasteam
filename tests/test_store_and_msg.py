@@ -469,5 +469,86 @@ class TestStoreAndMsg(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_pipe_read_end_closed(self) -> None:
+        import os
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from dasteam.msg.service import _stdout_pipe_closed
+        from dasteam.platform import process as platform_process
+        from dasteam.platform.process import pipe_read_end_closed
+
+        # Non-fd stdout (e.g. StringIO) and non-pipe fds are never treated as closed pipes.
+        with mock.patch("dasteam.msg.service.sys.stdout", io.StringIO()):
+            self.assertFalse(_stdout_pipe_closed())
+        with tempfile.TemporaryFile() as f:
+            self.assertFalse(pipe_read_end_closed(f.fileno()))
+        with open(os.devnull, "w") as f:
+            self.assertFalse(pipe_read_end_closed(f.fileno()))
+
+        # Duplicated read ends: stays open until the last reader closes.
+        r_fd, w_fd = os.pipe()
+        r2_fd = os.dup(r_fd)
+        try:
+            self.assertFalse(pipe_read_end_closed(w_fd))
+            os.close(r_fd)
+            r_fd = -1
+            self.assertFalse(pipe_read_end_closed(w_fd))
+            os.close(r2_fd)
+            r2_fd = -1
+            self.assertTrue(pipe_read_end_closed(w_fd))
+        finally:
+            for fd in (r_fd, r2_fd, w_fd):
+                if fd >= 0:
+                    os.close(fd)
+
+        # Full pipe buffer with an open reader must still report False, then True once closed.
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(w_fd, False)
+            while True:
+                try:
+                    os.write(w_fd, b"x" * 4096)
+                except BlockingIOError:
+                    break
+            self.assertFalse(pipe_read_end_closed(w_fd))
+            os.close(r_fd)
+            r_fd = -1
+            self.assertTrue(pipe_read_end_closed(w_fd))
+        finally:
+            for fd in (r_fd, w_fd):
+                if fd >= 0:
+                    os.close(fd)
+
+        # Closed fd returns False without raising.
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        os.close(w_fd)
+        self.assertFalse(pipe_read_end_closed(w_fd))
+
+        # kqueue fallback (macOS/BSD) when select.poll is unavailable.
+        if hasattr(select, "kqueue"):
+            kq_only = SimpleNamespace(
+                kqueue=select.kqueue,
+                kevent=select.kevent,
+                KQ_FILTER_WRITE=select.KQ_FILTER_WRITE,
+                KQ_EV_ADD=select.KQ_EV_ADD,
+                KQ_EV_ONESHOT=select.KQ_EV_ONESHOT,
+                KQ_EV_EOF=select.KQ_EV_EOF,
+                KQ_EV_ERROR=select.KQ_EV_ERROR,
+            )
+            r_fd, w_fd = os.pipe()
+            try:
+                with mock.patch.object(platform_process, "select", kq_only):
+                    self.assertFalse(pipe_read_end_closed(w_fd))
+                    os.close(r_fd)
+                    r_fd = -1
+                    self.assertTrue(pipe_read_end_closed(w_fd))
+            finally:
+                for fd in (r_fd, w_fd):
+                    if fd >= 0:
+                        os.close(fd)
+
 if __name__ == "__main__":
     unittest.main()

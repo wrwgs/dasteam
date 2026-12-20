@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-import select
 import signal
-import stat
 import sys
 import time
 import uuid
@@ -18,6 +16,7 @@ from ..store.client import RemoteStore
 from ..store.common import classify_peer_listeners
 from ..store.db import LocalStore
 from ..platform.local_guard import LocalServerGuard
+from ..platform.process import pipe_read_end_closed
 from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, host_name, now_ts, validate_topic
 
 # A status is stale once its member has kept working this long after setting it. Activity is
@@ -165,18 +164,11 @@ def _guard_local(guard: LocalServerGuard) -> None:
 
 def _stdout_pipe_closed() -> bool:
     """True when stdout is a pipe (FIFO) whose read end is closed so no caller can read output."""
-    if not hasattr(select, "poll"):
-        return False
     try:
         fd = sys.stdout.fileno()
-        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-            return False
-        poller = select.poll()
-        poller.register(fd, 0)
-        events = poller.poll(0)
-        return bool(events and (events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL)))
     except Exception:
         return False
+    return pipe_read_end_closed(fd)
 
 
 def _is_orphaned(init_ppid: int) -> bool:

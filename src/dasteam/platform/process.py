@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import select
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -127,3 +129,42 @@ def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset
             return None if shared is not None and shared(pid) else pid
         pid = ppid
     return None
+
+
+def pipe_read_end_closed(fd: int) -> bool:
+    """True when `fd` is a pipe (FIFO) whose read end is closed so no reader can consume writes.
+
+    On Linux `poll(fd, 0)` reports `POLLERR` once the read end closes, whereas on macOS/BSD
+    `poll` is backed by kqueue and registers no filter for `events == 0`, returning no events even
+    after `PIPE_EOF`. Requesting `POLLOUT` registers the write filter on both OSes (`POLLHUP` on
+    macOS, `POLLERR` on Linux) without false positives while a reader remains open (empty or full
+    buffer). Falls back to `select.kqueue` (`KQ_FILTER_WRITE` / `KQ_EV_EOF`) if `select.poll` is
+    absent.
+    """
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+    except OSError:
+        return False
+    if hasattr(select, "poll"):
+        try:
+            poller = select.poll()
+            poller.register(fd, select.POLLOUT)
+            events = poller.poll(0)
+            return bool(events and (events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL)))
+        except OSError:
+            return False
+    if hasattr(select, "kqueue"):
+        try:
+            kq = select.kqueue()
+        except OSError:
+            return False
+        try:
+            ev = select.kevent(fd, filter=select.KQ_FILTER_WRITE, flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+            events = kq.control([ev], 1, 0)
+            return bool(events and (events[0].flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR)))
+        except OSError:
+            return False
+        finally:
+            kq.close()
+    return False
