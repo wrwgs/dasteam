@@ -23,8 +23,8 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 
 
 - **Team**: the roster with each member's role, CLI, model and level, a remote execution host when its managed registration has one, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open. In a managed team, the selected one or each in the all-teams view, a click on a member opens its terminal card ([managed.md](managed.md#terminals-on-the-web-page)); the card also names a remote execution host. After its members, a managed team has its plain shells and **+ Terminal**, which opens a login shell in `$HOME` on the team's host in a card of its own, beside the member cards; its **×** ends the shell ([managed.md](managed.md#plain-shells)).
-- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory, plus its running/ready summary and the model's status chip ([prediction.md](prediction.md#the-models-status)). A chip per host keeps its running shards, CPU against its budget and backpressure, and brings its worker's metrics into the shared [Machines card](#the-machines-card). The Queue itself holds these jobs, queue status and host chips; the detailed worker view belongs in that card.
-- **Machines**: one placeable card with every worker's CPU figure and CPU/free-memory histories, current memory parts, disk, averaged swap and offline heartbeat age. Each `Free` value and its history form one unbreakable unit. Detailed rows cover containment, capabilities, CPU budgets and limits, available memory/room, backpressure, and jobs on the machine. The host chips share this worker view; Queue keeps only summary and host chips. Offline workers keep their identity and heartbeat age, not current measurements or curves.
+- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory, plus its running/ready summary and the model's status chip ([prediction.md](prediction.md#the-models-status)).
+- **[Machines](#the-machines-card)** shows one compact row per worker with its name, online or offline status, CPU load, used memory and running shard count.
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([monitor.md](monitor.md#github-watches)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), each its full list, filtered by the selected team.
 
@@ -34,16 +34,18 @@ For each managed team, the browser remembers the **Run on** choice, working dire
 
 ### The Machines card
 
-A click (or a tap on a phone) on a host's chip reveals that worker in the one placeable Machines card, alongside every other worker. Clicking it again focuses the same worker without moving the card. The selected worker keeps its outline across snapshots. The card shows what the snapshot provides, and leaves a row out when its value is unknown:
+Hover over a machine name, focus it with Tab or tap it to see details. On a phone, open **Machines** first. The sheet fits a short list and scrolls for longer lists. The `[web] layout` setting controls whether the card and its phone button appear.
 
-- the worker and its host name; online, or offline with the age of its last heartbeat;
-- containment, capabilities (or `probing`) and missing capabilities with the reason;
-- CPU budget, CPU limit, queue CPU measured/counted, throttled CPU;
-- current memory parts with a free-memory history beside `Free`, disk space, available memory and remaining room, and averaged swap with one decimal and its up-to-60-second interval;
-- containment and capabilities remain visible when offline, while current measurements and histories are withheld;
-- the jobs running on it: id, label, shards, cores and memory.
+The details include the following when reported.
 
-Repeated clicks on a host bring that card and worker back into view without resetting the saved per-team arrangement. The phone uses the same popup sheet as the other non-roster cards, hidden until opened by its chip. Closing the phone's sheet returns to the roster. On desktop, a worker chip is a button only when `[web] layout` includes the Machines card; `[web] layout` controls both that chip action and the card's visibility, as it does for the other cards.
+- Host name, heartbeat age, containment, capabilities (or `probing`) and reasons for missing capabilities.
+- Worker code commit and checkout counts (ready, total and limit).
+- CPU history, budget and limit, measured and counted queue CPU, throttling, backpressure and exclusive shard status.
+- Memory used by services, servers and everything else. The remainder includes queue shards, whose usage is also shown separately. The free-memory history appears beside `Free`.
+- Available memory, remaining room, disk space and average swap-out over up to 60 seconds.
+- Running jobs with their IDs, labels, shards, cores and memory.
+
+Offline workers keep their identity, last heartbeat age, containment and capabilities. The page hides their current measurements and histories.
 
 The last-hour series come from the existing web-process ring buffer (one point per 30 s, at most 120 per machine). A missing series supplies no curve or averaged-rate estimate; an observed zero alone is displayed as `Swap 0`. The same bounded snapshot data drives both the compact measurements and the detail rows, so showing both views adds no further data requests or sampling.
 
@@ -57,8 +59,8 @@ A card is a section of the page with a header, a body and a size. Its width is i
 
 | Card | Min width | Min height | Content |
 |---|---|---|---|
-| Queue | 390 px | 200 px | the queue summary, job rows and host summary chips |
-| Machines | 390 px | 200 px | CPU/free-memory histories, current memory parts, averaged swap and worker details |
+| Queue | 390 px | 200 px | the queue summary, model status and job rows |
+| Machines | 390 px | 80 px | worker status, CPU load, used memory and running shards |
 | Team (roster) | 340 px | 160 px | the navigator ([below](#team-roster-as-a-navigator)) |
 | Messages | 340 px | 200 px | the full list, filtered |
 | Tasks | 340 px | 160 px | the full list |
@@ -239,8 +241,8 @@ The page sends `POST /api/jobs/prio` `{"id", "prio"}` and `POST /api/jobs/cancel
 | `[>= NNm]` | roster | the status is stale |
 | `[down: usage limit, resets 17:00 PST]` | roster | the CLI stopped on a failure ([team.md](team.md#members-down-and-takeover)) |
 | `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([scheduling.md](scheduling.md#the-scheduler)); hover for words |
-| `◔` `▤` | host chips | backpressure: CPU throttled, memory reclaim |
-| `offline` | host chips | no heartbeat for 30 s (the chip stays an hour) |
+| `◔` `▤` | machine details | backpressure: CPU throttled, memory reclaim |
+| `offline` | Machines | no heartbeat for 30 s (the row stays an hour) |
 | `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |
 | `high?`, `excl?`, `excl✗` | `queue list` | approval pending; denied |
 | bold / grey `ᵈ`, `✓ ✗ …`, `↓` | PRs | ready / draft; required checks passed, failed, pending; stacked on another PR |

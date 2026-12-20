@@ -71,6 +71,7 @@ class TestMachineDetails(unittest.TestCase):
         self.job("j-split", ["moderato"])
         self.heartbeat("moderato", 2.0, host="mod.example", cores_effective=16.0, swap_out_mib_s=1.25, throttled_cores=0.75,
                        queue_priv_gib=1.5, mem_headroom_gib=17.0, containment="podman",
+                       commit="abc123", checkouts={"ready": 1, "checkouts": 3, "limit": 8, "url": "private"},
                        capabilities={"probes": {"lean": "x", "cargo": "y"}, "has": ["lean"], "absent": {"cargo": "not found"}},
                        units={"u1": {"job_id": "j-split", "shard_id": "s2", "alive": True, "mem_gib": 1.5}})
         self.heartbeat("gone", 600.0, host="gone.example", cores_effective=4.0, containment="none",
@@ -85,6 +86,8 @@ class TestMachineDetails(unittest.TestCase):
         workers = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
         self.assertEqual([(w["name"], w["online"]) for w in workers], [("gone", False), ("moderato", True)])
         gone, moderato = workers
+        self.assertEqual(moderato["commit"], "abc123")
+        self.assertEqual(moderato["checkouts"], {"ready": 1, "checkouts": 3, "limit": 8})
         # An online worker: the dispatcher's view with what its heartbeat adds.
         self.assertEqual({k: moderato.get(k) for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores",
                                                        "queue_priv_gib", "mem_headroom_gib",
@@ -223,14 +226,10 @@ const document = { createElement: t => new N(t), createElementNS: (ns, t) => new
 const window = { matchMedia: () => ({ matches: false }), addEventListener() {}, innerWidth: 1200, innerHeight: 800 };
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
-const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 const machineCode = page.slice(page.indexOf("function workerChip("), page.indexOf("function renderJobs("));
-const layoutHas = new Set(["machines"]);
-const narrowLayout = () => false;
 snap.host.machine_name = "presto";
-const ui = { machineFocus: "machine:default:presto" };
-eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), fn("memParts"), machineCode,
-      "globalThis.api = { chips: () => snap.queue.workers.map(workerChip), show: w => { box.replaceChildren(...[machineCard(w)].flat(9).filter(k => k != null)); }, memParts }"].join("\n"));
+eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), machineCode,
+      "globalThis.api = { chips: () => snap.queue.workers.map(workerChip), show: w => { box.replaceChildren(...[machineCard(w)].flat(9).filter(k => k != null)); } }"].join("\n"));
 const rows = () => { const n = box.all(); const dt = n.filter(x => x.tag === "dt").map(x => x.textContent);
   const dd = n.filter(x => x.tag === "dd").map(x => x.textContent); return Object.fromEntries(dt.map((k, i) => [k, dd[i]])); };
 const memoryPartsOf = n => n.all().filter(x => x.className.split(" ").includes("wmem"))
@@ -242,16 +241,16 @@ for (const c of [presto, lento, gone]) {
   assert.ok(!/⚙/.test(c.textContent), c.textContent);
   assert.ok(!/lean|cargo|probing|capabilit/.test(c.textContent + (c.attrs.title || "")), c.attrs.title);
 }
-assert.ok(presto.textContent.startsWith("@presto") && presto.textContent.includes("▤"), presto.textContent);
-assert.equal(gone.textContent, "@goneoffline");
+assert.ok(presto.textContent.startsWith("@presto"), presto.textContent);
+assert.equal(gone.textContent, "@gone");
 api.show(snap.queue.workers[0]);
 const r = rows();
 assert.deepEqual(r, {
   "Machine": "worker", "Heartbeat": "3s ago", "Containment": "cgroup", "Capabilities": "lean, cargo",
   "CPU budget": "6.0c", "CPU limit": "8.0c (its cores)", "Queue CPU now": "2.5c measured · 3.0c counted",
-  "Memory available": "40G · room 32G", "Backpressure": "memory reclaim",
+  "Memory available": "40G · room 32G", "Backpressure": "▤ memory reclaim (reclaim)", "Queue shards": "3.5G",
   "Exclusive": "draining for a waiting exclusive shard", "Running": "2 shards" });
-assert.deepEqual(memoryPartsOf(box), ["Queue shards 3.5G", "Free 20G"]);
+assert.deepEqual(memoryPartsOf(box), ["Free 20G"]);
 assert.ok(!("Swap out (average)" in r), "swap appears only in the compact measurement line");
 const free = box.all().find(n => n.className.split(" ").includes("mfree"));
 assert.equal(free.children[0].textContent, "Free 20G");
@@ -269,9 +268,9 @@ const x0 = Number(lines[0].attrs.points.split(",")[0]);
 assert.ok(x0 > 80, lines[0].attrs.points);
 api.show(snap.queue.workers[1]);
 // Only known partial metrics, with unknown resources and intervals omitted.
-assert.deepEqual(rows(), { "Machine": "worker", "Capabilities": "probing", "CPU budget": "4.0c", "Backpressure": "none",
+assert.deepEqual(rows(), { "Machine": "worker", "Capabilities": "probing", "Queue shards": "1.5G", "CPU budget": "4.0c", "Backpressure": "none",
                              "Exclusive": "no", "Running": "0 shards" });
-assert.deepEqual(memoryPartsOf(box), ["Queue shards 1.5G", "Free 10G"]);
+assert.deepEqual(memoryPartsOf(box), ["Free 10G"]);
 assert.ok(!box.textContent.includes("Rest"), box.textContent);
 assert.ok(!/undefined|NaN|null/.test(box.textContent), box.textContent);
 assert.equal(box.all().filter(n => n.tag === "svg").length, 0, "missing intervals do not produce curves");
@@ -328,35 +327,32 @@ const document = { createElement: t => new N(t), createElementNS: (ns, t) => new
 const window = { addEventListener() {} };
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
-const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 const machineCode = page.slice(page.indexOf("function workerChip("), page.indexOf("function renderJobs("));
-const narrowLayout = () => false;
-const layoutHas = new Set(["machines"]);
-eval([fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), fn("memParts"), machineCode].join("\n"));
+eval([fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), machineCode].join("\n"));
 const text = n => n.all().map(x => x.textContent).join("");
-const initial = machineRows(snap).map(({ worker }) => el("div", { class: "wentry" }, ...machineCard(worker)));
+const initial = machineRows(snap).map(machineCard);
 assert.equal(initial.length, 2, "the dashboard worker is rendered once, not duplicated");
 assert.equal(text(initial[0]).includes("25% CPU of 4c"), true);
 assert.equal(text(initial[0]).includes("Disk 100g/500g free"), true);
-for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G"])
+for (const part of ["Services 2.0G", "Servers 6.5G", "Rest 32G", "Free 20G"])
   assert.ok(text(initial[0]).includes(part), `${part}: ${text(initial[0])}`);
 assert.ok(text(initial[0]).includes("90.0 GiB/min avg"), "both 1024 and 2048 MiB/s average to 90 GiB/min");
 assert.ok(initial[0].all().some(n => n.attrs.title && n.attrs.title.includes("60 seconds")), "the average's tooltip names its window");
 assert.equal(text(initial[0]).includes("0.0c/"), false, "missing queue budgets are not invented");
 for (const row of initial) assert.equal(row.all().filter(n => n.tag === "svg").length, 2, "separate CPU and available-memory curves");
-for (const part of ["Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G"])
+for (const part of ["Services 1.0G", "Servers 2.0G", "Rest 7.0G", "Free 22G"])
   assert.ok(text(initial[1]).includes(part), `${part}: ${text(initial[1])}`);
 assert.equal(text(initial[1]).includes("50g/100g free"), true);
 // Three machines: an incomplete but online worker shows no invented remainder or zero budget.
 snap.queue.workers.push({ name: "partial", queue: "default" });
-const three = machineRows(snap).map(({ worker }) => el("div", { class: "wentry" }, ...machineCard(worker)));
+const three = machineRows(snap).map(machineCard);
 assert.equal(three.length, 3);
 assert.equal(/undefined|NaN|null/.test(text(three[2])), false);
 assert.equal(three[2].all().filter(n => n.tag === "svg").length, 0, "no series exists for the partial worker");
 // A stale worker has its age, but no stale number or history, even if the series still holds old data.
 snap.machine_series.machines.default.stale = { cpu: [99.0], mem: [99.0], swap: [99999.0] };
 snap.queue.workers.push({ name: "stale", queue: "default", online: false, seen_t: snap.t - 600.0 });
-const withStale = machineRows(snap).map(({ worker }) => el("div", { class: "wentry" }, ...machineCard(worker))), stale = withStale[withStale.length - 1];
+const withStale = machineRows(snap).map(machineCard), stale = withStale[withStale.length - 1];
 assert.equal(text(stale).includes("last heartbeat 10m ago; no current measurements"), true);
 assert.equal(text(stale).includes("99G"), false);
 assert.equal(text(stale).includes("99999"), false);
