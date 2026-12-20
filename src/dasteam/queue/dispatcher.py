@@ -2562,7 +2562,7 @@ class Dispatcher:
                 st.next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                 if cand.tree == "host" and machine in st.tree_jobs:
                     st.tree_jobs[machine].add(j["id"])
-                self.estimator.started(key, attempt_n, machine, shadow, default)
+                self.estimator.started(key, attempt_n, machine, shadow)
                 st.accounts.aged_dispatches += 1
                 st.started_n += 1
             self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch)

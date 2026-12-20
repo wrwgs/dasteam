@@ -30,7 +30,8 @@ from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
-from dasteam.queue.workload_model import LEGACY_PREFIX
+from dasteam.queue.estimator import model_tokens
+from dasteam.queue.workload_model import LEGACY_PREFIX, model_profile
 from dasteam.store.db import LocalStore
 from cluster import Cluster
 
@@ -427,6 +428,55 @@ class TestSourceDecides(unittest.TestCase):
         self.assertAlmostEqual(est["typical"], 1.0, places=4)
         self.assertEqual(len(est["raw"]), 8)
         self.assertAlmostEqual(est["raw"][7], 1.0, places=4)
+
+
+class TestOneModel(unittest.TestCase):
+    def test_an_untagged_and_a_tagged_shard_are_estimated_by_the_same_weights(self) -> None:
+        """One model estimates every shard. Its high peak is 30 GiB for a shard known by the marker
+        token `legacy:<BIG>`, 1 GiB for any other: the untagged shard U, whose command holds the
+        marker, waits on memory; the tagged shards T and O, whose commands hold it too, are known
+        by their workload tokens and start, planned by the same weights (`est.src` model, the raw
+        roll of their model tokens). Memory history: T's profile is listed for workload identity,
+        so its memory key is its workload; O's is not, so its memory key stays its command, while
+        the model still knows it by its workload tokens."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        h = model_harness(Path(td.name), "model", {BIG: {7: 30.0}}, workload_identity=True,
+                          workload_identity_profiles=["listed"])
+        self.addCleanup(h.close)
+        filled(h)
+        h.submit("j-a", [
+            {"after": [], "id": "U", "kind": "task", "cmd": cmd("u", BIG), "cores": 1, "expected_s": 30},
+            {"after": [], "id": "T", "kind": "task", "cmd": cmd("t", BIG), "cores": 1, "expected_s": 30,
+             "profile": "listed", "workload": {"version": 1, "items": ["t"]}},
+            {"after": [], "id": "O", "kind": "task", "cmd": cmd("o", BIG), "cores": 1, "expected_s": 30,
+             "profile": "other", "workload": {"version": 1, "items": ["o"]}},
+        ])
+        h.tick()
+        shards = {s["shard_id"]: s for s in h.store.get_job("j-a")["shards"]}
+        self.assertEqual((shards["U"]["state"], shards["U"].get("blocked_why")), ("ready", "mem"))
+        self.assertEqual((shards["T"]["state"], shards["O"]["state"]), ("running", "running"))
+        self.assertEqual(tick_events(h)[-1]["est"]["src"], "model")
+        specs = {s["id"]: s for s in h.store.get_job("j-a")["manifest"]["shards"]}
+        history = History(h.store.load_shard_history(queue_name=QUEUE), h.cfg.queue_config(QUEUE))
+        self.assertEqual(history.memory_key(specs["T"]), specs["T"]["key_workload"])
+        self.assertEqual(history.memory_key(specs["O"]), specs["O"]["key_exact"])
+        weights = ModelWeights(weights_path(h.cfg.home, QUEUE))
+        self.addCleanup(weights.close)
+        for sid in ("T", "O"):
+            ev = start_events(h, sid)[-1]
+            spec = specs[sid]
+            self.assertEqual(ev["est"]["src"], "model")
+            tokens = model_tokens(spec)
+            self.assertEqual(tokens[0], spec["key_workload"])
+            self.assertEqual(start_default(ev), default_estimate(history, spec))  # the default's own, computed once
+            raw = weights.roll(tokens, model_profile(spec), [], "w1", start_default(ev), None)
+            self.assertEqual(len(ev["est"]["raw"]), 8)
+            self.assertAlmostEqual(ev["est"]["raw"][7], raw[7], places=4)
+            self.assertAlmostEqual(ev["est"]["raw"][7], 1.0, places=4)
+        # nothing of the separate workload model's is read or written
+        for root in (h.cfg.home, h.cfg.logs_dir):
+            self.assertFalse((root / "workload-v2-roll").exists())
 
 
 class TestDeclaredMemory(unittest.TestCase):

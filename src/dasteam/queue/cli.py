@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import os
 import sys
@@ -1711,8 +1710,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     try:
         status = switch.status(now)
         info = switch.info(now)
-        pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name),
-                                        dataclasses.replace(qcfg, workload_identity=False)), now)
+        pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
         rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
                               config.machine.name)
     finally:

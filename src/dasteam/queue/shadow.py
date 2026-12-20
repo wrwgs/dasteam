@@ -81,8 +81,7 @@ class ShadowRecorder:
 
     def predict(self, machine: str, spec: Mapping[str, Any], tokens: Sequence[str],
                 neighbours: Sequence[Sequence[str]], history: History, now: float,
-                raw: Sequence[float] | None = None, *,
-                default_spec: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+                raw: Sequence[float] | None = None) -> dict[str, Any] | None:
         """The shadow's predictions for a shard about to start on `machine` beside `neighbours`, as
         its `start` event records them (`shadow`: `steps`, `model`, `raw`, `default`); None when
         the shadow is off, without valid weights, or when the prediction fails (said once). `raw`:
@@ -90,15 +89,14 @@ class ShadowRecorder:
         if not self.cfg.predictor_shadow:
             return None
         try:
-            model_default = spec if default_spec is None else default_spec
             weights = self.switch.shadow_weights(now)
             if weights is None:
                 return None
             if raw is None:
                 raw = weights.roll(tokens, model_profile(spec), neighbours, machine,
-                                   default_estimate(history, model_default), input_size(spec.get("inputs_size")))
+                                   default_estimate(history, spec), input_size(spec.get("inputs_size")))
             model = self.calibrator.apply(raw, now)
-            d = DefaultPredictor(history).shard_need(ShardQuery(model_default, tuple(tokens), 0.0))
+            d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
             default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,
                        d.peak_hi_gib)
         except Exception as e:  # never fail a tick over a shadow prediction

@@ -25,8 +25,8 @@ from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, single_shard_manifest, size_inputs, validate_manifest
 from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
-from dasteam.queue.workload_model import NAMESPACE, model_key, shard_tokens
-from dasteam.queue.shadow import ShadowRecorder
+from dasteam.queue.workload_model import model_key, shard_tokens
+from dasteam.queue.predictor import PredictorSwitch
 from dasteam.queue.scheduler import (
     Accounts,
     History,
@@ -537,18 +537,16 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
         self._run_workload_worker(restart_dispatcher=False)
 
     def test_restart_and_optional_shadow_failure(self) -> None:
-        predict = ShadowRecorder.predict
         failures = []
 
-        def fail_workload_shadow(shadow, *args, **kwargs):
-            if NAMESPACE in str(shadow.log.path):
-                failures.append(True)
-                raise RuntimeError("injected optional shadow failure")
-            return predict(shadow, *args, **kwargs)
+        def fail_shadow(switch, *args, **kwargs):
+            failures.append(True)
+            raise RuntimeError("injected optional shadow failure")
 
-        with mock.patch.object(ShadowRecorder, "predict", fail_workload_shadow):
+        # a shadow prediction that fails gives no prediction: the shards start and run
+        with mock.patch.object(PredictorSwitch, "shadow_weights", fail_shadow):
             self._run_workload_worker()
-        self.assertEqual(failures, [True])
+        self.assertTrue(failures)
 
     def _run_workload_worker(self, *, restart_dispatcher: bool = True) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -565,6 +563,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
                 workload_identity=True,
+                predictor_shadow=True,
             )
             home1.mkdir(parents=True, exist_ok=True)
             store1 = LocalStore(cfg1)
@@ -745,7 +744,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             self.assertNotIn("workload", event)
                     [tagged_history] = [row for row in hist_rows if row["key_exact"] == expected["key_exact"]]
                     self.assertEqual(tagged_history["key_workload"], expected["key_workload"])
-                    self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
+                    self.assertEqual(start["est"]["src"], "default")  # the queue's predictor setting
                     self.assertNotIn("workload_model", start)  # the start event carries no model payload
                     self.assertEqual(start["tokens"], remote_run["tokens"])
                     if restart_dispatcher:  # the dispatcher holding its lock writes the run-data file
@@ -779,7 +778,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     cfg1.queues["default"].workload_identity = False
                     disp = Dispatcher(store1, cfg1, queue_name="default")
                     disp._acquire_lock()
-                    self.assertIsNone(disp.estimator.workload_switch)
                     self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
                     self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:

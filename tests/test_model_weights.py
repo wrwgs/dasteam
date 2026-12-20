@@ -307,44 +307,35 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual(len(self.logged), 5)
         self.assertIn("default applies (weights invalid: bad checksum)", self.sw.status(NOW + 3603))
 
-    def test_workload_default_and_raw_roll_ignore_divergent_legacy_histories(self) -> None:
-        left = {"key_exact": "route|cmd /first/output", "key_family": "route",
+    def test_the_defaults_input_is_its_own_estimate_on_the_memory_key(self) -> None:
+        # two tagged shards of one workload and different commands: with workload identity their
+        # memory history is the workload's, their CPU and time history their command's; the
+        # model's input is that one estimate of the default, not a second, workload-keyed one
+        left = {"key_exact": "profile:route|cmd /first/output", "key_family": "profile:route",
                 "key_workload": "workload:v1:ordered", "profile": "route",
                 "workload": {"items": ["fixture"]}, "cores": 1, "expected_s": 30}
-        right = {**left, "key_exact": "route|cmd /second/output"}
-        history_rows = [{"key_exact": spec["key_exact"], "key_family": "route",
+        right = {**left, "key_exact": "profile:route|cmd /second/output"}
+        history_rows = [{"key_exact": spec["key_exact"], "key_family": "profile:route",
                          "key_workload": spec["key_workload"], "anon_gib": memory,
                          "mean_cores": cores, "wall_s": duration, "exit_code": 0}
                         for spec, memory, cores, duration in ((left, 2, 1, 12), (right, 18, 7, 220))]
         legacy = History(history_rows, QueueConfig(max_shard_mem_cap_gib=4))
         hist = History(history_rows, QueueConfig(workload_identity=True, max_shard_mem_cap_gib=4))
-        self.assertNotEqual(default_estimate(legacy, left), default_estimate(legacy, right))
-        self.assertNotEqual(legacy.mem_cap_gib(left["key_exact"], "route"),
-                            legacy.mem_cap_gib(right["key_exact"], "route"))
+        self.assertEqual(legacy.memory_key(left), left["key_exact"])
+        self.assertEqual(hist.memory_key(left), left["key_workload"])
+        self.assertEqual(default_estimate(hist, left), (10.0, 22.5, 1.0, 12.0))
+        self.assertEqual(default_estimate(hist, right), (10.0, 22.5, 7.0, 220.0))
+        self.assertNotEqual(default_estimate(legacy, left)[:2], default_estimate(hist, left)[:2])
         write_weights(self.path, TINY, _params(TINY, 9), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
         self.addCleanup(weights.close)
         model = ModelPredictor(weights, hist, self.sw.calibrator, NOW)
-
-        def inputs(spec):
-            return (workload_model.model_tokens(spec), spec["profile"],
-                    default_estimate(hist, workload_model.default_spec(spec)), None)
-
-        self.assertEqual(inputs(left), inputs(right))
-        self.assertEqual(inputs(left)[2], (10.0, 22.5, 4.0, 116.0))
-        self.assertEqual(model.roll(left, inputs(left)[0], "worker", [("neighbour",)], inputs(left)[2]),
-                         model.roll(right, inputs(right)[0], "worker", [("neighbour",)], inputs(right)[2]))
-        self.assertEqual(hist.shard_estimate(left), (12, 1))
-        self.assertEqual(hist.shard_estimate(right), (220, 7))
-        self.assertEqual(legacy.memory_key(left), left["key_exact"])
-        self.assertEqual(hist.memory_key(left), left["key_workload"])
-        filler = {**history_rows[0], "key_exact": "filler", "key_workload": None, "typ_gib": 1}
-        fitted = History([{**row, "typ_gib": 1} for row in history_rows] + [filler] * 60, hist.cfg)
-        self.assertEqual(default_estimate(fitted, workload_model.default_spec(left)),
-                         default_estimate(fitted, workload_model.default_spec(right)))
-        self.assertEqual(fitted.shard_reservation_gib(left, 1), 4)
-        self.assertGreater(fitted.shard_reservation_gib(right, 1), 4)
-
+        tokens = workload_model.model_tokens(left)
+        self.assertEqual(tokens, workload_model.model_tokens(right))
+        self.assertEqual(model.roll(left, tokens, "worker", [("neighbour",)]),
+                         weights.roll(tokens, "route", [("neighbour",)], "worker", default_estimate(hist, left), None))
+        self.assertNotEqual(model.roll(left, tokens, "worker", [("neighbour",)]),
+                            model.roll(right, tokens, "worker", [("neighbour",)]))
 
     def test_weights_trained_the_other_way_are_invalid(self) -> None:
         per_machine = Dims(**{**TINY.__dict__, "per_machine": True})

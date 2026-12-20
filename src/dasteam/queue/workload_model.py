@@ -16,7 +16,6 @@ import math
 from typing import Any, Iterator, Mapping, Sequence
 
 
-NAMESPACE = "workload-v2-roll"
 # The version of this vocabulary, which a run record names (`RunRecord.vocabulary`): a record
 # stored before it, in another vocabulary, is not learned from.
 VOCABULARY = 1
@@ -73,14 +72,6 @@ def model_tokens(spec: Mapping[str, Any]) -> list[str]:
         tokens.append(_token("quantity-present", key))
         tokens.append(_token("quantity-value", [key, math.log1p(value)]))
     return tokens
-
-
-def default_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
-    """Select canonical history for every model input, including the reservation's input cap.
-
-    Admission and the effective kill cap use the original spec.
-    """
-    return {**spec, "key_exact": spec["key_workload"], "key_workload": None}
 
 
 def _token(kind: str, value: Any) -> str:
