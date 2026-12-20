@@ -231,7 +231,9 @@ class TickState:
 
     def remote_tokens(self) -> dict[str, set[str]]:
         """The tokens of the shards that still run, by worker: those reconcile kept
-        (`remote_kill_targets`)."""
+        (`remote_kill_targets`; each branch that keeps a shard's token sets its target). Read by
+        reconcile's orphan sweep, before memory pressure: once that phase kills a victim, the
+        victim's target stays here though its shard no longer runs."""
         tokens: dict[str, set[str]] = {}
         for wname, tok, _, _ in self.remote_kill_targets.values():
             tokens.setdefault(wname, set()).add(tok)
