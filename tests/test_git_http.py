@@ -139,6 +139,17 @@ class TestGitServer(_ServedCase):
             gittree.git("ls-remote", self.url, env=self.git_env(self.url, token=None))
         self.assertEqual(self.started, [])
 
+    def test_missing_git_returns_a_502_with_a_diagnostic(self) -> None:
+        empty_path = self.tmp / "empty-path"
+        empty_path.mkdir()
+        path = f"/git/default/{self.project}.git/git-upload-pack"
+        with mock.patch.dict(os.environ, {"PATH": str(empty_path)}):
+            status, headers, body = self.request("POST", path, body=b"0000")
+        self.assertEqual(status, 502)
+        self.assertEqual(headers["connection"], "close")
+        self.assertEqual(headers["content-type"], "text/plain")
+        self.assertEqual(body, b"could not start git http-backend\n")
+
     def test_a_path_that_leaves_the_git_root_or_is_no_endpoint_is_refused_without_a_git_process(self) -> None:
         outside = source.ensure_bare(self.tmp / "outside.git")
         os.symlink(outside, self.git_root / "escape.git")
