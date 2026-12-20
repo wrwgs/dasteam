@@ -68,7 +68,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")

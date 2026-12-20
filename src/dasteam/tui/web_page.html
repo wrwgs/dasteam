@@ -155,6 +155,11 @@ body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 a { color: inherit; text-decoration: none; }
 a:hover { text-decoration: underline; }
 .num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+/* Numerical values and identifiers are units, not prose: never break inside one. Numeric values
+   stay complete; a name or opaque identifier may elide at its fixed minimum, with its title full. */
+.num { white-space: nowrap; }
+.num[data-name-token] { display: inline-block; min-width: 0; max-width: 100%; overflow: hidden;
+                        text-overflow: ellipsis; vertical-align: bottom; }
 .muted { color: var(--muted); } .faint { color: var(--faint); }
 .red { color: var(--red); } .green { color: var(--green); } .yellow { color: var(--yellow); } .cyan { color: var(--cyan); }
 
@@ -1388,6 +1393,16 @@ function el(tag, attrs, ...kids) {
   for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(String(k)));
   return e;
 }
+// A numeric, duration or size value stays complete: unlike a name or opaque identifier, it never
+// elides. Assign those identifier units at emission; do not guess from characters in prose.
+function valueToken(text, attrs = {}, tag = "span") {
+  if (text == null) return null;
+  if (attrs.title === undefined) attrs = { ...attrs, title: String(text) };
+  return el(tag, { ...attrs, class: "num" + (attrs.class ? " " + attrs.class : ""), text });
+}
+function nameToken(text, attrs = {}, tag = "span") {
+  return valueToken(text, { ...attrs, "data-name-token": "true" }, tag);
+}
 function age(s) {
   s = Math.max(0, s);
   if (s < 60) return Math.round(s) + "s";
@@ -1792,12 +1807,9 @@ const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"
 function jobWorkerBadge(j) {
   const entries = Object.entries(j.workers || {});
   if (!entries.length) return null;
-  const text = entries.length === 1
-    ? `@${entries[0][0]}`
-    : entries.map(([w, n]) => n > 1 ? `@${w}×${n}` : `@${w}`).join("+");
   const cpu = h => (j.cpu_by_host || {})[h] != null ? ` (${cores(j.cpu_by_host[h])})` : "";
   const title = entries.map(([w, n]) => `${n} shard${n === 1 ? "" : "s"} on ${w}${cpu(w)}`).join(", ");
-  return el("span", { class: "wtag", title, text });
+  return el("span", { class: "wtag", title }, entries.flatMap(([w, n], i) => [i ? "+" : null, nameToken(`@${w}${n > 1 ? "×" + n : ""}`)]));
 }
 
 // One chip per host, the local host first: running shards, the queue's measured CPU against
@@ -1809,7 +1821,7 @@ function workerChip(w) {
   const open = ["machine:" + w.queue + ":" + w.name, () => machineCard(w)];
   if (w.online === false) {
     return el("span", { class: "wchip off", card: open, onclick: ev => pinCard(ev) },
-      el("span", { class: "wn", text: "@" + w.name }), el("span", { class: "muted", text: "offline" }));
+      nameToken("@" + w.name, { class: "wn" }), el("span", { class: "muted", text: "offline" }));
   }
   const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
   const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
@@ -1819,9 +1831,9 @@ function workerChip(w) {
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
   const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
   return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
-    el("span", { class: "wn", text: "@" + w.name }),
+    nameToken("@" + w.name, { class: "wn" }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
-    load + mem,
+    load + mem ? valueToken(load + mem) : null,
     w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
       : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
 }
@@ -1835,28 +1847,29 @@ function machineCard(w) {
   const seen = w.seen_t != null ? `${age(t - w.seen_t)} ago` : null;
   const caps = w.capabilities === null ? "probing" : Array.isArray(w.capabilities) ? (w.capabilities.join(", ") || "none") : null;
   const lacks = Object.entries(w.capabilities_absent || {}).map(([k, why]) => `${k} (${why})`).join("; ");
-  const head = el("div", { class: "chead" }, "@" + w.name, " ",
+  const head = el("div", { class: "chead" }, nameToken("@" + w.name), " ",
     el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }));
   const rows = kv([
-    ["Machine", "worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : "")],
-    [on ? "Heartbeat" : "Last heartbeat", seen],
+    ["Machine", nameToken("worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : ""))],
+    [on ? "Heartbeat" : "Last heartbeat", seen ? valueToken(seen) : null],
     ["Containment", w.containment],
-    ["Capabilities", caps],
+    ["Capabilities", caps ? nameToken(caps) : null],
     ["Lacks", lacks || null],
-    ["CPU budget", on && w.cpu_budget != null ? cores(w.cpu_budget) : null],
-    ["CPU limit", w.cores_effective != null ? `${cores(w.cores_effective)} (its cores)` : null],
-    ["Queue CPU now", on && w.cpu_meas != null ? `${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "") : null],
-    ["CPU throttled", on && w.throttled_cores > 0 ? cores(w.throttled_cores) : null],
-    ["Memory available", on && w.mem_avail_gib != null ? gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "") : null],
-    ["Swap out", on && w.swap_out_mib_s != null ? `${w.swap_out_mib_s.toFixed(1)} MiB/s` : null],
+    ["CPU budget", on && w.cpu_budget != null ? valueToken(cores(w.cpu_budget)) : null],
+    ["CPU limit", w.cores_effective != null ? valueToken(`${cores(w.cores_effective)} (its cores)`) : null],
+    ["Queue CPU now", on && w.cpu_meas != null ? valueToken(`${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "")) : null],
+    ["CPU throttled", on && w.throttled_cores > 0 ? valueToken(cores(w.throttled_cores)) : null],
+    ["Memory available", on && w.mem_avail_gib != null ? valueToken(gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "")) : null],
+    ["Swap out", on && w.swap_out_mib_s != null ? valueToken(`${w.swap_out_mib_s.toFixed(1)} MiB/s`) : null],
     ["Backpressure", on ? (w.backpressure ? w.backpressure_words || w.backpressure : "none") : null],
     ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
-    ["Running", on && w.running != null ? plural(w.running, "shard") : null],
+    ["Running", on && w.running != null ? valueToken(plural(w.running, "shard")) : null],
   ]);
-  const jobs = on && (w.jobs || []).length ? el("div", { class: "hist" }, w.jobs.map(j => el("div", {},
-    el("span", { class: "num", text: j.id }),
-    [j.label, plural(j.shards, "shard"), j.cores != null ? cores(j.cores) : null, j.mem_gib != null ? gib(j.mem_gib) : null]
-      .filter(x => x != null && x !== "").join(" · ")))) : null;
+  const jobs = on && (w.jobs || []).length ? el("div", { class: "hist" }, w.jobs.map(j => {
+    const specs = [plural(j.shards, "shard"), j.cores != null ? cores(j.cores) : null,
+      j.mem_gib != null ? gib(j.mem_gib) : null].filter(x => x != null && x !== "").join(" · ");
+    return el("div", {}, nameToken(j.id), j.label, j.label != null && j.label !== "" && specs ? " · " : null, valueToken(specs));
+  })) : null;
   return [head, rows, on ? machineMemory(w) : null, jobs, machineLoad(w)];
 }
 
@@ -1870,7 +1883,7 @@ function machineMemory(w) {
   const parts = machineMemoryParts(w).filter(p => p[1] != null);
   if (!parts.length) return null;
   return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
-    kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])));
+    kv(parts.map(([k, v]) => [MEM_WORDS[k], valueToken(gib(v))])));
 }
 
 // The machine's last hour from the web process's ring buffer (`MachineSeries`): queue CPU and
@@ -1934,21 +1947,23 @@ function workerSwapAverage(w) {
   const values = sr && sr.swap ? sr.swap.slice(-SWAP_BUCKETS).filter(v => v != null) : [];
   const allZero = values.length > 0 && values.every(v => v === 0);
   if (w.swap_out_mib_s === 0 || allZero)
-    return el("span", { title: "swap-out: zero in the measured samples and current averaging window", text: "Swap 0" });
+    return el("span", { class: "num", title: "swap-out: zero in the measured samples and current averaging window", text: "Swap 0" });
   if (!values.length) return null;  // no interval estimate yet: do not invent one from a single current tick
   const mean = values.reduce((a, b) => a + b, 0) / values.length;
-  return el("span", { title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(1)} GiB/min avg` });
+  return el("span", { class: "num", title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(1)} GiB/min avg` });
 }
 function workerChipMeasures(w) {
   if (w.online === false)
-    return el("span", { class: "wmetrics" }, el("span", { class: "wstale", text: w.seen_t == null ? "offline: no current measurements" : `offline: last heartbeat ${age(snap.t - w.seen_t)} ago; no current measurements` }));
+    return el("span", { class: "wmetrics" },
+      el("span", { class: "wstale" }, w.seen_t == null ? "offline: no current measurements"
+        : ["offline: last heartbeat ", valueToken(age(snap.t - w.seen_t) + " ago"), "; no current measurements"]));
   const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
-  const cpu = pct == null ? null : el("span", { title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
+  const cpu = pct == null ? null : el("span", { class: "num", title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
   const parts = machineMemoryParts(w).filter(p => p[1] != null), distribution = [];
-  for (const [k, value] of parts) distribution.push(el("span", { text: `${MEM_WORDS[k]} ${gib(value)}` }));
+  for (const [k, value] of parts) distribution.push(el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }));
   if (parts.length) distribution.push(machineHistory(w, "mem", "--cyan"));
   const memory = distribution.length ? el("span", { class: "wmem", title: "current memory distribution" }, distribution) : null;
-  const disk = w.disk_summary == null ? null : el("span", { title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
+  const disk = w.disk_summary == null ? null : el("span", { class: "num", title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
   const swap = workerSwapAverage(w);
   return el("span", { class: "wmetrics" }, cpu, machineHistory(w, "cpu", "--accent"), memory, disk, swap);
 }
@@ -1969,9 +1984,9 @@ function renderJobs(s) {
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
   if (s.queue.running || s.queue.ready || jobs.length) {
     replace("qbtnval",
-      el("span", { class: "green", text: `▶${s.queue.running}` }),
-      s.queue.ready ? [" · ", el("span", { class: "yellow", text: `◷${s.queue.ready}` })] : null,
-      !s.queue.running && !s.queue.ready ? el("span", { class: "muted", text: ` (${jobs.length})` }) : null);
+      el("span", { class: "num green", text: `▶${s.queue.running}` }),
+      s.queue.ready ? [" · ", el("span", { class: "num yellow", text: `◷${s.queue.ready}` })] : null,
+      !s.queue.running && !s.queue.ready ? el("span", { class: "num muted", text: ` (${jobs.length})` }) : null);
   } else {
     replace("qbtnval", el("span", { class: "muted", text: "idle" }));
   }
@@ -1980,7 +1995,7 @@ function renderJobs(s) {
   if (d) {
     const n = v => Math.round(v).toLocaleString("en-US");
     const per = d.window_s == null ? "" : d.window_s % 60 === 0 ? ` / ${d.window_s / 60} min` : ` / ${d.window_s} s`;
-    replace("qextra", el("span", {
+    replace("qextra", el("span", { class: "num",
       title: `standard shard-seconds delivered${per ? " in the last" + per.slice(2) : ""}; ${n(d.unrated_s)} s more by commands without standards (unrated)`,
       text: ` · delivered ${n(d.rated_s)} s${per}` }));
   } else {
@@ -2011,8 +2026,8 @@ function renderJobs(s) {
             el("span", { class: "done", style: `width:${pct(j.done)}` }),
             el("span", { class: "run", style: `width:${pct(j.running)}` })),
           j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
-        el("div", { class: "sub", text: `${j.done}/${j.shards.length}` })),
-      el("td", { class: "who" }, j.who, jobWorkerBadge(j))));
+        el("div", { class: "num sub", text: `${j.done}/${j.shards.length}` })),
+      el("td", { class: "who" }, nameToken(j.who), jobWorkerBadge(j))));
     // Underneath: under CPU, what the job is doing (running, and what its waiting shards wait for);
     // from the memory column on, the label, small.
     rows.push(el("tr", { class: "click joblabel", "data-job": j.id, onclick: toggle }, jobState(j),
@@ -2020,11 +2035,12 @@ function renderJobs(s) {
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
         el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),
-        ` ${sh.shard_id}`,
-        sh.worker ? el("span", { class: "wtag", text: "@" + sh.worker }) : null,
-        sh.peak_gib ? el("span", { class: "muted", text: ` ${gib(sh.peak_gib)}` }) : null));
+        nameToken(" " + sh.shard_id),
+        sh.worker ? nameToken("@" + sh.worker, { class: "wtag" }) : null,
+        sh.peak_gib ? valueToken(" " + gib(sh.peak_gib), { class: "muted" }) : null));
       rows.push(el("tr", { class: "detail" }, el("td", { colspan: 6 },
-        el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` + (cpuSplit(j) ? ` · CPU ${cpuSplit(j)}` : "") }), el("div", { class: "shards" }, shards))));
+        el("div", { class: "muted mono" }, nameToken(j.id), " · team ", nameToken(j.team),
+          cpuSplit(j) ? [" · CPU ", valueToken(cpuSplit(j))] : null), el("div", { class: "shards" }, shards))));
     }
   }
   // The columns' fixed widths (CSS `table.jobs col.c-*`): figures that change between refreshes
@@ -2067,12 +2083,12 @@ function jobCard(j) {
   for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
   const failed = j.shards.filter(sh => sh.state === "failed" || sh.blocked_why);
   const wEntries = Object.entries(j.workers || {});
-  const wStr = wEntries.length ? wEntries.map(([w, n]) => `@${w} (${n})`).join(", ") : null;
+  const wStr = wEntries.length ? wEntries.flatMap(([w, n], i) => [i ? ", " : null, nameToken("@" + w), valueToken(` (${n})`)]) : null;
   return [el("div", { class: "chead", text: j.label }),
-    kv([["job", j.id], ["by", j.who], ["team", j.team], ["priority", j.prio], ["submitted", when(j.created_at)],
-        ["shards", Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", ")],
-        ["workers", wStr],
-        ["CPU", cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : "")], ["memory", gib(j.mem_gib)]]),
+    kv([["job", nameToken(j.id)], ["by", nameToken(j.who)], ["team", nameToken(j.team)], ["priority", j.prio], ["submitted", valueToken(when(j.created_at))],
+        ["shards", valueToken(Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", "))],
+        ["workers", wStr ? valueToken(wStr) : null],
+        ["CPU", valueToken(cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : ""))], ["memory", valueToken(gib(j.mem_gib))]]),
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
       el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
 }
@@ -2272,16 +2288,16 @@ function renderPRs(s) {
 // other ids as they are. The card has the full name.
 const shortModel = m => { const c = m.match(/^claude-([a-z]+)/); return c ? c[1] : m.toLowerCase().replace(/[()]/g, "").trim().replace(/\s+/g, "-"); };
 function memberCard(r) {
-  return [el("div", { class: "chead", text: r.agent }),
-    kv([["role", r.role], ["team", (r.topics || []).join(", ")], ["state", r.state], ["sub-agent of", r.parent],
-        ["cli", r.cli], ["model", r.model_label || r.model], ["prompt cache", r.cache_warm ? "warm" : "cold"], ["host", r.host],
-        ["last turn", when(r.last_turn_at)], ["status set", when(r.status_at)]]),
+  return [el("div", { class: "chead" }, nameToken(r.agent)),
+    kv([["role", r.role], ["team", nameToken((r.topics || []).join(", "))], ["state", r.state], ["sub-agent of", nameToken(r.parent)],
+        ["cli", r.cli], ["model", r.model_label || r.model], ["prompt cache", r.cache_warm ? "warm" : "cold"], ["host", nameToken(r.host)],
+        ["last turn", valueToken(when(r.last_turn_at))], ["status set", valueToken(when(r.status_at))]]),
     r.status ? el("div", { class: "ctext", text: r.status }) : null];
 }
 // A roster entry's line, as its parts: `fold` is the entry's toggle for its sub-agents, or null when
 // it shows none. A managed member that never joined has no msg state, model level or last seen.
 function memberParts(r, fold) {
-  return [el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
+  return [nameToken(r.agent, { class: "name", card: ["member:" + r.agent_key, () => memberCard(r)] }, "b"),
     r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
     el("span", { class: "state " + r.state, title: r.state }, el("i"), r.state === "not joined" ? el("span", { class: "faint", text: r.state }) : null),
     el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
@@ -2307,7 +2323,7 @@ function managedEntry(c, r, fold) {
   return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
       onclick: () => termShow(c) },
     el("div", { class: "line" }, memberParts(r, fold),
-      c.runHost ? el("span", { class: "runhost faint", title: "where its CLI runs", text: `on ${c.runHost}` }) : null,
+      c.runHost ? nameToken(`on ${c.runHost}`, { class: "runhost faint", title: `where its CLI runs: ${c.runHost}` }) : null,
       el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
       el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
                    text: c.open ? "▣" : "□" }),
@@ -2397,7 +2413,7 @@ function renderRoster(s) {
   };
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
-      const label = el("div", { class: "team", text: t || "(no team)" });
+      const label = nameToken(t || "(no team)", { class: "team" }, "div");
       return { node: el("div", { class: "teamnode" }, label), label, list: el("ul", { class: "kids" }) };
     });
     const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
@@ -2432,7 +2448,7 @@ function shellsRow(topic, tn) {
                                        onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }) };
   tn.shells.team = t;
   const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
-    .map(c => el("span", { class: "tshellent", title: "show the shell", text: c.name, onclick: () => termShow(c) }));
+    .map(c => nameToken(c.name, { class: "tshellent", title: `show shell ${c.name}`, onclick: () => termShow(c) }));
   setChildren(tn.shells.node, [...entries, tn.shells.open]);
   return tn.shells.node;
 }
@@ -2524,18 +2540,18 @@ function renderTasks(s) {
   const teams = new Map();
   for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
   replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
-    ui.topic ? null : el("div", { class: "team", text: team }),
+    ui.topic ? null : nameToken(team, { class: "team" }, "div"),
     list.map(t => el("div", { class: "task" },
       el("div", { class: "line" },
-        el("span", { class: "num faint", text: "#" + t.id, card: ["task:" + t.id, () => taskCard(t)] }),
+        valueToken("#" + t.id, { class: "faint", card: ["task:" + t.id, () => taskCard(t)] }),
         el("span", { class: "tstate " + (color[t.state] || ""), text: t.state.replace("_", " ") }),
         t.priority !== "medium" ? el("span", { class: "prio " + t.priority, title: (PRIO[t.priority] || [, t.priority])[1], text: (PRIO[t.priority] || [t.priority])[0] }) : null,
         el("span", { class: "title", text: t.title }),
         el("span", { class: "num faint age", title: "last change", text: age(s.t - t.updated_at) })),
       el("div", { class: "status" },
-        el("span", { text: t.owner_disp }),
+        nameToken(t.owner_disp),
         t.kind && t.kind !== "task" ? el("span", { class: "faint", text: " · " + t.kind }) : null,
-        t.pr ? el("span", { class: "faint", text: " · " + t.pr }) : null,
+        t.pr ? nameToken(" · " + t.pr, { class: "faint" }) : null,
         t.summary ? el("span", { text: " — " + t.summary }) : null)))))));
 }
 

@@ -208,7 +208,7 @@ const window = { matchMedia: () => ({ matches: false }), addEventListener() {}, 
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
 const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
-eval([fn("el"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
+eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
       fn("workerChip"), fn("machineCard"), fn("machineLoad"), fn("sparkNode"), fn("memParts"), fn("machineMemoryParts"), memWords, fn("machineMemory"),
       "globalThis.api = { card, chips: () => snap.queue.workers.map(workerChip), touch: v => { isTouch = v; }, hideCard, memParts, REST_WORDS };"].join("\n"));
 const { card } = api;
@@ -309,14 +309,14 @@ class N {
   constructor(tag) { this.tag = tag; this.children = []; this.className = ""; this.textContent = ""; this.attrs = {}; this.on = {}; }
   append(...kids) { this.children.push(...kids); }
   addEventListener(kind, f) { this.on[kind] = f; }
-  all() { return [this, ...this.children.flatMap(c => c.all())]; }
+  all() { return [this, ...this.children.filter(c => c && typeof c.all === "function").flatMap(c => c.all())]; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
 }
 const el = (tag, attrs, ...kids) => {
   const n = new N(tag); attrs = attrs || {}; n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
   n.attrs.title = attrs.title || "";
   for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
-  n.append(...kids.flat().filter(k => k != null && typeof k === "object")); return n;
+  n.append(...kids.flat().filter(k => k != null).map(k => typeof k === "object" ? k : { textContent: String(k), all() { return [this]; } })); return n;
 };
 const cssColor = name => name;
 const document = { createElement: t => new N(t), createElementNS: (ns, t) => new N(t), addEventListener() {},
@@ -326,7 +326,7 @@ const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")
 const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 const swapWindow = page.match(/^const SWAP_WINDOW_S = .*$/m)[0];
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
-eval([fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
+eval([fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
       fn("workerChip"), fn("machineCard"), fn("machineLoad"), fn("sparkNode"), fn("memParts"), fn("machineMemoryParts"), memWords, fn("machineMemory"),
       fn("machineHistory"), fn("workerSwapAverage"), swapWindow, fn("workerChipMeasures"), fn("machineWorkerRows")].join("\n"));
 const text = n => n.all().map(x => x.textContent).join("");

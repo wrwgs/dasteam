@@ -108,6 +108,10 @@ A plain shell's card ([managed.md](managed.md#plain-shells)) is a terminal card 
 
 Several terminal cards can be open at once, in any columns. The file viewer that **Files** or a path in a terminal opens is the file card, sized and moved like the others; it does not take the keys from the terminal it was opened from. It opens directly below that terminal card, in its column; when the terminal card is the top card of its column, at the top of the column to its right (to its left when that column is the rightmost; directly below it when it is the only column). It keeps its last height. While it is open it stays where it is: a link in it, or a file opened from another terminal card, shows there.
 
+### Numeric values and identifiers
+
+Measurements, dates, durations, sizes and short numeric IDs remain complete and unbroken: numbers are never elided or split, and the fixed card/table minima and available horizontal overflow account for them. Member, team and machine names and long opaque IDs share the nowrap rule, but may be elided at the fixed card minimum; a name never grows that minimum. Its full text is in the tooltip. Ordinary prose keeps wrapping normally, and the same ellipsis—not a broken word—is used when a name cannot fit on a phone.
+
 ### Saved state
 
 The arrangement is one record per team, and one for the all-teams view (`localStorage`, `dasteam-layout:team:<team>` and `dasteam-layout:all`); a window shows the record of the team it shows, and the window keeps only which team that is ([The web page](#the-web-page)). A record holds:

@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+PAGE = Path(os.environ.get("DASTEAM_TEST_PAGE", str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html")))
 HAVE_BROWSER = bool(os.environ.get("DASTEAM_TEST_PLAYWRIGHT") and os.environ.get("DASTEAM_TEST_CHROMIUM"))
 
 
@@ -47,6 +47,166 @@ class TestAppearanceBrowser(unittest.TestCase):
 
     def test_queue_worker_metrics(self) -> None:
         subprocess.run(["node", "-e", WORKER_METRICS_BROWSER, str(PAGE)], check=True, env=os.environ)
+    def test_identifier_tokens_never_split_in_narrow_cards(self) -> None:
+        subprocess.run(["node", "-e", IDENTIFIER_BROWSER, str(PAGE), str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/static")], check=True, env=os.environ)
+
+IDENTIFIER_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const agent = "Heimdall.tickplan.with.a.long.identifier";
+const team = "team.with.a.very.long.identifier";
+const machine = "machine.with.a.long.identifier";
+const host = "host.with.a.very.long.identifier";
+const jobId = "1220-identifier-with.a.long.job-suffix";
+const snapshot = {
+  t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "tokens-test", page: "tokens-test",
+  ui: { layout: { top: ["team", "queue", "tasks"] } },
+  host: { machine_name: machine, cpu_busy_pct: 25, cores_effective: 4, runq: 0,
+          mem_used_gib: 32, mem_total_gib: 64, mem_headroom_gib: 20, mem_slab_gib: 4,
+          disk_summary: "100g/500g free", swap_out_mib_s: 1.5, pressure_level: "normal" },
+  queue: { name: "default", running: 1, ready: 0, delivered: null,
+           mem: { shards: 3.5, services: 2, local: 6.5, rest: 20, slab: 4 },
+           workers: [{ name: machine, queue: "default", machine, online: true, running: 0 },
+                     { name: "worker.host.identifier", queue: "default", machine: "worker.host.identifier", online: true,
+                       running: 1, cpu_meas: 5.5, cpu_used: 2.5, cpu_budget: 8, cores_effective: 8,
+                       mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 22, avail_room_gib: 7,
+                       disk_summary: "50g/100g free", containment: "cgroup", capabilities: ["node", "kvm"],
+                       host, capabilities_absent: {}, seen_t: 1999, jobs: [{ id: jobId, label: "ordinary prose job label", shards: 1, cores: 4, mem_gib: 8 }] },
+                     { name: "offline.host.identifier", queue: "default", online: false, seen_t: 1700,
+                       capabilities: ["node"], containment: "cgroup" }], model: {} },
+  machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100, machines: { default: {} } },
+  roster: [{ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening",
+             topics: [team], age_s: 5, host, cli: "claude", model: "opus" }],
+  jobs: [{ id: jobId, label: "Ordinary job prose is allowed to wrap across words of its label",
+           state: "running", team, who: agent, created_at: 1900, prio: "medium", eff_prio: "medium",
+           cpu_cores: 4, mem_gib: 8, shards: [{ shard_id: "shard-with.a.long.identifier.17", state: "running", kind: "task", worker: "worker.host.identifier", peak_gib: 3 }],
+           done: 0, running: 1, ready: 0, workers: { [machine]: 1 }, cpu_by_host: { [machine]: 4 }, waits: [] }],
+  tasks: [{ id: 750, topic: team, owner_disp: agent, state: "in_progress", priority: "medium", updated_at: 1990,
+            title: "Ordinary prose which has enough words to wrap naturally over several lines in a narrow card",
+            summary: "Another ordinary prose sentence which must keep wrapping without splitting identifiers.", kind: "task", pr: "#270" }],
+  prs: [], messages: [], alerts: [], mail: { as: "Viewer", messages: [] }, questions: [],
+  managed: [{ topic: team, host: "central", online: true, shells: [], members: [{ name: agent, cli: "claude", role: "developer", model: "opus",
+              host, state_known: true, session: { running: true, activity: 100 } }] }],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.basename(url.pathname);
+    const allowed = new Set(["xterm.js", "addon-fit.js", "addon-web-links.js", "xterm.css"]);
+    if (allowed.has(file)) {
+      res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "application/javascript");
+      res.end(fs.readFileSync(path.join(staticDir, file))); return;
+    }
+  }
+  if (url.pathname === "/api/events") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: " + JSON.stringify(snapshot) + "\n\n"); return;
+  }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    await page.goto(url);
+    await page.evaluate(s => accept(s), snapshot);
+    const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
+    if (dir) fs.mkdirSync(dir, { recursive: true });
+    for (const width of [1440, 900, 520, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => hideCard());
+      if (width < 760 && await page.locator("#sec-tasks").isVisible()) await page.locator("#sec-tasks .sheet-close").click();
+      if (width < 760 && !(await page.locator("#sec-queue").isVisible())) await page.click("#queuebtn");
+      if (await page.locator("tr.detail").count() === 0) await page.locator("tr.row.job").first().click();
+      await page.locator("tr.detail").waitFor();
+      await page.locator(".wchip").nth(1).click();
+      await page.waitForFunction(() => card.key === "machine:default:worker.host.identifier" && card.box.classList.contains("on"));
+      const fields = await page.evaluate(({ agent, team, machine }) => {
+        const specs = [["member name", "#sec-team .member .name", agent],
+                       ["team name", "#sec-team .team", team],
+                       ["worker name", "#qworkers .wn", "@" + machine],
+                       ["machine name", "#card .chead .num", "@" + machine]];
+        return specs.flatMap(([what, selector, text]) => [...document.querySelectorAll(selector)]
+          .filter(n => n.textContent.includes(text) && n.getClientRects().length)
+          .map(n => {
+            const r = document.createRange(); r.selectNode(n.firstChild);
+            return { what, text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace,
+                     lines: new Set([...r.getClientRects()].map(x => x.y)).size,
+                     rects: [...r.getClientRects()].map(x => ({ x: x.x, y: x.y, width: x.width, height: x.height })) };
+          }));
+      }, { agent, team, machine: "worker.host.identifier" });
+      check((await page.locator("#card .kv dd [data-name-token]").allTextContents()).some(text => text === "node, kvm"),
+            `${width}: a capability identifier keeps the shared identifier rule`);
+      check(fields.length === 4, `${width}: every member/team/worker/machine identifier is rendered (${JSON.stringify(fields)})`);
+      for (const field of fields) {
+        check(field.whiteSpace === "nowrap", `${width}: ${field.what} cannot break inside its identifier`);
+        check(field.lines === 1, `${width}: ${field.what} is a single rendered line (${JSON.stringify(field)})`);
+      }
+      const measurements = await page.locator("#jobs .num:not([data-name-token]), #qworkers .num:not([data-name-token]), #card .num:not([data-name-token]), #qworkers [title='machine CPU load']").evaluateAll(nodes => nodes.filter(n => n.getClientRects().length && n.childNodes.length === 1 && n.firstChild.nodeType === Node.TEXT_NODE).map(n => ({
+        text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace, overflow: getComputedStyle(n).textOverflow,
+        lines: (() => { const r = document.createRange(); r.selectNode(n.firstChild);
+                        return new Set([...r.getClientRects()].map(x => x.y)).size; })() })));
+      check(measurements.length > 12, `${width}: job, worker, memory, time and machine measurements are present`);
+      for (const metric of measurements) {
+        check(metric.whiteSpace === "nowrap" && metric.overflow !== "ellipsis", `${width}: measurement ${metric.text} stays complete and unbroken`);
+        check(metric.lines === 1, `${width}: ${metric.text} does not become multiple lines`);
+      }
+      await page.evaluate(() => hideCard());
+      if (width <= 520 && await page.locator("#sec-queue").isVisible()) await page.locator("#sec-queue .sheet-close").click();
+      if (width <= 520 && !(await page.locator("#sec-tasks").isVisible())) await page.click("#tasksbtn");
+      await page.locator("#sec-tasks").waitFor({ state: "visible" });
+      const prose = await page.locator("#sec-tasks .title").first().evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { whiteSpace: getComputedStyle(n).whiteSpace, lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(prose.whiteSpace !== "nowrap" && (width > 520 || prose.lines >= 2),
+            `${width}: ordinary prose is allowed to wrap and does wrap when phone width requires it`);
+      const owner = await page.locator("#sec-tasks .status > span:first-child").first().evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { title: n.title, whiteSpace: getComputedStyle(n).whiteSpace, lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(owner.title === agent && owner.whiteSpace === "nowrap" && owner.lines === 1,
+            `${width}: the task owner is one unbroken identifier with its complete title`);
+      const names = await page.locator("#sec-team .member .name").first().evaluate(n => ({ width: n.clientWidth, textWidth: n.scrollWidth,
+        title: n.title, overflow: getComputedStyle(n).textOverflow }));
+      check(names.title === agent && (names.textWidth <= names.width + 1 || names.overflow === "ellipsis"),
+            `${width}: the name never splits; if it does not fit, it elides and its title remains complete`);
+      const opaqueId = await page.locator("tr.detail td .num[data-name-token]").first().evaluate(n => ({ title: n.title,
+        text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace }));
+      check(opaqueId.text.includes(jobId) && opaqueId.title.includes(jobId) && opaqueId.whiteSpace === "nowrap",
+            `${width}: a long opaque job identifier protects a resource identifier with a full tooltip`);
+      check(await page.locator(".wchip").nth(1).getAttribute("data-card") === "machine:default:worker.host.identifier",
+            `${width}: the remote machine chip opens its own identifier record`);
+      if (width === 320) {
+        check(names.textWidth > names.width && names.overflow === "ellipsis" && names.title === agent,
+              "at 320 px the long member name elides with its complete title, never a mid-word split");
+        check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+              "the name ellipsis does not introduce horizontal page scroll");
+      }
+    }
+    if (!(await page.locator("#sec-tasks").isVisible())) await page.click("#tasksbtn");
+    await page.locator("#sec-tasks").waitFor({ state: "visible" });
+    const png = await page.screenshot({ fullPage: true });
+    if (dir) fs.writeFileSync(path.join(dir, "identifier-nowrap-320.png"), png);
+    if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT identifier-nowrap-320.png ${png.toString("base64")}`);
+    console.log(`Identifier and numeric token Chromium checks: ${checks}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
 
 BROWSER = r"""
 const assert = require("node:assert/strict");
@@ -1172,6 +1332,11 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
     for (const c of cards)
       check(c.rows && c.width <= c.min + 0.5 && c.sideways <= 0 && !c.beyond.length,
             `${c.id} fits its column's minimum: ${JSON.stringify(c)}`);
+    // A long name remains within that fixed minimum, elided but never split; its title is complete.
+    const named = await page.locator("#sec-team .member .name").first().evaluate(n => ({
+      title: n.title, intrinsic: n.scrollWidth, shown: n.clientWidth, overflow: getComputedStyle(n).textOverflow }));
+    check(named.title === "Member." + LONG && named.intrinsic > named.shown && named.overflow === "ellipsis",
+          "a very long name elides at the fixed minimum with the full name in its title");
     // A column holding the file card off the page (it waits there after a reload) is as narrow as
     // its Tasks card lets it be, not the file card's minimum.
     await page.evaluate(() => {
@@ -1186,7 +1351,7 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
     await page.mouse.move(before.x - 1200, before.y, { steps: 10 }); await page.mouse.up();
     const width = await page.evaluate(() => document.getElementById("sec-tasks").getBoundingClientRect().width);
     check(width <= 340.5, `the Tasks column narrows to its minimum (340 px): ${width}`);
-    console.log(`Card minimum width Chromium checks: ${checks}/8`);
+    console.log(`Card minimum width Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

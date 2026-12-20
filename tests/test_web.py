@@ -177,7 +177,7 @@ const fresh = () => { ui = { topic: null, openJobs: new Set(), openMsgs: new Set
 const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
-eval([fn("el"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
+eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
       fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -191,8 +191,8 @@ const member = (agent, parent = null, status = "", topic = "t1") =>
 const roster = (status = "") => [member("Hector", null, "lead"), member("Hector.a", "hector", status), member("Hector.b", "hector", "lead too"),
   member("Hector.b.c", "hector.b", "lead", "t2"), member("Priam"), member("Priam.x", "priam"), member("Zed")];
 const show = s => { snap = { roster: s }; render(); };
-const names = () => byId.roster.all().filter(n => n.className === "name").map(n => n.textContent);
-const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className === "name" && x.textContent === name));
+const names = () => byId.roster.all().filter(n => n.className.split(" ").includes("name")).map(n => n.textContent);
+const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className.split(" ").includes("name") && x.textContent === name));
   return m.all().find(n => n.className === "fold"); };
 const click = { stopPropagation() {} };  // a click on a toggle is its own: it does not open a terminal row
 const state = name => { const b = toggle(name); return b && [b.textContent, b.attrs["aria-expanded"], b.attrs["aria-label"]]; };
@@ -268,6 +268,7 @@ const workers = JSON.parse(process.argv[2]);
 const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
 const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
 const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
+                  page.match(/^function valueToken\(.*?^}/ms)[0] + "\n" + page.match(/^function nameToken\(.*?^}/ms)[0] + "\n" +
                   page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
 const [moderato, presto, vivace] = workers.map(chip);
 const bp = c => c.kids.find(k => k.attrs && k.attrs.class === "wbp");
@@ -320,8 +321,10 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const el = (tag, attrs) => attrs;
+const el = (tag, attrs, ...kids) => ({ ...attrs, text: attrs.text !== undefined ? attrs.text
+  : kids.flat().filter(k => k != null).map(k => typeof k === "object" ? k.text : String(k)).join("") });
 const [cores, cpuSplit, badge] = eval(page.match(/^const cores = .*?\n^const cpuSplit = .*?$/ms)[0] + "\n" +
+                                      page.match(/^function valueToken\(.*?^}/ms)[0] + "\n" + page.match(/^function nameToken\(.*?^}/ms)[0] + "\n" +
                                       page.match(/^function jobWorkerBadge\(.*?^}/ms)[0] + "\n[cores, cpuSplit, jobWorkerBadge]");
 assert.equal(cores(0), "0.0c");
 assert.equal(cores(8.64), "8.6c");
