@@ -210,6 +210,26 @@ class TestGitServer(_ServedCase):
         self.assertEqual(len(self.started), 1)
 
 
+class TestGitServerStartup(_Case):
+    def test_git_roots_with_no_git_on_path_warn_once_at_startup(self) -> None:
+        cfg = load_config(home=self.tmp / "home")
+        empty_path = self.tmp / "empty-path"
+        empty_path.mkdir()
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    cfg.queues.update({
+                        name: QueueConfig(git_root=str(self.git_root / name))
+                        for name in ("first", "second")
+                    })
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {"PATH": str(empty_path)}), contextlib.redirect_stderr(stderr):
+                    server, _ = start_daemon(cfg, port=0)
+                    server.server_close()
+                warning = "dasteam daemon: git_root is configured but git is not on PATH"
+                self.assertEqual(stderr.getvalue().splitlines(), [warning] if configured else [])
+
+
 class TestHttpRemoteEndToEnd(_ServedCase):
     """A dispatcher on the coordinator and two workers m2 and m3 on machines that name the git server
     by `http://` (its store server) with the store's token: a job submitted over http runs there,
