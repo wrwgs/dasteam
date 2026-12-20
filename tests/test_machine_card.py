@@ -123,6 +123,16 @@ class TestMachineDetails(unittest.TestCase):
         self.assertEqual((worker["queue"], worker["name"]), ("other", "presto"))
         self.assertEqual([row["id"] for row in worker["jobs"]], ["j-other-queue"])
 
+    def test_archived_topics_are_in_the_snapshot_and_their_mail_stays(self) -> None:
+        for topic in ("old", "live"):
+            self.store.create_topic(topic)
+            self.store.send_message(topic=topic, sender="Priam", to=["Hector"], kind="note", body="x")
+        self.assertEqual(collect(self.store, self.cfg, _sampler())["archived_topics"], [])
+        self.store.archive_topic("old")
+        snap = collect(self.store, self.cfg, _sampler())
+        self.assertEqual(snap["archived_topics"], ["old"])
+        self.assertEqual({m["topic"] for m in snap["messages"]}, {"old", "live"})
+
     def test_unknown_values_are_absent(self) -> None:
         # A worker the dispatcher lists without a heartbeat row (an older worker, a test): nothing the
         # row would add is invented.

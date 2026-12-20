@@ -124,6 +124,12 @@ assert.equal(select.value, "team03", "a refresh does not reset the open selectio
 document.activeElement = null; renderFilters(s);
 assert.equal(select.value, "team17", "blur reconciles the committed topic");
 assert.deepEqual(select.children.map(o => o.value), ["", "newteam", ...teams], "blur includes empty managed teams once");
+// An archived topic is not offered, though its mails are in the feed; a selected one stays.
+const t2 = { roster: [], messages: [{ topic: "old" }, { topic: "live" }], archived_topics: ["old"], clock: "" };
+ui.topic = null; select.dataset = {}; renderFilters(t2);
+assert.deepEqual(select.children.map(o => o.value), ["", "live"]);
+ui.topic = "old"; select.dataset = {}; renderFilters(t2);
+assert.deepEqual(select.children.map(o => o.value), ["", "live", "old"], "a saved selection is kept");
 """, str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")

@@ -1751,6 +1751,7 @@ function renderFilters(s) {
   for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
   for (const m of s.messages) topics.add(m.topic);
   for (const t of s.managed || []) topics.add(t.topic);  // even before the first member joins
+  for (const t of s.archived_topics || []) topics.delete(t);  // archived: its mails stay, the team is not offered
   if (ui.topic) topics.add(ui.topic);  // a saved team may not be in this snapshot yet
   const sorted = [...topics].sort(), signature = JSON.stringify(sorted), select = document.getElementById("teamselect");
   // A live native popup keeps its own pending value and open option list. Reconcile on blur instead.
@@ -4804,7 +4805,7 @@ function render() {
   const s = snap;
   applySettings(s.ui);
   renderHeader(s);
-  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.clock], () => renderFilters(s));
+  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.archived_topics, s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("machines", [s.queue, s.host, s.machine_series], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));
