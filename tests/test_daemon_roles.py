@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -78,20 +79,39 @@ class TestCtrl(unittest.TestCase):
         self.assertEqual((rc, out.split(",")[0].split(" pid")[0]), (0, "dispatcher: stopped"))
         self.assertEqual(self.run_ctrl("status", "dispatcher", "--queue", "q"), (0, "dispatcher: not running\n"))
 
-    def test_web_runs_by_default_unless_disabled(self) -> None:
+    def wait_for_holder(self, role: str, timeout: float = 30.0) -> dict | None:
+        path = roles.Control(self.cfg, "default").lock_path(role)
+        deadline = time.monotonic() + timeout
+        while (h := singleton.holder(path)) is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return h
+
+    def test_web_is_a_role_of_serve_unless_disabled(self) -> None:
         (self.home / "config.toml").write_text("[web]\nenabled = false\n", encoding="utf-8")
         rc, out = self.run_ctrl("up", "web")
-        self.assertEqual(rc, 1)
-        self.assertIn("enabled = false", out)
-        self.assertEqual(self.run_ctrl("status")[1].count("\n"), 3)  # monitor, dispatcher, recovery: no web
+        self.assertEqual(rc, 64)
+        self.assertIn("web runs inside `serve`: use `dasteam up serve`", out)
+        # serve, its monitor and recovery, the dispatcher: no web, no bridge (no managed team)
+        self.assertEqual(self.run_ctrl("status")[1].splitlines(),
+                         ["serve: not running", "monitor: not running", "recovery: not running",
+                          "dispatcher: not running"])
         (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
-        rc, out = self.run_ctrl("up", "web")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        rc, out = self.run_ctrl("up", "serve")
         try:
             self.assertEqual(rc, 0, out)
-            self.assertIn("web: started, pid", out)
-            self.assertIn("web: running", self.run_ctrl("status")[1])
+            self.assertIn("serve: started, pid", out)
+            pid = int(out.split("pid ")[1].split(";")[0])
+            for role in ("monitor", "recovery", "web"):  # each role takes its own lock in the serve process
+                self.assertEqual(self.wait_for_holder(role)["pid"], pid, role)
+            status = self.run_ctrl("status")[1]
+            for role in ("serve", "monitor", "recovery", "web"):
+                self.assertIn(f"{role}: running, pid {pid}", status)
         finally:
-            self.assertEqual(self.run_ctrl("down", "web")[0], 0)
+            rc, out = self.run_ctrl("down", "serve")
+        self.assertEqual(rc, 0, out)
+        for role in ("serve", "monitor", "recovery", "web"):  # SIGTERM stopped every role and released its lock
+            self.assertIsNone(singleton.holder(roles.Control(self.cfg, "default").lock_path(role)), role)
 
     def test_trainer_runs_only_on_its_train_hosts(self) -> None:
         rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
@@ -125,9 +145,13 @@ class TestCtrl(unittest.TestCase):
 
     def test_down_elsewhere_and_monitor_config(self) -> None:
         with mock.patch("dasteam.daemon.roles.singleton.holder", return_value={"host": "other", "pid": 7}):
-            rc, out = self.run_ctrl("down", "monitor")
+            rc, out = self.run_ctrl("down", "serve")
         self.assertEqual(rc, 1)
-        self.assertIn("runs on other; run `dasteam down monitor` there", out)
+        self.assertIn("runs on other; run `dasteam down serve` there", out)
+        for action in ("up", "down", "restart"):  # a role of serve is not a daemon of its own
+            rc, out = self.run_ctrl(action, "monitor")
+            self.assertEqual(rc, 64)
+            self.assertEqual(out, f"dasteam: monitor runs inside `serve`: use `dasteam {action} serve`\n")
         self.assertEqual(self.run_ctrl("up", "bogus")[0], 64)
         (self.home / "config.toml").write_text('[monitor]\nmanager = "Priam"\ntopic = "t"\n', encoding="utf-8")
         self.assertEqual(load_config(home=self.home, allow_unsafe_fs=True).monitor, {"manager": "Priam", "topic": "t"})

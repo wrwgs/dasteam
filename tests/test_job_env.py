@@ -239,9 +239,9 @@ class TestDaemonLaunchEnv(unittest.TestCase):
                     mock.patch("dasteam.daemon.roles.subprocess.Popen") as popen, \
                     contextlib.redirect_stderr(io.StringIO()):
                 popen.return_value.poll.return_value = 3  # exited at start: only the launch matters
-                for daemon in ("monitor", "dispatcher", "web", "recovery"):
+                for daemon in ("serve", "dispatcher"):
                     c.up(daemon)
-        self.assertEqual(popen.call_count, 4)
+        self.assertEqual(popen.call_count, 2)
         for call in popen.call_args_list:
             env = call.kwargs["env"]
             self.assertEqual(env["KEEP_ME"], "1")

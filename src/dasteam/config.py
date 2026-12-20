@@ -415,11 +415,14 @@ class DasteamConfig:
     scratch_identifiers: list[ScratchIdentifier] = field(default_factory=list)
     # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
     brief_cards: list[Path] = field(default_factory=list)
-    # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam up` needs no flags.
+    # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam serve` needs no flags.
     monitor: dict[str, Any] = field(default_factory=dict)
-    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam up` runs (`dasteam top --http`).
+    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam serve` runs (`dasteam top --http`).
     web: dict[str, Any] = field(default_factory=dict)
-    # `[managed]` configures this host's managed-team bridge under `dasteam up`:
+    # `[daemon]`: `listen = "HOST:PORT"` makes `dasteam up` run the store server (`dasteam daemon`)
+    # for this home; none by default.
+    daemon: dict[str, Any] = field(default_factory=dict)
+    # `[managed]` configures this host's managed-team bridge under `dasteam serve`:
     # `enabled = false` opts out and `listen = "HOST:PORT"` overrides the default;
     # `[managed.hosts.<host>] listen` overrides both for one host (docs/managed.md).
     managed: dict[str, Any] = field(default_factory=dict)
@@ -747,6 +750,7 @@ def load_config(
         if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
+        daemon=dict(merged["daemon"]) if isinstance(merged.get("daemon"), dict) else {},
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
         queue_local_name=_queue_local_name(merged.get("queue")),
         levels=LevelTable.from_config(merged.get("levels")),

@@ -18,7 +18,7 @@ SQLite in WAL mode with FTS5 (`busy_timeout` 5 s, `synchronous=NORMAL`, foreign 
 There are two access modes behind one interface (`open_store()`):
 
 1. **Direct** (default): native macOS or Linux, and containers sharing a volume under one kernel, open `state.db` directly.
-2. **Bridge**: with `DASTEAM_URL=http://host:7742` (or `unix:///path/to/dasteam.sock`), commands call `dasteam daemon`, which runs where `state.db` lives and exposes `POST /rpc` (an allowlist of store methods) and `GET /events` (Server-Sent Events that wake listeners). An optional bearer token (`dasteam daemon --token`, `DASTEAM_TOKEN`, or `daemon_token` in `config.toml`) guards it. Use this between a Mac host and Linux containers, and for remote queue workers.
+2. **Bridge**: with `DASTEAM_URL=http://host:7742` (or `unix:///path/to/dasteam.sock`), commands call `dasteam daemon`, which runs where `state.db` lives and exposes `POST /rpc` (an allowlist of store methods) and `GET /events` (Server-Sent Events that wake listeners). An optional bearer token (`dasteam daemon --token`, `DASTEAM_TOKEN`, or `daemon_token` in `config.toml`) guards it. One store server runs per store (its lock `daemon.lock`); with `[daemon] listen = "HOST:PORT"` in the store's `config.toml`, `dasteam up` starts it ([daemons.md](daemons.md)). Use this between a Mac host and Linux containers, and for remote queue workers.
 
 An explicit `--home` names a store: only `--url` or that home's own `config.toml` makes it remote, so `DASTEAM_URL` and the user config's `url` never redirect a command given a home. `dasteam up` hands each service it starts its own resolved home and endpoint.
 

@@ -1,22 +1,30 @@
-"""`dasteam up|down|restart|status [monitor|dispatcher|worker|web|recovery|trainer|managed]`: run the team daemons on this host.
+"""`dasteam up|down|restart|status [serve|dispatcher|worker|trainer|daemon]`: run the team daemons on this host.
 
-One monitor serves every team and one dispatcher runs each queue; each holds a lock file in
-`$DASTEAM_HOME` that names its host and pid (`platform/singleton.py`), so a second one, in any
-container sharing that directory, refuses to start. `up` starts the missing daemons here,
-detached, with this shell's environment less the agent session and identity (shards inherit it) and logs in `$DASTEAM_HOME/logs`;
-`down` stops the ones running here. A worker, with the same lock as the queue worker, joins per
-queue only while its `[queues.<name>.worker]` table exists. There is a dispatcher for each queue configured in
-`config.toml` (`[queues.<name>]`; `default` when none is), or for `--queue`. The web dashboard (`dasteam top --http`) runs on `[web] listen` (default
-DEFAULT_LISTEN) unless `[web] enabled = false`, one per container (its page is reachable only
-from there). A queue's model trainer (`queue train-serve`, daemon `trainer`, one per queue) runs on
-the hosts its `train_hosts` names, and on no host by default. The terminal bridge of a managed
-team (`dasteam managed serve`, daemon `managed`, one per host) runs on the team's host
-unless `[managed] enabled = false`.
+Each daemon holds a lock file in `$DASTEAM_HOME` that names its host and pid
+(`platform/singleton.py`), so a second one, in any container sharing that directory, does not
+start. `up` starts the missing daemons here, detached, with this shell's environment less the
+agent session and identity (shards inherit it) and logs in `$DASTEAM_HOME/logs`; `down` stops the
+ones running here.
 
-Each daemon is one row of `ROLES`: its lock, its command, its log, whether it is wanted here
-and what `up` says when it is not. Without names, the commands act on the daemons wanted here
-and, for `down` and `status`, also on any other one whose lock has a holder, here or elsewhere
-(`down` then names where it runs).
+- `serve` (`dasteam serve`, one per container) runs four roles in one process, each with its own
+  lock: the monitor (one per store; a second `serve` waits as its standby), listener recovery
+  (one per container), the web dashboard (`dasteam top --http`, on `[web] listen`, default
+  DEFAULT_LISTEN, unless `[web] enabled = false`; one per container, its page is reachable only
+  from there) and the terminal bridge of a managed team (`dasteam managed serve`, one per host,
+  on the team's host unless `[managed] enabled = false`). `status` shows each role; `up`, `down`
+  and `restart` take `serve` for them.
+- A dispatcher for each queue configured in `config.toml` (`[queues.<name>]`; `default` when
+  none is), or for `--queue`.
+- A worker, with the same lock as the queue worker, per queue only while its
+  `[queues.<name>.worker]` table exists.
+- A queue's model trainer (`queue train-serve`) on the hosts its `train_hosts` names, on none by
+  default.
+- The store server (`dasteam daemon`, one per store) where `[daemon] listen` is configured.
+
+Each daemon and each role of `serve` is one row of `ROLES`: its lock, its command (a role of
+`serve`: its body), its log, whether it is wanted here and what `up` says when it is not. Without
+names, the commands act on the daemons wanted here and, for `down` and `status`, also on any other
+one whose lock has a holder, here or elsewhere (`down` then names where it runs).
 """
 
 from __future__ import annotations
@@ -27,6 +35,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,14 +44,17 @@ from typing import Any
 
 from ..adapters.base import without_agent_identity
 from ..config import DasteamConfig
+from ..managed.bridge import configured_listen, serve_bridge
 from ..managed.bridge import lock_name as bridge_lock_name
 from ..managed.team import managed_host
 from ..platform import singleton
 from ..queue.predictor import train_lock_path
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..tui.web import lock_name, page_url, parse_listen, terminal_link
+from ..tui.web import lock_name, page_url, parse_listen, serve_dashboard, terminal_link
 from ..util import StoreBusy, UsageError
+from .monitor import configured_monitor
+from .recovery import Recovery
 from .recovery import lock_path as recovery_lock
 
 ACTIONS = ("up", "down", "restart", "status")
@@ -61,23 +73,51 @@ def _bin(name: str) -> str:
 
 @dataclass(frozen=True)
 class Role:
-    """One daemon: `command` starts with the launcher's name and continues after the store options."""
+    """One daemon, or one role of `serve` (`body` set, no command or log of its own). `command`
+    starts with the launcher's name and continues after the store options; `body` runs the role
+    in `serve` until its stop event is set."""
 
     name: str
     per_queue: bool
     lock: Callable[[Control], Path]
-    command: Callable[[Control], list[str]]
-    log: Callable[[Control], str]
+    command: Callable[[Control], list[str]] | None = None
+    log: Callable[[Control], str] | None = None
     wanted: Callable[[Control], bool] = lambda c: True
     refusal: Callable[[Control], str] = lambda c: ""
     shows_link: bool = False  # prints the dashboard's link when running here
+    body: Callable[[Any, Control, threading.Event], Any] | None = None
+    runs: tuple[str, ...] = ()  # the roles this daemon runs (`serve`): its `status` shows them
+
+
+INNER = ("monitor", "recovery", "web", "managed")
 
 
 ROLES: dict[str, Role] = {r.name: r for r in (
+    Role("serve", False,
+         lock=lambda c: c.config.home / f"serve-{c.host}.lock",  # one per container
+         command=lambda c: ["dasteam", "serve"],
+         log=lambda c: f"serve-{c.host}.log",
+         runs=INNER),
     Role("monitor", False,
-         lock=lambda c: c.config.home / "monitor.lock",
-         command=lambda c: ["dasteam", "monitor"],
-         log=lambda c: "monitor.log"),
+         lock=lambda c: c.config.home / "monitor.lock",  # one per store
+         body=lambda store, c, stop: configured_monitor(store, c.config).run(stop=stop)),
+    Role("recovery", False,
+         lock=lambda c: recovery_lock(c.config),
+         body=lambda store, c, stop: Recovery(store, c.config).run(stop)),
+    Role("web", False,
+         lock=lambda c: c.config.home / lock_name(),  # one per container: the page is local to it
+         wanted=lambda c: c.listen() is not None,
+         refusal=lambda c: "web: disabled by `enabled = false` under [web] in config.toml",
+         shows_link=True,
+         body=lambda store, c, stop: serve_dashboard(store, c.config, c.listen() or "", stop=stop)),
+    Role("managed", False,
+         lock=lambda c: c.config.home / bridge_lock_name(managed_host(os.environ)),  # one per host (the team's)
+         wanted=lambda c: c.bridges_here(),
+         refusal=lambda c: ("managed: disabled by `enabled = false` under [managed] in config.toml"
+                            if c.config.managed.get("enabled", True) is False
+                            else f"managed: no managed team on {managed_host(os.environ)}"),
+         body=lambda store, c, stop: serve_bridge(
+             store, c.config, configured_listen(c.config.managed, managed_host(os.environ)), stop=stop)),
     Role("dispatcher", True,
          lock=lambda c: c.config.home / f"dispatcher-{c.queue}.lock",
          command=lambda c: ["queue", "--queue", c.queue, "serve"],
@@ -89,31 +129,18 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          # A build server is indicated only by [queues.<q>.worker] existing (no enabled key).
          wanted=lambda c: c.config.queue_config(c.queue).worker.present,
          refusal=lambda c: f"worker: no worker configured under [queues.{c.queue}.worker] in config.toml"),
-    Role("web", False,
-         lock=lambda c: c.config.home / lock_name(),  # one per container: the page is local to it
-         command=lambda c: ["dasteam", "top", "--http", c.listen() or ""],
-         log=lambda c: f"web-{c.host}.log",
-         wanted=lambda c: c.listen() is not None,
-         refusal=lambda c: "web: disabled by `enabled = false` under [web] in config.toml",
-         shows_link=True),
-    Role("recovery", False,
-         lock=lambda c: recovery_lock(c.config),
-         command=lambda c: ["dasteam", "recovery"],
-         log=lambda c: f"recovery-{c.host}.log"),
     Role("trainer", True,
          lock=lambda c: train_lock_path(c.config.home, c.queue),
          command=lambda c: ["queue", "--queue", c.queue, "train-serve"],
          log=lambda c: f"trainer-{c.queue}.log",
          wanted=lambda c: c.host in c.config.queue_config(c.queue).train_hosts,
          refusal=lambda c: f"{c.name(ROLES['trainer'])}: {c.host} is not in train_hosts under [queues.{c.queue}] in config.toml"),
-    Role("managed", False,
-         lock=lambda c: c.config.home / bridge_lock_name(managed_host(os.environ)),  # one per host (the team's)
-         command=lambda c: ["dasteam", "managed", "serve"],
-         log=lambda c: f"managed-{c.host}.log",
-         wanted=lambda c: c.bridges_here(),
-         refusal=lambda c: ("managed: disabled by `enabled = false` under [managed] in config.toml"
-                            if c.config.managed.get("enabled", True) is False
-                            else f"managed: no managed team on {managed_host(os.environ)}")),
+    Role("daemon", False,
+         lock=lambda c: c.config.home / "daemon.lock",  # one per store
+         command=lambda c: ["dasteam", "daemon", *c.daemon_endpoint()],
+         log=lambda c: "daemon.log",
+         wanted=lambda c: bool(c.config.daemon.get("listen")),
+         refusal=lambda c: "daemon: no `listen` under [daemon] in config.toml"),
 )}
 
 
@@ -135,7 +162,10 @@ class Control:
     def command(self, role: str) -> list[str]:
         # Every daemon gets the store this command resolved (its home, and its endpoint when
         # remote), so the child cannot resolve another one from the environment.
-        launcher, *rest = ROLES[role].command(self)
+        argv = ROLES[role].command
+        if argv is None:
+            raise UsageError(f"{role} runs inside `serve`")
+        launcher, *rest = argv(self)
         home = ["--home", str(self.config.home)]
         if self.config.url:
             home += ["--url", self.config.url]
@@ -146,6 +176,11 @@ class Control:
         if self.config.web.get("enabled", True) is False:
             return None
         return str(self.config.web.get("listen") or DEFAULT_LISTEN)
+
+    def daemon_endpoint(self) -> list[str]:
+        """`dasteam daemon`'s options for `[daemon] listen`."""
+        host, port = parse_listen(str(self.config.daemon.get("listen") or ""))
+        return ["--host", host, "--port", str(port)]
 
     def bridges_here(self) -> bool:
         """Whether the configured store has a managed team for this host."""
@@ -186,10 +221,20 @@ class Control:
         print(self.describe(r, h) if h is not None else f"{self.name(r)}: not running")
         if r.shows_link and h is not None and self.listen() and h.get("host") in (None, self.host):
             self.print_url()
-        return 0
+        rc = 0
+        for inner in r.runs:
+            try:
+                if self.selected(ROLES[inner], "status"):
+                    self.status(inner)
+            except ERRORS as e:
+                print(f"{inner}: {e}", file=sys.stderr)
+                rc = 1
+        return rc
 
     def up(self, role: str) -> int:
         r = ROLES[role]
+        if r.body is not None:
+            raise UsageError(f"{role} runs inside `serve`: use `dasteam up serve`")
         h = singleton.holder(r.lock(self))
         if h is not None:
             print(self.describe(r, h))
@@ -201,6 +246,7 @@ class Control:
             return 1
         logs = self.config.logs_dir
         logs.mkdir(parents=True, exist_ok=True)
+        assert r.log is not None  # a daemon of its own: it has a command and a log
         log = logs / r.log(self)
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam up on {self.host}\n")
@@ -225,6 +271,8 @@ class Control:
 
     def down(self, role: str) -> int:
         r = ROLES[role]
+        if r.body is not None:
+            raise UsageError(f"{role} runs inside `serve`: use `dasteam down serve`")
         path = r.lock(self)
         h = singleton.holder(path)
         if h is None:
@@ -253,11 +301,14 @@ def run(config: DasteamConfig, action: str, roles: list[str], queue: str | None 
     """`dasteam <action> [role...] [--queue Q]`: act on the named daemons, or on those `Control.selected` picks."""
     bad = [r for r in roles if r not in ROLES]
     if bad:
-        raise UsageError(f"unknown daemon {bad[0]!r} ({', '.join(ROLES)})")
+        raise UsageError(f"unknown daemon {bad[0]!r} ({', '.join(r for r in ROLES if ROLES[r].body is None)})")
+    inner = [r for r in roles if ROLES[r].body is not None]
+    if inner and action != "status":
+        raise UsageError(f"{inner[0]} runs inside `serve`: use `dasteam {action} serve`")
     queues = [queue] if queue else sorted(config.queues) or ["default"]
     controls = [Control(config, q, named=len(queues) > 1) for q in queues]
     rc = 0
-    for role in [ROLES[r] for r in dict.fromkeys(roles)] or list(ROLES.values()):
+    for role in [ROLES[r] for r in dict.fromkeys(roles)] or [r for r in ROLES.values() if r.body is None]:
         for c in controls if role.per_queue else controls[:1]:
             try:
                 if roles or c.selected(role, action):

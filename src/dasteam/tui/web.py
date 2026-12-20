@@ -475,7 +475,7 @@ class Dashboard:
         if team is None:
             raise NotFound(f"{topic} is not a managed team")
         if not team.get("bridge_url"):
-            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam up managed` there)")
+            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam up serve` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
     def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
@@ -898,6 +898,7 @@ def serve_dashboard(
     *,
     queue_name: str | None = None,
     interval_s: float | None = None,
+    stop: threading.Event | None = None,
 ) -> int:
     host, port = parse_listen(listen)
     dash = Dashboard(store, config, queue_name=queue_name, interval_s=interval_s)
@@ -913,6 +914,7 @@ def serve_dashboard(
             ready=lambda: print(
                 f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True
             ),
+            stop=stop,
         )
     finally:
         dash.close()

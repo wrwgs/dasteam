@@ -4202,8 +4202,8 @@ function addSync(a, team) {
     f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
     f.host.value = hosts.includes(want) ? want : "";
   }
-  const code = team.bridge_code, restart = `restart it there: dasteam restart managed`;
-  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam up managed`
+  const code = team.bridge_code, restart = `restart it there: dasteam restart serve`;
+  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam up serve`
     : !code ? `the bridge on ${team.host} runs code older than this dashboard (it reports no code state), so Browse and Add may fail: ${restart}`
     : !code.current ? `the bridge on ${team.host} runs code older than its checkout, so Browse and Add may fail: ${restart}` : "";
 }

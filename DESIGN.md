@@ -91,6 +91,7 @@ src/dasteam/
                      queue_cpu.py, mirror.py, cache_prune.py
   train/             the trainer (PyTorch): model.py, init.py, serve.py, holdout.py
   daemon/            roles.py (`dasteam up|down|restart|status`: the daemons, one lock file each),
+                     serve.py (`dasteam serve`: monitor, recovery, web and bridge as roles of one process),
                      server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
   adapters/          base.py, codex.py, grok.py, claude_channel.py, stop_hook.py, subagent_hook.py,
                      transcript.py, install.py, launch.py (managed CLIs' command lines)

@@ -1,4 +1,4 @@
-"""`dasteam` meta-CLI: the daemons (up, down, restart, status), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
+"""`dasteam` meta-CLI: the daemons (up, down, restart, status, serve), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
 
 from __future__ import annotations
 
@@ -17,9 +17,10 @@ from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon import recovery, roles
+from .daemon.serve import serve
 from . import github_usage
-from .daemon.github import QUOTA_FLOOR, GitHubWatcher, configured_interval
-from .daemon.monitor import TeamMonitor
+from .daemon.github import QUOTA_FLOOR
+from .daemon.monitor import configured_monitor
 from .platform import singleton
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
@@ -51,12 +52,16 @@ def build_parser() -> StrictMetaParser:
 
     # up, down, restart, status: the daemons on this host
     for action in roles.ACTIONS:
+        names = [r for r in roles.ROLES if action == "status" or roles.ROLES[r].body is None]
         pr = sub.add_parser(action, help=f"{action} the daemons on this host (default: those wanted here)")
-        pr.add_argument("roles", nargs="*", metavar="|".join(roles.ROLES),
-                        help="default: all daemons (web unless [web] enabled = false; a queue's trainer only on its train_hosts; "
+        pr.add_argument("roles", nargs="*", metavar="|".join(names),
+                        help="default: all daemons (serve, with web unless [web] enabled = false and managed on a team's "
+                             "host unless [managed] enabled = false; a queue's trainer only on its train_hosts; "
                              "a queue's worker only with its [queues.<q>.worker] table; "
-                             "managed on a team's host unless [managed] enabled = false)")
+                             "daemon only with [daemon] listen)")
         pr.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
+    sub.add_parser("serve", help="run the monitor, listener recovery, web dashboard and managed bridge in one process "
+                                 "(as `dasteam up` starts it)")
 
     # daemon
     pd = sub.add_parser("daemon", help="run optional HTTP+SSE bridge daemon (for Mac <-> container / remote)")
@@ -202,7 +207,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             return roles.run(config, args.cmd, args.roles, args.queue)
 
         if args.cmd == "daemon":
-            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
+            try:  # one store server per store
+                lock = singleton.acquire(roles.Control(config, "default").lock_path("daemon"))  # held until exit
+            except singleton.AlreadyRunning as e:
+                print(f"dasteam daemon: {e}", file=sys.stderr)
+                return 1
+            try:
+                return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
+            finally:
+                singleton.release(lock)
 
         if args.cmd == "load":
             m = HostSampler().sample(args.sample)
@@ -252,8 +265,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(a)
             return 0
 
-        store = open_store(config)
+        if args.cmd == "serve":  # each role opens its own store
+            try:  # one per container
+                lock = singleton.acquire(roles.Control(config, "default").lock_path("serve"))  # held until exit
+            except singleton.AlreadyRunning as e:
+                print(f"dasteam serve: {e}", file=sys.stderr)
+                return 1
+            try:
+                return serve(config)
+            finally:
+                singleton.release(lock)
 
+        store = open_store(config)
         if args.cmd == "recovery":
             try:
                 lock = singleton.acquire(recovery.lock_path(config))
@@ -302,21 +325,17 @@ def run_cli(argv: list[str] | None = None) -> int:
                 except singleton.AlreadyRunning as e:
                     print(f"dasteam monitor: {e}", file=sys.stderr)
                     return 1
-            manager = args.manager or config.monitor.get("manager")
-            fallback_topic = args.topic or config.monitor.get("topic")
-            if bool(manager) != bool(fallback_topic):
-                raise UsageError("the monitor's fallback manager takes both a manager and its topic ([monitor] manager, topic)")
-            mon = TeamMonitor(
+            mon = configured_monitor(
                 store,
                 config,
-                manager=manager,
-                topic=fallback_topic,
+                manager=args.manager,
+                topic=args.topic,
+                github=not args.no_github,
+                github_interval=args.github_interval,
+                github_quota_floor=args.github_quota_floor,
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
-                github=None if args.no_github else GitHubWatcher(
-                    store, interval_s=configured_interval(config.monitor, args.github_interval), quota_floor=args.github_quota_floor,
-                    call_log=os.environ.get(github_usage.LOG_DIR_ENV) or config.monitor.get("github_call_log")),
                 stall_s=max(0.0, args.stall_minutes) * 60.0,
                 subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
                 member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,

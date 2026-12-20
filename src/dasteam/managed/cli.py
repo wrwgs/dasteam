@@ -74,7 +74,7 @@ def add_parser(sub: Any) -> None:
     prh.add_argument("--from", dest="old", required=True, metavar="HOST", help="the host key the team has now")
     pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
     pd.add_argument("--force", action="store_true", help="also while sessions run")
-    psv = ms.add_parser("serve", help="the terminal bridge of this host's team (run by dasteam up)")
+    psv = ms.add_parser("serve", help="the terminal bridge of this host's team (a role of dasteam serve)")
     psv.add_argument("--listen", metavar="[HOST:]PORT", help=f"default: [managed.hosts.<host>] listen, then [managed] listen, else {DEFAULT_LISTEN}")
     prun = ms.add_parser("run", help="(in a member's session) start its CLI")
     prun.add_argument("name")
@@ -178,7 +178,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             team = mg.rehost(args.old)
             out = team
             text = (f"{team['topic']} is managed on {team['host']} (was {args.old}): "
-                    f"start its bridge with `dasteam up managed`")
+                    f"its bridge starts there within seconds where `dasteam serve` runs (`dasteam up serve`)")
         elif cmd == "destroy":
             res = mg.destroy(force=args.force)
             out = res
