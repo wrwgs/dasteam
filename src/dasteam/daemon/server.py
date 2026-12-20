@@ -1,7 +1,8 @@
 """Optional lightweight localhost HTTP/UDS bridge + SSE push broker (`dasteam daemon`).
 
 Enables safe Mac host <-> Linux container (or remote SSH) access to a single SQLite WAL store
-without ever placing SQLite on virtiofs/NFS.
+without ever placing SQLite on virtiofs/NFS. It also serves the queues' git repositories at `/git/`
+(`gitserve`), with the same token.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
+from . import gitserve
 
 # The chunk an attempt file is streamed in (`/blob`).
 BLOB_CHUNK = 1 << 20
@@ -207,6 +209,8 @@ def _make_handler(
     store: LocalStore, broker: EventBroker, *, token: str | None = None
 ) -> type[BaseHTTPRequestHandler]:
     expected_auth = f"Bearer {token}" if token else None
+    # The queues' git repositories (`gitserve`): each queue's `git_root` on this host.
+    git_roots = {name: q.git_root for name, q in store.config.queues.items() if q.git_root}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -220,9 +224,11 @@ def _make_handler(
             got = self.headers.get("Authorization") or ""
             return hmac.compare_digest(got, expected_auth)
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        def _send_json(self, status: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(body, default=str).encode("utf-8")
             self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -303,6 +309,25 @@ def _make_handler(
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        def _git(self, method: str) -> bool:
+            """Serve a request under `/git/` (`gitserve`): authorized first (401, its body
+            unread), then routed (404 for a path it refuses), and only then a git process; False
+            when the path is not under `/git/`."""
+            path, _, query = self.path.partition("?")
+            if not path.startswith(gitserve.PREFIX):
+                return False
+            if not self._authorized():
+                self.close_connection = True  # its body is not read
+                self._send_json(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="dasteam"'})
+                return True
+            r = gitserve.route(method, path, query, git_roots)
+            if isinstance(r, str):
+                self.close_connection = True
+                self._send_json(404, {"error": f"not served: {r}", "error_type": "not_found"})
+                return True
+            gitserve.serve(self, method, r, query)
+            return True
+
         def do_PUT(self) -> None:  # noqa: N802
             q = self._blob_params()
             if q is None:
@@ -311,6 +336,8 @@ def _make_handler(
             self._blob("PUT", q)
 
         def do_GET(self) -> None:  # noqa: N802
+            if self._git("GET"):
+                return
             q = self._blob_params()
             if q is not None:
                 self._blob("GET", q)
@@ -348,6 +375,8 @@ def _make_handler(
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if self._git("POST"):
+                return
             if self.path != "/rpc":
                 self._send_json(404, {"error": "not found"})
                 return

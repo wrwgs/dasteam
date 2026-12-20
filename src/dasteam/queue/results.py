@@ -35,7 +35,7 @@ import tempfile
 import time
 from typing import Any, Iterable
 
-from .gittree import GITLINK_MODE, GitError, git, git_env
+from .gittree import GITLINK_MODE, GitError, git, git_env, remote_env
 
 RESULT_REFS = "refs/queue/results/"
 # A kept result stays this long after its job ended (as a history base does), then the sweep deletes it.
@@ -223,7 +223,8 @@ def _diff(top: str, env: dict[str, str], a: str, b: str) -> list[dict[str, str]]
 
 def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dict[str, Any]], paths: list[str],
                 job: str, shard: str, max_file_bytes: int, max_total_bytes: int,
-                alternates: list[str] | None = None, outputs: list[str] | None = None) -> dict[str, Any]:
+                alternates: list[str] | None = None, outputs: list[str] | None = None,
+                token: str | None = None) -> dict[str, Any]:
     """Shard `shard`'s result from the tree at `top` (module docstring), pushed to `url` as `ref`:
     `{commit, base, files: [[status, path]...] (first LIST_MAX), n_files, bytes}`; `commit` None
     when it changed nothing under `paths` (nothing is pushed). `alternates`: object directories
@@ -231,7 +232,8 @@ def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dic
     submitter's tree). `outputs`, for a tree whose files do not otherwise reach the workspace (a
     checkout): the job's build outputs; the files under `paths` the tree's ignore rules exclude,
     other than those, are not in the result and are listed (`ignored`, first LIST_MAX, and
-    `n_ignored`). Raises `ResultError`."""
+    `n_ignored`). `token`: the store server's, for an http(s) `url` (`gittree.remote_env`).
+    Raises `ResultError`."""
     try:
         with tempfile.TemporaryDirectory(prefix="queue-result-") as tmp:
             env = _tmp_env(tmp, [_common_objects(top), *(alternates or [])])
@@ -278,7 +280,7 @@ def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dic
             meta = json.dumps({"job": job, "shard": shard, "paths": paths}, sort_keys=True)
             rc = git("-C", top, "commit-tree", tree, "-p", base, "-m", f"queue result of {job}/{shard}\n\n{META}{meta}",
                      env={**env, **_COMMITTER}).decode().strip()
-            _push(top, env, url, f"{rc}:{ref}")
+            _push(top, {**env, **remote_env(url, token)}, url, f"{rc}:{ref}")
     except (GitError, OSError) as e:
         raise ResultError(str(e)) from e
     return {"commit": rc, "base": base, "files": [[f["status"], f["path"]] for f in files[:LIST_MAX]],
@@ -300,9 +302,11 @@ def _sizes(top: str, env: dict[str, str], oids: list[str]) -> dict[str, int]:
 # A failed push is tried again only when git's message says the transport failed (the network,
 # the connection, the remote end gone): that may pass. A rejected ref, a denied access and a local
 # object error would fail again the same way, so they fail at once (exit `RESULT_EXIT`). The
-# final verdicts are checked first: an authentication failure also ends the connection.
+# final verdicts are checked first: an authentication failure also ends the connection, and an
+# HTTP server's refusal (4xx) is final.
 _PUSH_FINAL = re.compile(r"rejected|denied|already exists|not a valid object|bad object|missing object|"
-                         r"does not appear to be a git repository|unpack failed|corrupt", re.I)
+                         r"does not appear to be a git repository|unpack failed|corrupt|"
+                         r"authentication failed|could not read username|returned error: 4\d\d", re.I)
 _PUSH_TRANSPORT = re.compile(r"connection (reset|refused|closed|timed out)|timed out|could not resolve|"
                              r"name resolution|network is unreachable|early eof|hung up unexpectedly|"
                              r"broken pipe|rpc failed|ssh: connect to host|kex_exchange_identification|"
@@ -757,11 +761,13 @@ def reader(root: str, into: str) -> str:
     return into
 
 
-def fetch(bare: str, url: str, commit: str) -> None:
+def fetch(bare: str, url: str, commit: str, token: str | None = None) -> None:
     """Fetch result `commit` (with its parent, the job's commit) from the project's repository
-    `url` on the git server into `bare` (`reader`); `GitError` when the server no longer has it or
-    cannot be reached."""
-    git("--git-dir", bare, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit)
+    `url` on the git server into `bare` (`reader`), with the store server's `token` for an http(s)
+    `url` (`gittree.remote_env`); `GitError` when the server no longer has it or cannot be
+    reached."""
+    git("--git-dir", bare, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit,
+        env=git_env(**remote_env(url, token)))
 
 
 def diff_text(bare: str, commit: str) -> bytes:
