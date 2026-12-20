@@ -42,7 +42,8 @@ from the same sources, so the build that then runs there may keep them).
 Pack refuses the same way when the tree's identity at pack time differs from the one the build ran
 with (a workspace changed since its build): its outputs may be of neither. Unpacking replaces each
 file it writes (unlinks it first), so an output that is a hard link into a shared cache is never
-written through. Both need the `zstd` binary (`ZSTD`); without it they fail, and the queue builds.
+written through. It copies archived hard links and makes fetched regular files owner-writable.
+Both need the `zstd` binary (`ZSTD`); without it they fail, and the queue builds.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -363,6 +365,7 @@ def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable
     feeder.start()
     ok, what = True, ""
     partial: Path | None = None  # the file being written, until it is whole
+    extracted_files: set[tuple[Path, str]] = set()
     try:
         with tarfile.open(fileobj=z.stdout, mode="r|") as tf:
             for m in tf:
@@ -374,21 +377,48 @@ def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable
                 if not rel:  # the tree itself
                     continue
                 target = tree / rel
-                if not m.isdir() and (target.is_symlink() or target.exists()) and not target.is_dir():
-                    target.unlink()  # replace, never write through a hard link
                 m.name = rel
-                if m.islnk():  # a hard link names another member: the same tree's, there
+                if m.islnk():  # copy the previously extracted file into an independent inode
                     to = _unroot(m.linkname, trees)
                     if to is None or to[0] != tree:
                         ok, what = False, f"archive {key} links {m.name!r} across the job's repositories"
                         break
-                    m.linkname = to[1]
-                partial = target if m.isfile() else None
-                tf.extract(m, tree, filter="tar")
+                    m = tarfile.tar_filter(m, tree)
+                    target = tree / m.name
+                    source = tree / to[1]
+                    resolved_source = source.resolve()
+                    if (to not in extracted_files or not resolved_source.is_relative_to(tree)
+                            or source.is_symlink() or not source.is_file() or resolved_source == target.resolve()):
+                        ok, what = False, f"archive {key} links {m.name!r} to a file not already extracted"
+                        break
+                    if target.is_dir() and not target.is_symlink():
+                        ok, what = False, f"archive {key} cannot replace directory {m.name!r} with a file"
+                        break
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.unlink(missing_ok=True)
+                    partial = target
+                    shutil.copyfile(source, target)
+                    m.mode |= stat.S_IWUSR
+                    tf.chown(m, target, numeric_owner=False)
+                    tf.chmod(m, target)
+                    tf.utime(m, target)
+                else:
+                    if not m.isdir() and (target.is_symlink() or target.exists()) and not target.is_dir():
+                        target.unlink()  # replace, never write through a hard link
+                    if m.isfile():
+                        m.mode |= stat.S_IWUSR
+                        partial = target
+                    tf.extract(m, tree, filter="tar")
                 partial = None
+                if m.isfile() or m.islnk():
+                    extracted_files.add(hit)
+                else:
+                    extracted_files.discard(hit)
                 n += 1
     except tarfile.TarError as e:
         ok, what = False, f"archive {key} is torn after {n} entries: {e}"
+    except OSError as e:
+        ok, what = False, f"archive {key} could not be extracted after {n} entries: {e}"
     finally:
         if partial is not None:  # extraction stopped inside it (module docstring)
             ok = False
