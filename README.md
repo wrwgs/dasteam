@@ -30,17 +30,20 @@ Shared installs across containers, a decoupled `--prefix`, and the Mac-host-to-c
 
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a topic
-dasteam up        # monitor, queue dispatcher, listener recovery, web dashboard; prints the dashboard's link
+dasteam up        # serve (monitor, listener recovery, web dashboard), queue dispatcher; prints the dashboard's link
 ```
 
-Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam down|restart|status [monitor|dispatcher|web|recovery|trainer|managed]` manages the services:
+Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam down|restart|status [serve|dispatcher|worker|trainer|daemon]` manages the services ([docs/daemons.md](docs/daemons.md)):
 
-- **monitor**: one for all teams; raises alerts (dead listeners, overdue tasks, stalled jobs, low memory or disk) to the managers and polls watched pull requests. See [docs/monitor.md](docs/monitor.md).
+- **serve** (`dasteam serve`): one process per container with four roles:
+  - **monitor**: one for all teams; raises alerts (dead listeners, overdue tasks, stalled jobs, low memory or disk) to the managers and polls watched pull requests. A second `serve` waits as its standby. See [docs/monitor.md](docs/monitor.md).
+  - **recovery**: restores lost Codex listeners on this host ([docs/team.md](docs/team.md#listeners-and-recovery)).
+  - **web**: the dashboard, one per container ([docs/dashboard.md](docs/dashboard.md)).
+  - **managed**: the terminal bridge of a managed team's host, unless `[managed] enabled = false` ([docs/managed.md](docs/managed.md)).
 - **dispatcher** (`queue serve`): one per queue in `config.toml` (`[queues.<name>]`, else `default`), shared by every team.
-- **recovery**: restores lost Codex listeners on this host ([docs/team.md](docs/team.md#listeners-and-recovery)).
-- **web**: the dashboard, one per container ([docs/dashboard.md](docs/dashboard.md)).
+- **worker** (`queue worker`): a queue's worker on this machine, where `[queues.<name>.worker]` is configured.
 - **trainer**: a queue's model trainer, only on the hosts its `train_hosts` names ([docs/prediction.md](docs/prediction.md)).
-- **managed**: the terminal bridge of a managed team's host, where `[managed] enabled = true` ([docs/managed.md](docs/managed.md)).
+- **daemon**: the store server, where `[daemon] listen` is configured ([docs/store.md](docs/store.md)).
 
 Each service holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the service runs. On Linux with writable cgroup v2, run `bin/dasteam-cgroup-setup` after each boot so the kernel enforces each job's memory cap ([docs/queue.md](docs/queue.md#containment)).
 
@@ -70,7 +73,7 @@ Following the installed `team` skill, each agent joins (`msg join`), arms a list
 What you may type yourself:
 
 ```bash
-dasteam status web              # the dashboard's link
+dasteam status                  # where each daemon runs, and the dashboard's link
 dasteam top                          # the dashboard in a terminal
 queue list                           # jobs
 queue show <id>                      # one job, with its errors
@@ -133,7 +136,7 @@ dasteam managed reset Hermes             # a new conversation with the team's re
 dasteam managed restore                  # after a host or container restart
 ```
 
-`dasteam up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+`dasteam serve` also runs the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
 
 ## Operating tips
 

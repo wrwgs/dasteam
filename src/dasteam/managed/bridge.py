@@ -163,7 +163,7 @@ class Bridge:
     def code_state(self) -> dict[str, Any]:
         """Whether the code this bridge runs is still its checkout's: `current` is false once a
         loaded source file changed (an update of the checkout), and the bridge needs a restart
-        (`dasteam restart managed`) to serve the dashboard of the new code."""
+        (`dasteam restart serve`) to serve the dashboard of the new code."""
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def refresh(self) -> None:
@@ -570,7 +570,7 @@ def make_server(bridge: Bridge, listen: str) -> ThreadingHTTPServer:
     return server
 
 
-def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
+def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None) -> int:
     bridge = Bridge(store, config)
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
@@ -578,7 +578,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
     team = bridge.team["topic"] if bridge.team else "none yet"
     try:
         serve_until_signalled(
-            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
+            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True), stop=stop,
         )
     finally:
         bridge.stop.set()

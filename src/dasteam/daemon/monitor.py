@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import sys
 import threading
@@ -10,7 +11,7 @@ import time
 from collections import deque
 from typing import Any
 
-from .. import scratch
+from .. import github_usage, scratch
 from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
@@ -22,7 +23,7 @@ from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
 from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
-from .github import GitHubWatcher
+from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 
 
 # How long after a usage limit's reset a member still stopped is reported again: the time it
@@ -811,11 +812,12 @@ class TeamMonitor:
             print(f"dasteam monitor: {len(samples)} checks: p50 {p50:.2f} s, "
                   f"p90 {p90:.2f} s, max {samples[-1]:.2f} s", file=sys.stderr, flush=True)
 
-    def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
+    def run(self, *, interval_s: float = 30.0, once: bool = False, stop: threading.Event | None = None) -> int:
+        """Check every `interval_s` until SIGTERM or SIGINT (from the main thread), or until `stop` is set."""
         if self.github is not None:
             self.github.check_interval_s = max(5.0, interval_s)
             self.github.warn_if_unusable()
-        stop = threading.Event()
+        stop = stop if stop is not None else threading.Event()
         with handle_stop_signals(stop.set):
             while not stop.is_set():
                 try:
@@ -834,3 +836,27 @@ class TeamMonitor:
                 # Finish the current check on a signal, or wake at once when one arrives during the wait.
                 stop.wait(max(5.0, interval_s))
         return 0
+
+
+def configured_monitor(
+    store: LocalStore | RemoteStore,
+    config: DasteamConfig,
+    *,
+    manager: str | None = None,
+    topic: str | None = None,
+    github: bool = True,
+    github_interval: float | None = None,
+    github_quota_floor: int = QUOTA_FLOOR,
+    **settings: Any,
+) -> TeamMonitor:
+    """The monitor `config.toml` describes (`[monitor]`), with `manager` and `topic` overriding its
+    fallback manager and `settings` the other `TeamMonitor` arguments: `dasteam monitor` with its
+    flags, `dasteam serve` with none."""
+    manager = manager or config.monitor.get("manager")
+    topic = topic or config.monitor.get("topic")
+    if bool(manager) != bool(topic):
+        raise UsageError("the monitor's fallback manager takes both a manager and its topic ([monitor] manager, topic)")
+    watcher = GitHubWatcher(
+        store, interval_s=configured_interval(config.monitor, github_interval), quota_floor=github_quota_floor,
+        call_log=os.environ.get(github_usage.LOG_DIR_ENV) or config.monitor.get("github_call_log")) if github else None
+    return TeamMonitor(store, config, manager=manager, topic=topic, github=watcher, **settings)

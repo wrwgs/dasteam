@@ -644,7 +644,7 @@ class TestGitHubIntervalConfig(unittest.TestCase):
             home.mkdir()
             (home / "config.toml").write_text(toml + f'[scratch]\nroot = "{tmp}/scratch"\n')
             err = io.StringIO()
-            with mock.patch("dasteam.cli.GitHubWatcher") as watcher, mock.patch("dasteam.cli.TeamMonitor") as mon, \
+            with mock.patch("dasteam.daemon.monitor.GitHubWatcher") as watcher, mock.patch("dasteam.daemon.monitor.TeamMonitor") as mon, \
                     mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": f"{tmp}/xdg"}), redirect_stderr(err):
                 mon.return_value.run.return_value = 0
                 rc = run_cli(["--home", str(home), "monitor", "--once", *flags])

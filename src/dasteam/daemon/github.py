@@ -778,5 +778,5 @@ def require_poller(store: LocalStore | RemoteStore, *, kind: str = "pr") -> None
         )
     raise ServiceUnavailable(
         "no `dasteam monitor` is polling GitHub pull requests, so a watch would never fire. Start one "
-        "where `gh` is logged in (`dasteam up monitor`) or ask the operator to. No watch was added"
+        "where `gh` is logged in (`dasteam up serve`) or ask the operator to. No watch was added"
     )

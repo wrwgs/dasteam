@@ -1283,10 +1283,9 @@ class TestDaemonRoles(unittest.TestCase):
             store.create_managed_team(host="other-host", topic="other", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
             cfg.managed["enabled"] = True  # existing config still requires a registered local team
-            err = io.StringIO()
-            with redirect_stderr(err):
-                self.assertEqual(c.up("managed"), 1)
-            self.assertIn("no managed team", err.getvalue())
+            self.assertEqual(roles.ROLES["managed"].refusal(c), "managed: no managed team on dev2")
+            with self.assertRaisesRegex(UsageError, "managed runs inside `serve`: use `dasteam up serve`"):
+                c.up("managed")
 
             cfg.managed.clear()
             store.create_topic("alpha")
@@ -1295,16 +1294,15 @@ class TestDaemonRoles(unittest.TestCase):
             self.assertFalse(c.bridges_here())
             store.rehost_managed_team(old="allegro", host="dev2")
             self.assertTrue(c.bridges_here())
-            self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
             self.assertEqual(c.lock_path("managed").name, "managed-dev2.lock")
+            self.assertTrue(roles.ROLES["managed"].wanted(c))  # `serve` runs the bridge here
             with (mock.patch("dasteam.cli.load_config", return_value=cfg),
                   mock.patch.object(roles.Control, "up", return_value=0) as up):
                 self.assertEqual(run_cli(["up"]), 0)
-                self.assertIn(mock.call("managed"), up.call_args_list)
-                cfg.managed["enabled"] = False
-                up.reset_mock()
-                self.assertEqual(run_cli(["up"]), 0)
+                self.assertIn(mock.call("serve"), up.call_args_list)
                 self.assertNotIn(mock.call("managed"), up.call_args_list)
+                cfg.managed["enabled"] = False
+                self.assertFalse(roles.ROLES["managed"].wanted(c))
 
     def test_bridge_listen_defaults_to_separate_port_and_keeps_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as d:

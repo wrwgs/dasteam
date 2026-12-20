@@ -350,9 +350,12 @@ def handle_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
 
 
 def serve_until_signalled(
-    server: socketserver.BaseServer, *, poll_interval: float = 0.5, ready: Callable[[], None] | None = None
+    server: socketserver.BaseServer, *, poll_interval: float = 0.5, ready: Callable[[], None] | None = None,
+    stop: threading.Event | None = None,
 ) -> None:
-    """Run `server.serve_forever` until SIGTERM or SIGINT, then return so the caller's cleanup runs.
+    """Run `server.serve_forever` until SIGTERM or SIGINT, or until `stop` is set, then return so the
+    caller's cleanup runs. Signal handlers are installed only from the main thread; a server run in
+    another thread (a role of `dasteam serve`) is stopped through `stop` alone.
 
     A supervisor's stop, `docker stop` and `docker restart` send SIGTERM; Python has no default action
     for it when it runs as PID 1, so a server that does not handle it is killed after the grace period.
@@ -363,10 +366,17 @@ def serve_until_signalled(
     line printed from it means "ready to be stopped", so a supervisor that sends SIGTERM on reading it
     never beats the handlers (a signal arriving during `ready` stops the loop as soon as it runs)."""
 
-    def _stop() -> None:
-        threading.Thread(target=server.shutdown, name="serve-shutdown", daemon=True).start()
+    stop = stop if stop is not None else threading.Event()
 
-    with handle_stop_signals(_stop):
+    def _shutdown() -> None:
+        stop.wait()
+        server.shutdown()
+
+    with handle_stop_signals(stop.set):
         if ready is not None:
             ready()
-        server.serve_forever(poll_interval=poll_interval)
+        threading.Thread(target=_shutdown, name="serve-shutdown", daemon=True).start()
+        try:
+            server.serve_forever(poll_interval=poll_interval)
+        finally:
+            stop.set()

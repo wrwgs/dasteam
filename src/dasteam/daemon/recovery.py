@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import signal
 import socket
 import sys
 import tempfile
@@ -17,7 +16,7 @@ from ..config import DasteamConfig
 from ..msg.service import _guard_local
 from ..platform.local_guard import LocalServerGuard
 from ..platform import singleton
-from ..util import UsageError, validate_topic
+from ..util import UsageError, handle_stop_signals, validate_topic
 
 NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check --status \"...\"` (add "
           "`--free L6=1`, your free slots by level, unless you are an architect) and handle it.")
@@ -70,7 +69,7 @@ def register(store, config, agent, topics, sid, thread, socket_path, manager, wa
             or (session.get("thread_id") or sid) != thread):
         raise UsageError("recovery requires this host's active Codex root session and its original thread")
     if not singleton.holder(lock_path(config)):
-        raise UsageError("start dasteam up recovery in this container before registering")
+        raise UsageError("start `dasteam up serve` in this container before registering")
     topics = [validate_topic(t)[0] for t in topics]
     path = state_path(config, sid).with_suffix(".json")
     write_state(path, dict(sid=sid, agent=session["agent"], thread=thread, topics=topics,
@@ -152,18 +151,18 @@ class Recovery:
                 self.store.create_alert(kind="codex_wake_failed", dedup_key=f"codex_wake:{sid}:{newest}",
                                         agent=reg["agent"], topic=reg["topics"][0], detail=str(e))
 
-    def run(self):
-        stopped = threading.Event()
-        previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    def run(self, stop: threading.Event | None = None) -> None:
+        """Reconcile every 2 s until SIGTERM or SIGINT (from the main thread), or until `stop` is set."""
+        stopped = stop if stop is not None else threading.Event()
         try:
-            while not stopped.is_set():
-                for path in self.root.glob("*.json"):
-                    try:
-                        self.reconcile(path)
-                    except Exception as e:
-                        print(f"dasteam recovery: {path.name}: {e}", file=sys.stderr, flush=True)
-                stopped.wait(2)
+            with handle_stop_signals(stopped.set):
+                while not stopped.is_set():
+                    for path in self.root.glob("*.json"):
+                        try:
+                            self.reconcile(path)
+                        except Exception as e:
+                            print(f"dasteam recovery: {path.name}: {e}", file=sys.stderr, flush=True)
+                    stopped.wait(2)
         finally:
-            signal.signal(signal.SIGTERM, previous)
             for key in list(self.listeners):
                 self.release(key)
