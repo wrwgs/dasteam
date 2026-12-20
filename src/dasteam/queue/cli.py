@@ -263,7 +263,7 @@ def _pending_words(job: dict[str, Any]) -> str:
 
 
 def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool) -> int:
-    job = store.get_job(args.job_id)
+    job = store.get_job(job_id=args.job_id)
     if not job:
         raise UsageError(f"job {args.job_id!r} not found")
     me = _resolve_who(store, args.who)

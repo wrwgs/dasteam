@@ -59,6 +59,28 @@ class TestExclusiveApproval(unittest.TestCase):
         self.assertEqual(self.submit("Solo", "--exclusive", "timing")[0], 64)  # no architect in team solo
         self.assertEqual(self.submit("Hector", "--exclusive", "x", "--pool", "gpu=1")[0], 0)  # --exclusive adds it
 
+    def test_remote_decisions(self) -> None:
+        import threading
+        from dasteam.daemon.server import start_daemon
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0, token="secret")
+        t = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
+        t.start()
+        try:
+            for cmd, expected in (("approve", "approved"), ("deny", "denied")):
+                with self.subTest(cmd=cmd):
+                    rc, out, err = self.submit("Hector", "--exclusive", "test")
+                    self.assertEqual(rc, 0, err)
+                    jid = out.split()[0]
+                    rc, out, err = self.q("--url", f"http://127.0.0.1:{srv.server_address[1]}", "--token", "secret",
+                                          cmd, jid, *(["later"] if cmd == "deny" else []), "--who", "Priam")
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(self.store.get_job(jid)["approval"], expected)
+                    self.assertEqual(self.approval_mail()[-1]["to"], ["Hector"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(2)
+
     def test_architect_approves_or_denies(self) -> None:
         rc, out, _ = self.submit("Hector", "--exclusive", "absolute wall time for the release notes")
         self.assertEqual(rc, 0)
