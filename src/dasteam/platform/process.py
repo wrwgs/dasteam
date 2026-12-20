@@ -1,4 +1,4 @@
-"""A process's parent, name and command line, on Linux (`/proc`) and macOS (`ps`)."""
+"""A process's parent, name and command line, on Linux (`/proc`) and macOS (psutil, else `ps`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,11 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+
+try:
+    import psutil  # type: ignore
+except ImportError:  # pragma: no cover
+    psutil = None
 
 # Interpreters a hook command line passes through on its way from the CLI to dasteam.
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "env"})
@@ -48,7 +53,12 @@ def cmdline(pid: int) -> list[str] | None:
         if args and args[-1] == "":
             args.pop()
         return args or None
-    try:
+    if psutil is not None:  # the argv itself: an argument holding a space stays one
+        try:
+            return psutil.Process(pid).cmdline() or None
+        except (psutil.Error, OSError):
+            return None
+    try:  # `ps` joins the argv with spaces: split back, an argument holding one is split too
         out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
                              timeout=2).stdout.strip()
     except (OSError, subprocess.SubprocessError):

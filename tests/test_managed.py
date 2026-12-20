@@ -925,6 +925,8 @@ class TestCliProcess(unittest.TestCase):
         self.assertIsNone(process.cmdline(proc.pid))
 
     def test_cmdline_falls_back_to_ps(self) -> None:
+        """Off Linux without psutil: `ps -o args=`, split on whitespace."""
+        self.enterContext(mock.patch("dasteam.platform.process.psutil", None))
         done = subprocess.CompletedProcess([], 0, stdout="/usr/bin/codex app-server --managed-daemon\n")
         with mock.patch("dasteam.platform.process.sys.platform", "darwin"), \
                 mock.patch("dasteam.platform.process.subprocess.run", return_value=done) as run:
