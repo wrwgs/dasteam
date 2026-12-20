@@ -139,6 +139,17 @@ class TestGitServer(_ServedCase):
             gittree.git("ls-remote", self.url, env=self.git_env(self.url, token=None))
         self.assertEqual(self.started, [])
 
+    def test_missing_git_returns_a_502_with_a_diagnostic(self) -> None:
+        empty_path = self.tmp / "empty-path"
+        empty_path.mkdir()
+        path = f"/git/default/{self.project}.git/git-upload-pack"
+        with mock.patch.dict(os.environ, {"PATH": str(empty_path)}):
+            status, headers, body = self.request("POST", path, body=b"0000")
+        self.assertEqual(status, 502)
+        self.assertEqual(headers["connection"], "close")
+        self.assertEqual(headers["content-type"], "text/plain")
+        self.assertEqual(body, b"could not start git http-backend\n")
+
     def test_a_path_that_leaves_the_git_root_or_is_no_endpoint_is_refused_without_a_git_process(self) -> None:
         outside = source.ensure_bare(self.tmp / "outside.git")
         os.symlink(outside, self.git_root / "escape.git")
@@ -197,6 +208,26 @@ class TestGitServer(_ServedCase):
         finally:
             conn.close()
         self.assertEqual(len(self.started), 1)
+
+
+class TestGitServerStartup(_Case):
+    def test_git_roots_with_no_git_on_path_warn_once_at_startup(self) -> None:
+        cfg = load_config(home=self.tmp / "home")
+        empty_path = self.tmp / "empty-path"
+        empty_path.mkdir()
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    cfg.queues.update({
+                        name: QueueConfig(git_root=str(self.git_root / name))
+                        for name in ("first", "second")
+                    })
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {"PATH": str(empty_path)}), contextlib.redirect_stderr(stderr):
+                    server, _ = start_daemon(cfg, port=0)
+                    server.server_close()
+                warning = "dasteam daemon: git_root is configured but git is not on PATH"
+                self.assertEqual(stderr.getvalue().splitlines(), [warning] if configured else [])
 
 
 class TestHttpRemoteEndToEnd(_ServedCase):

@@ -40,6 +40,12 @@ dasteam down worker
 
 Without names, `down` and `status` also act on a daemon not wanted here whose lock has a holder.
 
+A host whose store is remote (`url` set, with a home of its own) runs no daemon that is one per
+store: the monitor, the dispatchers, the trainer and the store server run on the store's host,
+where their locks are. There `up` refuses them and says where they run, `serve` runs recovery, the
+dashboard and the managed bridge, and `status` and `down` show their holders as the store server
+reports them, or say that they cannot see them.
+
 ## `dasteam serve`
 
 One process runs four roles. Each keeps its own lock and runs on a thread of its own:

@@ -29,7 +29,7 @@ import termios
 import threading
 import pty
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -60,11 +60,6 @@ _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); o
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
-
-
-def ignore_size(tty: str, active: bool, refresh: Callable[..., Any]) -> None:
-    """Size this client only while its page is active, using tmux's real client identifier."""
-    refresh("refresh-client", "-t", tty, "-f", "!ignore-size" if active else "ignore-size")
 
 
 def lock_name(host: str) -> str:
@@ -369,7 +364,6 @@ class Bridge:
         set_size(master, cols, rows)
         env = {k: v for k, v in self.mg.tmux.env.items() if k != "TMUX"}
         env["TERM"] = "xterm-256color"
-        client_tty = os.ttyname(slave)
         try:
             proc = subprocess.Popen([sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session)],
                                     stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
@@ -406,12 +400,10 @@ class Bridge:
                     if "active" in ctl:
                         if type(ctl["active"]) is not bool:
                             raise TypeError("active must be a boolean")
+                        # Only this client's resizes stop. It stays in tmux's sizing: flagging it
+                        # `ignore-size` would hand the window to another attached client, however
+                        # idle, while `window-size latest` keeps it with the client used last.
                         active = ctl["active"]
-                        try:
-                            ignore_size(client_tty, active, self.mg.tmux.run)
-                        except TmuxError as e:  # a detached client must not end this attachment loop
-                            print(f"dasteam managed serve: {session} {client_tty}: activity: {e}",
-                                  file=sys.stderr, flush=True)
                         continue
                     if not active:
                         continue  # an inactive client never changes the tmux size

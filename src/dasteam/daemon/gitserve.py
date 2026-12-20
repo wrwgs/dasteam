@@ -166,8 +166,22 @@ def serve(handler, method: str, r: Route, query: str) -> None:  # noqa: ANN001 (
                       remote_addr=str(handler.client_address[0] if handler.client_address else ""),
                       base=os.environ)
     git = shutil.which("git") or "git"
-    proc = subprocess.Popen([git, "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            env=env, close_fds=True)
+    try:
+        proc = subprocess.Popen([git, "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=env, close_fds=True)
+    except OSError:
+        body = b"could not start git http-backend\n"
+        handler.close_connection = True  # the request's body is unread
+        try:
+            handler.send_response(502)
+            handler.send_header("Connection", "close")
+            handler.send_header("Content-Type", "text/plain")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        except OSError:
+            pass  # the client disconnected before reading the response
+        return
     assert proc.stdin is not None and proc.stdout is not None
     failed: list[BaseException] = []
     feeder = threading.Thread(target=_feed, args=(request_body(handler.rfile, handler.headers), proc.stdin, failed),

@@ -1764,6 +1764,8 @@ class WorkerView:
     max_starts: int | None = None  # None => inherit cfg.max_starts_per_tick; 0 => unlimited
     # The capabilities its probes found (`capabilities.host_set`); empty until they have run.
     capabilities: frozenset[str] = frozenset()
+    # `[machine] only`: it takes only shards that require one of these; empty: any.
+    only: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -2070,6 +2072,7 @@ class _WorkerState:
     starts: int = 0
     checkouts: bool = False
     capabilities: frozenset[str] = frozenset()
+    only: frozenset[str] = frozenset()
 
     @property
     def host(self) -> str:
@@ -2103,10 +2106,12 @@ class _WorkerState:
             return "needs:" + ",".join(sorted(cand.requires - self.capabilities))
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return "no-exclusive"
-        if target is not None:
+        if target is not None:  # bound here: a build a shard placed here needs, whatever `only` says
             return None if self.host == target else "bound-to-other-host"
         if cand.pin is not None and self.host != cand.pin:
             return "pinned-to-other-host"
+        if self.only and not cand.requires & self.only:
+            return f"only:{self.host}:" + ",".join(sorted(self.only))
         return None
 
 
@@ -2301,6 +2306,7 @@ class _Plan:
                 exclusive_running=_exclusive_units(w.running),
                 checkouts=bool(w.checkouts),
                 capabilities=frozenset(w.capabilities),
+                only=frozenset(w.only),
             )
             for w in workers
         ]
@@ -2523,8 +2529,37 @@ class _Plan:
             for scope, ws in self.active_writes:
                 if _write_sets_conflict(cand_scope, cand.spec["writes"], scope, ws):
                     return None, "writes"
+
+        def admission(w: _WorkerState) -> str | None:
+            """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
+            return _check_admission(
+                cand,
+                cpu_avail=w.cpu_avail,
+                avail_room_gib=w.avail_room_gib,
+                active_mem_items=w.active_mem_items,
+                active_writes=self.active_writes,
+                cand_write_scope=cand.write_scope(w.host),
+                running_pools=self.running_pools,
+                total_running_count=self.running_count,
+                worker_running_count=w.running_count,
+                worker_exclusive=w.exclusive_running,
+                cfg=self.cfg,
+                worker=w.name,
+                mapped_parts=w.mapped_parts,
+                cand_part=candidate_mapped(cand, worker=w.name),
+            )
+
+        def only_why() -> str | None:
+            """When `cand` waits: a machine with room for it that takes only shards requiring one
+            of its `only` capabilities (`ineligible_reason`, as if not weighed onto a host) is the
+            reason it names."""
+            target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
+            return next((why for w in self.worker_states
+                         if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
+                         and w.backpressure is None and admission(w) is None), None)
+
         if not elig:
-            return None, self._no_host_reason(cand)
+            return None, only_why() or self._no_host_reason(cand)
 
         admitting: list[_WorkerState] = []
         reasons: list[str] = []
@@ -2568,22 +2603,7 @@ class _Plan:
             ):
                 refuse(w, "aged-hold")
                 continue
-            why = _check_admission(
-                cand,
-                cpu_avail=w.cpu_avail,
-                avail_room_gib=w.avail_room_gib,
-                active_mem_items=w.active_mem_items,
-                active_writes=self.active_writes,
-                cand_write_scope=cand.write_scope(w.host),
-                running_pools=self.running_pools,
-                total_running_count=self.running_count,
-                worker_running_count=w.running_count,
-                worker_exclusive=w.exclusive_running,
-                cfg=self.cfg,
-                worker=w.name,
-                mapped_parts=w.mapped_parts,
-                cand_part=candidate_mapped(cand, worker=w.name),
-            )
+            why = admission(w)
             if why is None:
                 admitting.append(w)
             else:
@@ -2592,6 +2612,8 @@ class _Plan:
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
             return best, None
+        if (why := only_why()) is not None:
+            return None, why
         for pref in ("aged-hold", "mem", "cpu", "pace"):
             if pref in reasons:
                 return None, pref

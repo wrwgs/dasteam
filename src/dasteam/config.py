@@ -266,6 +266,9 @@ class MachineConfig:
     `exclusive`: this machine's build server takes exclusive shards (`pools.exclusive`), each
     alone on it; a machine that does not say so takes none.
 
+    `only`: capabilities (`[capabilities]`) of which this machine's build server takes only shards
+    that require one, and the builds such a shard needs there (`queue/scheduler.py`); empty: any.
+
     `ssh`: the address other machines reach this one by over ssh (`user@host`), from which they
     fetch the build archives its build server packed (`queue/archive.py`); None: it packs none
     for others.
@@ -282,6 +285,7 @@ class MachineConfig:
     remote: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     exclusive: bool = False
+    only: list[str] = field(default_factory=list)
     ssh: str | None = None
     name: str = field(default_factory=lambda: default_local_name())
     checkouts: str | None = None
@@ -335,11 +339,15 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
     exclusive = raw.get("exclusive", False)
     if not isinstance(exclusive, bool):
         raise ValueError(f"machine.exclusive must be true or false, not {exclusive!r}")
+    only = raw.get("only", [])
+    if not isinstance(only, list) or not all(isinstance(n, str) and n.strip() for n in only):
+        raise ValueError(f"machine.only must be a list of capability names, not {only!r}")
     ssh = raw.get("ssh")
     if ssh is not None and (not isinstance(ssh, str) or not ssh.strip() or ssh.strip().startswith("-")):
         raise ValueError(f"machine.ssh must be the address other machines reach this one by (user@host), not {ssh!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
                          env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive,
+                         only=sorted({n.strip() for n in only}),
                          ssh=ssh.strip() if ssh else None, name=(name or "").strip() or default_local_name(),
                          checkouts=os.path.expanduser(checkouts) if checkouts else None,
                          cache_dirs=[os.path.expanduser(d) for d in dirs], cache_cap=cap, notes=notes)

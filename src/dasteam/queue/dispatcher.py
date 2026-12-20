@@ -1428,7 +1428,9 @@ class Dispatcher:
                     online: dict[str, dict[str, Any]]):
         """The plan's `fetch_from` (archive transfer): for a build whose outputs a host lacks, a
         host that has them made from known sources and that other servers can fetch from (its
-        worker online and publishing its address, `[machine] ssh`), and when their archive is
+        worker online and publishing its address, `[machine] ssh`) and of the same platform as the
+        host (both publish it: outputs built on another system or architecture serve nothing
+        there, which builds them instead), and when their archive is
         packed there (0 packed, a running pack's remaining time, None not started: the plan takes
         the pack's own estimate); a host whose pack failed is none. None when transfer is off.
         A host that has them as another job's build of the same key (a row `via` `key`) is a
@@ -1444,9 +1446,10 @@ class Dispatcher:
                 return None
             rows = {s["shard_id"]: s for s in job["shards"]}
             best: tuple[float, str, float | None] | None = None
+            like = (online.get(host) or {}).get("platform")
             for r in job.get("build_hosts") or []:
                 if (r["build_id"] != build or r["host"] == host or r["state"] != "done" or not r.get("source")
-                        or r["host"] not in sources):
+                        or r["host"] not in sources or like is None or online[r["host"]].get("platform") != like):
                     continue
                 pack = rows.get(pack_id(build, r["host"]))
                 if pack is None:
@@ -2541,6 +2544,7 @@ class Dispatcher:
                     backpressure=w_bp,
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
                     capabilities=st.worker_caps[wname],
+                    only=frozenset(wstate.get("only") or ()),
                 )
             )
 

@@ -13,7 +13,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
-from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
+from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..queue import blocked
 from ..queue.eventlog import shadow_log_path
 from ..queue.scheduler import PRIO_RANK, effective_prio
@@ -116,8 +116,8 @@ def model_status(config: DasteamConfig, queue_name: str, model: dict[str, Any], 
 
 
 def mem_used_gib(m: HostMetrics) -> float:
-    """Used memory without reclaimable slab: total minus headroom minus slab (see `_mem_tag`)."""
-    return max(0.0, m.mem_total_gib - m.mem_headroom_gib - (m.mem_slab_gib or 0.0))
+    """Used memory without reclaimable slab, through the shared worker/host publication builder."""
+    return machine_metric_fields(m, None)["mem_used_gib"]
 
 
 def pr_children(prs: dict[int, dict[str, Any] | None]) -> dict[int, list[int]]:
@@ -276,8 +276,9 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
         state, seen_t = states.get(name, ({}, None))
         stale = seen_t is not None and now - seen_t > WORKER_STALE_S
         entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {})}
-        for k in ("host", "machine", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib",
-                  "mem_headroom_gib"):
+        for k in ("host", "machine", "cores_effective", "cpu_busy_pct", "runq", "busy_cores",
+              "mem_used_gib", "mem_total_gib", "mem_slab_gib", "disk_summary", "swap_out_mib_s",
+              "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
         if entry.get("containment") is None and state.get("containment") is not None:
@@ -336,7 +337,7 @@ class MachineSeries:
 
     def __init__(self, since: float) -> None:
         self.since = since
-        self._open: dict[tuple[str, str], list[float]] = {}  # (queue, name) -> [step, cpu sum, n, mem sum, n]
+        self._open: dict[tuple[str, str], list[float]] = {}  # (queue, name) -> [step, cpu, n, mem, n, swap, n]
         self._ring: dict[tuple[str, str], deque[tuple[int, float | None, float | None]]] = {}
         self._out: dict[str, Any] = self._publish(int(since // self.STEP_S))
 
@@ -346,11 +347,11 @@ class MachineSeries:
         for m in machines:
             if not m.get("online"):
                 continue
-            acc = self._open.setdefault((str(m["queue"]), str(m["name"])), [step, 0.0, 0, 0.0, 0])
+            acc = self._open.setdefault((str(m["queue"]), str(m["name"])), [step, 0.0, 0, 0.0, 0, 0.0, 0])
             if acc[0] != step:
                 self._close(acc, (str(m["queue"]), str(m["name"])))
-                acc[:] = [step, 0.0, 0, 0.0, 0]
-            for i, k in ((1, "cpu_meas"), (3, "mem_avail_gib")):
+                acc[:] = [step, 0.0, 0, 0.0, 0, 0.0, 0]
+            for i, k in ((1, "cpu_meas"), (3, "mem_avail_gib"), (5, "swap_out_mib_s")):
                 if m.get(k) is not None:
                     acc[i] += float(m[k])
                     acc[i + 1] += 1
@@ -363,11 +364,12 @@ class MachineSeries:
 
     def _close(self, acc: list[float], key: tuple[str, str]) -> None:
         ring = self._ring.setdefault(key, deque(maxlen=self.SLOTS))
-        ring.append((int(acc[0]), acc[1] / acc[2] if acc[2] else None, acc[3] / acc[4] if acc[4] else None))
+        ring.append((int(acc[0]), acc[1] / acc[2] if acc[2] else None, acc[3] / acc[4] if acc[4] else None,
+                     acc[5] / acc[6] if acc[6] else None))
 
     def _publish(self, step: int) -> dict[str, Any]:
-        """The ended steps of the last hour, oldest first, by queue and machine: `cpu` and `mem`
-        from a machine's first kept step to the last ended one (`end_t`), None where it had no
+        """The ended steps of the last hour, oldest first, by queue and machine: `cpu`, `mem`, and
+        `swap` from a machine's first kept step to the last ended one (`end_t`), None where it had no
         sample; at most `SLOTS` each."""
         first = step - self.SLOTS
         machines: dict[str, dict[str, Any]] = {}
@@ -382,6 +384,7 @@ class MachineSeries:
             machines.setdefault(key[0], {})[key[1]] = {
                 "cpu": [None if s not in at or at[s][1] is None else round(at[s][1], 2) for s in steps],
                 "mem": [None if s not in at or at[s][2] is None else round(at[s][2], 2) for s in steps],
+                "swap": [None if s not in at or at[s][3] is None else round(at[s][3], 2) for s in steps],
             }
         return {"step": step, "step_s": self.STEP_S, "slots": self.SLOTS, "end_t": step * self.STEP_S,
                 "since": self.since, "machines": machines}
@@ -516,9 +519,7 @@ def collect(
     disk = DiskSpace.sample(config.home)
     snap: dict[str, Any] = {
         "t": now,
-        "host": {**asdict(m), "mem_used_gib": used,
-                 "disk_free_bytes": disk.free if disk else None, "disk_total_bytes": disk.total if disk else None,
-                 "disk_summary": disk.summary() if disk else None},
+        "host": {**asdict(m), **machine_metric_fields(m, disk), "machine_name": config.machine.name},
         "queue": {
             "name": queue_name,
             "running": sum(j["running"] for j in ranked),

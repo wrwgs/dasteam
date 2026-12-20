@@ -37,6 +37,7 @@ Two names, used the same way on every page:
 | Several containers on one Linux VM volume | `DASTEAM_HOME=/path/on/vm/volume/dasteam` in each: they share SQLite WAL directly under one kernel |
 | Mac host and Linux containers | `dasteam daemon --host 127.0.0.1 --port 7742` on the side owning `state.db`; `DASTEAM_URL=http://127.0.0.1:7742` on the other |
 | Several hosts | the coordinator owns `state.db` and runs `dasteam daemon` and the dispatcher; every host, the coordinator included, runs `queue worker` against its URL |
+| Native host with a remote store | a home of its own and `url` (with `daemon_token`) naming the store server; it runs `dasteam serve` and its worker, and no daemon that is one per store ([operations.md](operations.md#the-daemons)); `serve`'s dashboard role still runs there unless `[web] enabled = false` |
 
 SQLite WAL must not cross kernels: where it would, use the store server ([store.md](store.md#opening-the-store)).
 
@@ -110,6 +111,7 @@ What a machine's own `config.toml` says of it, read once by every process on it:
 | `ssh` | The address other machines fetch its build archives from ([workers.md](workers.md#archive-transfer-over-ssh)) |
 | `env` | Variables every shard run on this machine gets, over the shard's own (a per-machine tool cache) |
 | `exclusive` | Its worker takes exclusive shards (`pools.exclusive`), each alone on it |
+| `only` | Capabilities: its worker takes only shards that require one of them, and the builds such a shard needs there ([scheduling.md](scheduling.md#placement)) |
 
 ## Git server and checkouts
 

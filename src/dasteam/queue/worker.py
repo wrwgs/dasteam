@@ -29,7 +29,8 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
+from ..platform.metrics import (DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, platform_id,
+                                process_table)
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
@@ -151,6 +152,7 @@ class QueueWorker:
         if checkout_limit is None:
             checkout_limit = worker_cfg.checkout_limit
         self.name = validate_worker_name(name or config.machine.name)
+        self.platform = platform_id()  # published: archives come only from workers of the same
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -999,18 +1001,21 @@ class QueueWorker:
         self.services.ensure(table, shard_pgids, now)
 
         state: dict[str, Any] = {
+            **machine_metric_fields(metrics, DiskSpace.sample(self.config.home)),
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
             "host": host_name(),
             "boot": boot_id(),
             "pid": os.getpid(),
             "commit": code_commit(),  # of the dasteam code it runs (`queue workers`)
+            "platform": self.platform,  # archives are fetched only between workers of the same (`queue workers`)
             "t": now,
             "seen_cmd_t": seen_cmd_t,
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
+            "only": self.config.machine.only,  # it takes only shards that require one of these (`[machine]`)
             "machine": self.config.machine.name,  # the jobs submitted here are applied here
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
