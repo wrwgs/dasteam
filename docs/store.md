@@ -55,7 +55,7 @@ An explicit `--home` names a store: only `--url` or that home's own `config.toml
 
 ## Migrations
 
-Opening the store migrates it forward in place under `PRAGMA user_version`, in one write transaction, so concurrent openers apply a step once. Steps are additive (a column, an index, a table) or drop only what nothing reads, so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. The `_migrate` docstring in `db.py` lists every version.
+Opening the store migrates it forward in place under `PRAGMA user_version`, in one write transaction, so concurrent openers apply a step once. Steps are additive (a column, an index, a table) or drop only what nothing reads, so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. A store older than the floor (`MIGRATION_FLOOR`, schema version 50) is refused with one line: open it once with a dasteam from before the floor, which migrates it, then with the current one. The steps after the floor are in `_migrate` in `db.py`.
 
 ### Deploying a change that migrates
 

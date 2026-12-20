@@ -29,7 +29,7 @@ from ..config import DasteamConfig
 from ..levels import clean_effort, fits, normalize_free
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
-from ..store.db import LIVE_STATES
+from ..store.common import LIVE_STATES
 from ..util import declares_capacity, mailbox_command, now_ts
 
 MAX_BLOCKS = 3

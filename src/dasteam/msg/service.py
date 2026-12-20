@@ -16,7 +16,8 @@ from typing import Any, Callable
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
 from ..store.client import RemoteStore
-from ..store.db import LocalStore, classify_peer_listeners
+from ..store.common import classify_peer_listeners
+from ..store.db import LocalStore
 from ..platform.local_guard import LocalServerGuard
 from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, now_ts, validate_topic
 

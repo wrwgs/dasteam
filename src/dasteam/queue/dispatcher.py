@@ -27,7 +27,8 @@ from .runstore import RunStoreError, RunStoreWriter, runs_path
 from ..platform import singleton
 from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
-from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
+from ..store.common import SHARD_HISTORY_WINDOW_S
+from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from . import archive, attempt_files, results
 from .estimator import Estimator

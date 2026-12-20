@@ -17,7 +17,7 @@ from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.client import RemoteStore
-from dasteam.store.db import LocalStore
+from dasteam.store.db import MIGRATION_FLOOR, SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_USAGE, StoreBusy, UsageError
 
 
@@ -31,6 +31,25 @@ class TestStoreAndMsg(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+
+    def test_a_new_store_is_current_and_one_below_the_floor_is_refused(self) -> None:
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.store.close()
+        for version in (MIGRATION_FLOOR - 1, 0):  # 0 with tables: a store from before versions
+            with self.subTest(version=version):
+                conn = sqlite3.connect(self.cfg.db_path)
+                conn.execute(f"PRAGMA user_version = {version}")
+                conn.commit()
+                conn.close()
+                with self.assertRaisesRegex(RuntimeError, f"at schema version {version}, below {MIGRATION_FLOOR}, "
+                                                          "the oldest this dasteam opens: open it once with a dasteam from before"):
+                    LocalStore(self.cfg)
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute(f"PRAGMA user_version = {MIGRATION_FLOOR}")
+        conn.commit()
+        conn.close()
+        self.store = LocalStore(self.cfg)  # at the floor: opened as it is
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
     def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
         # A command given --home must use that store even where DASTEAM_URL points at a

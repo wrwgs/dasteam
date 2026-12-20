@@ -26,7 +26,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
 from cluster import git_server_toml, git_workspace
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -829,15 +829,6 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(statuses[-1], "[DONE] landed")
         self.assertNotIn("porting the walker", statuses)
 
-    def test_schema_19_adds_its_column_in_place(self) -> None:
-        self.store.close()
-        self.sql("ALTER TABLE sessions DROP COLUMN parent_session")
-        self.sql("PRAGMA user_version = 18")
-        self.store = LocalStore(self.cfg)
-        cols = {r["name"] for r in self.store.query_sql("PRAGMA table_info(sessions)")}
-        self.assertIn("parent_session", cols)
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-
     # Local servers (outside the queue) -------------------------------------------------------
 
     def local_sessions(self) -> tuple[str, str]:
@@ -939,18 +930,6 @@ class TestDiscipline(unittest.TestCase):
                          {10: {10, 11, 12}, 20: {20, 21}})
 
     # Roles --------------------------------------------------------------------------------
-
-    def test_lead_role_becomes_architect(self) -> None:
-        self.sql("UPDATE sessions SET role = 'lead' WHERE session_id = 'h-sid'")
-        self.sql("PRAGMA user_version = 6")
-        self.store.close()
-        self.store = LocalStore(self.cfg)
-        self.assertEqual(self.store.get_session(session_id="h-sid")["role"], "architect")
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        with self.assertRaises(SystemExit) as cm:
-            self.msg("join", "--as", "Hector", "--topic", "team-t", "--role", "lead")
-        self.assertEqual(cm.exception.code, EX_USAGE)
-
 
     # Mail routing: low-traffic members, acknowledgements, requests, relays, queue results --------
 

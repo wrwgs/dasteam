@@ -21,7 +21,8 @@ from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
-from ..store.db import LIVE_STATES, LocalStore
+from ..store.common import LIVE_STATES
+from ..store.db import LocalStore
 from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
 from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 

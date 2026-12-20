@@ -466,7 +466,7 @@ class TestJobIds(_CliCase):
 
     def test_jobs_of_one_second_with_one_draw_get_distinct_ids(self) -> None:
         one_second, one_draw = now_ts(), uuid.UUID(int=0)
-        with mock.patch("uuid.uuid4", return_value=one_draw), mock.patch("dasteam.store.db.now_ts", return_value=one_second):
+        with mock.patch("uuid.uuid4", return_value=one_draw), mock.patch("dasteam.store.queue.now_ts", return_value=one_second):
             runs = [self.submit("Hector", cmd=("echo", str(i))) for i in range(3)]
         self.assertEqual([rc for rc, _, _ in runs], [0, 0, 0], [err for _, _, err in runs])
         ids = [out.split()[0] for _, out, _ in runs]

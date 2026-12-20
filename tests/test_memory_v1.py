@@ -164,28 +164,3 @@ class VersionedMemoryPersistence(unittest.TestCase):
                                   new['mapped_peak_v1_gib'],new['private_source_v1']),(4,0,1.5,2.5,'rss_adjusted'))
             finally:store.close()
 
-    def test_migration_from_outcome_schema_keeps_old_rows(self):
-        import sqlite3
-        from dasteam.config import load_config
-        from dasteam.store.db import LocalStore, SCHEMA_VERSION
-        with tempfile.TemporaryDirectory() as tmp:
-            home=Path(tmp);(home/'config.toml').write_text('')
-            cfg=load_config(home=home,allow_unsafe_fs=True)
-            store=LocalStore(cfg)
-            store.record_shard_history(queue_name='default',key_exact='p|x',key_family='p|x',
-                                       anon_gib=4,mean_cores=1,wall_s=2,exit_code=0,work_done=False)
-            store.close()
-            conn=sqlite3.connect(cfg.db_path)
-            try:
-                for name in ('private_peak_v1_gib','mapped_peak_v1_gib','private_source_v1'):
-                    conn.execute(f'ALTER TABLE shard_history DROP COLUMN {name}')
-                conn.execute('PRAGMA user_version = 35')
-                conn.commit()
-            finally:
-                conn.close()
-            store=LocalStore(cfg)
-            try:
-                [old]=store.load_shard_history(queue_name='default')
-                self.assertEqual((old['work_done'],old['anon_gib'],old['private_peak_v1_gib']),(0,4,None))
-                self.assertEqual(store.query_sql('PRAGMA user_version')[0]['user_version'],SCHEMA_VERSION)
-            finally:store.close()

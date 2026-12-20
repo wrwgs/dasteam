@@ -12,7 +12,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -40,7 +39,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.platform import process
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
@@ -143,41 +142,19 @@ class TestStore(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_a_member_keeps_its_gateway_and_older_stores_gain_the_column(self) -> None:
+    def test_a_member_keeps_its_gateway(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
         self.store.add_managed_member(topic="alpha", name="Iris", cli="agy", role="developer", cwd="/w", proxy="staging")
         self.store.add_managed_member(topic="alpha", name="Grace", cli="grok", role="developer", cwd="/w")
         self.assertEqual([(m["name"], m["proxy"]) for m in self.store.list_managed_members(topic="alpha")],
                          [("Iris", "staging"), ("Grace", None)])
-        cfg = self.store.config
-        self.store.close()
-        conn = sqlite3.connect(cfg.db_path)  # a store of version 40, before the column
-        conn.execute("ALTER TABLE managed_members DROP COLUMN proxy")
-        conn.execute("PRAGMA user_version = 40")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertEqual(self.store.managed_member(topic="alpha", name="Iris")["proxy"], None)
 
-    def test_a_team_keeps_its_reset_template_and_older_stores_gain_the_column(self) -> None:
+    def test_a_team_keeps_its_reset_template(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t",
                                        reset_template="Back, {name}.")
         self.assertEqual(self.store.managed_team(host="h1")["reset_template"], "Back, {name}.")
         self.store.update_managed_team(host="h1", reset_template="Again, {name}.")
         self.assertEqual(self.store.rehost_managed_team(old="h1", host="h2")["reset_template"], "Again, {name}.")
-        cfg = self.store.config
-        self.store.close()
-        conn = sqlite3.connect(cfg.db_path)  # a store of version 41, before the column
-        conn.execute("ALTER TABLE managed_teams DROP COLUMN reset_template")
-        conn.execute("PRAGMA user_version = 41")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertGreaterEqual(SCHEMA_VERSION, 42)
-        self.assertIsNone(self.store.managed_team(host="h2")["reset_template"])
-        self.assertEqual(self.store.update_managed_team(host="h2", reset_template="R")["reset_template"], "R")
 
     def test_one_team_per_host_and_one_host_per_topic(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
