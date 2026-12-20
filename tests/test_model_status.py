@@ -34,7 +34,7 @@ SUMMARY = {
              "moderato": group(312, [(0.2, 0.8), (0.3, 0.9), (10.0, 0.8)], [(0.3, 0.9), (0.3, 0.6), (20.0, 0.7)])},
     "day": {"all": group(20000, [(0.2, 0.86), (0.3, 0.9), (11.0, 0.84)], [(0.3, 0.98), (0.3, 0.6), (20.0, 0.7)])},
 }
-SHADOWING = {"setting": "default", "per_machine": False, "shadow": True, "predictor": "default", "steps": 5433,
+SHADOWING = {"setting": "default", "per_machine": False, "predictor": "default", "steps": 5433,
              "written_at": NOW - 8}
 STATUS = {"version": 1, "written_at": NOW - 8, "born": NOW - 5 * H, "runs": 52426,
           "by_machine": {"allegro": 29745, "moderato": 22681}, "excluded": {"moderato": 27380},
@@ -104,7 +104,7 @@ class TestPanel(unittest.TestCase):
         st = lambda info: panel(info, {}, [], None, None, NOW, TZ)  # noqa: E731
         self.assertEqual(st({**SHADOWING, "setting": "model", "predictor": "model"})["badge"], "ACTIVE")
         self.assertEqual(st({**SHADOWING, "setting": "model", "reason": "weights absent"})["state"], "not-ready")
-        self.assertEqual(st({**SHADOWING, "shadow": False})["state"], "off")
+        self.assertEqual(st({k: v for k, v in SHADOWING.items() if k not in ("steps", "written_at")})["state"], "off")
         empty = st(SHADOWING)
         self.assertEqual((empty["chip"], empty["windows"], empty["training"], empty["since_text"]), (None, {}, None, None))
 

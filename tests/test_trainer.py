@@ -12,7 +12,6 @@ import unittest
 import warnings
 from dataclasses import replace
 from pathlib import Path
-from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
@@ -22,7 +21,7 @@ from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.queue.eventlog import QueueTrainLog
-from dasteam.queue.workload_model import VERSION as WORKLOAD_MODEL_VERSION, identity
+from dasteam.queue.workload_model import model_tokens
 from dasteam.queue.train_status import TrainStatus, read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -73,7 +72,7 @@ class TestTrainer(unittest.TestCase):
 
     def test_workload_quantities_and_neighbours_match_python_and_torch(self) -> None:
         torch.manual_seed(9)
-        model = ShardModel(Dims(workload_v2=True))
+        model = ShardModel(Dims())
         write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
         self.addCleanup(weights.close)
@@ -83,7 +82,7 @@ class TestTrainer(unittest.TestCase):
         outputs = []
         for count in quantities:
             spec["workload"]["quantities"]["files"] = count
-            tokens = identity(spec)["tokens"]
+            tokens = model_tokens(spec)
             shards = [(tokens, "route", 0, DFLT, None), (("legacy:example",), None, 0, DFLT, None)]
             actual = weights.raw_outputs(shards, "worker")
             with torch.no_grad():
@@ -99,39 +98,11 @@ class TestTrainer(unittest.TestCase):
         self.assertNotEqual(outputs[0], outputs[1])
         self.assertNotEqual(outputs[1], outputs[2])
 
-    def test_workload_start_and_every_training_slot_use_frozen_roll_neighbours(self) -> None:
-        trainer = Trainer(self.path, workload_v2=True, seed=9)
-        model = trainer.model
-        write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
-        weights = ModelWeights(self.path)
-        self.addCleanup(weights.close)
-        peer_tokens = ("peer:one", "peer:two")
-        rec = replace(_run("test", random.Random(4)), key_exact="profile:route|workload:v1:item",
-                      tokens=("workload:v1:item",), neighbours=(Neighbour(peer_tokens, 0.0),) * 2,
-                      workload_context=WORKLOAD_MODEL_VERSION)
+    def test_records_of_another_vocabulary_are_not_learned_from(self) -> None:
+        trainer = Trainer(self.path, seed=9)
+        rec = _run("test", random.Random(4))
         self.assertTrue(trainer.trains_on(rec))
-        self.assertFalse(trainer.trains_on(replace(rec, workload_context=None)))
-        self.assertFalse(trainer.trains_on(replace(rec, neighbours=(Neighbour(peer_tokens, 1.0),))))
-        original = model.net
-        captured = []
-
-        def collect(*args, **kwargs):
-            out = original(*args, **kwargs)
-            captured.append(out.detach())
-            return out
-
-        with torch.no_grad(), mock.patch.object(model, "net", side_effect=collect):
-            first = model.start_outputs([rec]).tolist()[0]
-            self.assertIsNotNone(model.run_loss(rec))
-        for i, row in enumerate(captured[-1].tolist()):
-            elapsed = i * rec.interval_s
-            query = [(rec.tokens, "route", elapsed, DFLT, None),
-                     (peer_tokens, None, 0, DFLT, None), (peer_tokens, None, 0, DFLT, None)]
-            expected = weights.raw_outputs(query, rec.machine)[0]
-            for got, want in zip(row, expected):
-                self.assertAlmostEqual(got, want, delta=TOLERANCE)
-        for got, want in zip(first, captured[-1][0].tolist()):
-            self.assertAlmostEqual(got, want, delta=TOLERANCE)
+        self.assertFalse(trainer.trains_on(replace(rec, vocabulary=None)))  # stored before the one vocabulary
 
     def test_plain_python_forward_pass_equals_pytorch_on_the_same_weights(self) -> None:
         for per_machine in (False, True):
@@ -341,7 +312,7 @@ class TestTrainer(unittest.TestCase):
         self.path.write_bytes(bytes(raw))
         trainer = Trainer(self.path)
         self.assertEqual((trainer.steps, trainer.model.dims), (0, Dims()))
-        self.assertEqual(trainer.resume_note, "weights invalid (unknown format version 4): starting afresh")
+        self.assertEqual(trainer.resume_note, "weights invalid (format version 4 is retired (version 6: one vocabulary for every shard)): starting afresh")
         trainer.save(NOW)
         self.assertEqual(Trainer(self.path).resume_note, "resumed at step 0")
 
@@ -353,7 +324,9 @@ class TestTrainer(unittest.TestCase):
         with torch.no_grad():
             base = float(model.run_loss(run))
             self.assertEqual(float(model.run_loss(replace(run, key_exact="other|cargo build"))), base)
-            self.assertNotEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+            # the profile is the record's own field, never parsed out of its key
+            self.assertEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+            self.assertNotEqual(float(model.run_loss(replace(run, profile="rust"))), base)
 
     def test_one_trainer_per_queue(self) -> None:
         with TrainerLock(lock_path(self.home, "qm")):

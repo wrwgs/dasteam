@@ -1428,7 +1428,6 @@ class PlanEstimate:
     expected_s: float
     src: str = "default"
     raw: tuple[float, ...] | None = None
-    roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
     # Mapped charge when the level qualifies: the expected mapped size and the charge key
     # (the git checkout, or the job workspace when `cwd` is outside one). Both None: the
     # combined reservation, no tree charge. `src` `private` is that capped reservation,

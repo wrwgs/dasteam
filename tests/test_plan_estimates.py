@@ -1,6 +1,6 @@
 """The scheduler's estimates through the dispatcher's real ticks (`Dispatcher.tick()`): a running
 shard keeps the estimate made at its start, which its `start` event records (`est`) and a
-restarted dispatcher reads back with the shadow's predictions; under `default` the scheduling
+restarted dispatcher reads back with the predictions for the outcome log; under `default` the scheduling
 is what it was (the control)."""
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
+from dasteam.queue.estimator import model_tokens
+from dasteam.queue.workload_model import LEGACY_PREFIX, model_profile
 from dasteam.store.db import LocalStore
 from cluster import Cluster
 
@@ -170,8 +172,8 @@ class Harness:
     def events(self) -> list[dict]:
         return [json.loads(x) for x in self.disp.events.path.read_text().splitlines()]
 
-    def shadow_lines(self) -> list[dict]:
-        p = self.cfg.logs_dir / f"queue-{QUEUE}-shadow.jsonl"
+    def outcome_lines(self) -> list[dict]:
+        p = self.cfg.logs_dir / f"queue-{QUEUE}-outcomes.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
     def close(self) -> None:
@@ -247,13 +249,13 @@ class TestDefaultUnchanged(unittest.TestCase):
 
 
 # ------------------------------------------------------------------
-# Test 5: a restart keeps the running shards' estimates and their shadow lines
+# Test 5: a restart keeps the running shards' estimates and their outcome lines
 # ------------------------------------------------------------------
 
 class TestRestart(unittest.TestCase):
     def test_5_a_restarted_dispatcher_plans_with_the_start_estimates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            h = Harness(Path(td), QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, predictor_shadow=True),
+            h = Harness(Path(td), QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                         weights=True)
             h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, X_RECEIPT) if sid == "X0" else (10**6, None))
             try:
@@ -269,7 +271,7 @@ class TestRestart(unittest.TestCase):
                 est = start["est"]
                 self.assertEqual((est["src"], est["raw"], est["expected_s"], est["cores"], est["mean"]),
                                  ("default", None, 60.0, 2.0, None))
-                self.assertEqual(sorted(start["shadow"]), ["default", "model", "raw", "steps"])
+                self.assertEqual(sorted(start["predicted"]), ["default", "model", "raw", "steps"])
                 # The history of X now says 100 s, 4 cores, a mean of 2 GiB (one run: no mean yet
                 # under 3 runs); X1 keeps what it started with.
                 x1 = h.plans[-1]["running"]["X1"]
@@ -283,16 +285,16 @@ class TestRestart(unittest.TestCase):
                 x1 = h.plans[-1]["running"]["X1"]
                 self.assertEqual((x1.expected_s, x1.counted_cores, x1.typical_gib, x1.bound_gib, x1.mean_gib),
                                  (60.0, 2.0, est["typical"], est["bound"], None))
-                # X1 ends after the restart: its shadow line is written with the start's predictions.
+                # X1 ends after the restart: its outcome line is written with the start's predictions.
                 w1 = h.workers["w1"]
                 tok = next(iter(w1.units))
                 w1.units[tok].update(left=1, receipt=X_RECEIPT)
                 for _ in range(2):
                     h.tick()
                 self.assertEqual(h.store.get_job("j-x")["state"], "done")
-                lines = {x["shard"]: x for x in h.shadow_lines()}
+                lines = {x["shard"]: x for x in h.outcome_lines()}
                 self.assertEqual(sorted(lines), ["X0", "X1"])
-                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default")}, start["shadow"])
+                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default")}, start["predicted"])
                 self.assertEqual((lines["X1"]["attempt"], lines["X1"]["machine"], lines["X1"]["state"]), (1, "w1", "done"))
             finally:
                 h.close()
@@ -311,13 +313,14 @@ MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hid
 
 def marker_weights(markers: dict[str, dict[int, float]], *, age_s: float = 0.0) -> Callable[[Path], None]:
     """Weights of a model that answers `BASE` for every shard, but for a shard whose command holds
-    a marker token the outputs (index of P) its entry names: the marker's token row is one-hot on
+    a marker token (an untagged shard's model token `legacy:<marker>`) the outputs (index of P) its
+    entry names: the marker's token row is one-hot on
     its own hidden unit, which moves only those outputs."""
     d = MARK_DIMS
     b2 = [math.log1p(v) for v in BASE]
     tokens, w1, w2 = [0.0] * (d.buckets * d.embed), [0.0] * (d.hidden * d.inputs), [0.0] * (d.outputs * d.hidden)
     for k, (name, outs) in enumerate(markers.items()):
-        tokens[bucket(name, d.buckets) * d.embed + k] = 1.0
+        tokens[bucket(LEGACY_PREFIX + name, d.buckets) * d.embed + k] = 1.0
         w1[k * d.inputs + k] = 1.0
         for o, v in outs.items():
             w2[o * d.hidden + k] = math.log1p(v) - b2[o]
@@ -334,24 +337,25 @@ def cmd(*words: str) -> list[str]:
     toks = normalize_cmd_tokens(["tool", *words])
     for t in toks:
         if t not in (BIG, SHORT):
-            assert bucket(t, MARK_DIMS.buckets) not in (bucket(BIG, 64), bucket(SHORT, 64)), t
+            assert bucket(LEGACY_PREFIX + t, MARK_DIMS.buckets) not in (bucket(LEGACY_PREFIX + BIG, 64),
+                                                                       bucket(LEGACY_PREFIX + SHORT, 64)), t
     return ["tool", *words]
 
 
 def calibrate(h: Harness, runs: int = 50) -> None:
-    """A shadow log whose last `runs` scored runs give the calibrator margins of 0 (outcome = the
+    """An outcome log whose last `runs` scored runs give the calibrator margins of 0 (outcome = the
     raw high estimate): the model's high estimates are its raw ones."""
-    p = h.cfg.logs_dir / f"queue-{QUEUE}-shadow.jsonl"
+    p = h.cfg.logs_dir / f"queue-{QUEUE}-outcomes.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
     t = time.time() - 60.0
     p.write_text("".join(json.dumps({"t": t, "state": "done", "raw": [1.0] * 8, "actual": [1.0] * 4}) + "\n"
                          for _ in range(runs)))
 
 
-def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float]], *, shadow: bool = False,
+def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float]], *,
                   runs: int = 50, age_s: float = 0.0, **cfg: Any) -> Harness:
     h = Harness(root, QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, predictor=predictor,
-                                  predictor_shadow=shadow, **cfg), write=marker_weights(markers, age_s=age_s))
+                                  **cfg), write=marker_weights(markers, age_s=age_s))
     calibrate(h, runs)
     return h
 
@@ -426,6 +430,55 @@ class TestSourceDecides(unittest.TestCase):
         self.assertAlmostEqual(est["raw"][7], 1.0, places=4)
 
 
+class TestOneModel(unittest.TestCase):
+    def test_an_untagged_and_a_tagged_shard_are_estimated_by_the_same_weights(self) -> None:
+        """One model estimates every shard. Its high peak is 30 GiB for a shard known by the marker
+        token `legacy:<BIG>`, 1 GiB for any other: the untagged shard U, whose command holds the
+        marker, waits on memory; the tagged shards T and O, whose commands hold it too, are known
+        by their workload tokens and start, planned by the same weights (`est.src` model, the raw
+        roll of their model tokens). Memory history: T's profile is listed for workload identity,
+        so its memory key is its workload; O's is not, so its memory key stays its command, while
+        the model still knows it by its workload tokens."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        h = model_harness(Path(td.name), "model", {BIG: {7: 30.0}}, workload_identity=True,
+                          workload_identity_profiles=["listed"])
+        self.addCleanup(h.close)
+        filled(h)
+        h.submit("j-a", [
+            {"after": [], "id": "U", "kind": "task", "cmd": cmd("u", BIG), "cores": 1, "expected_s": 30},
+            {"after": [], "id": "T", "kind": "task", "cmd": cmd("t", BIG), "cores": 1, "expected_s": 30,
+             "profile": "listed", "workload": {"version": 1, "items": ["t"]}},
+            {"after": [], "id": "O", "kind": "task", "cmd": cmd("o", BIG), "cores": 1, "expected_s": 30,
+             "profile": "other", "workload": {"version": 1, "items": ["o"]}},
+        ])
+        h.tick()
+        shards = {s["shard_id"]: s for s in h.store.get_job("j-a")["shards"]}
+        self.assertEqual((shards["U"]["state"], shards["U"].get("blocked_why")), ("ready", "mem"))
+        self.assertEqual((shards["T"]["state"], shards["O"]["state"]), ("running", "running"))
+        self.assertEqual(tick_events(h)[-1]["est"]["src"], "model")
+        specs = {s["id"]: s for s in h.store.get_job("j-a")["manifest"]["shards"]}
+        history = History(h.store.load_shard_history(queue_name=QUEUE), h.cfg.queue_config(QUEUE))
+        self.assertEqual(history.memory_key(specs["T"]), specs["T"]["key_workload"])
+        self.assertEqual(history.memory_key(specs["O"]), specs["O"]["key_exact"])
+        weights = ModelWeights(weights_path(h.cfg.home, QUEUE))
+        self.addCleanup(weights.close)
+        for sid in ("T", "O"):
+            ev = start_events(h, sid)[-1]
+            spec = specs[sid]
+            self.assertEqual(ev["est"]["src"], "model")
+            tokens = model_tokens(spec)
+            self.assertEqual(tokens[0], spec["key_workload"])
+            self.assertEqual(start_default(ev), default_estimate(history, spec))  # the default's own, computed once
+            raw = weights.roll(tokens, model_profile(spec), [], "w1", start_default(ev), None)
+            self.assertEqual(len(ev["est"]["raw"]), 8)
+            self.assertAlmostEqual(ev["est"]["raw"][7], raw[7], places=4)
+            self.assertAlmostEqual(ev["est"]["raw"][7], 1.0, places=4)
+        # nothing of the separate workload model's is read or written
+        for root in (h.cfg.home, h.cfg.logs_dir):
+            self.assertFalse((root / "workload-v2-roll").exists())
+
+
 class TestDeclaredMemory(unittest.TestCase):
     def test_the_floors_come_before_the_declaration_in_both_sources(self) -> None:
         """`mem_gib` 0.1 gives 0.1/0.1 as today; the model's estimate is capped by a declaration."""
@@ -447,7 +500,7 @@ class TestDeclaredMemory(unittest.TestCase):
 class TestRolls(unittest.TestCase):
     def test_4_one_roll_per_candidate_and_worker_memoized(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            h = model_harness(Path(td), "model", {BIG: {7: 30.0}}, shadow=True)
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
             try:
                 filled(h)
                 n = 3
@@ -485,9 +538,9 @@ class TestRolls(unittest.TestCase):
                     h.tick()
                     h.tick()
                 ev = start_events(h, "S")[-1]
-                line = next(x for x in h.shadow_lines() if x.get("shard") == "S")
+                line = next(x for x in h.outcome_lines() if x.get("shard") == "S")
                 self.assertEqual(line["raw"], [round(v, 4) for v in ev["est"]["raw"]])
-                self.assertEqual(ev["shadow"]["raw"], line["raw"])
+                self.assertEqual(ev["predicted"]["raw"], line["raw"])
             finally:
                 h.close()
 
@@ -507,7 +560,7 @@ class TestRollsOnce(unittest.TestCase):
                 real = ModelWeights.roll
 
                 def counted(self: ModelWeights, *a: Any, **k: Any) -> Any:
-                    rolled.append(next((t for t in a[0] if t in ("a0", "a1", "a2", "s")), "?"))
+                    rolled.append(next((t.removeprefix(LEGACY_PREFIX) for t in a[0] if t.removeprefix(LEGACY_PREFIX) in ("a0", "a1", "a2", "s")), "?"))
                     return real(self, *a, **k)
 
                 with mock.patch.object(ModelWeights, "roll", counted):

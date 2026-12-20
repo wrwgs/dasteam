@@ -694,10 +694,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -1169,10 +1165,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -1675,10 +1667,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -2135,10 +2123,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -2967,10 +2951,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -3445,10 +3425,6 @@
         false
        ],
        [
-        "shadow",
-        false
-       ],
-       [
         "predictor",
         "default"
        ],
@@ -3914,10 +3890,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -4374,10 +4346,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -5017,10 +4985,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -5452,10 +5416,6 @@
         false
        ],
        [
-        "shadow",
-        false
-       ],
-       [
         "predictor",
         "default"
        ],
@@ -5881,10 +5841,6 @@
          ],
          [
           "per_machine",
-          false
-         ],
-         [
-          "shadow",
           false
          ],
          [
@@ -6316,10 +6272,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -7082,10 +7034,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -7545,10 +7493,6 @@
         false
        ],
        [
-        "shadow",
-        false
-       ],
-       [
         "predictor",
         "default"
        ],
@@ -7988,10 +7932,6 @@
          ],
          [
           "per_machine",
-          false
-         ],
-         [
-          "shadow",
           false
          ],
          [
@@ -8451,10 +8391,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -8994,10 +8930,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -9204,10 +9136,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -9795,10 +9723,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -10010,10 +9934,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -10363,10 +10283,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -10578,10 +10494,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [
@@ -11178,10 +11090,6 @@
           false
          ],
          [
-          "shadow",
-          false
-         ],
-         [
           "predictor",
           "default"
          ],
@@ -11830,10 +11738,6 @@
         false
        ],
        [
-        "shadow",
-        false
-       ],
-       [
         "predictor",
         "default"
        ],
@@ -12394,10 +12298,6 @@
          ],
          [
           "per_machine",
-          false
-         ],
-         [
-          "shadow",
           false
          ],
          [
@@ -13046,10 +12946,6 @@
        ],
        [
         "per_machine",
-        false
-       ],
-       [
-        "shadow",
         false
        ],
        [

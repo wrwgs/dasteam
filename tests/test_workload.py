@@ -9,14 +9,20 @@ from pathlib import Path
 
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
-from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.mem_spread import GLOBAL_EVERY, GLOBAL_MIN
 from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_series, records_from_logs
 from dasteam.queue.runrecord import Neighbour, RunRecord
-from dasteam.queue.runstore import RunStoreWriter
+from dasteam.queue.runstore import RunStoreWriter, decode, encode
+from dasteam.queue.predictor import ModelPredictor
 from dasteam.queue.scheduler import History
-from dasteam.queue.workload_model import identity
+from dasteam.queue.workload_model import VOCABULARY, model_key, model_profile, model_tokens, shard_tokens
 from dasteam.util import UsageError
+
+
+def identity(spec):
+    """What the model knows a tagged shard by: its model tokens and key."""
+    return model_tokens(spec), model_key(spec)
 
 
 class TestWorkload(unittest.TestCase):
@@ -71,7 +77,7 @@ class TestWorkload(unittest.TestCase):
         reused = self.normalize(dict(shard, workload=dict(
             workload, categories={"build_tree": "reused", "artifact_cache": "enabled"})))
         self.assertEqual(fresh["key_workload"], reused["key_workload"])
-        self.assertNotEqual(identity(fresh)["tokens"], identity(reused)["tokens"])
+        self.assertNotEqual(model_tokens(fresh), model_tokens(reused))
         for name, value in (("build_tree", "full"), ("artifact_cache", "/tmp/cache")):
             with self.subTest(name=name), self.assertRaisesRegex(UsageError, name):
                 self.normalize(dict(shard, workload=dict(workload, categories={name: value})))
@@ -102,6 +108,7 @@ class TestWorkload(unittest.TestCase):
                                     workload=self.workload), root="/second")
         self.assertNotEqual(spec["cmd"], moved["cmd"])
         self.assertEqual(identity(spec), identity(moved))
+        self.assertEqual(model_key(spec), model_key(moved))
         for change in ({"profile": "other"}, {"workload": dict(self.workload, items=["new"])}):
             other = self.normalize({**self.shard, "workload": self.workload, **change})
             self.assertNotEqual(identity(spec), identity(other))
@@ -117,94 +124,93 @@ class TestWorkload(unittest.TestCase):
         self.assertNotEqual(initial["key_workload"], changed["key_workload"])
         self.assertNotEqual(identity(initial), identity(changed))
 
-    def test_versioned_training_uses_start_features_and_matching_attempt(self):
-        spec = self.normalize(dict(self.shard, workload=self.workload))
-        features = identity(spec)
-        tracker = NeighbourTracker("local", workload=True)
-        start = dict(ev="start", t=10, job="job", shard="case", worker="worker", attempt=2,
-                     key_workload=spec["key_workload"], tokens=["legacy", "out"])
-        line = dict(start, t=14, series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
-                    key_exact=spec["key_exact"], wall_s=4, exit=0)
-        tracker.observe(start)
-        self.assertIsNone(record_from_series(line, tracker))
-        tracker.observe(dict(start, workload_model={**features, "machine": "worker", "typical_gib": 2,
-                                                   "bound_gib": 3, "need_cores": 1, "expected_s": 4}))
-        self.assertIsNone(record_from_series(line, tracker))
-        tracker.observe(dict(start, workload_model={**features, "neighbours": [], "machine": "worker", "typical_gib": 2, "bound_gib": 3,
-                                                   "need_cores": 1, "expected_s": 4}))
-        self.assertEqual(tracker.running("worker", ("", "")), [tuple(features["tokens"])])
-        self.assertIsNone(record_from_series(dict(line, attempt=1), tracker))
-        record = record_from_series(line, tracker)
-        self.assertIsNotNone(record)
-        self.assertEqual(record.tokens, tuple(features["tokens"]))
-        self.assertEqual(record.key_exact, features["key_exact"])
-        self.assertEqual(record.default, (2, 3, 1, 4))
+    def test_one_vocabulary_for_every_shard(self):
+        # a tagged shard is known by its workload tokens and key, any other by `legacy:` and its
+        # command tokens and its command key; the profile is the declared one, from its family
+        tagged = self.normalize(dict(self.shard, profile="a|b", workload=self.workload))
+        plain = self.normalize(dict(self.shard, cmd=["example", "|", "x"]))
+        command = ["example", "--out", "out"]
+        self.assertEqual(shard_tokens(tagged, command), model_tokens(tagged))
+        self.assertEqual(shard_tokens(tagged, command)[0], tagged["key_workload"])
+        self.assertEqual(shard_tokens(plain, command), ["legacy:example", "legacy:--out", "legacy:out"])
+        self.assertEqual(model_key(tagged), f"profile:a|b|{tagged['key_workload']}")
+        self.assertEqual(model_key(plain), plain["key_exact"])
+        self.assertEqual(model_profile(tagged), "a|b")
+        # a start event or series line carries the same fields as the spec, and gives the same
+        start = {"ev": "start", "tokens": command,
+                 **{k: tagged[k] for k in ("key_workload", "workload", "key_exact", "key_family")}}
+        self.assertEqual((shard_tokens(start, start["tokens"]), model_key(start)),
+                         (shard_tokens(tagged, command), model_key(tagged)))
+        # a tag without its features is no tag
+        self.assertEqual(shard_tokens({"key_workload": "workload:v1:x"}, ["a"]), ["legacy:a"])
 
-    def test_training_neighbours_freeze_memoized_roll_across_event_boundaries(self):
-        spec = self.normalize(dict(self.shard, workload=self.workload))
-        features = {**identity(spec), "machine": "mac2", "neighbours": [["memoized"], ["second"]],
-                    "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
-        target = dict(job="job", shard="target", worker="mac2", attempt=1, key_workload=spec["key_workload"])
+    def test_a_tagged_runs_record_comes_from_the_logs_alone(self):
+        # no payload in the start event: the run's tokens and key, and its neighbours', are derived
+        # from the manifest fields its start event and series line carry, as the dispatcher rolls
+        tagged = self.normalize(dict(self.shard, workload=self.workload))
+        plain = self.normalize(dict(self.shard, id="plain", cmd=["other", "run"]))
+        fields = {k: tagged[k] for k in ("key_workload", "workload", "key_exact", "key_family")}
+        rolled = shard_tokens(tagged, normalize_cmd_tokens(tagged["cmd"]))
         events = [
-            dict(ev="start", t=9, job="job", shard="build", worker="mac2", attempt=1, tokens=["built"]),
-            dict(ev="end", t=10.001, job="job", shard="build", worker="mac2", attempt=1),
-            dict(ev="start", t=10.001, **target, tokens=["command"], workload_model=features,
-                 typical_gib=7, bound_gib=9, need_cores=3, expected_s=9),
-            dict(ev="start", t=10.001, job="job", shard="tied", worker="mac2", attempt=1, tokens=["tied"]),
-            dict(ev="start", t=11.25, job="job", shard="later", worker="mac2", attempt=1, tokens=["later"]),
-            dict(ev="end", t=14, **target),
-            dict(ev="start", t=14, job="job", shard="after", worker="mac2", attempt=1, tokens=["after"]),
+            dict(ev="start", t=9, job="job", shard="plain", worker="w", attempt=1,
+                 tokens=normalize_cmd_tokens(plain["cmd"]), typical_gib=1, bound_gib=1, need_cores=1, expected_s=9),
+            dict(ev="start", t=10, job="job", shard="case", worker="w", attempt=1,
+                 tokens=normalize_cmd_tokens(tagged["cmd"]), typical_gib=2, bound_gib=3, need_cores=1, expected_s=4,
+                 **fields),
+            dict(ev="end", t=14, job="job", shard="case", worker="w", attempt=1),
         ]
-        line = dict(t=14, **target, started_at=10.0006, wall_s=4, exit=0, tokens=["command"],
-                    key_exact=spec["key_exact"], series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1})
-        # The original legacy reconstruction sees both the rounded build end and the tied start.
-        legacy = NeighbourTracker("local")
-        online = NeighbourTracker("local", workload=True)
-        for event in events[:-1]:
-            online.observe(event)
-            legacy.observe(event)
-        base = record_from_series(line, legacy)
-        self.assertIn(Neighbour(("built",), -1.001), base.neighbours)
-        self.assertIn(Neighbour(("tied",), 0), base.neighbours)
-        expected = (Neighbour(("memoized",), 0), Neighbour(("second",), 0))
-        run = record_from_series(line, online)
-        self.assertEqual(run.neighbours, expected)
+        line = dict(t=14, job="job", shard="case", worker="w", attempt=1, started_at=10, wall_s=4, exit=0,
+                    tokens=normalize_cmd_tokens(tagged["cmd"]), series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
+                    **fields)
         with tempfile.TemporaryDirectory() as td:
             event_log = QueueEventLog(Path(td), "default")
             series_log = QueueSeriesLog(Path(td), "default")
             for event in events:
-                fields = {k: v for k, v in event.items() if k not in ("ev", "t")}
-                event_log.event(event["ev"], event["t"], **fields)
+                event_log.event(event["ev"], event["t"], **{k: v for k, v in event.items() if k not in ("ev", "t")})
             series_log.run(line["t"], **{k: v for k, v in line.items() if k != "t"})
+            [record] = records_from_logs([event_log.path], [series_log.path], "local")
+        self.assertEqual(record.tokens, tuple(rolled))
+        self.assertEqual(record.tokens[0], tagged["key_workload"])
+        self.assertEqual(record.key_exact, model_key(tagged))
+        self.assertEqual(record.default, (2, 3, 1, 4))
+        self.assertEqual(record.neighbours, (Neighbour(tuple(shard_tokens(plain, normalize_cmd_tokens(plain["cmd"]))),
+                                                       -1.0),))
+        self.assertEqual(record.vocabulary, VOCABULARY)
+        # the dispatcher's own record of the run, from the tracker it rolls with, is the same
+        tracker = NeighbourTracker("local")
+        for event in events[:2]:
+            tracker.observe(event)
+        self.assertEqual(tracker.running("w", ("job", "plain")), [tuple(rolled)])
+        self.assertEqual(record_from_series(dict(line), tracker), record)
 
-            stats = {}
-            [rebuilt] = records_from_logs([event_log.path], [series_log.path], "local", stats, workload=True)
-            self.assertEqual(stats["workload_incompatible"], 0)
-            self.assertEqual(rebuilt, run)
-            [legacy_rebuilt] = records_from_logs([event_log.path], [series_log.path], "local")
-            self.assertEqual(legacy_rebuilt, base)
-            incompatible = {**line, "attempt": 2}
-            series_log.run(line["t"] + 1, **{k: v for k, v in incompatible.items() if k != "t"})
-            [rebuilt] = records_from_logs([event_log.path], [series_log.path], "local", stats, workload=True)
-            self.assertEqual(stats["workload_incompatible"], 1)
+    def test_the_profile_is_the_declared_one_in_the_roll_and_in_the_record(self):
+        # the profile is read from the shard's family, never parsed out of a key, where a command
+        # token and a profile name may both hold `|`: the dispatcher's roll and the run record
+        # built from the run's series line (and stored) name the declared profile, tagged or not
+        class Weights:
+            def roll(self, tokens, profile, *_):
+                rolled.append(profile)
+                return (0.0,) * 8
 
-    def test_workload_offline_terminal_ties_keep_retried_attempts_separate(self):
-        spec = self.normalize(dict(self.shard, workload=self.workload))
-        base = {**identity(spec), "machine": "mac2", "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
-        fields = dict(job="job", shard="retry", worker="mac2", key_workload=spec["key_workload"])
-        with tempfile.TemporaryDirectory() as td:
-            event_log = QueueEventLog(Path(td), "default")
-            series_log = QueueSeriesLog(Path(td), "default")
-            for attempt in (1, 2):
-                event_log.event("start", 10, **fields, attempt=attempt,
-                                workload_model={**base, "neighbours": [[str(attempt)]]})
-                event_log.event("end", 10, **fields, attempt=attempt)
-                series_log.run(10, **fields, attempt=attempt, started_at=9.9998, wall_s=1, exit=0,
-                               key_exact=spec["key_exact"],
-                               series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1})
-            rebuilt = list(records_from_logs([event_log.path], [series_log.path], "local", workload=True))
-        self.assertEqual([run.neighbours for run in rebuilt],
-                         [(Neighbour(("1",), 0),), (Neighbour(("2",), 0),)])
+        predictor = ModelPredictor(Weights(), History([], QueueConfig()), None, 0.0)
+        cases = {"a command with a `|` token": dict(self.shard, profile="smoke/fixtures/default",
+                                                     cmd=["python3", "x.py", "--sep", "|"]),
+                 "a profile name with a `|`": dict(self.shard, profile="a|b")}
+        for name, shard in cases.items():
+            for workload in (None, self.workload):
+                with self.subTest(name, tagged=workload is not None):
+                    spec = self.normalize(dict(shard, workload=workload) if workload else shard)
+                    tokens = normalize_cmd_tokens(spec["cmd"])
+                    rolled = []
+                    predictor.roll(spec, shard_tokens(spec, tokens), "w", [], default=(1, 1, 1, 1))
+                    fields = {k: spec[k] for k in ("key_workload", "workload", "key_exact", "key_family") if k in spec}
+                    line = dict(t=14, job="job", shard="case", worker="w", attempt=1, started_at=10, wall_s=4,
+                                exit=0, tokens=tokens, series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
+                                **fields)
+                    record = record_from_series(line, NeighbourTracker("local"))
+                    self.assertEqual(rolled, [shard["profile"]])
+                    self.assertEqual(record.profile, shard["profile"])
+                    self.assertEqual(decode(encode(record)).profile, shard["profile"])
 
     def test_memory_history_fallback_expiration_and_rollback(self):
         spec = self.normalize(dict(self.shard, workload=self.workload))
@@ -260,7 +266,7 @@ class TestWorkload(unittest.TestCase):
         names = ["".join(rng.choices(string.ascii_letters, k=256)) for _ in range(128)]
         workload = dict(self.workload, items=names)
         spec = self.normalize(dict(self.shard, workload=workload))
-        tokens = tuple(identity(spec)["tokens"])
+        tokens = tuple(model_tokens(spec))
         neighbour = Neighbour(tokens=tokens, offset_s=0)
         record = RunRecord(tokens=tokens, key_exact=spec["key_workload"], machine="worker",
                            start=1, wall_s=2, status="done", exit_code=0, interval_s=1,

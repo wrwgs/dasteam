@@ -11,8 +11,8 @@ from dataclasses import replace
 
 from dasteam.config import QueueConfig
 from dasteam.queue.model_weights import (
-    HEADER_SIZE, MIB, Dims, ModelWeights, WeightsInvalid, bucket, default_inputs, input_size, key_profile, size_scalars,
-    write_weights,
+    HEADER_SIZE, MIB, RETIRED_FLAG_WORKLOAD, Dims, ModelWeights, WeightsInvalid, bucket, default_inputs, input_size,
+    size_scalars, write_weights,
 )
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate
 from dasteam.queue.scheduler import History
@@ -135,10 +135,10 @@ class TestWeightsFile(unittest.TestCase):
     def test_invalid_files_are_refused_with_their_reason(self) -> None:
         cases = [
             (lambda: self._corrupt(HEADER_SIZE + 40, b"\x7f\x7f"), "bad checksum"),
-            (lambda: self._corrupt(8, struct.pack("<I", 1)), "unknown format version 1"),
-            (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),  # before the peak output
-            (lambda: self._corrupt(8, struct.pack("<I", 3)), "unknown format version 3"),  # before the default's input
-            (lambda: self._corrupt(8, struct.pack("<I", 4)), "unknown format version 4"),  # before the input size
+            (lambda: self._corrupt(8, struct.pack("<I", 1)), "format version 1 is retired"),
+            (lambda: self._corrupt(8, struct.pack("<I", 2)), "format version 2 is retired"),  # before the peak output
+            (lambda: self._corrupt(8, struct.pack("<I", 3)), "format version 3 is retired"),  # before the default's input
+            (lambda: self._corrupt(8, struct.pack("<I", 4)), "format version 4 is retired"),  # before the input size
             (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
             (lambda: self._corrupt(48, struct.pack("<I", 4)), "unknown flags 0x4"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
@@ -214,19 +214,27 @@ class TestWeightsFile(unittest.TestCase):
 
     def test_version_4_weights_are_refused_not_misread(self) -> None:
         # a file as the version 4 code wrote it (no input size: 6 scalars) is refused by its
-        # version; with its version rewritten to 5 it is still refused, by its dimensions
+        # version; with its version rewritten to the current one it is still refused, by its dimensions
         v4 = Dims(**{**TINY.__dict__, "scalars": 6})
         write_weights(self.path, v4, _params(v4, 3), written_at=NOW, steps=2)
         self._corrupt(8, struct.pack("<I", 4))
-        with self.assertRaisesRegex(WeightsInvalid, "unknown format version 4"):
+        with self.assertRaisesRegex(WeightsInvalid, "format version 4 is retired"):
             ModelWeights(self.path)
-        self._corrupt(8, struct.pack("<I", 5))
+        self._corrupt(8, struct.pack("<I", 6))
         with self.assertRaisesRegex(WeightsInvalid, "bad dimensions"):
             ModelWeights(self.path)
 
-    def test_key_profile(self) -> None:
-        self.assertEqual(key_profile("profile:lean-build|lake build"), "lean-build")
-        self.assertIsNone(key_profile("verex|lake build"))
+    def test_a_file_of_the_old_version_or_with_the_retired_flag_is_refused_with_why(self) -> None:
+        write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1)
+        self._corrupt(8, struct.pack("<I", 5))
+        with self.assertRaisesRegex(WeightsInvalid, r"format version 5 is retired \(version 6: one vocabulary "
+                                                    r"for every shard\)"):
+            ModelWeights(self.path)
+        write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1)
+        self._corrupt(48, struct.pack("<I", RETIRED_FLAG_WORKLOAD))
+        with self.assertRaisesRegex(WeightsInvalid, "flag 0x8 of the separate workload model is retired "
+                                                    r"\(one model serves every shard\)"):
+            ModelWeights(self.path)
 
 
 class TestModelPredictorSwitch(unittest.TestCase):
@@ -264,12 +272,14 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual([tuple(vars(n).values()) for n in pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1")],
                          pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
         self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
-        self.assertIn("model: weights v5 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
-        # a shard is known by its tokens and declared profile, not by its history key
+        self.assertIn("model: weights v6 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        # a shard is known by its tokens and declared profile (as its family names it), not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
         self.assertEqual(pred.need(plain[:1], "mac1"), pred.need(plain[1:], "mac1"))
-        self.assertNotEqual(pred.need([ShardQuery({**plain[0].spec, "profile": "lean"}, ("lake", "build"), 30.0)], "mac1"),
+        profiled = {**plain[0].spec, "key_exact": "profile:lean|lake build", "key_family": "profile:lean",
+                    "profile": "lean"}
+        self.assertNotEqual(pred.need([ShardQuery(profiled, ("lake", "build"), 30.0)], "mac1"),
                             pred.need(plain[:1], "mac1"))
 
         # stale: the default applies again, logged once
@@ -291,58 +301,35 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual(len(self.logged), 5)
         self.assertIn("default applies (weights invalid: bad checksum)", self.sw.status(NOW + 3603))
 
-    def test_workload_default_and_raw_roll_ignore_divergent_legacy_histories(self) -> None:
-        left = {"key_exact": "route|cmd /first/output", "key_family": "route",
+    def test_the_defaults_input_is_its_own_estimate_on_the_memory_key(self) -> None:
+        # two tagged shards of one workload and different commands: with workload identity their
+        # memory history is the workload's, their CPU and time history their command's; the
+        # model's input is that one estimate of the default, not a second, workload-keyed one
+        left = {"key_exact": "profile:route|cmd /first/output", "key_family": "profile:route",
                 "key_workload": "workload:v1:ordered", "profile": "route",
                 "workload": {"items": ["fixture"]}, "cores": 1, "expected_s": 30}
-        right = {**left, "key_exact": "route|cmd /second/output"}
-        history_rows = [{"key_exact": spec["key_exact"], "key_family": "route",
+        right = {**left, "key_exact": "profile:route|cmd /second/output"}
+        history_rows = [{"key_exact": spec["key_exact"], "key_family": "profile:route",
                          "key_workload": spec["key_workload"], "anon_gib": memory,
                          "mean_cores": cores, "wall_s": duration, "exit_code": 0}
                         for spec, memory, cores, duration in ((left, 2, 1, 12), (right, 18, 7, 220))]
         legacy = History(history_rows, QueueConfig(max_shard_mem_cap_gib=4))
         hist = History(history_rows, QueueConfig(workload_identity=True, max_shard_mem_cap_gib=4))
-        self.assertNotEqual(default_estimate(legacy, left), default_estimate(legacy, right))
-        self.assertNotEqual(legacy.mem_cap_gib(left["key_exact"], "route"),
-                            legacy.mem_cap_gib(right["key_exact"], "route"))
-        dims = replace(TINY, workload_v2=True)
-        write_weights(self.path, dims, _params(dims, 9), written_at=NOW, steps=1)
+        self.assertEqual(legacy.memory_key(left), left["key_exact"])
+        self.assertEqual(hist.memory_key(left), left["key_workload"])
+        self.assertEqual(default_estimate(hist, left), (10.0, 22.5, 1.0, 12.0))
+        self.assertEqual(default_estimate(hist, right), (10.0, 22.5, 7.0, 220.0))
+        self.assertNotEqual(default_estimate(legacy, left)[:2], default_estimate(hist, left)[:2])
+        write_weights(self.path, TINY, _params(TINY, 9), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
         self.addCleanup(weights.close)
         model = ModelPredictor(weights, hist, self.sw.calibrator, NOW)
-
-        def inputs(spec):
-            return (workload_model.identity(spec)["tokens"], spec["profile"],
-                    default_estimate(hist, workload_model.default_spec(spec)), None)
-
-        self.assertEqual(inputs(left), inputs(right))
-        self.assertEqual(inputs(left)[2], (10.0, 22.5, 4.0, 116.0))
-        self.assertEqual(model.roll(left, inputs(left)[0], "worker", [("neighbour",)], inputs(left)[2]),
-                         model.roll(right, inputs(right)[0], "worker", [("neighbour",)], inputs(right)[2]))
-        self.assertEqual(hist.shard_estimate(left), (12, 1))
-        self.assertEqual(hist.shard_estimate(right), (220, 7))
-        self.assertEqual(legacy.memory_key(left), left["key_exact"])
-        self.assertEqual(hist.memory_key(left), left["key_workload"])
-        filler = {**history_rows[0], "key_exact": "filler", "key_workload": None, "typ_gib": 1}
-        fitted = History([{**row, "typ_gib": 1} for row in history_rows] + [filler] * 60, hist.cfg)
-        self.assertEqual(default_estimate(fitted, workload_model.default_spec(left)),
-                         default_estimate(fitted, workload_model.default_spec(right)))
-        self.assertEqual(fitted.shard_reservation_gib(left, 1), 4)
-        self.assertGreater(fitted.shard_reservation_gib(right, 1), 4)
-
-
-    def test_workload_weights_are_incompatible_in_both_directions(self) -> None:
-        workload = PredictorSwitch(self.sw.cfg, self.path, self.logged.append, workload_v2=True)
-        self.addCleanup(workload.close)
-        write_weights(self.path, TINY, _params(TINY, 9), written_at=NOW, steps=1)
-        self.assertIsInstance(self.sw.predictor(self.hist, NOW), ModelPredictor)
-        self.assertIsInstance(workload.predictor(self.hist, NOW), DefaultPredictor)
-        self.assertIn("expected workload-v2 feature schema", self.logged[-1])
-        dims = replace(TINY, workload_v2=True)
-        write_weights(self.path, dims, _params(dims, 10), written_at=NOW, steps=2)
-        self.assertIsInstance(workload.predictor(self.hist, NOW), ModelPredictor)
-        self.assertIsInstance(self.sw.predictor(self.hist, NOW), DefaultPredictor)
-        self.assertIn("expected legacy feature schema", self.logged[-1])
+        tokens = workload_model.model_tokens(left)
+        self.assertEqual(tokens, workload_model.model_tokens(right))
+        self.assertEqual(model.roll(left, tokens, "worker", [("neighbour",)]),
+                         weights.roll(tokens, "route", [("neighbour",)], "worker", default_estimate(hist, left), None))
+        self.assertNotEqual(model.roll(left, tokens, "worker", [("neighbour",)]),
+                            model.roll(right, tokens, "worker", [("neighbour",)]))
 
     def test_weights_trained_the_other_way_are_invalid(self) -> None:
         per_machine = Dims(**{**TINY.__dict__, "per_machine": True})
@@ -354,7 +341,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v5 per machine", sw.status(NOW))
+            self.assertIn("v6 per machine", sw.status(NOW))
         finally:
             sw.close()
 
@@ -369,9 +356,9 @@ class TestModelPredictorSwitch(unittest.TestCase):
         os.replace(old, self.path)
         for t in range(3):
             self.assertIsInstance(self.sw.predictor(self.hist, NOW + t), DefaultPredictor)
-            self.assertIsNone(self.sw.shadow_weights(NOW + t))
-        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: unknown format version 4)",
-                                       "queue qm: shadow predictions not logged (weights invalid: unknown format version 4)"])
+            self.assertIsNone(self.sw.outcome_weights(NOW + t))
+        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))",
+                                       "queue qm: model predictions not logged (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))"])
         write_weights(self.path, TINY, _params(TINY, 8), written_at=NOW, steps=4)  # the retrain
         self.assertIsInstance(self.sw.predictor(self.hist, NOW + 4), ModelPredictor)
 

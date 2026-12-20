@@ -6,8 +6,10 @@ interval of its run, and of the peak memory (GiB) over the rest of its run: what
 plans with.
 
 Inputs, for each shard of a set running together on one machine:
-- shard vector: the sum of the learned vectors of its command's tokens (each token hashed into
-  one of `buckets`), plus the vector of its declared profile (hashed into `profiles`), if any;
+- shard vector: the sum of the learned vectors of its model tokens (`workload_model.shard_tokens`:
+  a tagged shard's workload tokens, any other's `legacy:` command tokens; each token hashed into
+  one of `buckets`, a quantity's value token weighted by its value, `token_terms`), plus the
+  vector of its declared profile (hashed into `profiles`), if any;
 - neighbour vector: the mean of the other shards' token sums (zero when it runs alone);
 - scalars: `log1p(elapsed_s)`, `log1p(number of neighbours)`, and the default predictor's
   estimate at the shard's start (`default_inputs`: `log1p` of its typical and high peak memory,
@@ -33,9 +35,12 @@ model), `w1` (`hidden x inputs`, row per
 hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
 so a resized model is a new file, not a code change. Format version 2 added the flags, version
 3 the peak output, version 4 the default's estimate as input, version 5 the input size as input
-(`SCALARS` 6 to 9); a file of another version is refused as an unknown version before any
-dimension is read from it, so a version 4 file is never read with version 5 inputs, and the
-default applies until the trainer writes a new one. Readers map the file read-only; the
+(`SCALARS` 6 to 9), version 6 one vocabulary for every shard (`workload_model.shard_tokens`: a
+tagged shard's workload tokens, a quantity's weighted by its value, else `legacy:` command
+tokens) and retired the separate workload model's flag (`RETIRED_FLAG_WORKLOAD`); a file of
+another version, or with that flag, is refused with the reason before any dimension is read
+from it, so a version 5 file is never read with version 6 tokens, and the default applies
+until the trainer writes a new one. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
 
@@ -54,13 +59,15 @@ from typing import Any, Mapping, Sequence
 from .workload_model import token_terms
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
 # outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
 _HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
-FLAG_WORKLOAD_V2 = 8  # versioned workload vocabulary and weighted quantity terms
+# The flag of the separate workload model's weights (format version 5), retired with it: one
+# model and one vocabulary serve every shard. A file with it set is invalid.
+RETIRED_FLAG_WORKLOAD = 8
 DEFAULT_INPUTS = 4  # the default's estimate: typical peak GiB, high peak GiB, cores, expected s
 SIZE_SCALARS = 3  # the input size (`size_scalars`): log1p(files), log1p(MiB), missing-size indicator
 # The scalar inputs: log1p(elapsed_s), log1p(neighbours), the default's estimate (`default_inputs`)
@@ -74,7 +81,7 @@ OUTPUTS = 8  # (memory, CPU, remaining time, peak over the remaining run) x (q_l
 # without one.
 InputSize = tuple[int, int] | None
 
-# A shard of a set asked about: its command tokens, its declared profile or None, the seconds it
+# A shard of a set asked about: its model tokens, its declared profile or None, the seconds it
 # has run, the default predictor's estimate at its start (`default_inputs`) and its input size
 # (`size_scalars`).
 Shard = tuple[Sequence[str], str | None, float, Sequence[float], InputSize]
@@ -100,11 +107,9 @@ class Dims:
     q_hi: float = 0.9
     per_machine: bool = False  # a vector per machine (`FLAG_PER_MACHINE`); else zero for every machine
 
-    workload_v2: bool = False
-
     @property
     def flags(self) -> int:
-        return (FLAG_PER_MACHINE if self.per_machine else 0) | (FLAG_WORKLOAD_V2 if self.workload_v2 else 0)
+        return FLAG_PER_MACHINE if self.per_machine else 0
 
     @property
     def inputs(self) -> int:
@@ -130,16 +135,6 @@ class Dims:
 def bucket(name: str, n: int) -> int:
     """The bucket of a token, profile or machine name among `n` (stable across processes)."""
     return zlib.crc32(name.encode("utf-8", "surrogatepass")) % n
-
-
-def key_profile(key_exact: str, *, workload_v2: bool = False) -> str | None:
-    """The declared profile a history key is scoped to (`profile:<name>|...`), or None. A key
-    carries one only when its shard declared it (`normalize_cmd_keys`): a run record names its
-    declared profile so, and a key without one gives no profile vector, never a vector of its own."""
-    if not key_exact.startswith("profile:"):
-        return None
-    text = key_exact[len("profile:"):]
-    return (text.rsplit("|", 1)[0] if workload_v2 else text.split("|", 1)[0]) or None
 
 
 def default_inputs(default: Sequence[float]) -> list[float]:
@@ -219,12 +214,18 @@ class ModelWeights:
          outputs, flags, q_lo, q_hi, written_at, steps, payload_len, digest) = _HEADER.unpack_from(self._map, 0)
         if magic != MAGIC:
             raise WeightsInvalid("not a weights file")
+        if version < FORMAT_VERSION:
+            raise WeightsInvalid(f"format version {version} is retired (version {FORMAT_VERSION}: one vocabulary "
+                                 "for every shard)")
         if version != FORMAT_VERSION:
             raise WeightsInvalid(f"unknown format version {version}")
+        if flags & RETIRED_FLAG_WORKLOAD:
+            raise WeightsInvalid(f"flag {RETIRED_FLAG_WORKLOAD:#x} of the separate workload model is retired "
+                                 "(one model serves every shard)")
         dims = Dims(buckets=buckets, embed=embed, profiles=profiles, machines=machines, machine_dim=machine_dim,
                     scalars=scalars, hidden=hidden, outputs=outputs, q_lo=q_lo, q_hi=q_hi,
-                    per_machine=bool(flags & FLAG_PER_MACHINE), workload_v2=bool(flags & FLAG_WORKLOAD_V2))
-        if flags & ~(FLAG_PER_MACHINE | FLAG_WORKLOAD_V2):
+                    per_machine=bool(flags & FLAG_PER_MACHINE))
+        if flags & ~FLAG_PER_MACHINE:
             raise WeightsInvalid(f"unknown flags {flags:#x}")
         if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
@@ -264,8 +265,7 @@ class ModelWeights:
 
     def token_sum(self, tokens: Sequence[str]) -> list[float]:
         acc = [0.0] * self.dims.embed
-        terms = token_terms(tokens) if self.dims.workload_v2 else ((token, 1.0) for token in tokens)
-        for tok, weight in terms:
+        for tok, weight in token_terms(tokens):
             row = self._row.unpack_from(self._map, self._tok_off + 4 * self.dims.embed * bucket(tok, self.dims.buckets))
             for k in range(self.dims.embed):
                 acc[k] += row[k] * weight

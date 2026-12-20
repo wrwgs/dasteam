@@ -20,7 +20,7 @@ from dasteam.queue.predictor import weights_path
 from dasteam.queue.rundata import log_files, records_from_logs
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
-from dasteam.queue.workload_model import NAMESPACE, identity
+from dasteam.queue.workload_model import model_tokens
 from dasteam.queue.train_status import read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -138,23 +138,29 @@ class TestTrainInit(unittest.TestCase):
         self.assertIn("moderato: 10 used, 0 before the event log, 10 excluded", err.getvalue())
         self.assertTrue(weights_path(self.home, "qm").exists())
 
-    def test_workload_training_rebuild_uses_only_versioned_starts(self) -> None:
-        spec = {"profile": "example|route", "key_workload": "workload:v1:new",
-                "workload": {"items": ["example/a"], "quantities": {"size": 13}}}
-        model = {**identity(spec), "machine": "allegro", "neighbours": [], "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
-        fields = dict(job="tagged", shard="s", attempt=1, key_workload=spec["key_workload"], worker="allegro")
-        QueueEventLog(self.logs, "qm").event("start", 20000, **fields, workload_model=model)
+    def test_a_tagged_run_trains_the_one_model_from_the_logs(self) -> None:
+        spec = {"profile": "example|route", "key_workload": "workload:v1:new", "key_exact": "profile:example|route|x",
+                "key_family": "profile:example|route",
+                "workload": {"version": 1, "items": ["example/a"], "quantities": {"size": 13}}}
+        fields = dict(job="tagged", shard="s", attempt=1, worker="allegro",
+                      **{k: spec[k] for k in ("key_workload", "workload", "key_exact", "key_family")})
+        QueueEventLog(self.logs, "qm").event("start", 20000, **fields, tokens=["x"], typical_gib=2, bound_gib=3,
+                                             need_cores=1, expected_s=4)
         QueueSeriesLog(self.logs, "qm").run(
-            20004, **fields, key_exact="legacy", wall_s=4, exit=0, started_at=20000,
+            20004, **fields, tokens=["x"], wall_s=4, exit=0, started_at=20000,
             series={"interval_s": 2, "mem_gib": [1, 2], "cpu_cores": [1, 1]},
         )
-        rc, err = self.init(workload_model=True)
+        stats: dict[str, float] = {}
+        [tagged] = [r for r in records_from_logs(log_files(self.logs / "queue-qm.jsonl", self.logs / "archive"),
+                                                 log_files(self.logs / "queue-qm-series.jsonl", self.logs / "archive"),
+                                                 "allegro", stats) if r.start == 20000]
+        self.assertEqual(tagged.tokens, tuple(model_tokens(spec)))
+        self.assertEqual(tagged.profile, "example|route")
+        rc, err = self.init()
         self.assertEqual(rc, 0, err)
-        self.assertFalse(weights_path(self.home, "qm").exists())
-        weights = ModelWeights(weights_path(self.home / NAMESPACE, "qm"))
-        self.addCleanup(weights.close)
-        self.assertTrue(weights.dims.workload_v2)
-        self.assertEqual(weights.steps, 4)
+        self.assertTrue(weights_path(self.home, "qm").exists())
+        self.assertFalse((self.home / "workload-v2-roll").exists())
+        self.assertFalse((self.logs / "workload-v2-roll").exists())
 
     def test_the_logs_give_the_newest_start_before_the_first_record(self) -> None:
         stats: dict[str, float] = {}

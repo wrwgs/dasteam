@@ -99,7 +99,7 @@ checks to change with the holder. `dasteam status` names the host that holds the
 
 Each daemon `dasteam up` starts writes to `$DASTEAM_HOME/logs`: `serve-<host>.log`,
 `dispatcher-<queue>.log`, `worker-<queue>-<host>.log`, `trainer-<queue>.log` and `daemon.log`;
-each start appends a line with the time and the host. The queue's event, series and shadow logs
+each start appends a line with the time and the host. The queue's event, series and outcome logs
 are in the same directory ([queue.md](queue.md#logs-and-run-data)).
 
 ## Deploying a change
@@ -122,6 +122,23 @@ After the checkout moved, restart what serves the old code: `dasteam restart ser
 host (the dashboard and a managed team's bridge serve the code they started with), the store
 server (`dasteam restart daemon`) where one serves remote clients, whose new calls would
 otherwise reach a server that does not have them, and each worker whose code changed.
+
+**A change of the model's weights format** (its version in `model_weights.py`) makes the old
+weights invalid, so the plan uses the default until new ones are trained and calibrated (`est.src`
+says so in each tick). With the steps above: back up the weights and the trainer's status files
+(`queue-<name>-weights.bin`, `queue-<name>-train-status.json`) beside the store and the config,
+since a rollback to the old code needs the old format; stop the trainer (`dasteam down trainer`)
+before moving the checkout; after the move run `queue train-init` once, which trains on the whole
+log, then start the dispatcher and the trainer. Files the new code no longer reads (a collection
+permit in the state directory, `workload-v2-roll/` under the state and the logs, an old
+`queue-<name>-shadow.jsonl`) are inert; remove or archive them. The runs in flight at the restart
+get no line in the outcome log: their `start` events carry the old `shadow` field, which the new
+code does not read. The calibration window starts empty, as the old shadow file is not read, so
+the model plans only once the calibrator has its minimum of new outcomes (`CAL_MIN_RUNS` in
+`calibration.py`); until then each tick plans on the default, and its tick event says so
+(`est.src`: `default (uncalibrated: <n> of <min> runs)`, also in the dispatcher log once). `queue
+predictor` shows the runs the outcome log has scored since the restart. A rollback is the previous
+commit, the backed-up files and the same restarts.
 
 A store below the schema floor (`MIGRATION_FLOOR` in `store/db.py`) is refused: open it once
 with a dasteam from before the floor, which migrates it, then with the current one

@@ -11,7 +11,7 @@ The queue admits and places work by predicted memory, CPU and time. This page co
 - [Start estimates](#start-estimates)
 - [The predictor: default or model](#the-predictor-default-or-model)
 - [The trainer](#the-trainer)
-- [Shadow predictions and calibration](#shadow-predictions-and-calibration)
+- [The outcome log and calibration](#the-outcome-log-and-calibration)
 - [Tagged workload identity](#tagged-workload-identity)
 - [Evaluating by replay](#evaluating-by-replay)
 - [The model's status](#the-models-status)
@@ -77,9 +77,9 @@ A running shard is planned with the estimate made at its start (typical and rese
 A predictor answers what a set of shards will need on a machine over the next minutes: memory and CPU at a typical and a high level, remaining time, and the peak memory over the rest of the run. `[queues.<q>] predictor` picks it:
 
 - **`default`**: the history above.
-- **`model`**: a learned model. Its inputs are the shard's command tokens (hashed into 1,024 buckets of 16-dimensional vectors, plus its profile's), the mean vector of the other shards on the machine, elapsed time and neighbour count, the default's estimate at the shard's start (so the model learns a correction on top of it), the size of the shard's named `inputs`, and the machine's vector (one shared vector unless `predictor_per_machine`). One hidden layer of 48 gives quantiles 0.5 and 0.9 of memory, CPU and remaining time over the next interval and of the peak over the rest of the run. Its high estimates are moved by the calibrator's margins (below).
+- **`model`**: a learned model, one for every shard. Its inputs are the shard's model tokens (hashed into 1,024 buckets of 16-dimensional vectors, plus its profile's): for a shard with a workload tag ([below](#tagged-workload-identity)) its workload tokens, else its command tokens, each prefixed `legacy:`; the mean vector of the other shards on the machine, elapsed time and neighbour count, the default's estimate at the shard's start (so the model learns a correction on top of it), the size of the shard's named `inputs`, and the machine's vector (one shared vector unless `predictor_per_machine`). One hidden layer of 48 gives quantiles 0.5 and 0.9 of memory, CPU and remaining time over the next interval and of the peak over the rest of the run. Its high estimates are moved by the calibrator's margins (below).
 
-The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
+The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256. A file of an older version (before the one vocabulary) or with the flag of the retired separate workload model is invalid and says why. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
 
 The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, machine) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
 
@@ -87,18 +87,19 @@ The plan uses one predictor per tick for all shards, through the same admission,
 
 ## The trainer
 
-The trainer (package `dasteam.train`, the extra `dasteam[train]`, the only code importing PyTorch) runs once per queue, as the `trainer` service on the machines in `train_hosts`, at the low class's nice with `train_threads` threads.
+The trainer (package `dasteam.train`, the extra `dasteam[train]`, the only code importing PyTorch) runs once per queue, as the `trainer` service on the machines in `train_hosts`, at the low class's nice with `train_threads` threads. It trains the one model from every shard's run.
 
 - **`queue train-serve`** takes clipped Adam steps on the quantile loss of each run's time series, from the run-data file: each step the runs finished since the last look plus `train_replay` (4) older runs drawn by their fading weights, so rare commands keep being learned. It replaces the weights file whole (its one writer).
 - **`queue train-init`** trains afresh on the event and series logs, read-only and in memory, for `--epochs` passes; it is refused while `train-serve` runs.
+- Each run's training record is built from the logs alone, by the neighbour tracker the dispatcher rolls with: its model tokens and key from the fields its `start` event and series line carry, and as neighbours the runs that ran beside it (those of the run, not those of the roll its start was planned with, which a cached roll may have made earlier). A tagged run whose series line predates the workload fields trains as untagged.
 - Old runs fade with `train_half_life_h` (0, the default: no fading); `train_exclude` names runs to skip, by machine (`all`, or `before <time>`).
 - The trainer writes its status (`queue-<name>-train-status.json`: runs learned per machine, steps, loss by hour) with each weights write, and its loss over time to `<logs>/queue-<name>-train.jsonl`.
 
-## Shadow predictions and calibration
+## The outcome log and calibration
 
-With `predictor_shadow = true` and valid weights, the dispatcher asks both the model and the default about each shard it starts and, when the shard ends, logs both beside the outcome in `<logs>/queue-<name>-shadow.jsonl`. The shadow decides nothing.
+Whenever valid weights exist, whatever predictor is in force, the dispatcher has both the model and the default predict each shard it starts (the start event records them as `predicted`) and, when the shard ends, logs both beside the outcome in `<logs>/queue-<name>-outcomes.jsonl`. Under `predictor = model` the model's prediction is the roll the shard was planned with.
 
-The model's high estimates of peak, CPU and remaining time are calibrated by split conformal prediction: each is moved, in `log1p` units, by the margin that would have made it cover 90 % of the runs scored in the last two hours (none before 50 runs). The dispatcher holds one calibrator, used by the shadow and by the model predictor alike.
+The model's high estimates of peak, CPU and remaining time are calibrated by split conformal prediction: each is moved, in `log1p` units, by the margin that would have made it cover 90 % of the runs scored in the last two hours (none before 50 runs). The dispatcher holds one calibrator, read back from the outcome log at its start, which the log adds to and the model predictor applies. The shadow log of earlier versions (`queue-<name>-shadow.jsonl`) is not read: its scores belong to older weights, and new weights earn their own calibration.
 
 ## Tagged workload identity
 
@@ -114,83 +115,27 @@ global fallbacks, censoring, reservation target and declaration handling as any 
 duration estimates, kill caps, commands, build keys and log fields are as without it, and so is
 every untagged shard.
 
-**The workload model.** With the model selected, an eligible shard's memory comes from a model of
-its own (version 2). Its input is the digest, the item tokens, named category tokens and named
-quantities embedded as `log(1 + quantity)` (the recipe defines each name's units; a supplied zero
-gets a token, an omitted quantity none), with the declared profile, the measured input size and
-the worker and neighbour context; its default inputs use the workload digest with the family and
-global fallbacks, the history cap included. Admission and containment keep the shard cap. Commands
-and output destinations are no features; untagged neighbours have a namespaced token list of their
-own. Until valid version-2 weights and enough calibration exist, a tagged shard uses its workload
-history estimate; CPU and duration come from the original model. A failed prediction leaves the
-start and its training inputs intact.
+These two settings decide only the memory history's key. Admission and containment keep the
+shard cap.
 
-**Training.** Each eligible start records a versioned `workload_model` entry with the neighbour
-token lists its prediction used (context kept with a cached prediction included); online training
-and the offline rebuild use that snapshot, and starts without one are skipped and counted. `queue
-train-init --workload-model` trains from recorded runs into `<state>/workload-v2-roll/`, and
-`queue train-serve --workload-model` follows it online; without the flag both train the original
-model, and a flag in each weights file keeps the two models' files apart. A training record over
-the online ring's slot size stays in the logs for `train-init --workload-model`, with a
-`workload_training_drop` event. With `predictor_shadow`, shadow scores under
-`<logs>/workload-v2-roll/` calibrate the new weights.
+**In the model.** The one model knows every tagged shard by its workload, whatever the two
+settings say: its tokens are the digest, the item tokens, named category tokens and named
+quantities embedded as `log(1 + quantity)` (the recipe defines each name's units; a supplied zero
+gets a token, an omitted quantity none), and its profile is the declared one. Commands and output
+destinations are no features of a tagged shard. The model's input of the default's estimate is the
+default's own for the shard, on its memory key above (one estimate, the one the `start` event
+records). An untagged shard, and a neighbour that is not tagged, is known by its command tokens
+prefixed `legacy:`.
 
 **Turning it off.** Set `workload_identity = false` and restart the dispatcher: new starts use the
-original model and memory keys and collection stops; running attempts keep the estimate of their
-start, and both history keys stay.
-
-#### Fixed collection window
-
-Versioned records are written only while a local permit allows it. The operator sets one absolute
-UTC deadline and, before starting the dispatcher, creates the permit in its state directory on its
-machine, from the deployed checkout:
-
-```sh
-PYTHONPATH=src python3 - /path/to/state default <deadline, as YYYY-MM-DDTHH:MM:SSZ> <<'PYTHON'
-from datetime import datetime, timezone
-from pathlib import Path
-import sys
-from dasteam.queue.collection_window import arm, permit_path
-
-deadline = datetime.fromisoformat(sys.argv[3])
-if deadline.utcoffset() != timezone.utc.utcoffset(None):
-    raise SystemExit("the deadline must be in UTC")
-arm(permit_path(Path(sys.argv[1]), sys.argv[2]), deadline.timestamp())
-PYTHON
-```
-
-The permit also records the boot identity and the deadline on the boot clock (`CLOCK_BOOTTIME`,
-which counts suspend); both clocks must be before their deadlines, which assumes the wall clock was
-right when the permit was made. The dispatcher checks at its start and at each shard start, once
-more before it logs a prepared payload. A restart in the same boot keeps the deadlines; a new boot,
-a missing boot clock, or an invalid or missing permit closes collection. A forward jump of the wall
-clock between checks may go unseen but cannot extend the boot-clock deadline. The dispatcher never
-creates or extends a permit: a new collection needs a new permit, and an active one is not replaced
-in place.
-
-To stop early, on the dispatcher's machine:
-
-```sh
-PYTHONPATH=src python3 - /path/to/state default <<'PYTHON'
-from pathlib import Path
-import sys
-from dasteam.queue.collection_window import permit_path, stop
-
-stop(permit_path(Path(sys.argv[1]), sys.argv[2]))
-PYTHON
-```
-
-Collection stops for later starts; the receipts of starts already recorded are still processed. At
-expiry the dispatcher removes the permit and syncs the directory; when the removal cannot be made
-durable it still closes collection, and the removal is to be checked before a restart. A storage
-rollback that restores an old permit is outside the guarantee. The permit changes no admission,
-placement or tagged history row.
+command key for memory; running attempts keep the estimate of their start, and both history keys
+stay. The model is unchanged.
 
 ## Evaluating by replay
 
 Settings are chosen by replaying the queue's own history, split in time and never at random:
 
-- **`queue train-eval [--half-life H] [--replay K] [--cutoff T] [--logs DIR]`** trains as `train-init` would up to the cutoff (default: the start of the most recent 20 % of runs), then follows the rest as `train-serve` does, and scores each later run at its start as the shadow does: median error of the typical estimate and coverage of the high one, for peak, CPU and remaining time, for the calibrated model, the raw model and the default. It also reports how fast the model learns a command it had not seen. It is read-only; `--logs` reads a frozen copy.
+- **`queue train-eval [--half-life H] [--replay K] [--cutoff T] [--logs DIR]`** trains as `train-init` would up to the cutoff (default: the start of the most recent 20 % of runs), then follows the rest as `train-serve` does, and scores each later run at its start as the outcome log does: median error of the typical estimate and coverage of the high one, for peak, CPU and remaining time, for the calibrated model, the raw model and the default. It also reports how fast the model learns a command it had not seen. It is read-only; `--logs` reads a frozen copy.
 - **The switch rule** (`holdout.switch_rule`): the queue moves to the model only when, on each of peak, CPU and remaining time, the calibrated model's high estimate covers at least 90 % and its typical error is at most the default's. `train-eval` ends with this verdict.
 - The memory spread's constants (the t's degrees of freedom, the windows) were chosen the same way: by replaying recorded starts and counting the share of runs past their reservation at the target `alpha`.
 
@@ -296,8 +241,8 @@ source revisions out of these items. Opaque wrappers can leave the workload unta
 time, and omit them if the conditions may change before the attempt starts. The queue's
 `tree` placement (`home` or `host`) does not establish whether build artifacts can be reused.
 
-To analyze collected builds, select tagged build start events with a `workload_model`
-payload, written only for the allowed profiles and while the collection permit holds. Join the terminal event and any series line by `job`, `shard` and `attempt`.
+To analyze recorded builds, select build start events with a `key_workload` and their
+`workload`. Join the terminal event and any series line by `job`, `shard` and `attempt`.
 The terminal records carry optional outcome details and `memory_v1` when measured.
 Failed and preempted attempts carry no build outcome and can contribute censored
 measurements. An unmatched start or missing peak remains unknown. The outcome fields
@@ -314,11 +259,12 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor` | `default` | `default` or `model` |
 | `predictor_max_age_s` | 86400 | Weights older than this are stale |
 | `predictor_per_machine` | false | A model vector per machine |
-| `predictor_shadow` | false | Log model and default predictions beside outcomes |
-| `workload_identity` | false | Use tagged workload memory history and the versioned workload predictor |
-| `workload_identity_profiles` | `[]` | Allowlisted profiles for workload identity. An empty list allows every tagged profile |
+| `workload_identity` | false | Key the memory history of tagged shards by their workload |
+| `workload_identity_profiles` | `[]` | Profiles whose tagged shards `workload_identity` applies to. An empty list allows every tagged profile |
 | `train_hosts` | `[]` | Hosts where `dasteam up` runs the trainer |
 | `train_threads` | 2 | PyTorch threads |
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |
 | `train_half_life_h` | 0 | Fading of old runs in hours (0: none) |
 | `train_exclude` | `{}` | `{ <machine> = "all" }` or `{ <machine> = "before <ISO time with offset>" }` |
+
+`predictor_shadow` is no longer read: with valid weights the predictions are always logged beside each outcome. A config that sets it is accepted, and the dispatcher names the key at its start.

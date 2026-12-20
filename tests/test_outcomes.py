@@ -1,5 +1,5 @@
-"""Shadow predictions: the model's roll over a run, and the dispatcher logging the model's and the
-default's predictions next to each outcome, deciding nothing."""
+"""The outcome log: the model's roll over a run, and the dispatcher logging the model's and the
+default's predictions next to each outcome whenever valid weights exist."""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ from unittest import mock
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
-from dasteam.queue.eventlog import QueueShadowLog
+from dasteam.queue.eventlog import QueueOutcomeLog
 from dasteam.queue.calibration import CAL_LEVEL, CAL_MIN_RUNS, CAL_OUTPUTS, CAL_WINDOW_S, Calibrator, calibrated
-from dasteam.queue.shadow import ShadowScore, accuracy_lines
+from dasteam.queue.outcomes import OutcomeScore, accuracy_lines
 from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
@@ -34,9 +34,11 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery, default_estimate, weights_path
+from dasteam.queue.estimator import Estimator
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
+from dasteam.queue.workload_model import shard_tokens
 from dasteam.store.db import LocalStore
 from cluster import COORDINATOR, Cluster
 from test_git_source import commit_workspace
@@ -132,8 +134,8 @@ class TestCalibrator(unittest.TestCase):
                          (1.0, 0.5, 0.5, 0.5))  # memory (index 1) is not calibrated
 
 
-class TestShadowLog(unittest.TestCase):
-    def run_two(self, td: str, *, shadow: bool, weights: bool, shards: list[dict] | None = None,
+class TestOutcomeLog(unittest.TestCase):
+    def run_two(self, td: str, *, weights: bool, shards: list[dict] | None = None,
                 version: int | None = None, predictor: str = "default") -> tuple[Path, list[dict], dict, str]:
         """Real ticks of a dispatcher and the coordinator's build server until the job is done; the
         dispatcher stays as `self.disp`."""
@@ -141,7 +143,7 @@ class TestShadowLog(unittest.TestCase):
         ws.mkdir()
         git_root = Path(td) / "git"
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow,
+        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0,
                            predictor=predictor, git_root=str(git_root))
         cfg.queues["testq"] = qcfg
         if weights:
@@ -159,21 +161,21 @@ class TestShadowLog(unittest.TestCase):
         size_inputs(m)  # as `queue submit` does
         snap = commit_workspace(ws, git_root, m)
         store = LocalStore(cfg)
-        store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
+        store.submit_job(job_id="job-outcomes", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="run", manifest=m)
-        source.promote(git_root, snap, "job-shadow")
+        source.promote(git_root, snap, "job-outcomes")
         err = io.StringIO()
         with contextlib.redirect_stderr(err), Cluster(store, cfg, Path(td), queue_name="testq") as c:
             self.disp = c.disp
-            c.run("job-shadow")
-        path = cfg.logs_dir / "queue-testq-shadow.jsonl"
+            c.run("job-outcomes")
+        path = cfg.logs_dir / "queue-testq-outcomes.jsonl"
         lines = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         return cfg.home, lines, m, err.getvalue()
 
     def test_each_outcome_is_logged_next_to_both_predictions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            home, lines, m, err = self.run_two(td, shadow=True, weights=True)
-            self.assertIn("queue testq: shadow predictions logged", err)
+            home, lines, m, err = self.run_two(td, weights=True)
+            self.assertIn("queue testq: model predictions logged", err)
             self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
             w = ModelWeights(weights_path(home, "testq"))
             try:
@@ -182,7 +184,7 @@ class TestShadowLog(unittest.TestCase):
                 starts = self.start_defaults(cfg.logs_dir)
                 for x in lines:
                     self.assertEqual((x["job"], x["attempt"], x["machine"], x["state"], x["steps"]),
-                                     ("job-shadow", 1, COORDINATOR, "done", 11))
+                                     ("job-outcomes", 1, COORDINATOR, "done", 11))
                     self.assertEqual(len(x["actual"]), 4)
                     self.assertGreater(x["actual"][3], 1.0)  # wall seconds
                     toks = normalize_cmd_tokens(specs[x["shard"]]["cmd"])
@@ -222,7 +224,7 @@ class TestShadowLog(unittest.TestCase):
         shards = [{"id": "a", **spec, "after": []}, {"id": "b", **spec, "after": []}, {"id": "c", **spec, "after": ["a"]},
                   {"id": "d", **spec, "after": ["c"]}]
         with tempfile.TemporaryDirectory() as td:
-            home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
+            home, lines, m, err = self.run_two(td, weights=True, shards=shards)
             self.assertEqual(sorted(x["shard"] for x in lines), ["a", "b", "c", "d"])
             cfg = load_config(home=home, allow_unsafe_fs=True)
             starts = self.start_defaults(cfg.logs_dir)
@@ -251,12 +253,12 @@ class TestShadowLog(unittest.TestCase):
 
     def test_weights_of_the_previous_format_log_nothing_and_fail_no_tick(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _, lines, _, err = self.run_two(td, shadow=True, weights=True, version=4)  # no input size as input
+            _, lines, _, err = self.run_two(td, weights=True, version=4)  # no input size as input
             self.assertEqual(lines, [])
-            self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 4)"), 1)
-            self.assertNotIn("shadow prediction failed", err)
+            self.assertEqual(err.count("model predictions not logged (weights invalid: format version 4 is retired (version 6: one vocabulary for every shard))"), 1)
+            self.assertNotIn("prediction for the outcome log failed", err)
 
-    def test_the_shadow_rolls_with_the_input_size_taken_at_submit(self) -> None:
+    def test_the_logged_roll_takes_the_input_size_taken_at_submit(self) -> None:
         # real ticks: a shard naming inputs is rolled with their size from its spec (files,
         # bytes), a shard naming none with the missing-size indicator
         with tempfile.TemporaryDirectory() as td:
@@ -268,7 +270,7 @@ class TestShadowLog(unittest.TestCase):
                        "cores": 1, "expected_s": 2.0, "inputs": [str(data / "a.bin"), str(data / "b.bin")], "after": []},
                       {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.1)"],
                        "cores": 1, "expected_s": 2.0, "after": []}]
-            home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
+            home, lines, m, err = self.run_two(td, weights=True, shards=shards)
             self.assertNotIn("failed", err)
             specs = {s["id"]: s for s in m["shards"]}
             self.assertEqual(specs["s0"]["inputs_size"], {"files": 2, "bytes": (3 << 20) + 1000, "unknown": 0})
@@ -279,9 +281,9 @@ class TestShadowLog(unittest.TestCase):
             try:
                 for x in lines:
                     spec = specs[x["shard"]]
-                    toks = normalize_cmd_tokens(spec["cmd"])
+                    toks = shard_tokens(spec, normalize_cmd_tokens(spec["cmd"]))
                     d_in = default_estimate(History([]), spec)
-                    nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
+                    nbs = [shard_tokens(specs[o], normalize_cmd_tokens(specs[o]["cmd"])) for o in specs if o != x["shard"]]
 
                     def rolls(size: tuple[int, int] | None) -> list[list[float]]:
                         return [[round(v, 4) for v in w.roll(toks, None, n, machine, d_in, size)] for n in ([], nbs)]
@@ -295,13 +297,13 @@ class TestShadowLog(unittest.TestCase):
                 w.close()
 
     def test_the_dispatcher_calibrates_on_the_window_it_reads_from_the_log(self) -> None:
-        # real ticks: a shadow log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw
+        # real ticks: an outcome log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw
         # high estimates (1) missed every outcome (2 G, 3 cores, 4 s); the dispatcher's lines carry
         # the raw roll and the model calibrated by the margin of that window; a line older than the
         # window and a cancelled run do not count
         with tempfile.TemporaryDirectory() as td:
             logs = Path(td) / "home" / "logs"
-            log = QueueShadowLog(logs, "testq")
+            log = QueueOutcomeLog(logs, "testq")
             now = time.time()
             log.line(now - CAL_WINDOW_S - 60.0, job="old", shard="o", attempt=1, machine="m", state="done", steps=1,
                      actual=[0.1, 500.0, 500.0, 500.0], model=_p(1.0), default=_p(1.0))
@@ -310,8 +312,8 @@ class TestShadowLog(unittest.TestCase):
             for i in range(CAL_MIN_RUNS + 10):
                 log.line(now - 300.0 + i, job="w", shard=f"w{i}", attempt=1, machine="m", state="done", steps=1,
                          actual=[0.1, 2.0, 3.0, 4.0], model=_p(9.0), raw=_p(1.0), default=_p(1.0))
-            _, lines, _, err = self.run_two(td, shadow=True, weights=True)
-            lines = [x for x in lines if x["job"] == "job-shadow"]
+            _, lines, _, err = self.run_two(td, weights=True)
+            lines = [x for x in lines if x["job"] == "job-outcomes"]
             self.assertNotIn("failed", err)
             self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
             margin = [math.log1p(v) - math.log1p(1.0) for v in (2.0, 3.0, 4.0)]
@@ -324,27 +326,27 @@ class TestShadowLog(unittest.TestCase):
 
     @staticmethod
     def calibration_window(td: str, now: float) -> list[float]:
-        """A shadow log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw high
+        """An outcome log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw high
         estimates (1) missed every outcome (2 G, 3 cores, 4 s): the margins of that window."""
-        log = QueueShadowLog(Path(td) / "home" / "logs", "testq")
+        log = QueueOutcomeLog(Path(td) / "home" / "logs", "testq")
         for i in range(CAL_MIN_RUNS + 10):
             log.line(now - 300.0 + i, job="w", shard=f"w{i}", attempt=1, machine="m", state="done", steps=1,
                      actual=[0.1, 2.0, 3.0, 4.0], model=_p(9.0), raw=_p(1.0), default=_p(1.0))
         return [math.log1p(v) - math.log1p(1.0) for v in (2.0, 3.0, 4.0)]
 
-    def test_the_model_predictor_applies_the_shadows_margins(self) -> None:
-        # real ticks with predictor = model and the shadow on: the dispatcher's predictor is the
+    def test_the_model_predictor_applies_the_logs_margins(self) -> None:
+        # real ticks with predictor = model: the dispatcher's predictor is the
         # model, and its high estimates are the raw forward pass moved by the margins of the one
-        # calibrator the shadow applies and adds to: for each run, at its start, the margin of its
-        # shadow line; after the runs, the window's (whose two new runs do not move the quantile)
+        # calibrator the outcome log applies and adds to: for each run, at its start, the margin of its
+        # outcome line; after the runs, the window's (whose two new runs do not move the quantile)
         with tempfile.TemporaryDirectory() as td:
             margin = self.calibration_window(td, time.time())
-            home, lines, m, err = self.run_two(td, shadow=True, weights=True, predictor="model")
-            lines = [x for x in lines if x["job"] == "job-shadow"]
+            home, lines, m, err = self.run_two(td, weights=True, predictor="model")
+            lines = [x for x in lines if x["job"] == "job-outcomes"]
             self.assertNotIn("failed", err)
             self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
             switch = self.disp.estimator.switch
-            self.assertIs(self.disp.estimator.shadow.calibrator, switch.calibrator)
+            self.assertIs(self.disp.estimator.outcomes.calibrator, switch.calibrator)
             self.assertEqual(len(switch.calibrator), CAL_MIN_RUNS + 10 + 2)
             cfg = load_config(home=home, allow_unsafe_fs=True)
             evs = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
@@ -365,13 +367,13 @@ class TestShadowLog(unittest.TestCase):
                     got, raw = needs(specs[x["shard"]], start_t[x["shard"]])
                     self.assertEqual(got[0::2], raw[0::2])  # the typical estimates are not calibrated
                     self.assertEqual(got[1], raw[1])  # nor the memory's high one
-                    for _, hi, _ in CAL_OUTPUTS:  # the margin of the shadow line of the same run
+                    for _, hi, _ in CAL_OUTPUTS:  # the margin of the outcome line of the same run
                         self.assertAlmostEqual(math.log1p(got[hi]) - math.log1p(raw[hi]),
                                                math.log1p(x["model"][hi]) - math.log1p(x["raw"][hi]), delta=1e-3)
                 got, raw = needs(specs["s0"], time.time())
                 for (_, hi, _), mg in zip(CAL_OUTPUTS, margin):
                     self.assertAlmostEqual(got[hi], max(raw[hi - 1], math.expm1(math.log1p(raw[hi]) + mg)), places=9)
-                # a restarted dispatcher reads the window back from the shadow log at its first use
+                # a restarted dispatcher reads the window back from the outcome log at its first use
                 cfg.queues["testq"] = self.disp.qcfg
                 again = Dispatcher(LocalStore(cfg), cfg, queue_name="testq")
                 pred = again.estimator.switch.predictor(History([]), time.time())
@@ -382,13 +384,14 @@ class TestShadowLog(unittest.TestCase):
                 w.close()
 
     def test_the_model_predictor_without_calibration_data_is_the_raw_model(self) -> None:
-        # real ticks with predictor = model, the shadow off: no run is scored, no margins, no failure
+        # real ticks with predictor = model: the two runs are logged and scored, too few for margins
         with tempfile.TemporaryDirectory() as td:
-            home, lines, m, err = self.run_two(td, shadow=False, weights=True, predictor="model")
-            self.assertEqual(lines, [])
+            home, lines, m, err = self.run_two(td, weights=True, predictor="model")
+            self.assertEqual(len(lines), 2)
             self.assertNotIn("failed", err)
             switch = self.disp.estimator.switch
-            self.assertEqual(len(switch.calibrator), 0)
+            self.assertEqual(len(switch.calibrator), 2)
+            self.assertLess(2, CAL_MIN_RUNS)
             pred = switch.predictor(History([]), time.time())
             self.assertIsInstance(pred, ModelPredictor)
             spec = m["shards"][0]
@@ -401,51 +404,68 @@ class TestShadowLog(unittest.TestCase):
             finally:
                 w.close()
 
-    def test_nothing_is_logged_without_weights_or_with_the_switch_off(self) -> None:
+    def test_nothing_is_logged_without_weights(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _, lines, _, err = self.run_two(td, shadow=True, weights=False)
+            _, lines, _, err = self.run_two(td, weights=False)
             self.assertEqual(lines, [])
-            self.assertEqual(err.count("shadow predictions not logged (weights absent"), 1)
+            self.assertEqual(err.count("model predictions not logged (weights absent"), 1)
+
+    def test_the_calibrator_reads_the_outcome_log(self) -> None:
+        # the dispatcher's calibrator reads its window from `<logs>/queue-<q>-outcomes.jsonl`, and
+        # an old shadow log beside it is not read
         with tempfile.TemporaryDirectory() as td:
-            _, lines, _, err = self.run_two(td, shadow=False, weights=True)
-            self.assertEqual(lines, [])
-            self.assertNotIn("shadow", err)
+            now = time.time()
+            self.calibration_window(td, now)
+            logs = Path(td) / "home" / "logs"
+            self.assertTrue((logs / "queue-testq-outcomes.jsonl").exists())
+            (logs / "queue-testq-shadow.jsonl").write_text(
+                (logs / "queue-testq-outcomes.jsonl").read_text() * 2)  # more runs: would be counted
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq")
+            cfg.queues["testq"] = qcfg
+            estimator = Estimator(cfg, qcfg, "testq")
+            try:
+                self.assertEqual(len(estimator.switch.calibrator.margins(now)), 3)
+                self.assertEqual(len(estimator.switch.calibrator), CAL_MIN_RUNS + 10)
+                self.assertIs(estimator.outcomes.calibrator, estimator.switch.calibrator)
+            finally:
+                estimator.close()
 
 
 NOW = 2_000_000.0
 
 
-def shadow_line(log: QueueShadowLog, t: float, machine: str, actual: list[float], model: list[float],
+def outcome_line(log: QueueOutcomeLog, t: float, machine: str, actual: list[float], model: list[float],
                 default: list[float], state: str = "done") -> None:
     log.line(t, job="j", shard="s", attempt=1, machine=machine, state=state, steps=5, actual=actual, model=model,
              default=default)
 
 
 class TestAccuracy(unittest.TestCase):
-    """The model's accuracy from a synthetic shadow log: actual [mem mean, peak, cpu, wall];
+    """The model's accuracy from a synthetic outcome log: actual [mem mean, peak, cpu, wall];
     predictions [mem, mem hi, cpu, cpu hi, rem, rem hi, peak, peak hi]."""
 
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.home = Path(self._td.name)
         self.logs = self.home / "logs"
-        self.log = QueueShadowLog(self.logs, "qm")
+        self.log = QueueOutcomeLog(self.logs, "qm")
         m = [2.0, 4.0, 1.0, 2.0, 100.0, 200.0, 4.0, 5.0]
         d = [1.0, 3.0, 2.0, 2.0, 50.0, 50.0, 3.0, 3.0]
         # last hour, allegro: errors of the model's peak 0.5, 1, 2 -> median 1; the default's 0.5, 2, 3 -> 2
-        shadow_line(self.log, NOW - 60, "allegro", [2.0, 3.5, 1.0, 100.0], m, d)
-        shadow_line(self.log, NOW - 120, "allegro", [1.0, 5.0, 1.5, 150.0], m, d)
-        shadow_line(self.log, NOW - 180, "allegro", [5.0, 6.0, 3.0, 250.0], m, d)
-        shadow_line(self.log, NOW - 200, "allegro", [9.0, 9.0, 9.0, 9.0], m, d, state="cancelled")  # not scored
-        shadow_line(self.log, NOW - 210, "allegro", [9.0, 9.0, 9.0, 9.0], m[:6], d[:6])  # before the peak: not scored
-        shadow_line(self.log, NOW - 7200, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # the day only
-        shadow_line(self.log, NOW - 2 * 86400, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # older than a day
+        outcome_line(self.log, NOW - 60, "allegro", [2.0, 3.5, 1.0, 100.0], m, d)
+        outcome_line(self.log, NOW - 120, "allegro", [1.0, 5.0, 1.5, 150.0], m, d)
+        outcome_line(self.log, NOW - 180, "allegro", [5.0, 6.0, 3.0, 250.0], m, d)
+        outcome_line(self.log, NOW - 200, "allegro", [9.0, 9.0, 9.0, 9.0], m, d, state="cancelled")  # not scored
+        outcome_line(self.log, NOW - 210, "allegro", [9.0, 9.0, 9.0, 9.0], m[:6], d[:6])  # before the peak: not scored
+        outcome_line(self.log, NOW - 7200, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # the day only
+        outcome_line(self.log, NOW - 2 * 86400, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # older than a day
 
     def tearDown(self) -> None:
         self._td.cleanup()
 
     def test_errors_and_coverage_per_window_and_machine(self) -> None:
-        acc = ShadowScore(self.log.path).summary(NOW)
+        acc = OutcomeScore(self.log.path).summary(NOW)
         self.assertEqual(list(acc["hour"]), ["all", "allegro"])
         self.assertEqual(list(acc["day"]), ["all", "allegro", "moderato"])
         hour = acc["hour"]["all"]
@@ -465,22 +485,22 @@ class TestAccuracy(unittest.TestCase):
         self.assertTrue(lines[2].startswith("moderato: day 1 runs: peak 2.00|1.00G"))
 
     def test_reads_only_what_was_appended_through_a_rotation(self) -> None:
-        score = ShadowScore(self.log.path)
+        score = OutcomeScore(self.log.path)
         self.assertEqual(score.summary(NOW)["hour"]["all"]["n"], 3)
         m = [1.0] * 8
-        shadow_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        outcome_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
         self.assertEqual(score.summary(NOW + 1)["hour"]["all"]["n"], 3)  # recomputed at most once a minute
         self.assertEqual(score.summary(NOW + 1, max_age_s=0)["hour"]["all"]["n"], 4)
-        shadow_line(self.log, NOW - 5, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        outcome_line(self.log, NOW - 5, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
         os.replace(self.log.path, self.log.path.with_name(self.log.path.name + ".1"))  # as a rotation does
-        shadow_line(self.log, NOW - 1, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        outcome_line(self.log, NOW - 1, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
         self.assertEqual(score.summary(NOW + 2, max_age_s=0)["hour"]["all"]["n"], 6)
-        self.assertEqual(ShadowScore(self.log.path).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
+        self.assertEqual(OutcomeScore(self.log.path).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
         later = score.summary(NOW + 3661)  # the windows move on without new lines
         self.assertEqual((later["hour"], later["day"]["all"]["n"]), ({}, 7))
 
     def test_hourly_coverage_and_the_time_the_weights_went_live(self) -> None:
-        score = ShadowScore(self.log.path)
+        score = OutcomeScore(self.log.path)
         score.summary(NOW, born=NOW - 7300)
         hours = score.hourly()
         self.assertEqual(len(hours), 24)
@@ -498,7 +518,7 @@ class TestAccuracy(unittest.TestCase):
         self.assertIsNone(score.live_since())
 
     def test_shown_by_queue_predictor_the_dashboard_and_top(self) -> None:
-        (self.home / "config.toml").write_text('timezone = "UTC"\n[queues.qm]\npredictor_shadow = true\n')
+        (self.home / "config.toml").write_text('timezone = "UTC"\n[queues.qm]\n')
         st = TrainStatus(exclude={"moderato": NOW - 86400.0})
         st.learned("allegro", NOW - 3 * 3600, 0.5, NOW - 3600)
         st.learned("moderato", NOW - 2 * 3600, 0.25, NOW - 60)
@@ -510,8 +530,8 @@ class TestAccuracy(unittest.TestCase):
             self.assertEqual(queue_cli.run_cli(["--home", str(self.home), "--queue", "qm", "predictor", "--details"]), 0)
         text = out.getvalue().splitlines()
         self.assertEqual(text[0], "queue qm: predictor default")
-        self.assertTrue(text[1].startswith("  Model: SHADOWING. The model predicts every job; the default estimator "
-                                           "still decides. Live since "), text[1])
+        self.assertTrue(text[1].startswith("  Model: OFF. The model is off; the default estimator decides."),
+                        text[1])  # no valid weights here: nothing new is logged; the log's runs are scored
         self.assertIn("  Last hour, 3 runs scored.", text[2])
         self.assertTrue(text[6].strip().startswith("Peak memory     1.00 GiB     2.00 GiB     67% too low         0% too low"),
                         text[6])
@@ -524,7 +544,7 @@ class TestAccuracy(unittest.TestCase):
         store = LocalStore(cfg)
         try:
             store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "default", "setting": "default",
-                                                                          "per_machine": False, "shadow": True,
+                                                                          "per_machine": False,
                                                                           "steps": 1467, "written_at": NOW - 180}})
             with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
                 snap = collect(store, cfg, HostSampler(), queue_name="qm")
@@ -551,8 +571,9 @@ class TestRemovedModelSettings(unittest.TestCase):
     """The model work's removed switches stay accepted: each is ignored, and the dispatcher names it at its start."""
 
     NOTES = {"exclude_noop_build_memory": "never enters the memory history",
-             "workload_model_collect": "workload_identity and",
-             "workload_reservation_shadow": "ran only with workload_identity off"}
+             "workload_model_collect": "whose memory history is keyed by workload",
+             "workload_reservation_shadow": "ran only with workload_identity off",
+             "predictor_shadow": "always logged beside each outcome"}
 
     def config(self, td: str, key: str, value: str) -> QueueConfig:
         home = Path(td) / "home"

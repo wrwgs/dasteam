@@ -11,9 +11,9 @@ import torch
 from torch import nn
 
 from ..queue.model_weights import (
-    Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, key_profile, size_scalars, write_weights,
+    Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
 )
-from ..queue.workload_model import VERSION as WORKLOAD_MODEL_VERSION, token_terms
+from ..queue.workload_model import VOCABULARY, token_terms
 from ..queue.runrecord import RunRecord
 
 # The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
@@ -96,21 +96,14 @@ class ShardModel(nn.Module):
     def token_sum(self, tokens: Sequence[str]) -> torch.Tensor:
         if not tokens:
             return torch.zeros(self.dims.embed)
-        if self.dims.workload_v2:
-            return self.token_sums([tokens])[0]
-        idx = torch.tensor([bucket(t, self.dims.buckets) for t in tokens])
-        return self.tokens[idx].sum(0)
+        return self.token_sums([tokens])[0]
 
     def token_sums(self, lists: Sequence[Sequence[str]]) -> torch.Tensor:
-        """`token_sum` of each token list, `[len(lists), embed]`, in one gather (an empty list: zero)."""
-        weights = None
-        if self.dims.workload_v2:
-            terms = [(bucket(token, self.dims.buckets), weight)
-                     for toks in lists for token, weight in token_terms(toks)]
-            idx = [index for index, _ in terms]
-            weights = torch.tensor([weight for _, weight in terms], dtype=self.tokens.dtype)
-        else:
-            idx = [bucket(t, self.dims.buckets) for toks in lists for t in toks]
+        """`token_sum` of each token list, `[len(lists), embed]`, in one gather (an empty list:
+        zero), each token weighted as `token_terms` gives it."""
+        terms = [(bucket(token, self.dims.buckets), weight) for toks in lists for token, weight in token_terms(toks)]
+        idx = [index for index, _ in terms]
+        weights = torch.tensor([weight for _, weight in terms], dtype=self.tokens.dtype)
         offsets, at = [], 0
         for toks in lists:
             offsets.append(at)
@@ -147,15 +140,14 @@ class ShardModel(nn.Module):
 
     def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
         """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
-        running beside it (its neighbours started at or before it) as neighbours: what the shadow
+        running beside it (its neighbours started at or before it) as neighbours: what the outcome log
         asks of a shard it starts, and the first row of `run_loss`."""
         if not recs:
             return torch.zeros(0, self.dims.outputs)
         shard = self.token_sums([r.tokens for r in recs])
         for i, rec in enumerate(recs):
-            profile = key_profile(rec.key_exact, workload_v2=self.dims.workload_v2)
-            if profile:
-                shard[i] = shard[i] + self.profiles[bucket(profile, self.dims.profiles)]
+            if rec.profile:
+                shard[i] = shard[i] + self.profiles[bucket(rec.profile, self.dims.profiles)]
         lists = [[nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0] for rec in recs]
         counts = torch.tensor([float(len(x)) for x in lists])
         neigh = torch.zeros(len(recs), self.dims.embed)
@@ -187,9 +179,8 @@ class ShardModel(nn.Module):
             return None
         t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
         shard = self.token_sum(rec.tokens)
-        profile = key_profile(rec.key_exact, workload_v2=self.dims.workload_v2)
-        if profile:
-            shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
+        if rec.profile:
+            shard = shard + self.profiles[bucket(rec.profile, self.dims.profiles)]
         shard = shard.expand(n, -1)
         if rec.neighbours:
             nvecs = self.token_sums([nb.tokens for nb in rec.neighbours])
@@ -258,7 +249,7 @@ class Trainer:
 
     def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
                  exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
-                 max_grad_norm: float = 1.0, seed: int = 0, workload_v2: bool = False) -> None:
+                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
         torch.manual_seed(seed)
         self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
@@ -275,10 +266,7 @@ class Trainer:
                 trained = "per machine" if resumed[0].per_machine else "machine-generic"
                 resumed = dims = None
                 self.resume_note = f"weights trained {trained}: starting afresh"
-            if resumed is not None and resumed[0].workload_v2 != workload_v2:
-                resumed = dims = None
-                self.resume_note = "weights use another feature schema: starting afresh"
-        self.model = ShardModel(dims or Dims(per_machine=per_machine, workload_v2=workload_v2))
+        self.model = ShardModel(dims or Dims(per_machine=per_machine))
         if resumed is not None:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]
@@ -286,18 +274,12 @@ class Trainer:
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         self.max_grad_norm = max_grad_norm
 
-    def compatible_context(self, rec: RunRecord) -> bool:
-        """The record belongs to the model's training schema."""
-        if self.model.dims.workload_v2:
-            return (rec.workload_context == WORKLOAD_MODEL_VERSION
-                    and all(nb.offset_s == 0 for nb in rec.neighbours))
-        return rec.workload_context is None
-
     def trains_on(self, rec: RunRecord) -> bool:
         """Whether a run is learned from: a finished one (not cancelled), not excluded, with the
-        default's estimate at its start (an input of the model)."""
+        default's estimate at its start (an input of the model), in the model's vocabulary (a
+        record stored before it is not, `RunRecord.vocabulary`)."""
         return (rec.status in TRAINED_STATUSES and not self.excluded(rec) and rec.default is not None
-                and self.compatible_context(rec))
+                and rec.vocabulary == VOCABULARY)
 
     def excluded(self, rec: RunRecord) -> bool:
         """Whether `exclude` names the run: its machine's, started before the machine's bound."""

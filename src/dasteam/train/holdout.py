@@ -10,8 +10,8 @@ half-life measured from the newest of them), and then follows the rest of the hi
 `queue train-serve` does: a poll every `interval_s` of history, the runs finished by then
 written to a run-data file in a temporary directory (the store the replay draws from, holding
 the runs of the history already finished) and learned from with the given replay. Each scored
-run is scored at its start as the shadow log scores a shard the dispatcher starts
-(`shadow.ShadowRecorder`): the model by `ModelWeights.roll` on the weights written at the last
+run is scored at its start as the outcome log scores a shard the dispatcher starts
+(`outcomes.OutcomeRecorder`): the model by `ModelWeights.roll` on the weights written at the last
 poll before it, with the runs then running on its machine as its neighbours, calibrated by
 `calibration.Calibrator` on the scored runs that ended before its start (`raw`: uncalibrated),
 and the default by the estimate its `start` event recorded (`RunRecord.default`: what the history of the runs
@@ -47,7 +47,7 @@ from typing import Any, Callable, Sequence
 from ..config import QueueConfig
 from ..queue.calibration import Calibrator
 from ..queue.eventlog import QueueTrainLog
-from ..queue.model_weights import Dims, ModelWeights, key_profile
+from ..queue.model_weights import Dims, ModelWeights
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.runstore import RunStoreWriter
@@ -61,7 +61,7 @@ INTERVAL_S = 10.0
 # Runs of a new command learned from before a scored run's start, as table rows.
 SEEN_BINS: tuple[tuple[int, int | None, str], ...] = ((0, 0, "0"), (1, 1, "1"), (2, 4, "2-4"), (5, 16, "5-16"),
                                                       (17, None, "17+"))
-# A prediction P, as the shadow log's: memory, memory high, CPU, CPU high, remaining s, remaining
+# A prediction P, as the outcome log's: memory, memory high, CPU, CPU high, remaining s, remaining
 # high s, peak, peak high. The metrics scored: (name, index of the typical value in P, unit).
 METRICS: tuple[tuple[str, int, str], ...] = (("peak", 6, "G"), ("cpu", 2, "c"), ("rem", 4, "s"))
 PREDICTORS = ("model", "raw", "default")  # raw: the model before calibration
@@ -114,12 +114,12 @@ def default_prediction(rec: RunRecord) -> tuple[float, ...] | None:
 
 
 def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]:
-    """The model's P at the run's start as the shadow log has it (`ModelWeights.roll`), with the
+    """The model's P at the run's start as the outcome log has it (`ModelWeights.roll`), with the
     runs running beside it then (started at or before it) as its neighbours, the default's
     estimate its start event recorded (the runs train-init uses all have one) and its input size."""
     nbs = [nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0]
     assert rec.default is not None
-    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine, rec.default, rec.input_size)
+    return weights.roll(rec.tokens, rec.profile, nbs, rec.machine, rec.default, rec.input_size)
 
 
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,

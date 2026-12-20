@@ -90,7 +90,7 @@ from typing import Any
 ROTATE_BYTES = 64 * 1024 * 1024
 SERIES_ROTATE_BYTES = 256 * 1024 * 1024
 TRAIN_ROTATE_BYTES = 4 * 1024 * 1024
-SHADOW_ROTATE_BYTES = 32 * 1024 * 1024
+OUTCOME_ROTATE_BYTES = 32 * 1024 * 1024
 
 
 class LogArchive:
@@ -261,20 +261,20 @@ class QueueTrainLog(_JsonlLog):
         return self._append({"t": round(t, 3), **fields})
 
 
-class QueueShadowLog(_JsonlLog):
-    """The shadow log `<logs>/queue-<name>-shadow.jsonl` (`shadow.py`): per shard run that ended,
+class QueueOutcomeLog(_JsonlLog):
+    """The outcome log `<logs>/queue-<name>-outcomes.jsonl` (`outcomes.py`): per shard run that ended,
     the model's and the default predictor's predictions made at its start next to its outcome.
-    Rotated at SHADOW_ROTATE_BYTES, one previous file kept, no archive."""
+    Rotated at OUTCOME_ROTATE_BYTES, one previous file kept, no archive."""
 
     def __init__(self, logs_dir: Path, queue_name: str) -> None:
-        super().__init__(shadow_log_path(logs_dir, queue_name))
+        super().__init__(outcome_log_path(logs_dir, queue_name))
 
     def _rotate_bytes(self) -> int:
-        return SHADOW_ROTATE_BYTES
+        return OUTCOME_ROTATE_BYTES
 
     def line(self, t: float, **fields: Any) -> dict[str, Any]:
         return self._append({"t": round(t, 3), **fields})
 
 
-def shadow_log_path(logs_dir: Path, queue_name: str) -> Path:
-    return logs_dir / f"queue-{queue_name}-shadow.jsonl"
+def outcome_log_path(logs_dir: Path, queue_name: str) -> Path:
+    return logs_dir / f"queue-{queue_name}-outcomes.jsonl"

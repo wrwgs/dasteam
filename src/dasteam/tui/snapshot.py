@@ -15,10 +15,10 @@ from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..queue import blocked
-from ..queue.eventlog import shadow_log_path
+from ..queue.eventlog import outcome_log_path
 from ..queue.scheduler import PRIO_RANK, effective_prio
 from ..queue.model_status import panel
-from ..queue.shadow import ShadowScore
+from ..queue.outcomes import OutcomeScore
 from ..queue.train_status import StatusReader, status_path
 from ..queue.worker import WORKER_STALE_S
 from ..store.client import RemoteStore
@@ -87,22 +87,22 @@ def _add_delivered(acc: dict[str, Any] | None, last_tick: dict[str, Any], now: f
             "rated_s": acc["rated_s"] + rated, "unrated_s": acc["unrated_s"] + unrated}
 
 
-# The shadow log's scores and the trainer's status of each queue, kept between snapshots of a
+# The outcome log's scores and the trainer's status of each queue, kept between snapshots of a
 # long-running view (the dashboard, `dasteam top`) so a refresh reads only what was appended to
-# the log (see `ShadowScore`) and the status file only when it changed (`StatusReader`).
-_SCORES: dict[str, ShadowScore] = {}
+# the log (see `OutcomeScore`) and the status file only when it changed (`StatusReader`).
+_SCORES: dict[str, OutcomeScore] = {}
 _STATUS: dict[str, StatusReader] = {}
 
 
 def model_status(config: DasteamConfig, queue_name: str, model: dict[str, Any], now: float) -> dict[str, Any]:
     """The predictor's info `model` (from the dispatcher's last tick) with the model's accuracy
-    from the queue's shadow log (`accuracy`: `shadow.summarize`, None while it has scored nothing
-    in the last day; `hourly`: `shadow.hourly`), the trainer's status file (`training`, None
+    from the queue's outcome log (`accuracy`: `outcomes.summarize`, None while it has scored nothing
+    in the last day; `hourly`: `outcomes.hourly`), the trainer's status file (`training`, None
     without one) and the panel in plain words (`panel`: `model_status.panel`)."""
-    path = shadow_log_path(config.logs_dir, queue_name)
+    path = outcome_log_path(config.logs_dir, queue_name)
     score = _SCORES.get(str(path))
     if score is None:
-        score = _SCORES[str(path)] = ShadowScore(path)
+        score = _SCORES[str(path)] = OutcomeScore(path)
     spath = status_path(config.home, queue_name)
     reader = _STATUS.get(str(spath))
     if reader is None:
