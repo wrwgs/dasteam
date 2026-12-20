@@ -313,7 +313,7 @@ class TestIdentifier(_Base):
         self.assertIn("verex: identified side is not exactly a landed commit", why)
 
 
-class TestReport(_Base):
+class _ReportBase(_Base):
     def setUp(self) -> None:
         super().setUp()
         self.store = LocalStore(self.cfg)
@@ -338,6 +338,17 @@ class TestReport(_Base):
         self.assertEqual(rc, 0, err)
         return {r["tree"]: r for r in json.loads(out)["trees"]}
 
+
+class TestReportLock(_ReportBase):
+    def test_one_walker_at_a_time(self) -> None:
+        _write(self.root / "Hector-x" / "n.txt")
+        with open(self.home / "scratch-snapshot.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.msg("scratch", "report", "--fresh")[0], 75)
+
+
+@unittest.skipUnless(sys.platform == "linux", "dasteam scratch report requires Linux /proc to see host processes")
+class TestLinuxScratchReport(_ReportBase):
     def test_dasteam_scratch_is_the_command_and_msg_scratch_its_alias(self) -> None:
         _write(self.root / "Hector-notes" / "n.txt")
         rc, out, err = self.msg("scratch", "report", "--json", "--fresh")
@@ -369,12 +380,6 @@ class TestReport(_Base):
         self.assertEqual(rc, 0)
         self.assertIn("unknown 2 trees", out)
         self.assertIn("CAP_SYS_ADMIN", out)
-
-    def test_one_walker_at_a_time(self) -> None:
-        _write(self.root / "Hector-x" / "n.txt")
-        with open(self.home / "scratch-snapshot.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(self.msg("scratch", "report", "--fresh")[0], 75)
 
     def test_in_use_by_a_job_or_a_process(self) -> None:
         _write(self.root / "Hector-gate" / "lakefile.toml", 0)

@@ -304,10 +304,15 @@ class TestCtrl(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(metrics, "psutil", None), mock.patch.object(sys, "platform", "darwin"), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertFalse(metrics.cpu_seconds_readable())
             rc = queue_cli(["--home", str(self.home), "--queue", "q", "worker", "--once"])
         self.assertEqual(rc, 64)
         self.assertIn("queue worker: this host gives no process CPU time without psutil (macOS)", out.getvalue())
-        with mock.patch.object(metrics, "psutil", None):  # Linux reads it from /proc
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux reads process CPU time from /proc/self/stat")
+    def test_linux_reads_cpu_time_from_proc_without_psutil(self) -> None:
+        from dasteam.platform import metrics
+        with mock.patch.object(metrics, "psutil", None):
             self.assertTrue(metrics.cpu_seconds_readable())
 
     def test_worker_table_options_are_strict_and_do_not_start_a_worker(self) -> None:

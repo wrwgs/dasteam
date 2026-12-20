@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -26,7 +27,7 @@ def _write(path: Path, size: int = 8192) -> Path:
     return path
 
 
-class TestScratchClean(unittest.TestCase):
+class _ScratchCleanBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
@@ -95,6 +96,41 @@ class TestScratchClean(unittest.TestCase):
         rc, _out, err = self.msg("retire", "--as", "Andromache", "--keep-all", "done")
         self.assertEqual(rc, 0, err)
 
+
+class TestScratchCleanRefusal(_ScratchCleanBase):
+    def test_without_a_process_list_plan_apply_and_report_refuse(self) -> None:
+        """macOS has no /proc: what uses a tree cannot be seen, so nothing is planned or removed."""
+        lake = self.lake("Priam-build")
+        snap = scratch_report.refresh(self.cfg)
+        rows = scratch_report.rows(snap, self.cfg, self.store.agent_states(), {})
+        plan = scratch_clean.make_plan(self.cfg, rows, "Priam", tier=1, min_age_s=0)
+        self.assertEqual([i["tree"] for i in plan["items"]], ["Priam-build"])
+        path = self.base / "apply.json"
+        path.write_text(json.dumps(plan))
+        real_listdir = os.listdir
+
+        def no_proc(path: Any = ".") -> list[str]:  # as on macOS: there is no /proc to list
+            if str(path) == "/proc":
+                raise FileNotFoundError(2, "No such file or directory", "/proc")
+            return real_listdir(path)
+
+        refusal = "cannot list this host's processes in /proc (No such file or directory)"
+        cm = mock.patch("os.listdir", no_proc) if scratch_report.PROC.is_dir() else contextlib.nullcontext()
+        with cm:
+            for argv in (["scratch", "plan", "--tier", "1", "--as", "Priam", "--min-age", "0s",
+                          "--out", str(self.base / "p.json")],
+                         ["scratch", "apply", str(path), "--as", "Priam"],
+                         ["scratch", "report"]):
+                rc, _out, err = self.msg(*argv)
+                self.assertEqual(rc, 64, argv)
+                self.assertIn(refusal, err)
+                self.assertIn("scratch cleanup refuses where it cannot see what uses a tree", err)
+        self.assertTrue(lake.exists())
+        self.assertFalse((self.base / "p.json").exists())
+
+
+@unittest.skipUnless(sys.platform == "linux", "dasteam scratch plan/apply require Linux /proc to see host processes and open files")
+class TestLinuxScratchClean(_ScratchCleanBase):
     def test_plan_uses_rules_and_apply_twice_is_idempotent(self) -> None:
         lake = self.lake("Priam-build")
         tagged = _write(self.root / "Priam-build" / "cache" / "CACHEDIR.TAG", 0).parent
@@ -153,33 +189,6 @@ class TestScratchClean(unittest.TestCase):
         self.assertTrue(paths["symlink"].is_symlink())
         self.assertTrue(all(r["status"] == "skipped" for r in results))
         self.assertEqual(set(by_tree), set(reasons))
-
-    def test_without_a_process_list_plan_apply_and_report_refuse(self) -> None:
-        """macOS has no /proc: what uses a tree cannot be seen, so nothing is planned or removed."""
-        lake = self.lake("Priam-build")
-        plan = self.plan(owner="Priam")
-        self.assertEqual([i["tree"] for i in plan["items"]], ["Priam-build"])
-        path = self.base / "apply.json"
-        path.write_text(json.dumps(plan))
-        real_listdir = os.listdir
-
-        def no_proc(path: Any = ".") -> list[str]:  # as on macOS: there is no /proc to list
-            if str(path) == "/proc":
-                raise FileNotFoundError(2, "No such file or directory", "/proc")
-            return real_listdir(path)
-
-        refusal = "cannot list this host's processes in /proc (No such file or directory)"
-        with mock.patch("os.listdir", no_proc):
-            for argv in (["scratch", "plan", "--tier", "1", "--as", "Priam", "--min-age", "0s",
-                          "--out", str(self.base / "p.json")],
-                         ["scratch", "apply", str(path), "--as", "Priam"],
-                         ["scratch", "report"]):
-                rc, _out, err = self.msg(*argv)
-                self.assertEqual(rc, 64, argv)
-                self.assertIn(refusal, err)
-                self.assertIn("scratch cleanup refuses where it cannot see what uses a tree", err)
-        self.assertTrue(lake.exists())
-        self.assertFalse((self.base / "p.json").exists())
 
     def test_only_owner_or_configured_answerer_plans_and_other_teams_stay_listed(self) -> None:
         self.lake("Priam-own")
