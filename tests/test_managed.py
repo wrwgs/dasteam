@@ -3,6 +3,7 @@ lines, join enforcement, and the commands against a real tmux on a private socke
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -12,11 +13,13 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -32,7 +35,7 @@ from dasteam.config import load_config
 from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV,
                                   MANAGED_START_ENV, MEMBER_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
 from dasteam.managed import websocket
-from dasteam.managed.bridge import Bridge, make_server
+from dasteam.managed.bridge import FILE_MAX, Bridge, make_server, read_regular_file
 from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import Tmux, TmuxError
 from dasteam.msg.cli import run_cli as msg_cli
@@ -1172,6 +1175,135 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py", token=self.token)[0], 400)
         self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py")[0], 403)
 
+    def test_file_reader_checks_type_before_opening(self) -> None:
+        fifo = self.h.work / "pipe"
+        os.mkfifo(fifo)
+        parent = os.open(fifo.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch("dasteam.managed.bridge.os.open") as open_file:
+                for parent_fd in (None, parent):
+                    with self.subTest(guarded=parent_fd is not None), self.assertRaisesRegex(UsageError, "not a file"):
+                        read_regular_file(fifo, FILE_MAX, parent_fd=parent_fd)
+                open_file.assert_not_called()
+        finally:
+            os.close(parent)
+
+    def test_file_save_atomic_and_audited(self) -> None:
+        target = self.h.work / "notes.md"
+        target.write_bytes(b"before\n")
+        target.chmod(0o640)
+        alias = self.h.work / "alias.md"
+        alias.symlink_to(target)
+        route = "/file/hermes"
+        code, original = http_json(self.url, "GET", route + "?path=alias.md", token=self.token)
+        old_hash = hashlib.sha256(b"before\n").hexdigest()
+        self.assertEqual((code, original["version"]), (200, old_hash))
+        body = {"path": "alias.md", "text": "edited café\r\nlast line", "version": old_hash, "as": "Owner"}
+        edited = body["text"].encode()
+        self.assertEqual(http_json(self.url, "POST", route, body)[0], 403)
+        log = io.StringIO()
+        with target.open("rb") as old, redirect_stderr(log):
+            owner = os.fstat(old.fileno())
+            code, saved = http_json(self.url, "POST", route, body, token=self.token)
+            self.assertEqual(code, 200, saved)
+            self.assertEqual(old.read(), b"before\n")  # the open inode was replaced as a unit
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+        self.assertEqual((target.stat().st_uid, target.stat().st_gid), (owner.st_uid, owner.st_gid))
+        self.assertEqual((saved["text"], saved["version"]), (body["text"], hashlib.sha256(edited).hexdigest()))
+        line = log.getvalue().strip().removeprefix("dasteam managed serve: file save ")
+        audit = json.loads(line)
+        self.assertTrue(audit.pop("time"))
+        self.assertEqual(audit, {"team": "alpha", "member": "Hermes", "path": str(target.resolve()),
+                                 "bytes": len(edited), "as": "Owner"})
+        self.assertNotIn("last line", line)
+
+        target.write_bytes(b"agent changed it\n")
+        body["version"] = saved["version"]
+        code, res = http_json(self.url, "POST", route, body, token=self.token)
+        self.assertEqual(code, 409, res)
+        self.assertIn("changed since", res["error"])
+        self.assertEqual(target.read_bytes(), b"agent changed it\n")
+
+    def test_file_save_refusals(self) -> None:
+        work = self.h.work
+        outside = work.parent / "elsewhere.txt"
+        outside.write_bytes(b"leave me\n")
+        (work / "outside-link.txt").symlink_to(outside)
+        (work / "dir").mkdir()
+        (work / "bytes.txt").write_bytes(b"\xff")
+        (work / "large.txt").write_bytes(b"a" * (FILE_MAX + 1))
+        (work / "small.txt").write_bytes(b"leave me\n")
+        route = "/file/Hermes"
+        version = hashlib.sha256(b"leave me\n").hexdigest()
+        body = {"text": "replacement", "version": version, "as": "Owner"}
+        for path in (str(outside), "outside-link.txt", "bytes.txt", "large.txt"):
+            with self.subTest(preview=path):
+                code, preview = http_json(self.url, "GET", route + "?" + urllib.parse.urlencode({"path": path}),
+                                          token=self.token)
+                self.assertEqual(code, 200)
+                self.assertNotIn("version", preview)
+                self.assertTrue(preview["edit_error"])
+        for path, status, reason in ((str(outside), 400, "outside"), ("outside-link.txt", 400, "outside"),
+                                     ("dir", 400, "not a file"), ("missing.txt", 404, "No such file"),
+                                     ("bytes.txt", 400, "UTF-8"), ("large.txt", 400, "larger")):
+            with self.subTest(save=path):
+                code, res = http_json(self.url, "POST", route, {**body, "path": path}, token=self.token)
+                self.assertEqual(code, status, res)
+                self.assertIn(reason, res["error"])
+        for text in ("\ud800", "a\0b", "a" * (FILE_MAX + 1)):
+            with self.subTest(text_length=len(text)):
+                self.assertEqual(http_json(self.url, "POST", route, {**body, "path": "small.txt", "text": text},
+                                           token=self.token)[0], 400)
+        self.assertEqual(outside.read_bytes(), b"leave me\n")
+        self.assertEqual((work / "bytes.txt").read_bytes(), b"\xff")
+        self.assertEqual((work / "large.txt").stat().st_size, FILE_MAX + 1)
+        self.assertEqual((work / "small.txt").read_bytes(), b"leave me\n")
+        self.assertFalse((work / "missing.txt").exists())
+
+    def test_file_saves_compare_versions_across_member_paths(self) -> None:
+        work = self.h.work
+        self.h.store.add_managed_member(topic="alpha", name="Ares", cli="claude", role="developer", cwd=str(work))
+        path = work / "notes.md"
+        path.write_bytes(b"before\n")
+        (work / "alias.md").symlink_to(path)
+        version = hashlib.sha256(b"before\n").hexdigest()
+        ready = threading.Barrier(2, timeout=10)
+
+        def save(name: str, file: str) -> tuple[int, Any]:
+            ready.wait()
+            return http_json(self.url, "POST", f"/file/{name}",
+                             {"path": file, "text": name, "version": version, "as": "Owner"}, token=self.token)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, redirect_stderr(io.StringIO()):
+            hermes = pool.submit(save, "Hermes", "notes.md")
+            ares = pool.submit(save, "Ares", "alias.md")
+            results = sorted([hermes.result(), ares.result()], key=lambda result: result[0])
+        self.assertEqual([code for code, _ in results], [200, 409], results)
+        self.assertEqual(path.read_bytes(), results[0][1]["text"].encode())
+
+    def test_file_save_rechecks_after_writing_the_temporary_file(self) -> None:
+        path = self.h.work / "notes.md"
+        path.write_bytes(b"initial\n")
+        version = hashlib.sha256(b"initial\n").hexdigest()
+        editable_path = self.bridge._editable_path
+        checks = 0
+
+        def resolve(p: Path, cwd: Path) -> Path:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                path.write_bytes(b"agent edit during save\n")
+            return editable_path(p, cwd)
+
+        body = {"path": "notes.md", "text": "dashboard edit", "version": version, "as": "Owner"}
+        with mock.patch.object(self.bridge, "_editable_path", side_effect=resolve):
+            code, res = http_json(self.url, "POST", "/file/Hermes", body, token=self.token)
+        self.assertEqual(code, 409, res)
+        self.assertEqual(path.read_bytes(), b"agent edit during save\n")
+        self.assertEqual(list(self.h.work.glob(".dasteam-save-*")), [])
+
     def shell_ws(self, number: int) -> websocket.WebSocket:
         return websocket.connect(self.url, f"/shells/{number}?cols=100&rows=30", headers={"Authorization": f"Bearer {self.token}"})
 
@@ -1450,6 +1582,58 @@ class TestDashboardRelay(unittest.TestCase):
             self.addCleanup(lambda srv=srv, t=t: (srv.shutdown(), srv.server_close(), t.join(5)))
         self.url = f"http://127.0.0.1:{self.servers[1].server_address[1]}"
         self.origin = {"Origin": self.url}
+
+    def test_file_save_checks_dashboard_auth_and_uses_configured_actor(self) -> None:
+        path = self.h.work / "notes.md"
+        path.write_bytes(b"initial\n")
+        self.h.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer",
+                                        cwd=str(self.h.work), host="execution-host")
+        route = "/term/alpha/Remote/file"
+        host, port = self.url.removeprefix("http://").split(":")
+
+        def request(method: str, url: str, *, body: bytes | None = None,
+                    token: str | None = None, origin: str | None = None) -> tuple[int, Any]:
+            headers = {"Content-Type": "application/json"}
+            if token is not None:
+                headers["X-Dasteam-Token"] = token
+            if origin is not None:
+                headers["Origin"] = origin
+            conn = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                conn.request(method, url, body=body, headers=headers)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+
+        token = self.dash.token
+        self.dash.ui["as"] = None
+        code, preview = request("GET", route + "?path=notes.md", token=token)
+        self.assertEqual((code, preview["text"]), (200, "initial\n"))
+        self.assertNotIn("version", preview)
+        self.assertIn("[web] as", preview["edit_error"])
+        self.dash.ui["as"] = "Owner"
+        code, original = request("GET", route + "?path=notes.md", token=token)
+        self.assertEqual(code, 200, original)
+        # JSON escaping makes this wire body over 3 MiB, even though the file is exactly 1 MiB.
+        text = "é" * (FILE_MAX // 2)
+        body = json.dumps({"path": "notes.md", "text": text, "version": original["version"],
+                           "as": "Forged"}).encode()
+        small = json.dumps({"path": "notes.md", "text": "edit", "version": original["version"]}).encode()
+        self.assertEqual(request("POST", route, body=small, origin=self.url)[0], 403)
+        self.assertEqual(request("POST", route, body=small, token=token, origin="http://evil.example")[0], 403)
+        self.assertEqual(path.read_bytes(), b"initial\n")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            code, saved = request("POST", route, body=body, token=token, origin=self.url)
+        self.assertEqual(code, 200)
+        self.assertEqual(saved["size"], FILE_MAX)
+        self.assertEqual(path.read_bytes(), text.encode())
+        self.assertIn('"as": "Owner"', log.getvalue())
+        self.assertNotIn("Forged", log.getvalue())
+        code, res = request("POST", route, body=small, token=token, origin=self.url)
+        self.assertEqual(code, 409, res)
+        self.assertIn("changed since", res["error"])
 
     def test_static_snapshot_terminal_and_controls(self) -> None:
         host, port = self.url.removeprefix("http://").split(":")

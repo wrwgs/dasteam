@@ -3,7 +3,7 @@
 It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
-the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
+the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
 images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), lists host
 subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -30,12 +31,13 @@ import threading
 import pty
 import urllib.parse
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, load_config
-from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, serve_until_signalled
+from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
 from . import websocket
 from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
 from .tmux import TmuxError
@@ -44,6 +46,8 @@ DEFAULT_LISTEN = "127.0.0.1:8767"
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
 FILE_MAX = 1 << 20
+# The wire format can use six JSON bytes per UTF-8 byte in the text, plus path and metadata.
+FILE_BODY_MAX = 6 * FILE_MAX + BODY_MAX
 # The images a Markdown file shows (`/raw/<NAME>`), by extension, and their largest size.
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml"}
@@ -60,6 +64,7 @@ _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); o
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
+FILE_PATH = r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)"
 
 
 def lock_name(host: str) -> str:
@@ -116,6 +121,57 @@ def set_size(fd: int, cols: int, rows: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0))
 
 
+def open_directory(path: Path) -> int:
+    """Open an absolute, resolved path one component at a time without following new links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def check_file_text(path: Path, data: bytes) -> None:
+    if len(data) > FILE_MAX:
+        raise UsageError(f"{path} is larger than {FILE_MAX >> 20} MiB")
+    if b"\0" in data:
+        raise UsageError(f"{path} is not a text file")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise UsageError(f"{path} is not UTF-8 text") from e
+
+
+def read_regular_file(path: Path, limit: int, *, parent_fd: int | None = None) -> tuple[os.stat_result, bytes]:
+    # Rule out special files before opening them. Nonblocking open and fstat cover a late FIFO
+    # replacement, whose open can otherwise block before we get a chance to check its type.
+    entry = path.name if parent_fd is not None else path
+    st = os.stat(entry, dir_fd=parent_fd, follow_symlinks=parent_fd is None)
+    if not stat.S_ISREG(st.st_mode):
+        raise UsageError(f"{path} is not a file")
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if parent_fd is not None:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(entry, flags, dir_fd=parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageError(f"{path} is not a file")
+        with open(fd, "rb", closefd=False) as f:
+            return st, f.read(limit + 1)
+    finally:
+        os.close(fd)
+
+
 class Bridge:
     def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
                  interval_s: float = STATE_INTERVAL_S) -> None:
@@ -129,6 +185,7 @@ class Bridge:
         self._controls: dict[str, threading.Lock] = {}
         self._controls_lock = threading.Lock()
         self._shells_lock = threading.Lock()
+        self._file_save_lock = threading.Lock()
         self.started = now_ts()
         self.code = code_files()  # the code this process runs, as it started
         self.config_mtime = self._config_mtime()
@@ -259,11 +316,13 @@ class Bridge:
         """`path` absolute, `~`-relative, or relative to member `name`'s working directory (empty:
         that directory). The bridge reads nothing the member's own shell could not, so no further
         root confines it."""
+        return self._member_path(Path(self.mg.member(name)["cwd"]), path)
+
+    @staticmethod
+    def _member_path(cwd: Path, path: str) -> Path:
         if "\0" in path:
             raise UsageError("invalid path")
-        cwd = Path(self.mg.member(name)["cwd"])
-        p = Path(os.path.expanduser(path)) if path else cwd
-        return p if p.is_absolute() else cwd / p
+        return cwd / Path(os.path.expanduser(path))
 
     def listing(self, name: str, path: str) -> dict[str, Any]:
         """A directory's entries, directories first, each with its size if a file."""
@@ -297,14 +356,9 @@ class Bridge:
         if not p.is_absolute():
             raise UsageError("an absolute directory path is required")
         p = Path(os.path.normpath(p))
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         fd: int | None = None
         try:
-            fd = os.open(os.sep, flags)
-            for part in p.parts[1:]:
-                next_fd = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = next_fd
+            fd = open_directory(p)
             entries: list[str] = []
             with os.scandir(fd) as found:
                 for entry in found:
@@ -325,36 +379,138 @@ class Bridge:
             if fd is not None:
                 os.close(fd)
 
-    def read(self, name: str, path: str, limit: int) -> tuple[Path, int, bytes]:
-        """A file a member's terminal names, read-only (`resolve`): its path, size, and first
-        `limit` + 1 bytes."""
-        if not path:
-            raise UsageError("a file path is required")
-        p = self.resolve(name, path)
+    @staticmethod
+    def _read_preview(path: Path, limit: int) -> tuple[int, bytes]:
         try:
-            st = p.stat()
-            if not stat.S_ISREG(st.st_mode):
-                raise UsageError(f"{p} is not a file")
-            with p.open("rb") as f:
-                return p, st.st_size, f.read(limit + 1)
+            st, data = read_regular_file(path, limit)
+            return st.st_size, data
         except OSError as e:
-            raise NotFound(f"{p}: {e.strerror}") from e
+            raise NotFound(f"{path}: {e.strerror}") from e
 
     def file(self, name: str, path: str) -> dict[str, Any]:
-        """A text file: at most its first FILE_MAX bytes."""
-        p, size, data = self.read(name, path, FILE_MAX)
+        """A text preview, with a version when the whole file is eligible for editing."""
+        if not path:
+            raise UsageError("a file path is required")
+        cwd = Path(self.mg.member(name)["cwd"])
+        p = self._member_path(cwd, path)
+        size, data = self._read_preview(p, FILE_MAX)
         if b"\0" in data[:8192]:
             raise UsageError(f"{p} is not a text file")
-        return {"path": str(p), "size": size, "truncated": len(data) > FILE_MAX,
-                "text": data[:FILE_MAX].decode("utf-8", "replace")}
+        result = {"path": str(p), "size": size, "truncated": len(data) > FILE_MAX,
+                  "text": data[:FILE_MAX].decode("utf-8", "replace")}
+        try:
+            check_file_text(p, data)
+            self._editable_path(p, cwd)
+        except UsageError as e:
+            return {**result, "edit_error": str(e)}
+        except OSError as e:
+            return {**result, "edit_error": f"cannot resolve {p}: {e.strerror}"}
+        return {**result, "version": hashlib.sha256(data).hexdigest()}
+
+    @staticmethod
+    def _editable_path(path: Path, cwd: Path) -> Path:
+        try:
+            root, target = cwd.resolve(strict=True), path.resolve(strict=True)
+        except RuntimeError as e:  # Python 3.11 and 3.12 report symlink loops this way
+            raise UsageError(f"cannot resolve {path}: {e}") from e
+        if not target.is_relative_to(root):
+            raise UsageError(f"{path} is outside the member's working directory")
+        if target == root:
+            raise UsageError(f"{path} is not a file")
+        return target
+
+    def save_file(self, name: str, req: dict[str, Any]) -> dict[str, Any]:
+        """Save an existing file if its guarded text still matches the version read by the page.
+
+        The bridge serializes saves and rechecks the path and file just before the rename. A process
+        outside the bridge can still write in the final check-to-rename interval and lose its change.
+        """
+        path, text, version, actor = (req.get(k) for k in ("path", "text", "version", "as"))
+        if not isinstance(path, str) or not path or "\0" in path:
+            raise UsageError("a valid file path is required")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
+            raise UsageError("a file version is required")
+        if not isinstance(actor, str) or not actor:
+            raise UsageError("a dashboard user is required")
+        actor = owner_name(actor)
+        if not isinstance(text, str):
+            raise UsageError("text is a string")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise UsageError("saved text must be valid UTF-8") from e
+        check_file_text(Path(path), data)
+
+        # Keep the pathname/version check and rename together across all dashboard saves, including
+        # two members viewing the same directory. Processes outside the bridge do not share this lock.
+        with self._file_save_lock:
+            member = self.mg.member(name)
+            cwd = Path(member["cwd"])
+            p = self._member_path(cwd, path)
+            try:
+                target = self._editable_path(p, cwd)
+                parent_fd = open_directory(target.parent)
+                try:
+                    self._replace_file(p, cwd, target, parent_fd, version, data)
+                finally:
+                    os.close(parent_fd)
+            except FileNotFoundError as e:
+                raise NotFound(f"{p}: {e.strerror}") from e
+            except OSError as e:
+                raise UsageError(f"cannot save {p}: {e.strerror}") from e
+            event = {"time": datetime.now(timezone.utc).isoformat(), "team": member["topic"],
+                     "member": member["name"], "path": str(target), "bytes": len(data), "as": actor}
+            print("dasteam managed serve: file save " + json.dumps(event), file=sys.stderr, flush=True)
+        return {"path": str(p), "size": len(data), "truncated": False, "text": text,
+                "version": hashlib.sha256(data).hexdigest()}
+
+    def _replace_file(self, path: Path, cwd: Path, target: Path, parent_fd: int,
+                      version: str, data: bytes) -> None:
+        original, current = read_regular_file(target, FILE_MAX, parent_fd=parent_fd)
+        check_file_text(path, current)
+        changed = f"{path} changed since it was read"
+        if hashlib.sha256(current).hexdigest() != version:
+            raise Conflict(changed)
+
+        temp = ".dasteam-save-" + secrets.token_hex(16)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                st = os.fstat(fd)
+                if (st.st_uid, st.st_gid) != (original.st_uid, original.st_gid):
+                    os.fchown(fd, original.st_uid, original.st_gid)
+                os.fchmod(fd, stat.S_IMODE(original.st_mode))
+                os.fsync(fd)
+            # Check that the request still names this directory and the file remains as opened.
+            if self._editable_path(path, cwd) != target:
+                raise Conflict(changed)
+            checked_parent_fd = open_directory(target.parent)
+            try:
+                if not os.path.samestat(os.fstat(parent_fd), os.fstat(checked_parent_fd)):
+                    raise Conflict(changed)
+            finally:
+                os.close(checked_parent_fd)
+            checked_file = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+            if file_signature(checked_file) != file_signature(original):
+                raise Conflict(changed)
+            os.replace(temp, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except BaseException:
+            try:
+                os.unlink(temp, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            raise
 
     def raw(self, name: str, path: str) -> tuple[str, bytes]:
         """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type and bytes."""
         ctype = RAW_TYPES.get(Path(path).suffix.lower())
         if ctype is None:
             raise UsageError(f"{path} is not an image ({', '.join(sorted(RAW_TYPES))})")
-        p, size, data = self.read(name, path, RAW_MAX)
-        if size > RAW_MAX:
+        p = self.resolve(name, path)
+        size, data = self._read_preview(p, RAW_MAX)
+        if size > RAW_MAX or len(data) > RAW_MAX:
             raise UsageError(f"{p} is larger than {RAW_MAX >> 20} MiB")
         return ctype, data
 
@@ -522,15 +678,18 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             if not self._authorized():
                 return
             path = self.path.split("?", 1)[0]
+            save = re.fullmatch(FILE_PATH, path)
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= BODY_MAX:
+                if not 0 < size <= (FILE_BODY_MAX if save else BODY_MAX):
                     raise UsageError("empty or too long request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
                 if m := re.fullmatch(r"/control/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
                     self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
+                elif save:
+                    self._json(bridge.save_file(save.group(1), req))
                 elif path == "/add":
                     self._json(bridge.add(req))
                 elif path == "/shells":
