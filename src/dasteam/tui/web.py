@@ -42,6 +42,7 @@ from .snapshot import MachineSeries, collect, parse_pr_links
 PING_S = 15.0
 SEND_MAX = 65536  # bytes of mail the page may send at once
 TASK_EVENTS = 20  # a task card shows this much of its history
+TASK_MESSAGES = 30  # a task's popup shows this many of its latest messages
 ACTIVE_JOB_STATES = ("queued", "running")  # a job the job menu changes; the others have ended
 # The reason recorded with a raise to high from the job menu (`queue prio --reason`): the owner's own
 # decision, which needs no architect's approval.
@@ -331,8 +332,9 @@ class Dashboard:
         if not rows:
             return None
         m = rows[0]
-        return {"id": m["id"], "body": m.get("body") or "", "artifacts": m.get("artifacts") or [],
-                "acks": m.get("acks") or []}
+        thread = [_popup_message(x) for x in self.store.get_thread(msg_id)]
+        return {**_popup_message(m), "artifacts": m.get("artifacts") or [], "acks": m.get("acks") or [],
+                "thread": [x for x in thread if x["id"] != m["id"]]}
 
     def task(self, task_id: int) -> dict[str, Any] | None:
         """A task with its most recent history (`events`, at most TASK_EVENTS; `earlier` counts the rest)."""
@@ -341,7 +343,8 @@ class Dashboard:
         except UsageError:
             return None
         events = t.get("events") or []
-        return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS)}
+        return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS),
+                "messages": [_popup_message(m) for m in self.store.task_messages(task_id=task_id)[-TASK_MESSAGES:]]}
 
     def dismiss_alert(self, alert_id: int) -> dict[str, Any]:
         result = self.store.dismiss_alert(alert_id=alert_id)
@@ -504,6 +507,13 @@ class Dashboard:
 
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
+
+
+def _popup_message(m: dict[str, Any]) -> dict[str, Any]:
+    """A message as the detail popup shows it: the fields of its header and its whole body."""
+    keys = ("id", "topic", "origin_topic", "sender_disp", "kind", "priority", "subject", "reply_to", "task_id",
+            "broadcast", "created_at", "to", "cc")
+    return {**{k: m.get(k) for k in keys}, "body": m.get("body") or ""}
 
 
 def _join(sections: dict[str, bytes]) -> bytes:

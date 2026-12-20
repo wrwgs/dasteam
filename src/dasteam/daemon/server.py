@@ -73,6 +73,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "check_inbox",
     "read_messages",
     "get_thread",
+    "task_messages",
     "search_messages",
     "recent_messages",
     "mail_of",

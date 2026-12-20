@@ -464,6 +464,38 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #qmodal .qmhead { display: flex; align-items: center; padding: 10px 12px 4px; }
 #qmodal .qmhead h2 { margin: 0; font-size: 14px; }
 #qmodal .qmhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
+/* The detail popup: one frame for a task and for a message (state, formatted text, then the updates). */
+#dsheet { position: fixed; inset: 0; z-index: 8; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
+  justify-content: center; padding: 6vh 12px 12px; }
+#dsheet[hidden] { display: none; }
+#dsheet .dbox { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; width: min(760px, 100%);
+  max-height: 88vh; display: flex; flex-direction: column; box-shadow: 0 10px 40px rgb(0 0 0 / .35); }
+#dsheet .dhead { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+#dsheet .dhead h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; min-width: 0; flex: 1; }
+#dsheet .dhead .num { color: var(--faint); font-weight: 400; margin-right: 6px; }
+#dsheet .dhead button { border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
+#dsheet .dhead button[hidden] { display: none; }
+#dsheet .dbody { overflow: auto; padding: 10px 14px 14px; min-height: 0; }
+#dsheet .dchips { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+#dsheet .dchip { font-size: 11.5px; border: 1px solid var(--line); border-radius: 10px; padding: 1px 8px; background: var(--chip); }
+#dsheet .dchip.green { color: var(--green); } #dsheet .dchip.red { color: var(--red); } #dsheet .dchip.yellow { color: var(--yellow); }
+#dsheet .dchip.cyan { color: var(--cyan); } #dsheet .dchip.faint { color: var(--faint); }
+#dsheet .dchip.link { cursor: pointer; color: var(--accent); }
+#dsheet .dmeta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px; margin: 8px 0 0; font-size: 12px; }
+#dsheet .dmeta dt { color: var(--faint); } #dsheet .dmeta dd { margin: 0; overflow-wrap: anywhere; }
+#dsheet .dsec { margin-top: 12px; }
+#dsheet .dsec > .dlabel { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin-bottom: 2px; }
+#dsheet .dsec > .md { padding: 6px 8px; background: var(--hover); border-radius: 6px; }
+#dsheet .dupd { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 8px; }
+#dsheet .dupd > .dlabel { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin-bottom: 4px; }
+#dsheet .upd { border-left: 2px solid var(--line); padding: 2px 0 2px 10px; margin: 0 0 8px 2px; font-size: 12.5px; overflow-wrap: anywhere; }
+#dsheet .upd.msg { border-left-color: var(--accent); cursor: default; padding: 2px 0 2px 10px; }
+#dsheet .upd .uhead { color: var(--muted); font-size: 11.5px; }
+#dsheet .upd .uhead b { color: var(--text); margin: 0 4px; }
+#dsheet .upd .md { margin-top: 3px; max-height: 320px; overflow: auto; }
+#dsheet .upd .usubj { font-weight: 600; cursor: pointer; }
+#dsheet .upd .md { margin-top: 3px; max-height: 320px; overflow: auto; }
+.task, .msg { cursor: pointer; }
 .filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
@@ -553,6 +585,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 #maillist .m .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
 #maillist .m .who { font-weight: 600; }
 #maillist .m .text { margin-top: 2px; }
+#maillist .m { cursor: pointer; }
 #maillist .m .act { margin-left: auto; border: 0; background: none; color: var(--accent); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
 #mail .reply { padding: 4px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); display: flex; gap: 6px; }
 #mail .reply[hidden] { display: none; }
@@ -778,6 +811,11 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 
   /* Tasks & Alerts: card-style rows with full-width title and status. */
   .tasklist { padding: 8px 14px 12px; }
+  #dsheet { padding: max(0px, env(safe-area-inset-top, 0px)) 0 0; }
+  #dsheet .dbox { width: 100%; max-height: none; height: 100%; border-radius: 0; border: 0; }
+  #dsheet .dbody { font-size: 15px; line-height: 1.45; -webkit-overflow-scrolling: touch; }
+  #dsheet .dmeta, #dsheet .upd { font-size: 14px; } #dsheet .dchip { font-size: 13px; }
+  #dsheet .dhead button { font-size: 24px; padding: 0 10px; }
   .task { padding: 10px 0; }
   .task .line { flex-wrap: wrap; gap: 4px 8px; }
   .task .num { font-size: 14px; }
@@ -1075,15 +1113,18 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
+<div id="dsheet" hidden role="dialog" aria-modal="true" aria-label="details"><div class="dbox">
+  <div class="dhead"><button type="button" id="dback" title="back" hidden>‹</button><h2 id="dtitle"></h2><button type="button" id="dclose" title="close (Esc)">×</button></div>
+  <div class="dbody" id="dbody"></div></div></div>
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
+const ui = { topic: null, openJobs: new Set(), full: new Map(), fullVersion: 0,
   modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
+  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], ui.fullVersion, narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -2665,7 +2706,7 @@ function renderTasks(s) {
   for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
   replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
     ui.topic ? null : nameToken(team, { class: "team" }, "div"),
-    list.map(t => el("div", { class: "task" },
+    list.map(t => el("div", { class: "task", onclick: ev => { if (!ev.target.closest("a, button")) openDetail("task", t.id); } },
       el("div", { class: "line" },
         valueToken("#" + t.id, { class: "faint", card: ["task:" + t.id, () => taskCard(t)] }),
         el("span", { class: "tstate " + (color[t.state] || ""), text: t.state.replace("_", " ") }),
@@ -2693,6 +2734,90 @@ function taskCard(t) {
     f.events.length ? el("div", { class: "hist" }, f.earlier ? el("div", { class: "faint", text: `+${f.earlier} earlier` }) : null,
       f.events.map(ev => el("div", {}, el("span", { class: "num", text: when(ev.at).split(" (")[0] }), el("b", { text: ev.actor }), " " + ev.change))) : null]);
 }
+
+// The detail popup: one frame for a task and for a message. Top to bottom: the title, the state
+// (chips and facts), the formatted text (a task's brief; a message's body), then the updates in time
+// order (a task's history and its messages; a message's thread). A chip or a subject inside it opens
+// the other (the task of a message, the messages of a task); ‹ goes back.
+const detail = { stack: [], seq: 0 };
+const dsheet = document.getElementById("dsheet");
+function openDetail(kind, id, within = false) {
+  hideCard();
+  detail.stack = within ? [...detail.stack, { kind, id }] : [{ kind, id }];
+  showDetail();
+}
+function closeDetail() { detail.stack = []; detail.seq++; dsheet.hidden = true; }
+async function showDetail() {
+  const cur = detail.stack.at(-1), seq = ++detail.seq, body = document.getElementById("dbody");
+  dsheet.hidden = false;
+  document.getElementById("dback").hidden = detail.stack.length < 2;
+  document.getElementById("dtitle").textContent = (cur.kind === "task" ? "task #" : "message #") + cur.id;
+  body.replaceChildren(el("div", { class: "faint", text: "loading…" }));
+  let f;
+  try {
+    const r = await fetch(`api/${cur.kind}/${cur.id}`);
+    if (!r.ok) throw new Error(cur.kind + " not found");
+    f = await r.json();
+  } catch (e) {
+    if (seq === detail.seq) body.replaceChildren(el("div", { class: "red", text: String(e.message || e) }));
+    return;
+  }
+  if (seq !== detail.seq) return;
+  const [head, nodes] = cur.kind === "task" ? detailTask(f) : detailMessage(f);
+  document.getElementById("dtitle").replaceChildren(el("span", { class: "num", text: (cur.kind === "task" ? "#" : "msg #") + f.id }), head);
+  body.replaceChildren(...nodes.filter(n => n != null));
+  body.scrollTop = 0;
+}
+const TASK_STATE_COLOR = { in_progress: "green", blocked: "red", assigned: "yellow", acked: "cyan", backlog: "faint", done: "faint", cancelled: "faint" };
+const chip = (text, cls = "", onclick = null) => el("span", { class: "dchip " + cls + (onclick ? " link" : ""), text, onclick });
+const dsection = (label, content) => content ? el("div", { class: "dsec" }, el("div", { class: "dlabel", text: label }), content) : null;
+const mdBox = text => text && String(text).trim() ? el("div", { class: "md" }, md(text)) : null;
+const shortWhen = ts => (when(ts) || "").split(" (")[0];
+function updatesBlock(label, items, earlier = 0) {
+  return el("div", { class: "dupd" }, el("div", { class: "dlabel", text: label + (items.length ? ` (${items.length})` : "") }),
+    earlier ? el("div", { class: "faint", text: `+${earlier} earlier` }) : null,
+    items.length ? items : el("div", { class: "faint", text: "none yet" }));
+}
+// A message among the updates: who, to whom, when, its subject (opens it) and its body.
+function updateMessage(m, current) {
+  const to = m.broadcast ? "*" : (m.to || []).join(", ");
+  return el("div", { class: "upd msg", "data-msg": m.id },
+    el("div", { class: "uhead" }, el("span", { class: "num", text: shortWhen(m.created_at) }), el("b", { text: m.sender_disp }),
+      "→ " + to + " · " + m.kind + (m.priority && m.priority !== "normal" ? " · " + m.priority : "") + " · #" + m.id),
+    el("div", { class: "usubj", text: m.subject, onclick: () => openDetail("message", m.id, true) }),
+    m.body && m.body.trim() !== m.subject.trim() ? mdBox(m.body) : null);
+}
+function detailTask(f) {
+  const brief = f.brief || {};
+  const pr = f.pr ? (/^https?:/.test(f.pr) ? el("a", { class: "dchip link", href: prHref(f.pr), target: "_blank", rel: "noopener noreferrer", text: "PR " + f.pr.replace(/^.*\/pull\//, "#")}) : chip("PR " + f.pr)) : null;
+  const state = [el("div", { class: "dchips" },
+      chip(f.state.replace("_", " "), TASK_STATE_COLOR[f.state] || ""), chip(f.priority + " priority"),
+      f.kind && f.kind !== "task" ? chip(f.kind) : null, f.level != null ? chip("level L" + f.level) : null, chip(f.topic), pr),
+    null];
+  const dl = kv([["owner", f.owner_disp], ["assigned by", f.assigner_disp], ["created", when(f.created_at)], ["changed", when(f.updated_at)],
+    ["ack due", f.state === "assigned" ? when(f.ack_due_at) : null], ["time cap", brief.cap], ["tree", brief.tree], ["result to", brief.result_to]]);
+  dl.classList.add("dmeta");
+  const text = [["Goal", brief.goal], ["Done when", brief.done], ["Checks", brief.checks]].map(([k, v]) => dsection(k, mdBox(v)));
+  const items = [...(f.events || []).map(ev => ({ at: ev.at, node: el("div", { class: "upd" },
+      el("div", { class: "uhead" }, el("span", { class: "num", text: shortWhen(ev.at) }), el("b", { text: ev.actor }), ev.change)) })),
+    ...(f.messages || []).map(m => ({ at: m.created_at, node: updateMessage(m) }))].sort((a, b) => a.at - b.at).map(x => x.node);
+  return [el("span", { text: f.title }), [state[0], dl, ...text, dsection("Summary", mdBox(f.summary)), updatesBlock("Updates", items, f.earlier)]];
+}
+function detailMessage(f) {
+  const to = f.broadcast ? "*" : (f.to || []).join(", ");
+  const chips = el("div", { class: "dchips" }, chip(f.kind, f.kind === "alert" ? "red" : ""), f.priority !== "normal" ? chip(f.priority, "red") : null,
+    chip(f.topic), f.task_id ? chip("task #" + f.task_id, "", () => openDetail("task", f.task_id, true)) : null);
+  const dl = kv([["from", f.sender_disp + (f.origin_topic ? "@" + f.origin_topic : "")], ["to", to], ["cc", (f.cc || []).join(", ")],
+    ["time", when(f.created_at)], ["reply to", f.reply_to ? "#" + f.reply_to : null],
+    ["acked by", (f.acks || []).map(a => a.agent).join(", ")]]);
+  dl.classList.add("dmeta");
+  const arts = (f.artifacts || []).length ? el("div", { class: "muted mono" }, f.artifacts.map(a => el("div", { text: `artifact: ${a.resolved_path || a.path} (${a.size_bytes}B)` }))) : null;
+  return [el("span", { text: f.subject }), [chips, dl, dsection("Message", mdBox(f.body && f.body.trim() !== f.subject.trim() ? f.body : "")), arts,
+    updatesBlock("Thread", (f.thread || []).map(m => updateMessage(m)))]];
+}
+document.getElementById("dclose").addEventListener("click", closeDetail);
+document.getElementById("dback").addEventListener("click", () => { detail.stack.pop(); showDetail(); });
+dsheet.addEventListener("click", e => { if (e.target === dsheet) closeDetail(); });
 
 // Markdown, the common subset agents write: headings, paragraphs (line breaks kept), lists,
 // code blocks and spans, quotes, tables, rules, emphasis, links. Returns elements, so a message
@@ -2786,19 +2911,8 @@ function renderMessages(s) {
   setText("msgsbtn-n", ms.length ? String(ms.length) : "");
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
   replace("messages", ms.map(m => {
-    const open = ui.openMsgs.has(m.id);
-    let body = null;
-    if (open) {
-      const full = ui.full.get(m.id);
-      const text = full ? full.body : (m.body || "") + (m.body_cut ? "\n…" : "");
-      if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
-      const arts = (full && full.artifacts) || [];
-      body = [text && text !== m.subject ? el("div", { class: "md" }, md(text)) : null,
-        arts.length ? el("div", { class: "muted mono" }, arts.map(a => el("div", { text: `artifact: ${a.resolved_path || a.path} (${a.size_bytes}B)` }))) : null];
-    }
     const to = m.broadcast ? "*" : (m.to || []).join(", ");
-    return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""),
-        onclick: e => { if (e.target.closest(".md")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
+    return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""), onclick: () => openDetail("message", m.id) },
       el("div", { class: "head" },
         el("span", { class: "faint num", text: m.time }),
         el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
@@ -2806,7 +2920,7 @@ function renderMessages(s) {
         el("span", { class: "kind " + m.kind, text: m.kind }),
         ui.topic ? null : el("span", { class: "topic", text: m.topic }),
         el("span", { class: "faint num", style: "margin-left:auto", text: "#" + m.id })),
-      el("div", { class: "subj", text: m.subject }), body);
+      el("div", { class: "subj", text: m.subject }));
   }));
 }
 
@@ -2881,7 +2995,8 @@ function renderMail(s) {
     const full = ui.full.get(m.id);
     if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
     const text = full ? full.body : (m.body || m.subject) + (m.body_cut ? "\n…" : "");
-    return el("div", { class: "m" + (mine ? " mine" : "") },
+    return el("div", { class: "m" + (mine ? " mine" : ""), onclick: ev => {
+        if (!ev.target.closest("a, button, .md") && !String(getSelection())) openDetail("message", m.id); } },
       el("div", { class: "head" },
         el("span", { class: "faint num", text: m.time }),
         el("span", { class: "who", text: mine ? "you" : m.sender_disp }),
@@ -2997,7 +3112,8 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (card.key?.startsWith("machine:")) hideCard();
+    if (!dsheet.hidden) closeDetail();
+    else if (card.key?.startsWith("machine:")) hideCard();
     else if (jobMenu.id !== null) closeJobMenu();
     else if (fileView.open && document.getElementById("sec-file").contains(document.activeElement)) setFileOpen(false);
     else if (quest.modal) setQuestionsOpen(false);
@@ -3046,7 +3162,7 @@ function questionCard(q, s, where) {
     el("div", { class: "line" },
       el("span", { class: "num faint", text: "#" + q.id }),
       el("span", { class: "muted", text: q.topic }),
-      q.task_id ? el("span", { class: "num faint", text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
+      q.task_id ? el("span", { class: "num faint", style: "cursor:pointer", onclick: () => openDetail("task", q.task_id), text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
       q.state === "waiting_agent" ? el("span", { class: "qwait", text: "waiting on " + q.asker }) : null,
       el("span", { class: "num faint age", title: q.time, text: age(s.t - q.created_at) })),
     el("div", { class: "qbody md" }, md(q.text)),

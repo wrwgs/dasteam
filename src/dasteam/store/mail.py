@@ -854,6 +854,13 @@ class MailMixin:
         with self._tx(write=False) as conn:
             return self._hydrate_messages(conn, [int(i) for i in ids])
 
+    def task_messages(self, *, task_id: int) -> list[dict[str, Any]]:
+        """The messages about a task (mail with its `task_id`), oldest first."""
+        with self._tx(write=False) as conn:
+            ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM messages WHERE task_id = ? ORDER BY id ASC", (int(task_id),)).fetchall()]
+            return sorted(self._hydrate_messages(conn, ids), key=lambda m: m["id"])
+
     def get_thread(self, message_id: int) -> list[dict[str, Any]]:
         with self._tx(write=False) as conn:
             row = conn.execute(
