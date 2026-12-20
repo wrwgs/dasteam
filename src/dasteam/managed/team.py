@@ -45,7 +45,7 @@ DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name}
                   "and follow the team skill.")
 DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener ({listener}) and continue."
 # The lifecycle controls of a member (`dasteam managed`, the bridge, the dashboard's terminal cards).
-CONTROLS = ("start", "stop", "restart", "reset")
+CONTROLS = ("start", "stop", "restart", "reset", "remove")
 DEFAULT_RESET_TEMPLATE = (
     "Your session was reset: a new conversation, your earlier context is gone. Rejoin {team} as {name} with role "
     "{role} (`msg join --as {name} --topic {team} --role {role}`), level {level}, free slots {free} as last "

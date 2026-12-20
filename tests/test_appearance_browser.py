@@ -27,6 +27,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_header_control_spacing(self) -> None:
         subprocess.run(["node", "-e", HEADER_SPACING_BROWSER, str(PAGE)], check=True, env=os.environ)
 
+    def test_asleep_member_remove_confirmation(self) -> None:
+        subprocess.run(["node", "-e", MEMBER_REMOVE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
 BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -480,6 +483,107 @@ const server = http.createServer((req, res) => {
     check(absolute.length === absoluteBefore + 1 && absolute[absolute.length - 1].token === "browser-token",
           "the file:// link requests its absolute path with the page token");
     console.log(`Files and terminal-link Chromium checks: ${checks}/20`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+MEMBER_REMOVE_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2], requests = [];
+const snapshot = {
+  t: 2000, clock: "13:00 PST", timezone: "America/Los_Angeles", token: "browser-token", page: "remove-test",
+  ui: { team: "alpha", layout: { top: ["team", "queue", "prs", "alerts", "tasks", "messages"] } },
+  host: { cpu_busy_pct: 0, cores_effective: 1, runq: 0, mem_used_gib: 0, mem_total_gib: 1,
+          mem_headroom_gib: 1, mem_slab_gib: 0, disk_summary: "", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { running: 0, ready: 0, delivered: null, workers: [], mem: null, model: {} },
+  roster: [], jobs: [], prs: [], alerts: [], messages: [], tasks: [], mail: null, questions: [],
+  managed: [{ topic: "alpha", host: "central", online: true, shells: [], members: [
+    { name: "Ares", cli: "claude", role: "developer", model: "opus", host: "satellite", state_known: true,
+      session: { running: false, exit_status: 1, exit_reason: "exit", activity: 100 } }] }],
+};
+let refuse = true;
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  if (url.pathname === "/term/alpha/Ares/control" && req.method === "POST") {
+    let body = ""; req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      requests.push({ path: url.pathname, body: JSON.parse(body), token: req.headers["x-dasteam-token"], origin: req.headers.origin });
+      res.setHeader("content-type", "application/json");
+      res.writeHead(refuse ? 400 : 200);
+      res.end(JSON.stringify(refuse ? { error: "Ares has not retired (`msg retire --as Ares`, or `remove --force`)" } : { name: "Ares" }));
+    });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(s => accept(s), snapshot);
+    await page.locator(".asleepfold button").click();
+    const row = page.locator(".tmember").filter({ hasText: "Ares" });
+    await row.waitFor();
+    const rowRemove = row.locator("button.tstart").last();
+    check(await rowRemove.isVisible() && (await row.textContent()).includes("exited (1)")
+          && (await row.textContent()).includes("on satellite"), "the SSH-hosted asleep row shows its exit state and Remove");
+    await row.click();
+    await page.waitForFunction(() => {
+      const c = term.cards.get(termId("alpha", "ares"));
+      return c && c.open && c.xt && c.box.isConnected;
+    });
+    const cardRemove = page.locator(".tcard .tbtns button").last();
+    check(await cardRemove.isVisible(), "Remove is visible on the exited terminal card too");
+    await page.evaluate(() => { window.removedCard = term.cards.get(termId("alpha", "ares")); });
+
+    await rowRemove.click();
+    check(await rowRemove.textContent() === "confirm remove Ares" && requests.length === 0,
+          "the first row click names Ares for confirmation and sends nothing");
+    await rowRemove.click();
+    await page.waitForFunction(() => !window.removedCard.busy);
+    check(requests[0].body.action === "remove" && requests[0].body.fresh === false && !("force" in requests[0].body)
+          && requests[0].token === "browser-token" && requests[0].origin === `http://127.0.0.1:${server.address().port}`,
+          "row refusal uses the authenticated existing control route without force");
+    check((await page.locator(".tmember .tnote.bad").textContent()).includes("Ares has not retired")
+          && (await page.locator(".tcard .tnote.bad").textContent()).includes("remove --force")
+          && await row.count() === 1 && await page.locator(".tcard").count() === 1,
+          "the active-session refusal explains itself on row and card and removes nothing");
+    await cardRemove.click();
+    check(await cardRemove.textContent() === "confirm remove Ares" && requests.length === 1,
+          "the exited card also requires name-bearing confirmation before removal");
+    refuse = false;
+    await cardRemove.click();
+    await page.waitForFunction(() => !window.removedCard.busy);
+    check(requests.every(r => r.body.action === "remove" && r.body.fresh === false && !("force" in r.body))
+          && (await page.locator(".tcard .tnote").first().textContent()) === "removed Ares",
+          "success reuses the same no-force request and names the removed member");
+    await page.evaluate(s => accept(s), { ...snapshot, managed: [{ ...snapshot.managed[0], members: [] }] });
+    check(await page.evaluate(() => !term.cards.has(termId("alpha", "ares")) && !window.removedCard.box.isConnected),
+          "the next snapshot drops the removed member's card");
+    check(await row.count() === 0 && await page.locator(".tcard").count() === 0,
+          "the asleep row and exited card both disappear from the page");
+    console.log(`Asleep member removal Chromium checks: ${checks}/9`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

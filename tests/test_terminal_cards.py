@@ -319,7 +319,7 @@ eval(pick(/^const TERM_CONTROLS = .*$/m).replace("const", "var") + "\n"
      + ["termControlBody", "termControlDone", "termControl"].map(n => pick(new RegExp("^async function " + n + "\\(.*?^}|^function " + n + "\\(.*?^}", "ms"))).join("\n"));
 (async () => {
 // A terminal card's buttons: Start, Stop, Restart and Reset, Reset with a tooltip saying what it does.
-assert.deepEqual(Object.keys(TERM_CONTROLS), ["start", "stop", "restart", "reset"]);
+assert.deepEqual(Object.keys(TERM_CONTROLS), ["start", "stop", "restart", "reset", "remove"]);
 assert.match(TERM_CONTROLS.reset, /reset prompt/);
 const c = { topic: "t", name: "Ada", busy: false, fresh: { checked: true }, rowStart: new Button("Start"), buttons: {} };
 for (const a of Object.keys(TERM_CONTROLS)) c.buttons[a] = new Button(a[0].toUpperCase() + a.slice(1));
@@ -342,6 +342,17 @@ assert.deepEqual(posted, [["term/t/Ada/control", { action: "start", fresh: true 
 assert.deepEqual([termControlBody("stop", true), termControlBody("restart", true)], [{ action: "stop", fresh: false }, { action: "restart", fresh: true }]);
 assert.deepEqual([termControlDone("restart", false, {}), termControlDone("stop", false, { stopped: false, why: "not running" })],
                  ["started (resuming)", "not running"]);
+// Removal confirms the member's name, uses the same control route as Start, and carries no force option.
+posted.length = 0; reply = { name: "Ada" };
+await termControl(c, "remove", c.buttons.remove);
+assert.deepEqual([posted, c.buttons.remove.textContent, c.buttons.remove.classList.contains("armed")], [[], "confirm remove Ada", true]);
+timers.pop()();
+assert.deepEqual([c.buttons.remove.textContent, c.buttons.remove.classList.contains("armed")], ["Remove", false]);
+await termControl(c, "remove", c.buttons.remove);
+await termControl(c, "remove", c.buttons.remove);
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "remove", fresh: false }]]);
+assert.equal("force" in posted[0][1], false);
+assert.equal(termControlDone("remove", false, reply), "removed Ada");
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 

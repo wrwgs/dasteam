@@ -202,14 +202,16 @@ class Bridge:
             return self._controls.setdefault(name.lower(), threading.Lock())
 
     def control(self, name: str, action: str, fresh: bool) -> dict[str, Any]:
-        """Start, stop, restart or reset a member, one control at a time per member (`fresh`: of
-        start and restart)."""
+        """Start, stop, restart, reset or remove a member, one control at a time per member (`fresh`:
+        of start and restart). Removal uses the managed command's own retirement check, never force."""
         if action not in CONTROLS:
             raise UsageError(f"unknown control {action!r} ({', '.join(CONTROLS)})")
         lock = self.control_lock(name)
         if not lock.acquire(blocking=False):
             raise Conflict(f"a control of {name} is running")
         try:
+            if action == "remove":
+                return self.mg.remove(name)  # deliberately no force: remove keeps its active-session refusal
             if action == "stop":
                 return self.mg.stop(name)
             if action == "reset":

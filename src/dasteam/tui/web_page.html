@@ -2165,8 +2165,8 @@ function memberEntry(r, fold) {
   return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
 }
 // A managed member's entry (`c`, its terminal card): the roster's line with its session state, a
-// terminal mark (filled while its terminal card is open) and, while it is asleep, Start; its status;
-// a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
+// terminal mark (filled while its terminal card is open) and, while it is asleep, Start and Remove;
+// its status; a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
 function managedEntry(c, r, fold) {
   return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
       onclick: () => termShow(c) },
@@ -2175,7 +2175,7 @@ function managedEntry(c, r, fold) {
       el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
       el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
                    text: c.open ? "▣" : "□" }),
-      c.asleep ? c.rowStart : null),
+      c.asleep ? [c.rowStart, c.rowRemove] : null),
     memberStatus(r), c.rowNote);
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
@@ -3062,25 +3062,26 @@ async function termGet(path, params) {
 }
 // The lifecycle controls of a terminal card (docs/managed.md), each with its button's tooltip; `fresh`
 // is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
-const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt" };
+const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
 // What a control asks of the server, and what the card says once it is done (`res`, the answer).
 function termControlBody(action, fresh) {
   return { action, fresh: (action === "start" || action === "restart") && fresh };
 }
 function termControlDone(action, fresh, res) {
+  if (action === "remove") return `removed ${res.name}`;
   if (action === "stop") return res.stopped ? "stopped" : res.why || "";
   return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : `started (${fresh ? "fresh" : "resuming"})`;
 }
 // A lifecycle button (`b`: the card's, or the roster entry's Start).
 async function termControl(c, action, b = c.buttons[action]) {
   if (c.busy) return;
-  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart and Reset ask once more in the card
-    b.classList.add("armed"); b.textContent = `confirm ${action}`;
+  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart, Reset and Remove ask once more in the card
+    b.classList.add("armed"); b.textContent = action === "remove" ? `confirm remove ${c.name}` : `confirm ${action}`;
     setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
     return;
   }
   b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
-  const all = [...Object.values(c.buttons), c.rowStart];
+  const all = [...Object.values(c.buttons), c.rowStart, c.rowRemove].filter(Boolean);
   c.busy = true; for (const x of all) x.disabled = true;
   termNote(c, `${action}…`);
   try {
@@ -3917,6 +3918,9 @@ function termCard(topic, name) {
     c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), title, onclick: () => termControl(c, a) });
   c.rowStart = el("button", { type: "button", class: "tstart", text: "Start", title: "start the member's CLI",
                               onclick: ev => { ev.stopPropagation(); termControl(c, "start", c.rowStart); } });
+  c.rowRemove = el("button", { type: "button", class: "tstart", text: "Remove", title: "remove the member; confirmation names them",
+                               onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
+  if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
   c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
   c.note = el("div", { class: "tnote" });
@@ -3926,7 +3930,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
+      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset, c.buttons.remove,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
@@ -4291,6 +4295,7 @@ function termSync(s) {
       f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
       f.team.textContent = ui.topic ? "" : t.topic;
       c.asleep = memberAsleep(m);
+      if (c.buttons.remove) c.buttons.remove.hidden = !c.asleep;
       f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
     }
     // Its plain shells (`_shell-<N>` keys, which no member's can be): open while they run. While its
