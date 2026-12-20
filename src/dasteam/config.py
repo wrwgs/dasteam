@@ -177,7 +177,6 @@ class QueueConfig:
     # What answers "what will this set of shards need on this machine over the next minutes"
     # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"
     # (the learned model's weights file, the default applying while it has no valid weights).
-    # The scheduler does not consult it yet.
     predictor: str = "default"
     # Keep CPU and duration on the selected predictor while choosing memory independently.
     memory_predictor: str = "model"  # model, or history-only

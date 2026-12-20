@@ -13,13 +13,16 @@ import contextlib
 import dataclasses
 import io
 import json
+import threading
 import time
 import unittest
 
 from dasteam.config import QueueConfig, _merge_queue_cfg
+from dasteam.daemon.server import start_daemon
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
+from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, UsageError
 from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case, with_commit
 from test_requires import _CapCase, _SubmitCase
@@ -126,6 +129,38 @@ class TestSubmit(_SubmitCase):
 
     def nothing_stored(self) -> None:
         self.assertEqual(self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10), [])
+
+    def test_coordinator_decides_remote_pins(self) -> None:
+        # The daemon starts with no permitted teams. The submitter allows default.
+        server, _ = start_daemon(self.cfg, host="127.0.0.1", port=0, token="test")
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        flags = ("--url", url, "--token", "test",
+                 "--pin", "mac2", "--pin-reason", WHY)
+        with self.subTest(policy="store"):
+            remote = RemoteStore(dataclasses.replace(self.cfg, daemon_token="test"), url)
+            manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": NO_BUILD_JOB,
+                                             "pin": "mac2", "pin_reason": WHY},
+                                            base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
+                                            check_paths=False, team="default")
+            with self.assertRaisesRegex(UsageError, "pin refused: team 'default'"):
+                remote.submit_job(queue_name=QUEUE, who="Hector", team="default", prio="medium", manifest=manifest)
+            self.nothing_stored()
+        with self.subTest(policy="deny"):
+            rc, err = self.pinned(*flags)
+            self.assertEqual(rc, EX_USAGE, err)
+            self.assertIn("pin refused: team 'default'", err)
+            self.nothing_stored()
+        with self.subTest(policy="allow"):
+            self.cfg.queues[QUEUE] = pinning(self.cfg.queue_config(QUEUE))
+            self.write_pin_teams([])
+            rc, err = self.pinned(*flags)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.stored()["manifest"]["pin"]["host"], "mac2")
 
     def test_a_pin_without_a_reason_is_refused(self) -> None:
         rc, err = self.pinned("--pin", "mac2")

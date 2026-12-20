@@ -5,10 +5,11 @@ fair-share picking."""
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from typing import Any
 
 from dasteam.config import QueueConfig
-from dasteam.queue.scheduler import Accounts, History, WorkerView, _Placement, _Plan
+from dasteam.queue.scheduler import Accounts, CandidateShard, History, WorkerView, _Placement, _Plan
 from cluster import COORDINATOR
 from test_host_waits import NOW, _job, _running, _spec, _view
 
@@ -25,6 +26,21 @@ def _ids(cands: list[Any]) -> list[tuple[str, str]]:
 
 
 class TestCandidates(unittest.TestCase):
+    def test_candidate_construction_does_not_index_shards_by_job(self) -> None:
+        class CandidateJobId(str):
+            def __hash__(self) -> int:
+                test.fail("candidate construction indexed a candidate by job")
+
+        def candidate(**fields: Any) -> CandidateShard:
+            fields["job_id"] = CandidateJobId(fields["job_id"])
+            return CandidateShard(**fields)
+
+        test = self
+        p = _state([_job("j", [_spec("a"), _spec("b")])], [_view(COORDINATOR)])
+        with patch("dasteam.queue.scheduler.CandidateShard", side_effect=candidate):
+            p._candidates()
+        self.assertEqual(_ids(p.candidates), [("j", "a"), ("j", "b")])
+
     def test_ready_shards_of_jobs_not_held_nor_awaiting_approval(self) -> None:
         jobs = [
             _job("j1", [_spec("a"), _spec("b")], states=["ready", "pending"]),

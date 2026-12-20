@@ -441,7 +441,7 @@ def collect(
     states: dict[str, dict[str, tuple[dict[str, Any], float]]] = {}  # queue -> worker -> last heartbeat
     delivered: dict[str, Any] | None = None
     model: dict[str, Any] | None = None
-    qnames = {str(j.get("queue") or "default") for j in jobs}
+    qnames = {str(j.get("queue_name") or "default") for j in jobs}
     qnames.add(queue_name or "default")
     for qn in sorted(qnames):
         try:

@@ -124,7 +124,7 @@ Each machine runs the probes at its start (the dispatcher for its own host; each
 A test of the queue itself (dasteam's own tests: placement, a worker's behaviour) may need its job on one named machine. Only those name a machine; ordinary work never does, as placement is the queue's. The job states it at the top of its manifest, `"pin": "<host>"` with `"pin_reason": "<why>"` (single command, or over a manifest's: `--pin HOST --pin-reason WHY`). Every shard of the job is placed only on that machine: the pin is a machine filter in the same place as `requires` (a machine that is not the pinned one is not eligible), so the pinned machine is chosen even where another would finish sooner, and the shard still meets that machine's own rules (its capabilities, its checkouts).
 
 - **The reason is required**: a pin without `pin_reason` (or with an empty one), and a reason without a pin, are refused at submit.
-- **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
+- **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The coordinator’s config decides this, including for remote submissions. The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
 - **The machine must be the queue's**: a registered worker, online or not (`queue workers`); any other name is refused at submit, naming the machines.
 - **An offline machine makes the job wait**, as a shard whose capabilities no online machine has does (`queue show`: `pinned to m2: it is not online`, glyph `⚙`); when the pinned machine is online but may not run a shard whatever the load, the shard waits with that machine's reason (`pinned to mac2, which may not run it: it lacks torch`).
 - **Recorded on the job**: the manifest keeps `pin` (`{"host", "reason"}`), `queue show` prints `pinned to <host>: <reason>`, and every start event of the job carries `pin`.
@@ -172,6 +172,8 @@ Limits (`[queues.<q>]`), the coordinator's own: a file is at most `attempt_file_
 The files are files on the coordinator, beside the artifacts (`<artifacts>/../attempts/<job>/<shard>/<attempt>/<name>`, written under a temporary name and renamed); the store keeps each one's name, size, sha256, note and path, not its bytes. They go with the job's history: the hourly sweep of the git server (the one that deletes a job's refs) removes the files of jobs that ended more than `attempt_keep_days` (7) ago (`attempt_files_swept` event).
 
 ### Host CPU in the tick event
+
+The `tick` event records `duration_ms`, the monotonic elapsed time from entering the dispatcher tick through publishing its summary to the store.
 
 Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval included), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
 

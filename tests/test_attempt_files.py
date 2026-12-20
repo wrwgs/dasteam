@@ -196,6 +196,11 @@ class TestThroughTheDaemon(unittest.TestCase):
                 self.assertIsNone(remote.get_attempt_file("j1", "S", 1, "log"))
                 self.assertEqual([f["name"] for f in remote.list_attempt_files(job_id="j1", shard_id="S", attempt=1)],
                                  ["out/a b.bin"])
+                listed = io.StringIO()
+                with contextlib.redirect_stdout(listed):
+                    rc = run_cli(["--home", td, "--url", url, "--token", "tok", "out", "j1", "S", "--attempt", "1"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(listed.getvalue(), "a b.bin\t25600\tn ü\n")
                 stranger = RemoteStore(DasteamConfig(home=Path(td), url=url), url)
                 with self.assertRaises(RuntimeError):
                     stranger.put_attempt_file("j1", "S", 1, "log", b"x")

@@ -19,6 +19,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cache_prune
+from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
@@ -290,6 +291,26 @@ class TestWorkerPrunesItsCache(CacheCase):
 
     def alerts(self) -> list[dict]:
         return [a for a in self.store.list_alerts(open_only=False) if a["kind"] == KIND]
+
+    def test_worker_publishes_last_prune(self) -> None:
+        self.entry("a.olean", 1)
+        self.entry("b.olean", 2)
+        self.heartbeats()
+        self.worker.tick()  # retain the result between passes
+        state = self.store.get_queue_meta("default", "worker:mac2:state")
+        result, = state["cache_prune"]
+        self.assertGreater(result["at"], 0)
+        self.assertEqual(result, {
+            "cache": str(self.cache), "at": result["at"], "size_gib": 100 / cache_prune.GIB,
+            "cap_gib": 150 / cache_prune.GIB, "removed": 1, "freed_gib": 100 / cache_prune.GIB,
+            "error": None,
+        })
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(queue_cli(["--home", str(self.cfg.home), "workers"]), 0)
+        self.assertIn("removed 1", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(queue_cli(["--home", str(self.cfg.home), "--json", "workers"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["workers"][0]["cache_prune"], [result])
 
     def test_worker_prunes_its_cache_dir_and_alerts_once_when_it_cannot(self) -> None:
         self.entry("a.olean", 1)

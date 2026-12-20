@@ -1722,12 +1722,13 @@ class Dispatcher:
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick: its phases (below) over one state (`TickState`)."""
+        started_ns = time.monotonic_ns()
         st = self._tick_inputs(drain)
         self._reconcile(st)
         self._memory_pressure(st)
         self._plan_and_start(st)
         self._publish_commands(st)
-        return self._summaries(st)
+        return self._summaries(st, started_ns)
 
     def _tick_inputs(self, drain: bool) -> TickState:
         """The tick's inputs: its time, the history, the accounts, the hold, the active jobs, the
@@ -2655,7 +2656,7 @@ class Dispatcher:
                     new_cmd["tree_jobs"] = new_trees
                 self._set_worker_cmd(wname, new_cmd)
 
-    def _summaries(self, st: TickState) -> dict[str, Any]:
+    def _summaries(self, st: TickState, started_ns: int) -> dict[str, Any]:
         """Admission control, the tick's event and summary, the waits, the accounts."""
         waits: dict[str, int] = {}
         for why in st.plan_res.blocked_reasons.values():
@@ -2729,7 +2730,6 @@ class Dispatcher:
             self.events.event("window", st.now, **closed)
         delivered = self._delivered.trailing(st.now)
         tick_ev["delivered"] = delivered
-        self.events.event("tick", st.now, **tick_ev)
         self._log_host_waits(st.now, st.plan_res.host_waits)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
@@ -2774,6 +2774,8 @@ class Dispatcher:
         for k in [k for k in self._idle_since if k not in live_stalled]:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
+        tick_ev["duration_ms"] = (time.monotonic_ns() - started_ns) / 1_000_000
+        self.events.event("tick", st.now, **tick_ev)
         return tick_summary
 
     def _log_host_waits(self, now: float, host_waits: dict[str, Any]) -> None:

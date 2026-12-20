@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher, TickState, _JobRec, _ShardRec
@@ -208,11 +210,34 @@ class TestPublishCommands(_Phases):
 
 
 class TestSummaries(_Phases):
+    def test_tick_duration_includes_inputs_and_summary_publication(self) -> None:
+        clock_ns = 1_000_000_000
+        tick_inputs = self.disp._tick_inputs
+        set_queue_meta = self.store.set_queue_meta
+
+        def inputs(drain: bool) -> TickState:
+            nonlocal clock_ns
+            clock_ns += 100_000_000
+            return tick_inputs(drain)
+
+        def publish(queue_name: str, key: str, value: Any) -> Any:
+            nonlocal clock_ns
+            if key == "last_tick":
+                clock_ns += 23_456_000
+            return set_queue_meta(queue_name, key, value)
+
+        with patch("dasteam.queue.dispatcher.time.monotonic_ns", side_effect=lambda: clock_ns), \
+                patch.object(self.disp, "_tick_inputs", side_effect=inputs), \
+                patch.object(self.store, "set_queue_meta", side_effect=publish):
+            self.disp.tick()
+        [tick] = self.events("tick")
+        self.assertEqual(tick["duration_ms"], 123.456)
+
     def test_waits_are_logged_and_kept_and_the_tick_is_published(self) -> None:
         job = self.submit(_spec("a"))
         res = PlanResult(blocked_reasons={(job["id"], "a"): "cpu"})
         st = self.state(active_jobs=self.store.list_jobs(queue_name="q", active_only=True), plan_res=res)
-        summary = self.disp._summaries(st)
+        summary = self.disp._summaries(st, time.monotonic_ns())
         self.assertEqual((summary["started"], summary["running_shards"]), (0, 0))
         self.assertEqual([(e["old"], e["new"]) for e in self.events("wait")], [(None, "cpu")])
         self.assertEqual(self.events("tick")[0]["waits"], {"cpu": 1})

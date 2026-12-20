@@ -199,7 +199,7 @@ def run_scenario(name: str) -> list[Any]:
             real_event, real_series = disp.events.event, disp.series_log.run
 
             def event(ev: str, t: float, **fields: Any) -> None:
-                shown = {k: v for k, v in fields.items() if not (ev == "tick" and k == "est")}
+                shown = {k: v for k, v in fields.items() if not (ev == "tick" and k in {"duration_ms", "est"})}
                 if ev == "tick":  # the estimates' statistics hold their time in ms
                     shown["est"] = {k: v for k, v in fields["est"].items() if k != "ms"}
                 trace.add("event", ev, t, json.loads(trace.enc(shown)))

@@ -263,7 +263,7 @@ def _pending_words(job: dict[str, Any]) -> str:
 
 
 def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool) -> int:
-    job = store.get_job(args.job_id)
+    job = store.get_job(job_id=args.job_id)
     if not job:
         raise UsageError(f"job {args.job_id!r} not found")
     me = _resolve_who(store, args.who)
@@ -1338,7 +1338,9 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if args.pin_reason is not None:
         raw["pin_reason"] = args.pin_reason
 
-    pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
+    pinned = raw.get("pin") is not None
+    if pinned:  # refuse before taking and sending the workspace snapshot
+        qcfg = replace(qcfg, pin_teams=store.queue_pin_teams(queue_name=queue_name))
     manifest, warns = validate_manifest(
         raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
         capabilities=_defined_capabilities(store, queue_name),
@@ -1414,7 +1416,7 @@ def cmd_out(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         raise UsageError(f"no shard {args.shard_id!r} of job {args.job_id!r}")
     attempt = args.attempt or int(sh.get("attempts") or 0)
     if not args.name:
-        for f in store.list_attempt_files(args.job_id, args.shard_id, attempt):
+        for f in store.list_attempt_files(job_id=args.job_id, shard_id=args.shard_id, attempt=attempt):
             if str(f["name"]).startswith("out/"):
                 print(f"{f['name'][4:]}\t{f['size']}" + (f"\t{f['note']}" if f.get("note") else ""))
         return 0
@@ -1596,6 +1598,8 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "capabilities": val.get("capabilities"),
             "only": val.get("only") or [],  # it takes only shards that require one of these
         })
+        if val.get("cache_prune"):
+            items[-1]["cache_prune"] = val["cache_prune"]
         if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
             items[-1]["checkouts"] = val["checkouts"]
     if args.json:
@@ -1622,6 +1626,13 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{cos}"
         )
+        for result in it.get("cache_prune", []):
+            age = fmt_age(max(0.0, now - result["at"]))
+            size = result["size_gib"]
+            used = "unknown" if size is None else f"{size:.2f} GiB"
+            error = f" error: {result['error']}" if result["error"] else ""
+            print(f"  prune {result['cache']} {age} ago: {used} (cap {result['cap_gib']:g} GiB), "
+                  f"removed {result['removed']} entries ({result['freed_gib']:.2f} GiB){error}")
     return 0
 
 
