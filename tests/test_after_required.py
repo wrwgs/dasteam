@@ -10,7 +10,6 @@ import contextlib
 import io
 import json
 import os
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +19,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.graph import QueueGraph
 from dasteam.queue.manifest import validate_manifest
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
 from cluster import git_server_toml, git_workspace
 
@@ -143,26 +142,6 @@ class TestSubmit(_Case):
     def test_a_single_build_command_needs_no_after(self) -> None:
         rc, err = self.q("--writes", str(self.ws / "out"), "--cwd", str(self.ws), "--", "true")
         self.assertEqual(rc, 0, err)
-
-
-class TestSchema(_Case):
-    def test_upgrade_from_29_adds_submitted_and_drops_job_submits(self) -> None:
-        self.store.close()
-        conn = sqlite3.connect(self.cfg.db_path)
-        conn.execute("ALTER TABLE jobs DROP COLUMN submitted")
-        conn.execute("CREATE TABLE job_submits (job_id TEXT PRIMARY KEY, created_at REAL NOT NULL, "
-                     "who TEXT NOT NULL, team TEXT NOT NULL, test_only INTEGER NOT NULL)")
-        conn.execute("PRAGMA user_version = 29")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(self.cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        tables = {r["name"] for r in self.store.query_sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        self.assertNotIn("job_submits", tables)
-        manifest = self.validate([{"id": "t", "cmd": ["true"], "after": []}])
-        self.store.submit_job(job_id="j1", queue_name=QUEUE, who="Hector", team="t", prio="medium", label="x",
-                              manifest=manifest)  # an older caller passes no submitted form
-        self.assertEqual(self.store.query_sql("SELECT submitted FROM jobs WHERE id = 'j1'"), [{"submitted": None}])
 
 
 if __name__ == "__main__":

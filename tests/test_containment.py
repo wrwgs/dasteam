@@ -184,15 +184,12 @@ class TestContainment(unittest.TestCase):
         cg = Path(unit["cgroup"])
         (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n")
         self.assertEqual(backend.unit_oom_events(unit), (False, False))
-        self.assertFalse(backend.unit_oom_killed(unit))
         # Parent/queue OOM kills the unit without incrementing the unit's own `oom` counter
         (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 1\n")
         self.assertEqual(backend.unit_oom_events(unit), (False, True))
         # Unit's own memory.max OOM increments both `oom` and `oom_group_kill`
         (cg / "memory.events").write_text("low 0\nhigh 0\nmax 1\noom 1\noom_kill 0\noom_group_kill 1\n")
         self.assertEqual(backend.unit_oom_events(unit), (True, True))
-        self.assertTrue(backend.unit_oom_killed(unit))
-        self.assertFalse(PosixPgidBackend().unit_oom_killed(unit))
 
         (self.mount / "init" / "memory.stat").write_text(f"anon {int(3 * GIB)}\nshmem 0\n")
         (self.mount / "dasteam" / "ctl" / "memory.stat").write_text(f"anon {int(1 * GIB)}\nshmem 0\n")

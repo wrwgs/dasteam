@@ -55,7 +55,7 @@ An explicit `--home` names a store: only `--url` or that home's own `config.toml
 
 ## Migrations
 
-Opening the store migrates it forward in place under `PRAGMA user_version`, in one write transaction, so concurrent openers apply a step once. Steps are additive (a column, an index, a table) or drop only what nothing reads, so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. The `_migrate` docstring in `db.py` lists every version.
+Opening the store migrates it forward in place under `PRAGMA user_version`, in one write transaction, so concurrent openers apply a step once. Steps are additive (a column, an index, a table) or drop only what nothing reads, so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. A store older than the floor (`MIGRATION_FLOOR`, schema version 50) is refused with one line: open it once with a dasteam from before the floor, which migrates it, then with the current one. The steps after the floor are in `_migrate` in `db.py`.
 
 ### Deploying a change that migrates
 
@@ -125,7 +125,7 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `listener_stale_s`, `who_stale_s` | 90, 1500 | A listener's heartbeat age at which it is gone; activity age at which a member is silent |
 | `allow_unsafe_fs` | false | See above |
 | `[scratch] root` | | Scratch trees ([team.md](team.md#scratch-trees)) |
-| `[scratch] answerer`, `[[scratch.build]]`, `[[scratch.identifier]]` | none, built-in rules, none | Who answers for trees whose owner chain ended; build output and identifier rules of `msg scratch report` ([scratch.md](scratch.md)) |
+| `[scratch] answerer`, `[[scratch.build]]`, `[[scratch.identifier]]` | none, built-in rules, none | Who answers for trees whose owner chain ended; build output and identifier rules of `dasteam scratch report` ([scratch.md](scratch.md)) |
 | `[brief] cards` | `[]` | Project files appended to every `msg brief` |
 | `[levels]` | built in | Levels by model ([team.md](team.md#levels-and-free-slots)) |
 | `[local]` | | `servers`, `cap_gib`, `idle_minutes`; `host_cgroups` (the home's own file only) |

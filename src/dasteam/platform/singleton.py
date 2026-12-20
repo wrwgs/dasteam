@@ -6,11 +6,11 @@ of the same machine; the kernel releases it when its holder exits, however it ex
 """
 
 from __future__ import annotations
+from ..util import host_name
 
 import fcntl
 import json
 import os
-import socket
 import sys
 import time
 from pathlib import Path
@@ -36,7 +36,7 @@ def acquire(path: Path) -> IO[str]:
         raise AlreadyRunning(path, read_holder(path)) from None
     fh.seek(0)
     fh.truncate()
-    fh.write(json.dumps({"host": socket.gethostname(), "pid": os.getpid(), "started": time.time(), "cmd": sys.argv}))
+    fh.write(json.dumps({"host": host_name(), "pid": os.getpid(), "started": time.time(), "cmd": sys.argv}))
     fh.flush()
     return fh
 

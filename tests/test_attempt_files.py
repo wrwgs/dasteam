@@ -9,7 +9,6 @@ import hashlib
 import http.client
 import io
 import json
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -22,7 +21,7 @@ from dasteam.queue import attempt_files
 from dasteam.queue.cli import run_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.client import RemoteStore
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 
 from cluster import Cluster, shard_log
@@ -239,30 +238,6 @@ class TestDaemonCaps(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
-                store.close()
-
-
-class TestSchema50(unittest.TestCase):
-    def test_upgrade_from_49_adds_attempt_files_and_drops_the_log_path(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = load_config(home=td)
-            LocalStore(cfg).close()
-            conn = sqlite3.connect(cfg.db_path)
-            conn.execute("DROP TABLE attempt_files")
-            conn.execute("ALTER TABLE shards ADD COLUMN log_path TEXT")
-            conn.execute("PRAGMA user_version = 49")
-            conn.commit()
-            conn.close()
-            store = LocalStore(cfg)  # migrates
-            try:
-                self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-                cols = {r["name"] for r in store.query_sql("PRAGMA table_info(shards)")}
-                self.assertNotIn("log_path", cols)
-                store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
-                                 label="x", manifest={"workspace": "/w", "shards": [{"id": "S", "kind": "task", "cmd": "x"}]})
-                self.assertTrue(store.put_attempt_file("j1", "S", 1, "log", b"hi")["stored"])
-                self.assertEqual(store.get_attempt_file("j1", "S", 1, "log")["data"], b"hi")
-            finally:
                 store.close()
 
 

@@ -195,7 +195,7 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
         self.assertEqual((plain.input_files, plain.input_bytes, plain.input_unknown), (None, None, None))
         # a rebuild from the logs gives the same records
         rebuilt = {r.key_exact: r for r in records_from_logs([disp.events.path], [disp.series_log.path],
-                                                             self.cfg.queue_local_name)}
+                                                             self.cfg.machine.name)}
         self.assertEqual(rebuilt[use.key_exact], use)
 
 

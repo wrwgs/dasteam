@@ -769,13 +769,6 @@ def diff_text(bare: str, commit: str) -> bytes:
     return git("--git-dir", bare, "diff", "--binary", "--no-renames", f"{commit}^", commit)
 
 
-def ref_job(ref: str) -> str | None:
-    """The job a result ref belongs to."""
-    if not ref.startswith(RESULT_REFS):
-        return None
-    return ref[len(RESULT_REFS):].split("/", 1)[0] or None
-
-
 def summary(result: dict[str, Any] | None, job: str, shard: str) -> str | None:
     """One line for a writing shard's result (`queue status`, the result mail), or None."""
     if not isinstance(result, dict):

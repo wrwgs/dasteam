@@ -34,7 +34,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg leave`, `msg retire "outcome"` | Leave; retire ends the session (a sub-agent's is removed) |
 | `msg ask-owner "question" [--options A,B]` | A decision only the owner can make, shown on the dashboard until answered ([dashboard](dashboard.md#owner-questions)) |
 | `msg pr watch\|unwatch\|list`, `msg run watch\|unwatch\|list` | Mail on GitHub pull request changes and workflow run completion ([github](github.md)) |
-| `msg export --out DIR`, `msg import-v1 DIR` | Export a topic as Markdown; import a legacy handoff directory |
+| `msg export --out DIR` | Export a topic as Markdown |
 
 Global flags (`--as`, `--topic`, `--session`, `--home`, `--url`, `--json`) may stand before or after the command; `--as` and `--topic` resolve from the session binding when omitted. A wrong flag is a one-line error with exit status 64, never text in a message body.
 
@@ -125,7 +125,7 @@ With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there 
 
 dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
 
-`msg scratch report` lists every tree with its sizes (what removing it alone frees, hardlink- and reflink-aware), its git state and a verdict (`in-use`, `unlanded-work`, `unknown`, `landed`, `build-output-only`); see [scratch.md](scratch.md).
+`dasteam scratch report` lists every tree with its sizes (what removing it alone frees, hardlink- and reflink-aware), its git state and a verdict (`in-use`, `unlanded-work`, `unknown`, `landed`, `build-output-only`); see [scratch.md](scratch.md).
 
 ## Teams and the team channel
 

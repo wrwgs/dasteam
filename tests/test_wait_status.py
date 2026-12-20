@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import io
 import os
-import socket
 import tempfile
 import threading
 import time
@@ -22,7 +21,7 @@ from dasteam.levels import load_free
 from dasteam.msg.cli import run_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_TEMPFAIL, EX_USAGE, now_ts
+from dasteam.util import EX_TEMPFAIL, EX_USAGE, host_name, now_ts
 
 DEADLINE_S = 20.0  # an upper bound for a condition to appear, never a measured delay
 
@@ -101,7 +100,7 @@ class TestWaitStatus(StatusCase):
 
     def test_the_status_is_set_before_a_queued_wait_takes_over(self) -> None:
         self.store.register_listener(listener_id="live", agent="Worker", topics=["t"], session_id="w-1",
-                                     host=socket.gethostname(), pid=os.getpid())
+                                     host=host_name(), pid=os.getpid())
         res: dict[str, Any] = {}
         th = threading.Thread(target=lambda: res.setdefault(
             "r", self.msg("wait", "--status", "waiting on CI", "--free", "0", "--debounce", "0")), daemon=True)

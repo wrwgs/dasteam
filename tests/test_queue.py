@@ -339,21 +339,13 @@ class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
             {"key_exact": "k", "key_family": "f", "anon_gib": anon_gib, "mean_cores": 1.0, "wall_s": 10.0, "exit_code": 0}
         ])
 
-    def test_bound_is_the_lower_of_declared_and_measured(self) -> None:
-        spec = {"key_exact": "k", "key_family": "f", "mem_gib": 4.0}
-        self.assertEqual(self._history(20.0).shard_bound_gib(spec), (4.0, "declared"))
-        self.assertLess(self._history(1.0).shard_bound_gib(spec)[0], 4.0)  # measurement is lower
-        self.assertEqual(History([]).shard_bound_gib(spec), (4.0, "declared"))  # nothing measured
-        self.assertEqual(History([]).shard_bound_gib({"key_exact": "k", "key_family": "f"})[1], "cold-default")
-
     def test_reservation_is_p75_and_peak_is_kept(self) -> None:
         rows = [
             {"key_exact": "k", "key_family": "f", "anon_gib": a, "mean_cores": 1.0, "wall_s": 10.0, "exit_code": 0}
             for a in [1.0] * 15 + [10.0] * 5
         ]
         h = History(rows)
-        spec = {"key_exact": "k", "key_family": "f"}
-        self.assertEqual(h.shard_bound_gib(spec)[0], 1.25)  # 75th percentile 1.0, plus 25%
+        self.assertEqual(h.mem_bound_gib("k", "f")[0], 1.25)  # 75th percentile 1.0, plus 25%
         self.assertEqual(h.mem_peak_gib("k", "f")[0], 10.0)
 
     def test_shard_is_killed_for_size_only_at_the_ceiling(self) -> None:
@@ -365,14 +357,12 @@ class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
     def test_job_without_submitter_is_rejected(self) -> None:
         names = ("QUEUE_WHO", "DASTEAM_AS")
         saved = {k: os.environ.pop(k) for k in names if k in os.environ}
-        detect = queue_cli.detect_cli_session
-        queue_cli.detect_cli_session = lambda: SimpleNamespace(session_id=None)
         try:
-            with self.assertRaises(UsageError):
+            with mock.patch("dasteam.identity.detect_cli_session", lambda: SimpleNamespace(session_id=None)), \
+                    self.assertRaises(UsageError):
                 queue_cli._resolve_who(None, None)
             self.assertEqual(queue_cli._resolve_who(None, "Paris"), "Paris")
         finally:
-            queue_cli.detect_cli_session = detect
             os.environ.update(saved)
 
 
@@ -1031,7 +1021,7 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
                              (m["shards"][0]["key_exact"], "coordinator", "done", run["tokens"], ()))
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
-            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.queue_local_name)),
+            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.machine.name)),
                              [stored])
             spec = m["shards"][0]
             self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),

@@ -458,7 +458,7 @@ def collect(
             pass
     # This machine's services, as its worker measures them (`last_tick.workers`).
     services_gib = sum(sum(float(g) for g in (w.get("services_mem_gib") or {}).values())
-                       for w in workers if w.get("online") and w.get("machine") == config.queue_local_name)
+                       for w in workers if w.get("online") and w.get("machine") == config.machine.name)
     if model is not None:
         model = model_status(config, queue_name or "default", model, now)
     # Local servers as reported by every container's guards (listeners and the dispatcher).

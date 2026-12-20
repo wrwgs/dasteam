@@ -1,13 +1,12 @@
 """Only a run ended by a memory path is censored (a lower bound); a run that failed otherwise is
 an ordinary run for memory. A censored run floors the next reservations of its command."""
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History, default_plan_estimate, model_plan_estimate
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from test_private_memory import _prior, _row, _spec, _stamp
 
 
@@ -168,30 +167,6 @@ class CensoredReservationTests(unittest.TestCase):
             self.addCleanup(reopened.close)
             history = History(reopened.load_shard_history(queue_name='default'), cfg=QueueConfig(name='default'))
             self.assertEqual(history.censored_floor_gib(_spec('/tmp')), 9.75)
-
-    def test_upgrade_to_40_clears_censored_on_runs_not_ended_by_a_memory_path(self):
-        """A writer before version 40 marked every non-zero exit censored; the upgrade keeps
-        the memory-path ends (`MEMORY_KILL_EXIT`) and clears the others."""
-        with tempfile.TemporaryDirectory() as td:
-            cfg = load_config(home=Path(td), allow_unsafe_fs=True)
-            store = LocalStore(cfg)
-            for rc in (MEMORY_KILL_EXIT, 1, 0):
-                store.record_shard_history(queue_name='default', key_exact='k|child', key_family='k|f',
-                                           anon_gib=5, mean_cores=1, wall_s=30, exit_code=rc,
-                                           censored=rc == MEMORY_KILL_EXIT)
-            store.close()
-            conn = sqlite3.connect(cfg.db_path)
-            conn.execute("UPDATE shard_history SET censored = 1 WHERE exit_code != 0")
-            conn.execute("PRAGMA user_version = 39")
-            conn.commit()
-            conn.close()
-            store = LocalStore(cfg)  # migrates
-            self.addCleanup(store.close)
-            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-            rows = store.load_shard_history(queue_name='default')
-            self.assertEqual([(r['exit_code'], r['censored']) for r in rows],
-                             [(MEMORY_KILL_EXIT, 1), (1, 0), (0, 0)])
-
 
 if __name__ == '__main__':
     unittest.main()

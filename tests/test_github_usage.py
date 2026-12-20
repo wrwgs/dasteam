@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import socket
 import tempfile
 import time
 import unittest
@@ -20,6 +19,7 @@ from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, call_log_file
 from dasteam.store.db import LocalStore
+from dasteam.util import host_name
 
 RESET = 1_800_003_600
 
@@ -65,7 +65,7 @@ class RequestLogTest(unittest.TestCase):
             with self.assertRaises(GitHubError):
                 client.get("/repos/o/r/pulls/7", None)
         recs = self.lines()
-        self.assertEqual(call_log_file(self.dir).name, f"daemon-{socket.gethostname()}.jsonl")
+        self.assertEqual(call_log_file(self.dir).name, f"daemon-{host_name()}.jsonl")
         self.assertEqual([(r["status"], r["conditional"], r["used"], r["remaining"]) for r in recs],
                          [(200, False, 10, 4990), (304, True, 10, 4990), (403, False, 5000, 0), (None, False, None, None)])
         self.assertEqual({r["serving"] for r in recs}, {"pr o/r#7 Priam"})

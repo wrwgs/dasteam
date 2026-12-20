@@ -2,7 +2,6 @@
 import io
 import json
 import os
-import socket
 import subprocess
 import time
 import tempfile
@@ -17,6 +16,7 @@ from dasteam.config import load_config
 from dasteam.daemon import recovery
 from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
+from dasteam.util import host_name
 
 
 class TestRecovery(unittest.TestCase):
@@ -38,7 +38,7 @@ class TestRecovery(unittest.TestCase):
 
     def listen(self):
         self.store.register_listener(listener_id="original", agent="Root", topics=["test"],
-                                     mode="direct", session_id="s", host=socket.gethostname(), pid=os.getpid())
+                                     mode="direct", session_id="s", host=host_name(), pid=os.getpid())
 
     def start_wait(self):
         env = {k: v for k, v in os.environ.items() if k != "DASTEAM_URL"}

@@ -1,11 +1,15 @@
-"""Immediate, documented recipient routing for newly created alerts."""
+"""Alerts: their immediate, documented recipient routing (`AlertRouter`), and the store's alert,
+stop-hook state and GitHub watch tables (`AlertsMixin`, a mixin of `LocalStore`)."""
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import sys
 from typing import Any
 
-from ..util import UsageError, owner_name
+from ..util import UsageError, flatten_one_line, now_ts, owner_name, validate_agent, validate_repo, validate_topic
+from .common import _row_dict
 
 # Alerts about a member go to the managers of every team that member belongs to, not just the
 # first team recorded on the alert. Other kinds use their recorded team (or machine-wide routing).
@@ -169,3 +173,308 @@ class AlertRouter:
                 file=sys.stderr,
                 flush=True,
             )
+
+
+class AlertsMixin:
+    # ------------------------------------------------------------------
+    # Stop-Hook State & Alerts
+    # ------------------------------------------------------------------
+
+    def get_stop_hook_state(self, session_id: str) -> dict[str, Any] | None:
+        with self._tx(write=False) as conn:
+            return _row_dict(
+                conn.execute("SELECT * FROM stop_hook_state WHERE session_id = ?", (session_id,)).fetchone()
+            )
+
+    def set_stop_hook_state(
+        self, session_id: str, blocks: int, prev_unread: int, prev_listener: int,
+        gave_up_ids: list[int] | None = None,
+    ) -> None:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO stop_hook_state(session_id, blocks, prev_unread, prev_listener, updated_at, gave_up_ids)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    blocks = excluded.blocks,
+                    prev_unread = excluded.prev_unread,
+                    prev_listener = excluded.prev_listener,
+                    updated_at = excluded.updated_at,
+                    gave_up_ids = excluded.gave_up_ids
+                """,
+                (session_id, blocks, prev_unread, prev_listener, ts, json.dumps(gave_up_ids) if gave_up_ids else None),
+            )
+
+    def clear_stop_hook_state(self, session_id: str) -> None:
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (session_id,))
+
+    def create_alert(
+        self,
+        *,
+        kind: str,
+        detail: str,
+        topic: str | None = None,
+        agent: str | None = None,
+        dedup_key: str | None = None,
+        owner: str | None = None,
+        items: list[str] | None = None,
+        teams: list[str] | None = None,
+        managers: bool = False,
+        fallback_manager: str | None = None,
+        fallback_topic: str | None = None,
+        mail_priority: str = "urgent",
+        mail_detail: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an alert unless one with `dedup_key` is open, and mail a new alert immediately.
+
+        `owner`: the member who answers for it first (display name); escalation goes to the team's
+        managers. `teams` preserves every team's route when the alert is filed under the first;
+        `AlertRouter` applies the per-kind recipient controls in docs/monitor.md. `items`: what the
+        alert is about (say, scratch trees); while one with the key is open, an alert that adds
+        items to those it covered replaces it (and alerts again, even after a dismissal), and one
+        with the same or fewer items is the open one.
+        """
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            alert: dict[str, Any] | None = None
+            if dedup_key:
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE dedup_key = ? AND resolved_at IS NULL",
+                    (dedup_key,),
+                ).fetchone()
+                if existing:
+                    alert = self._alert_dict(existing)
+                    if items is None or set(items) <= set(alert["items"] or []):
+                        alert["deduplicated"] = True
+                    else:
+                        conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, alert["id"]))
+                        alert = None
+            if alert is None:
+                cur = conn.execute(
+                    "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner, items) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner,
+                     json.dumps(sorted(set(items))) if items is not None else None),
+                )
+                alert = self._alert_dict(
+                    conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
+                )
+                alert["deduplicated"] = False
+        if not alert["deduplicated"]:
+            route_teams = list(dict.fromkeys(team for team in (teams or ([topic] if topic else [])) if team))
+            AlertRouter(self, manager=fallback_manager, topic=fallback_topic).notify(
+                kind,
+                mail_detail or detail,
+                route_teams,
+                owner=owner,
+                managers=managers,
+                agent=agent,
+                priority=mail_priority,
+            )
+        return alert
+
+    @staticmethod
+    def _alert_dict(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        d["items"] = json.loads(d["items"]) if d.get("items") else None
+        return d
+
+    # ------------------------------------------------------------------
+    # GitHub pull request watches
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _watch_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["snapshot"] = json.loads(d.pop("snapshot_json")) if d.get("snapshot_json") else None
+        d["etags"] = json.loads(d.pop("etags_json") or "{}")
+        return d
+
+    @staticmethod
+    def _watch_table(kind: str) -> str:
+        if kind == "pr":
+            return "pr_watches"
+        if kind == "run":
+            return "run_watches"
+        raise UsageError(f"unknown GitHub watch kind {kind!r}")
+
+    def add_github_watch(self, *, kind: str = "pr", repo: str, number: int, agent: str, topic: str) -> dict[str, Any]:
+        """Watch `repo#number` for `agent`, mailing it in `topic`. Re-adding keeps what was seen."""
+        table = self._watch_table(kind)
+        agent_key, agent_disp = validate_agent(agent)
+        slug, _ = validate_topic(topic)
+        repo_key = validate_repo(repo)
+        if int(number) <= 0:
+            raise UsageError(f"invalid GitHub watch number {number!r}")
+        with self._tx(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
+                raise UsageError(f"unknown topic {topic!r}")
+            conn.execute(
+                f"""
+                INSERT INTO {table}(repo, number, agent, agent_disp, topic, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo, number, agent) DO UPDATE SET
+                    agent_disp = excluded.agent_disp, topic = excluded.topic
+                """,
+                (repo_key, int(number), agent_key, agent_disp, slug, now_ts()),
+            )
+            row = conn.execute(
+                f"SELECT * FROM {table} WHERE repo = ? AND number = ? AND agent = ?",
+                (repo_key, int(number), agent_key),
+            ).fetchone()
+            return self._watch_dict(row)
+
+    def remove_github_watch(self, *, kind: str = "pr", repo: str, number: int, agent: str | None = None) -> int:
+        """Stop watching `repo#number` for `agent`, or for everyone without one; returns the count."""
+        table = self._watch_table(kind)
+        repo_key = validate_repo(repo)
+        sql, params = f"DELETE FROM {table} WHERE repo = ? AND number = ?", [repo_key, int(number)]
+        if agent:
+            sql += " AND agent = ?"
+            params.append(validate_agent(agent)[0])
+        with self._tx(write=True) as conn:
+            return conn.execute(sql, params).rowcount
+
+    def list_github_watches(self, *, kind: str = "pr", agent: str | None = None) -> list[dict[str, Any]]:
+        table = self._watch_table(kind)
+        sql, params = f"SELECT * FROM {table}", []
+        if agent:
+            sql += " WHERE agent = ?"
+            params.append(validate_agent(agent)[0])
+        with self._tx(write=False) as conn:
+            rows = conn.execute(sql + " ORDER BY repo, number, agent", params).fetchall()
+            return [self._watch_dict(r) for r in rows]
+
+    def claim_github_watches(self, *, kind: str = "pr", interval_s: float, limit: int = 100) -> list[dict[str, Any]]:
+        """Every watch of each pull request (or run) that has a watch not polled for
+        `interval_s`, up to `limit` pull requests, marked polled now in the same transaction, so
+        concurrent monitors never poll the same watch twice in one interval and the watches of
+        one pull request are polled together (one read serves them all)."""
+        table = self._watch_table(kind)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            due = conn.execute(
+                f"SELECT repo, number, MIN(polled_at) AS since FROM {table} WHERE polled_at <= ? "
+                "GROUP BY repo, number ORDER BY since LIMIT ?",
+                (ts - float(interval_s), int(limit)),
+            ).fetchall()
+            rows = [r for d in due for r in conn.execute(
+                f"SELECT * FROM {table} WHERE repo = ? AND number = ? ORDER BY id", (d["repo"], d["number"])
+            ).fetchall()]
+            conn.executemany(
+                f"UPDATE {table} SET polled_at = ? WHERE id = ?", [(ts, r["id"]) for r in rows]
+            )
+            return [self._watch_dict(r) for r in rows]
+
+    def save_github_watch(self, *, kind: str = "pr", watch_id: int, snapshot: dict[str, Any], etags: dict[str, str]) -> bool:
+        """Record what a poll saw; False if the watch was removed meanwhile."""
+        table = self._watch_table(kind)
+        with self._tx(write=True) as conn:
+            cur = conn.execute(
+                f"UPDATE {table} SET snapshot_json = ?, etags_json = ? WHERE id = ?",
+                (json.dumps(snapshot, sort_keys=True), json.dumps(etags, sort_keys=True), int(watch_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_github_watch(self, *, kind: str = "pr", watch_id: int) -> bool:
+        table = self._watch_table(kind)
+        with self._tx(write=True) as conn:
+            return conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(watch_id),)).rowcount > 0
+
+    # Preserve the PR-only RPCs used by existing clients.
+    add_pr_watch = add_github_watch
+    remove_pr_watch = remove_github_watch
+    list_pr_watches = list_github_watches
+    claim_pr_watches = claim_github_watches
+    save_pr_watch = save_github_watch
+    delete_pr_watch = delete_github_watch
+
+    def report_service(self, *, name: str, data: dict[str, Any], fresh_s: float) -> None:
+        """Record a background service's state, current for `fresh_s`; drops reports a day stale."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO service_status(name, data_json, updated_at, fresh_until) VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    data_json = excluded.data_json, updated_at = excluded.updated_at,
+                    fresh_until = excluded.fresh_until
+                """,
+                (name, json.dumps(data, sort_keys=True), ts, ts + float(fresh_s)),
+            )
+            conn.execute("DELETE FROM service_status WHERE fresh_until < ?", (ts - 86400.0,))
+
+    def current_services(self, *, prefix: str) -> list[dict[str, Any]]:
+        """The services under `prefix` whose report is still current, freshest first."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM service_status WHERE name LIKE ? AND fresh_until >= ? ORDER BY updated_at DESC",
+                (prefix.replace("%", "") + "%", now_ts()),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = json.loads(r["data_json"])
+            d.update(name=r["name"], updated_at=r["updated_at"])
+            out.append(d)
+        return out
+
+    def list_alerts(
+        self,
+        *,
+        open_only: bool = True,
+        limit: int = 50,
+        topics: list[str] | None = None,
+        include_dismissed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Newest alerts first. With `topics`, those teams' alerts and the machine-wide ones (no topic).
+        Without `include_dismissed`, leave out the open alerts a person has dismissed."""
+        conds: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            conds.append("resolved_at IS NULL")
+        if not include_dismissed:
+            conds.append("dismissed_at IS NULL")
+        if topics:
+            slugs = [validate_topic(t)[0] for t in topics]
+            conds.append(f"(topic IS NULL OR topic IN ({','.join('?' * len(slugs))}))")
+            params.extend(slugs)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (*params, int(limit))
+            ).fetchall()
+            return [self._alert_dict(r) for r in rows]
+
+    def resolve_alert(self, alert_id: int) -> dict[str, Any]:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, int(alert_id)))
+            return {"resolved": True, "id": int(alert_id)}
+
+    def dismiss_alert(self, alert_id: int) -> dict[str, Any]:
+        """A person clears an alert. One with a dedup key stays open but hidden, so that it is not
+        raised again while its condition holds; its creator resolves it once the condition clears,
+        and a later recurrence (a new key or a resolved one) alerts again. One without a key only
+        reports an event, so it resolves now."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "UPDATE alerts SET dismissed_at = COALESCE(dismissed_at, ?), "
+                "resolved_at = CASE WHEN dedup_key IS NULL THEN COALESCE(resolved_at, ?) ELSE resolved_at END "
+                "WHERE id = ?",
+                (ts, ts, int(alert_id)),
+            )
+            return {"dismissed": True, "id": int(alert_id)}
+
+    def claim_alert_escalation(self, alert_id: int, escalations: int) -> bool:
+        """Count one more escalation of an open, undismissed alert that has had `escalations`
+        so far. False when it resolved, was dismissed or another monitor escalated it first."""
+        with self._tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE alerts SET escalations = escalations + 1, escalated_at = ? "
+                "WHERE id = ? AND escalations = ? AND resolved_at IS NULL AND dismissed_at IS NULL",
+                (now_ts(), int(alert_id), int(escalations)),
+            )
+            return cur.rowcount == 1

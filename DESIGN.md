@@ -79,9 +79,10 @@ A typical task: the manager adds a task (`msg task add`), which mails the owner;
 ```
 bin/                 launchers (dasteam, msg, queue) and dasteam-cgroup-setup
 src/dasteam/
-  cli.py             `dasteam`: up, down, restart, status, daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, tree, github-usage, install
+  cli.py             `dasteam`: up, down, restart, status, daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, scratch, tree (alias), github-usage, install
   config.py          homes, config.toml, queue settings, unsafe-filesystem guard
-  util.py, levels.py, scratch.py, github_usage.py
+  util.py, levels.py, github_usage.py, cli_common.py (parser, exit statuses), identity.py (who acts)
+  scratch/           owners (__init__), report.py, clean.py, cache.py, cli.py (`dasteam scratch`)
   store/             db.py (LocalStore, schema, migrations), client.py (RemoteStore), artifacts.py
   msg/               cli.py, service.py (waiting, coalescing, formatting), worker_card.md
   queue/             cli.py, manifest.py, graph.py, checks.py, scheduler.py (plan, History, Accounts),

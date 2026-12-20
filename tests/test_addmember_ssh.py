@@ -7,7 +7,6 @@ import io
 import json
 import os
 import shlex
-import sqlite3
 import tempfile
 import threading
 import unittest
@@ -45,7 +44,7 @@ class SSHMemberCase(unittest.TestCase):
 
 
 class TestCommandAndRegistration(SSHMemberCase):
-    def test_host_and_start_token_round_trip_null_default_and_additive_migration(self) -> None:
+    def test_host_and_start_token_round_trip_and_null_default(self) -> None:
         local = self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w")
         remote = self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w",
                                               host="box", start_token="current-start")
@@ -57,18 +56,6 @@ class TestCommandAndRegistration(SSHMemberCase):
                           for m in self.store.list_managed_members(topic="alpha")],
                          [("Local", None, None), ("Remote", "box", "current-start")])
 
-        self.store.close()
-        conn = sqlite3.connect(self.config.db_path)
-        conn.execute("ALTER TABLE managed_members DROP COLUMN host")
-        conn.execute("ALTER TABLE managed_members DROP COLUMN start_token")
-        conn.execute("PRAGMA user_version = 43")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(self.config)
-        migrated = self.store.managed_member(topic="alpha", name="Remote")
-        self.assertIsNotNone(migrated)
-        self.assertIsNone(migrated["host"])
-        self.assertIsNone(migrated["start_token"])
 
     def test_remote_command_exact_and_local_default_unchanged(self) -> None:
         self.config.home = Path("/home/shared state/it's here")

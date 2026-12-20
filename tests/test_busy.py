@@ -233,7 +233,7 @@ class TestAdmission(_BusyCase):
             with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(0, {})) as waited:
                 rc, _, err = self.q(*argv)
             self.assertNotEqual(rc, 0, argv)
-            self.assertIn("submitter ambiguous", err, argv)
+            self.assertIn("identity ambiguous", err, argv)
             self.assertIn("QUEUE_WHO=NAME", err, argv)
             self.assertFalse(waited.called, argv)
         self.assertEqual(self.store.get_job(jid)["prio"], "medium")

@@ -366,18 +366,6 @@ class History:
         floor = self.censored_floor_gib(spec)
         return max(estimate or 0.0, floor) if floor else estimate
 
-    def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
-        """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
-        runs of this command measured. Without a measurement of its own the declaration stands."""
-        bound, source = self.mem_bound_gib(self.memory_key(spec), spec["key_family"])
-        declared = spec.get("mem_gib")
-        if declared is None:
-            return bound, source
-        measured = source.startswith(("exact", "family"))
-        if measured and bound <= float(declared):
-            return bound, source
-        return float(declared), "declared"
-
     @staticmethod
     def _valid_mem_row(r: dict[str, Any]) -> bool:
         """Keep normal runs, memory kills, and partial runs >= 2s; drop instant non-OOM crashes."""

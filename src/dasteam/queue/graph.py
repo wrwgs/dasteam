@@ -108,9 +108,6 @@ class QueueGraph:
             raise UsageError(f"invalid queue.toml: {p}")
         return cls(p, raw)
 
-    def dispatcher_unset_env(self) -> list[str]:
-        return [str(x) for x in (self.env_spec.get("dispatcher_unset") or [])]
-
     def project_env_names(self) -> list[str]:
         """The variables the project declares as its own: `[env]` `required` and `optional`."""
         return [str(k) for k in (*(self.env_spec.get("required") or []), *(self.env_spec.get("optional") or []))]

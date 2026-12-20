@@ -6,8 +6,9 @@ import hashlib
 import os
 import re
 import signal
+import socket
 import socketserver
-import sys
+import json
 import tempfile
 import threading
 import time
@@ -321,11 +322,6 @@ def flatten_one_line(text: str, max_len: int = 200) -> str:
     return s
 
 
-def die_usage(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(EX_USAGE)
-
-
 @contextmanager
 def handle_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
     """Call `stop` on SIGTERM or SIGINT, restoring the previous handlers when the context exits.
@@ -383,3 +379,28 @@ def serve_until_signalled(
             server.serve_forever(poll_interval=poll_interval)
         finally:
             ended.set()
+
+
+def split_csv(values: list[str] | None) -> list[str]:
+    """The items of comma-separated, repeatable option values, stripped, empty ones left out."""
+    out: list[str] = []
+    for v in values or []:
+        for item in v.split(","):
+            s = item.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def emit_json(obj: Any) -> None:
+    """A command's `--json` output."""
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def host_name() -> str:
+    """This host's name, `socket.gethostname()`: what a container's own state is keyed and
+    checked by (the serve, web and recovery locks, the recovery directory, a session's and a
+    listener's host, a lock's holder, the hosts a queue's `train_hosts` names). A managed team's
+    bridge is keyed by `managed.team.managed_host` instead (`$DASTEAM_HOST_NAME`, else this), and
+    a machine (`[machine] name`) may hold several hosts sharing one home."""
+    return socket.gethostname()

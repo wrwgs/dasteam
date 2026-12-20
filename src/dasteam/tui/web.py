@@ -15,7 +15,6 @@ import http.client
 import json
 import re
 import secrets
-import socket
 import struct
 import sys
 import threading
@@ -36,8 +35,8 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, serve_until_signalled,
-                    validate_agent)
+from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, host_name, owner_name,
+                    serve_until_signalled, validate_agent)
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -173,7 +172,7 @@ LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 def lock_name() -> str:
     """One dashboard per host (container): a page is reachable only from where it listens."""
-    return f"web-{socket.gethostname()}.lock"
+    return f"web-{host_name()}.lock"
 
 
 def page_url(host: str, port: int) -> str:

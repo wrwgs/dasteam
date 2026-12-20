@@ -18,7 +18,6 @@ import re
 import selectors
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -33,7 +32,7 @@ from ..platform.containment import ContainmentBackend, backend_for_unit, select_
 from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
+from ..util import StoreBusy, UsageError, atomic_write_text, host_name, now_ts
 from . import archive, attempt_files, cache_prune, checkouts, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
@@ -151,7 +150,7 @@ class QueueWorker:
             cache_cap_gib = worker_cfg.cache_cap
         if checkout_limit is None:
             checkout_limit = worker_cfg.checkout_limit
-        self.name = validate_worker_name(name or socket.gethostname())
+        self.name = validate_worker_name(name or config.machine.name)
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -999,7 +998,7 @@ class QueueWorker:
         state: dict[str, Any] = {
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
-            "host": socket.gethostname(),
+            "host": host_name(),
             "boot": boot_id(),
             "pid": os.getpid(),
             "t": now,
@@ -1008,7 +1007,7 @@ class QueueWorker:
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
-            "machine": self.config.queue_local_name,  # the jobs submitted here are applied here
+            "machine": self.config.machine.name,  # the jobs submitted here are applied here
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
@@ -1181,6 +1180,8 @@ class QueueWorker:
         self._acquire_lock()
         self.services.start_all()
         print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
+        for note in self.config.machine.notes:
+            print(f"queue worker {self.name}: {note}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:
             self._start_sse_watcher()

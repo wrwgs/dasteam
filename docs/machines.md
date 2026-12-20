@@ -2,6 +2,8 @@
 
 How dasteam runs across containers and hosts: where the state lives, how a second host joins the queue, and how it reads and builds the workspace there.
 
+Two names: a **machine** is a host with its build server, named `[machine] name` (by default its short host name); it applies the results of the jobs submitted on it, and its worker, run records and dashboard row carry that name. A **container** is one of the environments on a machine sharing its `$DASTEAM_HOME`; what is one per container is keyed by its host name, and a managed team's bridge by `$DASTEAM_HOST_NAME` ([daemons.md](daemons.md)).
+
 ## Contents
 
 - [Deployment topologies](#deployment-topologies)
@@ -53,11 +55,11 @@ The dispatcher stays the single scheduler and the only writer of the store; it p
 - A worker runs every shard in a checkout of its job's commit ([Git server and checkouts](#git-server-and-checkouts)): it starts only with `--checkouts DIR` and a machine config that names the git server (`[machine] remote`), and takes no shard of a job without a commit.
 - `dasteam up` also owns one worker sibling of the dispatcher for exactly the queues that say so in `[queues.<q>.worker]`. With no table there is no worker component. Explicit `dasteam up worker` without a table explains the missing config instead of returning to local execution. `status worker`, `down worker` and `restart worker` use the worker's existing lock `<home>/worker-<q>-<name>.lock` and PID, with `logs/worker-<q>-<host>.log`. `up` on an existing holder changes nothing; `restart` performs the normal SIGTERM, wait, and start sequence rather than spawning a worker per job.
 
-The worker reads the real `[queues.<q>.worker]` table at construction, whether started by hand, a service script or the controller. Its **only** keys are `checkouts` (the checkout directory), `name` (default hostname), `cache_dirs` (a list of paths), `cache_cap` (each Lake cache's size in GiB), and `checkout_limit` (ready checkouts kept). `--checkouts`, `--name`, `--cache-dir`, `--cache-cap` and `--checkout-limit` override just their corresponding values. Other keys, including an `enabled` key, are rejected. Queue admission, CPU/memory limits and start pacing stay in `[queues.<q>]`; `{exclusive}` remains `[machine].exclusive` and host cgroups remain `[local].host_cgroups`. `queue worker` joins no dispatcher for a queue lacking its config: local-name lookup applies the namespace as it does to the worker, and QCFG overrides use the same live table. `[machine] remote` remains the git server the checkouts fetch from, not a second trigger for starting a worker implicitly. `dasteam up` passes only the resolved home/endpoint and `--queue`, never another copy of the worker's flags.
+The worker reads its configuration at construction, whether started by hand, a service script or the controller. Its machine's data is in `[machine]`: `name` (the worker's name, by default the short host name), `checkouts` (the checkout directory), `cache_dirs` (a list of paths) and `cache_cap` (each Lake cache's size in GiB). The `[queues.<q>.worker]` table makes the machine a build server of the queue and keeps `checkout_limit` (ready checkouts kept); its older `name`, `checkouts`, `cache_dirs` and `cache_cap` are read as `[machine]`'s when `[machine]` does not say them, and named at the start. `--checkouts`, `--name`, `--cache-dir`, `--cache-cap` and `--checkout-limit` override just their corresponding values. Other keys, including an `enabled` key, are rejected. Queue admission, CPU/memory limits and start pacing stay in `[queues.<q>]`; `{exclusive}` remains `[machine].exclusive` and host cgroups remain `[local].host_cgroups`. `queue worker` joins no dispatcher for a queue lacking its config: local-name lookup applies the namespace as it does to the worker, and QCFG overrides use the same live table. `[machine] remote` remains the git server the checkouts fetch from, not a second trigger for starting a worker implicitly. `dasteam up` passes only the resolved home/endpoint and `--queue`, never another copy of the worker's flags.
 
 ## Lifecycle
 - The shards of a job are placed one by one, each on the host where it would finish first by the work queued ahead of it there and the time until the build outputs it needs are there ([queue.md](queue.md#placement)), so one job runs on several hosts at once. A build runs again on each host where a shard that needs its outputs is placed, once per host ([queue.md](queue.md#build-outputs-per-host)): outputs reach a second host only by being built there.
-- It publishes its machine's name (`[queue] local_name`) and runs the apply rows of the jobs submitted there, in the submitter's workspace, fetching each result from its own `[machine] remote` ([queue.md](queue.md#writes-and-results-back)); every other shard runs in a checkout.
+- It publishes its machine's name (`[machine] name`) and runs the apply rows of the jobs submitted there, in the submitter's workspace, fetching each result from its own `[machine] remote` ([queue.md](queue.md#writes-and-results-back)); every other shard runs in a checkout.
 - It starts and keeps the shared services of its machine's config (`[queues.<q>.services.<name>]`, [queue.md](queue.md#shared-services-and-local-servers)), finds them outside its own shards, and reports their memory in its heartbeat; the dispatcher runs none.
 - It takes exclusive shards only when its machine config says so, `[machine] exclusive = true` (a quiet host for benchmarks); it publishes that. The coordinator's worker needs it too to take them.
 - Other build servers fetch the build archives it packs from its own disk over ssh, at the address its machine config names, `[machine] ssh = "user@host"` ([queue.md](queue.md#archive-transfer)); it publishes that with its archive directory (`<checkouts>/.archives`), which it keeps under `archive_cache_gib`. Without it, its outputs reach other servers only by building them there.
@@ -88,7 +90,7 @@ A job is a commit when the submitter's machine names the git server (`[machine] 
 Lake itself has no selective eviction. The current `queue.cache_prune` implementation is unchanged
 by the read-only cache planner in [scratch.md](scratch.md#lake-cache-plan-read-only). Its callers
 are per host: the dispatcher host's monitor handles `[monitor] lake_caches`, and each worker handles
-its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam tree gc --cache DIR`
+its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam scratch gc --cache DIR`
 invokes the same pruner directly. Together these callers cover only the directories configured on
 each host; the monitor does not enumerate or prune a worker's cache.
 
@@ -101,7 +103,7 @@ Linked entries and `outputs/` mappings stay; inability to meet the cap raises
 but atime is not a reliable use record, and ctime can refresh when the last external hard link is
 removed.
 
-The read-only planner is a census (`msg scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
+The read-only planner is a census (`dasteam scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
 
 ## Platform metrics
 

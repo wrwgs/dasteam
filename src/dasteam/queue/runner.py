@@ -6,7 +6,6 @@ import json
 import os
 import resource
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +22,7 @@ from ..platform.containment import (
     disable_transparent_hugepages,
 )
 from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
-from ..util import atomic_write_text, now_ts
+from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
 from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
@@ -510,7 +509,7 @@ def run_attempt(token_path: str | Path) -> int:
         "runner_pid": os.getpid(),
         "child_pid": child.pid,
         "pgid": pgid,
-        "host": socket.gethostname(),
+        "host": host_name(),
         "started_at": start_ts,
         "start_mono": start_mono,
     }

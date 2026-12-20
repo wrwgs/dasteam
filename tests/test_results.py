@@ -477,8 +477,7 @@ class _ResultsCase(_Case):
         self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
         self.c.load[self.c.coordinator] = _metrics(16.0, 40.0)
         for name in ("m2", "m3"):  # each on its own machine, of its name
-            worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)),
-                                             queue_local_name=name)
+            worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root), name=name))
             self.c.add_worker(name, cfg=worker_cfg, work_home=self.tmp / f"home-{name}",
                               checkouts_dir=self.tmp / f"checkouts-{name}")
         self.c.load.update({"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)})
@@ -515,7 +514,7 @@ class _ResultsCase(_Case):
         snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         # As submit records it: its results are applied on that machine.
-        manifest["source"] = {**snap.manifest_source(), "machine": machine or self.cfg.queue_local_name}
+        manifest["source"] = {**snap.manifest_source(), "machine": machine or self.cfg.machine.name}
         results.classify_writes(manifest, snap.root)
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
                               label="results", manifest=manifest)

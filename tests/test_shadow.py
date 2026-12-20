@@ -343,8 +343,8 @@ class TestShadowLog(unittest.TestCase):
             lines = [x for x in lines if x["job"] == "job-shadow"]
             self.assertNotIn("failed", err)
             self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
-            switch = self.disp._predictor_switch
-            self.assertIs(self.disp._shadow.calibrator, switch.calibrator)
+            switch = self.disp.estimator.switch
+            self.assertIs(self.disp.estimator.shadow.calibrator, switch.calibrator)
             self.assertEqual(len(switch.calibrator), CAL_MIN_RUNS + 10 + 2)
             cfg = load_config(home=home, allow_unsafe_fs=True)
             evs = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
@@ -374,10 +374,10 @@ class TestShadowLog(unittest.TestCase):
                 # a restarted dispatcher reads the window back from the shadow log at its first use
                 cfg.queues["testq"] = self.disp.qcfg
                 again = Dispatcher(LocalStore(cfg), cfg, queue_name="testq")
-                pred = again._predictor_switch.predictor(History([]), time.time())
+                pred = again.estimator.switch.predictor(History([]), time.time())
                 toks = tuple(normalize_cmd_tokens(specs["s0"]["cmd"]))
                 self.assertEqual(astuple(pred.need([ShardQuery(specs["s0"], toks, 0.0)], machine)[0]), got)
-                self.assertEqual(len(again._predictor_switch.calibrator), CAL_MIN_RUNS + 10 + 2)
+                self.assertEqual(len(again.estimator.switch.calibrator), CAL_MIN_RUNS + 10 + 2)
             finally:
                 w.close()
 
@@ -387,7 +387,7 @@ class TestShadowLog(unittest.TestCase):
             home, lines, m, err = self.run_two(td, shadow=False, weights=True, predictor="model")
             self.assertEqual(lines, [])
             self.assertNotIn("failed", err)
-            switch = self.disp._predictor_switch
+            switch = self.disp.estimator.switch
             self.assertEqual(len(switch.calibrator), 0)
             pred = switch.predictor(History([]), time.time())
             self.assertIsInstance(pred, ModelPredictor)

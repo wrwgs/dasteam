@@ -21,7 +21,8 @@ from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
-from ..store.db import LIVE_STATES, LocalStore
+from ..store.common import LIVE_STATES
+from ..store.db import LocalStore
 from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
 from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 
@@ -137,6 +138,7 @@ class TeamMonitor:
         ttl = dict(EVENT_ALERT_TTL_MIN)
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
+        self._active_jobs: list[dict[str, Any]] = []  # read once per pass (`check_once`)
 
     def _down_detail(self, m: dict[str, Any], out: dict[str, Any], reset_passed: bool) -> str:
         """What a `member_down` alert says: the failure, what the member holds, what to do."""
@@ -146,7 +148,7 @@ class TeamMonitor:
         if until:
             head += f" (resets {fmt_ts(float(until), self.config.timezone)})"
         tasks = self.store.list_tasks(owner=key, states=["open"])
-        jobs = [j for j in self.store.list_jobs(active_only=True, limit=500)
+        jobs = [j for j in self._active_jobs
                 if str(j.get("who") or "").lower() == key or str(j.get("who") or "").lower().startswith(key + ".")]
         trees = scratch.owned(self.store, self.config.scratch_root, key) if self.config.scratch_root else []
         held = [part for part in (
@@ -408,7 +410,8 @@ class TeamMonitor:
         # long turn); after that no SubagentStop of a live session will come for it.
         everyone = self.store.who(topic=None, include_all=True)
         tops = {r["agent_key"]: r for r in everyone if not r.get("parent")}
-        active_who = {str(j["who"]).lower() for j in self.store.list_jobs(active_only=True, limit=500)}
+        self._active_jobs = self.store.list_jobs(active_only=True, limit=500)  # this pass's (`_down_detail`)
+        active_who = {str(j["who"]).lower() for j in self._active_jobs}
         if self.subagent_idle_s > 0:
             for sub in everyone:
                 if not sub.get("parent") or sub["state"] in ("done", "retired") or sub["listening"]:

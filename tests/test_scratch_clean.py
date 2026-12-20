@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam import scratch_clean, scratch_report
+from dasteam.scratch import clean as scratch_clean, report as scratch_report
 from dasteam.config import load_config
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.db import LocalStore

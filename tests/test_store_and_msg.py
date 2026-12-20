@@ -17,8 +17,8 @@ from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.client import RemoteStore
-from dasteam.store.db import LocalStore
-from dasteam.util import EX_USAGE, StoreBusy, UsageError
+from dasteam.store.db import MIGRATION_FLOOR, SCHEMA_VERSION, LocalStore
+from dasteam.util import EX_USAGE, StoreBusy, UsageError, host_name
 
 
 class TestStoreAndMsg(unittest.TestCase):
@@ -31,6 +31,25 @@ class TestStoreAndMsg(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+
+    def test_a_new_store_is_current_and_one_below_the_floor_is_refused(self) -> None:
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.store.close()
+        for version in (MIGRATION_FLOOR - 1, 0):  # 0 with tables: a store from before versions
+            with self.subTest(version=version):
+                conn = sqlite3.connect(self.cfg.db_path)
+                conn.execute(f"PRAGMA user_version = {version}")
+                conn.commit()
+                conn.close()
+                with self.assertRaisesRegex(RuntimeError, f"at schema version {version}, below {MIGRATION_FLOOR}, "
+                                                          "the oldest this dasteam opens: open it once with a dasteam from before"):
+                    LocalStore(self.cfg)
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute(f"PRAGMA user_version = {MIGRATION_FLOOR}")
+        conn.commit()
+        conn.close()
+        self.store = LocalStore(self.cfg)  # at the floor: opened as it is
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
     def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
         # A command given --home must use that store even where DASTEAM_URL points at a
@@ -263,7 +282,6 @@ class TestStoreAndMsg(unittest.TestCase):
         import io
         import json
         import os
-        import socket
         from contextlib import redirect_stderr, redirect_stdout
         from unittest import mock
 
@@ -276,7 +294,7 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store.join_session(session_id="s-1", agent="Worker", topics=["one"])
         # A listener already runs for the session (this live process stands in for it).
         self.store.register_listener(listener_id="first", agent="Worker", topics=["one"], mode="direct",
-                                     session_id="s-1", host=socket.gethostname(), pid=os.getpid())
+                                     session_id="s-1", host=host_name(), pid=os.getpid())
         # A second wait queues behind it (here it ends at its timeout) and leaves the live listener alone.
         started = time.monotonic()
         rc, _ = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
@@ -365,7 +383,7 @@ class TestStoreAndMsg(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.store.query_sql("DELETE FROM topics")
 
-    def test_cli_strict_flags_and_import_v1(self) -> None:
+    def test_cli_strict_flags_and_a_round_trip(self) -> None:
         # Unknown flag exits 64 with crisp 1-line error
         err = io.StringIO()
         with redirect_stderr(err):
@@ -389,19 +407,6 @@ class TestStoreAndMsg(unittest.TestCase):
             rc = msg_cli(["--home", str(self.home), "--session", "cli-1", "check"])
             self.assertEqual(rc, 0)
         self.assertIn("hello world", out.getvalue())
-
-        # v1 import
-        v1_dir = Path(self.tmp.name) / "old-topic"
-        v1_dir.mkdir()
-        (v1_dir / "ALICE-REVIEW-1.md").write_text(
-            "To: Bob. From: Alice. 2026-11-30 10:00 AM PST.\n\nPlease inspect patch.\n",
-            encoding="utf-8",
-        )
-        out2 = io.StringIO()
-        with redirect_stdout(out2):
-            rc = msg_cli(["--home", str(self.home), "import-v1", str(v1_dir), "--name", "imported"])
-        self.assertEqual(rc, 0)
-        self.assertIn("imported=1", out2.getvalue())
 
     def test_daemon_http_and_unix_bridge(self) -> None:
         # TCP HTTP+SSE bridge

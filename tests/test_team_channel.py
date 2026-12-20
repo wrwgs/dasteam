@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import os
-import sqlite3
 import tempfile
 import threading
 import unittest
@@ -17,7 +16,7 @@ from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.client import RemoteStore
-from dasteam.store.db import SCHEMA_SQL, SCHEMA_VERSION, LocalStore
+from dasteam.store.db import SCHEMA_SQL, LocalStore
 from dasteam.util import EX_USAGE, UsageError
 
 
@@ -318,37 +317,6 @@ class TestSchemaMigration(unittest.TestCase):
         " reply_to, thread_id, task_id, job_id, broadcast, created_at)"
         " VALUES ('old', ?, 'a', 'A', 'note', 'normal', 's', 'b', NULL, 0, NULL, NULL, 0, 0)"
     )
-
-    def test_v1_database_migrates_and_v1_code_still_works(self) -> None:
-        self.assertNotEqual(self.V1_SQL, SCHEMA_SQL)
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = load_config(home=Path(tmp) / "dasteam", allow_unsafe_fs=True)
-            cfg.db_path.parent.mkdir(parents=True)
-            old = sqlite3.connect(cfg.db_path, isolation_level=None)
-            old.execute("PRAGMA journal_mode = WAL")
-            old.executescript(self.V1_SQL)
-            old.execute("PRAGMA user_version = 1")
-            old.execute("INSERT INTO topics(name, display, description, created_at) VALUES ('old', 'old', '', 0)")
-            old.execute(self.V1_INSERT, (1,))
-
-            store = LocalStore(cfg)
-            try:
-                cols = {r["name"] for r in store.query_sql("PRAGMA table_info(messages)")}
-                self.assertIn("origin_topic", cols)
-                self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-                self.assertIsNone(store.read_messages([1])[0]["origin_topic"])
-                # Reopening is a no-op.
-                LocalStore(cfg).close()
-
-                # Version-1 code on the migrated file: its schema script and its inserts still run.
-                old.executescript(self.V1_SQL)
-                old.execute(self.V1_INSERT, (2,))
-                self.assertEqual(old.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 2)
-                self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            finally:
-                old.close()
-                store.close()
-
 
 if __name__ == "__main__":
     unittest.main()

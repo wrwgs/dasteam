@@ -13,7 +13,6 @@ import secrets
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -29,7 +28,7 @@ from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..util import Conflict, NotFound, UsageError, now_ts, validate_agent
+from ..util import Conflict, NotFound, UsageError, host_name, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -80,6 +79,12 @@ NAME_ATTEMPTS = 3
 NAME_MAX = 32
 
 
+def managed_host(env: Mapping[str, str]) -> str:
+    """This host, as managed teams key and name it: `$DASTEAM_HOST_NAME` when set (a container's
+    name), else `util.host_name()`."""
+    return (env.get(HOST_NAME_ENV) or "").strip() or host_name()
+
+
 def run_model(argv: list[str], env: Mapping[str, str], cwd: str, timeout_s: float) -> str:
     """Run a CLI's non-interactive model call (`CliAdapter.ask_argv`) and return its output. A CLI
     that does not answer in `timeout_s` is ended with its process group (a launcher's children
@@ -113,12 +118,6 @@ def name_prompt(topic: str, names: list[str], rejected: list[str]) -> str:
     if rejected:
         text += f" Not these either, they were rejected: {', '.join(rejected)}."
     return text
-
-
-def managed_host(env: Mapping[str, str]) -> str:
-    """This host, as managed teams key and name it: `$DASTEAM_HOST_NAME` when set (a container's
-    name), else `socket.gethostname()`."""
-    return (env.get(HOST_NAME_ENV) or "").strip() or socket.gethostname()
 
 
 def state_name(host: str) -> str:
@@ -505,7 +504,7 @@ class Managed:
         """A running member moves only from this host (its process and transcripts are here)
         and on its own CLI (a conversation does not change CLIs)."""
         name = running["agent_disp"]
-        if running.get("host") != socket.gethostname():
+        if running.get("host") != host_name():
             raise UsageError(f"{name} runs on {running.get('host')}: a conversation does not move between hosts; "
                              f"end it there (`msg retire`, then exit its CLI), then `add` starts it fresh here")
         if running.get("cli") != cli:
@@ -538,7 +537,7 @@ class Managed:
     def _cli_gone(self, sess: dict[str, Any]) -> bool:
         """Whether `sess` recorded its CLI process on this host and that process no longer exists."""
         pid = int(sess.get("cli_pid") or 0)
-        return pid > 1 and sess.get("host") == socket.gethostname() and not pid_alive(pid)
+        return pid > 1 and sess.get("host") == host_name() and not pid_alive(pid)
 
     def _move(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
               say: Any) -> None:
@@ -858,7 +857,7 @@ class Managed:
         if not fresh and not reset:
             last = self.store.cli_session(agent=m["name"], cli=m["cli"])
             # Transcripts are local: only a conversation of this host resumes here.
-            resume = ad.resume_id(last) if last and last.get("host") == socket.gethostname() else None
+            resume = ad.resume_id(last) if last and last.get("host") == host_name() else None
         if reset:
             prompt = self.render_prompt(team.get("reset_template") or DEFAULT_RESET_TEMPLATE, team, m)
         elif resume:

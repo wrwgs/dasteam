@@ -6,7 +6,6 @@ import importlib.util
 import contextlib
 import io
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ from dasteam.daemon import roles
 from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
 from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.util import host_name
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -33,10 +33,10 @@ class TestSingleton(unittest.TestCase):
             fh = singleton.acquire(path)
             try:
                 h = singleton.holder(path)
-                self.assertEqual((h["host"], h["pid"]), (socket.gethostname(), os.getpid()))
+                self.assertEqual((h["host"], h["pid"]), (host_name(), os.getpid()))
                 with self.assertRaises(singleton.AlreadyRunning) as cm:
                     singleton.acquire(path)
-                self.assertIn(f"pid {os.getpid()} on {socket.gethostname()}", str(cm.exception))
+                self.assertIn(f"pid {os.getpid()} on {host_name()}", str(cm.exception))
             finally:
                 singleton.release(fh)
             self.assertIsNone(singleton.holder(path))  # the file stays; no lock, no holder
@@ -70,7 +70,7 @@ class TestCtrl(unittest.TestCase):
         self.assertIn("dispatcher: started, pid", out)
         rc, out = self.run_ctrl("up", "dispatcher", "--queue", "q")
         self.assertEqual(rc, 0)
-        self.assertIn(f"on {socket.gethostname()} (here)", out)  # already running: not a second one
+        self.assertIn(f"on {host_name()} (here)", out)  # already running: not a second one
         rc, out = self.run_ctrl("restart", "dispatcher", "--queue", "q")
         self.assertEqual(rc, 0, out)
         self.assertIn("stopped pid", out)
@@ -116,23 +116,23 @@ class TestCtrl(unittest.TestCase):
     def test_trainer_runs_only_on_its_train_hosts(self) -> None:
         rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
         self.assertEqual(rc, 1)
-        self.assertIn(f"trainer: {socket.gethostname()} is not in train_hosts under [queues.q]", out)
+        self.assertIn(f"trainer: {host_name()} is not in train_hosts under [queues.q]", out)
         self.assertNotIn("trainer", self.run_ctrl("status", "--queue", "q")[1])  # unnamed: not on this host
-        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
+        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{host_name()}"]\n', encoding="utf-8")
         c = roles.Control(load_config(home=self.home, allow_unsafe_fs=True), "q")
         self.assertEqual(c.command("trainer")[-3:], ["--queue", "q", "train-serve"])
         self.assertEqual(c.lock_path("trainer"), self.home / "queue-q-train.lock")
         self.assertIn("trainer: not running", self.run_ctrl("status", "--queue", "q")[1])
         fh = singleton.acquire(c.lock_path("trainer"))  # as `queue train-serve` holds it
         try:
-            self.assertIn(f"trainer: running, pid {os.getpid()} on {socket.gethostname()} (here)",
+            self.assertIn(f"trainer: running, pid {os.getpid()} on {host_name()} (here)",
                           self.run_ctrl("status", "trainer", "--queue", "q")[1])
         finally:
             singleton.release(fh)
 
     @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "PyTorch is not installed (extra dasteam[train])")
     def test_trainer_up_and_down(self) -> None:
-        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
+        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{host_name()}"]\n', encoding="utf-8")
         with mock.patch.object(roles, "START_WAIT_S", 60.0):  # importing PyTorch takes its time
             rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
         try:
