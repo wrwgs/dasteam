@@ -70,7 +70,7 @@ class ArtifactStore:
         digest, size = sha256_file(src)
         inferred_kind = kind or _infer_kind(src.name)
         if not copy:
-            # Keep external path (mapped via path_maps when resolved)
+            # Keep the external path (it names a file on this machine)
             return {
                 "path": str(src),
                 "abs_path": str(src),

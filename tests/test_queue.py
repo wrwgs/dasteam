@@ -1009,7 +1009,7 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual(disp.series_log.path.name, "queue-testq-series.jsonl")
             [run] = [json.loads(ln) for ln in disp.series_log.path.read_text().splitlines()]
             self.assertEqual(
-                set(run) - {"nfs_meta_ops_s", "nfs_meta_exec_ms"},  # present only on a host with NFS traffic
+                set(run),
                 {"t", "job", "shard", "attempt", "worker", "who", "key_exact", "key_family", "kind", "cores",
                  "wall_s", "exit", "state", "peak_gib", "mean_gib", "peak_at_s", "started_at", "series", "tokens",
                  "memory_v1"},

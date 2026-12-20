@@ -480,7 +480,7 @@ class _ResultsCase(_Case):
             worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)),
                                              queue_local_name=name)
             self.c.add_worker(name, cfg=worker_cfg, work_home=self.tmp / f"home-{name}",
-                              checkouts_dir=self.tmp / f"checkouts-{name}", mirror_root=str(self.tmp / f"mirror-{name}"))
+                              checkouts_dir=self.tmp / f"checkouts-{name}")
         self.c.load.update({"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)})
 
     @property

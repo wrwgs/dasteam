@@ -10,7 +10,7 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 - `src/dasteam/store/` — SQLite WAL + FTS5 `LocalStore` (`db.py`), HTTP/UDS `RemoteStore` (`client.py`), `ArtifactStore` (`artifacts.py`).
 - `src/dasteam/platform/` — macOS + Linux + container-aware `metrics.py`, cgroup v2 / POSIX `containment.py`, and `statfs`-based `fstype.py`.
 - `src/dasteam/msg/` — mailbox service (`wait_for_mail` in-process heartbeats, burst coalescing, cold-context deferral) & CLI.
-- `src/dasteam/queue/` — `queue.toml` (`graph.py`), Job Manifest (`manifest.py`), pure 4-stage `scheduler.py`, two-phase `runner.py`, `dispatcher.py`, `dasteam mirror` (`mirror.py`), & CLI.
+- `src/dasteam/queue/` — `queue.toml` (`graph.py`), Job Manifest (`manifest.py`), pure 4-stage `scheduler.py`, two-phase `runner.py`, `dispatcher.py`, the run-spec rewrite into a checkout (`rewrite.py`), & CLI.
 - `src/dasteam/daemon/` — optional HTTP+SSE bridge (`server.py`), non-LLM SLA/memory `monitor.py`, zero-token Codex `watch.py`.
 - `src/dasteam/adapters/` — Claude Code, Codex (RFC 6455 WS over Unix socket), and `agy` session detection, Stop hook (`stop_hook.py`), and `install.py`.
 - `src/dasteam/tui/` — `dasteam top`: `snapshot.py` gathers the data once; `top.py` renders it for the terminal, `web.py` + `web_page.html` serve it as a live page (`--http`).

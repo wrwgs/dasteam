@@ -375,8 +375,7 @@ class TestCheckoutPool(_Case):
                                   machine=MachineConfig(remote=str(self.git_root)))
         store = LocalStore(cfg)
         w = QueueWorker(store, cfg, name="m2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                        containment=PosixPgidBackend(), work_home=self.tmp / "home2", checkouts_dir=self.trees,
-                        mirror_root=str(self.tmp / "mirror"))
+                        containment=PosixPgidBackend(), work_home=self.tmp / "home2", checkouts_dir=self.trees)
         try:
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
@@ -448,7 +447,7 @@ class _CheckoutJobCase(_Case):
         """Worker m2, on a machine whose config names the git server `remote` (None: none)."""
         self.worker = self.c.add_worker(
             "m2", cfg=dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)),
-            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"))
+            work_home=self.tmp / "home2", checkouts_dir=self.trees)
         self.c.load["m2"] = _metrics()
         return self.worker
 

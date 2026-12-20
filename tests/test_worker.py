@@ -599,7 +599,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     containment=PosixPgidBackend(),
                     work_home=home2,
                     checkouts_dir=root / "checkouts",
-                    mirror_root=str(root / "mirror"),
                 )
 
                 # The dispatcher host has 0.3 GiB of memory room beside the reserve, too little for

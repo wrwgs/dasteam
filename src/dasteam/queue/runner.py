@@ -22,9 +22,9 @@ from ..platform.containment import (
     backend_for_unit,
     disable_transparent_hugepages,
 )
-from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
+from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import archive, checkouts, gittree, mirror, results, source
+from . import archive, checkouts, gittree, results, rewrite, source
 from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -213,7 +213,7 @@ def run_gate(argv: list[str]) -> int:
             atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
                               "file_count": None, "reason": why, "ok": False}))
             return TREE_UNUSABLE_EXIT
-        source_tree = mirror.source_tree_id(rec.get("source_tree"))
+        source_tree = rewrite.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {rec.get('path') or tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
                             "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
@@ -280,9 +280,9 @@ def run_gate(argv: list[str]) -> int:
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
-    env.pop(mirror.SOURCE_TREE_ENV, None)
+    env.pop(rewrite.SOURCE_TREE_ENV, None)
     if source_tree is not None:
-        env[mirror.SOURCE_TREE_ENV] = source_tree
+        env[rewrite.SOURCE_TREE_ENV] = source_tree
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
@@ -311,16 +311,16 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")), tree=ident, share=share,
                                  need_keys=[str(k) for k in tree.get("need_keys") or []])
-        mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
+        mapped = rewrite.rewrite_run_spec(spec, str(src.get("root")), str(path))
         for name in sorted(repos):  # each second repository in its own checkout, its root mapped there
             r = repos[name]
             rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
                                     sync=bool(tree.get("sync")), repository=str(name),
                                     tree=r.get("tree"), share=share)
-            mapped = mirror.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
+            mapped = rewrite.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
     except checkouts.KeysGone:
         raise  # a miss, not an unusable checkout (`run_gate`)
-    except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
+    except (checkouts.CheckoutError, gittree.GitError, rewrite.RewriteError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
                     "ident": ident}, how
@@ -484,9 +484,6 @@ def run_attempt(token_path: str | Path) -> int:
     r_pipe, w_pipe = os.pipe()
     os.set_inheritable(r_pipe, True)
 
-    # This host's NFS client counters at the start, to attribute its metadata latency to the run
-    nfs = NfsSampler()
-    nfs.sample()
     start_ts = now_ts()
     start_mono = time.monotonic()
     timeout_s = spec.get("timeout_s")
@@ -669,9 +666,6 @@ def run_attempt(token_path: str | Path) -> int:
                 receipt["output_bytes"] = archive.output_bytes([str(p) for p in paths])
             except (OSError, ValueError, TypeError):
                 receipt["output_bytes"] = None
-        nfs_meta = nfs_meta_overall(nfs.sample())
-        if nfs_meta is not None:
-            receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta
         series_json = series.to_json()
         if series_json is not None:
             receipt["series"] = series_json

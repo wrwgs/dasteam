@@ -196,10 +196,6 @@
       "seconds": 3.574997,
       "tests": 9
     },
-    "test_mirror": {
-      "seconds": 0.884503,
-      "tests": 22
-    },
     "test_model_status": {
       "seconds": 0.002658,
       "tests": 8
@@ -207,10 +203,6 @@
     "test_model_weights": {
       "seconds": 0.048338,
       "tests": 14
-    },
-    "test_nfs_metrics": {
-      "seconds": 0.597077,
-      "tests": 11
     },
     "test_outage": {
       "seconds": 0.317382,

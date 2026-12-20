@@ -1,31 +1,23 @@
-"""Host trees: writable per-job copies of the workspace (`dasteam tree sync`/`gc`, until they go
-with the mirror), the placement fields the queue ignores, the path rewrite into a checkout
-(`mirror.rewrite_run_spec`), and schema 28. A worker runs no shard in a host tree: every shard runs
-in a checkout of its job's commit (`test_checkouts`)."""
+"""What is left of host trees: the placement fields the queue ignores, the path rewrite into a
+checkout (`rewrite.rewrite_run_spec`), and the schema upgrades. A worker runs no shard in a host
+tree: every shard runs in a checkout of its job's commit (`test_checkouts`)."""
 
 from __future__ import annotations
 
-import io
-import json
 import os
 import sqlite3
-import stat
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
-from unittest import mock
 
-from dasteam.cli import run_cli as dasteam_cli
 from dasteam.config import load_config
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue import mirror
+from dasteam.queue import rewrite
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
-from dasteam.queue.mirror import MirrorStore
 from dasteam.queue.scheduler import PlanResult
-from dasteam.queue.mirror import rewrite_run_spec
+from dasteam.queue.rewrite import rewrite_run_spec
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from test_shard_placement import COMMIT, _history, _plan, _running, _spec, _view
 from cluster import COORDINATOR
@@ -54,7 +46,7 @@ class TempDirCase(unittest.TestCase):
         self.tmp = Path(os.path.realpath(self._td.name))
 
     def tearDown(self) -> None:
-        _chmod_writable(self.tmp)  # the mirror's own trees are read-only
+        _chmod_writable(self.tmp)  # a test's read-only files
         self._td.cleanup()
 
 
@@ -73,206 +65,6 @@ def _commit_workspace(workspace: Path) -> str:
          "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "source")
     return _git(workspace, "rev-parse", "HEAD^{tree}").decode().strip()
 
-
-class TestGitTreeIdentity(TempDirCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.ws = self.tmp / "checkout"
-        self.ws.mkdir()
-        self.file = self.ws / "src.txt"
-        self.file.write_text("original")
-        (self.ws / ".gitignore").write_text("ignored.txt\n")
-        self.tree = _commit_workspace(self.ws)
-
-    def sync(self, source: Path | None = None, name: str = "job") -> dict:
-        return mirror.ensure_tree(self.tmp / "mirror", source or self.ws, self.tmp / name)
-
-    def test_clean_linked_worktree_and_reuse_after_source_change(self) -> None:
-        linked = self.tmp / "linked"
-        _git(self.ws, "worktree", "add", "--detach", str(linked), "HEAD")
-        self.assertTrue((linked / ".git").is_file())
-        first = self.sync(linked)
-        (linked / "src.txt").write_text("edited later")
-        again = self.sync(linked)
-        self.assertEqual(first["source_tree"], self.tree)
-        self.assertEqual(again["source_tree"], self.tree)
-        self.assertTrue(again["reused"])
-
-    def test_tracked_changes_suppress_tree_id_but_untracked_files_do_not(self) -> None:
-        self.file.write_text("edited")
-        dirty = self.sync(name="dirty")
-        self.assertNotIn("source_tree", dirty)
-        self.assertEqual(dirty["source_tree_reason"], "tracked changes")
-        self.file.write_text("original")
-        (self.ws / "untracked").write_text("new")
-        self.assertEqual(self.sync(name="untracked")["source_tree"], self.tree)
-
-    def test_ignored_content_is_not_covered_by_git_tree_id(self) -> None:
-        (self.ws / "ignored.txt").write_text("outside the Git tree")
-        self.assertEqual(self.sync()["source_tree"], self.tree)
-        self.assertTrue((self.tmp / "job" / "ignored.txt").is_file())
-
-    def test_git_metadata_must_describe_the_synced_root(self) -> None:
-        child = self.ws / "child"
-        child.mkdir()
-        self.assertNotIn("source_tree", self.sync(child, "child-job"))
-        external = self.tmp / "non-git"
-        external.mkdir()
-        no_git = self.sync(external, "external-job")
-        self.assertNotIn("source_tree", no_git)
-        self.assertEqual(no_git["source_tree_reason"], "no Git metadata")
-
-    def test_clean_tree_change_during_sync_omits_identity(self) -> None:
-        sync_tree = MirrorStore.sync_tree
-
-        def change_after_copy(store, source, destination, **kwargs):
-            snapshot = sync_tree(store, source, destination, **kwargs)
-            self.file.write_text("replacement")
-            _commit_workspace(self.ws)
-            return snapshot
-
-        with mock.patch.object(MirrorStore, "sync_tree", change_after_copy):
-            result = self.sync()
-            self.assertNotIn("source_tree", result)
-            self.assertEqual(result["source_tree_reason"], "Git tree changed during sync")
-        self.assertNotEqual(_git(self.ws, "rev-parse", "HEAD^{tree}").decode().strip(), self.tree)
-
-    def test_git_errors_are_recorded(self) -> None:
-        with mock.patch("dasteam.queue.mirror.subprocess.check_output", side_effect=OSError("git unavailable")):
-            result = self.sync()
-        self.assertNotIn("source_tree", result)
-        self.assertIn("git unavailable", result["source_tree_reason"])
-
-
-class TestTreeSync(TempDirCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.ws = self.tmp / "ws"
-        (self.ws / "pkg" / "sub").mkdir(parents=True)
-        (self.ws / "a.txt").write_text("alpha")
-        (self.ws / "pkg" / "sub" / "b.txt").write_text("beta")
-        (self.ws / "run.sh").write_text("#!/bin/sh\necho hi\n")
-        os.chmod(self.ws / "run.sh", 0o755)
-        os.symlink("a.txt", self.ws / "link")
-        for excluded in (".lake/build/o", "pkg/.lake/x", "rust/target/debug/y"):
-            (self.ws / excluded).parent.mkdir(parents=True, exist_ok=True)
-            (self.ws / excluded).write_text("output")
-        (self.ws / ".git").write_text("gitdir: elsewhere\n")  # a worktree's .git is a file
-        self.root = self.tmp / "mirror"
-        self.dest = self.tmp / "trees" / "j1" / "ws"
-
-    def test_file_limit_stops_before_copying_any_objects(self) -> None:
-        with mock.patch.object(MirrorStore, "_ingest", side_effect=AssertionError("copy started")) as ingest:
-            with self.assertRaisesRegex(mirror.MirrorError, r"file limit 2: found 3 regular files"):
-                mirror.ensure_tree(self.root, self.ws, self.dest, job="j1", max_files=2)
-            ingest.assert_not_called()
-        self.assertFalse(self.dest.exists())
-        objects = self.root / "objects"
-        self.assertFalse(objects.exists() and any(objects.rglob("*.*")))
-
-    def test_tree_copy_telemetry_distinguishes_reuse_and_cached_snapshot(self) -> None:
-        expected = len(b"alpha") + len(b"beta") + len(b"#!/bin/sh\necho hi\n")
-        cold = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        self.assertEqual(cold["snapshot_bytes"], expected)
-        self.assertEqual(cold["source_bytes_copied"], expected)
-        self.assertFalse(cold["reused"])
-        reused = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        self.assertEqual(reused["snapshot_bytes"], expected)
-        self.assertEqual(reused["source_bytes_copied"], 0)
-        self.assertTrue(reused["reused"])
-        warm = mirror.ensure_tree(self.root, self.ws, self.tmp / "trees" / "j2" / "ws", job="j2")
-        self.assertEqual(warm["snapshot_bytes"], expected)
-        self.assertEqual(warm["source_bytes_copied"], 0)
-        self.assertFalse(warm["reused"])
-
-    def test_file_limit_inclusive_excludes_git_builds_and_links(self) -> None:
-        rec = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1", max_files=3)
-        self.assertEqual(rec["file_count"], 3)
-
-    def test_tree_is_hard_linked_read_only_sources_in_writable_directories(self) -> None:
-        rec = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        self.assertFalse(rec["reused"])
-        files = sorted(str(p.relative_to(self.dest)) for p in self.dest.rglob("*") if not p.is_dir())
-        self.assertEqual(files, ["a.txt", "link", "pkg/sub/b.txt", "run.sh"])  # without .lake, target, .git
-        self.assertEqual(os.readlink(self.dest / "link"), "a.txt")
-        st = os.stat(self.dest / "a.txt")
-        self.assertGreaterEqual(st.st_nlink, 2)  # a hard link of the stored object
-        objects = [p for p in (self.root).rglob("*") if p.is_file() and p.parent.parent.name == "objects"]
-        self.assertIn(st.st_ino, {os.stat(p).st_ino for p in objects})
-        self.assertEqual(stat.S_IMODE(st.st_mode), 0o444)
-        self.assertEqual(stat.S_IMODE(os.stat(self.dest / "run.sh").st_mode), 0o555)
-        # Directories are writable: a build creates its outputs beside the sources
-        (self.dest / "pkg" / ".lake").mkdir()
-        (self.dest / "pkg" / ".lake" / "out").write_text("built")
-        if os.geteuid() != 0:  # root writes through any mode
-            with self.assertRaises(PermissionError):
-                (self.dest / "a.txt").write_text("changed")
-        self.assertEqual((self.ws / "a.txt").read_text(), "alpha")
-        self.assertEqual(mirror.tree_record(self.dest)["snapshot"], rec["snapshot"])
-
-    def test_later_shards_reuse_the_tree_and_a_new_tree_sees_the_new_content(self) -> None:
-        first = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        (self.dest / "out").mkdir()
-        (self.dest / "out" / "lib").write_text("from the first build")
-        (self.ws / "a.txt").write_text("alpha 2")  # after the snapshot
-        again = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        self.assertTrue(again["reused"])
-        self.assertEqual(again["snapshot"], first["snapshot"])
-        self.assertEqual((self.dest / "out" / "lib").read_text(), "from the first build")
-        self.assertEqual((self.dest / "a.txt").read_text(), "alpha")  # a snapshot: not seen there
-        other = mirror.ensure_tree(self.root, self.ws, self.tmp / "trees" / "j2" / "ws", job="j2")
-        self.assertNotEqual(other["snapshot"], first["snapshot"])
-        self.assertEqual((self.tmp / "trees" / "j2" / "ws" / "a.txt").read_text(), "alpha 2")
-
-    def test_an_interrupted_sync_is_redone(self) -> None:
-        self.dest.mkdir(parents=True)  # a tree without its record: an interrupted sync
-        (self.dest / "partial").write_text("x")
-        rec = mirror.ensure_tree(self.root, self.ws, self.dest)
-        self.assertFalse(rec["reused"])
-        self.assertFalse((self.dest / "partial").exists())
-        self.assertEqual((self.dest / "a.txt").read_text(), "alpha")
-
-    def test_collection_keeps_the_objects_of_a_job_tree(self) -> None:
-        mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
-        store = MirrorStore(self.root)
-        store.collect(max_idle_hours=0.0)  # every snapshot tree under srcs/ is idle now
-        self.assertEqual((self.dest / "pkg" / "sub" / "b.txt").read_text(), "beta")
-        self.assertGreaterEqual(os.stat(self.dest / "a.txt").st_nlink, 2)  # the object stayed
-
-    def test_cli_sync_prints_the_snapshot(self) -> None:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = dasteam_cli(["tree", "sync", str(self.ws), str(self.dest), "--root", str(self.root), "--job", "j1"])
-        self.assertEqual(rc, 0)
-        snap = mirror.tree_record(self.dest)["snapshot"]
-        self.assertTrue(buf.getvalue().startswith(f"{self.dest}: snapshot {snap} synced in "), buf.getvalue())
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = dasteam_cli(["--json", "tree", "sync", str(self.ws), str(self.dest), "--root", str(self.root)])
-        self.assertEqual((rc, json.loads(buf.getvalue())["reused"]), (0, True))
-
-
-class TestMirroredFile(TempDirCase):
-    def test_a_file_on_a_network_filesystem_is_read_from_the_mirror_of_its_directory(self) -> None:
-        net = self.tmp / "net"
-        (net / "artifacts" / "out").mkdir(parents=True)
-        lib = net / "artifacts" / "out" / "libx.a"
-        lib.write_bytes(b"archive" * 100)
-        local = self.tmp / "local.a"
-        local.write_bytes(b"local")
-        with mock.patch.object(mirror.fstype, "is_network_fs",
-                               lambda p: os.path.realpath(p).startswith(str(net) + os.sep)):
-            store = MirrorStore(self.tmp / "root", boot="b1")
-            env = mirror.mirror_env({"LIB": str(lib), "OTHER": str(local)}, ["LIB", "OTHER"], store, "j1")
-        self.assertEqual(env["OTHER"], str(local))
-        self.assertTrue(env["LIB"].startswith(str(self.tmp / "root") + os.sep), env["LIB"])
-        self.assertEqual(os.path.basename(env["LIB"]), "libx.a")
-        self.assertEqual(Path(env["LIB"]).read_bytes(), b"archive" * 100)
-
-
-# ------------------------------------------------------------------
-# The worker's path rewrite
-# ------------------------------------------------------------------
 
 class TestPathRewrite(unittest.TestCase):
     def test_workspace_prefix_is_mapped_at_path_boundaries(self) -> None:
@@ -293,7 +85,7 @@ class TestPathRewrite(unittest.TestCase):
         # What the boundaries do not map is refused, also a path that merely ends in the workspace's
         # (the safe side: the run then uses the home build)
         for cmd in (["cc", "-I/w/ws/inc"], ["ls", "/v/w/ws/c"], ["ls", "/w/ws/../other"]):
-            with self.subTest(cmd=cmd), self.assertRaises(mirror.MirrorError):
+            with self.subTest(cmd=cmd), self.assertRaises(rewrite.RewriteError):
                 rewrite_run_spec({"cwd": "/w/ws", "cmd": cmd}, ws, tree)
 
 

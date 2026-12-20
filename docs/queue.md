@@ -412,7 +412,7 @@ All in `$DASTEAM_HOME/logs` unless noted:
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
 | `$DASTEAM_HOME/queue-<name>-runs.bin` | Run-data file: per command its 16 newest runs with their series and the runs that overlapped them (`queue run-data show\|rebuild`) |
 
-Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
+Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows).
 
 ### Logs and out files
 
@@ -467,7 +467,7 @@ checkouts = "/var/lib/dasteam/checkouts"
 
 The table's presence, not an `enabled` key, marks this host a build server for that queue. With no table, `up` starts no worker and `up worker` explicitly says so. `down worker`, `status worker` and `restart worker` preserve lock ownership and manual stop behavior. The actual singleton is `<home>/worker-<q>-<name>.lock`, already acquired by `queue worker`; the controller uses that path, and a second copy cannot start.
 
-Every table row names only worker-local values: `checkouts` (the directory of its Git mirrors and checkouts), `name` (defaults to hostname), `mirror_root`, `cache_dirs`, `cache_cap` and `checkout_limit`. Any other key is rejected. The worker reads it directly; command-line `--checkouts`, `--name`, `--mirror-root`, `--cache-dir`, `--cache-cap` and `--checkout-limit` each override that one value (`--cache-dir` replaces the table's list). More than one `cache_dirs` entry is allowed; the worker prunes a cache only for a listed directory. The queue's target CPU/memory/group limits remain in `[queues.<q>]` rather than duplicated here; `[machine] env`, `[machine] exclusive` and `[local] host_cgroups` stay in their own keys. `[machine] remote` names the git server and must be set independently.
+Every table row names only worker-local values: `checkouts` (the directory of its Git mirrors and checkouts), `name` (defaults to hostname), `cache_dirs`, `cache_cap` and `checkout_limit`. Any other key is rejected. The worker reads it directly; command-line `--checkouts`, `--name`, `--cache-dir`, `--cache-cap` and `--checkout-limit` each override that one value (`--cache-dir` replaces the table's list). More than one `cache_dirs` entry is allowed; the worker prunes a cache only for a listed directory. The queue's target CPU/memory/group limits remain in `[queues.<q>]` rather than duplicated here; `[machine] env`, `[machine] exclusive` and `[local] host_cgroups` stay in their own keys. `[machine] remote` names the git server and must be set independently.
 
 This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the same configuration. It does not introduce a bootstrap executor or special coordinator execution path: the coordinator still schedules without running shards, and a missing worker remains a worker whose heartbeat is absent. The worker's own heartbeat, `worker:<name>:state`, receipt acknowledgement and `MachineServices` continue to own those responsibilities. The controller does not supervise shards or start a service for them. See [machines.md](machines.md#remote-workers) for the single lock and lifecycle.
 

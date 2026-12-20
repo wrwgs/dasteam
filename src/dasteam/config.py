@@ -1,4 +1,4 @@
-"""Configuration discovery, path mapping, and unsafe-FS (virtiofs/NFS) guard."""
+"""Configuration discovery and the unsafe-FS (virtiofs/NFS) guard of the store."""
 
 from __future__ import annotations
 
@@ -70,7 +70,6 @@ class WorkerSettings:
     present: bool = False
     checkouts: str | None = None
     name: str | None = None
-    mirror_root: str | None = None
     cache_dirs: list[str] = field(default_factory=list)
     cache_cap: float | None = None
     checkout_limit: int | None = None
@@ -401,7 +400,6 @@ class DasteamConfig:
     listener_stale_s: float = 90.0
     who_stale_s: float = 1500.0
     allow_unsafe_fs: bool = False
-    path_maps: list[tuple[str, str]] = field(default_factory=list)
     queues: dict[str, QueueConfig] = field(default_factory=dict)
     local: LocalConfig = field(default_factory=LocalConfig)
     machine: MachineConfig = field(default_factory=MachineConfig)
@@ -457,10 +455,6 @@ class DasteamConfig:
         p = Path(rel_or_abs)
         if not p.is_absolute():
             return self.resolved_artifacts_dir / p
-        s = str(p)
-        for src_prefix, dst_prefix in self.path_maps:
-            if s.startswith(src_prefix):
-                return Path(dst_prefix + s[len(src_prefix):])
         return p
 
 
@@ -531,12 +525,12 @@ def _worker_cfg(name: str, raw: Any) -> WorkerSettings:
         return WorkerSettings()
     if not isinstance(raw, dict):
         raise ValueError(f"worker must be a table [queues.{name}.worker]")
-    allowed = {"checkouts", "name", "mirror_root", "cache_dirs", "cache_cap", "checkout_limit"}
+    allowed = {"checkouts", "name", "cache_dirs", "cache_cap", "checkout_limit"}
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(f"queues.{name}.worker: unsupported key {unknown[0]!r}; use only {sorted(allowed)}")
     strings = {}
-    for key in ("checkouts", "name", "mirror_root"):
+    for key in ("checkouts", "name"):
         value = raw.get(key)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"queues.{name}.worker.{key} must be a non-empty string")
@@ -731,11 +725,6 @@ def load_config(
               or bool(merged.get("allow_unsafe_fs", False)))
     )
 
-    path_maps: list[tuple[str, str]] = []
-    for entry in merged.get("path_maps", []):
-        if isinstance(entry, dict) and "from" in entry and "to" in entry:
-            path_maps.append((str(entry["from"]), str(entry["to"])))
-
     queues: dict[str, QueueConfig] = {}
     for qname, qraw in (merged.get("queues") or {}).items():
         if isinstance(qraw, dict):
@@ -755,7 +744,6 @@ def load_config(
         listener_stale_s=float(merged.get("listener_stale_s", 90.0)),
         who_stale_s=float(merged.get("who_stale_s", 1500.0)),
         allow_unsafe_fs=unsafe_flag,
-        path_maps=path_maps,
         queues=queues,
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
         machine=_machine_cfg(merged.get("machine")),
