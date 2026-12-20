@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -13,7 +12,7 @@ from unittest import mock
 from dasteam.config import load_config
 from dasteam.daemon.github import GitHubWatcher
 from dasteam.msg.cli import run_cli as msg_cli
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 from test_github import FakeGitHub
 
@@ -105,21 +104,6 @@ class TestTasks(unittest.TestCase):
         self.assertIn("Priam: created (bug, medium), backlog, PR o/r#9", out)
         self.assertIn("Priam: owner - -> Hector; state backlog -> assigned", out)
         self.assertEqual(self.msg("task", "update", "1", "--pr", "o/r#1", "--no-pr")[0], 64)
-
-    def test_version_5_database_gains_kind_and_pr(self) -> None:
-        self.store.add_task(topic="team-t", title="old", owner="Hector", assigner="Priam", notify=False)
-        self.store.close()
-        conn = sqlite3.connect(self.cfg.db_path)
-        conn.execute("ALTER TABLE tasks DROP COLUMN kind")
-        conn.execute("ALTER TABLE tasks DROP COLUMN pr")
-        conn.execute("PRAGMA user_version = 5")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(self.cfg)
-        t = self.store.list_tasks(states=None)[0]
-        self.assertEqual((t["kind"], t["pr"]), ("task", None))
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-
 
 if __name__ == "__main__":
     unittest.main()

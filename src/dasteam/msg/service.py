@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import os
-import re
 import select
 import signal
-import socket
 import stat
 import sys
 import time
@@ -17,15 +15,10 @@ from typing import Any, Callable
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
 from ..store.client import RemoteStore
-from ..store.db import LocalStore, classify_peer_listeners
+from ..store.common import classify_peer_listeners
+from ..store.db import LocalStore
 from ..platform.local_guard import LocalServerGuard
-from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, now_ts, validate_topic
-
-V1_HEADER_RE = re.compile(
-    r"^To:\s*(?P<to>[^.]+)\.\s*From:\s*(?P<from>[^.]+)\.\s*(?P<date>.*)$",
-    re.IGNORECASE,
-)
-
+from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, host_name, now_ts, validate_topic
 
 # A status is stale once its member has kept working this long after setting it. Activity is
 # the session's last turn (msg commands, turn ends via the Stop hook); a member idling in a wait
@@ -314,7 +307,7 @@ def wait_for_mail(
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
-    my_host = socket.gethostname()
+    my_host = host_name()
     my_pid = os.getpid()
     init_ppid = os.getppid()
     listener_id = f"{my_host}-{my_pid}-{uuid.uuid4().hex[:8]}"
@@ -528,60 +521,3 @@ def export_topic_markdown(
     return len(msgs)
 
 
-def import_v1_topic(
-    store: LocalStore, *, topic_dir: Path, topic_name: str | None = None, limit: int | None = None
-) -> dict[str, int]:
-    """One-way import of a v1 `~/shared/handoff/<topic>` directory into SQLite for FTS searchability."""
-    if not topic_dir.is_dir():
-        raise FileNotFoundError(f"v1 topic directory not found: {topic_dir}")
-    tname = topic_name or topic_dir.name
-    store.create_topic(tname, description=f"imported from {topic_dir}")
-
-    md_files = sorted(
-        (p for p in topic_dir.iterdir() if p.is_file() and p.suffix == ".md" and not p.name.startswith(".")),
-        key=lambda p: (p.stat().st_mtime, p.name),
-    )
-    if limit is not None:
-        md_files = md_files[-limit:]
-
-    imported = 0
-    skipped = 0
-    for p in md_files:
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            skipped += 1
-            continue
-        lines = text.splitlines()
-        if not lines:
-            skipped += 1
-            continue
-        m = V1_HEADER_RE.match(lines[0].strip())
-        if not m:
-            skipped += 1
-            continue
-        raw_to = [x.strip() for x in m.group("to").split(",") if x.strip()]
-        sender = m.group("from").strip()
-        # Infer kind from filename SENDER-KIND-N.md
-        parts = p.stem.split("-")
-        kind = parts[1].lower() if len(parts) >= 3 else "note"
-        if kind == "status":
-            kind = "info"
-        body_start = 1
-        while body_start < len(lines) and (
-            lines[body_start].startswith("Re:") or not lines[body_start].strip()
-        ):
-            body_start += 1
-        body = "\n".join(lines[body_start:]).strip()
-        try:
-            store.record_message(  # history: its senders do not post it now
-                topic=tname,
-                sender=sender,
-                to=raw_to,
-                kind=kind,
-                body=body or p.name,
-            )
-            imported += 1
-        except Exception:
-            skipped += 1
-    return {"imported": imported, "skipped": skipped}

@@ -76,7 +76,7 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 `msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours. A sub-agent's open tasks become yours when it ends, named in one passive notice: close each that is finished.
 
 ## Roles
-- **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md).
+- **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md). Levels and succession are in the manager's page; developers, reviewers and operators need only this skill.
 - **Developer:** implement, diagnose, and run builds and tests through the [queue skill](../queue/SKILL.md). Deliver verified patches to the manager or the reviewer.
 - **Reviewer:** review what you are assigned; answer with findings or a clear pass.
 - **Operator:** run assigned checks through `queue`, report failures and causes to the requester, and retire.

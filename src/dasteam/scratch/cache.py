@@ -14,11 +14,11 @@ a plan needs the separate cross-host queue lease and live revalidation controls 
 """
 
 from __future__ import annotations
+from ..util import host_name
 
 import math
 import os
 import re
-import socket
 import stat
 import time
 from pathlib import Path
@@ -84,7 +84,7 @@ def make_plan(cache_dir: str | Path, *, min_age_s: float = DEFAULT_MIN_AGE_S,
     now = time.time() if now is None else float(now)
     if not math.isfinite(now):
         raise ValueError("plan time must be finite")
-    host = host or socket.gethostname().split(".", 1)[0]
+    host = host or host_name().split(".", 1)[0]
 
     cache_fd, absolute = _open_absolute_dir(Path(cache_dir))
     try:

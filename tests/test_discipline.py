@@ -26,7 +26,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
 from cluster import git_server_toml, git_workspace
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -201,7 +201,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(self.store.conversation_sessions(conversation="conv"), [])  # whole ids only
 
     def test_turn_end_records_the_model(self) -> None:
-        from dasteam.adapters.stop_hook import turn_model
+        from dasteam.adapters.stop_hook import turn_model_effort
         transcript = Path(self.tmp.name) / "t.jsonl"
         # The model that answered, from the newest reply: not a request's (the model asked for,
         # e.g. a router's alias), not a synthetic reply, however far back it is.
@@ -211,18 +211,18 @@ class TestDiscipline(unittest.TestCase):
                  {"type": "api-request", "params": {"model": "claude-router-6363"}, "pad": "x" * 200_000},
                  {"type": "user"}]
         transcript.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
-        self.assertEqual(turn_model({"transcript_path": str(transcript)}), "ccs-kimi-k3.1-pro")
-        self.assertEqual(turn_model({"model": "claude-router-6363", "transcript_path": str(transcript)}), "ccs-kimi-k3.1-pro")
+        self.assertEqual(turn_model_effort({"transcript_path": str(transcript)})[0], "ccs-kimi-k3.1-pro")
+        self.assertEqual(turn_model_effort({"model": "claude-router-6363", "transcript_path": str(transcript)})[0], "ccs-kimi-k3.1-pro")
         codex = Path(self.tmp.name) / "c.jsonl"
         codex.write_text(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-astra"}}) + "\n", encoding="utf-8")
-        self.assertEqual(turn_model({"transcript_path": str(codex)}), "gpt-6.2-astra")
+        self.assertEqual(turn_model_effort({"transcript_path": str(codex)})[0], "gpt-6.2-astra")
         # Without a transcript reply, the hook input's own.
-        self.assertEqual(turn_model({"model": "gpt-6.2-astra", "transcript_path": str(transcript) + ".missing"}), "gpt-6.2-astra")
-        self.assertIsNone(turn_model({"transcript_path": str(transcript) + ".missing"}))
+        self.assertEqual(turn_model_effort({"model": "gpt-6.2-astra", "transcript_path": str(transcript) + ".missing"})[0], "gpt-6.2-astra")
+        self.assertIsNone(turn_model_effort({"transcript_path": str(transcript) + ".missing"})[0])
         # agy names the model by its label, at the top or under `common`; nothing else is taken.
-        self.assertEqual(turn_model({"modelName": "Gemini 4 Neon (Medium)"}), "Gemini 4 Neon (Medium)")
-        self.assertEqual(turn_model({"common": {"modelName": "auto"}}), "auto")
-        self.assertIsNone(turn_model({"modelName": "bad\nlabel"}))
+        self.assertEqual(turn_model_effort({"modelName": "Gemini 4 Neon (Medium)"})[0], "Gemini 4 Neon (Medium)")
+        self.assertEqual(turn_model_effort({"common": {"modelName": "auto"}})[0], "auto")
+        self.assertIsNone(turn_model_effort({"modelName": "bad\nlabel"})[0])
         self.store.touch_turn(session_id="h-sid", model="claude-fable-5-2")
         self.store.touch_turn(session_id="h-sid")  # unknown this time: keeps the last one
         [hector] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
@@ -829,15 +829,6 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(statuses[-1], "[DONE] landed")
         self.assertNotIn("porting the walker", statuses)
 
-    def test_schema_19_adds_its_column_in_place(self) -> None:
-        self.store.close()
-        self.sql("ALTER TABLE sessions DROP COLUMN parent_session")
-        self.sql("PRAGMA user_version = 18")
-        self.store = LocalStore(self.cfg)
-        cols = {r["name"] for r in self.store.query_sql("PRAGMA table_info(sessions)")}
-        self.assertIn("parent_session", cols)
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-
     # Local servers (outside the queue) -------------------------------------------------------
 
     def local_sessions(self) -> tuple[str, str]:
@@ -939,18 +930,6 @@ class TestDiscipline(unittest.TestCase):
                          {10: {10, 11, 12}, 20: {20, 21}})
 
     # Roles --------------------------------------------------------------------------------
-
-    def test_lead_role_becomes_architect(self) -> None:
-        self.sql("UPDATE sessions SET role = 'lead' WHERE session_id = 'h-sid'")
-        self.sql("PRAGMA user_version = 6")
-        self.store.close()
-        self.store = LocalStore(self.cfg)
-        self.assertEqual(self.store.get_session(session_id="h-sid")["role"], "architect")
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        with self.assertRaises(SystemExit) as cm:
-            self.msg("join", "--as", "Hector", "--topic", "team-t", "--role", "lead")
-        self.assertEqual(cm.exception.code, EX_USAGE)
-
 
     # Mail routing: low-traffic members, acknowledgements, requests, relays, queue results --------
 

@@ -1,5 +1,5 @@
 """A build is asked for on a host only when its outputs bind the start of the shard placed there
-(docs/queue.md, "Build outputs per host"): a shard that waits there longer for the work ahead, a
+(docs/scheduling.md, "Build outputs per machine"): a shard that waits there longer for the work ahead, a
 core floor or memory may still be placed elsewhere, since placement is revised every tick. And a
 build asked for on a host that no shard placed in a tick needs there, not started, is withdrawn."""
 

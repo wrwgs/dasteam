@@ -6,7 +6,6 @@ import http.client
 import io
 import json
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -20,7 +19,7 @@ from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.client import RemoteStore
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.tui.web import LOCAL_HOSTS, SEND_MAX, Dashboard, make_handler
 from dasteam.util import EX_USAGE, Conflict, NotFound, UsageError
 
@@ -277,22 +276,6 @@ class TestOwnerQuestionStore(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-
-    def test_migration_from_32(self) -> None:
-        self.store.close()
-        conn = sqlite3.connect(self.cfg.db_path)
-        conn.execute("DROP TABLE owner_questions")
-        conn.execute("PRAGMA user_version = 32")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(self.cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertGreaterEqual(SCHEMA_VERSION, 33)
-        idx = self.store.query_sql("SELECT name FROM pragma_index_list('owner_questions')")
-        self.assertIn("idx_owner_questions_state", {r["name"] for r in idx})
-        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
-        self.assertEqual(self.store.owner_questions()[0]["id"], q["id"])
-
 
 class TestAskOwnerCli(unittest.TestCase):
     def setUp(self) -> None:

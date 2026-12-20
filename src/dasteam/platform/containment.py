@@ -125,10 +125,6 @@ class ContainmentBackend:
         True if any process in the unit was OOM-killed (`oom_kill > 0` or `oom_group_kill > 0`)."""
         return (False, False)
 
-    def unit_oom_killed(self, unit: dict[str, Any]) -> bool:
-        """True if the kernel OOM-killed processes in `unit` (read before `cleanup_unit`)."""
-        return self.unit_oom_events(unit)[1]
-
     def cgroup_mem_breakdown(self) -> dict[str, float] | None:
         """Private memory (GiB) of `init`, `ctl`, and `work/<queue>` cgroups, or None."""
         return None

@@ -18,9 +18,9 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import scratch_report
-from .config import DasteamConfig
-from .scratch_report import BuildRules, fmt_size
+from . import report as scratch_report
+from ..config import DasteamConfig
+from .report import BuildRules, fmt_size
 
 PLAN_VERSION = 1
 DEFAULT_MIN_AGE_S = 24 * 3600
@@ -113,7 +113,7 @@ def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
         facts = row.get("facts")
         if facts is None or "build_outputs" not in facts:
             excluded.append({"tree": tree, "path": "", "owner": row.get("owner"),
-                             "reason": "not in a snapshot with per-build-directory facts; run msg scratch report --fresh"})
+                             "reason": "not in a snapshot with per-build-directory facts; run dasteam scratch report --fresh"})
             continue
         reason = "tree is in use: " + row["in_use"] if row.get("in_use") else authorization(row, caller)
         for build in facts["build_outputs"]:
@@ -236,7 +236,7 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
     tree = row["tree"]
     facts = row.get("facts")
     if facts is None:
-        return None, "not in the snapshot; run msg scratch report --fresh", []
+        return None, "not in the snapshot; run dasteam scratch report --fresh", []
     if row.get("in_use"):
         return None, "tree is in use: " + row["in_use"], []
     if dependents := facts.get("dependents") or []:
@@ -258,7 +258,7 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
         checkout = _PreservationFacts(recorded)
         where = checkout.get("path") or "."
         if checkout.get("facts_version") != scratch_report.CHECKOUT_FACTS_VERSION:
-            return None, f"{where}: checkout facts predate the running code; run msg scratch report --fresh", []
+            return None, f"{where}: checkout facts predate the running code; run dasteam scratch report --fresh", []
         if "answer" in checkout:
             sides = checkout.get("sides") or []
             if checkout["answer"].get("error") or not all(s.get("exact") and s.get("landed") for s in sides):
@@ -705,110 +705,112 @@ def _remove_registered_worktrees(root: Path, item: dict[str, Any]) -> None:
         _git_required(root, "--git-dir", common, "worktree", "prune")
 
 
-def _apply_tier2(config: DasteamConfig, plan: dict[str, Any], caller: str, states: list[dict[str, Any]],
-                 store: Any, root: Path, by_agent: dict[str, Any]) -> list[dict[str, Any]]:
-    items = plan.get("items")
-    if not isinstance(items, list):
-        raise ValueError("plan items are not a list")
-    targets: list[tuple[str, str]] = []
-    for item in items:
+class _Tier1:
+    """A tier-1 item: one build-output directory of a tree, matched by a build rule and old enough."""
+
+    noun, replaced = "path", "directory"
+
+    def __init__(self, config: DasteamConfig, plan: dict[str, Any]) -> None:
+        self.rules = BuildRules(config.scratch_build)
+        self.min_age_s = float(plan["min_age_s"])
+
+    def target(self, item: dict[str, Any]) -> tuple[str, str]:
+        return str(item["tree"]), str(item["path"])
+
+    def result(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {"path": item.get("path")}
+
+    def label(self, item: dict[str, Any]) -> str:
+        return f"{item.get('tree')}/{item.get('path')}"
+
+    def precheck(self, item: dict[str, Any]) -> None:
+        pass
+
+    def before_owner(self, path: Path, item: dict[str, Any], device: int) -> Any:
+        if self.rules.matching_rule(str(path)) is None:
+            raise GuardSkip("no longer matched by a build-output rule")
+        newest_mtime, newest_ctime, root_times = _live_directory_state(path, device)
+        newest = max(newest_mtime, newest_ctime)
+        if time.time() - newest < self.min_age_s:
+            raise GuardSkip(f"modified within the minimum age (newest mtime/ctime {newest:.3f})")
+        return root_times
+
+    def after_owner(self, path: Path, item: dict[str, Any], device: int, row: dict[str, Any], state: Any) -> Any:
+        return state
+
+    def remove(self, root: Path, rel: str, path: Path, item: dict[str, Any], device: int, inode: int,
+               state: Any, result: dict[str, Any]) -> None:
+        _remove_secure(root, rel, device, inode, state)
+
+
+class _Tier2:
+    """A tier-2 item: a whole tree, its checkouts preserved (archives) before it goes."""
+
+    noun, replaced = "tree", "tree"
+
+    def __init__(self, config: DasteamConfig, plan: dict[str, Any]) -> None:
+        self.config = config
+        self.min_age_s = float(plan["min_age_s"])
+
+    def target(self, item: dict[str, Any]) -> tuple[str, str]:
+        return str(item["tree"]), "."
+
+    def result(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {"path": ".", "tier": 2, "archives": []}
+
+    def label(self, item: dict[str, Any]) -> str:
+        return str(item.get("tree"))
+
+    def precheck(self, item: dict[str, Any]) -> None:
+        if item.get("path") not in ("", "."):
+            raise GuardSkip("a tier-2 item must name its whole tree")
+
+    def before_owner(self, path: Path, item: dict[str, Any], device: int) -> Any:
+        return None
+
+    def after_owner(self, path: Path, item: dict[str, Any], device: int, row: dict[str, Any], state: Any) -> Any:
+        _live_directory_state(path, device)  # rejects a mount before git or unlink touches the tree
+        if item.get("checkouts") is None:
+            raise GuardSkip("invalid plan item: checkout state is missing")
+        facts = scratch_report.scan_tree(path, self.config)
+        if preservation_facts(item["checkouts"]) != preservation_facts(facts.get("checkouts") or []):
+            raise GuardSkip("checkout heads or git state changed since the plan")
+        verdict, reason = scratch_report.verdict(facts, None)
+        if item.get("created_verdict") != verdict:
+            raise GuardSkip(f"tree verdict changed since the plan ({verdict}: {reason})")
+        live_row = {**row, "facts": facts, "verdict": verdict, "reason": reason, "in_use": None}
+        rule, why, archives = _tier2_eligibility(self.config, live_row, self.min_age_s, time.time())
+        if why is not None:
+            raise GuardSkip(why)
+        if rule != item.get("rule") or archives != item.get("archives"):
+            raise GuardSkip("preservation rule or archive requirements changed since the plan")
+        return facts, archives
+
+    def remove(self, root: Path, rel: str, path: Path, item: dict[str, Any], device: int, inode: int,
+               state: Any, result: dict[str, Any]) -> None:
+        facts, archives = state
+        by_checkout = {c["path"]: c for c in facts.get("checkouts") or []}
+        for spec in archives:
+            result["archives"].append(_ensure_archive(self.config, item, spec, by_checkout[spec["checkout"]]))
+        _remove_registered_worktrees(root, item)
         try:
-            _item_path(root, item)
-            targets.append((str(item["tree"]), "."))
-        except (GuardSkip, KeyError, TypeError):
-            pass
-    dependents: dict[tuple[str, str], dict[str, Any]] = {}
-    dependent_entries = 0
-    dependent_error = None
-    if targets:
-        try:
-            dependents, dependent_entries = live_dependents(root, targets)
-        except GuardSkip as e:
-            dependent_error = str(e)
-    results: list[dict[str, Any]] = []
-    for number, item in enumerate(items, 1):
-        result = {"time": time.time(), "caller": caller, "tree": item.get("tree"), "path": ".",
-                  "status": "skipped", "bytes_freed": 0, "dependent_scan_entries": dependent_entries,
-                  "tier": 2, "archives": []}
-        try:
-            path, rel = _item_path(root, item)
-            if item.get("path") not in ("", "."):
-                raise GuardSkip("a tier-2 item must name its whole tree")
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise GuardSkip("tree is a symlink or not a directory")
-            device, inode = int(item["device"]), int(item["inode"])
-            if (st.st_dev, st.st_ino) != (device, inode):
-                raise GuardSkip("device/inode changed since the plan (tree was replaced)")
-            row = {"tree": item["tree"], **scratch_report.owner_info(item["tree"], by_agent,
-                                                                     config.scratch_answerer)}
-            if why := authorization(row, caller):
-                raise GuardSkip(why)
-            if why := scratch_report.in_use_now(store, root).get(item["tree"]):
-                raise GuardSkip("tree is in use: " + why)
-            if held := open_files_below(path):
-                raise GuardSkip(held[0])
-            _live_directory_state(path, device)  # rejects a mount before git or unlink touches the tree
-            if item.get("checkouts") is None:
-                raise GuardSkip("invalid plan item: checkout state is missing")
-            facts = scratch_report.scan_tree(path, config)
-            if preservation_facts(item["checkouts"]) != preservation_facts(facts.get("checkouts") or []):
-                raise GuardSkip("checkout heads or git state changed since the plan")
-            verdict, reason = scratch_report.verdict(facts, None)
-            if item.get("created_verdict") != verdict:
-                raise GuardSkip(f"tree verdict changed since the plan ({verdict}: {reason})")
-            live_row = {**row, "facts": facts, "verdict": verdict, "reason": reason, "in_use": None}
-            rule, why, archives = _tier2_eligibility(config, live_row, float(plan["min_age_s"]), time.time())
-            if why is not None:
-                raise GuardSkip(why)
-            if rule != item.get("rule") or archives != item.get("archives"):
-                raise GuardSkip("preservation rule or archive requirements changed since the plan")
-            if dependent_error is not None:
-                raise GuardSkip(dependent_error)
-            dependent = dependents.get((str(item["tree"]), "."))
-            if dependent is not None:
-                raise GuardSkip(scratch_report.dependent_reason(dependent))
-            by_checkout = {c["path"]: c for c in facts.get("checkouts") or []}
-            for spec in archives:
-                result["archives"].append(_ensure_archive(config, item, spec, by_checkout[spec["checkout"]]))
-            _remove_registered_worktrees(root, item)
-            try:
-                remaining = os.lstat(path)
-            except FileNotFoundError:
-                remaining = None
-            if remaining is not None:
-                if (remaining.st_dev, remaining.st_ino) != (device, inode):
-                    raise GuardSkip("tree was replaced while its worktrees were removed")
-                _remove_secure(root, rel, device, inode, (remaining.st_mtime, remaining.st_ctime))
-            result.update({"status": "removed", "reason": "", "bytes_freed": int(item.get("frees") or 0)})
+            remaining = os.lstat(path)
         except FileNotFoundError:
-            result["reason"] = "already absent"
-        except GuardSkip as e:
-            result["reason"] = str(e)
-        except OSError as e:
-            result["reason"] = f"removal failed: {e.strerror or e}"
-        except (KeyError, TypeError, ValueError) as e:
-            result["reason"] = f"invalid plan item: {e}"
-        results.append(result)
-        _log_result(config, result)
-        print(f"[{number}/{len(items)}] {result['status']} {item.get('tree')}: "
-              + (f"frees >= {fmt_size(result['bytes_freed'])}" if result["status"] == "removed"
-                 else result["reason"]), flush=True)
-    return results
+            return
+        if (remaining.st_dev, remaining.st_ino) != (device, inode):
+            raise GuardSkip("tree was replaced while its worktrees were removed")
+        _remove_secure(root, rel, device, inode, (remaining.st_mtime, remaining.st_ctime))
 
 
 def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states: list[dict[str, Any]],
                store: Any) -> list[dict[str, Any]]:
-    """Apply a caller-written tier-1 or tier-2 plan. Every guard failure is a skip, never force."""
-    if plan.get("version") == PLAN_VERSION and plan.get("tier") == 2:
-        if config.scratch_root is None or plan.get("root") != str(config.scratch_root):
-            raise ValueError("the plan's scratch root does not match [scratch] root")
-        if str(plan.get("caller") or "").lower() != caller.lower():
-            raise PermissionError(f"plan was written by {plan.get('caller') or 'nobody'}, not {caller}")
-        lower_priority()
-        return _apply_tier2(config, plan, caller, states, store, config.scratch_root,
-                            {a["agent"]: a for a in states})
-    if plan.get("version") != PLAN_VERSION or plan.get("tier") != 1:
+    """Apply a caller-written tier-1 or tier-2 plan. Every guard failure is a skip, never force.
+
+    Each item is checked again as it is reached: its path, its device and inode, the tier's own
+    checks (tier 1: the build rule and the minimum age; tier 2: the whole tree, its checkout facts,
+    verdict and eligibility), the caller's authority, the tree's use, open files and live
+    dependents; then the tier removes it (tier 2 after its archives and worktrees)."""
+    if plan.get("version") != PLAN_VERSION or plan.get("tier") not in (1, 2):
         raise ValueError("not a tier-1 scratch plan")
     if config.scratch_root is None or plan.get("root") != str(config.scratch_root):
         raise ValueError("the plan's scratch root does not match [scratch] root")
@@ -817,7 +819,7 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
     lower_priority()
     root = config.scratch_root
     by_agent = {a["agent"]: a for a in states}
-    rules = BuildRules(config.scratch_build)
+    tier: _Tier1 | _Tier2 = _Tier2(config, plan) if plan["tier"] == 2 else _Tier1(config, plan)
     results: list[dict[str, Any]] = []
     items = plan.get("items")
     if not isinstance(items, list):
@@ -826,7 +828,7 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
     for item in items:
         try:
             _item_path(root, item)
-            targets.append((str(item["tree"]), str(item["path"])))
+            targets.append(tier.target(item))
         except (GuardSkip, KeyError, TypeError):
             pass  # the item's ordinary validation below reports its invalid plan entry
     dependents: dict[tuple[str, str], dict[str, Any]] = {}
@@ -838,23 +840,18 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
         except GuardSkip as e:
             dependent_error = str(e)
     for number, item in enumerate(items, 1):
-        result = {"time": time.time(), "caller": caller, "tree": item.get("tree"), "path": item.get("path"),
+        result = {"time": time.time(), "caller": caller, "tree": item.get("tree"), **tier.result(item),
                   "status": "skipped", "bytes_freed": 0, "dependent_scan_entries": dependent_entries}
         try:
             path, rel = _item_path(root, item)
+            tier.precheck(item)
             st = os.lstat(path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise GuardSkip("path is a symlink or not a directory")
+                raise GuardSkip(f"{tier.noun} is a symlink or not a directory")
             device, inode = int(item["device"]), int(item["inode"])
             if (st.st_dev, st.st_ino) != (device, inode):
-                raise GuardSkip("device/inode changed since the plan (directory was replaced)")
-            if rules.matching_rule(str(path)) is None:
-                raise GuardSkip("no longer matched by a build-output rule")
-            newest_mtime, newest_ctime, root_times = _live_directory_state(path, device)
-            newest = max(newest_mtime, newest_ctime)
-            now = time.time()
-            if now - newest < float(plan["min_age_s"]):
-                raise GuardSkip(f"modified within the minimum age (newest mtime/ctime {newest:.3f})")
+                raise GuardSkip(f"device/inode changed since the plan ({tier.replaced} was replaced)")
+            state = tier.before_owner(path, item, device)
             row = {"tree": item["tree"], **scratch_report.owner_info(item["tree"], by_agent,
                                                                      config.scratch_answerer)}
             if why := authorization(row, caller):
@@ -863,12 +860,13 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
                 raise GuardSkip("tree is in use: " + why)
             if held := open_files_below(path):
                 raise GuardSkip(held[0])
+            state = tier.after_owner(path, item, device, row, state)
             if dependent_error is not None:
                 raise GuardSkip(dependent_error)
-            dependent = dependents.get((str(item["tree"]), str(item["path"])))
+            dependent = dependents.get(tier.target(item))
             if dependent is not None:
                 raise GuardSkip(scratch_report.dependent_reason(dependent))
-            _remove_secure(root, rel, device, inode, root_times)
+            tier.remove(root, rel, path, item, device, inode, state, result)
             result.update({"status": "removed", "reason": "", "bytes_freed": int(item.get("frees") or 0)})
         except FileNotFoundError:
             result["reason"] = "already absent"
@@ -880,7 +878,7 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
             result["reason"] = f"invalid plan item: {e}"
         results.append(result)
         _log_result(config, result)
-        print(f"[{number}/{len(items)}] {result['status']} {item.get('tree')}/{item.get('path')}: "
+        print(f"[{number}/{len(items)}] {result['status']} {tier.label(item)}: "
               + (f"frees >= {fmt_size(result['bytes_freed'])}" if result["status"] == "removed"
                  else result["reason"]), flush=True)
     return results

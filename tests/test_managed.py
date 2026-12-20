@@ -12,7 +12,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam import ctrl
+from dasteam.daemon import roles
 from dasteam.adapters.codex import default_codex_socket
 from dasteam.adapters.launch import adapter
 from dasteam.adapters.stop_hook import evaluate_stop_hook
@@ -31,7 +30,7 @@ from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV,
-                                  MANAGED_START_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
+                                  MANAGED_START_ENV, MEMBER_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
@@ -40,7 +39,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.platform import process
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
@@ -50,6 +49,19 @@ from http.server import BaseHTTPRequestHandler
 def remote(home: str | None = None) -> list[str]:  # of `home`, the one a fake pane runs with, else the process's
     sock = Path(home) / ".codex" / "app-server-control" / "app-server-control.sock" if home else default_codex_socket()
     return ["--remote", f"unix://{sock}"]
+
+
+def cli_args(argv: str) -> list[str]:
+    """A recorded Codex command line without the options that set its tool commands' environment
+    (`test_codex_tool_commands_are_in_the_members_session` checks those)."""
+    args = argv.splitlines()
+    keep: list[str] = []
+    while args:
+        if args[0] == "-c" and len(args) > 1 and args[1].startswith("shell_environment_policy.set."):
+            del args[:2]
+        else:
+            keep.append(args.pop(0))
+    return keep
 
 RESUME_PROMPT = ('Your session was restarted: re-arm your listener (background `msg wait --status "..." --free <your free slots>`) '
                  "and continue.")
@@ -130,41 +142,19 @@ class TestStore(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_a_member_keeps_its_gateway_and_older_stores_gain_the_column(self) -> None:
+    def test_a_member_keeps_its_gateway(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
         self.store.add_managed_member(topic="alpha", name="Iris", cli="agy", role="developer", cwd="/w", proxy="staging")
         self.store.add_managed_member(topic="alpha", name="Grace", cli="grok", role="developer", cwd="/w")
         self.assertEqual([(m["name"], m["proxy"]) for m in self.store.list_managed_members(topic="alpha")],
                          [("Iris", "staging"), ("Grace", None)])
-        cfg = self.store.config
-        self.store.close()
-        conn = sqlite3.connect(cfg.db_path)  # a store of version 40, before the column
-        conn.execute("ALTER TABLE managed_members DROP COLUMN proxy")
-        conn.execute("PRAGMA user_version = 40")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertEqual(self.store.managed_member(topic="alpha", name="Iris")["proxy"], None)
 
-    def test_a_team_keeps_its_reset_template_and_older_stores_gain_the_column(self) -> None:
+    def test_a_team_keeps_its_reset_template(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t",
                                        reset_template="Back, {name}.")
         self.assertEqual(self.store.managed_team(host="h1")["reset_template"], "Back, {name}.")
         self.store.update_managed_team(host="h1", reset_template="Again, {name}.")
         self.assertEqual(self.store.rehost_managed_team(old="h1", host="h2")["reset_template"], "Again, {name}.")
-        cfg = self.store.config
-        self.store.close()
-        conn = sqlite3.connect(cfg.db_path)  # a store of version 41, before the column
-        conn.execute("ALTER TABLE managed_teams DROP COLUMN reset_template")
-        conn.execute("PRAGMA user_version = 41")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(cfg)  # migrates
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertGreaterEqual(SCHEMA_VERSION, 42)
-        self.assertIsNone(self.store.managed_team(host="h2")["reset_template"])
-        self.assertEqual(self.store.update_managed_team(host="h2", reset_template="R")["reset_template"], "R")
 
     def test_one_team_per_host_and_one_host_per_topic(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
@@ -273,6 +263,11 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(codex.launch_argv("hi", "T1", proxy="staging"),
                          ["codex", "--proxy=staging", "resume", "T1", "hi"])  # a gateway session runs without the shared server
         self.assertNotIn("--remote", codex.launch_argv("hi", None, proxy="prod"))
+        # Codex sets its tool commands' environment by options (they run in the shared server);
+        # a CLI that runs them below itself passes them on by inheritance.
+        self.assertEqual(codex.launch_argv("hi", "T1", tool_env={"A": 'x"y'}),
+                         ["codex", "resume", *remote(), "-c", 'shell_environment_policy.set.A="x\\"y"', "T1", "hi"])
+        self.assertEqual(claude.launch_argv("hi", None, tool_env={"A": "x"}), ["claude", "hi"])
         self.assertEqual(agy.launch_argv("hi", None, proxy="prod"), ["agy", "--proxy=prod", "--prompt-interactive", "hi"])
         with self.assertRaisesRegex(ValueError, "grok is not launched through the LLM gateway launcher"):
             grok.launch_argv("hi", None, proxy="prod")
@@ -298,7 +293,7 @@ class TestManagedTmux(unittest.TestCase):
         self.assertEqual(mg.host, "dev2")
         self.assertEqual(Managed(self.h.store, self.h.config, tmux=self.h.tmux, env=self.h.env).host,
                          socket.gethostname())
-        self.h.config.queue_local_name = "allegro"  # shared by every container: not the host
+        self.h.config.machine.name = "allegro"  # shared by every container: not the host
         self.assertEqual(mg.create("alpha")["host"], "dev2")
         self.assertEqual(mg.list()[0]["host"], "dev2")
         # a second container configured with the same name is the same host: refused
@@ -324,6 +319,28 @@ class TestManagedTmux(unittest.TestCase):
         self.assertIn("alpha is managed on dev2 (was h1)", out.getvalue())
         self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "dev2")
 
+    def test_codex_tool_commands_are_in_the_members_session(self) -> None:
+        """Codex runs a thread's tool commands in the host's shared server, whose environment is not
+        the client's: the member's session reaches them only through the thread's
+        `shell_environment_policy.set`, so its first `msg join` passes `join_refusal`."""
+        self.mg.create("alpha")
+        self.add("Ares", cli="codex")
+        argv = self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines()
+        client = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "codex-Ares.env").splitlines()
+                      if "=" in line)
+        prefix = "shell_environment_policy.set."
+        tool = {}  # what Codex sets in a tool command over the server's environment, here none of the member's
+        for flag, value in zip(argv, argv[1:]):
+            if flag == "-c" and value.startswith(prefix):
+                name, toml = value[len(prefix):].split("=", 1)
+                tool[name] = json.loads(toml)
+        self.assertEqual(tool, {"DASTEAM_URL": "",  # none in the client: empty, which is unset
+                                **{k: client[k] for k in MEMBER_ENV if k in client and k != MANAGED_START_ENV}})
+        self.assertEqual(tool[MANAGED_ENV], "alpha/Ares")
+        self.assertEqual(tool["TMUX"], client["TMUX"])
+        self.assertIsNone(join_refusal(self.h.store, "Ares", ["alpha"], tool))
+        self.assertIsNotNone(join_refusal(self.h.store, "Ares", ["alpha"], {}))  # the server's own environment
+
     def test_create_add_list_attach_remove_destroy(self) -> None:
         team = self.mg.create("alpha", "You are {name} ({role}) of {team} on {host} in {cwd}.")
         self.assertTrue(team["server_started"])
@@ -335,7 +352,7 @@ class TestManagedTmux(unittest.TestCase):
         self.add("Ares", cli="codex", prompt="Only for Ares")
         argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
         self.assertEqual(argv, ["--model", "opus", "--flag", f"You are Hermes (developer) of alpha on h1 in {self.h.work}."])
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Only for Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Only for Ares"])
         env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
         self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
         self.assertEqual(env[MANAGED_START_ENV],
@@ -571,12 +588,12 @@ class TestLifecycle(unittest.TestCase):
         self.mg.add("Hermes", cli="codex", role="developer", cwd=str(self.h.work),
                     model="m", args=["--no-alt-screen"], prompt="First input")
         self.argv = self.h.out / "codex-Hermes.argv"
-        self.assertEqual(self.next_argv(), [*remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "First input"])
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), [*remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "First input"])
         self.h.store.join_session(session_id="SESSION", thread_id="THREAD", agent="Hermes",
                                   topics=["alpha"], cli="codex", host=socket.gethostname())
         self.argv.unlink()
         self.mg.restart("Hermes")
-        self.assertEqual(self.next_argv(),
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)),
                          ["resume", *remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "THREAD",
                           "Welcome back, Hermes of alpha."])
 
@@ -769,7 +786,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
         self.assertIn("close its old terminal", " ".join(said))
         self.assertNotIn("ending its running CLI", " ".join(said))
 
@@ -784,7 +801,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(m["moved"])
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])
         self.assertIn("close its old terminal", " ".join(said))
 
     def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
@@ -1057,12 +1074,12 @@ class TestBridge(unittest.TestCase):
         self.assertEqual((code, res.get("started")), (200, True), res)
         self.assertIn("Rejoin alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
         code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "explode"}, token=self.token)
-        self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset)"))
+        self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset, remove)"))
 
         code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hi Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hi Ares"])
         code, res = http_json(self.url, "POST", "/add", {"name": "Iris", "cli": "agy", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi", "proxy": "prod"},
                               token=self.token)
@@ -1084,6 +1101,19 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("does not run", res["error"])
         self.assertFalse(self.h.tmux.running())
+
+    def test_bridge_remove_keeps_the_active_refusal_and_removes_asleep(self) -> None:
+        self.h.store.join_session(session_id="S-Hermes", agent="Hermes", topics=["alpha"], cli="claude", host="h1")
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Hermes has not retired (`msg retire --as Hermes`, or `remove --force`)", res["error"])
+        self.assertIsNotNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.h.store.leave_session(session_id="S-Hermes", done_status="DONE")
+        self.mg.stop("Hermes")
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove", "fresh": False}, token=self.token)
+        self.assertEqual((code, res["name"]), (200, "Hermes"), res)
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
 
     def test_file_reads_a_named_text_file_read_only(self) -> None:
         (self.h.work / "src").mkdir()
@@ -1237,74 +1267,78 @@ class TestBridge(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(self.h.tmux.panes()["Hermes"].dead)  # the member runs on
 
-    def test_activity_flags_and_refresh_error_handling(self) -> None:
-        ws = websocket.connect(self.url, "/attach/hermes?cols=100&rows=30",
-                               headers={"Authorization": f"Bearer {self.token}"})
+    def test_an_inactive_client_keeps_the_size_and_drops_its_resizes(self) -> None:
+        # Two pages attached to one session: B idle (a browser on an unused machine), A used last.
+        # A losing focus must not hand the window to B (task #5531): with `ignore-size` on A, tmux
+        # sized the window by B, the only client left in its sizing.
+        attach = lambda cols, rows: websocket.connect(self.url, f"/attach/hermes?cols={cols}&rows={rows}",
+                                                       headers={"Authorization": f"Bearer {self.token}"})
+        tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
+        window = lambda: tmux("display-message", "-p", "-t", "=Hermes:", "#{window_width}x#{window_height}")
+        idle = attach(80, 24)
         try:
-            read_until(ws, b"ready-claude")
-            ws.send_text(json.dumps({"active": False}))
-            self.wait_for("hidden client still counts toward the window size",
-                          lambda: "ignore-size" in self.h.tmux.run("list-clients", "-F", "#{client_flags}").stdout)
-            ws.send_text(json.dumps({"active": True}))
-            self.wait_for("visible client is still ignored",
-                          lambda: "ignore-size" not in self.h.tmux.run("list-clients", "-F", "#{client_flags}").stdout)
-
-            run = self.h.tmux.run
-            def fail_refresh(*args, **kwargs):
-                if args[0] == "refresh-client":
-                    raise TmuxError("test refresh failure")
-                return run(*args, **kwargs)
-
-            error = io.StringIO()
-            with mock.patch.object(self.h.tmux, "run", side_effect=fail_refresh), redirect_stderr(error):
-                ws.send_text(json.dumps({"active": True}))
-                self.wait_for("refresh error was not logged",
-                              lambda: "activity: test refresh failure" in error.getvalue())
-                ws.send_text(json.dumps({"resize": [110, 36]}))
-                self.wait_for("the attachment died instead of accepting another resize",
-                              lambda: self.h.tmux.run("list-clients", "-F", "#{client_width}x#{client_height}")
-                              .stdout.strip() == "110x36")
-            self.assertEqual(error.getvalue().count("activity: test refresh failure"), 1)
+            read_until(idle, b"ready-claude")
+            used = attach(120, 40)
+            try:
+                read_until(used, b"ready-claude")
+                used.send_binary(b"x")
+                self.wait_for("the window did not take the size of the client used last",
+                              lambda: window() == "120x40")
+                used.send_text(json.dumps({"active": False}))
+                used.send_text(json.dumps({"resize": [100, 30]}))  # an inactive client's resize is dropped
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    self.assertEqual(window(), "120x40", "the window left the inactive client used last")
+                    self.assertEqual(sorted(tmux("list-clients", "-F", "#{client_width}x#{client_height}").split()),
+                                     ["120x40", "80x24"])
+                    time.sleep(0.05)
+                self.assertNotIn("ignore-size", tmux("list-clients", "-F", "#{client_flags}"))
+                idle.send_binary(b"y")  # a client that is used takes the window, as `window-size latest` says
+                self.wait_for("the window did not follow the client used last", lambda: window() == "80x24")
+                used.send_text(json.dumps({"active": True}))
+                used.send_text(json.dumps({"resize": [110, 36]}))
+                self.wait_for("an active client's resize did not apply", lambda: window() == "110x36")
+            finally:
+                used.close()
+                used.release()
         finally:
-            ws.close()
-            ws.release()
+            idle.close()
+            idle.release()
 
 
-class TestCtrlEntry(unittest.TestCase):
+class TestDaemonRoles(unittest.TestCase):
     def test_bridge_runs_by_default_only_on_the_managed_team_host(self) -> None:
         self.enterContext(mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "dev2"}))
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             cfg = load_config(home=home, allow_unsafe_fs=True)
-            c = ctrl.Ctrl(cfg, "default")
+            c = roles.Control(cfg, "default")
             store = LocalStore(cfg)
             self.addCleanup(store.close)
             store.create_topic("other")
             store.create_managed_team(host="other-host", topic="other", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
             cfg.managed["enabled"] = True  # existing config still requires a registered local team
-            err = io.StringIO()
-            with redirect_stderr(err):
-                self.assertEqual(c.up("managed"), 1)
-            self.assertIn("no managed team", err.getvalue())
+            self.assertEqual(roles.ROLES["managed"].refusal(c), "managed: no managed team on dev2")
+            with self.assertRaisesRegex(UsageError, "managed runs inside `serve`: use `dasteam up serve`"):
+                c.up("managed")
 
             cfg.managed.clear()
             store.create_topic("alpha")
-            cfg.queue_local_name = "allegro"  # shared by every container: a team keyed by it is not here
+            cfg.machine.name = "allegro"  # shared by every container: a team keyed by it is not here
             store.create_managed_team(host="allegro", topic="alpha", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
             store.rehost_managed_team(old="allegro", host="dev2")
             self.assertTrue(c.bridges_here())
-            self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
             self.assertEqual(c.lock_path("managed").name, "managed-dev2.lock")
-            with (mock.patch("dasteam.ctrl.load_config", return_value=cfg),
-                  mock.patch.object(ctrl.Ctrl, "up", return_value=0) as up):
-                self.assertEqual(ctrl.run_cli(["up"]), 0)
-                self.assertIn(mock.call("managed"), up.call_args_list)
-                cfg.managed["enabled"] = False
-                up.reset_mock()
-                self.assertEqual(ctrl.run_cli(["up"]), 0)
+            self.assertTrue(roles.ROLES["managed"].wanted(c))  # `serve` runs the bridge here
+            with (mock.patch("dasteam.cli.load_config", return_value=cfg),
+                  mock.patch.object(roles.Control, "up", return_value=0) as up):
+                self.assertEqual(run_cli(["up"]), 0)
+                self.assertIn(mock.call("serve"), up.call_args_list)
                 self.assertNotIn(mock.call("managed"), up.call_args_list)
+                cfg.managed["enabled"] = False
+                self.assertFalse(roles.ROLES["managed"].wanted(c))
 
     def test_bridge_listen_defaults_to_separate_port_and_keeps_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -1316,7 +1350,7 @@ class TestCtrlEntry(unittest.TestCase):
                 args = mock.Mock(managed_cmd="serve", listen=None)
                 self.assertEqual(run_managed(args, store, cfg), 0)
                 serve.assert_called_once_with(store, cfg, "127.0.0.1:8767")
-                self.assertNotEqual(ctrl.Ctrl(cfg, "default").listen(), "127.0.0.1:8767")
+                self.assertNotEqual(roles.Control(cfg, "default").listen(), "127.0.0.1:8767")
 
                 cfg.managed["listen"] = "100.64.0.1:9000"
                 self.assertEqual(run_managed(args, store, cfg), 0)
@@ -1457,7 +1491,7 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
                          self.dash.token)
         self.assertEqual((code, res.get("name")), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hello Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hello Ares"])
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
 

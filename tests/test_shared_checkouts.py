@@ -1,4 +1,4 @@
-"""A build runs once per build key per build server (docs/queue.md, "Build outputs per host"): a
+"""A build runs once per build key per build server (docs/scheduling.md, "Build outputs per machine"): a
 checkout is of one source identity, and every job of that identity on a server runs in it, so a
 second job's build of the same key does not run there; a job whose writers return results changes
 its tree, so its checkout is its own. Jobs here run on the coordinator's build server alone (a

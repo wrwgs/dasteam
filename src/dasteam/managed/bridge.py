@@ -29,7 +29,7 @@ import termios
 import threading
 import pty
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -60,11 +60,6 @@ _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); o
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
-
-
-def ignore_size(tty: str, active: bool, refresh: Callable[..., Any]) -> None:
-    """Size this client only while its page is active, using tmux's real client identifier."""
-    refresh("refresh-client", "-t", tty, "-f", "!ignore-size" if active else "ignore-size")
 
 
 def lock_name(host: str) -> str:
@@ -163,7 +158,7 @@ class Bridge:
     def code_state(self) -> dict[str, Any]:
         """Whether the code this bridge runs is still its checkout's: `current` is false once a
         loaded source file changed (an update of the checkout), and the bridge needs a restart
-        (`dasteam_ctrl restart managed`) to serve the dashboard of the new code."""
+        (`dasteam restart serve`) to serve the dashboard of the new code."""
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def refresh(self) -> None:
@@ -202,14 +197,16 @@ class Bridge:
             return self._controls.setdefault(name.lower(), threading.Lock())
 
     def control(self, name: str, action: str, fresh: bool) -> dict[str, Any]:
-        """Start, stop, restart or reset a member, one control at a time per member (`fresh`: of
-        start and restart)."""
+        """Start, stop, restart, reset or remove a member, one control at a time per member (`fresh`:
+        of start and restart). Removal uses the managed command's own retirement check, never force."""
         if action not in CONTROLS:
             raise UsageError(f"unknown control {action!r} ({', '.join(CONTROLS)})")
         lock = self.control_lock(name)
         if not lock.acquire(blocking=False):
             raise Conflict(f"a control of {name} is running")
         try:
+            if action == "remove":
+                return self.mg.remove(name)  # deliberately no force: remove keeps its active-session refusal
             if action == "stop":
                 return self.mg.stop(name)
             if action == "reset":
@@ -367,7 +364,6 @@ class Bridge:
         set_size(master, cols, rows)
         env = {k: v for k, v in self.mg.tmux.env.items() if k != "TMUX"}
         env["TERM"] = "xterm-256color"
-        client_tty = os.ttyname(slave)
         try:
             proc = subprocess.Popen([sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session)],
                                     stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
@@ -404,12 +400,10 @@ class Bridge:
                     if "active" in ctl:
                         if type(ctl["active"]) is not bool:
                             raise TypeError("active must be a boolean")
+                        # Only this client's resizes stop. It stays in tmux's sizing: flagging it
+                        # `ignore-size` would hand the window to another attached client, however
+                        # idle, while `window-size latest` keeps it with the client used last.
                         active = ctl["active"]
-                        try:
-                            ignore_size(client_tty, active, self.mg.tmux.run)
-                        except TmuxError as e:  # a detached client must not end this attachment loop
-                            print(f"dasteam managed serve: {session} {client_tty}: activity: {e}",
-                                  file=sys.stderr, flush=True)
                         continue
                     if not active:
                         continue  # an inactive client never changes the tmux size
@@ -570,7 +564,7 @@ def make_server(bridge: Bridge, listen: str) -> ThreadingHTTPServer:
     return server
 
 
-def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
+def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None) -> int:
     bridge = Bridge(store, config)
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
@@ -578,7 +572,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
     team = bridge.team["topic"] if bridge.team else "none yet"
     try:
         serve_until_signalled(
-            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
+            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True), stop=stop,
         )
     finally:
         bridge.stop.set()

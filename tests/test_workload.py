@@ -1,15 +1,13 @@
 """The optional workload contract preserves the command history keys."""
 
 import hashlib
-import sqlite3
 import random
 import string
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 
-from dasteam.config import QueueConfig, load_config
+from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.mem_spread import GLOBAL_EVERY, GLOBAL_MIN
@@ -18,7 +16,6 @@ from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter
 from dasteam.queue.scheduler import History
 from dasteam.queue.workload_model import identity
-from dasteam.store.db import LocalStore, SCHEMA_VERSION
 from dasteam.util import UsageError
 
 
@@ -257,28 +254,6 @@ class TestWorkload(unittest.TestCase):
         self.assertEqual(hist.shard_mem_profile_gib(spec)[0], 2)
         self.assertEqual(len(hist.rows), 150)
         self.assertEqual(hist.family_spread(family)[0], 150)
-
-    def test_previous_database_rows_keep_legacy_keys_on_migration(self):
-        with tempfile.TemporaryDirectory() as home:
-            cfg = load_config(home=Path(home))
-            store = LocalStore(cfg)
-            result = dict(queue_name="default", key_exact="legacy", key_family="family",
-                          anon_gib=2, mean_cores=1, wall_s=5, exit_code=0)
-            store.record_shard_history(**result)
-            store.close()
-            with closing(sqlite3.connect(cfg.db_path)) as connection, connection:
-                connection.execute("ALTER TABLE shard_history DROP COLUMN key_workload")
-                connection.execute("PRAGMA user_version = 33")
-            migrated = LocalStore(cfg)
-            migrated.record_shard_history(**result, key_workload="workload:v1:observed")
-            old, new = migrated.load_shard_history(queue_name="default")
-            self.assertEqual(migrated.query_sql("PRAGMA user_version"), [{"user_version": SCHEMA_VERSION}])
-            self.assertIsNone(old["key_workload"])
-            self.assertEqual(new["key_workload"], "workload:v1:observed")
-            for row in (old, new):
-                self.assertEqual(row["key_exact"], "legacy")
-                self.assertEqual(row["key_family"], "family")
-
 
     def test_maximum_legal_input_and_neighbour_count_respect_ring_limit(self):
         rng = random.Random(7)

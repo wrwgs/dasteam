@@ -5,18 +5,14 @@ from __future__ import annotations
 
 import math
 import random
-import sqlite3
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
-from dasteam.config import QueueConfig, _merge_queue_cfg, load_config
+from dasteam.config import QueueConfig, _merge_queue_cfg
 from dasteam.queue import mem_spread
 from dasteam.queue.calibration import Calibrator
 from dasteam.queue.predictor import ModelPredictor
 from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
 
 SPEC_C = {"key_exact": "p|tool c", "key_family": "p|tool", "expected_s": 30.0, "cores": 1}
 # A roll of the model: memory, memory high, CPU, CPU high, remaining s, remaining high s, peak, peak high.
@@ -561,34 +557,6 @@ class TestGlobalFit(unittest.TestCase):
         rebuilt = History(rows)
         self.assertEqual(kept.inputs_version("p|tool c", "p|tool"), rebuilt.inputs_version("p|tool c", "p|tool"))
         self.assertEqual(kept.mem_profile_gib("p|tool c", "p|tool"), rebuilt.mem_profile_gib("p|tool c", "p|tool"))
-
-
-class TestSchema32(unittest.TestCase):
-    def test_upgrade_from_31_adds_the_planned_typical_and_the_censoring(self) -> None:
-        """A store at 31 gains `shard_history.typ_gib` and `.censored`; its runs keep both null (not
-        scored), new runs record them."""
-        with tempfile.TemporaryDirectory() as td:
-            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-            LocalStore(cfg).close()
-            conn = sqlite3.connect(cfg.db_path)
-            conn.execute("ALTER TABLE shard_history DROP COLUMN typ_gib")
-            conn.execute("ALTER TABLE shard_history DROP COLUMN censored")
-            conn.execute("INSERT INTO shard_history(queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, "
-                         "exit_code, recorded_at) VALUES ('q', 'k|a', 'k|f', 3.0, 1.0, 10.0, 3, 1000.0)")
-            conn.execute("PRAGMA user_version = 31")
-            conn.commit()
-            conn.close()
-            store = LocalStore(cfg)  # migrates
-            try:
-                self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-                self.assertGreaterEqual(SCHEMA_VERSION, 32)
-                store.record_shard_history(queue_name="q", key_exact="k|a", key_family="k|f", anon_gib=5.0,
-                                           mean_cores=1.0, wall_s=10.0, exit_code=MEMORY_KILL_EXIT, recorded_at=1001.0,
-                                           typ_gib=4.0, censored=True)
-                rows = store.load_shard_history(queue_name="q", window_s=1e12)
-                self.assertEqual([(r["typ_gib"], r["censored"]) for r in rows], [(None, None), (4.0, 1)])
-            finally:
-                store.close()
 
 
 class TestStudentT(unittest.TestCase):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import signal
-import socket
 import sys
 import time
 import uuid
@@ -16,7 +15,7 @@ from ..config import DasteamConfig
 from ..msg.service import _guard_local, format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, mailbox_command
+from ..util import StoreBusy, UsageError, host_name, mailbox_command
 from ..platform.local_guard import LocalServerGuard
 
 
@@ -44,7 +43,7 @@ def run_codex_watcher(
             f"{agent} is a sub-agent and cannot be woken by a watcher: use `msg wait --as {agent}` "
             f"in the foreground while waiting, and `msg check --as {agent}` between steps"
         )
-    listener_id = f"codex-watch-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    listener_id = f"codex-watch-{host_name()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     stop = False
 
     def _on_sig(_s: int, _f: Any) -> None:
@@ -63,7 +62,7 @@ def run_codex_watcher(
         topics=topics,
         mode=mode,
         session_id=session_id,
-        host=socket.gethostname(),
+        host=host_name(),
         pid=os.getpid(),
     )
 
@@ -86,7 +85,7 @@ def run_codex_watcher(
                         # The row was pruned after a long stall: the session is active, so come back.
                         store.register_listener(
                             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                            session_id=session_id, host=socket.gethostname(), pid=os.getpid(),
+                            session_id=session_id, host=host_name(), pid=os.getpid(),
                         )
                     _guard_local(guard)
                     last_hb = now_m

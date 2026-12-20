@@ -137,6 +137,19 @@ class TestPrune(CacheCase):
         self.assertEqual(json.loads(out.getvalue())[str(self.cache)]["removed"], 1)
         self.assertEqual(self.left(), ["b.olean"])
 
+    def test_scratch_gc_is_the_command_and_tree_gc_its_alias(self) -> None:
+        self.entry("a.olean", 1)
+        self.entry("b.olean", 2)
+        for argv, note in ((["scratch", "gc"], False), (["tree", "gc"], True)):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(cache_prune.time, "time", return_value=self.now), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = dasteam_cli(["--json", *argv, "--cache", str(self.cache), "--cap", str(150 / cache_prune.GIB)])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn(str(self.cache), json.loads(out.getvalue()))
+            self.assertEqual("dasteam tree gc is now `dasteam scratch`" in err.getvalue(), note, err.getvalue())
+        self.assertEqual(self.left(), ["b.olean"])
+
 
 def t_plus(p: Path, s: float) -> float:
     return os.stat(p).st_mtime + s

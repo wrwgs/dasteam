@@ -1,4 +1,4 @@
-"""A recipe's post-run outcome affects only memory histories when explicitly enabled."""
+"""A recipe's post-run outcome affects only memory histories: a successful reported no-op is not memory evidence."""
 import json
 import sys
 import tempfile
@@ -84,21 +84,27 @@ class TestBuildOutcomes(unittest.TestCase):
                 rs=store.load_shard_history(queue_name='default')
                 self.assertEqual([r['work_done'] for r in rs],[0,None,None,None,1])
             finally:store.close()
-        rows=[row(1,10,1,wall=100),row(2,0.1,0,wall=1),row(3,8,None,wall=20)]
-        off=History(rows,QueueConfig());on=History(rows,QueueConfig(exclude_noop_build_memory=True))
-        self.assertEqual(off.mem_profile_gib('p|build','p|build')[0],8)
-        self.assertEqual(on.mem_profile_gib('p|build','p|build')[0],9)
-        self.assertEqual(on.typical_s('p|build','p|build'),off.typical_s('p|build','p|build'))
-        self.assertEqual(on.mean_cores('p|build','p|build',1),off.mean_cores('p|build','p|build',1))
-        self.assertTrue(on._valid_memory_sample(row(4,8,0,exit_code=1,censored=True)))
+        # The same runs, once with row 2 a reported no-op and once without an outcome.
+        noop=History([row(1,10,1,wall=100),row(2,0.1,0,wall=1),row(3,8,None,wall=20)],QueueConfig())
+        plain=History([row(1,10,1,wall=100),row(2,0.1,None,wall=1),row(3,8,None,wall=20)],QueueConfig())
+        self.assertEqual(plain.mem_profile_gib('p|build','p|build')[0],8)
+        self.assertEqual(noop.mem_profile_gib('p|build','p|build')[0],9)
+        self.assertEqual(noop.typical_s('p|build','p|build'),plain.typical_s('p|build','p|build'))
+        self.assertEqual(noop.mean_cores('p|build','p|build',1),plain.mean_cores('p|build','p|build',1))
+        self.assertTrue(noop._valid_memory_sample(row(4,8,0,exit_code=1,censored=True)))
 
     def test_history_memory_keeps_model_cpu_and_duration(self):
         spec={'key_exact':'p|build','key_family':'p|build','cores':1}
-        cfg=_merge_queue_cfg('default',{'memory_predictor':'history','exclude_noop_build_memory':True})
+        cfg=_merge_queue_cfg('default',{'memory_predictor':'history'})
         h=History([row(1,10,1),row(2,0.1,0),row(3,8,None)],cfg)
         raw=(0.2,0.4,1.7,2.0,42,50,1,3)
         result=model_plan_estimate(raw,raw,spec,h)
         self.assertEqual((result.typical_gib,result.bound_gib),h.shard_mem_profile_gib(spec)[:2])
         self.assertEqual((result.cores,result.expected_s),(1.7,42))
         with self.assertRaises(ValueError):_merge_queue_cfg('default',{'memory_predictor':'bad'})
-        with self.assertRaises(ValueError):_merge_queue_cfg('default',{'exclude_noop_build_memory':'yes'})
+
+    def test_exclude_noop_build_memory_is_accepted_and_noted(self):
+        for value in (True,False,'yes'):
+            qc=_merge_queue_cfg('default',{'exclude_noop_build_memory':value})
+            self.assertIn("what `true` did",qc.ignored['exclude_noop_build_memory'])
+            self.assertFalse(hasattr(qc,'exclude_noop_build_memory'))

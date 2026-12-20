@@ -39,7 +39,6 @@ import json
 import math
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -50,7 +49,7 @@ from typing import Any, Callable, Mapping
 
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import ServiceUnavailable, StoreBusy, UsageError, validate_repo
+from ..util import ServiceUnavailable, StoreBusy, UsageError, host_name, validate_repo
 
 API = "https://api.github.com"
 PAGE = 100  # items per page, GitHub's maximum
@@ -127,7 +126,7 @@ def pr_url(repo: str, number: int) -> str:
 
 def call_log_file(log_dir: str | Path) -> Path:
     """The file this host's daemon requests are logged to in `log_dir`."""
-    return Path(log_dir) / f"daemon-{socket.gethostname()}.jsonl"
+    return Path(log_dir) / f"daemon-{host_name()}.jsonl"
 
 
 class GitHubClient:
@@ -159,7 +158,7 @@ class GitHubClient:
                 return None
 
         rec = {
-            "t": round(time.time(), 3), "host": socket.gethostname(), "path": path, "status": status,
+            "t": round(time.time(), 3), "host": host_name(), "path": path, "status": status,
             "conditional": etag is not None, "remaining": header("X-RateLimit-Remaining"),
             "used": header("X-RateLimit-Used"), "reset": header("X-RateLimit-Reset"), "serving": self.serving,
             "watches": list(self.watch_ids),
@@ -561,7 +560,7 @@ class GitHubWatcher:
         # Decided once at start: without a token this monitor never polls (restart it after logging in).
         self.credentials_error: str | None = (credentials or ((lambda: None) if fetch else client.credentials_error))()
         self.check_interval_s = 30.0  # how often the monitor calls poll_once; set by TeamMonitor.run
-        self.service_name = f"github:{socket.gethostname()}:{os.getpid()}"
+        self.service_name = f"github:{host_name()}:{os.getpid()}"
 
     def warn_if_unusable(self) -> None:
         if self.credentials_error:
@@ -577,7 +576,7 @@ class GitHubWatcher:
         self.store.report_service(
             name=self.service_name,
             data={
-                "host": socket.gethostname(),
+                "host": host_name(),
                 "pid": os.getpid(),
                 "credentials": self.credentials_error is None,
                 "run_watches": True,
@@ -778,5 +777,5 @@ def require_poller(store: LocalStore | RemoteStore, *, kind: str = "pr") -> None
         )
     raise ServiceUnavailable(
         "no `dasteam monitor` is polling GitHub pull requests, so a watch would never fire. Start one "
-        "where `gh` is logged in (`dasteam_ctrl up monitor`) or ask the operator to. No watch was added"
+        "where `gh` is logged in (`dasteam up serve`) or ask the operator to. No watch was added"
     )

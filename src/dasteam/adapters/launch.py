@@ -5,16 +5,18 @@ An adapter knows its CLI's command line for a first prompt and for resuming a co
 signal that asks it to exit as when its terminal closes (`exit_signal`), the processes between
 it and its hooks and tool commands (`helpers`), which `cli_process` passes on its way to the CLI,
 and the shared server its sessions run in, if it has one (`shared_server`), which is no session's
-CLI and is never recorded or signalled. It also knows how the CLI asks its model one prompt
-non-interactively (`ask_argv`), which names a member added without a name.
+CLI and is never recorded or signalled. A CLI whose tool commands run in that server sets the
+member's environment in them through its own options (`tool_env`). It also knows how the CLI asks
+its model one prompt non-interactively (`ask_argv`), which names a member added without a name.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 from dataclasses import dataclass
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..platform.process import cli_process, cmdline
@@ -24,6 +26,12 @@ from .codex import default_codex_socket
 # The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
 # takes as `--proxy=<gateway>`, its first argument only.
 PROXIES = ("prod", "staging")
+
+
+def codex_tool_env(env: Mapping[str, str]) -> list[str]:
+    """Codex's options that set `env` in its thread's tool commands: one `-c` each, the value a
+    TOML string (a JSON string is one)."""
+    return [opt for name, value in env.items() for opt in ("-c", f"shell_environment_policy.set.{name}={json.dumps(value)}")]
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,11 @@ class CliAdapter:
     # not on the shared server's control socket, where hooks, watchers and recovery reach it.
     # Not for a gateway session (`--proxy`): its launcher runs it without the shared server.
     connect: Callable[[], list[str]] | None = None
+    # The options that set variables in the environment of the CLI's tool commands, for a CLI that
+    # does not run them below its own process: Codex runs them in the shared server, whose
+    # environment is the server's, not the client's (`codex -c shell_environment_policy.set.NAME=`,
+    # a thread's setting, taken on start and on resume). None: they inherit the CLI's environment.
+    tool_env: Callable[[Mapping[str, str]], list[str]] | None = None
 
     def is_shared_server(self, pid: int) -> bool:
         """THE predicate of a process shared by sessions: whether `pid` runs this CLI's executable
@@ -87,13 +100,15 @@ class CliAdapter:
 
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
-        proxy: str | None = None,
+        proxy: str | None = None, tool_env: Mapping[str, str] | None = None,
     ) -> list[str]:
         """The CLI's command line, with the first prompt for the resumed or fresh conversation, and
-        `proxy` (a gateway of `PROXIES`) as the launcher's first argument."""
+        `proxy` (a gateway of `PROXIES`) as the launcher's first argument. `tool_env`: variables its
+        tool commands must see, set by the CLI's options when they do not inherit its environment."""
         head = [self.executable, *self.proxy_argv(proxy)]
         connect = self.connect() if self.connect and proxy is None else []
-        opts = [*connect, *([self.model_flag, model] if model else []), *args]
+        env_opts = self.tool_env(tool_env) if self.tool_env and tool_env else []
+        opts = [*connect, *env_opts, *([self.model_flag, model] if model else []), *args]
         first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
             if self.resume_id_last:
@@ -137,7 +152,8 @@ ADAPTERS: dict[str, CliAdapter] = {
                         resume_fields=("thread_id", "session_id"), shared_server="app-server",
                         listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
                                  "when it wakes you, run `msg check --status \"...\"{free}`",
-                        connect=lambda: ["--remote", f"unix://{default_codex_socket()}"]),
+                        connect=lambda: ["--remote", f"unix://{default_codex_socket()}"],
+                        tool_env=codex_tool_env),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",),
                       print_flag=("--print",)),

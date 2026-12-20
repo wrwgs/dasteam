@@ -1,11 +1,11 @@
 # The dashboard
 
-The team, the queue and the machine on one live page, without waking an agent. `dasteam_ctrl up` runs the web page; `dasteam top` shows the same snapshot in a terminal.
+The team, the queue and the machine on one live page, without waking an agent. `dasteam up` runs the web page (a role of `dasteam serve`); `dasteam top` shows the same snapshot in a terminal.
 
 ## Contents
 
 - [The web page](#the-web-page)
-  - [The machine card](#the-machine-card)
+- [Layout](#layout)
 - [Settings (`[web]`)](#settings-web)
 - [Speech input in a terminal card](#speech-input-in-a-terminal-card)
 - [Remote access and security](#remote-access-and-security)
@@ -17,16 +17,17 @@ The team, the queue and the machine on one live page, without waking an agent. `
 
 ## The web page
 
-`dasteam_ctrl up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam_ctrl status web` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
+`dasteam up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam status` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
 
-One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events; after the first, an event carries only the sections that changed (the machines' last-hour series change once per 30 s). The page is a single inline HTML file with no external assets, titled `dasteam`. Its header is one row that wraps only when the width runs out: the title, the live mark, CPU, **Queue**, the model's chip, Memory, Disk, Swap out, **Mail** and **Questions**, one native team selector (all teams, or one team, which every card then shows alone; its selection persists across reloads), the clock (`22:15 PST`), **Appearance**, **reset layout** and **+ Column**. On a phone the team selector, clock and **Appearance** are in the **Filter** sheet. Snapshots leave a focused team selector and its pending value unchanged; when it loses focus it shows the current selection again. It shows:
+One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events; after the first, an event carries only the sections that changed (the machines' last-hour series change once per 30 s). The page is a single inline HTML file with no external assets, titled `dasteam`. Its header is one row that wraps only when the width runs out: the title, the live mark, the dashboard host's compact load (CPU and memory headroom), **Queue**, the model's chip, **Mail** and **Questions**, one native team selector (all teams, or one team, which every card then shows alone; its selection is the tab's and persists across its reloads, and a new tab starts at the browser's last selection), the clock (`22:15 PST`), **Appearance**, **reset layout** and **+ Column**. On a phone the team selector, clock and **Appearance** are in the **Filter** sheet. Snapshots leave a focused team selector and its pending value unchanged; when it loses focus it shows the current selection again. It shows:
+
 
 - **Team**: the roster with each member's role, CLI, model and level, a remote execution host when its managed registration has one, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open. In a managed team, the selected one or each in the all-teams view, a click on a member opens its terminal card ([managed.md](managed.md#terminals-on-the-web-page)); the card also names a remote execution host. After its members, a managed team has its plain shells and **+ Terminal**, which opens a login shell in `$HOME` on the team's host in a card of its own, beside the member cards; its **×** ends the shell ([managed.md](managed.md#plain-shells)).
-- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a chip per host with running shards, CPU against its budget, memory and backpressure (a click or tap opens its [machine card](#the-machine-card)); CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)).
-- **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
+- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a chip per host with running shards, CPU against its budget, memory and backpressure (a click or tap opens its [machine card](#the-machine-card)); CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)). Each machine's row also has its CPU load, current memory distribution (the host's shard/service/local/rest/slab parts as available, and free headroom), disk space, and swap out as an average of up to the last 60 seconds of snapshot samples, with the window in its tooltip. Separate small curves show CPU and available memory from the existing 30-second machine series; curves are not used for the other memory parts. Offline workers show their last heartbeat age, not current measurements or curves.
+- **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([monitor.md](monitor.md#github-watches)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), each its full list, filtered by the selected team.
 
-Each of these is a card in the user's columns: a column's right edge sizes it, a card's bottom edge sizes the card, a card's header (a long press on a touch screen) moves it, **+ Column** immediately after **reset layout** adds a column, and the browser keeps the arrangement. When the cards do not fit, the page scrolls; a card's content scrolls inside it. On a phone the Team card and the terminal cards are in the page's flow and the others are popups. The details are in [layout.md](layout.md).
+Each of these is a card the user sizes and places in columns ([Layout](#layout)).
 
 For each managed team, the browser remembers the **Run on** choice, working directory and edited first prompt of the last member added and prefills them next time; the initial choice is this machine, and the other choices come from the team's `ssh_hosts` as configured now (a change of `config.toml` shows with the next refresh). The first prompt shows the template the host fills in, the team's or else the built-in one, and says which, or that it was edited; **Reset to the team's template** (or **to the built-in template**) restores it without changing the remembered host. **Browse** chooses a directory through the guarded dashboard-to-bridge route described in [managed.md](managed.md#terminals-on-the-web-page), starting at the directory in the field, else the home directory, on the team's host; paths must exist at the same absolute path on the selected execution host, whose environment is assumed already configured. When the team's bridge is offline, or runs older code than its checkout (not restarted after an update), the popup says so with the command that restarts it. Tests of the SSH command builder and form never make a real SSH connection.
 
@@ -39,18 +40,102 @@ A click (or a tap on a phone) on a host's chip in the queue header opens its car
 - CPU budget, CPU limit (its cores), the queue's CPU now (measured, and as counted for scheduling), throttled CPU;
 - memory available and the room the queue may still use, swap out, backpressure in words, held by or draining for an exclusive shard;
 - the jobs running on it: id, label, shards there, cores and memory there;
-- its memory by part: what its heartbeat reports (its shards' memory, its machine's services and free);
-- its queue CPU and memory available over the last hour, as two sparklines.
+- its memory by part: the same distribution as its queue row (shards, services, local servers and other memory where known, slab, and free headroom);
+- its queue CPU and memory available over the last hour, as two sparklines. The same existing snapshot series also averages swap out for the queue row.
 
 A worker whose heartbeats stopped keeps its chip, marked offline, for an hour; its card then shows only what does not change between heartbeats. The last-hour series come from a ring buffer in the web process (one point per 30 s, the mean of that step's snapshots, at most 120 per machine); it starts empty when the page's server restarts, and the card then says since when it holds (`since the web started 12m ago`).
 
+## Layout
+
+The dashboard is a set of cards that the user sizes and places, in columns the user adds and removes. The width of the window never moves a card; when the cards do not fit the window, the page scrolls.
+
+### Cards
+
+A card is a section of the page with a header, a body and a size. Its width is its column's; its height is its own.
+
+| Card | Min width | Min height | Content |
+|---|---|---|---|
+| Queue | 520 px | 200 px | jobs, workers, the predictor line |
+| Team (roster) | 340 px | 160 px | the navigator ([below](#team-roster-as-a-navigator)) |
+| Messages | 340 px | 200 px | the full list, filtered |
+| Tasks | 340 px | 160 px | the full list |
+| Alerts | 340 px | 120 px | the full list |
+| PRs | 340 px | 120 px | the watched PRs |
+| Terminal (one per member) | 660 px | 240 px | the member's tmux session |
+| File | 480 px | 240 px | the file viewer |
+
+- **Sizing.** A column's width is dragged at its right edge, a card's height at its bottom edge. Neither goes below the minimum. A column's minimum is the largest of the cards it shows; a card waiting off the page in it (an open terminal whose shell's host is offline, the file card after a reload) does not hold it wider.
+- **Narrow whatever it holds.** A card fits its column's minimum whatever its rows hold: text breaks anywhere a line would be too long (a long id, name, path or URL), so no row widens the card or makes it scroll sideways. Only a table or source text meant to keep its lines (the queue's job table, a file's source) scrolls sideways inside the card.
+- **Natural height.** A card the user has not sized takes its content's height, up to the window's height (a terminal card: 420 px). The minimums in the table are the lower bound of dragging a card's bottom edge, or the content's own height when that is less: a short list is never held open with empty space below it. Once dragged, its height is fixed and saved.
+- **Scrolling inside.** A card whose content is larger than the card scrolls inside, vertically and, for wide content (the queue's job table), horizontally. Its header stays in place.
+- **Scrolling the page.** The page scrolls when the columns' widths together exceed the window, or a column's cards together exceed its height. The scrollbars appear only then.
+- **Full lists.** Messages, Tasks and Alerts show every entry the filters leave; the list scrolls in its card.
+
+### Placement
+
+The user places every card.
+
+- **Columns.** The page is a row of columns, each a stack of cards. A column is as wide as the user made it, at least its widest card's minimum (and at least 340 px).
+- **Moving a card.** Dragging a card's header moves it to any column and any place in that column (on a touch screen after a long press). A line shows where it lands. A move never fails for lack of room, since the page scrolls.
+- **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
+- **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, the file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
+- **Hidden cards.** `[web] layout` names the cards shown ([Settings](#settings-web)); a card not shown is not placed. An open terminal card whose team is not shown (another team selected, a reload before its team's first snapshot, a shell's host offline) stays in its column, off the page: a column holding only such cards waits off the page with them, and is back where it was, with its width and its cards' order and heights, when they are shown again. A card that comes in by the shortest column goes to a column on the page.
+- **A card shown again** (a card `[web] layout` names again, a terminal card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)). The file card goes next to the terminal card it was opened from ([Terminal cards](#terminal-cards)).
+
+### Team roster as a navigator
+
+The Team card lists the members and leads to their terminals; it holds no terminal itself.
+
+- **Rows.** One row per member: name, role, CLI and model, last seen, status. Sub-agents fold under their parent.
+- **Managed members.** In a managed team shown (the selected one, or each in the all-teams view, while the page has the token), a member's row also shows its session state (running, exited, no session) and a terminal mark, filled while its terminal card is open. A managed member that is not on the roster (stopped, or never joined) has a row too, after the others.
+- **Asleep members.** Members whose CLI does not run are dimmed and folded under `▸ N asleep` at the end of the team; whether a team's fold is open is kept per browser. Each keeps its **Start** button. **Remove** is available on its row and exited terminal card, asks to confirm the member's name, and refuses an active member with the backend's reason. On success both the row and terminal card disappear with the next managed snapshot.
+- **One list.** The roster is one list, whatever the card's width.
+- **Click.** A click on a managed member's row opens its terminal card, or brings it into view and gives it the keys when it is open. A click on another row does nothing.
+- **Kept across refreshes.** The roster is keyed by team and member: a snapshot updates the rows in place and moves only those whose place changed, so it does not flicker.
+
+### Terminal cards
+
+A terminal card is a view of a member's tmux session ([managed.md](managed.md#terminals-on-the-web-page)): opening and closing it never starts or ends the member.
+
+1. **Open.** A click on the member's roster row adds its terminal card in the roster's own column, directly below the roster card, after the terminal cards already directly below it, so they stack in the order they opened. When the Team card is not shown, the card goes to the end of the shortest column, like any other card. A terminal card closed before reopens in its last place, at its last size, while that column is there. The card attaches to the session and takes the keyboard.
+2. **Header.** The member's name and session state, its last activity, **Files**, the lifecycle buttons (**Start**, **Stop**, **Restart**, with **fresh**, and **Reset**), and the **×**.
+3. **Size.** The terminal's columns and rows follow the card's size: resizing the card or its column resizes the terminal.
+4. **Close.** The **×** detaches and removes the card. The member's session keeps running, and other viewers stay attached.
+5. **Exited session.** The card stays, shows the exit status, and offers **Start**.
+6. **Member removed.** The card is removed with the member, and so is what the browser saved of it.
+
+A plain shell's card ([managed.md](managed.md#plain-shells)) is a terminal card of the same kind, `term:<team>/_shell-<N>` in the saved state (no member's key starts with `_`): it opens where a member's would (1) when its shell is opened, and is placed, sized, moved and kept like one. It differs in being open exactly while its shell runs: its **×** ends the shell, and a shell gone takes its card and what the browser saved of it with it. While its team's host is offline, its card waits with its place kept.
+
+Several terminal cards can be open at once, in any columns. The file viewer that **Files** or a path in a terminal opens is the file card, sized and moved like the others; it does not take the keys from the terminal it was opened from. It opens directly below that terminal card, in its column; when the terminal card is the top card of its column, at the top of the column to its right (to its left when that column is the rightmost; directly below it when it is the only column). It keeps its last height. While it is open it stays where it is: a link in it, or a file opened from another terminal card, shows there.
+
+### Saved state
+
+The arrangement is one record per team, and one for the all-teams view (`localStorage`, `dasteam-layout:team:<team>` and `dasteam-layout:all`); a window shows the record of the team it shows, and the window keeps only which team that is ([The web page](#the-web-page)). A record holds:
+
+- the columns in order, each with its width and its cards in order; a card that was sized has its height; an empty column added with **+ Column** is marked kept;
+- the last place (column, position, height) of each card that is not shown;
+- the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
+
+Each team's arrangement is its own: a card moved, sized, opened or closed in a window on one team changes only that team's record, so a window on another team is not moved (its Queue, Tasks or Messages included). The windows on one team share its record: a change in one is the others' at once (the `storage` event), and a change is applied to the record as saved then, not to the one the window read before, so a change another window saved stays; two changes on one team made within milliseconds of each other in two windows can still leave only one. A terminal card closed in one window on a team closes in the others on it. The file card is the window's own: its place is in the record, but only the window that shows it takes it out (when it closes, or opens anew next to its opener); the others leave it in place, off their pages. So windows that show different cards (a file card open in one, a narrow window beside a wide one, a window whose snapshot has not arrived) agree on the record and settle: after a change, no window writes it again.
+
+**From one record per browser.** Before, the browser had one record (`dasteam-layout`). The first page with records per team turns it into those, once, and then removes it: it was saved for the teams whose terminal cards it holds open, since a window's record held the open cards of every team it had shown; each of those teams gets it with only its own terminal cards, and the all-teams view gets it whole. A record that holds no open terminal card names no team: only the all-teams view gets it. A view that already has a record keeps it.
+
+A record of another form is not used: the browser starts from the default.
+
+- **Default.** For a team (or the all-teams view) with no record yet: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
+- **Reset layout**, in the page's header immediately before **+ Column**, restores the default arrangement; the open terminal cards stay open, placed as when they open.
+
+### Phone
+
+A page at most 760 px wide has one column, as cards in the page's flow at their natural height: the Team roster, and under it the open terminal cards, full width, with no sizing and no dragging. The other cards open as popups behind the header's buttons, and the file card is a bottom sheet. The phone neither changes nor uses the saved arrangement.
+
 ## Settings (`[web]`)
 
-All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restart web`, the rest apply live. A bad value keeps its default and is reported once.
+All optional, in `config.toml`; `listen` and `enabled` need `dasteam restart serve`, the rest apply live. A bad value keeps its default and is reported once.
 
 ```toml
 [web]
-# enabled = false           # `dasteam_ctrl up` then leaves the page out
+# enabled = false           # `dasteam up` then leaves the page out
 # listen = "127.0.0.1:8765"
 # interval = 1              # seconds between pushes (at least 0.25)
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
@@ -64,7 +149,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # pr_links = { myrepo = "graphite" }
 # as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
 # layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`: the cards shown;
-#                           # omit one to hide it (its place is the user's: layout.md)
+#                           # omit one to hide it (its place is the user's: Layout above)
 # speech_lang = "en-US"     # the language of a terminal's microphone button (BCP 47); unset: the browser's
 # allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
 ```
@@ -75,7 +160,7 @@ The initial mode comes from `[web] theme`; `[web] palette` initially fills both 
 
 ### Palette sources and licenses
 
-The adopted page and terminal palettes use only the published colours in these sources; the light/dark pairs and dashboard semantic-role mappings are adaptations, not new colour variants. Every palette's ordinary page and default terminal text has at least 4.5:1 WCAG contrast in both modes. Selected-text contrast is not part of that floor: Catppuccin Latte's official selection is 2.34:1 and Tokyo Night Day's is 3.28:1. Those official selection foregrounds and backgrounds are retained unchanged.
+The adopted page and terminal palettes use only the published colours in these sources; the light/dark pairs and dashboard semantic-role mappings are adaptations, not new colour variants. Every palette's ordinary page and default terminal text has at least 4.5:1 WCAG contrast in both modes. Selected text reads at 4.5:1 too, on the page and in terminals, in every palette and mode: it is drawn on the palette's selection colour, unchanged, in whichever of the palette's text and background colours reads better on it; where neither reaches 4.5:1 (Catppuccin Latte's published selection, white on rose, is 2.34:1; Tokyo Night Day's 3.28:1; Solarized's and some ANSI colours on the default, Nord and Contrast selections by night), that colour moves toward black or white until it does. In a terminal this colour replaces every selected cell's own (dim, bold, ANSI, inverse, true-colour), with or without the focus.
 
 - **Rosé Pine (Dawn/Main):** [Alacritty colour source](https://github.com/rose-pine/alacritty) and [MIT license](https://github.com/rose-pine/alacritty/blob/main/LICENSE), copyright Rosé Pine. Retain the copyright and permission notice.
 - **Dracula (Alucard Classic/Classic):** [official syntax highlighting specification](https://draculatheme.com/spec), [terminal MIT notice](https://github.com/dracula/alacritty/blob/master/LICENSE), copyright 2018 Dracula Theme, and [specification MIT notice](https://github.com/dracula/spec/blob/master/LICENSE), copyright 2020 Dracula Theme. The official site repository's README declares MIT; its linked LICENSE file was not retrievable when this section was written on 2026-12-19, so both available notices are cited here.
@@ -146,7 +231,7 @@ The page sends `POST /api/jobs/prio` `{"id", "prio"}` and `POST /api/jobs/cancel
 | `[free L7=1,L6=2]`, `[free 0]`, `[standby]` | roster | free slots by level ([team.md](team.md#levels-and-free-slots)) |
 | `[>= NNm]` | roster | the status is stale |
 | `[down: usage limit, resets 17:00 PST]` | roster | the CLI stopped on a failure ([team.md](team.md#members-down-and-takeover)) |
-| `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([queue.md](queue.md#the-scheduler)); hover for words |
+| `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([scheduling.md](scheduling.md#the-scheduler)); hover for words |
 | `◔` `▤` | host chips | backpressure: CPU throttled, memory reclaim |
 | `offline` | host chips | no heartbeat for 30 s (the chip stays an hour) |
 | `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |

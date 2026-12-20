@@ -144,7 +144,8 @@
   --hover: light-dark(#b7c1e3, #283457); --chip: light-dark(#b7c1e3, #283457);
   --selection: light-dark(#b7c1e3, #283457); --selection-text: light-dark(#3760bf, #c0caf5);
 }
-::selection { background: var(--selection); color: var(--selection-text); }
+/* The selection's pair is the palette's, made readable (selectionPair, set by applyAppearance). */
+::selection { background: var(--selection-pair-bg, var(--selection)); color: var(--selection-pair-text, var(--selection-text)); }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 /* The vertical scrollbar's room is kept whether or not the page scrolls, so the width the cards are
@@ -165,6 +166,7 @@ header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; 
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .live.on .dot { background: var(--green); } .live.off .dot { background: var(--red); }
 .metric { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
+.hostload { min-width: 0; gap: 3px; }
 .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 .metric .value { font-family: var(--mono); font-size: 13px; }
 .bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: var(--free); min-width: 160px; }
@@ -183,7 +185,7 @@ svg.spark { display: block; }
 button.theme, select.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
-/* The cards in the user's columns (docs/layout.md): `applyLayout` sets each column's width and each
+/* The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` sets each column's width and each
    card's height; a grip at a column's right edge sizes the column, one at a card's bottom edge the
    card, and a card's header moves it. The page scrolls when the columns or a column's cards do not
    fit the window; a card's body scrolls inside it, under its header. */
@@ -197,6 +199,10 @@ main section { display: flex; flex-direction: column; overflow: hidden; position
 main section.sized { max-height: none; }
 section > h2 { flex: none; }
 .cbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* A card is as narrow as its column lets it be (CARD_MIN), whatever it holds: its text may break
+   anywhere a line would be too long (an id, a path, a URL, a name), which also lets every row and
+   item in it shrink to that width. */
+main section .cbody { overflow-wrap: anywhere; }
 section.none { display: none; }
 .colgrip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -11px; width: 8px; border-radius: 4px; cursor: col-resize; touch-action: none; }
 .hgrip { position: absolute; z-index: 1; left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; touch-action: none; }
@@ -257,6 +263,11 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wchip .wbp { color: var(--yellow); }
 .wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
 .wchip.off { opacity: .7; } .wchip.off .wn { color: var(--faint); }
+.wentry { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%; }
+.wmetrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%;
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.wmem, .wstale { overflow-wrap: anywhere; }
+.wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -549,7 +560,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
-  /* Header: brand + Filter/Mail buttons, then CPU + Queue popup button, then Memory + Swap. */
+  /* Header: brand + Filter/Mail buttons, compact host load, Queue popup button. The full host memory
+     distribution and disk stay beside each machine's Queue chip, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
   header h1 { order: 1; font-size: 19px; }
@@ -565,7 +577,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
-  .metric-cpu { order: 4; flex: 1 1 52%; }
+  .hostload { order: 4; }
   .queuebtn { order: 5; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
     flex: 0 1 auto; min-width: 120px; min-height: 48px; padding: 6px 12px; text-align: left;
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
@@ -600,9 +612,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .queuebtn.on, .queuebtn:active { border-color: var(--accent); }
   .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
   .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
-  .metric-mem { order: 6; flex: 1 1 100%; }
-  .metric-disk { order: 7; }
-  .metric-swap { order: 8; flex: 1 1 100%; flex-direction: row; align-items: baseline; gap: 8px; }
+  .hostload .value { white-space: nowrap; }
   .metric .label { font-size: 11.5px; }
   .metric .value { font-size: 15px; }
   .bar { min-width: 0; width: 100%; height: 9px; border-radius: 5px; }
@@ -803,7 +813,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in the
-   file card, placed and sized like the other cards (docs/layout.md). */
+   file card, placed and sized like the other cards (docs/dashboard.md, "Layout"). */
 #sec-file { outline: none; }
 #sec-file > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
 #filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
@@ -928,12 +938,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <header>
   <h1>dasteam</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
-  <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
+  <div class="metric hostload" title="dashboard host CPU load and memory headroom"><span class="label">Dashboard</span><span class="value" id="hostloadvalue">–</span></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
   <button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>
-  <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
-  <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
-  <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter by team">Filter <span class="fbadge" id="filterbadge"></span></button>
   </div>
@@ -965,7 +972,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div id="mailnote"></div>
 </aside>
 <div class="err" id="err"></div>
-<!-- The cards in the user's columns (docs/layout.md): `applyLayout` builds the columns and places
+<!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
@@ -1079,7 +1086,16 @@ let ownTopic = false;
 function appearanceSave() { try { localStorage.setItem("dasteam-appearance", JSON.stringify(appearance)); } catch (e) {} }
 if (appearanceSource.migrate) appearanceSave();
 applyAppearance();
-try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
+// The selected team is the tab's (`sessionStorage`, kept across its reloads), so tabs showing other
+// teams do not change it; a new tab starts at the browser's last selection (`localStorage`).
+function topicRead() {
+  for (const store of [sessionStorage, localStorage]) {
+    const t = store.getItem("dasteam-topic");
+    if (t !== null) return t;
+  }
+  return null;
+}
+try { const t = topicRead(); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
@@ -1120,7 +1136,7 @@ function applySettings(cfg) {
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
 
-// The cards (docs/layout.md): the page is a row of the user's columns, each a stack of cards. The
+// The cards (docs/dashboard.md, "Layout"): the page is a row of the user's columns, each a stack of cards. The
 // arrangement is one record per browser (`dasteam-layout`): the columns in order, each with an id,
 // the width the user gave it (`w`, px) and its cards in order, each with the height the user gave
 // it (`h`, px, or null: its natural height), and `kept: true` on an empty column added with
@@ -1132,6 +1148,8 @@ const CARD_MIN = { queue: [390, 200], team: [255, 160], messages: [340, 200], ta
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";
+// A tab's own card: one that a tab shows by itself, not the browser (the file card, `fileView`).
+const cardOwn = id => id === "file";
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
@@ -1184,9 +1202,9 @@ function layoutHide(rec, id) {
 // its last place, at its last height, when its column is still there; else a terminal card in the
 // roster's column, directly below the roster card and the terminal cards directly below it (so they
 // stack in the order they opened), and any other card, or a terminal card while the roster is not
-// placed, at the end of the shortest column (`height(column id)` in px; the leftmost of equals); a
-// new column when there is none.
-function layoutShow(rec, id, height, opener) {
+// placed, at the end of the shortest column on the page (`height(column id)` in px; the leftmost of
+// equals; `onPage`, a column's id: whether the page shows it); a new column when there is none.
+function layoutShow(rec, id, height, opener, onPage = () => true) {
   const p = rec.places[id];
   delete rec.places[id];
   const by = opener ? layoutFind(rec, opener) : null;
@@ -1203,30 +1221,57 @@ function layoutShow(rec, id, height, opener) {
     col = rec.cols[team[0]];
     for (at = team[1] + 1; at < col.cards.length && col.cards[at].id.startsWith("term:"); at++);
   }
-  if (!col && rec.cols.length) col = rec.cols.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
+  const page = rec.cols.filter(c => onPage(c.id));
+  if (!col && page.length) col = page.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
   if (!col) rec.cols.push(col = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
 }
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
 // keeping their places, and those shown that are not placed come in (layoutShow, next to their
 // opener when `openers` names one: card id to the opener's id); a column left empty goes
-// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule.
+// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. Two kinds
+// of card not shown stay where they are, in the arrangement, off the page (layoutOnPage): an open
+// terminal card (its team not shown, a shell's host offline, a reload before its team's first
+// snapshot), and a tab's own card (cardOwn), which only the tab that shows it takes out
+// (layoutLeave), so that tabs sharing the record agree on it whatever each shows.
 function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
-  const want = new Set(shown);
-  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id)) layoutHide(rec, id);
+  const want = new Set(shown), open = new Set(rec.open);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id)) layoutHide(rec, id);
   layoutTidy(rec, false);
-  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id]);
+  const onPage = col => layoutOnPage(rec.cols.find(c => c.id === col), want);
+  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id], onPage);
   return layoutTidy(rec, false);
 }
-// A move: card `id` to column `col` (an id), at position `at` among that column's other cards. The
-// move ends: every empty column goes, the one it left and those added with the button alike.
-function layoutMove(rec, id, col, at) {
+// A card out of the arrangement, its place kept: the tab's own card closed, or opened anew (it then
+// comes in next to its opener).
+function layoutLeave(rec, id) {
+  rec = layoutCopy(rec);
+  layoutHide(rec, id);
+  return layoutTidy(rec, false);
+}
+// Whether the page shows a column: one with a card shown, or one added with "+ Column" (kept); a
+// column holding only open terminal cards not shown waits off the page, as they do.
+function layoutOnPage(col, shown) {
+  return Boolean(col) && (Boolean(col.kept) || col.cards.some(x => shown.has(x.id)));
+}
+// The columns on the page and their cards shown: the plan's columns (applyLayout).
+function layoutPage(rec, shown) {
+  const want = new Set(shown);
+  return rec.cols.filter(c => layoutOnPage(c, want)).map(c => ({ ...c, cards: c.cards.filter(x => want.has(x.id)) }));
+}
+// A move: card `id` to column `col` (an id), at position `at` among that column's other cards on
+// the page (`shown`, ids; all of them when not given): before the card at `at` there, else after its
+// last card. The move ends: every empty column goes, the one it left and those added with the button
+// alike.
+function layoutMove(rec, id, col, at, shown = null) {
   rec = layoutCopy(rec);
   const from = layoutFind(rec, id), to = rec.cols.find(c => c.id === col);
   if (from && to) {
     const [card] = rec.cols[from[0]].cards.splice(from[1], 1);
-    to.cards.splice(Math.max(0, Math.min(at, to.cards.length)), 0, card);
+    const seen = shown ? new Set(shown) : null, page = to.cards.filter(x => !seen || seen.has(x.id));
+    const before = page[Math.max(0, at)];
+    to.cards.splice(before ? to.cards.indexOf(before) : to.cards.length, 0, card);
   }
   return layoutTidy(rec, true);
 }
@@ -1236,11 +1281,13 @@ function layoutAddColumn(rec) {
   rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [], kept: true });
   return rec;
 }
-// A column's width, or a card's height, as the user dragged it, never below the minimum.
-function layoutSizeColumn(rec, col, w) {
+// A column's width, or a card's height, as the user dragged it, never below the minimum: a column's
+// is that of the cards it shows (`min`, layoutColMin of its cards on the page: an open terminal or
+// file card waiting off the page does not hold it wide).
+function layoutSizeColumn(rec, col, w, min = null) {
   rec = layoutCopy(rec);
   const c = rec.cols.find(c => c.id === col);
-  if (c) c.w = Math.round(Math.max(w, layoutColMin(c)));
+  if (c) c.w = Math.round(Math.max(w, min ?? layoutColMin(c)));
   return rec;
 }
 function layoutSizeCard(rec, id, h, min = cardMin(id)[1]) {
@@ -1269,6 +1316,21 @@ function layoutForget(rec, ids) {
 // placed as when they open (layoutShow).
 function layoutReset(rec, shown, width, height) {
   return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
+}
+// The record of a view: one per team (`dasteam-layout:team:<team>`) and one for the all-teams view
+// (`dasteam-layout:all`); a window shows its team's (docs/dashboard.md, "Saved state").
+const layoutKey = topic => topic ? `dasteam-layout:team:${topic}` : "dasteam-layout:all";
+// The team of a terminal card's id, else null.
+const termTeam = id => String(id).startsWith("term:") ? id.slice(5, id.indexOf("/")) : null;
+// The records the browser's single record of before (`dasteam-layout`) becomes, once: [key, record]
+// pairs. It was saved for the teams whose terminal cards it holds open (each window's record held the
+// open cards of every team it had shown); each of those teams gets it with only its own terminal
+// cards, and the all-teams view gets it whole. A record holding no team's open terminal card names
+// none: only the all-teams view gets it.
+function layoutMigration(rec) {
+  const teams = [...new Set(rec.open.map(termTeam))].sort();
+  const others = t => layoutIds(rec).filter(id => termTeam(id) !== null && termTeam(id) !== t);
+  return [[layoutKey(null), rec], ...teams.map(t => [layoutKey(t), layoutForget(rec, others(t))])];
 }
 // A saved record, or null when there is none or it is not of this form (an older one: the default).
 // Cards it does not know, repeated ones and malformed entries are left out, and with them a column
@@ -1553,6 +1615,34 @@ function when(ts) {
 // A palette colour as a computed colour (`#rrggbb`): a custom property holding `light-dark(day, night)`
 // reads back as that text, not as the colour in force, so the colour is read from an element that
 // uses it. For what takes a colour as a value (a terminal's theme, an SVG attribute, a meta tag).
+// The contrast ratio (WCAG 2) of two #rrggbb colours, from 1 to 21.
+function contrastRatio(a, b) {
+  const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+    .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+}
+// `a` moved toward `b` by `t` (0 to 1), #rrggbb.
+function mixColor(a, b, t) {
+  const ch = (h, i) => parseInt(h.slice(i, i + 2), 16);
+  return "#" + [1, 3, 5].map(i => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).padStart(2, "0")).join("");
+}
+// What selected text is drawn in, from a palette's selection colour (`sel`), its text and its
+// background: on the selection colour, whichever of text and background reads better; when that
+// reads below 4.5:1, the one of them nearer black or white (the one that reads better on the
+// selection colour) moved toward it until it does, which it does at the latest there (black or
+// white reads at least 4.58:1 on any colour). One rule for every palette, the page's and the
+// terminals' (termTheme); the selection colour stays the palette's.
+function selectionPair(sel, text, back) {
+  const best = contrastRatio(text, sel) >= contrastRatio(back, sel) ? text : back;
+  if (contrastRatio(best, sel) >= 4.5) return { background: sel, foreground: best };
+  const end = contrastRatio("#000000", sel) >= contrastRatio("#ffffff", sel) ? "#000000" : "#ffffff";
+  const lighter = contrastRatio(text, "#000000") >= contrastRatio(back, "#000000") ? text : back;
+  const start = end === "#ffffff" ? lighter : (lighter === text ? back : text);
+  let ink = start;
+  for (let t = 0.05; contrastRatio(ink, sel) < 4.5 && t < 1; t += 0.05) ink = mixColor(start, end, t);
+  return { background: sel, foreground: contrastRatio(ink, sel) < 4.5 ? end : ink };
+}
 function cssColor(name, palette = null) {
   const probe = document.createElement("span");
   if (palette) { probe.className = "palette-scope"; probe.dataset.palette = palette; }
@@ -1582,26 +1672,24 @@ function spark(id, values, max, color) {
 // `queue.mem`, the services those of this machine's worker; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
 // machine card shows the same parts (`machineMemory`).
 function memParts(s) {
-  const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
+  const h = s.host, slab = h.mem_slab_gib, q = s.queue.mem;
   return q ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
            : [["rest", h.mem_used_gib], ["slab", slab]];
+}
+// Queue-card workers and a detailed machine card share this distribution. Undefined measurements
+// stay unknown; a remainder is derived only when every measured allocation is present.
+function machineMemoryParts(w) {
+  const q = w.mem || { shards: w.queue_priv_gib,
+                       services: w.services_mem_gib == null ? null : Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0),
+                       local: w.local_mem_gib,
+                       rest: w.mem_used_gib == null || [w.queue_priv_gib, w.services_mem_gib, w.local_mem_gib].some(v => v == null) ? null
+                        : Math.max(0, w.mem_used_gib - w.queue_priv_gib - Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0) - w.local_mem_gib) };
+  return [...memParts({ host: w, queue: { mem: q } }), ["free", w.mem_headroom_gib]];
 }
 
 function renderHeader(s) {
   const h = s.host;
-  setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
-  const used = h.mem_used_gib, total = h.mem_total_gib, parts = memParts(s);
-  setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
-  replace("membar", parts.filter(p => p[1] > 0).map(([k, v]) =>
-    el("span", { style: `width:${(100 * v / total).toFixed(2)}%;background:var(--${k})`, title: `${k} ${gib(v)}` })));
-  replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
-    el("span", {}, el("i", { style: `background:var(--${k})` }), `${k} ${gib(v)}`)),
-    el("span", {}, el("i", { style: "background:var(--free)" }), `free ${gib(h.mem_headroom_gib)}`));
-  setText("disk", h.disk_summary || "–");
-  replace("swap", `${h.swap_out_mib_s.toFixed(1)} MiB/s `,
-    h.pressure_level !== "normal" ? el("span", { class: "pressure " + h.pressure_level, text: h.pressure_level }) : null);
-  spark("cpuspark", hist.cpu, 100, cssColor("--accent"));
-  spark("swapspark", hist.swap, 16, cssColor("--red"));
+  setText("hostloadvalue", `${h.cpu_busy_pct.toFixed(0)}% CPU · ${gib(h.mem_headroom_gib)} free`);
 }
 
 function renderFilters(s) {
@@ -1668,6 +1756,9 @@ function applyAppearance() {
   root.dataset.theme = active.phase;
   root.dataset.palette = active.page;
   root.dataset.terminalPalette = active.terminal;
+  const sel = selectionPair(cssColor("--selection"), cssColor("--text"), cssColor("--bg"));
+  root.style.setProperty("--selection-pair-bg", sel.background);
+  root.style.setProperty("--selection-pair-text", sel.foreground);
   renderAppearanceControls();
   updateThemeColor();
 }
@@ -1689,7 +1780,11 @@ document.querySelector(".ainner").addEventListener("change", e => {
   appearanceSave();
   applyAppearance();
 });
-function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
+function setTopic(t) {
+  ui.topic = t; ownTopic = true;
+  for (const store of [sessionStorage, localStorage]) try { store.setItem("dasteam-topic", t || ""); } catch (e) {}
+  render();
+}
 
 const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
 // One compact row per job: CPU, memory, age, priority, the shard bar (done, running, rest)
@@ -1722,10 +1817,11 @@ function workerChip(w) {
   const tip = `worker ${w.name} (${w.containment || "remote"})`
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
+  const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
   return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
     el("span", { class: "wn", text: "@" + w.name }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
-    `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
+    load + mem,
     w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
       : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
 }
@@ -1771,9 +1867,7 @@ const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, serv
 // A machine's memory by part: the parts its worker's heartbeat reports (its shards, its machine's
 // services, free).
 function machineMemory(w) {
-  const services = w.services_mem_gib ? Object.values(w.services_mem_gib).reduce((a, g) => a + g, 0) : null;
-  const parts = [["shards", w.queue_priv_gib], ["services", services], ["free", w.mem_headroom_gib]]
-    .filter(p => p[1] != null);
+  const parts = machineMemoryParts(w).filter(p => p[1] != null);
   if (!parts.length) return null;
   return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
     kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])));
@@ -1801,11 +1895,12 @@ function machineLoad(w) {
 
 // A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
 // a run of samples is one line, a single sample a dot.
-function sparkNode(values, slots, top, color) {
-  const ns = "http://www.w3.org/2000/svg", w = 160, h = 22, svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "mspark"); svg.setAttribute("width", w); svg.setAttribute("height", h);
-  svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.setAttribute("preserveAspectRatio", "none");
-  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * w, y = v => h - 1 - (v / Math.max(top, 1e-9)) * (h - 2);
+function sparkNode(values, slots, top, color, width = 160, height = 22) {
+  const ns = "http://www.w3.org/2000/svg", w = width, h = height, svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", width === 160 && height === 22 ? "mspark" : "wspark");
+  svg.setAttribute("width", width); svg.setAttribute("height", height);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.setAttribute("preserveAspectRatio", "none");
+  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * width, y = v => height - 1 - (v / Math.max(top, 1e-9)) * (height - 2);
   let run = [];
   const flush = () => {
     if (!run.length) return;
@@ -1819,6 +1914,48 @@ function sparkNode(values, slots, top, color) {
   values.forEach((v, i) => { if (v == null) flush(); else run.push([x(i), y(v)]); });
   flush();
   return svg;
+}
+
+// One point in a worker's history, using only samples already in the snapshot. The compact line
+// hides missing history as well as every live value of an offline worker.
+function machineHistory(w, kind, color) {
+  if (w.online === false) return null;
+  const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
+  const values = sr && sr[kind] ? sr[kind].filter(v => v != null) : [];
+  if (!values.length) return null;
+  const label = kind === "cpu" ? "CPU load" : "memory available";
+  return el("span", { title: `${w.name}: ${label}, snapshot history at 30-second steps` },
+            sparkNode(values, ms.slots, Math.max(0, ...values), color, 84, 16));
+}
+const SWAP_WINDOW_S = 60, SWAP_BUCKETS = SWAP_WINDOW_S / 30;
+function workerSwapAverage(w) {
+  if (w.online === false) return null;
+  const sr = snap.machine_series && (snap.machine_series.machines[w.queue] || {})[w.name];
+  const values = sr && sr.swap ? sr.swap.slice(-SWAP_BUCKETS).filter(v => v != null) : [];
+  if (!values.length) return null;  // no interval estimate yet: do not invent one from a single current tick
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  return el("span", { title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(2)} GiB/min avg` });
+}
+function workerChipMeasures(w) {
+  if (w.online === false)
+    return el("span", { class: "wmetrics" }, el("span", { class: "wstale", text: w.seen_t == null ? "offline: no current measurements" : `offline: last heartbeat ${age(snap.t - w.seen_t)} ago; no current measurements` }));
+  const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
+  const cpu = pct == null ? null : el("span", { title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
+  const parts = machineMemoryParts(w).filter(p => p[1] != null);
+  const memory = parts.length ? el("span", { class: "wmem", title: "current memory distribution", text: parts.map(([k, v]) => `${MEM_WORDS[k]} ${gib(v)}`).join(" · ") }) : null;
+  const disk = w.disk_summary == null ? null : el("span", { title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
+  const swap = workerSwapAverage(w);
+  return el("span", { class: "wmetrics" }, cpu, machineHistory(w, "cpu", "--accent"), memory,
+             machineHistory(w, "mem", "--cyan"), disk, swap);
+}
+// The dashboard worker already has its metrics locally; reuse its worker entry when present instead
+// of publishing or drawing it twice. The machine's queue-local identity, not a hostname, decides it.
+function machineWorkerRows(s) {
+  const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.machine_name);
+  const head = { ...(local || { name: s.host.machine_name, queue: s.queue.name, online: true }),
+                 ...s.host, mem: s.queue.mem, local: true };
+  const rows = [{ worker: head, chip: workerChip(local || head) }, ...workers.filter(w => w !== local).map(w => ({ worker: w, chip: workerChip(w) }))];
+  return rows.map(({ worker, chip }) => el("div", { class: "wentry" }, chip, workerChipMeasures(worker)));
 }
 
 function renderJobs(s) {
@@ -1845,14 +1982,9 @@ function renderJobs(s) {
   } else {
     setText("qextra", "");
   }
-  const workers = s.queue.workers || [];
-  const qworkers = document.getElementById("qworkers");
+  const workers = machineWorkerRows(s), qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
-  if (workers.length) {
-    replace("qworkers", ...workers.map(workerChip));
-  } else {
-    replace("qworkers");
-  }
+  replace("qworkers", workers);
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {
@@ -2165,8 +2297,8 @@ function memberEntry(r, fold) {
   return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
 }
 // A managed member's entry (`c`, its terminal card): the roster's line with its session state, a
-// terminal mark (filled while its terminal card is open) and, while it is asleep, Start; its status;
-// a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
+// terminal mark (filled while its terminal card is open) and, while it is asleep, Start and Remove;
+// its status; a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
 function managedEntry(c, r, fold) {
   return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
       onclick: () => termShow(c) },
@@ -2175,7 +2307,7 @@ function managedEntry(c, r, fold) {
       el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
       el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
                    text: c.open ? "▣" : "□" }),
-      c.asleep ? c.rowStart : null),
+      c.asleep ? [c.rowStart, c.rowRemove] : null),
     memberStatus(r), c.rowNote);
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
@@ -3062,25 +3194,26 @@ async function termGet(path, params) {
 }
 // The lifecycle controls of a terminal card (docs/managed.md), each with its button's tooltip; `fresh`
 // is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
-const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt" };
+const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
 // What a control asks of the server, and what the card says once it is done (`res`, the answer).
 function termControlBody(action, fresh) {
   return { action, fresh: (action === "start" || action === "restart") && fresh };
 }
 function termControlDone(action, fresh, res) {
+  if (action === "remove") return `removed ${res.name}`;
   if (action === "stop") return res.stopped ? "stopped" : res.why || "";
   return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : `started (${fresh ? "fresh" : "resuming"})`;
 }
 // A lifecycle button (`b`: the card's, or the roster entry's Start).
 async function termControl(c, action, b = c.buttons[action]) {
   if (c.busy) return;
-  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart and Reset ask once more in the card
-    b.classList.add("armed"); b.textContent = `confirm ${action}`;
+  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart, Reset and Remove ask once more in the card
+    b.classList.add("armed"); b.textContent = action === "remove" ? `confirm remove ${c.name}` : `confirm ${action}`;
     setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
     return;
   }
   b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
-  const all = [...Object.values(c.buttons), c.rowStart];
+  const all = [...Object.values(c.buttons), c.rowStart, c.rowRemove].filter(Boolean);
   c.busy = true; for (const x of all) x.disabled = true;
   termNote(c, `${action}…`);
   try {
@@ -3240,8 +3373,12 @@ function termTheme() {
   const v = cssColor;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   const palette = PALETTE_NAMES.includes(root.dataset.terminalPalette) ? root.dataset.terminalPalette : root.dataset.palette;
-  return { background: v("--term", palette), foreground: v("--text", palette), cursor: v("--text", palette), cursorAccent: v("--term", palette),
-           ...TERM_PALETTES[palette][dark ? "night" : "day"] };
+  const colors = TERM_PALETTES[palette][dark ? "night" : "day"], background = v("--term", palette), foreground = v("--text", palette);
+  // Selected text in the selection's pair (selectionPair): its foreground replaces every cell's
+  // colour (default, dim, bold, ANSI, inverse alike), also while the terminal does not have the focus.
+  const sel = selectionPair(colors.selectionBackground, foreground, background);
+  return { background, foreground, cursor: foreground, cursorAccent: background, ...colors,
+           selectionBackground: sel.background, selectionInactiveBackground: sel.background, selectionForeground: sel.foreground };
 }
 function termRetheme() {
   const theme = termTheme();
@@ -3296,18 +3433,38 @@ function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, 
 // The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
 // be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
+  // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
+  // opener (layoutUpdate). A link followed in the open card leaves it where it is.
+  if (on !== fileView.open) layoutApply(r => layoutLeave(r, "file"));
   fileView.open = on;
   layoutUpdate();  // the card is placed or leaves
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
 }
 
-// The cards on the page (docs/layout.md). `layoutUpdate` brings the browser's record to the cards
+// The cards on the page (docs/dashboard.md, "Layout"). `layoutUpdate` brings the browser's record to the cards
 // shown (layoutReconcile), saves it when it changed, and `applyLayout` places the cards: only those
 // whose column or position changed move, so an open terminal keeps its connection and scrollback.
 // A phone (the narrow layout) has one column, whose cards its stylesheet shows in the flow or as
 // popups; it neither changes nor uses the record's places.
-const layoutState = { rec: null, saved: null, drag: null };
-try { const text = localStorage.getItem("dasteam-layout"); layoutState.rec = layoutLoad(text); layoutState.saved = text; } catch (e) {}
+const layoutState = { key: null, rec: null, saved: null, drag: null };
+function layoutRead(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+// The browser's single record of before (`dasteam-layout`) into the views' records (layoutMigration),
+// once: a view that has its own record keeps it; the old record goes when every one was written.
+function layoutMigrate() {
+  const text = layoutRead("dasteam-layout"), rec = text === null ? null : layoutLoad(text);
+  try {
+    if (rec) for (const [key, r] of layoutMigration(rec)) if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(r));
+    if (text !== null) localStorage.removeItem("dasteam-layout");
+  } catch (e) {}
+}
+layoutMigrate();
+// The record of the view shown (`ui.topic`), read when the view changes, and, before a change is
+// applied, again when another window changed it (layoutApply).
+function layoutView() {
+  const key = layoutKey(ui.topic), text = layoutRead(key);
+  if (key === layoutState.key && text === layoutState.saved) return;
+  Object.assign(layoutState, { key, rec: layoutLoad(text), saved: text });
+}
 // The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
 // managed teams shown, and the file card while it is open.
 function layoutShown(rec) {
@@ -3315,8 +3472,9 @@ function layoutShown(rec) {
   return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
           ...(fileView.open ? ["file"] : [])];
 }
-// The record, the default one for a browser that has none.
+// The record of the view shown, the default one for a view that has none.
 function layoutRec() {
+  if (layoutState.key !== layoutKey(ui.topic)) layoutView();
   return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), document.documentElement.clientWidth);
 }
 function layoutStore(rec) {
@@ -3324,10 +3482,23 @@ function layoutStore(rec) {
   const text = JSON.stringify(rec);
   if (text === layoutState.saved) return;
   layoutState.saved = text;
-  try { localStorage.setItem("dasteam-layout", text); } catch (e) {}
+  try { localStorage.setItem(layoutState.key, text); } catch (e) {}
 }
-// A user's change: the record it gives, saved and applied.
-function layoutChange(f) { layoutStore(f(layoutRec())); layoutUpdate(); }
+// A change (a function of the record) applied to the view's record as saved now, not to the one this
+// window read before: a newer change another window saved stays.
+function layoutApply(f) {
+  layoutView();
+  layoutStore(f(layoutRec()));
+}
+// The windows on one view share its record: another window's change is this one's too (as saved
+// now: an event may carry a value since replaced). Its open terminal cards follow (termSync).
+window.addEventListener("storage", e => {
+  if (e.key !== layoutState.key || layoutRead(layoutState.key) === layoutState.saved) return;
+  layoutView();
+  if (snap) render();
+});
+// A user's change: applied (layoutApply) and placed.
+function layoutChange(f) { layoutApply(f); layoutUpdate(); }
 // A column's height on the page, for a card placed at the end of the shortest column.
 function layoutHeight(id) {
   const w = [...document.querySelector("main").children].find(w => w._col === id);
@@ -3335,11 +3506,11 @@ function layoutHeight(id) {
 }
 function layoutUpdate() {
   if (!snap) return;
-  const rec = layoutRec(), shown = layoutShown(rec);
   // The file card opens next to the terminal card it was opened from (fileGo).
-  layoutStore(layoutReconcile(rec, shown, layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
+  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
+  const shown = layoutShown(layoutState.rec);
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
-    : { phone: false, cols: layoutState.rec.cols.map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
+    : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
 // run already in order stays, and only the others move or are inserted.
@@ -3381,8 +3552,11 @@ function applyLayout(plan) {
   const old = [...main.children], byId = new Map(old.map(w => [w._col, w]));
   const was = old.flatMap(w => [...w._box.children]), placed = new Set();
   const wraps = plan.cols.map(c => byId.get(c.id) || layoutColumn(c.id));
+  // Every card's node, found before any moves: a section is found by its id only while it is in the
+  // document, and one moving to a later column is out of it between the two columns' updates.
+  const nodeOf = new Map(plan.cols.flatMap(c => c.cards.map(x => [x.id, cardNode(x.id)])));
   plan.cols.forEach((c, i) => {
-    const w = wraps[i], nodes = c.cards.map(x => cardNode(x.id)).filter(Boolean);
+    const w = wraps[i], nodes = c.cards.map(x => nodeOf.get(x.id)).filter(Boolean);
     for (const n of nodes) placed.add(n);
     setChildren(w._box, nodes);
     w._empty.hidden = nodes.length > 0;
@@ -3390,7 +3564,7 @@ function applyLayout(plan) {
     const width = plan.phone ? "" : c.width + "px";
     if (w.style.width !== width) w.style.width = width;
     for (const x of c.cards) {
-      const n = cardNode(x.id);
+      const n = nodeOf.get(x.id);
       if (!n) continue;
       const h = plan.phone || !x.h ? "" : x.h + "px";
       if (n.style.height !== h) n.style.height = h;
@@ -3415,11 +3589,12 @@ function layoutGripDrag(ev, grip, size, done) {
   grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up); grip.addEventListener("pointercancel", up);
 }
 function layoutColumnResize(ev) {
-  const w = ev.target.closest(".lcol"), c = layoutRec().cols.find(c => c.id === w._col);
+  // The column as the page shows it: its minimum is that of the cards on the page (layoutPage).
+  const w = ev.target.closest(".lcol"), c = layoutPage(layoutRec(), layoutShown(layoutRec())).find(c => c.id === w._col);
   if (!c) return;
   const w0 = w.getBoundingClientRect().width, x0 = ev.clientX, min = layoutColMin(c);
   layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, w0 + e.clientX - x0); w.style.width = v + "px"; return v; },
-                 v => layoutChange(r => layoutSizeColumn(r, c.id, v)));
+                 v => layoutChange(r => layoutSizeColumn(r, c.id, v, min)));
 }
 // The lowest a card can be dragged to: its table minimum, or its content's own height when that is
 // less (a short list is not held open with empty space below it). The content's height is the
@@ -3483,7 +3658,7 @@ function layoutDragStart(ev) {
     layoutState.drag = null;
     sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
     document.getElementById("layoutline").hidden = true;
-    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at));
+    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at, layoutShown(r)));
   };
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
@@ -3901,7 +4076,7 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault(); ev.stopPropagation();
   termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
 }, true);
-// A member's terminal card (docs/layout.md): its header has the member's name, its team in the
+// A member's terminal card (docs/dashboard.md, "Layout"): its header has the member's name, its team in the
 // all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
 // state too, and Start while it is asleep.
@@ -3917,6 +4092,9 @@ function termCard(topic, name) {
     c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), title, onclick: () => termControl(c, a) });
   c.rowStart = el("button", { type: "button", class: "tstart", text: "Start", title: "start the member's CLI",
                               onclick: ev => { ev.stopPropagation(); termControl(c, "start", c.rowStart); } });
+  c.rowRemove = el("button", { type: "button", class: "tstart", text: "Remove", title: "remove the member; confirmation names them",
+                               onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
+  if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
   c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
   c.note = el("div", { class: "tnote" });
@@ -3926,7 +4104,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
+      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset, c.buttons.remove,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
@@ -3993,7 +4171,7 @@ function shellGone(c) {
   c.box.remove();
   term.cards.delete(c.id);
   term.closedShells.add(c.id);
-  layoutStore(layoutForget(layoutRec(), [c.id]));
+  layoutApply(r => layoutForget(r, [c.id]));
   render();
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
@@ -4001,7 +4179,7 @@ function shellGone(c) {
 function termShow(c) {
   if (!c.open) {
     termAttach(c);
-    layoutStore(layoutOpen(layoutRec(), c.id, true));
+    layoutApply(r => layoutOpen(r, c.id, true));
     render();
   }
   c.box.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -4010,7 +4188,7 @@ function termShow(c) {
 // The card's x: it detaches and leaves; the member's session keeps running, other viewers stay.
 function termClose(c) {
   termDetach(c);
-  layoutStore(layoutOpen(layoutRec(), c.id, false));
+  layoutApply(r => layoutOpen(r, c.id, false));
   render();
 }
 // Attach the card's terminal (once it is placed: after the first await) and give it the keys.
@@ -4198,8 +4376,8 @@ function addSync(a, team) {
     f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
     f.host.value = hosts.includes(want) ? want : "";
   }
-  const code = team.bridge_code, restart = `restart it there: dasteam_ctrl restart managed`;
-  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam_ctrl up managed`
+  const code = team.bridge_code, restart = `restart it there: dasteam restart serve`;
+  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam up serve`
     : !code ? `the bridge on ${team.host} runs code older than this dashboard (it reports no code state), so Browse and Add may fail: ${restart}`
     : !code.current ? `the bridge on ${team.host} runs code older than its checkout, so Browse and Add may fail: ${restart}` : "";
 }
@@ -4291,6 +4469,7 @@ function termSync(s) {
       f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
       f.team.textContent = ui.topic ? "" : t.topic;
       c.asleep = memberAsleep(m);
+      if (c.buttons.remove) c.buttons.remove.hidden = !c.asleep;
       f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
     }
     // Its plain shells (`_shell-<N>` keys, which no member's can be): open while they run. While its
@@ -4302,7 +4481,7 @@ function termSync(s) {
       seen.add(id);
       if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh));
       term.cards.get(id).fields.team.textContent = ui.topic ? "" : t.topic;
-      if (!layoutRec().open.includes(id)) layoutStore(layoutOpen(layoutRec(), id, true));
+      if (!layoutRec().open.includes(id)) layoutApply(r => layoutOpen(r, id, true));
     }
     const known = id => t.online || !id.slice(prefix.length).startsWith("_");
     // the team's saved cards: its prefix and a member's or shell's key, which has no "/"
@@ -4310,9 +4489,12 @@ function termSync(s) {
     for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
   for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
-  if (gone.length) layoutStore(layoutForget(layoutRec(), gone));
+  if (gone.length) layoutApply(r => layoutForget(r, gone));
   const open = new Set(layoutRec().open);
-  for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
+  for (const c of term.cards.values()) {
+    if (!c.open && open.has(c.id)) termAttach(c);
+    else if (c.open && !open.has(c.id)) termDetach(c);  // closed in another tab
+  }
   const focus = term.focusShell && term.cards.get(term.focusShell);
   if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
   // Add member is a popup (the Team header's button): its form is built once per team.

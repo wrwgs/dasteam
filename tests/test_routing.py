@@ -119,8 +119,8 @@ class TestRouting(unittest.TestCase):
 
 
 class TestConfigAndQueueTeam(unittest.TestCase):
-    def test_local_servers_are_top_level_and_ctrl_runs_every_queue(self) -> None:
-        from dasteam import ctrl
+    def test_local_servers_are_top_level_and_status_reaches_every_queue(self) -> None:
+        from dasteam.cli import run_cli
         with tempfile.TemporaryDirectory() as d:
             Path(d, "config.toml").write_text(
                 '[local]\nservers = ["lsp"]\ncap_gib = 2\nidle_minutes = 5\n[queues.a]\n[queues.b]\n', encoding="utf-8")
@@ -128,7 +128,7 @@ class TestConfigAndQueueTeam(unittest.TestCase):
             self.assertEqual((cfg.local.servers, cfg.local.cap_gib, cfg.local.idle_s), (["lsp"], 2.0, 300.0))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                ctrl.run_cli(["status", "dispatcher", "--home", d])
+                run_cli(["--home", d, "status", "dispatcher"])
             self.assertEqual(out.getvalue().splitlines(), ["dispatcher a: not running", "dispatcher b: not running"])
 
     def test_a_jobs_team_is_the_submitters(self) -> None:

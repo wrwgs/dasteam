@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import io
 import os
-import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -76,29 +75,6 @@ class TestFreeLevels(unittest.TestCase):
         self.store.declare_free(agent="Hector", free={"L5": 1, "6": 0}, session_id="h-sid")  # as JSON carries it
         self.assertEqual(self.free(), {5: 1})
         self.assertEqual(self.store.status_history(agent="Hector")[-1]["free"], "L7=1,L6=2")
-
-    def test_a_plain_count_stored_before_levels_is_dropped_with_one_notice(self) -> None:
-        self.store.declare_free(agent="Hector", free={6: 2}, session_id="h-sid")
-        self.store.close()
-        conn = sqlite3.connect(self.cfg.db_path)
-        for col in ("free_levels", "slot_limits", "slot_level"):
-            conn.execute(f"ALTER TABLE sessions DROP COLUMN {col}")
-        conn.execute("ALTER TABLE status_history DROP COLUMN free_levels")
-        conn.execute("UPDATE sessions SET free_slots = 2, slot_limit = 2 WHERE agent = 'hector'")
-        conn.execute("PRAGMA user_version = 24")
-        conn.commit()
-        conn.close()
-        self.store = LocalStore(self.cfg)  # migrates
-        row = self.store.get_session(session_id="h-sid")
-        self.assertEqual((row["free_slots"], row["free_levels"], row["slot_limit"]), (0, None, None))
-        self.assertEqual(self.free(), {})
-        notes = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "notice"]
-        self.assertEqual([(m["sender_disp"], m["to"], m["priority"], m["subject"]) for m in notes],
-                         [("dasteam.store", ["Hector"], "fyi", "Your free slots are now declared by level")])
-        self.assertIn("(2) had no level and was dropped", notes[0]["body"])
-        self.store.close()
-        self.store = LocalStore(self.cfg)  # once only
-        self.assertEqual(len([m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "notice"]), 1)
 
     def test_subagents_take_and_return_slots_at_their_level_under_the_caps(self) -> None:
         self.msg("status", "--free", "L7=1,L6=2", "three slots")

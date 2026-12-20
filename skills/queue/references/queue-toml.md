@@ -114,67 +114,11 @@ message = "the inspection needs its producer in the same job"
 ## Queue limits: `$DASTEAM_HOME/config.toml`
 
 `queue.toml` describes a project's jobs; the limits of a queue are set once in `config.toml`, in a
-`[queues.<name>]` table. The dispatcher reads it when `queue serve` starts, so restart it after a
-change (`dasteam_ctrl restart dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and `msg` command reads it.
-
-```toml
-[queues.default]
-max_shard_s = 1800.0           # hard ceiling per shard; no manifest field lifts it
-long_step_s = 300.0            # above this a shard must declare `long`
-target_cpu = 1.00              # CPU budget as a fraction of the cores
-mem_reserve_gib = 8.0          # kept free at admission
-mem_kill_gib = 4.0             # headroom below this: the queue kills one of its shards
-max_shard_mem_cap_gib = 24.0
-# mem_limit_gib = 65           # kernel limit for all shards together (cgroups set up, `dasteam-cgroup-setup`);
-                               # admission keeps within it; shards never swap; sets memory.high cushion
-# cpu_limit_cores = 20.0       # hard kernel CPU quota (`cpu.max`) for all shards together; caps cpu_budget too
-# mem_cgroup_reserve_gib = 2.0 # cushion below mem_limit_gib for memory.high and admission
-# mem_pending_factor = 1.0     # uncommitted typical-growth multiplier (<1.0 under cgroup preemption); only for
-                               # commands without a measured mean memory (3 runs), which reserve that mean instead
-# mem_exceed_target = 0.02     # share of runs allowed past their memory reservation: each shard reserves its
-                               # command's peak quantile at 1 - this (`queue/mem_spread.py`), at least the smallest
-                               # size at most this share of its last 50 runs went above; replaces mem_tail_k
-# max_starts_per_tick = 4      # stagger cap on new shards launched per tick (0 = unlimited)
-# max_preemptions = 3          # re-queue budget for idempotent shards evicted under memory pressure
-# remote_dir = "/shared/.dasteam-remote" # shared dir for remote `queue worker` logs & QUEUE_OUT (outside DASTEAM_HOME)
-# job_cap = 8                  # unset: admission alone limits the running jobs
-# delivered_window_s = 300.0   # window the delivered standard shard-seconds are summed over (`dasteam top`, event log)
-# log_archive_gib = 2.0        # size bound of the compressed archive of rotated event/series logs (0: none)
-# predictor = "default"        # "model": the learned model's weights (`queue train-serve`) answer `queue predictor`;
-                               # the default applies without valid weights. The scheduler does not use it yet
-# predictor_max_age_s = 86400  # weights written longer ago are stale (the default applies)
-# predictor_per_machine = false # true: the model takes a vector per machine; false: one shared (zero) vector
-# predictor_shadow = false     # true: the dispatcher logs the model's prediction beside the default's and the
-                               # outcome of each shard (<logs>/queue-<name>-shadow.jsonl); deciding nothing
-# train_exclude = { moderato = "before 2026-12-13T01:03:22-08:00" }  # runs the trainer skips: by machine,
-                               # "all" or "before <ISO-8601 time with UTC offset>"
-# train_half_life_h = 0        # hours in which a run's weight in `queue train-init` (and the online replay)
-                               # halves, its age taken from the newest run in the logs (0, the default: no fading)
-# train_replay = 4             # online, each step of `queue train-serve` takes the new runs plus this many
-                               # older stored runs drawn with the same fading weights (0: a step per run)
-# train_threads = 2            # PyTorch threads of `queue train-init` / `queue train-serve` (run at the low nice)
-# train_hosts = ["myhost"]     # hosts on which `dasteam_ctrl up` runs the queue's trainer (none by default)
-# services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
-                               # memory (with what they run) as `services`; accounting only
-
-# Servers agents run outside the queue (e.g. a language server) are not a queue's: they have their
-# own top-level table. `dasteam top` shows them as `local`. The listener of the member whose session
-# started one stops it once its process tree outgrows the cap or it used
-# no CPU for the idle time (SIGTERM, then SIGKILL), and mails that member.
-# [local]
-# servers = ["my-lsp", "my-lsp-daemon"]   # process names
-# cap_gib = 10.0
-# idle_minutes = 30
-# host_cgroups = true          # this home owns the host's queue cgroups (dasteam/work/<queue>): its
-                               # dispatcher and workers set them up and run shards in them. Read from
-                               # this home's own config.toml only (a worker: or `queue worker --host-cgroups`);
-                               # without it, no cgroups are touched.
-
-# Or a managed shared service of this machine: its worker starts it outside every shard, starts it
-# again when its process is gone (alert `service_restarted`), reports its memory, and no shard owns it.
-# optional = false makes a failed start stop the worker.
-# [queues.default.services.sccache]
-# cmd = ["sccache", "--start-server"]
-# env = { SCCACHE_IDLE_TIMEOUT = "0" }   # never idle out, so no shard starts its own server
-# procs = ["sccache"]                    # default: the command's name
-```
+`[queues.<name>]` table (`max_shard_s`, `long_step_s`, `target_cpu`, `mem_reserve_gib`, ...). The
+dispatcher reads it when `queue serve` starts, so restart it after a change (`dasteam restart
+dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and
+`msg` command reads it. Each setting is described where it acts:
+[queue.md](../../../docs/queue.md#queue-settings) (limits, logs),
+[scheduling.md](../../../docs/scheduling.md) (CPU budget, admission control, containment, shared
+services and local servers), [prediction.md](../../../docs/prediction.md#settings) (the predictor
+and its trainer) and [workers.md](../../../docs/workers.md#config) (a build server's own).

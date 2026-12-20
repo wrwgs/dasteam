@@ -1,6 +1,6 @@
 """Git for the queue: its one git command (`git`), a repository's garbage collection by its owner
-(`gc_auto`), and the tree of a Git checkout as it is (docs/queue.md, "Archive transfer";
-docs/machines.md, "Git server").
+(`gc_auto`), and the tree of a Git checkout as it is (docs/scheduling.md, "Archive transfer";
+docs/deployment.md, "Git server and checkouts").
 
 `write_tree(top, tmp)` writes the tree the checkout at `top` would have if its working tree were
 committed now: tracked changes, untracked files and deletions included, ignored files left out by
@@ -42,13 +42,33 @@ class GitError(Exception):
     """A git command failed; the message carries its stderr."""
 
 
+# The variable a worker hands its runner processes the store server's token in, for the git
+# commands they run against an http(s) git server (`remote_env`); a shard's command never gets it
+# (`runner.inherited_env`).
+GIT_TOKEN_ENV = "DASTEAM_GIT_TOKEN"
+
+
 def git_env(**extra: str) -> dict[str, str]:
     """The environment for a queue git command: the caller's without its `GIT_*` variables (a
-    shard's or hook's `GIT_DIR` must not redirect the queue), no optional locks, plus `extra`."""
+    shard's or hook's `GIT_DIR` must not redirect the queue), no optional locks, never a prompt
+    for credentials (a queue git command has no one to answer it), plus `extra`."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env.update(extra)
     return env
+
+
+def remote_env(url: str, token: str | None) -> dict[str, str]:
+    """What a queue git command that talks to the git server at `url` adds to its environment: for
+    an http(s) URL (the store server's `/git/`, `daemon.gitserve`) with a `token`, the store's
+    bearer token as an `http.<url>.extraHeader` of git's configuration given by environment
+    (`GIT_CONFIG_COUNT`), sent to that URL only, and so in no argv, no repository's configuration,
+    no URL and no message; nothing for another URL or without a token."""
+    if not token or not url.startswith(("http://", "https://")):
+        return {}
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{url}.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {token}"}
 
 
 def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,

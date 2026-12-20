@@ -1,4 +1,4 @@
-"""A job's sources as a commit on the queue's git server (`docs/machines.md`, "Git server").
+"""A job's sources as a commit on the queue's git server (`docs/deployment.md`, "Git server and checkouts").
 
 Submit (`snapshot`) turns the Git checkout that holds a job's workspace into one commit, as the
 workspace is: its tree is the checkout's tree as it is (`gittree.write_tree`: tracked changes,
@@ -8,9 +8,10 @@ branch and object store are never written), the tree whose name is the checkout'
 (`gittree.identity`). The commit's parent is `HEAD`.
 
 The git server is one bare repository per project under the queue's `git_root` on the coordinator
-(the host of the store). Every other machine reaches it at its own `[machine] remote`: an `ssh://`
-(or any git) URL, or the directory itself where the machine sees it (the fast path: git copies by
-path); the project's repository is `project_url`. A project is named by the smallest root commit of `HEAD`'s history, so
+(the host of the store). Every other machine reaches it at its own `[machine] remote`: the store
+server's `http://<coordinator>:7742/git/<queue>` (`daemon.gitserve`; the store's token goes to git
+by environment, `gittree.remote_env`), the directory itself where the machine sees it (the fast
+path: git copies by path), or any other git URL (`ssh://`); the project's repository is `project_url`. A project is named by the smallest root commit of `HEAD`'s history, so
 every clone and worktree of one repository shares one object store. The submitter only pushes: the
 coordinator creates a project's repository (`ensure_bare`, asked through the store before the push)
 and names the job's commit (`promote`, asked through the store once the job is inserted). Submit
@@ -54,7 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ..util import UsageError, atomic_write_text
-from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, untracked, write_tree
+from .gittree import GITLINK_REASON, GitError, gc_auto, git, remote_env, toplevel, untracked, write_tree
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
@@ -186,13 +187,15 @@ def project_of(root: str) -> str:
 def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,
              ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int,
-             has_commit: Callable[[str, str], bool] | None = None) -> tuple[Snapshot | None, str | None]:
+             has_commit: Callable[[str, str], bool] | None = None,
+             token: str | None = None) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
     at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
     before the push (it returns why it could not, or None); else None and the reason the job has no
     commit. A checkout at its `HEAD`'s tree (clean) is `HEAD` itself, and it is not pushed when
     the server has it (`has_commit(project, commit)`, asked of the coordinator): a clean tree costs
-    what `git status` costs (`gittree.write_tree`).
+    what `git status` costs (`gittree.write_tree`). `token`: the store server's, for an http(s)
+    `remote` (`gittree.remote_env`).
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
     root, why = toplevel(workspace)
@@ -232,8 +235,9 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
             incoming: str | None = None
             if not (clean and has_commit is not None and has_commit(project, commit)):
                 incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
+                url = project_url(remote, project)
                 git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                    "push", "--quiet", "--no-verify", project_url(remote, project), f"{commit}:{incoming}", env=env)
+                    "push", "--quiet", "--no-verify", url, f"{commit}:{incoming}", env={**env, **remote_env(url, token)})
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean), None
@@ -243,7 +247,7 @@ def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: 
                           remote: str | os.PathLike[str], *, ensure_project: Callable[[str], str | None],
                           max_untracked_bytes: int, max_untracked_total_bytes: int,
                           has_commit: Callable[[str, str], bool] | None = None,
-                          ) -> tuple[dict[str, Snapshot] | None, str | None]:
+                          token: str | None = None) -> tuple[dict[str, Snapshot] | None, str | None]:
     """The commits of the job's second repositories (`repositories`: name -> variable), each of
     the checkout holding the variable's value in `env`, taken and pushed as `snapshot` takes the
     workspace's (`snap`); a variable `env` lacks names none. None and the reason when one cannot
@@ -256,7 +260,7 @@ def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: 
         if not value:
             continue
         got, why = snapshot(value, remote, ensure_project=ensure_project, max_untracked_bytes=max_untracked_bytes,
-                            max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit)
+                            max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit, token=token)
         if got is None:
             return None, f"repository {name} ({var}={value}): {why}"
         mine = os.path.join(got.root, "")

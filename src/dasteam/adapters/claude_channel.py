@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import threading
 import time
 
 from ..daemon.recovery import CHANNEL_NOTICE, last_wake, pending, state_path, write_state
 from ..platform import singleton
+from ..util import host_name
 
 
 class Channel:
@@ -22,7 +22,7 @@ class Channel:
     def check(self):
         session = self.store.get_session(session_id=self.sid)
         if (not session or session["state"] != "active" or session["cli"] != "claude"
-                or session.get("parent_agent") or session["host"] != socket.gethostname()
+                or session.get("parent_agent") or session["host"] != host_name()
                 or self.store.active_listeners(session_id=self.sid)):
             self.missing_since = None
             return

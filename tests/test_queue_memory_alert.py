@@ -24,7 +24,7 @@ class QueueMemoryAlertTests(unittest.TestCase):
         self.dispatcher = Dispatcher.__new__(Dispatcher)
         self.dispatcher.store = self.store
         self.dispatcher.queue_name = "default"
-        self.dispatcher._observe_run_event = mock.Mock()
+        self.dispatcher.estimator = mock.Mock()
         self.monitor = TeamMonitor(self.store, self.cfg, mem_alert_gib=0, stall_s=0)
 
     def test_pressure_incident_is_delivered_once_with_details(self):

@@ -6,7 +6,6 @@ import json
 import os
 import resource
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +22,7 @@ from ..platform.containment import (
     disable_transparent_hugepages,
 )
 from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
-from ..util import atomic_write_text, now_ts
+from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
 from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
@@ -43,7 +42,7 @@ def inherited_env(host_env: Mapping[str, str], spec: dict[str, Any]) -> dict[str
     per-shard variables (`SHARD_ENV`), and none of the project's variables its submitter did not
     have (the spec's `unset_env`, from `QueueGraph.carry_project_env`): a host's own value of one of
     those never reaches the job. The spec's `env` is applied on top of this."""
-    unset = {str(k) for k in spec.get("unset_env") or []}
+    unset = {str(k) for k in spec.get("unset_env") or []} | {gittree.GIT_TOKEN_ENV}  # the runner's own
     return {k: v for k, v in without_agent_identity(host_env).items() if k not in SHARD_ENV and k not in unset}
 
 
@@ -261,7 +260,7 @@ def run_gate(argv: list[str]) -> int:
                 bare = str(ap.get("bare") or "")
                 if ap.get("url"):  # on a worker: fetched from its machine's git server, as `queue apply` does
                     bare = results.reader(str(ap["root"]), td)
-                    results.fetch(bare, str(ap["url"]), str(ap["commit"]))
+                    results.fetch(bare, str(ap["url"]), str(ap["commit"]), _git_token())
                 got = results.apply_result(str(ap["root"]), bare, str(ap["commit"]), job=str(ap["job"]),
                                            shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
         except (results.ResultError, gittree.GitError, KeyError) as e:
@@ -295,13 +294,19 @@ def run_gate(argv: list[str]) -> int:
     return 127  # unreachable
 
 
+def _git_token() -> str | None:
+    """The store server's token for the git commands of this runner against an http(s) git server,
+    as its worker hands it over (`gittree.GIT_TOKEN_ENV`; `QueueWorker._runner_env`)."""
+    return os.environ.get(gittree.GIT_TOKEN_ENV) or None
+
+
 def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str] | str:
     """The run `spec` mapped into its job's checkout, the checkout's record (`path`, `snapshot`:
     the commit, `source_tree`) and how it was had (`checkouts.CheckoutPool.prepare`); or why
     there is none."""
     src = tree.get("source") or {}
     repos = src.get("repositories") or {}
-    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     ident = gittree.joined_identity(src.get("tree"), {n: repos[n].get("tree") for n in repos})
     # A job that returns no results shares the checkout of its source identity with the others of
     # that identity here (`checkouts`): the workspace's by the joined identity, each second
@@ -333,7 +338,7 @@ def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, A
     the partial writes of the one before). The shard's start is recorded on the lease. None, or
     why it could not be done."""
     src = tree.get("source") or {}
-    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     try:
         with pool.job_lock(str(tree["job"])) as cid:
             done = set(pool.lease_record(cid).get("applied") or [])
@@ -375,7 +380,7 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     top = str((prep or {}).get("path") or "")
     paths = [str(p) for p in wb.get("paths") or []]
     note: list[str] = []
-    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
     try:
         if not top:
@@ -386,7 +391,7 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
                     top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
                     overlays=list(wb.get("overlays") or []), paths=paths, job=str(spec.get("job_id")),
                     shard=str(spec.get("shard_id")), max_file_bytes=int(wb["max_file_bytes"]),
-                    max_total_bytes=int(wb["max_total_bytes"]), alternates=[],
+                    max_total_bytes=int(wb["max_total_bytes"]), alternates=[], token=pool.token,
                     outputs=[str(p) for p in wb.get("build_paths") or []])
                 if receipt["result"].get("ignored"):
                     note.append(f"dasteam results: {receipt['result']['n_ignored']} ignored files under the "
@@ -510,7 +515,7 @@ def run_attempt(token_path: str | Path) -> int:
         "runner_pid": os.getpid(),
         "child_pid": child.pid,
         "pgid": pgid,
-        "host": socket.gethostname(),
+        "host": host_name(),
         "started_at": start_ts,
         "start_mono": start_mono,
     }

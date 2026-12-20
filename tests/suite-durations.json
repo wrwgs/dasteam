@@ -80,9 +80,9 @@
       "seconds": 2.488505,
       "tests": 9
     },
-    "test_ctrl": {
+    "test_daemon_roles": {
       "seconds": 2.736756,
-      "tests": 8
+      "tests": 14
     },
     "test_delivered": {
       "seconds": 3.599754,
@@ -280,6 +280,10 @@
       "seconds": 7.298517,
       "tests": 29
     },
+    "test_serve": {
+      "seconds": 6.589,
+      "tests": 8
+    },
     "test_shadow": {
       "seconds": 25.655892,
       "tests": 19
@@ -394,10 +398,6 @@
     },
     "test_workload": {
       "seconds": 0.173539,
-      "tests": 13
-    },
-    "test_workload_shadow": {
-      "seconds": 0.071831,
       "tests": 13
     },
     "test_write_scope": {

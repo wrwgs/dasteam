@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ..util import atomic_write_text
-from .gittree import GitError, gc_auto, git
+from .gittree import GitError, gc_auto, git, git_env, remote_env
 from .source import project_url
 
 DIR = ".checkouts"
@@ -76,12 +76,13 @@ def _valid_name(value: object, n: int) -> bool:
 class CheckoutPool:
     """The checkouts under `root/.checkouts` (module docstring)."""
 
-    def __init__(self, root: str | Path, url: str, limit: int) -> None:
+    def __init__(self, root: str | Path, url: str, limit: int, token: str | None = None) -> None:
         self.root = Path(root)
         self.dir = self.root / DIR
         self.table = self.root / TABLE
         self.url = url.rstrip("/")
         self.limit = max(0, int(limit))
+        self.token = token  # the store server's, for an http(s) `url` (`gittree.remote_env`)
 
     # -- the table ---------------------------------------------------------------------------
     @contextmanager
@@ -133,12 +134,13 @@ class CheckoutPool:
             try:
                 git("--git-dir", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}")
             except GitError:
-                fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                         project_url(self.url, project), commit)
+                url = project_url(self.url, project)
+                fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit)
+                env = git_env(**remote_env(url, self.token))
                 try:
-                    git(*fetch)
+                    git(*fetch, env=env)
                 except GitError:
-                    git(*fetch)
+                    git(*fetch, env=env)
         return mirror
 
     @contextmanager

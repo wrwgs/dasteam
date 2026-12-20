@@ -18,7 +18,6 @@ import re
 import selectors
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -30,11 +29,11 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
+from ..platform.metrics import DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import archive, attempt_files, cache_prune, checkouts, source
+from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
+from . import archive, attempt_files, cache_prune, checkouts, gittree, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .services import MachineServices
@@ -151,7 +150,7 @@ class QueueWorker:
             cache_cap_gib = worker_cfg.cache_cap
         if checkout_limit is None:
             checkout_limit = worker_cfg.checkout_limit
-        self.name = validate_worker_name(name or socket.gethostname())
+        self.name = validate_worker_name(name or config.machine.name)
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -179,7 +178,7 @@ class QueueWorker:
         self.checkouts_dir = Path(os.path.abspath(os.path.expanduser(str(checkouts_dir))))
         self.checkouts_dir.mkdir(parents=True, exist_ok=True)
         kept = self.qcfg.checkout_limit if checkout_limit is None else checkout_limit
-        self.checkouts = checkouts.CheckoutPool(self.checkouts_dir, remote, kept)
+        self.checkouts = checkouts.CheckoutPool(self.checkouts_dir, remote, kept, token=config.daemon_token)
         # The build archives this server packs, kept on its own disk and fetched from it by other
         # servers over ssh (`archive`); evicted here under `archive_cache_gib`, never one the
         # dispatcher lists as in use (`archives_in_use` of its command).
@@ -532,11 +531,14 @@ class QueueWorker:
             self.store, job_id, shard_id, attempt, log_p, log_p.with_suffix(".out"),
             file_cap=int(self.qcfg.attempt_file_cap_mib * attempt_files.MIB))
 
-    @staticmethod
-    def _runner_env() -> dict[str, str]:
+    def _runner_env(self) -> dict[str, str]:
         """The environment a runner process starts with: the worker's own (the runner gives the
-        command what `runner.inherited_env` keeps of it)."""
+        command what `runner.inherited_env` keeps of it), and for its git commands against an
+        http(s) git server the store server's token (`gittree.GIT_TOKEN_ENV`), which no shard gets."""
         env = dict(os.environ)
+        env.pop(gittree.GIT_TOKEN_ENV, None)
+        if self.config.daemon_token and self.checkouts.url.startswith(("http://", "https://")):
+            env[gittree.GIT_TOKEN_ENV] = self.config.daemon_token
         pkg_src = str(Path(__file__).resolve().parents[2])
         pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if pkg_src not in pp_parts:
@@ -997,18 +999,20 @@ class QueueWorker:
         self.services.ensure(table, shard_pgids, now)
 
         state: dict[str, Any] = {
+            **machine_metric_fields(metrics, DiskSpace.sample(self.config.home)),
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
-            "host": socket.gethostname(),
+            "host": host_name(),
             "boot": boot_id(),
             "pid": os.getpid(),
+            "commit": code_commit(),  # of the dasteam code it runs (`queue workers`)
             "t": now,
             "seen_cmd_t": seen_cmd_t,
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
-            "machine": self.config.queue_local_name,  # the jobs submitted here are applied here
+            "machine": self.config.machine.name,  # the jobs submitted here are applied here
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
@@ -1181,6 +1185,8 @@ class QueueWorker:
         self._acquire_lock()
         self.services.start_all()
         print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
+        for note in self.config.machine.notes:
+            print(f"queue worker {self.name}: {note}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:
             self._start_sse_watcher()

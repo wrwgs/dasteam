@@ -15,7 +15,6 @@ import http.client
 import json
 import re
 import secrets
-import socket
 import struct
 import sys
 import threading
@@ -36,8 +35,8 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, serve_until_signalled,
-                    validate_agent)
+from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, host_name, owner_name,
+                    serve_until_signalled, validate_agent)
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -173,7 +172,7 @@ LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 def lock_name() -> str:
     """One dashboard per host (container): a page is reachable only from where it listens."""
-    return f"web-{socket.gethostname()}.lock"
+    return f"web-{host_name()}.lock"
 
 
 def page_url(host: str, port: int) -> str:
@@ -475,7 +474,7 @@ class Dashboard:
         if team is None:
             raise NotFound(f"{topic} is not a managed team")
         if not team.get("bridge_url"):
-            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam_ctrl up managed` there)")
+            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam up serve` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
     def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
@@ -898,6 +897,7 @@ def serve_dashboard(
     *,
     queue_name: str | None = None,
     interval_s: float | None = None,
+    stop: threading.Event | None = None,
 ) -> int:
     host, port = parse_listen(listen)
     dash = Dashboard(store, config, queue_name=queue_name, interval_s=interval_s)
@@ -913,6 +913,7 @@ def serve_dashboard(
             ready=lambda: print(
                 f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True
             ),
+            stop=stop,
         )
     finally:
         dash.close()

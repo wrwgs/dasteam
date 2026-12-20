@@ -176,7 +176,7 @@ class Harness:
 
     def close(self) -> None:
         self.c.close()
-        self.disp._predictor_switch.close()
+        self.disp.estimator.switch.close()
         self.store.close()
 
 

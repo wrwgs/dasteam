@@ -29,7 +29,8 @@ LAUNCHERS: dict[str, tuple[str, str]] = {
     "dasteam": ("dasteam.cli", "main"),
     "msg": ("dasteam.msg.cli", "main"),
     "queue": ("dasteam.queue.cli", "main"),
-    "dasteam_ctrl": ("dasteam.ctrl", "main"),
+    # The forced command of the workers' ssh key (`restrict,command="dasteam-archive-send"`).
+    "dasteam-archive-send": ("dasteam.queue.archive_send", "main"),
 }
 
 SKILL_NAMES: tuple[str, ...] = ("team", "queue")

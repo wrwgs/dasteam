@@ -324,6 +324,6 @@ def weights_path(home: Path, queue_name: str) -> Path:
 
 def train_lock_path(home: Path, queue_name: str) -> Path:
     """The lock that keeps one trainer per queue (`queue train-serve`, `queue train-init`), in the
-    state directory; it names its holder (`platform.singleton`), so `dasteam_ctrl` sees it."""
+    state directory; it names its holder (`platform.singleton`), so `dasteam status` sees it."""
     return Path(home) / f"queue-{queue_name}-train.lock"
 

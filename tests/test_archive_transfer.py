@@ -1,4 +1,4 @@
-"""Archive transfer end to end (docs/queue.md, "Archive transfer"): a dispatcher, the
+"""Archive transfer end to end (docs/scheduling.md, "Archive transfer"): a dispatcher, the
 coordinator's build server and a second one (`mac2`, whose machine names its ssh address), each
 with its own checkouts, no directory shared between them, and a Git workspace. The build B runs on
 mac2 in a checkout of the job's commit; a task W of the job runs only on the coordinator and needs
@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,13 +19,12 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue import archive
 from dasteam.queue.archive import output_bytes
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import TERMINAL_SHARD_STATES, archive_row_spec
 from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
-from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
 
 from cluster import Cluster, shard_log
@@ -278,36 +276,6 @@ class TestArchiveTransfer(TempDirCase):
         self.assert_built_home_after_loss(job)
 
 
-class TestSchema46(TempDirCase):
-    def test_upgrade_from_43_adds_how_and_from_what_outputs_came(self) -> None:
-        cfg = load_config(home=self.tmp / "home43")
-        LocalStore(cfg).close()
-        conn = sqlite3.connect(cfg.db_path)
-        conn.execute("ALTER TABLE build_hosts DROP COLUMN via")
-        conn.execute("ALTER TABLE build_hosts DROP COLUMN source")
-        conn.execute("ALTER TABLE shards DROP COLUMN archive_source")
-        conn.execute("PRAGMA user_version = 43")
-        conn.commit()
-        conn.close()
-        store = LocalStore(cfg)  # migrates
-        try:
-            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-            store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
-                             label="x", manifest={"workspace": "/w", "shards": [{"id": "B", "kind": "build", "cmd": "x"}]})
-            store.update_job_state(job_id="j1", build_hosts=[
-                {"build_id": "B", "host": "mac2", "state": "done", "run": "B", "source": "t1"},
-                {"build_id": "B", "host": "mac3", "state": "pending", "run": "B@mac3", "via": "fetch:mac2"}])
-            rows = {r["host"]: r for r in store.get_job("j1")["build_hosts"]}
-            self.assertEqual((rows["mac2"]["via"], rows["mac2"]["source"]), (None, "t1"))
-            self.assertEqual((rows["mac3"]["via"], rows["mac3"]["source"]), ("fetch:mac2", None))
-            store.update_job_state(job_id="j1", instances=[{"shard_id": "B#pack@mac2", "instance_of": "B"}],
-                                   shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_source": "t1"}])
-            pack = next(s for s in store.get_job("j1")["shards"] if s["shard_id"] == "B#pack@mac2")
-            self.assertEqual((pack["state"], pack["archive_source"]), ("ready", "t1"))
-        finally:
-            store.close()
-
-
 class TestFirstEstimate(unittest.TestCase):
     def test_a_first_pack_and_fetch_are_estimated_from_their_outputs_bytes(self) -> None:
         specs = {"B": {"id": "B", "kind": "build", "cmd": ["make"], "cwd": "/ws", "writes": ["/ws/out"]}}
@@ -330,32 +298,6 @@ class TestFirstEstimate(unittest.TestCase):
             Path(d, "f").write_bytes(b"1")
             self.assertEqual(output_bytes([str(out), str(Path(d, "f")), str(Path(d, "missing"))]),
                              9 + len("/nowhere"))
-
-
-class TestSchema49(TempDirCase):
-    def test_upgrade_from_48_adds_the_bytes_of_outputs(self) -> None:
-        cfg = load_config(home=self.tmp / "home48")
-        LocalStore(cfg).close()
-        conn = sqlite3.connect(cfg.db_path)
-        conn.execute("ALTER TABLE build_hosts DROP COLUMN out_bytes")
-        conn.execute("ALTER TABLE shards DROP COLUMN archive_bytes")
-        conn.execute("PRAGMA user_version = 48")
-        conn.commit()
-        conn.close()
-        store = LocalStore(cfg)  # migrates
-        try:
-            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-            store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
-                             label="x", manifest={"workspace": "/w", "shards": [{"id": "B", "kind": "build", "cmd": "x"}]})
-            store.update_job_state(job_id="j1", build_hosts=[
-                {"build_id": "B", "host": "mac2", "state": "done", "run": "B", "source": "t1", "out_bytes": 42}],
-                instances=[{"shard_id": "B#pack@mac2", "instance_of": "B"}],
-                shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_bytes": 42}])
-            job = store.get_job("j1")
-            self.assertEqual(job["build_hosts"][0]["out_bytes"], 42)
-            self.assertEqual(next(s for s in job["shards"] if s["shard_id"] == "B#pack@mac2")["archive_bytes"], 42)
-        finally:
-            store.close()
 
 
 class TestNeedsZstd(TempDirCase):

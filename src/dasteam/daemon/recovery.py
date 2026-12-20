@@ -4,8 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import signal
-import socket
 import sys
 import tempfile
 import threading
@@ -17,7 +15,7 @@ from ..config import DasteamConfig
 from ..msg.service import _guard_local
 from ..platform.local_guard import LocalServerGuard
 from ..platform import singleton
-from ..util import UsageError, validate_topic
+from ..util import UsageError, handle_stop_signals, host_name, validate_topic
 
 NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check --status \"...\"` (add "
           "`--free L6=1`, your free slots by level, unless you are an architect) and handle it.")
@@ -26,7 +24,7 @@ CHANNEL_NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `
 
 
 def directory(config: DasteamConfig) -> Path:
-    return config.home / "recovery" / socket.gethostname()
+    return config.home / "recovery" / host_name()
 
 
 def lock_path(config: DasteamConfig) -> Path:
@@ -66,11 +64,11 @@ def register(store, config, agent, topics, sid, thread, socket_path, manager, wa
     session = store.get_session(session_id=sid)
     if (not session or session["state"] != "active" or session["cli"] != "codex"
             or session["agent"] != agent.lower() or session.get("parent_agent")
-            or session["host"] != socket.gethostname()
+            or session["host"] != host_name()
             or (session.get("thread_id") or sid) != thread):
         raise UsageError("recovery requires this host's active Codex root session and its original thread")
     if not singleton.holder(lock_path(config)):
-        raise UsageError("start dasteam_ctrl up recovery in this container before registering")
+        raise UsageError("start `dasteam up serve` in this container before registering")
     topics = [validate_topic(t)[0] for t in topics]
     path = state_path(config, sid).with_suffix(".json")
     write_state(path, dict(sid=sid, agent=session["agent"], thread=thread, topics=topics,
@@ -97,11 +95,11 @@ class Recovery:
     def reconcile(self, path):
         reg = json.loads(path.read_text())
         sid = reg["sid"]
-        key = f"codex-recovery-{socket.gethostname()}-{path.stem}"
+        key = f"codex-recovery-{host_name()}-{path.stem}"
         cursor = path.with_suffix(".cursor")
         session = self.store.get_session(session_id=sid)
         if (not session or session["state"] != "active" or session["cli"] != "codex"
-                or session["host"] != socket.gethostname() or session["agent"] != reg["agent"]
+                or session["host"] != host_name() or session["agent"] != reg["agent"]
                 or session.get("parent_agent") or (session.get("thread_id") or sid) != reg["thread"]):
             self.release(key)
             path.unlink(missing_ok=True)
@@ -124,7 +122,7 @@ class Recovery:
                 return
             if not previous or previous[1] != reg or not self.store.heartbeat_listener(listener_id=key)["ok"]:
                 self.store.register_listener(listener_id=key, agent=reg["agent"], topics=reg["topics"],
-                                             mode=reg["mode"], session_id=sid, host=socket.gethostname(), pid=os.getpid())
+                                             mode=reg["mode"], session_id=sid, host=host_name(), pid=os.getpid())
             self.listeners[key] = now, reg
             if key not in self.guards:
                 self.guards[key] = LocalServerGuard(self.store, self.config.local, session_id=sid)
@@ -152,18 +150,18 @@ class Recovery:
                 self.store.create_alert(kind="codex_wake_failed", dedup_key=f"codex_wake:{sid}:{newest}",
                                         agent=reg["agent"], topic=reg["topics"][0], detail=str(e))
 
-    def run(self):
-        stopped = threading.Event()
-        previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    def run(self, stop: threading.Event | None = None) -> None:
+        """Reconcile every 2 s until SIGTERM or SIGINT (from the main thread), or until `stop` is set."""
+        stopped = stop if stop is not None else threading.Event()
         try:
-            while not stopped.is_set():
-                for path in self.root.glob("*.json"):
-                    try:
-                        self.reconcile(path)
-                    except Exception as e:
-                        print(f"dasteam recovery: {path.name}: {e}", file=sys.stderr, flush=True)
-                stopped.wait(2)
+            with handle_stop_signals(stopped.set):
+                while not stopped.is_set():
+                    for path in self.root.glob("*.json"):
+                        try:
+                            self.reconcile(path)
+                        except Exception as e:
+                            print(f"dasteam recovery: {path.name}: {e}", file=sys.stderr, flush=True)
+                    stopped.wait(2)
         finally:
-            signal.signal(signal.SIGTERM, previous)
             for key in list(self.listeners):
                 self.release(key)

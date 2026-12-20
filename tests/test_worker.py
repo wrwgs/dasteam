@@ -530,12 +530,12 @@ class TestWorkerMemoryPressure(unittest.TestCase):
 
 class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_e2e_http_worker_dag_and_cli(self) -> None:
-        self._run_workload_worker(collection_only=False)
+        self._run_workload_worker()
 
     def test_remote_worker_delivery(self) -> None:
-        self._run_workload_worker(collection_only=False, restart_dispatcher=False)
+        self._run_workload_worker(restart_dispatcher=False)
 
-    def test_collection_only_restart_and_optional_shadow_failure(self) -> None:
+    def test_restart_and_optional_shadow_failure(self) -> None:
         predict = ShadowRecorder.predict
         failures = []
 
@@ -546,16 +546,16 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             return predict(shadow, *args, **kwargs)
 
         with mock.patch.object(ShadowRecorder, "predict", fail_workload_shadow):
-            self._run_workload_worker(collection_only=True)
+            self._run_workload_worker()
         self.assertEqual(failures, [True])
 
     def test_collection_early_stop_and_rollback_finish_remote_receipt(self) -> None:
-        self._run_workload_worker(collection_only=True, stop_during_run="stop")
+        self._run_workload_worker(stop_during_run="stop")
 
     def test_collection_expiry_and_restart_finish_remote_receipt(self) -> None:
-        self._run_workload_worker(collection_only=True, stop_during_run="expire")
+        self._run_workload_worker(stop_during_run="expire")
 
-    def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "",
+    def _run_workload_worker(self, *, stop_during_run: str = "",
                              restart_dispatcher: bool = True) -> None:
         if not hasattr(time, "CLOCK_BOOTTIME"):
             self.enterContext(mock.patch("dasteam.queue.collection_window._elapsed_ns", time.monotonic_ns))
@@ -572,8 +572,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 mem_reserve_gib=1.0,
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
-                workload_identity=not collection_only,
-                workload_model_collect=collection_only,
+                workload_identity=True,
             )
             home1.mkdir(parents=True, exist_ok=True)
             window_path = permit_path(home1, "default")
@@ -687,18 +686,17 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                     disp._release_lock()
                                     if stop_during_run == "stop":
                                         stop(window_path)
-                                        cfg1.queues["default"].workload_model_collect = False
                                     elif stop_during_run == "expire":
                                         with mock.patch("dasteam.queue.collection_window._wall_ns",
                                                         return_value=time.time_ns() + 120_000_000_000):
-                                            self.assertFalse(disp._collection_open())
+                                            self.assertFalse(disp.estimator.collection_open())
                                         self.assertFalse(window_path.exists())
                                     disp = Dispatcher(store1, cfg1, queue_name="default")
                                     disp._acquire_lock()
                                     if stop_during_run:
-                                        self.assertFalse(disp._collection_open())
-                                self.assertIsNotNone(disp._workload_neighbours)
-                                other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
+                                        self.assertFalse(disp.estimator.collection_open())
+                                self.assertIsNotNone(disp.estimator.workload_neighbours)
+                                other_tokens = disp.estimator.workload_neighbours.running("mac2", ("j-e2e", "build1"))
                                 self.assertIn(task_spec["key_workload"],
                                               [tokens[0] for tokens in other_tokens if tokens])
                             saw_remote_running = True
@@ -767,13 +765,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             self.assertNotIn("workload", event)
                     [tagged_history] = [row for row in hist_rows if row["key_exact"] == expected["key_exact"]]
                     self.assertEqual(tagged_history["key_workload"], expected["key_workload"])
-                    if collection_only:
-                        self.assertEqual(start["est"]["src"], "default")
-                        self.assertEqual(start["est"], start["workload_model"]["legacy_est"])
-                        self.assertIn("workload_est", start["workload_model"])
-                        self.assertNotIn("shadow", start["workload_model"])
-                    else:
-                        self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
+                    self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
                     self.assertEqual(start["workload_model"]["tokens"][0], expected["key_workload"])
                     self.assertEqual(start["tokens"], remote_run["tokens"])
                     if restart_dispatcher:
@@ -782,7 +774,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
                         self.assertEqual(trained.machine, "mac2")
                         [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
-                                                      cfg1.queue_local_name, workload=True)
+                                                      cfg1.machine.name, workload=True)
                         self.assertEqual(rebuilt, trained)
                         self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
                                          start["workload_model"]["neighbours"])
@@ -801,14 +793,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     frame = render_frame(store1, cfg1, HostSampler(), queue_name="default", style=Style())
                     self.assertIn("workers: @mac2 ", frame)
                     self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
-                    # Roll back both optional settings against the same durable keys.
+                    # Roll back workload identity against the same durable keys.
                     disp._release_lock()
                     cfg1.queues["default"].workload_identity = False
-                    cfg1.queues["default"].workload_model_collect = False
                     disp = Dispatcher(store1, cfg1, queue_name="default")
                     disp._acquire_lock()
                     self.assertIsNone(disp._workload_run_store)
-                    self.assertIsNone(disp._workload_switch)
+                    self.assertIsNone(disp.estimator.workload_switch)
                     self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
                     self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:

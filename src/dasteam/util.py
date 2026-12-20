@@ -6,8 +6,10 @@ import hashlib
 import os
 import re
 import signal
+import socket
 import socketserver
-import sys
+import subprocess
+import json
 import tempfile
 import threading
 import time
@@ -321,11 +323,6 @@ def flatten_one_line(text: str, max_len: int = 200) -> str:
     return s
 
 
-def die_usage(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(EX_USAGE)
-
-
 @contextmanager
 def handle_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
     """Call `stop` on SIGTERM or SIGINT, restoring the previous handlers when the context exits.
@@ -350,9 +347,12 @@ def handle_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
 
 
 def serve_until_signalled(
-    server: socketserver.BaseServer, *, poll_interval: float = 0.5, ready: Callable[[], None] | None = None
+    server: socketserver.BaseServer, *, poll_interval: float = 0.5, ready: Callable[[], None] | None = None,
+    stop: threading.Event | None = None,
 ) -> None:
-    """Run `server.serve_forever` until SIGTERM or SIGINT, then return so the caller's cleanup runs.
+    """Run `server.serve_forever` until SIGTERM or SIGINT, or until `stop` is set, then return so the
+    caller's cleanup runs. Signal handlers are installed only from the main thread; a server run in
+    another thread (a role of `dasteam serve`) is stopped through `stop` alone.
 
     A supervisor's stop, `docker stop` and `docker restart` send SIGTERM; Python has no default action
     for it when it runs as PID 1, so a server that does not handle it is killed after the grace period.
@@ -363,10 +363,70 @@ def serve_until_signalled(
     line printed from it means "ready to be stopped", so a supervisor that sends SIGTERM on reading it
     never beats the handlers (a signal arriving during `ready` stops the loop as soon as it runs)."""
 
-    def _stop() -> None:
-        threading.Thread(target=server.shutdown, name="serve-shutdown", daemon=True).start()
+    stop = stop if stop is not None else threading.Event()
+    ended = threading.Event()  # the loop's own end, which releases the shutdown thread; `stop` is the caller's
 
-    with handle_stop_signals(_stop):
+    def _shutdown() -> None:
+        while not ended.is_set():
+            if stop.wait(poll_interval):
+                server.shutdown()
+                return
+
+    with handle_stop_signals(stop.set):
         if ready is not None:
             ready()
-        server.serve_forever(poll_interval=poll_interval)
+        threading.Thread(target=_shutdown, name="serve-shutdown", daemon=True).start()
+        try:
+            server.serve_forever(poll_interval=poll_interval)
+        finally:
+            ended.set()
+
+
+def split_csv(values: list[str] | None) -> list[str]:
+    """The items of comma-separated, repeatable option values, stripped, empty ones left out."""
+    out: list[str] = []
+    for v in values or []:
+        for item in v.split(","):
+            s = item.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def emit_json(obj: Any) -> None:
+    """A command's `--json` output."""
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def host_name() -> str:
+    """This host's name, `socket.gethostname()`: what a container's own state is keyed and
+    checked by (the serve, web and recovery locks, the recovery directory, a session's and a
+    listener's host, a lock's holder, the hosts a queue's `train_hosts` names). A managed team's
+    bridge is keyed by `managed.team.managed_host` instead (`$DASTEAM_HOST_NAME`, else this), and
+    a machine (`[machine] name`) may hold several hosts sharing one home."""
+    return socket.gethostname()
+
+
+_CODE_COMMIT: list[str | None] = []
+
+
+def code_commit() -> str | None:
+    """The commit of the dasteam checkout this process runs from: `HEAD` of the Git checkout whose
+    root holds this package's `src`, read once per process (the code it loaded at its start), or
+    None when the package is not in such a checkout (an installed copy) or git cannot tell. A
+    daemon names it in its lock (`dasteam status`) and a worker in its state (`queue workers`), so
+    a deploy can see which commit each runs."""
+    if not _CODE_COMMIT:
+        root = Path(__file__).resolve().parents[2]
+        commit = None
+        try:
+            res = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD"],
+                                 env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0, check=False)
+            lines = res.stdout.split()
+            if res.returncode == 0 and len(lines) == 2 and Path(lines[0]).resolve() == root:
+                commit = lines[1]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _CODE_COMMIT.append(commit)
+    return _CODE_COMMIT[0]

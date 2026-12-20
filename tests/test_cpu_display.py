@@ -26,6 +26,7 @@ from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect
 from dasteam.tui.top import Style, _format_workers_line, _job_worker_tag, fmt_cores, render_frame
+from dasteam.util import host_name
 from cluster import Cluster, metrics
 from test_git_source import submit_commit, worker_config
 
@@ -47,10 +48,10 @@ class TestLocalName(unittest.TestCase):
     def test_defaults_to_the_short_host_name_and_is_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}):
             home = Path(td) / "home"
-            self.assertEqual(load_config(home=home).queue_local_name, socket.gethostname().split(".")[0])
+            self.assertEqual(load_config(home=home).machine.name, socket.gethostname().split(".")[0])
             home.mkdir()
             (home / "config.toml").write_text('[queue]\nlocal_name = "presto"\n')
-            self.assertEqual(load_config(home=home).queue_local_name, "presto")
+            self.assertEqual(load_config(home=home).machine.name, "presto")
 
 
 class TestFormatting(unittest.TestCase):
@@ -133,7 +134,7 @@ class _QueueCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(os.path.realpath(self.tmp.name))
         self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
-        self.cfg.queue_local_name = "presto"
+        self.cfg.machine.name = "presto"
         self.ws = self.root / "ws"
         self.ws.mkdir()
         self.git_root = self.root / "git"
@@ -238,7 +239,7 @@ class TestRemoteShardCpu(_QueueCase):
             self.tick()
             [moderato] = collect(self.store, self.cfg, self.sampler, queue_name="q")["queue"]["workers"]
             self.assertEqual((moderato["name"], moderato["online"], moderato["host"], moderato["cores_effective"],
-                              moderato["swap_out_mib_s"]), ("moderato", True, socket.gethostname(), 16.0, 0.0))
+                              moderato["swap_out_mib_s"]), ("moderato", True, host_name(), 16.0, 0.0))
             [unit] = self.units().values()
             self.assertEqual(moderato["jobs"], [{"id": "j", "label": "j", "shards": 1, "cores": 0.0, "mem_gib": unit["mem_gib"]}])
             self.cancel("j", worker=self.worker)

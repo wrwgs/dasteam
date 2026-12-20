@@ -107,8 +107,8 @@ class TestCollectionWindow(unittest.TestCase):
             event = {"ev": "start", "job": "j", "shard": "one", "attempt": 1, "t": 100, "worker": "mac",
                      "key_family": "profile:route", "key_workload": "workload:v1:item",
                      "workload": {"items": ["item"]}, "tokens": ["command"]}
-            self.assertFalse(dispatcher._collection_open())
-            dispatcher._observe_run_event(event)
-            self.assertEqual(dispatcher._workload_neighbours.running("mac", ("", "")),
+            self.assertFalse(dispatcher.estimator.collection_open())
+            dispatcher.estimator.observe(event)
+            self.assertEqual(dispatcher.estimator.workload_neighbours.running("mac", ("", "")),
                              [tuple(workload_model.model_tokens(event))])
-            self.assertFalse(dispatcher._workload_neighbours.has_workload_start(event))
+            self.assertFalse(dispatcher.estimator.workload_neighbours.has_workload_start(event))

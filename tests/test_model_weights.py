@@ -300,10 +300,11 @@ class TestModelPredictorSwitch(unittest.TestCase):
                          "key_workload": spec["key_workload"], "anon_gib": memory,
                          "mean_cores": cores, "wall_s": duration, "exit_code": 0}
                         for spec, memory, cores, duration in ((left, 2, 1, 12), (right, 18, 7, 220))]
-        hist = History(history_rows, QueueConfig(workload_model_collect=True, max_shard_mem_cap_gib=4))
-        self.assertNotEqual(default_estimate(hist, left), default_estimate(hist, right))
-        self.assertNotEqual(hist.mem_cap_gib(left["key_exact"], "route"),
-                            hist.mem_cap_gib(right["key_exact"], "route"))
+        legacy = History(history_rows, QueueConfig(max_shard_mem_cap_gib=4))
+        hist = History(history_rows, QueueConfig(workload_identity=True, max_shard_mem_cap_gib=4))
+        self.assertNotEqual(default_estimate(legacy, left), default_estimate(legacy, right))
+        self.assertNotEqual(legacy.mem_cap_gib(left["key_exact"], "route"),
+                            legacy.mem_cap_gib(right["key_exact"], "route"))
         dims = replace(TINY, workload_v2=True)
         write_weights(self.path, dims, _params(dims, 9), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
@@ -320,14 +321,14 @@ class TestModelPredictorSwitch(unittest.TestCase):
                          model.roll(right, inputs(right)[0], "worker", [("neighbour",)], inputs(right)[2]))
         self.assertEqual(hist.shard_estimate(left), (12, 1))
         self.assertEqual(hist.shard_estimate(right), (220, 7))
-        self.assertEqual(hist.memory_key(left), left["key_exact"])
-        self.assertEqual(hist.workload_view().memory_key(left), left["key_workload"])
+        self.assertEqual(legacy.memory_key(left), left["key_exact"])
+        self.assertEqual(hist.memory_key(left), left["key_workload"])
         filler = {**history_rows[0], "key_exact": "filler", "key_workload": None, "typ_gib": 1}
         fitted = History([{**row, "typ_gib": 1} for row in history_rows] + [filler] * 60, hist.cfg)
         self.assertEqual(default_estimate(fitted, workload_model.default_spec(left)),
                          default_estimate(fitted, workload_model.default_spec(right)))
-        self.assertEqual(fitted.workload_view().shard_reservation_gib(left, 1), 4)
-        self.assertGreater(fitted.workload_view().shard_reservation_gib(right, 1), 4)
+        self.assertEqual(fitted.shard_reservation_gib(left, 1), 4)
+        self.assertGreater(fitted.shard_reservation_gib(right, 1), 4)
 
 
     def test_workload_weights_are_incompatible_in_both_directions(self) -> None:
