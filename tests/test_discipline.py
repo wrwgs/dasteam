@@ -844,7 +844,15 @@ class TestDiscipline(unittest.TestCase):
     def start_local_server(self, d: str, mib: int, session: str) -> "subprocess.Popen[bytes]":
         server = Path(d) / "beam-daemon"
         if not server.exists():
-            server.symlink_to(sys.executable)
+            # On macOS framework Python builds, sys.executable is a launcher stub that re-execs
+            # Python.app/Contents/MacOS/Python and overwrites argv[0]/comm; link the real binary.
+            exe = sys.executable
+            if sys.platform == "darwin" and process.psutil is not None:
+                try:
+                    exe = process.psutil.Process(os.getpid()).exe() or sys.executable
+                except (process.psutil.Error, OSError):
+                    exe = sys.executable
+            server.symlink_to(exe)
         code = f"import time; x = bytearray({mib} * 1024 * 1024); x[::4096] = b'x' * len(x[::4096]); time.sleep(60)"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE", "CODEX_", "ANTIGRAVITY_"))}
         env["CLAUDE_CODE_SESSION_ID"] = session

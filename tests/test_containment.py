@@ -30,7 +30,16 @@ class TestContainment(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_detect_falls_back_unless_set_up(self) -> None:
-        with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}):
+        with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}), \
+                mock.patch("dasteam.platform.containment.sys.platform", "darwin"):
+            (self.mount / "cgroup.controllers").write_text("cpu memory pids\n")
+            (self.mount / "dasteam").mkdir()
+            self.assertIsNone(CgroupV2Backend.detect(self.mount))  # non-Linux never touches cgroupfs
+            self.assertFalse((self.mount / "dasteam" / "work").exists())
+        (self.mount / "dasteam").rmdir()
+        (self.mount / "cgroup.controllers").unlink()
+        with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}), \
+                mock.patch("dasteam.platform.containment.sys.platform", "linux"):
             self.assertIsNone(CgroupV2Backend.detect(self.mount))  # no cgroup v2 here
             (self.mount / "cgroup.controllers").write_text("cpu memory pids\n")
             self.assertIsNone(CgroupV2Backend.detect(self.mount))  # not set up for dasteam
