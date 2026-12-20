@@ -646,7 +646,7 @@ def build_parser() -> MsgParser:
     psr.add_argument("--full", action="store_true")
 
     # task
-    ptk = sub.add_parser("task", help="structured task ownership board")
+    ptk = sub.add_parser("task", help="task board, including task move ID ... --topic TEAM")
     ptk_sub = ptk.add_subparsers(dest="task_cmd", required=True)
     ptka = ptk_sub.add_parser("add", help="assign a task, or put one in the backlog (no --to)")
     ptka.add_argument("--to", help="task owner (omit: the task goes to the backlog)")
@@ -660,6 +660,11 @@ def build_parser() -> MsgParser:
     ptka.add_argument("--summary", default="")
     ptka.add_argument("--no-notify", action="store_true")
     _add_brief_options(ptka)
+    ptkm = ptk_sub.add_parser("move", help="manager/architect: move tasks together to an existing --topic")
+    ptkm.add_argument("task_ids", nargs="+", type=int, metavar="ID")
+    target = ptkm.add_mutually_exclusive_group()
+    target.add_argument("--owner", help="replace the owner with a member of the destination")
+    target.add_argument("--backlog", action="store_true", help="clear the owner and return tasks to backlog")
     ptku = ptk_sub.add_parser("update", help="change a task; --owner on a backlog task assigns it")
     ptku.add_argument("task_id", type=int)
     ptku.add_argument("--state", choices=VALID_TASK_STATES)
@@ -1394,6 +1399,20 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
             who_s = res["owner_disp"] or "backlog"
             print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}{_level_s(res)}]{msg_s}")
         _warn_over_limit(res.get("over_limit"))
+        return 0
+    if args.task_cmd == "move":
+        if not args.topic or len(args.topic) != 1:
+            raise UsageError("name one destination with --topic")
+        agent, _, _, _ = _resolve_identity(store, config, args, require_topic=False)
+        moved = store.move_tasks(task_ids=args.task_ids, topic=args.topic[0], actor=agent,
+                                 owner=args.owner, backlog=args.backlog)
+        if args.json:
+            _emit_json(moved)
+        else:
+            for task in moved:
+                print(f"task #{task['id']} moved to {task['topic']} [{task['state']}] owner={task['owner_disp'] or '-'}")
+        for task in moved:
+            _warn_over_limit(task["over_limit"])
         return 0
     if args.task_cmd == "update":
         if args.pr and args.no_pr:
