@@ -2390,9 +2390,6 @@ class _Plan:
         if self.estimate is not None:
             for c in candidates:
                 c.estimator = functools.partial(self.estimate, c)
-        by_job: dict[str, list[CandidateShard]] = {}
-        for c in candidates:
-            by_job.setdefault(c.job_id, []).append(c)
         self.candidates, self.ready_cands = candidates, ready_cands
 
     def _admission(self) -> None:
