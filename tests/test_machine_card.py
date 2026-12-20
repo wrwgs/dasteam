@@ -288,7 +288,7 @@ setTimeout(() => {
         t = 2000.0
         snap = {
             "t": t,
-            "host": {"queue_local_name": "dispatcher", "cpu_busy_pct": 25.0, "cores_effective": 4.0,
+            "host": {"machine_name": "dispatcher", "cpu_busy_pct": 25.0, "cores_effective": 4.0,
                      "mem_used_gib": 40.0, "mem_headroom_gib": 20.0, "mem_slab_gib": 4.0,
                      "disk_summary": "100g/500g free"},
             "queue": {"name": "default", "mem": {"shards": 3.5, "services": 2.0, "local": 6.5, "rest": 28.0},

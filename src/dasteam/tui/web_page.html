@@ -1898,8 +1898,8 @@ function workerChipMeasures(w) {
 // The dashboard worker already has its metrics locally; reuse its worker entry when present instead
 // of publishing or drawing it twice. The machine's queue-local identity, not a hostname, decides it.
 function machineWorkerRows(s) {
-  const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.queue_local_name);
-  const head = { ...(local || { name: s.host.queue_local_name, queue: s.queue.name, online: true }),
+  const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.machine_name);
+  const head = { ...(local || { name: s.host.machine_name, queue: s.queue.name, online: true }),
                  ...s.host, mem: s.queue.mem, local: true };
   const rows = [{ worker: head, chip: workerChip(local || head) }, ...workers.filter(w => w !== local).map(w => ({ worker: w, chip: workerChip(w) }))];
   return rows.map(({ worker, chip }) => el("div", { class: "wentry" }, chip, workerChipMeasures(worker)));

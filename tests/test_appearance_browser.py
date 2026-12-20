@@ -614,7 +614,7 @@ const swap = [...Array(118).fill(null), 1024, 2048];
 const snapshot = {
   t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "metrics-token", page: "metrics-test",
   ui: { layout: { top: ["queue", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
-  host: { queue_local_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
+  host: { machine_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 0, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },

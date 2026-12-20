@@ -519,7 +519,7 @@ def collect(
     disk = DiskSpace.sample(config.home)
     snap: dict[str, Any] = {
         "t": now,
-        "host": {**asdict(m), **machine_metric_fields(m, disk), "queue_local_name": config.queue_local_name},
+        "host": {**asdict(m), **machine_metric_fields(m, disk), "machine_name": config.machine.name},
         "queue": {
             "name": queue_name,
             "running": sum(j["running"] for j in ranked),
