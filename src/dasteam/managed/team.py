@@ -12,10 +12,12 @@ import re
 import secrets
 import shlex
 import shutil
+import json
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -62,6 +64,12 @@ SHELL_SESSION_RE = re.compile(r"^_shell-([1-9][0-9]{0,5})$")
 # remote host must also occur in the managed configuration, not merely match this grammar.
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9])?$")
 SSH_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ServerAliveInterval=30")
+# The one bounded call that lists a directory on an execution host (`dasteam managed dirs`): the
+# add-member picker's Browse, and the check `add` makes of a member's working directory there.
+SSH_DIRS_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5")
+SSH_DIRS_TIMEOUT_S = 10.0
+SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
+DIR_LIST_MAX = 200  # directory names one listing returns
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
 # How long `add` waits for a running member to come between turns before it gives up.
@@ -387,6 +395,76 @@ class Managed:
         options = [opt for value in SSH_OPTIONS for opt in ("-o", value)]
         return ["ssh", "-t", *options, remote, command]
 
+    def _pane_cwd(self, member: dict[str, Any]) -> str:
+        """Where a member's local tmux pane starts. A member with an execution host has its working
+        directory on that host (the remote command does `cd --` there), so its pane starts in the
+        home directory here; the path need not exist on this machine."""
+        return os.path.expanduser("~") if member.get("host") else member["cwd"]
+
+    @staticmethod
+    def run_bounded(argv: list[str], timeout_s: float, cap: int) -> tuple[int | None, bytes, str]:
+        """Run `argv` without input: its exit code (None: killed at `timeout_s`, or its output passed
+        `cap` bytes), the first `cap` bytes of its output and the first line of its error output."""
+        with tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+            fired = threading.Event()
+            timer = threading.Timer(timeout_s, lambda: (fired.set(), proc.kill()))
+            timer.start()
+            try:
+                assert proc.stdout is not None
+                out = proc.stdout.read(cap + 1)
+                if len(out) > cap:
+                    proc.kill()
+                rc = proc.wait()
+            finally:
+                timer.cancel()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            over = len(out) > cap
+            killed = fired.is_set()
+            err.seek(0)
+            lines = err.read(4096).decode("utf-8", "replace").splitlines()
+        reason = next((ln.strip() for ln in lines if ln.strip()), "")
+        return (None if over or killed else rc), out[:cap], reason
+
+    def remote_dirs(self, topic: str, host: str, path: str) -> dict[str, Any]:
+        """The subdirectories of `path` (empty: the home directory) on the execution host `host`: one
+        bounded `ssh HOST dasteam managed dirs PATH --json`, its answer parsed strictly. A missing
+        directory is NotFound; a host that does not answer, or answers anything else, is a UsageError."""
+        host = self.remote_host(topic, host)
+        if "\0" in path or (path and not path.startswith("/")):
+            raise UsageError("an absolute directory path is required")
+        command = shlex.join(["dasteam", "managed", "dirs", *([path] if path else []), "--json"])
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        try:
+            rc, out, reason = self.run_bounded(["ssh", *options, host, command], SSH_DIRS_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
+        except OSError as e:
+            raise UsageError(f"{host} does not answer: cannot run ssh: {e}") from None
+        if rc is None:
+            raise UsageError(f"{host} does not answer: no complete reply within {SSH_DIRS_TIMEOUT_S:g} s "
+                             f"(or more than {SSH_DIRS_MAX_BYTES >> 10} KiB)")
+        if rc == 1:
+            raise NotFound(f"{path or '~'}: no such directory on {host}")
+        if rc in (2, 64):
+            raise UsageError(f"{host} runs older dasteam code: it has no `managed dirs` (update it there)")
+        if rc == 127:
+            raise UsageError(f"{host} has no dasteam on its PATH")
+        if rc != 0:
+            raise UsageError(f"{host} does not answer: {reason or f'exit {rc}'}")
+        try:
+            res = json.loads(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            res = None
+        names = res.get("entries") if isinstance(res, dict) else None
+        if not (isinstance(res, dict) and isinstance(res.get("path"), str) and res["path"].startswith("/")
+                and (res.get("parent") is None or isinstance(res.get("parent"), str))
+                and isinstance(names, list) and len(names) <= DIR_LIST_MAX
+                and all(isinstance(n, str) and n and "/" not in n and "\0" not in n for n in names)
+                and isinstance(res.get("truncated"), bool)):
+            raise UsageError(f"{host} answered `managed dirs` with something that is not a directory listing")
+        return {"host": host, "path": res["path"], "parent": res["parent"], "entries": names,
+                "truncated": res["truncated"]}
+
     def _pane_env(self, member: dict[str, Any]) -> dict[str, str] | None:
         """A local pane carries its start credential in its environment; SSH carries it inline."""
         return None if member.get("host") else {MANAGED_START_ENV: member["start_token"]}
@@ -415,13 +493,22 @@ class Managed:
             adapter(cli).proxy_argv(proxy)
         except ValueError as e:
             raise UsageError(f"--proxy: {e}") from None
-        path = Path(cwd).expanduser()
-        if not path.is_absolute():
-            raise UsageError(f"--cwd {cwd}: give an absolute directory")
-        if not path.is_dir():
-            raise UsageError(f"--cwd {cwd}: no such directory on {self.host}")
         team = self.team()
         host = self.remote_host(team["topic"], host) if host is not None else None
+        if host is None:
+            path = Path(cwd).expanduser()
+            if not path.is_absolute():
+                raise UsageError(f"--cwd {cwd}: give an absolute directory")
+            if not path.is_dir():
+                raise UsageError(f"--cwd {cwd}: no such directory on {self.host}")
+        else:  # with a host the directory is a path on that host: no expanduser here
+            path = Path(cwd)
+            if not cwd.startswith("/") or "\0" in cwd:
+                raise UsageError(f"--cwd {cwd}: give an absolute directory (a path on {host})")
+            try:
+                self.remote_dirs(team["topic"], host, cwd)
+            except NotFound:
+                raise UsageError(f"--cwd {cwd}: no such directory on {host}") from None
         self._need_server(start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
@@ -443,7 +530,7 @@ class Managed:
             member = self.store.add_managed_member(topic=team["topic"], name=name, **fields)
         try:
             if running is None:
-                self.tmux.new_session(member["name"], member["cwd"],
+                self.tmux.new_session(member["name"], self._pane_cwd(member),
                                       self.run_argv(team["topic"], member["name"], fresh=True, host=member.get("host"),
                                                     cwd=member["cwd"], start_token=member["start_token"]),
                                       env=self._pane_env(member))
@@ -574,7 +661,7 @@ class Managed:
             if not self._end_process(pid, ad.exit_signal, lambda: not pid_alive(pid), member["cli"]):
                 raise UsageError(f"{name}'s running CLI (pid {pid}) did not exit after SIGTERM")
         self._wait_pane_ended(name)
-        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False,
+        self.tmux.respawn(name, self._pane_cwd(member), self.run_argv(team["topic"], name, fresh=False,
                                                              host=member.get("host"), cwd=member["cwd"],
                                                              start_token=member["start_token"]),
                           env=self._pane_env(member))
@@ -612,7 +699,7 @@ class Managed:
                                  f"(its status: {status or '(none)'})")
             time.sleep(self.poll_s)
         self._wait_pane_ended(name)
-        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False,
+        self.tmux.respawn(name, self._pane_cwd(member), self.run_argv(team["topic"], name, fresh=False,
                                                              host=member.get("host"), cwd=member["cwd"],
                                                              start_token=member["start_token"]),
                           env=self._pane_env(member))
@@ -666,9 +753,9 @@ class Managed:
         argv = self.run_argv(team["topic"], m["name"], fresh=fresh, reset=reset, host=m.get("host"), cwd=m["cwd"],
                              start_token=m["start_token"])
         if session is None:
-            self.tmux.new_session(m["name"], m["cwd"], argv, env=self._pane_env(m))
+            self.tmux.new_session(m["name"], self._pane_cwd(m), argv, env=self._pane_env(m))
             return {"name": m["name"], "started": True, "session_created": True}
-        self.tmux.respawn(session, m["cwd"], argv, env=self._pane_env(m))
+        self.tmux.respawn(session, self._pane_cwd(m), argv, env=self._pane_env(m))
         return {"name": m["name"], "started": True, "session_created": False}
 
     def stop(self, name: str) -> dict[str, Any]:
@@ -734,10 +821,10 @@ class Managed:
             argv = self.run_argv(team["topic"], m["name"], fresh=False, host=m.get("host"), cwd=m["cwd"],
                                  start_token=m["start_token"])
             if session is None:
-                self.tmux.new_session(m["name"], m["cwd"], argv, env=self._pane_env(m))
+                self.tmux.new_session(m["name"], self._pane_cwd(m), argv, env=self._pane_env(m))
                 out.append({"name": m["name"], "action": "created"})
             else:
-                self.tmux.respawn(session, m["cwd"], argv, env=self._pane_env(m))
+                self.tmux.respawn(session, self._pane_cwd(m), argv, env=self._pane_env(m))
                 out.append({"name": m["name"], "action": "respawned"})
         return {"topic": team["topic"], "server_started": started, "members": out}
 

@@ -1589,7 +1589,7 @@ class TestDashboardRelay(unittest.TestCase):
         path = self.h.work / "notes.md"
         path.write_bytes(b"initial\n")
         self.h.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer",
-                                        cwd=str(self.h.work), host="execution-host")
+                                        cwd=str(self.h.work))
         route = "/term/alpha/Remote/file"
         host, port = self.url.removeprefix("http://").split(":")
 
