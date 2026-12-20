@@ -68,6 +68,28 @@ class TestTasks(unittest.TestCase):
         item = self.store.get_task(task_id=2)
         self.assertEqual((item["owner"], item["state"], item["ack_due_at"]), ("", "backlog", None))
 
+    def test_move_closed_tasks_keeps_owner_and_state(self) -> None:
+        self.store.create_topic("dest")
+        self.store.join_session(session_id="m", agent="Boss", topics=["team-t"], role="manager")
+        self.store.join_session(session_id="d", agent="Dev", topics=["dest"])
+        for state in ("done", "cancelled"):
+            for options in ({}, {"backlog": True}, {"owner": "Dev"}):
+                with self.subTest(state=state, options=options):
+                    closed, active = [
+                        self.store.add_task(topic="team-t", title="Review", owner=owner,
+                                            assigner="Boss", notify=False)["id"]
+                        for owner in ("Gone", "Dev")
+                    ]
+                    self.store.update_task(task_id=closed, state=state, actor="Boss")
+                    before = self.store.get_task(task_id=closed)
+                    self.store.move_tasks(task_ids=[closed, active], topic="dest", actor="Boss", **options)
+                    after = self.store.get_task(task_id=closed)
+                    event = after["events"].pop()
+                    self.assertEqual((event["actor"], event["change"]), ("Boss", "topic team-t -> dest"))
+                    self.assertEqual(after, {**before, "topic": "dest", "updated_at": after["updated_at"]})
+                    self.assertEqual(self.store.get_task(task_id=active)["state"],
+                                     "backlog" if options.get("backlog") else "assigned")
+
     def test_move_owner_matches_update(self) -> None:
         self.store.create_topic("dest")
         self.store.join_session(session_id="m", agent="Boss", topics=["team-t"], role="manager")

@@ -194,10 +194,12 @@ class TasksMixin:
                     if all(brief.get(field) for field in BRIEF_REQUIRED):
                         raise UsageError(f"task #{tid} is an open sub-agent brief")
                 target, name = replacement or (row["owner"], row["owner_disp"])
-                if not backlog and target and not self._joined(conn, target, dest):
+                closed = row["state"] in ("done", "cancelled")
+                if not closed and not backlog and target and not self._joined(conn, target, dest):
                     raise UsageError(f"{name} is not joined to {dest}: use --owner MEMBER or --backlog")
                 task, notify = self._update_task_in_tx(
-                    conn, row, ts, actor=display, owner=owner, topic=dest, backlog=backlog,
+                    conn, row, ts, actor=display, topic=dest,
+                    owner=None if closed else owner, backlog=backlog and not closed,
                 )
                 moved.append(task)
                 if notify:
