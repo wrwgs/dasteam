@@ -250,16 +250,16 @@ def git_state(d: str, kind: str, top: str, rules: BuildRules, cache: RunCache) -
         if rc == 0:
             out["branch_tips"] = {ln.split(None, 1)[0]: ln.split(None, 1)[1]
                                   for ln in refs.splitlines() if len(ln.split(None, 1)) == 2}
-        rc, wl = _git(d, "worktree", "list", "--porcelain")
         out["stash"] = _git(d, "rev-parse", "-q", "--verify", "refs/stash")[0] == 0
         rc, wl = _git(d, "worktree", "list", "--porcelain")
         if rc == 0:
             paths = [ln[9:] for ln in wl.splitlines() if ln.startswith("worktree ")]
-            top_n = os.path.normpath(top) + os.sep
-            root_n = os.path.dirname(os.path.normpath(top)) + os.sep
+            real_top = os.path.realpath(top)
+            top_n = real_top + os.sep
+            root_n = os.path.dirname(real_top) + os.sep
             # the trees (or, outside the root, the paths) holding worktrees of this repository
             out["hosts"] = sorted({p[len(root_n):].split(os.sep, 1)[0] if p.startswith(root_n) else p
-                                   for p in (os.path.normpath(x) for x in paths[1:])
+                                   for p in (os.path.realpath(x) for x in paths[1:])
                                    if not (p + os.sep).startswith(top_n) and os.path.isdir(p)})
     rc, urls = _git(d, "config", "--get-regexp", r"^remote\..*\.url$")
     out["remotes"] = sorted({ln.split(None, 1)[1] for ln in urls.splitlines() if " " in ln}) if rc == 0 else []
