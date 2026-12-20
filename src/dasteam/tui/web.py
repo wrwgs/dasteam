@@ -58,7 +58,7 @@ TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Z
 # terminal and `.../shells/<N>/close` ends it; relayed to the bridge's `/shells` routes.
 SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
 SHELL_RE = re.compile(SHELLS_RE.pattern + r"/([1-9][0-9]{0,5})")
-SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
+SECTIONS = ("queue", "machines", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night")
 DEFAULT_UI: dict[str, Any] = {
@@ -71,7 +71,7 @@ DEFAULT_UI: dict[str, Any] = {
     "terminal_night_tint": "#0e0803",  # terminal mix target at night: #rgb or #rrggbb
     "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
-    "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
+    "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "machines", "alerts", "messages"]},
     "speech_lang": None,     # BCP 47 tag of the language a terminal's microphone button recognises; None: the browser's
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
     "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)

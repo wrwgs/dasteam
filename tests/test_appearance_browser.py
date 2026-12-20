@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+PAGE = Path(os.environ.get("DASTEAM_TEST_PAGE", str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html")))
 HAVE_BROWSER = bool(os.environ.get("DASTEAM_TEST_PLAYWRIGHT") and os.environ.get("DASTEAM_TEST_CHROMIUM"))
 
 
@@ -46,6 +46,175 @@ class TestAppearanceBrowser(unittest.TestCase):
 
     def test_queue_worker_metrics(self) -> None:
         subprocess.run(["node", "-e", WORKER_METRICS_BROWSER, str(PAGE)], check=True, env=os.environ)
+    def test_identifier_tokens_never_split_in_narrow_cards(self) -> None:
+        subprocess.run(["node", "-e", IDENTIFIER_BROWSER, str(PAGE), str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/static")], check=True, env=os.environ)
+
+IDENTIFIER_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const agent = "Heimdall.tickplan.with.a.long.identifier";
+const team = "team.with.a.very.long.identifier";
+const machine = "machine.with.a.long.identifier";
+const host = "host.with.a.very.long.identifier";
+const jobId = "1220-identifier-with.a.long.job-suffix";
+const snapshot = {
+  t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "tokens-test", page: "tokens-test",
+  ui: { layout: { top: ["team", "queue", "machines", "tasks"] } },
+  host: { machine_name: machine, cpu_busy_pct: 25, cores_effective: 4, runq: 0,
+          mem_used_gib: 32, mem_total_gib: 64, mem_headroom_gib: 20, mem_slab_gib: 4,
+          disk_summary: "100g/500g free", swap_out_mib_s: 1.5, pressure_level: "normal" },
+  queue: { name: "default", running: 1, ready: 0, delivered: null,
+           mem: { shards: 3.5, services: 2, local: 6.5, rest: 20, slab: 4 },
+           workers: [{ name: machine, queue: "default", machine, online: true, running: 0 },
+                     { name: "worker.host.identifier", queue: "default", machine: "worker.host.identifier", online: true,
+                       running: 1, cpu_meas: 5.5, cpu_used: 2.5, cpu_budget: 8, cores_effective: 8,
+                       mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 22, avail_room_gib: 7,
+                       disk_summary: "50g/100g free", containment: "cgroup", capabilities: ["node", "kvm"],
+                       host, capabilities_absent: {}, seen_t: 1999, jobs: [{ id: jobId, label: "ordinary prose job label", shards: 1, cores: 4, mem_gib: 8 }] },
+                     { name: "offline.host.identifier", queue: "default", online: false, seen_t: 1700,
+                       capabilities: ["node"], containment: "cgroup" }], model: {} },
+  machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100, machines: { default: {} } },
+  roster: [{ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening",
+             topics: [team], age_s: 5, host, cli: "claude", model: "opus" }],
+  jobs: [{ id: jobId, label: "Ordinary job prose is allowed to wrap across words of its label",
+           state: "running", team, who: agent, created_at: 1900, prio: "medium", eff_prio: "medium",
+           cpu_cores: 4, mem_gib: 8, shards: [{ shard_id: "shard-with.a.long.identifier.17", state: "running", kind: "task", worker: "worker.host.identifier", peak_gib: 3 }],
+           done: 0, running: 1, ready: 0, workers: { [machine]: 1 }, cpu_by_host: { [machine]: 4 }, waits: [] }],
+  tasks: [{ id: 750, topic: team, owner_disp: agent, state: "in_progress", priority: "medium", updated_at: 1990,
+            title: "Ordinary prose which has enough words to wrap naturally over several lines in a narrow card",
+            summary: "Another ordinary prose sentence which must keep wrapping without splitting identifiers.", kind: "task", pr: "#270" }],
+  prs: [], messages: [], alerts: [], mail: { as: "Viewer", messages: [] }, questions: [],
+  managed: [{ topic: team, host: "central", online: true, shells: [], members: [{ name: agent, cli: "claude", role: "developer", model: "opus",
+              host, state_known: true, session: { running: true, activity: 100 } }] }],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.basename(url.pathname);
+    const allowed = new Set(["xterm.js", "addon-fit.js", "addon-web-links.js", "xterm.css"]);
+    if (allowed.has(file)) {
+      res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "application/javascript");
+      res.end(fs.readFileSync(path.join(staticDir, file))); return;
+    }
+  }
+  if (url.pathname === "/api/events") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: " + JSON.stringify(snapshot) + "\n\n"); return;
+  }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    await page.goto(url);
+    await page.evaluate(s => accept(s), snapshot);
+    const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
+    if (dir) fs.mkdirSync(dir, { recursive: true });
+    for (const width of [1440, 900, 520, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => hideCard());
+      if (width < 760 && await page.locator("#sec-tasks").isVisible()) await page.locator("#sec-tasks .sheet-close").click();
+      if (width < 760 && !(await page.locator("#sec-queue").isVisible())) await page.click("#queuebtn");
+      if (await page.locator("tr.detail").count() === 0) await page.locator("tr.row.job").first().click();
+      await page.locator("tr.detail").waitFor();
+      const workerSummary = await page.locator("#qworkers .wn").nth(1).evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace,
+          lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(workerSummary.text === "@" + snapshot.queue.workers[1].name && workerSummary.whiteSpace === "nowrap" && workerSummary.lines === 1,
+            `${width}: the worker host chip keeps its identifier on one line`);
+      await page.locator(".wchip").nth(1).click();
+      await page.waitForFunction(() => document.activeElement.id === "machine:default:worker.host.identifier"
+        && document.getElementById("sec-machines").getClientRects().length > 0
+        && !document.getElementById("card").classList.contains("on"));
+      const fields = await page.evaluate(({ agent, team, machine }) => {
+        const specs = [["member name", "#sec-team .member .name", agent],
+                       ["team name", "#sec-team .team", team],
+                       ["machine name", "#sec-machines .chead .num", "@" + machine]];
+        return specs.flatMap(([what, selector, text]) => [...document.querySelectorAll(selector)]
+          .filter(n => n.textContent.includes(text) && n.getClientRects().length)
+          .map(n => {
+            const r = document.createRange(); r.selectNode(n.firstChild);
+            return { what, text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace,
+                     lines: new Set([...r.getClientRects()].map(x => x.y)).size,
+                     rects: [...r.getClientRects()].map(x => ({ x: x.x, y: x.y, width: x.width, height: x.height })) };
+          }));
+      }, { agent, team, machine: snapshot.queue.workers[1].name });
+      check((await page.locator("#sec-machines .kv dd [data-name-token]").allTextContents()).some(text => text === "node, kvm"),
+            `${width}: a capability identifier keeps the shared identifier rule`);
+      check(fields.length === 3, `${width}: every member/team/machine identifier is rendered (${JSON.stringify(fields)})`);
+      for (const field of fields) {
+        check(field.whiteSpace === "nowrap", `${width}: ${field.what} cannot break inside its identifier`);
+        check(field.lines === 1, `${width}: ${field.what} is a single rendered line (${JSON.stringify(field)})`);
+      }
+      const measurements = await page.locator("#jobs .num:not([data-name-token]), #qworkers .num:not([data-name-token]), #sec-machines .num:not([data-name-token]), #qworkers [title='machine CPU load']").evaluateAll(nodes => nodes.filter(n => n.getClientRects().length && n.childNodes.length === 1 && n.firstChild.nodeType === Node.TEXT_NODE).map(n => ({
+        text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace, overflow: getComputedStyle(n).textOverflow,
+        lines: (() => { const r = document.createRange(); r.selectNode(n.firstChild);
+                        return new Set([...r.getClientRects()].map(x => x.y)).size; })() })));
+      check(measurements.length > 12, `${width}: job, worker, memory, time and machine measurements are present`);
+      for (const metric of measurements) {
+        check(metric.whiteSpace === "nowrap" && metric.overflow !== "ellipsis", `${width}: measurement ${metric.text} stays complete and unbroken`);
+        check(metric.lines === 1, `${width}: ${metric.text} does not become multiple lines`);
+      }
+      await page.evaluate(() => hideCard());
+      if (width <= 520 && await page.locator("#sec-machines").isVisible()) await page.locator("#sec-machines .sheet-close").click();
+      else if (width <= 520 && await page.locator("#sec-queue").isVisible()) await page.locator("#sec-queue .sheet-close").click();
+      if (width <= 520 && !(await page.locator("#sec-tasks").isVisible())) await page.click("#tasksbtn");
+      await page.locator("#sec-tasks").waitFor({ state: "visible" });
+      const prose = await page.locator("#sec-tasks .title").first().evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { whiteSpace: getComputedStyle(n).whiteSpace, lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(prose.whiteSpace !== "nowrap" && (width > 520 || prose.lines >= 2),
+            `${width}: ordinary prose is allowed to wrap and does wrap when phone width requires it`);
+      const owner = await page.locator("#sec-tasks .status > span:first-child").first().evaluate(n => {
+        const r = document.createRange(); r.selectNode(n.firstChild);
+        return { title: n.title, whiteSpace: getComputedStyle(n).whiteSpace, lines: new Set([...r.getClientRects()].map(x => x.y)).size };
+      });
+      check(owner.title === agent && owner.whiteSpace === "nowrap" && owner.lines === 1,
+            `${width}: the task owner is one unbroken identifier with its complete title`);
+      const names = await page.locator("#sec-team .member .name").first().evaluate(n => ({ width: n.clientWidth, textWidth: n.scrollWidth,
+        title: n.title, overflow: getComputedStyle(n).textOverflow }));
+      check(names.title === agent && (names.textWidth <= names.width + 1 || names.overflow === "ellipsis"),
+            `${width}: the name never splits; if it does not fit, it elides and its title remains complete`);
+      const opaqueId = await page.locator("tr.detail td .num[data-name-token]").first().evaluate(n => ({ title: n.title,
+        text: n.textContent, whiteSpace: getComputedStyle(n).whiteSpace }));
+      check(opaqueId.text.includes(jobId) && opaqueId.title.includes(jobId) && opaqueId.whiteSpace === "nowrap",
+            `${width}: a long opaque job identifier protects a resource identifier with a full tooltip`);
+      check(await page.locator(".wchip").nth(1).getAttribute("data-machine") === "machine:default:worker.host.identifier",
+            `${width}: the remote machine chip focuses its section in the Machines card`);
+      if (width === 320) {
+        check(names.textWidth > names.width && names.overflow === "ellipsis" && names.title === agent,
+              "at 320 px the long member name elides with its complete title, never a mid-word split");
+        check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+              "the name ellipsis does not introduce horizontal page scroll");
+      }
+    }
+    if (!(await page.locator("#sec-tasks").isVisible())) await page.click("#tasksbtn");
+    await page.locator("#sec-tasks").waitFor({ state: "visible" });
+    const png = await page.screenshot({ fullPage: true });
+    if (dir) fs.writeFileSync(path.join(dir, "identifier-nowrap-320.png"), png);
+    if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT identifier-nowrap-320.png ${png.toString("base64")}`);
+    console.log(`Identifier and numeric token Chromium checks: ${checks}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
 
 BROWSER = r"""
 const assert = require("node:assert/strict");
@@ -762,20 +931,28 @@ const wave = (base, amplitude) => Array.from({ length: 120 }, (_, i) => base + a
 const swap = [...Array(118).fill(null), 1024, 2048];
 const snapshot = {
   t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "metrics-token", page: "metrics-test",
-  ui: { layout: { top: ["queue", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
+  ui: { layout: { top: ["queue", "machines", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
   host: { machine_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 0, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
            workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
-                       busy_cores: 2, cores_effective: 8, mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0,
-                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free" }],
-           model: {} },
+                       busy_cores: 2, cores_effective: 8, cpu_meas: 2.5, cpu_used: 3.0, cpu_budget: 4,
+                       mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 40, avail_room_gib: 32,
+                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free",
+                       containment: "cgroup", capabilities: ["lean", "cargo"], host: "cargo.example", seen_t: 1999 }],
+           model: { panel: { chip: { text: "Model", compact: "Model", title: "Predictor status" },
+                              badge: "Normal", sentence: "Predictor status", state: "normal" } } },
   machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100,
     machines: { default: { dashboard: { cpu: wave(0.35, 0.2), mem: wave(25, 7), swap },
                            "worker-b": { cpu: wave(0.5, 0.25), mem: wave(20, 8), swap } } } },
-  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [], mail: null, questions: [],
+  roster: [{ agent: "Ares", agent_key: "ares", role: "developer", state: "listening", topics: ["alpha"], age_s: 5, cli: "claude", model: "opus" },
+           { agent: "Bob", agent_key: "bob", role: "developer", state: "listening", topics: ["beta"], age_s: 5, cli: "claude", model: "opus" }],
+  jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [],
+  mail: { as: "Viewer", messages: [] },
+  questions: [{ id: 7, topic: "alpha", state: "waiting_agent", task_id: null, text: "Example question",
+                options: [], asker: "Worker", created_at: 1900, time: "12:29", thread: [] }],
 };
 const server = http.createServer((req, res) => {
   if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
@@ -786,24 +963,30 @@ const server = http.createServer((req, res) => {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
-    const page = await browser.newPage();
+    const context = await browser.newContext(), page = await context.newPage();
     page.on("pageerror", error => console.error("Page error:", error));
     await page.route("**/events*", route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(s => accept(s), snapshot);
-    check(await page.locator(".wentry").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
+    check(await page.locator("#machinebody .wentry").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#qworkers .wmetrics").count() === 0
+          && (await page.locator("#qworkers").textContent()).includes("@worker-b"), "Queue keeps only host chips, not machine metric rows");
     check(((await page.locator("#qworkers").textContent()).match(/@dashboard/g) || []).length === 1,
           "the dashboard worker is not duplicated");
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
-    const desktop = await page.locator("#qworkers").textContent();
+    const desktop = await page.locator("#machinebody").textContent();
     for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G",
                         "Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G",
-                        "Disk 100g/500g free", "Disk 50g/100g free", "90.00 GiB/min avg"])
-      check(desktop.includes(part), `queue contains ${part}`);
-    check(await page.locator("#qworkers svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
-    check((await page.locator("#qworkers svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
+                        "Disk 100g/500g free", "Disk 50g/100g free", "90.0 GiB/min avg"])
+      check(desktop.includes(part), `Machines contains ${part}`);
+    for (const detail of ["cgroup", "lean, cargo", "4.0c", "8.0c (its cores)",
+                          "2.5c measured · 3.0c counted", "40G · room 32G"])
+      check(desktop.includes(detail), `worker detail includes ${detail}`);
+    check(await page.locator("#machinebody svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
+    check((await page.locator("#machinebody svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
           "history curves reference the active palette variable, not a raw hex variable name");
     const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
     if (dir) fs.mkdirSync(dir, { recursive: true });
@@ -812,30 +995,158 @@ const server = http.createServer((req, res) => {
       if (dir) fs.writeFileSync(path.join(dir, name), png);
       if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT ${name} ${png.toString("base64")}`);
     };
-    await capture("worker-metrics-1440.png");
-
     await page.evaluate(s => accept(s), {
       ...snapshot, queue: { ...snapshot.queue, workers: [...snapshot.queue.workers,
-        { name: "stale", queue: "default", online: false, seen_t: 1900 }] },
+        { name: "stale", queue: "default", online: false, seen_t: 1900, containment: "cgroup", capabilities: ["node"] }] },
       machine_series: { ...snapshot.machine_series, machines: { ...snapshot.machine_series.machines,
         default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
     });
-    const stale = page.locator(".wentry").last();
+    const stale = page.locator("#machinebody .wentry").last();
     check((await stale.textContent()).includes("last heartbeat 2m ago; no current measurements")
           && await stale.locator("svg").count() === 0, "stale worker shows age, not stale numbers or history");
     check(!(await stale.textContent()).includes("99999") && !(await stale.textContent()).includes("99G"),
           "offline rates are withheld even when the old series has samples");
+    // The desktop capture includes the third, offline machine and its heartbeat age.
+    await capture("worker-metrics-1440.png");
+
+    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
+    await page.evaluate(() => {
+      window.__beforeNext = document.getElementById("machine:default:worker-b");
+      const next = structuredClone(snap);
+      next.t += 1;
+      next.host.mem_used_gib -= 1;
+      accept(next);
+    });
+    const focusMark = await page.evaluate(() => {
+      const row = document.getElementById("machine:default:worker-b");
+      return { replaced: !window.__beforeNext.isConnected,
+        id: document.querySelector("#machinebody .wentry.selected")?.id,
+        outlineStyle: getComputedStyle(row).outlineStyle,
+        outlineWidth: getComputedStyle(row).outlineWidth };
+    });
+    check(focusMark.replaced && focusMark.id === "machine:default:worker-b"
+          && focusMark.outlineStyle === "solid" && focusMark.outlineWidth === "2px",
+          "the selected row is actually replaced and its outline is restored by the next snapshot");
     await page.setViewportSize({ width: 390, height: 844 });
     await page.click("#queuebtn");
     await page.locator("#sec-queue").waitFor({ state: "visible" });
-    check(await page.locator(".wentry").count() === 3 && await page.locator("#qworkers svg.wspark").count() === 4,
-          "the phone Queue sheet preserves both complete machine rows and stale distinction");
-    const bounds = await page.locator(".wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
+    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
+    await page.locator("#sec-machines").waitFor({ state: "visible" });
+    check(await page.locator("#machinebody .wentry").count() === 3 && await page.locator("#machinebody svg.wspark").count() === 4,
+          "a Queue chip opens the unified phone card with both active machines and the offline worker");
+    check(await page.evaluate(() => document.activeElement.id === "machine:default:worker-b" && !document.getElementById("card").classList.contains("on")),
+          "the chip focuses worker-b without opening the former machine popup");
+    const bounds = await page.locator("#machinebody .wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
     check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
-    const box = await page.locator("#sec-queue").boundingBox();
-    check(box.x >= 0 && box.x + box.width <= 390, "the full Queue sheet fits the phone viewport");
+    const box = await page.locator("#sec-machines").boundingBox();
+    check(box.x >= 0 && box.x + box.width <= 390, "the full Machines sheet fits the phone viewport");
+    const cpuTitle = await page.locator("#machinebody .wentry .wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
+    check(cpuTitle === "dashboard: CPU load, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
+    const freeTitle = await page.locator("#machinebody .mfree").first().locator("xpath=./span[contains(@title, 'free memory')]").getAttribute("title");
+    check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "Free 20G and its curve share one unit with the named interval");
+    const freeUnit = await page.locator("#machinebody .mfree").first().evaluate(unit => ({
+      value: unit.children[0].textContent,
+      curve: unit.children[1].querySelector("svg") !== null,
+      display: getComputedStyle(unit).display,
+      whiteSpace: getComputedStyle(unit).whiteSpace,
+    }));
+    check(freeUnit.value === "Free 20G" && freeUnit.curve
+          && freeUnit.display === "flex" && freeUnit.whiteSpace === "nowrap",
+          "the Free value and its curve are an unbreakable unit: " + JSON.stringify(freeUnit));
+    check(await page.locator("#machinebody .wmetrics [title^='swap-out: ']").count() === 2,
+          "each active worker has one compact swap entry, whether zero or averaged");
+    check(await page.locator("#machinebody .wmetrics [title^='swap-out: mean']").count() === 1,
+          "a reported mean is shown exactly once in its compact line");
+    check((await page.locator("#machinebody dt").allTextContents()).every(t => !t.startsWith("Swap out")),
+          "averaged swap has no duplicate detail row");
+    check(desktop.includes("90.0 GiB/min avg") && !desktop.includes("90.00 GiB/min avg"),
+          "averaged swap is shown with one decimal");
+    const swapTooltip = await page.locator(".wmetrics [title^='swap-out: mean']").getAttribute("title");
+    check(swapTooltip.includes("60 seconds"), "swap tooltip names the averaging window");
     await capture("worker-metrics-390.png");
-    console.log(`Worker metrics Chromium checks: ${checks}/24`);
+    await page.click("#sec-machines .sheet-close");
+    const headerControls = ["queuebtn", "modelchip", "mailbtn", "qbtn"];
+    const chipsVisible = await Promise.all(headerControls.map(id => page.locator(`#${id}`).isVisible()));
+    check(chipsVisible.every(Boolean), "Queue, model, Mail and Questions chips are visible beside compact host load");
+    await capture("header-controls-390.png");
+    const zero = structuredClone(snapshot);
+    zero.queue.workers[1].swap_out_mib_s = 0;
+    zero.machine_series.machines.default["worker-b"].swap = [0, 0];
+    await page.evaluate(s => accept(s), zero);
+    const zeroRow = page.locator("#machinebody .wentry").filter({ hasText: "worker-b" });
+    check((await zeroRow.textContent()).includes("Swap 0") && !(await zeroRow.textContent()).includes("GiB/min avg"),
+          "a measured zero is just Swap 0, not a zero rate and unit noise");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(s => accept(s), snapshot);
+    await page.evaluate(() => {
+      snap.ui = { ...snap.ui, layout: { ...snap.ui.layout, top: snap.ui.layout.top.filter(id => id !== "machines") } };
+      applySettings(snap.ui);
+      render();
+    });
+    const hidden = await page.evaluate(() => ({ has: layoutHas.has("machines"),
+      visible: document.getElementById("sec-machines").getClientRects().length > 0,
+      parent: document.getElementById("sec-machines").parentElement.id }));
+    check(!hidden.visible && hidden.parent === "area-hidden" && !hidden.has,
+          `the configuration hides the Machines card (${JSON.stringify(hidden)})`);
+    const excludedChips = await page.locator("#qworkers .wchip").evaluateAll(chips => chips.every(chip =>
+      chip.tagName === "SPAN" && chip.getAttribute("aria-disabled") === "true"));
+    check(excludedChips, "desktop chips are non-interactive when [web] layout excludes Machines");
+    const beforeExcludedClick = await page.evaluate(() => ui.machineFocus);
+    await page.click("#qworkers .wentry .wchip");
+    const focused = await page.evaluate(() => ({ focused: ui.machineFocus, popup: document.body.dataset.popup,
+      cards: document.querySelectorAll("#sec-machines").length, known: layoutHas.has("machines") }));
+    check(focused.focused === beforeExcludedClick && focused.popup === "" && focused.cards === 1 && !focused.known
+          && !(await page.locator("#sec-machines").isVisible()),
+          "an excluded chip cannot expose the card or override the configured layout");
+    await page.evaluate(() => {
+      snap.ui = { ...snap.ui, layout: { ...snap.ui.layout, top: [...snap.ui.layout.top, "machines"] } };
+      applySettings(snap.ui);
+      render();
+    });
+    check(await page.locator("#sec-machines").isVisible(), "an explicitly enabled Machines card is visible again");
+    await page.evaluate(() => {
+      const col = layoutRec().cols.at(-1).id;
+      layoutChange(r => layoutMove(r, "machines", col, 0, layoutShown(r)));
+      layoutChange(r => layoutSizeColumn(r, col, 0));
+    });
+    const width = await page.locator("#sec-machines").evaluate(n => ({ card: n.getBoundingClientRect().width,
+      column: n.closest(".lcol").getBoundingClientRect().width }));
+    check(Math.abs(width.card - 390) < 1 && Math.abs(width.column - 390) < 1,
+          "Machines clamps to the same minimum as Queue at its independent placement");
+    const beforeClick = await page.evaluate(() => JSON.stringify(layoutRec()));
+    await page.click("#qworkers .wentry .wchip");
+    check(await page.evaluate(() => JSON.stringify(layoutRec())) === beforeClick,
+          "focusing another worker does not move the card or rewrite its arrangement");
+    const columns = () => page.evaluate(() => JSON.stringify(layoutRec().cols));
+    await page.selectOption("#teamselect", "alpha");
+    await page.evaluate(() => {
+      const col = layoutRec().cols.at(-1).id;
+      layoutChange(r => layoutMove(r, "machines", col, 0, layoutShown(r)));
+      layoutChange(r => layoutSizeColumn(r, col, 0));
+    });
+    const alphaColumns = await columns();
+    await page.selectOption("#teamselect", "beta");
+    check(await columns() !== alphaColumns, "beta does not inherit alpha's personal arrangement");
+    await page.selectOption("#teamselect", "alpha");
+    check(await columns() === alphaColumns, "alpha restores its manual Machines placement and minimum width");
+    await page.reload();
+    await page.evaluate(s => accept(s), snapshot);
+    check(await columns() === alphaColumns, "the manual per-team Machines placement survives a reload");
+    const other = await page.context().newPage();
+    other.on("pageerror", error => console.error("Page error in the other tab:", error));
+    await other.route("**/events*", route => route.abort());
+    await other.goto(`http://127.0.0.1:${server.address().port}/`);
+    await other.evaluate(s => accept(s), snapshot);
+    await other.selectOption("#teamselect", "alpha");
+    await page.evaluate(() => layoutChange(r => layoutMove(r, "machines", layoutRec().cols[0].id, 0, layoutShown(r))));
+    await other.waitForFunction(() => {
+      const p = layoutFind(layoutRec(), "machines"); return p && p[1] === 0;
+    });
+    const sharedColumns = await columns();
+    await other.selectOption("#teamselect", "beta");
+    check(await columns() === sharedColumns, "the other tab adopts the shared move without changing the original record");
+    await other.close();
+    console.log(`Worker metrics Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
@@ -1282,6 +1593,11 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
     for (const c of cards)
       check(c.rows && c.width <= c.min + 0.5 && c.sideways <= 0 && !c.beyond.length,
             `${c.id} fits its column's minimum: ${JSON.stringify(c)}`);
+    // A long name remains within that fixed minimum, elided but never split; its title is complete.
+    const named = await page.locator("#sec-team .member .name").first().evaluate(n => ({
+      title: n.title, intrinsic: n.scrollWidth, shown: n.clientWidth, overflow: getComputedStyle(n).textOverflow }));
+    check(named.title === "Member." + LONG && named.intrinsic > named.shown && named.overflow === "ellipsis",
+          "a very long name elides at the fixed minimum with the full name in its title");
     // A column holding the file card off the page (it waits there after a reload) is as narrow as
     // its Tasks card lets it be, not the file card's minimum.
     await page.evaluate(() => {
@@ -1296,7 +1612,7 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
     await page.mouse.move(before.x - 1200, before.y, { steps: 10 }); await page.mouse.up();
     const width = await page.evaluate(() => document.getElementById("sec-tasks").getBoundingClientRect().width);
     check(width <= 340.5, `the Tasks column narrows to its minimum (340 px): ${width}`);
-    console.log(`Card minimum width Chromium checks: ${checks}/8`);
+    console.log(`Card minimum width Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
