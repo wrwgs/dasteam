@@ -173,6 +173,8 @@ The files are files on the coordinator, beside the artifacts (`<artifacts>/../at
 
 ### Host CPU in the tick event
 
+The `tick` event records `duration_ms`, the monotonic elapsed time from entering the dispatcher tick through publishing its summary to the store.
+
 Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval included), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
 
 ### Attempt times
