@@ -36,6 +36,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_selected_text_reads_in_every_palette(self) -> None:
         subprocess.run(["node", "-e", SELECTION_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_cards_narrow_to_their_minimum_whatever_they_hold(self) -> None:
+        subprocess.run(["node", "-e", WIDTH_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_two_tabs_settle(self) -> None:
         subprocess.run(["node", "-e", SETTLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
@@ -1073,6 +1076,94 @@ const LINES = ["plain", "\x1b[2mdim", "\x1b[1mbold", ...[30, 31, 32, 33, 34, 35,
     }
     assert.deepEqual(failures, [], `selected text below 4.5:1:\n${failures.join("\n")}`);
     console.log(`Selected text Chromium checks: ${checks}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): "Minimal size of tasks is sometimes flexible to a point (text is wrapped),
+# sometimes can't be made smaller than a large amount." Every standard card, filled with the worst
+# rows (long unbroken ids, names, titles, paths and URLs), fits its column at the column's minimum
+# with nothing beyond its edge and no sideways scrolling; and a column is as narrow as the cards it
+# shows let it be, not held wide by a card waiting off the page (here the file card after a reload).
+WIDTH_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const LONG = "averyveryverylongunbrokentokenwithoutanyspacesatall_0123456789_abcdefghijklmnopqrstuvwxyz";
+const URL_ = "https://github.com/wrwgs/dasteam/pull/270/files/" + LONG, PATH = "/home/user/work/scratch/" + LONG + "/" + LONG + ".html";
+const snapshot = {
+  t: 2000, clock: "13:00 PST", timezone: "America/Los_Angeles", token: "tok", page: "width", can_clear_alerts: true,
+  ui: { layout: { top: ["team", "queue", "prs", "alerts", "tasks", "messages"] } },
+  host: { cpu_busy_pct: 0, cores_effective: 1, runq: 0, mem_used_gib: 0, mem_total_gib: 1, mem_headroom_gib: 1, mem_slab_gib: 0, disk_summary: "", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { running: 1, ready: 0, delivered: null, workers: [], mem: null, model: {} },
+  roster: [{ agent: "Member." + LONG, agent_key: "m", role: "developer-" + LONG, state: "listening", cli: "claude", model: "claude-" + LONG,
+             topics: ["team-" + LONG], age_s: 5, status: PATH + " " + URL_ }],
+  jobs: [{ id: "1220-" + LONG, label: LONG, prio: "medium", state: "running", who: "Member." + LONG, team: "team-" + LONG,
+           shards: [{ id: "shard-" + LONG, state: "running" }], created_at: 1000 }],
+  prs: [{ label: "owner/" + LONG, trees: [{ number: 270, url: "https://github.com/o/r/pull/270", state: {}, children: [], title: LONG }] }],
+  alerts: [{ id: 1, kind: "kind_" + LONG, agent: "Agent." + LONG, topic: "team-" + LONG, created_at: 1000, detail: PATH + URL_ }],
+  messages: [{ id: 1, time: "12:00", sender_disp: "Sender." + LONG, to: ["To." + LONG], cc: ["Cc." + LONG], kind: "note", topic: "team-" + LONG,
+               subject: "Subject" + LONG + URL_, priority: "normal" }],
+  tasks: [{ id: 5504, topic: "team-" + LONG, state: "in_progress", priority: "high", title: "Title" + LONG, updated_at: 1000,
+            owner_disp: "Owner." + LONG, kind: "kind" + LONG, pr: URL_, summary: PATH }],
+  mail: null, questions: [], managed: [],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  if (url.pathname === "/api/events") { res.writeHead(200, { "content-type": "text/event-stream" }); res.write("data: " + JSON.stringify(snapshot) + "\n\n"); return; }
+  res.writeHead(404); res.end();
+});
+const loaded = page => page.waitForFunction(() => snap && [...document.querySelector("main").children].some(w => w._box && w._box.children.length));
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 2800, height: 1200 } });
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.goto(`http://127.0.0.1:${server.address().port}/`); await loaded(page);
+    // Each card alone in a column at the column's minimum.
+    const cards = await page.evaluate(long => {
+      const ids = ["team", "queue", "prs", "messages", "tasks", "alerts"];
+      layoutChange(r => ({ ...r, next: ids.length, places: {}, cols: ids.map((id, i) => ({ id: i, w: 0, cards: [{ id, h: null }] })) }));
+      return ids.map(id => {
+        const sec = document.getElementById("sec-" + id), body = sec.querySelector(".cbody"), edge = sec.getBoundingClientRect().right;
+        const beyond = [...sec.querySelectorAll("*")].filter(e => e.getClientRects().length && e.getBoundingClientRect().right > edge + 0.5)
+          .slice(0, 3).map(e => `${e.tagName.toLowerCase()}.${e.className}`);
+        return { id, width: sec.getBoundingClientRect().width, min: layoutColMin({ cards: [{ id }] }), sideways: body.scrollWidth - body.clientWidth,
+                 beyond, rows: body.textContent.includes(long.slice(0, 20)) };
+      });
+    }, LONG);
+    for (const c of cards)
+      check(c.rows && c.width <= c.min + 0.5 && c.sideways <= 0 && !c.beyond.length,
+            `${c.id} fits its column's minimum: ${JSON.stringify(c)}`);
+    // A column holding the file card off the page (it waits there after a reload) is as narrow as
+    // its Tasks card lets it be, not the file card's minimum.
+    await page.evaluate(() => {
+      fileGo({ id: "term:none/none" }, {});
+      layoutChange(r => layoutMove(r, "file", layoutRec().cols.find(c => c.cards.some(x => x.id === "tasks")).id, 1, layoutShown(r)));
+    });
+    await page.reload(); await loaded(page);
+    const before = await page.evaluate(() => { const w = [...document.querySelector("main").children].find(w => w._box.querySelector("#sec-tasks"));
+      const g = w._grip.getBoundingClientRect(); return { x: g.x + g.width / 2, y: g.y + 20, held: layoutRec().cols.some(c => c.cards.some(x => x.id === "file")) }; });
+    check(before.held, "the file card waits in the Tasks column, off the page");
+    await page.mouse.move(before.x, before.y); await page.mouse.down();
+    await page.mouse.move(before.x - 1200, before.y, { steps: 10 }); await page.mouse.up();
+    const width = await page.evaluate(() => document.getElementById("sec-tasks").getBoundingClientRect().width);
+    check(width <= 340.5, `the Tasks column narrows to its minimum (340 px): ${width}`);
+    console.log(`Card minimum width Chromium checks: ${checks}/8`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

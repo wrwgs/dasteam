@@ -64,7 +64,8 @@ A card is a section of the page with a header, a body and a size. Its width is i
 | Terminal (one per member) | 660 px | 240 px | the member's tmux session |
 | File | 480 px | 240 px | the file viewer |
 
-- **Sizing.** A column's width is dragged at its right edge, a card's height at its bottom edge. Neither goes below the minimum.
+- **Sizing.** A column's width is dragged at its right edge, a card's height at its bottom edge. Neither goes below the minimum. A column's minimum is the largest of the cards it shows; a card waiting off the page in it (an open terminal whose shell's host is offline, the file card after a reload) does not hold it wider.
+- **Narrow whatever it holds.** A card fits its column's minimum whatever its rows hold: text breaks anywhere a line would be too long (a long id, name, path or URL), so no row widens the card or makes it scroll sideways. Only a table or source text meant to keep its lines (the queue's job table, a file's source) scrolls sideways inside the card.
 - **Natural height.** A card the user has not sized takes its content's height, up to the window's height (a terminal card: 420 px). The minimums in the table are the lower bound of dragging a card's bottom edge, or the content's own height when that is less: a short list is never held open with empty space below it. Once dragged, its height is fixed and saved.
 - **Scrolling inside.** A card whose content is larger than the card scrolls inside, vertically and, for wide content (the queue's job table), horizontally. Its header stays in place.
 - **Scrolling the page.** The page scrolls when the columns' widths together exceed the window, or a column's cards together exceed its height. The scrollbars appear only then.

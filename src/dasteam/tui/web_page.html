@@ -199,6 +199,10 @@ main section { display: flex; flex-direction: column; overflow: hidden; position
 main section.sized { max-height: none; }
 section > h2 { flex: none; }
 .cbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* A card is as narrow as its column lets it be (CARD_MIN), whatever it holds: its text may break
+   anywhere a line would be too long (an id, a path, a URL, a name), which also lets every row and
+   item in it shrink to that width. */
+main section .cbody { overflow-wrap: anywhere; }
 section.none { display: none; }
 .colgrip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -11px; width: 8px; border-radius: 4px; cursor: col-resize; touch-action: none; }
 .hgrip { position: absolute; z-index: 1; left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; touch-action: none; }
@@ -1277,11 +1281,13 @@ function layoutAddColumn(rec) {
   rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [], kept: true });
   return rec;
 }
-// A column's width, or a card's height, as the user dragged it, never below the minimum.
-function layoutSizeColumn(rec, col, w) {
+// A column's width, or a card's height, as the user dragged it, never below the minimum: a column's
+// is that of the cards it shows (`min`, layoutColMin of its cards on the page: an open terminal or
+// file card waiting off the page does not hold it wide).
+function layoutSizeColumn(rec, col, w, min = null) {
   rec = layoutCopy(rec);
   const c = rec.cols.find(c => c.id === col);
-  if (c) c.w = Math.round(Math.max(w, layoutColMin(c)));
+  if (c) c.w = Math.round(Math.max(w, min ?? layoutColMin(c)));
   return rec;
 }
 function layoutSizeCard(rec, id, h, min = cardMin(id)[1]) {
@@ -3583,11 +3589,12 @@ function layoutGripDrag(ev, grip, size, done) {
   grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up); grip.addEventListener("pointercancel", up);
 }
 function layoutColumnResize(ev) {
-  const w = ev.target.closest(".lcol"), c = layoutRec().cols.find(c => c.id === w._col);
+  // The column as the page shows it: its minimum is that of the cards on the page (layoutPage).
+  const w = ev.target.closest(".lcol"), c = layoutPage(layoutRec(), layoutShown(layoutRec())).find(c => c.id === w._col);
   if (!c) return;
   const w0 = w.getBoundingClientRect().width, x0 = ev.clientX, min = layoutColMin(c);
   layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, w0 + e.clientX - x0); w.style.width = v + "px"; return v; },
-                 v => layoutChange(r => layoutSizeColumn(r, c.id, v)));
+                 v => layoutChange(r => layoutSizeColumn(r, c.id, v, min)));
 }
 // The lowest a card can be dragged to: its table minimum, or its content's own height when that is
 // less (a short list is not held open with empty space below it). The content's height is the
