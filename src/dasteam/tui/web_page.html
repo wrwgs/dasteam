@@ -1128,7 +1128,7 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [520, 200], team: [340, 160], messages: [340, 200], tasks: [340, 160], alerts: [340, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
+const CARD_MIN = { queue: [390, 200], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";

@@ -80,12 +80,12 @@ assert.deepEqual(cols(L.layoutDefault(["team", "queue", "prs"], 1600)), [["team"
 assert.deepEqual(L.layoutDefault(BASE, 500).cols.map(c => c.w), [340, 340]);
 // The minimum sizes, by card (a terminal card by its kind).
 assert.deepEqual(["queue", "team", "messages", "tasks", "alerts", "prs", "term:t/ada", "file"].map(L.cardMin),
-                 [[520, 200], [340, 160], [340, 200], [340, 160], [340, 120], [340, 120], [660, 240], [480, 240]]);
+                 [[390, 200], [255, 160], [340, 200], [340, 160], [255, 120], [340, 120], [660, 240], [480, 240]]);
 // A column is as wide as the user made it, at least its widest card's minimum; a drag below the
 // minimum stops at it, for a column's width and for a card's height alike.
 rec = L.layoutDefault(BASE, 1000);
 assert.deepEqual(rec.cols.map(c => c.w), [477, 477]);
-assert.deepEqual(rec.cols.map(L.layoutColWidth), [520, 477]);  // the Queue's 520
+assert.deepEqual(rec.cols.map(L.layoutColWidth), [477, 477]);  // both columns exceed their cards' minimums
 rec = L.layoutSizeColumn(rec, 1, 200);
 assert.equal(rec.cols[1].w, 340);
 rec = L.layoutSizeColumn(rec, 0, 900.4);
@@ -125,7 +125,7 @@ assert.deepEqual([ids(rec), cols(rec)], [[0, 3], [["team", "alerts", "queue", "m
 // A move never fails for lack of room: a column takes the widest minimum of its cards.
 rec = L.layoutSizeColumn(rec, 3, 340);
 rec = L.layoutMove(rec, "queue", 3, 0);
-assert.deepEqual([rec.cols[1].w, L.layoutColWidth(rec.cols[1])], [340, 520]);
+assert.deepEqual([rec.cols[1].w, L.layoutColWidth(rec.cols[1])], [340, 390]);
 """)
 
     def test_cards_shown_and_hidden(self) -> None:
