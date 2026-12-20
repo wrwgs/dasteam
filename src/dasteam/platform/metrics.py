@@ -821,6 +821,12 @@ def named_tree_private_gib(
     return sum(proc_private_gib(pid) for pid in named_tree_pids(names, exclude_pgids=exclude_pgids, table=table))
 
 
+def cpu_seconds_readable() -> bool:
+    """Whether `proc_cpu_seconds` can read a process's CPU time here: with psutil, else from
+    /proc on Linux. Not on macOS without psutil, where it would read 0 for every process."""
+    return psutil is not None or (sys.platform == "linux" and Path("/proc/self/stat").exists())
+
+
 def proc_cpu_seconds(pid: int) -> float:
     if psutil is not None:
         try:
