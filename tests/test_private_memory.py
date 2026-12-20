@@ -832,7 +832,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         return CandidateShard(
             "job", sid, "t", "default", "medium",
             {"writes": writes, "pools": {}, "cores": cores},
-            0.0, bound, cores, 30.0, typical_gib=typical, mean_gib=mean, est=est,
+            0.0, bound, cores, 30.0, typical_gib=typical, mean_gib=mean, est=est, writes=list(writes),
         )
 
     def _part(self, cand: CandidateShard):

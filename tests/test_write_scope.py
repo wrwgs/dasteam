@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from dasteam.queue.scheduler import RunningShardView, WorkerView, checkout_key
+from dasteam.queue.scheduler import RunningShardView, WorkerView, checkout_key, execution_writes
 from test_shard_placement import COMMIT, _job, _plan, _running, _spec, _view
 from cluster import COORDINATOR
 
@@ -39,6 +39,8 @@ def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False, tre
     run.job_id = job_id
     run.writes = [OUT]
     run.checkout_key = checkout_key({"id": job_id, "manifest": {"source": {**COMMIT, "tree": tree}, "shards": []}})
+    job = {"id": job_id, "manifest": {"workspace": WS, "source": {**COMMIT, "tree": tree}, "shards": []}}
+    run.writes = execution_writes(job, {"id": "r", "kind": "task", "writes": run.writes})
     if host_tree:
         run.tree = "host"
     return run
@@ -91,6 +93,20 @@ class TestWriteScope(unittest.TestCase):
         jobs = [_instance_job("one", ["B"], "m2"), _instance_job("two", ["B"], "m2")]
         res = _plan(jobs, _workers())
         self.assertEqual(len(res.starts), 1)
+        self.assertEqual(list(res.blocked_reasons.values()), ["writes"])
+
+    def test_same_snapshot_root_aliases_choose_one_start_in_one_tick(self) -> None:
+        jobs = []
+        for jid, root in (("one", "/submit-a"), ("two", "/submit-b")):
+            job = _instance_job(jid, ["B"], "m2")
+            job["manifest"]["workspace"] = root
+            job["manifest"]["source"]["root"] = root
+            for spec in job["manifest"]["shards"]:
+                spec["cwd"] = root
+                spec["writes"] = [f"{root}/out"]
+            jobs.append(job)
+        res = _plan(jobs, _workers())
+        self.assertEqual(len(res.starts), 1, "both physical-checkout aliases must not restore together")
         self.assertEqual(list(res.blocked_reasons.values()), ["writes"])
 
     def test_writers_of_different_jobs_on_one_host_do_not_conflict(self) -> None:

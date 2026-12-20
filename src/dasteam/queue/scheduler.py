@@ -1015,6 +1015,15 @@ def job_roots(manifest: dict[str, Any]) -> dict[str, str]:
     return roots
 
 
+def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """The declared outputs in the physical execution tree, named independently of its submitter.
+
+    Build output defaults are normalized into an execution set at submit. Paths outside the job's
+    repositories keep their ordinary normalized names."""
+    roots = job_roots(job["manifest"])
+    return [rooted(w, roots) or os.path.normpath(w) for w in spec.get("writes") or []]
+
+
 def source_identity(manifest: dict[str, Any]) -> str | None:
     """The source identity of a job's checkouts (`gittree.joined_identity`): its commit's tree, then
     each second repository's; None for a job without a commit."""
@@ -1641,6 +1650,7 @@ class RunningShardView:
         return (self.checkout_key or self.job_id, self.worker)
 
 
+
 @dataclass
 class CandidateShard:
     job_id: str
@@ -1671,6 +1681,8 @@ class CandidateShard:
     tree_unusable: frozenset[str] = frozenset()
     # The checkout its job runs in on a host (`checkout_key`), None: its job's own.
     checkout_key: str | None = None
+    # The execution-write paths in that checkout (`execution_writes`), the only form the exclusion sees.
+    writes: list[str] = field(default_factory=list)
     # Its build key, when it is a build of a job that shares its checkout (`build_keys`): of the
     # ready builds of one key in one checkout the plan starts one per tick, in its own order.
     build_key: str | None = None
@@ -1916,9 +1928,9 @@ def _check_admission(
     )
     if pool_why:
         return pool_why
-    if cand.spec.get("writes"):
+    if cand.writes:
         for scope, ws in active_writes:
-            if _write_sets_conflict(cand_write_scope, cand.spec["writes"], scope, ws):
+            if _write_sets_conflict(cand_write_scope, cand.writes, scope, ws):
                 return "writes"
     parts = [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0)]
     new_committed = _committed_with_charge(
@@ -2001,7 +2013,7 @@ def _shadow_time(
     if not running:
         return 30.0
     pending = sorted(running, key=lambda r: r.remaining_s(now))
-    held_writes = held.spec.get("writes") or []
+    held_writes = held.writes
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
@@ -2380,6 +2392,7 @@ class _Plan:
                         pin=self._pin(job),
                         tree_unusable=frozenset(job.get("tree_unusable") or ()),
                         checkout_key=self._keys(job).checkout,
+                        writes=execution_writes(job, spec),
                         # A build of a job that shares its checkout (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
                                    if self._keys(job).shares and not spec.get("instance_of") else None),
@@ -2482,7 +2495,7 @@ class _Plan:
         """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
         remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
         in a host tree, do not delay it."""
-        writes = cand.spec.get("writes") or []
+        writes = cand.writes
         scope = cand.write_scope(host)
         return max(
             (r.remaining_s(self.now) for r in self.running
@@ -2521,10 +2534,10 @@ class _Plan:
         if cand.build_key is not None and (cand.checkout_key, cand.build_key) in self.keys_started:
             # Another job's build of the same key starts this tick: this one's outputs come of it.
             return None, "same-key-build"
-        if cand.spec.get("writes"):
-            cand_scope = cand.write_scope()
+        if cand.writes:
+            cand_scope, cand_writes = cand.write_scope(), cand.writes
             for scope, ws in self.active_writes:
-                if _write_sets_conflict(cand_scope, cand.spec["writes"], scope, ws):
+                if _write_sets_conflict(cand_scope, cand_writes, scope, ws):
                     return None, "writes"
 
         def admission(w: _WorkerState) -> str | None:
@@ -2627,8 +2640,8 @@ class _Plan:
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
-        if c.spec.get("writes"):
-            self.active_writes.append((c.write_scope(w.host), c.spec["writes"]))
+        if c.writes:
+            self.active_writes.append((c.write_scope(w.host), c.writes))
         for pk, pv in (c.spec.get("pools") or {}).items():
             self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs.add(c.job_id)
@@ -2723,9 +2736,9 @@ class _Plan:
                     and (c.job_id, c.shard_id) != self.res.aged_hold_for
                     and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
                 ):
-                    held_writes = held.spec.get("writes") or []
+                    held_writes = held.writes
                     if held_writes and _write_sets_conflict(
-                        c.write_scope(), c.spec.get("writes") or [], held.write_scope(), held_writes,
+                        c.write_scope(), c.writes, held.write_scope(), held_writes,
                     ):
                         self.res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                         self.host_why.pop((c.job_id, c.shard_id), None)
@@ -2819,7 +2832,8 @@ class _Placement:
                 has_commit=isinstance(job["manifest"].get("source"), dict),
                 requires=frozenset(spec.get("requires") or ()),
                 pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
-                checkout_key=self.plan._keys(job).checkout)
+                checkout_key=self.plan._keys(job).checkout,
+                writes=execution_writes(job, spec))
             if self.plan.estimate is not None:
                 got.estimator = functools.partial(self.plan.estimate, got)
         return got

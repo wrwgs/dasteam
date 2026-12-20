@@ -67,6 +67,9 @@ FIXTURE = Path(__file__).parent / "host_waits_decisions_main.json"
 def _spec(sid: str, *, kind: str = "task", cores: int = 2, mem_gib: float = 2.0, writes: list[str] | None = None,
           pools: dict[str, int] | None = None, requires: list[str] | None = None, cwd: str = WS,
           after: list[str] | None = None) -> dict[str, Any]:
+    if kind == "build" and not writes:
+        # Keep independently generated builds on distinct outputs; validated builds always have a set.
+        writes = [f"{cwd}/{sid}"]
     return {"id": sid, "kind": kind, "cmd": ["echo", sid], "cwd": cwd, "cores": cores, "expected_s": 60.0,
             "mem_gib": mem_gib, "writes": writes or [], "pools": pools or {}, "after": after or [],
             "requires": requires or [], "key_exact": f"cmd:{sid}", "key_family": f"fam:{sid}"}
