@@ -9,15 +9,17 @@ import math
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
-from dasteam.queue import cli as queue_cli
+from dasteam.queue import cli as queue_cli, source
 from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens, validate_manifest
 from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
@@ -34,6 +36,9 @@ from dasteam.queue.scheduler import (
     plan,
     shard_mem_cap_gib,
 )
+from dasteam.queue.runstore import RunStoreReader, runs_path
+from dasteam.queue.runner import RunSeries
+from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
 from cluster import COMMIT, COORDINATOR, Cluster, worker_view
@@ -1048,6 +1053,56 @@ class TestRunSeriesLog(unittest.TestCase):
 
 
 class TestLiveDispatcherAndRunner(unittest.TestCase):
+    def test_serve_shutdown_joins_source_sweep_before_releasing_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp.qcfg.git_root = str(Path(td) / "git")
+            started = threading.Event()
+            allow_sweep = threading.Event()
+            gc_done = threading.Event()
+
+            def sweep(*args: object, **kwargs: object) -> dict[str, int]:
+                started.set()
+                allow_sweep.wait(30.0)
+                return {}
+
+            def gc(*args: object) -> None:
+                gc_done.set()
+
+            with mock.patch.object(source, "sweep", sweep), mock.patch.object(source, "gc", gc):
+                disp._sweep_sources(7 * 86400.0)
+                sweep_thread = disp._source_sweep_thread
+                self.assertIsNotNone(sweep_thread)
+                self.assertTrue(started.wait(30.0))
+
+                def tick(*, drain: bool = False) -> dict[str, int]:
+                    disp._stop = True
+                    return {"running_shards": 0}
+
+                alive_at_unlock: list[bool] = []
+                real_join = threading.Thread.join
+                real_release = singleton.release
+
+                def join(thread: threading.Thread, timeout: float | None = None) -> None:
+                    if thread is sweep_thread:
+                        allow_sweep.set()
+                    real_join(thread, timeout)
+
+                def release(lock_fh: object) -> None:
+                    alive_at_unlock.append(sweep_thread.is_alive())
+                    allow_sweep.set()  # before the fix this is what lets the test finish
+                    real_release(lock_fh)
+
+                disp.tick = tick  # type: ignore[method-assign]
+                with mock.patch("threading.Thread.join", autospec=True, side_effect=join), \
+                        mock.patch.object(singleton, "release", side_effect=release):
+                    self.assertEqual(disp.serve(interval_s=0.0), 0)
+                self.assertEqual(alive_at_unlock, [False])
+                self.assertTrue(gc_done.is_set())
+            store.close()
+
     def test_serve_retries_tick_when_store_busy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
