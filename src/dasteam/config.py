@@ -325,7 +325,7 @@ def _scratch_root(raw: Any) -> Path | None:
     return Path(str(root)).expanduser() if root else None
 
 
-# Build output by rule (`dasteam.scratch_report`): a directory of this name beside one of these
+# Build output by rule (`dasteam.scratch.report`): a directory of this name beside one of these
 # files (none: anywhere) is reproducible from its sibling manifest. A directory holding a
 # `CACHEDIR.TAG` with the standard signature is build output whatever its name.
 DEFAULT_SCRATCH_BUILD: list[tuple[str, tuple[str, ...]]] = [
@@ -340,7 +340,7 @@ DEFAULT_SCRATCH_BUILD: list[tuple[str, tuple[str, ...]]] = [
 class ScratchIdentifier:
     """`[[scratch.identifier]]`: a directory holding `marker` (a relative path) is a checkout
     without `.git`, which `command` (`{dir}` is replaced by the directory) identifies, answering
-    JSON (see `dasteam.scratch_report.identify`). `kind` names such trees in the report."""
+    JSON (see `dasteam.scratch.report.identify`). `kind` names such trees in the report."""
 
     marker: str
     command: str
@@ -407,7 +407,7 @@ class DasteamConfig:
     scratch_root: Path | None = None
     # `[scratch] answerer`: who answers for trees whose owner chain has ended (no active owner or
     # parent); `[[scratch.build]]` (name, beside) and `[[scratch.identifier]]` (marker, command):
-    # the rules of `msg scratch report` (see `dasteam.scratch_report`).
+    # the rules of `dasteam scratch report` (see `dasteam.scratch.report`).
     scratch_answerer: str | None = None
     # `[scratch] archive`: where tier 2 writes and restore-verifies bundles of unpreserved commits.
     scratch_archive: Path | None = None

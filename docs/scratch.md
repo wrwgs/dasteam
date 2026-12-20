@@ -1,6 +1,9 @@
 # Scratch report
 
-`msg scratch report [--owner X] [--json] [--fresh [TREE,...]]` lists the scratch trees under
+`dasteam scratch` is the command (`report`, `plan`, `apply`, `gc`); `msg scratch` and
+`dasteam tree gc` run the same code for one more release and name it.
+
+`dasteam scratch report [--owner X] [--json] [--fresh [TREE,...]]` lists the scratch trees under
 `[scratch] root` ([team.md](team.md#scratch-trees)), one row per tree: owner, kind, sizes, age,
 git state and a verdict. It removes, moves and renames nothing; git runs with
 `--no-optional-locks`.
@@ -97,7 +100,7 @@ chain has ended). The report only shows it.
 
 ## Tier-1 plan and apply
 
-`msg scratch plan --tier 1 [--owner X] [--min-age 24h] [--out plan.json] --as NAME` is the dry run.
+`dasteam scratch plan --tier 1 [--owner X] [--min-age 24h] [--out plan.json] --as NAME` is the dry run.
 It reads the snapshot's per-build-directory facts and writes a plan; it does not walk the trees
 again or remove anything. Each planned item names its tree and directory, the matching build rule,
 device and inode, apparent bytes, the exclusive-extent `frees >=` estimate, and the plan time. The
@@ -105,7 +108,7 @@ minimum age applies to the newest mtime **or ctime** anywhere in that directory 
 default). Here ctime is inode-change time, not creation time: it catches metadata and replacement
 changes which an old or backdated mtime misses. Trees in use, younger directories, and directories
 the caller may not clean are listed as excluded with their reasons. A snapshot without
-per-directory facts needs `msg scratch report --fresh` first.
+per-directory facts needs `dasteam scratch report --fresh` first.
 
 The walk also records every symlink and every `objects/info/alternates` entry with its resolved
 target. Planning reuses those records across all snapshotted trees (including a partial refresh's
@@ -120,7 +123,7 @@ The owner may plan and apply its own trees. For an ended owner, the answerer sho
 refused with a message naming that key. Other members' trees, including trees of other teams, are
 listed but never planned. Apply requires the same explicit `--as NAME` that wrote the plan.
 
-`msg scratch apply plan.json --as NAME` runs in the CLI process at idle CPU and I/O priority, one
+`dasteam scratch apply plan.json --as NAME` runs in the CLI process at idle CPU and I/O priority, one
 directory at a time, and prints progress. Immediately before each removal it checks live that the
 path is still inside its planned tree and is not a symlink, has the planned device and inode, still
 matches a build rule, is old enough, is not in a tree used by a job or process, and has no open file
@@ -140,7 +143,7 @@ interrupted by an I/O error is not presented as complete.
 
 ## Tier-2 plan and apply
 
-`msg scratch plan --tier 2 [--owner X] [--min-age 24h] [--out plan.json] --as NAME` plans whole
+`dasteam scratch plan --tier 2 [--owner X] [--min-age 24h] [--out plan.json] --as NAME` plans whole
 trees whose verdict is `landed` or `build-output-only`. A clean tree with commits preserved on a
 remote also qualifies even when its head is not on the default branch. A clean checkout whose
 commits are preserved nowhere can qualify only with `[scratch] archive` configured outside the
@@ -162,7 +165,7 @@ instance one without `branch_tips`) excludes the tree with "checkout facts preda
 and the next walk records those facts afresh instead of reusing them. A change to what a checkout
 records bumps the version.
 
-`msg scratch apply plan.json --as NAME` re-walks each candidate and refuses changed checkout heads or
+`dasteam scratch apply plan.json --as NAME` re-walks each candidate and refuses changed checkout heads or
 other git state, a changed verdict, age or preservation rule, a replaced tree, an open file, in-use
 state, or a new dependent. It compares the planned and the live checkouts on the facts preservation
 rests on (`PRESERVATION_FACTS`: head, branch and branch tips, tracked, untracked and non-build ignored
@@ -200,9 +203,9 @@ bundle has passed its restore control.**
 
 ## Lake cache plan (read-only)
 
-`msg scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
+`dasteam scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
 per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
-`cache_prune` callers, and there is **no cache apply command**: `msg scratch apply` accepts only the
+`cache_prune` callers, and there is **no cache apply command**: `dasteam scratch apply` accepts only the
 tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
 
 The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache

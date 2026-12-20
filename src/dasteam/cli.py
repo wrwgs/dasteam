@@ -17,6 +17,7 @@ from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon import recovery, roles
 from .daemon.serve import serve
+from .scratch import cli as scratch_cli
 from . import github_usage
 from .daemon.github import QUOTA_FLOOR
 from .daemon.monitor import configured_monitor
@@ -27,13 +28,12 @@ from .managed.cli import add_parser as add_managed_parser
 from .managed.cli import run_managed
 from .managed.cli import split_cli_args as split_managed_cli_args
 from .platform.metrics import HostSampler, recommend_concurrency
-from .queue import cache_prune
 from .store.client import open_store
 from .tui.top import run_top
 from .tui.web import lock_name as web_lock_name
 from .tui.web import serve_dashboard
 from .cli_common import StrictParser, run
-from .util import EX_USAGE, UsageError
+from .util import UsageError
 
 
 class StrictMetaParser(StrictParser):
@@ -153,16 +153,11 @@ def build_parser() -> StrictMetaParser:
     pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
     pal.add_argument("--resolve", type=int, help="dismiss alert ID (hidden until its condition clears)")
 
-    # tree (the collection of an artifact cache)
-    ptr = sub.add_parser("tree", help="Lake cache pruning")
+    # scratch trees and Lake caches; `tree gc` is its alias for one release
+    scratch_cli.add_parser(sub, caller_flag=True)
+    ptr = sub.add_parser("tree", help="alias of `dasteam scratch gc` (for one release)")
     ptr_sub = ptr.add_subparsers(dest="tree_cmd", required=True)
-    ptg = ptr_sub.add_parser(
-        "gc",
-        help="prune Lake caches under a cap now: least recently used artifacts no tree links (link count 1) first",
-    )
-    ptg.add_argument("--cache", action="append", default=[], metavar="DIR", help="Lake cache directory (repeatable)")
-    ptg.add_argument("--cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
-                     help="size cap of each cache's artifacts in GiB (default: %(default)s)")
+    scratch_cli.add_gc_options(ptr_sub.add_parser("gc", help="alias of `dasteam scratch gc`"))
 
     # managed teams
     add_managed_parser(sub)
@@ -196,7 +191,10 @@ def run_cli(argv: list[str] | None = None) -> int:
             return run_stop_hook_cli(args.cli, config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
-        return _run_tree_cli(args)
+        scratch_cli.note_alias("dasteam tree gc")
+        return scratch_cli.run_gc(args)
+    if args.cmd == "scratch" and args.scratch_cmd == "gc":
+        return scratch_cli.run_gc(args)
 
     return run("dasteam", lambda: _run(args))
 
@@ -369,6 +367,9 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "managed":
         return run_managed(args, store, config)
 
+    if args.cmd == "scratch":
+        return scratch_cli.run(store, config, args)
+
     if args.cmd == "sql":
         rows = store.query_sql(sql=args.query, limit=args.limit)
         print(json.dumps(rows, indent=2, default=str))
@@ -398,23 +399,6 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
         return 0
     return 0
-
-
-def _run_tree_cli(args: argparse.Namespace) -> int:
-    if not args.cache:
-        print("dasteam: tree gc needs --cache DIR", file=sys.stderr)
-        return EX_USAGE
-    if not 0 <= args.cap < float("inf"):
-        print("dasteam: tree gc --cap must be a nonnegative number of GiB", file=sys.stderr)
-        return EX_USAGE
-    results = [cache_prune.prune(d, int(args.cap * cache_prune.GIB)) for d in args.cache]
-    if args.json:
-        print(json.dumps({r.cache: {"size": r.size, "cap": r.cap, "removed": r.removed, "freed": r.freed,
-                                    "over": r.over, "error": r.error} for r in results}))
-    else:
-        for r in results:
-            print(r.summary())
-    return 1 if any(r.error or r.over for r in results) else 0
 
 
 def main() -> None:

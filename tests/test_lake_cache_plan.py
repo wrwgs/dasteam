@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dasteam import scratch_cache
+from dasteam.scratch import cache as scratch_cache
 from dasteam.config import load_config
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.db import LocalStore

@@ -19,7 +19,7 @@ bytes are `linked elsewhere`), and of its extents (FIEMAP, unprivileged) only th
 file references; shared extents (`shared`) are freed with their last referrer, which needs
 `CAP_SYS_ADMIN` to count and is not counted.
 
-The walk writes a snapshot (`snapshot_path`); `msg scratch report` reads it and decides the
+The walk writes a snapshot (`snapshot_path`); `dasteam scratch report` reads it and decides the
 verdicts with the live owner states and the live in-use set (job manifests, and processes of
 this host). Git state and an identifier's answer are reused from the previous snapshot while
 their keys (HEAD, index mtime, fetch state, newest ctime of the checkout's non-build entries)
@@ -45,9 +45,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import scratch
-from .config import DasteamConfig, ScratchIdentifier
-from .util import fmt_ts
+from .. import scratch
+from ..config import DasteamConfig, ScratchIdentifier
+from ..util import fmt_ts
 
 SNAPSHOT_VERSION = 2
 # The version of what a checkout's facts record (`git_state`, an identifier's answer and sides). Every

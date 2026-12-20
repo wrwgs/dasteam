@@ -365,7 +365,7 @@ class TestStoreAndMsg(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.store.query_sql("DELETE FROM topics")
 
-    def test_cli_strict_flags_and_import_v1(self) -> None:
+    def test_cli_strict_flags_and_a_round_trip(self) -> None:
         # Unknown flag exits 64 with crisp 1-line error
         err = io.StringIO()
         with redirect_stderr(err):
@@ -389,19 +389,6 @@ class TestStoreAndMsg(unittest.TestCase):
             rc = msg_cli(["--home", str(self.home), "--session", "cli-1", "check"])
             self.assertEqual(rc, 0)
         self.assertIn("hello world", out.getvalue())
-
-        # v1 import
-        v1_dir = Path(self.tmp.name) / "old-topic"
-        v1_dir.mkdir()
-        (v1_dir / "ALICE-REVIEW-1.md").write_text(
-            "To: Bob. From: Alice. 2026-11-30 10:00 AM PST.\n\nPlease inspect patch.\n",
-            encoding="utf-8",
-        )
-        out2 = io.StringIO()
-        with redirect_stdout(out2):
-            rc = msg_cli(["--home", str(self.home), "import-v1", str(v1_dir), "--name", "imported"])
-        self.assertEqual(rc, 0)
-        self.assertIn("imported=1", out2.getvalue())
 
     def test_daemon_http_and_unix_bridge(self) -> None:
         # TCP HTTP+SSE bridge

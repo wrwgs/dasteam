@@ -88,7 +88,7 @@ A job is a commit when the submitter's machine names the git server (`[machine] 
 Lake itself has no selective eviction. The current `queue.cache_prune` implementation is unchanged
 by the read-only cache planner in [scratch.md](scratch.md#lake-cache-plan-read-only). Its callers
 are per host: the dispatcher host's monitor handles `[monitor] lake_caches`, and each worker handles
-its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam tree gc --cache DIR`
+its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam scratch gc --cache DIR`
 invokes the same pruner directly. Together these callers cover only the directories configured on
 each host; the monitor does not enumerate or prune a worker's cache.
 
@@ -101,7 +101,7 @@ Linked entries and `outputs/` mappings stay; inability to meet the cap raises
 but atime is not a reliable use record, and ctime can refresh when the last external hard link is
 removed.
 
-The read-only planner is a census (`msg scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
+The read-only planner is a census (`dasteam scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
 
 ## Platform metrics
 

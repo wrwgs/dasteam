@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import socketserver
+import json
 import sys
 import tempfile
 import threading
@@ -383,3 +384,19 @@ def serve_until_signalled(
             server.serve_forever(poll_interval=poll_interval)
         finally:
             ended.set()
+
+
+def split_csv(values: list[str] | None) -> list[str]:
+    """The items of comma-separated, repeatable option values, stripped, empty ones left out."""
+    out: list[str] = []
+    for v in values or []:
+        for item in v.split(","):
+            s = item.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def emit_json(obj: Any) -> None:
+    """A command's `--json` output."""
+    print(json.dumps(obj, indent=2, default=str))

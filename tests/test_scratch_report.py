@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam import scratch_report
+from dasteam.scratch import report as scratch_report
 from dasteam.config import load_config
+from dasteam.cli import run_cli as dasteam_cli
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
@@ -336,6 +337,20 @@ class TestReport(_Base):
         rc, out, err = self.msg("scratch", "report", "--json", *argv)
         self.assertEqual(rc, 0, err)
         return {r["tree"]: r for r in json.loads(out)["trees"]}
+
+    def test_dasteam_scratch_is_the_command_and_msg_scratch_its_alias(self) -> None:
+        _write(self.root / "Hector-notes" / "n.txt")
+        rc, out, err = self.msg("scratch", "report", "--json", "--fresh")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("msg scratch is now `dasteam scratch`", err)
+        out2, err2 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2), \
+                mock.patch.object(scratch_report, "merged_pr_heads", side_effect=AssertionError("gh called")):
+            rc = dasteam_cli(["--home", str(self.home), "--json", "scratch", "report"])
+        self.assertEqual(rc, 0, err2.getvalue())
+        self.assertNotIn("is now", err2.getvalue())
+        self.assertEqual([r["tree"] for r in json.loads(out2.getvalue())["trees"]],
+                         [r["tree"] for r in json.loads(out)["trees"]])
 
     def test_report_needs_a_snapshot_and_walks_on_fresh(self) -> None:
         _write(self.root / "Hector-notes" / "n.txt")
