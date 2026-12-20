@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -151,6 +152,12 @@ def is_container() -> bool:
         return any(tok in cg for tok in ("docker", "containerd", "kubepods", "lxc", "podman"))
     except OSError:
         return False
+
+
+def platform_id() -> str:
+    """The system and machine architecture this process runs on (`Linux-x86_64`, `Darwin-arm64`):
+    build outputs made on one platform serve only another of the same."""
+    return f"{platform.system()}-{platform.machine()}"
 
 
 def boot_id() -> str:

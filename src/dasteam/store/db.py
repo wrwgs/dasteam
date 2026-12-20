@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from ..config import DasteamConfig, assert_sqlite_safe_fs
+from ..platform import singleton
 from ..util import StoreBusy, UsageError, now_ts, validate_topic
 from .artifacts import ArtifactStore
 
@@ -577,6 +578,18 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
     def close(self) -> None:
         """Release the anchor connection (see `_init_db`)."""
         self._close_anchor()
+
+    def lock_holders(self, names: list[str]) -> dict[str, dict[str, Any] | None]:
+        """The holder of each named daemon lock in this store's home (`platform.singleton.holder`):
+        how a host whose store is remote sees the daemons that are one per store (`daemon.roles`).
+        Only its host, pid and commit: the lock also records the holder's command line (argv),
+        which a daemon started with `--token` on it would show, and is not returned."""
+        bad = [n for n in names if not n.endswith(".lock") or n.startswith(".") or "/" in n or "\\" in n]
+        if bad:
+            raise UsageError(f"not a lock name: {bad[0]!r}")
+        holders = {n: singleton.holder(self.config.home / n) for n in names}
+        return {n: None if h is None else {k: h[k] for k in ("host", "pid", "commit") if k in h}
+                for n, h in holders.items()}
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         if readonly:
