@@ -990,6 +990,18 @@ const server = http.createServer((req, res) => {
     for (const part of ["1/4c", "24G", "3/4c", "40G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);
     check(!/online|offline|CPU|used|running/.test(await page.locator("#machinebody tbody").textContent()), "no repeated labels in the rows");
+    for (const width of [1440, 900]) {
+      await page.setViewportSize({ width, height: 900 });
+      const gap = await page.locator("#machinebody").evaluate(body => {
+        const chips = [...body.querySelectorAll("tbody .wchip")].map(c => c.getBoundingClientRect());
+        const cell = body.querySelector("tbody tr td:nth-child(2)").getBoundingClientRect();
+        const cpu = body.querySelector("tbody tr td:nth-child(3)").getBoundingClientRect();
+        return { widest: Math.max(...chips.map(c => c.width)), name: cell.width, gap: cpu.left - cell.right,
+                 table: body.querySelector("table").getBoundingClientRect().width };
+      });
+      check(gap.name <= gap.widest + 16 && gap.gap <= 1, `${width}: the name column fits its names, so the figures sit next to them (${JSON.stringify(gap)})`);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
     const dots = page.locator("#machinebody tbody .mdot");
     check(await dots.count() === 2 && await dots.first().getAttribute("aria-label") === "online"
           && await dots.first().getAttribute("title") === "online" && await dots.first().getAttribute("role") === "img",
