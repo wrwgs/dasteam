@@ -157,7 +157,7 @@ All in `$DASTEAM_HOME/logs` unless noted:
 |---|---|
 | `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `limits_restored`, ... (rotated at 64 MiB) |
 | `queue-<name>-series.jsonl` | Each run's memory and CPU per time slot, for modeling (rotated at 256 MiB) |
-| `queue-<name>-shadow.jsonl` | Shadow predictions beside outcomes ([prediction.md](prediction.md#shadow-predictions-and-calibration)) |
+| `queue-<name>-outcomes.jsonl` | The model's and the default's predictions beside each outcome ([prediction.md](prediction.md#the-outcome-log-and-calibration)) |
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
 | `$DASTEAM_HOME/queue-<name>-runs.bin` | Run-data file: per command its 16 newest runs with their series and the runs that overlapped them (`queue run-data show\|rebuild`) |
 
@@ -211,7 +211,7 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
 | `memory_predictor` | `model` | `history` uses history for memory while retaining model CPU and duration |
 | `private_memory_admission` | false | Reserve a qualifying shard by the spread of its private peaks and charge mapped files once per checkout ([above](prediction.md#versioned-memory-measurements)) |
-| `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
+| `workload_identity` | false | Key the memory history of tagged shards by their workload ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
@@ -232,6 +232,6 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `attempt_file_cap_mib`, `attempt_job_cap_mib`, `attempt_keep_days` | 64, 1024, 7 | [Logs and out files](#logs-and-out-files) a worker delivers: per file, per job; how long they are kept after their job ended |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](scheduling.md#archive-transfer) of build outputs between build servers; each server's cache cap |
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
-| `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |
+| `predictor`, `train_*` | | [prediction.md](prediction.md#settings) |
 
 Machine-wide: `[machine] name` (this machine's name, by default its short host name: where the results of a job submitted here are applied; its worker publishes it), `[machine] checkouts`, `cache_dirs` and `cache_cap` (its worker's data, [deployment.md](deployment.md)), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [deployment.md](deployment.md#git-server-and-checkouts)). A key the code does not read is ignored and named at the dispatcher's start.

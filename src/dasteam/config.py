@@ -64,10 +64,12 @@ REMOVED_QUEUE_KEYS = {
     "persistent_tree_limit": "removed: a worker's checkouts are kept from job to job (checkout_limit)",
     "exclude_noop_build_memory": "removed: a successful reported no-op never enters the memory history "
                                  "(what `true` did)",
-    "workload_model_collect": "removed: the workload model collects where workload_identity and "
-                              "workload_identity_profiles enable it",
+    "workload_model_collect": "removed: one model learns from every shard's run; workload_identity and "
+                              "workload_identity_profiles decide only whose memory history is keyed by workload",
     "workload_reservation_shadow": "removed: the comparison of legacy and workload-keyed reservations "
                                    "ran only with workload_identity off",
+    "predictor_shadow": "removed: with valid weights the model's and the default's predictions are always "
+                        "logged beside each outcome (<logs>/queue-<name>-outcomes.jsonl)",
 }
 
 
@@ -196,9 +198,6 @@ class QueueConfig:
     # decides: the model knows every tagged shard by its workload tokens either way.
     workload_identity: bool = False
     workload_identity_profiles: list[str] = field(default_factory=list)
-    # Not read: with valid weights the dispatcher always logs the model's prediction beside the
-    # default's and the outcome (`<logs>/queue-<name>-outcomes.jsonl`, `queue/outcomes.py`).
-    predictor_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
     # worker's name, or `[machine] name` for the dispatcher's host): `{ <machine> = "all" }`
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
@@ -711,8 +710,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if not isinstance(profiles, list) or any(not isinstance(profile, str) or not profile for profile in profiles):
             raise ValueError(f"queues.{name}.workload_identity_profiles must be a list of profile names")
         qc.workload_identity_profiles = profiles.copy()
-    if "predictor_shadow" in raw:
-        qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "archive_transfer" in raw:

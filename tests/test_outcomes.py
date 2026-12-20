@@ -571,8 +571,9 @@ class TestRemovedModelSettings(unittest.TestCase):
     """The model work's removed switches stay accepted: each is ignored, and the dispatcher names it at its start."""
 
     NOTES = {"exclude_noop_build_memory": "never enters the memory history",
-             "workload_model_collect": "workload_identity and",
-             "workload_reservation_shadow": "ran only with workload_identity off"}
+             "workload_model_collect": "whose memory history is keyed by workload",
+             "workload_reservation_shadow": "ran only with workload_identity off",
+             "predictor_shadow": "always logged beside each outcome"}
 
     def config(self, td: str, key: str, value: str) -> QueueConfig:
         home = Path(td) / "home"
