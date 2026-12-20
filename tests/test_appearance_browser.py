@@ -1263,6 +1263,7 @@ const loaded = async page => {  // the first snapshot rendered: its cards placed
 
 ADD_MEMBER_BROWSER = STATE_SERVER + r"""
 (async () => {
+  snapshot.managed[1].proxy_clis = ["codex"];
   snapshot.managed[1].host = "west";
   snapshot.managed[1].prompt_template = "Welcome to beta";
   for (const t of snapshot.managed) t.bridge_code = { current: true };
@@ -1285,9 +1286,17 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       await button.click();
       assert.deepEqual(await choice.locator("option").allTextContents(), ["alpha", "beta"]);
       assert.equal(await choice.inputValue(), "alpha");
+      const draft = { name: "Dora", role: "reviewer", model: "custom", args: "--foo" };
+      for (const [key, value] of Object.entries(draft)) await page.fill(`#addbody [name=${key}]`, value);
+      await page.selectOption("#addbody [name=cli]", "codex");
       await choice.selectOption("beta");
+      const retained = await page.locator("#addbody form").evaluate(form => {
+        const { name, role, model, args, cli } = Object.fromEntries(new FormData(form));
+        return { name, role, model, args, cli };
+      });
       assert.ok(await choice.evaluate(e => e === document.activeElement));
       assert.ok(await page.locator("#addcard").evaluate(e => e.scrollWidth <= e.clientWidth));
+      assert.ok(await page.isEnabled("#addbody [name=proxy]"));
       const cwd = page.locator("#addbody [name=cwd]");
       await cwd.fill("/work/beta");
       await page.evaluate(() => termSync({ ...snap, managed: [...snap.managed].reverse() }));
@@ -1306,7 +1315,35 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       await page.evaluate(() => accept({ ...snap, managed: [...snap.managed,
         { topic: "empty", host: "east", online: true, members: [], shells: [] }] }));
       await button.click();
-      await page.evaluate(() => accept({ ...snap, managed: snap.managed.filter(t => t.topic !== "beta") }));
+      assert.equal(await choice.inputValue(), "beta", "reopening keeps the last team after success");
+      // Hold the add until the snapshot removes its team and a different form is open.
+      const late = await page.evaluate(async () => {
+        const alerts = [], original = termPost, originalAlert = window.alert, before = snap;
+        window.alert = message => alerts.push(message);
+        const finish = async fail => {
+          let resolve, reject;
+          termPost = () => new Promise((ok, err) => { resolve = ok; reject = err; });
+          const pending = submitAdd(term.add);
+          accept({ ...before, managed: before.managed.filter(t => t.topic !== "beta") });
+          const closed = activePopup === null;
+          document.getElementById("termaddbtn").click();
+          if (fail) reject(new Error("name taken")); else resolve({});
+          await pending;
+          return [closed, activePopup, term.add.team.topic];
+        };
+        const success = await finish(false);
+        accept(before);
+        const select = document.getElementById("addteam");
+        select.value = "beta"; select.dispatchEvent(new Event("change"));
+        const failure = await finish(true);
+        termPost = original; window.alert = originalAlert;
+        return { success, failure, alerts };
+      });
+      assert.deepEqual(late, { success: [true, "addmember", "alpha"], failure: [true, "addmember", "alpha"],
+                               alerts: ["Could not add a member to beta: name taken"] });
+      assert.deepEqual(retained, { ...draft, cli: "codex" });
+      assert.equal(await button.getAttribute("title"), "choose a team and add a member");
+      await page.click("#addclose");
       assert.ok(await page.isHidden("#addcard"));
       if (width === 390) await page.click("#filterbtn");
       assert.deepEqual(await page.locator("#teamselect option").allTextContents(), ["all teams", "alpha", "beta", "empty"]);

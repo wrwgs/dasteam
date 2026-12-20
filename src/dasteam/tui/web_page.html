@@ -998,7 +998,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -4600,15 +4600,27 @@ async function submitAdd(a) {
     a.note.textContent = "";
     addPromptNote(a);
     f.name.value = ""; f.model.value = ""; f.args.value = "";
-    if (activePopup === "addmember") setPopup(null);
-  } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
+    if (a.form.isConnected && activePopup === "addmember") setPopup(null);
+  } catch (e) {
+    const error = String(e.message || e);
+    // A snapshot may have retired this form while the bridge was adding the member.
+    if (!a.form.isConnected) window.alert(`Could not add a member to ${a.team.topic}: ${error}`);
+    else { a.note.className = "tnote bad"; a.note.textContent = error; }
+  }
   if (a.choice) a.choice.disabled = false;
   a.button.disabled = false;
 }
 // The popup's destination is independent of the dashboard filter in the all-teams view.
 function addShow(team) {
   const choose = topic => {
+    const previous = term.add.f;
     addShow(term.teams.find(t => t.topic === topic));
+    const next = term.add.f;
+    for (const key of ["name", "role", "model", "args"]) next[key].value = previous[key].value;
+    if ([...next.cli.options].some(o => o.value === previous.cli.value)) {
+      next.cli.value = previous.cli.value;
+      next.cli.dispatchEvent(new Event("change"));  // update gateway availability for this team
+    }
     term.add.choice.focus();
   };
   term.add = addCard(team, ui.topic ? null : choose);
@@ -4634,7 +4646,9 @@ function termSync(s) {
     term.add = null;
     document.getElementById("addbody").replaceChildren();
   }
-  document.getElementById("termaddbtn").hidden = !teams.length;
+  const addButton = document.getElementById("termaddbtn");
+  addButton.hidden = !teams.length;
+  addButton.title = team ? "add a member to this team" : "choose a team and add a member";
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
   const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
   for (const t of teams) {
