@@ -20,12 +20,12 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth"]
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "termTeam"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutLeave", "layoutMove", "layoutAddColumn",
-        "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone"].map(fn).join("\n")
+        "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone", "layoutMigration"].map(fn).join("\n")
      + "\nglobalThis.L = { CARD_MIN, cardMin, LAYOUT_COL_W, LAYOUT_GAP, LAYOUT_PAD, layoutColWidth, layoutDefault, layoutReconcile, layoutMove,"
-     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage, layoutLeave };");
+     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage, layoutLeave, layoutMigration, layoutKey };");
 const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const ids = rec => rec.cols.map(c => c.id);
@@ -346,6 +346,39 @@ const closed = L.layoutReconcile(L.layoutOpen(L.layoutOpen(back, ada, false), bo
 assert.deepEqual(ids(closed), [0, 1]);
 """)
 
+    def test_the_browsers_record_of_before_migrates_into_its_teams_and_the_all_teams_view(self) -> None:
+        # The browser's single record of before (`dasteam-layout`) was saved for the teams whose terminal
+        # cards it holds open: one window's record held every team it had shown. Each such team gets it
+        # with only its own terminal cards; the all-teams view gets it whole; a record holding no open
+        # terminal card names no team and goes to the all-teams view only.
+        self.node(r"""
+const ada = "term:simp/ada", bob = "term:simp/bob", eve = "term:perf/eve", old = "term:gone/x";
+const open = (rec, id, shown) => L.layoutReconcile(L.layoutOpen(rec, id, true), shown, flat);
+// As a window on simp saved it before (perf's terminal not shown: out of its column, its place
+// kept); simp's in a column of their own, with PRs; a closed card of another team has a place.
+let rec = open(open(open(L.layoutDefault(BASE, 1600), eve, [...BASE, eve]), ada, [...BASE, ada]), bob, [...BASE, ada, bob]);
+rec = L.layoutAddColumn(rec);
+rec = L.layoutMove(L.layoutMove(L.layoutMove(rec, ada, 2, 0), bob, 2, 1), "prs", 2, 2);
+rec = L.layoutLeave(rec, eve);  // the page of before took a terminal card of a team not shown out
+rec.places[old] = { col: 0, at: 0, h: null };
+const before = JSON.parse(JSON.stringify(rec));
+const out = Object.fromEntries(L.layoutMigration(rec));
+assert.deepEqual(Object.keys(out), ["dasteam-layout:all", "dasteam-layout:team:perf", "dasteam-layout:team:simp"]);
+assert.deepEqual(out["dasteam-layout:all"], before);
+assert.deepEqual([cols(out["dasteam-layout:team:simp"]), out["dasteam-layout:team:simp"].open, Object.keys(out["dasteam-layout:team:simp"].places)],
+                 [[["team", "queue"], ["messages", "tasks", "alerts"], [ada, bob, "prs"]], [ada, bob], []]);
+assert.deepEqual([cols(out["dasteam-layout:team:perf"]), out["dasteam-layout:team:perf"].open, out["dasteam-layout:team:perf"].places[eve]],
+                 [[["team", "queue"], ["messages", "tasks", "alerts"], ["prs"]], [eve], { col: 0, at: 1, h: null }]);
+// As the page of 267 saved it (every team's open terminal cards in their columns): each team's in its own.
+const held = L.layoutReconcile(L.layoutOpen(rec, eve, true), [...BASE, ada, bob], flat);
+const both = Object.fromEntries(L.layoutMigration(L.layoutMove(L.layoutReconcile(held, [...BASE, eve], flat), eve, 1, 0, [...BASE, eve])));
+assert.deepEqual([cols(both["dasteam-layout:team:perf"])[1], cols(both["dasteam-layout:team:simp"])[2]], [[eve, "messages", "tasks", "alerts"], [ada, bob, "prs"]]);
+assert.deepEqual(rec, before, "the record itself is unchanged");
+// Holding no open terminal card: the all-teams view only.
+assert.deepEqual(L.layoutMigration(L.layoutDefault(BASE, 1600)).map(x => x[0]), ["dasteam-layout:all"]);
+assert.equal(L.layoutKey(null), "dasteam-layout:all");
+""")
+
     def test_saved_record_and_reset(self) -> None:
         self.node(r"""
 // A record saved and read back is the same; an older one (arrangements by column count) or none
@@ -434,11 +467,11 @@ assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, 
 const innerWidth = 1600;
 document.documentElement.clientWidth = 1585;
 const snap = {}, fileView = { open: false }, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
-const localStorage = { setItem() {} }, narrowLayout = () => false, layoutHeight = () => 0;
-eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutState"]
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, narrowLayout = () => false, layoutHeight = () => 0, ui = { topic: null };
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "layoutState"]
        .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutReset", "layoutShown", "layoutRec",
-        "layoutStore", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
+        "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutLoad", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
        .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
      + "\n" + pick(/^function layoutChange\(.*$/m) + "\n" + pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m));
 // What applyLayout set, with the gaps between the columns and main's padding on both sides, as the
@@ -464,9 +497,11 @@ assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);
         for gone in ("layoutPlan", "layoutArrange", "layoutZone", "rosterSpan", "rosterMove", "dasteam-layout-count",
                      "dasteam-roster-cols", "LIST_MAX", 'class: "more', "managedEntry(c, r, fold, kids)", "fileresize", "--side-w"):
             self.assertNotIn(gone, page)
-        # The header has "+ Column"; the card model saves one record per browser.
+        # The header has "+ Column"; the card model saves one record per view (team, or all teams), in
+        # one place; the browser's single record of before is only read, to migrate it.
         self.assertIn('id="addcol"', page[page.index("<header>"):page.index("</header>")])
-        self.assertEqual(page.count('localStorage.setItem("dasteam-layout"'), 1)
+        self.assertEqual(page.count("localStorage.setItem(layoutState.key"), 1)
+        self.assertNotIn('localStorage.setItem("dasteam-layout"', page)
 
 
 if __name__ == "__main__":

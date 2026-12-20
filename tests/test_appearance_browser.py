@@ -30,6 +30,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_asleep_member_remove_confirmation(self) -> None:
         subprocess.run(["node", "-e", MEMBER_REMOVE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_two_windows_on_two_teams_keep_their_arrangements(self) -> None:
+        subprocess.run(["node", "-e", TEAMS_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_two_tabs_settle(self) -> None:
         subprocess.run(["node", "-e", SETTLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
@@ -790,19 +793,19 @@ STATE_BROWSER = STATE_SERVER + r"""
     await b.selectOption("#teamselect", "alpha");
     await a.reload(); await loaded(a);
     check(JSON.stringify(await team(a)) === JSON.stringify(["beta", "beta"]), "a reload of A keeps A's team, not the one B selected");
-    // A moves a card; B, which loaded the record before, then changes it (opens Ares): A's move stays.
+    // B on A's team: the team's one arrangement, each tab following the other's changes. A moves a
+    // card; B, which loaded the record before, then changes it (sizes Bob's card): A's move stays.
+    await b.selectOption("#teamselect", "beta");
     await a.evaluate(() => layoutChange(r => layoutMove(r, "alerts", 0, 0, layoutShown(r))));
     await b.waitForFunction(() => layoutRec().cols[0].cards[0].id === "alerts");
-    await b.locator(".tmember").filter({ hasText: "Ares" }).click();
-    await b.waitForFunction(() => layoutRec().open.includes(termId("alpha", "ares")));
+    await b.evaluate(() => layoutChange(r => layoutSizeCard(r, termId("beta", "bob"), 420)));
     await a.reload(); await loaded(a);
     const after = await shown(a);
-    check(after[0][0] === "alerts" && JSON.stringify(after[2]) === JSON.stringify(arranged[2]), `B's change keeps A's move (${JSON.stringify(after)})`);
-    // B closes Ares's terminal: A, which follows the record, has it closed too.
-    await a.selectOption("#teamselect", "alpha");
-    await a.waitForFunction(() => term.cards.get(termId("alpha", "ares")).open);
-    await b.locator(".tcard .x").first().click();
-    await a.waitForFunction(() => !term.cards.get(termId("alpha", "ares")).open);
+    check(after[0][0] === "alerts" && JSON.stringify(after[2]) === JSON.stringify(arranged[2])
+          && await a.evaluate(() => term.cards.get(termId("beta", "bob")).box.style.height) === "420px", `B's change keeps A's move (${JSON.stringify(after)})`);
+    // B closes Cyd's terminal: A, which follows the team's record, has it closed too.
+    await b.evaluate(() => termClose(term.cards.get(termId("beta", "cyd"))));
+    await a.waitForFunction(() => !term.cards.get(termId("beta", "cyd")).open);
     check(true, "a terminal closed in B is closed in A");
     console.log(`Arrangement and team across reloads and tabs Chromium checks: ${checks}/10`);
   } finally {
@@ -862,6 +865,81 @@ const quiet = async (tabs, message) => {  // no write of the record in any tab f
     await quiet([a, b, c, d], "a move in A beside a narrow tab and one without a snapshot");
     check(await d.evaluate(() => layoutRec().cols[0].cards[0].id) === "alerts", "the narrow tab has A's move");
     console.log(`Two tabs settle Chromium checks: ${checks}/8`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): "Same address but two chrome windows, pointing to different teams." Each team has
+# its own arrangement (docs/dashboard.md, "Saved state"): two windows on two teams arranged at once
+# (their changes milliseconds apart) keep each its own, the cards other than terminals included,
+# across reloads of either or both; the browser's single record of before migrates into its teams.
+TEAMS_BROWSER = STATE_SERVER + r"""
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    const a = await context.newPage(), b = await context.newPage();
+    for (const p of [a, b]) { p.on("pageerror", error => console.error("Page error:", error)); await p.goto(url); await loaded(p); }
+    await a.selectOption("#teamselect", "alpha");
+    await b.selectOption("#teamselect", "beta");
+    // Each window its team's terminals in a column of their own, with one other card under them.
+    const arrange = (page, team, names, card) => page.evaluate(([team, names, card]) => {
+      for (const n of names) termShow(term.cards.get(termId(team, n)));
+      layoutChange(layoutAddColumn);
+      const col = layoutRec().cols.at(-1).id;
+      names.forEach((n, i) => layoutChange(r => layoutMove(r, termId(team, n), col, i, layoutShown(r))));
+      layoutChange(r => layoutMove(r, card, col, names.length, layoutShown(r)));
+    }, [team, names, card]);
+    await Promise.all([arrange(a, "alpha", ["ares"], "prs"), arrange(b, "beta", ["bob", "cyd"], "tasks")]);
+    await a.waitForTimeout(300);
+    const alpha = [["team", "queue"], ["messages", "tasks", "alerts"], ["term:alpha/ares", "prs"]];
+    const beta = [["team", "queue", "prs"], ["messages", "alerts"], ["term:beta/bob", "term:beta/cyd", "tasks"]];
+    const both = async message => {
+      const [sa, sb] = [await shown(a), await shown(b)], [ta, tb] = [await team(a), await team(b)];
+      check(JSON.stringify([ta[0], sa]) === JSON.stringify(["alpha", alpha]) && JSON.stringify([tb[0], sb]) === JSON.stringify(["beta", beta]),
+            `${message}: ${JSON.stringify({ a: [ta[0], sa], b: [tb[0], sb] })}`);
+    };
+    await both("arranged at once: each window its team's arrangement, B's Tasks not in A");
+    for (const [message, pages] of [["reload A", [a]], ["reload B", [b]], ["reload both", [a, b]]]) {
+      for (const p of pages) { await p.reload(); await loaded(p); }
+      await both(message);
+    }
+    // A third window on alpha shares alpha's arrangement and follows its changes.
+    const c = await context.newPage();
+    await c.goto(url); await loaded(c);
+    await c.selectOption("#teamselect", "alpha");
+    check(JSON.stringify(await shown(c)) === JSON.stringify(alpha), "a window on the same team: the same arrangement");
+    await c.evaluate(() => layoutChange(r => layoutMove(r, "queue", layoutRec().cols[1].id, 0, layoutShown(r))));
+    await a.waitForFunction(() => layoutRec().cols[1].cards[0].id === "queue");
+    check(JSON.stringify(await shown(b)) === JSON.stringify(beta), "beta's window is not moved by alpha's");
+    await c.close();
+
+    // The browser's single record of before: as the page of before saved it in a window on alpha
+    // (beta's open terminal out of its column, its place kept), and the browser's last team alpha.
+    await a.evaluate(() => {
+      localStorage.clear();
+      localStorage.setItem("dasteam-topic", "alpha");
+      localStorage.setItem("dasteam-layout", JSON.stringify({ v: 2, next: 3, open: ["term:alpha/ares", "term:beta/bob"],
+        places: { "term:beta/bob": { col: 0, at: 1, h: null } },
+        cols: [{ id: 0, w: 600, cards: [{ id: "team", h: null }, { id: "queue", h: null }] },
+               { id: 1, w: 600, cards: ["messages", "tasks", "alerts"].map(id => ({ id, h: null })) },
+               { id: 2, w: 700, cards: [{ id: "term:alpha/ares", h: 500 }, { id: "prs", h: null }] }] }));
+    });
+    const fresh = await context.newPage();
+    await fresh.goto(url); await loaded(fresh);
+    check(JSON.stringify([await team(fresh), await shown(fresh)]) === JSON.stringify([["alpha", "alpha"], alpha])
+          && await fresh.evaluate(() => term.cards.get(termId("alpha", "ares")).box.style.height) === "500px", "migrated: alpha's arrangement");
+    await fresh.selectOption("#teamselect", "beta");
+    check(JSON.stringify(await shown(fresh)) === JSON.stringify([["team", "term:beta/bob", "queue"], ["messages", "tasks", "alerts"], ["prs"]]),
+          `migrated: beta's open terminal at its last place (${JSON.stringify(await shown(fresh))})`);
+    check(await fresh.evaluate(() => localStorage.getItem("dasteam-layout") === null && localStorage.getItem("dasteam-layout:all") !== null),
+          "the record of before is gone; the all-teams view has it");
+    console.log(`Two windows on two teams Chromium checks: ${checks}/9`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

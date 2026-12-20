@@ -109,17 +109,19 @@ Several terminal cards can be open at once, in any columns. The file viewer that
 
 ### Saved state
 
-The whole arrangement is one record per browser (`localStorage`, `dasteam-layout`):
+The arrangement is one record per team, and one for the all-teams view (`localStorage`, `dasteam-layout:team:<team>` and `dasteam-layout:all`); a window shows the record of the team it shows, and the window keeps only which team that is ([The web page](#the-web-page)). A record holds:
 
 - the columns in order, each with its width and its cards in order; a card that was sized has its height; an empty column added with **+ Column** is marked kept;
 - the last place (column, position, height) of each card that is not shown;
 - the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
 
-The record is the browser's, shared by its tabs: a change in one tab is the others' at once (the `storage` event), so a tab never saves the record it loaded over a newer one, and a terminal card closed in one tab closes in the others. The file card is the tab's own: its place is in the record, but only the tab that shows it takes it out (when it closes, or opens anew next to its opener); the other tabs leave it in place, off their pages. So tabs that show different cards (a file card open in one, a narrow tab beside a wide one, a tab whose snapshot has not arrived) agree on the record and settle: after a change, no tab writes it again. The selected team is the tab's, as said above.
+Each team's arrangement is its own: a card moved, sized, opened or closed in a window on one team changes only that team's record, so a window on another team is not moved (its Queue, Tasks or Messages included). The windows on one team share its record: a change in one is the others' at once (the `storage` event), and a change is applied to the record as saved then, not to the one the window read before, so a change another window saved stays; two changes on one team made within milliseconds of each other in two windows can still leave only one. A terminal card closed in one window on a team closes in the others on it. The file card is the window's own: its place is in the record, but only the window that shows it takes it out (when it closes, or opens anew next to its opener); the others leave it in place, off their pages. So windows that show different cards (a file card open in one, a narrow window beside a wide one, a window whose snapshot has not arrived) agree on the record and settle: after a change, no window writes it again.
+
+**From one record per browser.** Before, the browser had one record (`dasteam-layout`). The first page with records per team turns it into those, once, and then removes it: it was saved for the teams whose terminal cards it holds open, since a window's record held the open cards of every team it had shown; each of those teams gets it with only its own terminal cards, and the all-teams view gets it whole. A record that holds no open terminal card names no team: only the all-teams view gets it. A view that already has a record keeps it.
 
 A record of another form is not used: the browser starts from the default.
 
-- **Default.** For a new browser: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
+- **Default.** For a team (or the all-teams view) with no record yet: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
 - **Reset layout**, in the page's header immediately before **+ Column**, restores the default arrangement; the open terminal cards stay open, placed as when they open.
 
 ### Phone

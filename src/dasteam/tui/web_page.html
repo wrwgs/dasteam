@@ -1310,6 +1310,21 @@ function layoutForget(rec, ids) {
 function layoutReset(rec, shown, width, height) {
   return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
 }
+// The record of a view: one per team (`dasteam-layout:team:<team>`) and one for the all-teams view
+// (`dasteam-layout:all`); a window shows its team's (docs/dashboard.md, "Saved state").
+const layoutKey = topic => topic ? `dasteam-layout:team:${topic}` : "dasteam-layout:all";
+// The team of a terminal card's id, else null.
+const termTeam = id => String(id).startsWith("term:") ? id.slice(5, id.indexOf("/")) : null;
+// The records the browser's single record of before (`dasteam-layout`) becomes, once: [key, record]
+// pairs. It was saved for the teams whose terminal cards it holds open (each window's record held the
+// open cards of every team it had shown); each of those teams gets it with only its own terminal
+// cards, and the all-teams view gets it whole. A record holding no team's open terminal card names
+// none: only the all-teams view gets it.
+function layoutMigration(rec) {
+  const teams = [...new Set(rec.open.map(termTeam))].sort();
+  const others = t => layoutIds(rec).filter(id => termTeam(id) !== null && termTeam(id) !== t);
+  return [[layoutKey(null), rec], ...teams.map(t => [layoutKey(t), layoutForget(rec, others(t))])];
+}
 // A saved record, or null when there is none or it is not of this form (an older one: the default).
 // Cards it does not know, repeated ones and malformed entries are left out, and with them a column
 // they leave empty (layoutTidy).
@@ -3378,7 +3393,7 @@ function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, 
 function setFileOpen(on) {
   // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
   // opener (layoutUpdate). A link followed in the open card leaves it where it is.
-  if (on !== fileView.open) layoutStore(layoutLeave(layoutRec(), "file"));
+  if (on !== fileView.open) layoutApply(r => layoutLeave(r, "file"));
   fileView.open = on;
   layoutUpdate();  // the card is placed or leaves
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
@@ -3389,8 +3404,25 @@ function setFileOpen(on) {
 // whose column or position changed move, so an open terminal keeps its connection and scrollback.
 // A phone (the narrow layout) has one column, whose cards its stylesheet shows in the flow or as
 // popups; it neither changes nor uses the record's places.
-const layoutState = { rec: null, saved: null, drag: null };
-try { const text = localStorage.getItem("dasteam-layout"); layoutState.rec = layoutLoad(text); layoutState.saved = text; } catch (e) {}
+const layoutState = { key: null, rec: null, saved: null, drag: null };
+function layoutRead(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+// The browser's single record of before (`dasteam-layout`) into the views' records (layoutMigration),
+// once: a view that has its own record keeps it; the old record goes when every one was written.
+function layoutMigrate() {
+  const text = layoutRead("dasteam-layout"), rec = text === null ? null : layoutLoad(text);
+  try {
+    if (rec) for (const [key, r] of layoutMigration(rec)) if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(r));
+    if (text !== null) localStorage.removeItem("dasteam-layout");
+  } catch (e) {}
+}
+layoutMigrate();
+// The record of the view shown (`ui.topic`), read when the view changes, and, before a change is
+// applied, again when another window changed it (layoutApply).
+function layoutView() {
+  const key = layoutKey(ui.topic), text = layoutRead(key);
+  if (key === layoutState.key && text === layoutState.saved) return;
+  Object.assign(layoutState, { key, rec: layoutLoad(text), saved: text });
+}
 // The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
 // managed teams shown, and the file card while it is open.
 function layoutShown(rec) {
@@ -3398,8 +3430,9 @@ function layoutShown(rec) {
   return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
           ...(fileView.open ? ["file"] : [])];
 }
-// The record, the default one for a browser that has none.
+// The record of the view shown, the default one for a view that has none.
 function layoutRec() {
+  if (layoutState.key !== layoutKey(ui.topic)) layoutView();
   return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), document.documentElement.clientWidth);
 }
 function layoutStore(rec) {
@@ -3407,17 +3440,23 @@ function layoutStore(rec) {
   const text = JSON.stringify(rec);
   if (text === layoutState.saved) return;
   layoutState.saved = text;
-  try { localStorage.setItem("dasteam-layout", text); } catch (e) {}
+  try { localStorage.setItem(layoutState.key, text); } catch (e) {}
 }
-// The record is the browser's: another tab's change is this tab's too, so a tab never saves over a
-// newer arrangement with the one it loaded. Its open terminal cards follow (termSync).
+// A change (a function of the record) applied to the view's record as saved now, not to the one this
+// window read before: a newer change another window saved stays.
+function layoutApply(f) {
+  layoutView();
+  layoutStore(f(layoutRec()));
+}
+// The windows on one view share its record: another window's change is this one's too (as saved
+// now: an event may carry a value since replaced). Its open terminal cards follow (termSync).
 window.addEventListener("storage", e => {
-  if (e.key !== "dasteam-layout" || e.newValue === layoutState.saved) return;
-  layoutState.rec = layoutLoad(e.newValue); layoutState.saved = e.newValue;
+  if (e.key !== layoutState.key || layoutRead(layoutState.key) === layoutState.saved) return;
+  layoutView();
   if (snap) render();
 });
-// A user's change: the record it gives, saved and applied.
-function layoutChange(f) { layoutStore(f(layoutRec())); layoutUpdate(); }
+// A user's change: applied (layoutApply) and placed.
+function layoutChange(f) { layoutApply(f); layoutUpdate(); }
 // A column's height on the page, for a card placed at the end of the shortest column.
 function layoutHeight(id) {
   const w = [...document.querySelector("main").children].find(w => w._col === id);
@@ -3425,9 +3464,9 @@ function layoutHeight(id) {
 }
 function layoutUpdate() {
   if (!snap) return;
-  const rec = layoutRec(), shown = layoutShown(rec);
   // The file card opens next to the terminal card it was opened from (fileGo).
-  layoutStore(layoutReconcile(rec, shown, layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
+  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
+  const shown = layoutShown(layoutState.rec);
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
     : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
 }
@@ -4089,7 +4128,7 @@ function shellGone(c) {
   c.box.remove();
   term.cards.delete(c.id);
   term.closedShells.add(c.id);
-  layoutStore(layoutForget(layoutRec(), [c.id]));
+  layoutApply(r => layoutForget(r, [c.id]));
   render();
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
@@ -4097,7 +4136,7 @@ function shellGone(c) {
 function termShow(c) {
   if (!c.open) {
     termAttach(c);
-    layoutStore(layoutOpen(layoutRec(), c.id, true));
+    layoutApply(r => layoutOpen(r, c.id, true));
     render();
   }
   c.box.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -4106,7 +4145,7 @@ function termShow(c) {
 // The card's x: it detaches and leaves; the member's session keeps running, other viewers stay.
 function termClose(c) {
   termDetach(c);
-  layoutStore(layoutOpen(layoutRec(), c.id, false));
+  layoutApply(r => layoutOpen(r, c.id, false));
   render();
 }
 // Attach the card's terminal (once it is placed: after the first await) and give it the keys.
@@ -4399,7 +4438,7 @@ function termSync(s) {
       seen.add(id);
       if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh));
       term.cards.get(id).fields.team.textContent = ui.topic ? "" : t.topic;
-      if (!layoutRec().open.includes(id)) layoutStore(layoutOpen(layoutRec(), id, true));
+      if (!layoutRec().open.includes(id)) layoutApply(r => layoutOpen(r, id, true));
     }
     const known = id => t.online || !id.slice(prefix.length).startsWith("_");
     // the team's saved cards: its prefix and a member's or shell's key, which has no "/"
@@ -4407,7 +4446,7 @@ function termSync(s) {
     for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
   for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
-  if (gone.length) layoutStore(layoutForget(layoutRec(), gone));
+  if (gone.length) layoutApply(r => layoutForget(r, gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) {
     if (!c.open && open.has(c.id)) termAttach(c);

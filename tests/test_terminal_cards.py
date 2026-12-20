@@ -65,12 +65,12 @@ let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
-eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState",
+eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
-        "layoutRec", "layoutStore", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
+        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
@@ -223,11 +223,14 @@ assert.deepEqual([t.open, T.layoutRec().open], [true, ["term:u/ada", "term:t/ada
 const kept = [0, 1].map(i => teamNodes()[i].children[1].children[0]);
 show(two);
 assert.deepEqual([0, 1].map(i => teamNodes()[i].children[1].children[0]), kept);
-// A team selected: its own cards only, as today; the other team's detach and go, its own stay
-// open, without its team in the header; Add member and the host are the team's.
+// A team selected: its own cards only; the other team's detach and go. The team's view has its own
+// arrangement: Ada of t, opened in the all-teams view, is not open in t's (docs/dashboard.md, "Saved
+// state"); opened there, she is. Her card has no team in its header; Add member and the host are the team's.
 ui.topic = "t";
 show(two);
-assert.deepEqual([[...T.term.cards.keys()], T.term.cards.get("term:t/ada") === t, t.open, u.open], [["term:t/ada"], true, true, false]);
+assert.deepEqual([[...T.term.cards.keys()], T.term.cards.get("term:t/ada") === t, t.open, u.open, T.layoutRec().open], [["term:t/ada"], true, false, false, []]);
+entry(teamNodes()[0].children[1].children[0]).on.click();
+assert.deepEqual([t.open, T.layoutRec().open], [true, ["term:t/ada"]]);
 assert.deepEqual([teamNodes().length, teamOf(0)], [1, ["t", ["T:Ada", "Plain"]]]);
 assert.deepEqual([texts_(header(t)).slice(0, 2), ids.termaddbtn.hidden, texts.termhost], [["Ada", "running"], false, "on h"]);
 // Back to all teams: t's card stays, u's comes back and opens again (this browser kept it open).
@@ -235,10 +238,10 @@ ui.topic = null;
 show(two);
 const u2 = T.term.cards.get("term:u/ada");
 assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [true, ""]]);
-// The other team selected: t's card detaches, u's stays.
+// The other team selected: t's card detaches, u's stays, closed in u's view, which has none open.
 ui.topic = "u";
 show(two);
-assert.deepEqual([[...T.term.cards.keys()], t.open, T.term.cards.get("term:u/ada") === u2, u2.open, texts.termhost], [["term:u/ada"], false, true, true, "on g"]);
+assert.deepEqual([[...T.term.cards.keys()], t.open, T.term.cards.get("term:u/ada") === u2, u2.open, texts.termhost], [["term:u/ada"], false, true, false, "on g"]);
 // A member removed from one team takes only its own card and saved state with it.
 ui.topic = null;
 show({ ...two, managed: [two.managed[0], { ...two.managed[1], members: [] }] });
