@@ -936,7 +936,7 @@ PACK_MARK = "#pack@"
 
 
 def pack_id(build: str, host: str) -> str:
-    """The row that packs build `build`'s outputs on `host` (docs/queue.md, "Archive transfer")."""
+    """The row that packs build `build`'s outputs on `host` (docs/scheduling.md, "Archive transfer")."""
     return f"{build}{PACK_MARK}{host}"
 
 
@@ -1026,7 +1026,7 @@ def source_identity(manifest: dict[str, Any]) -> str | None:
 
 
 def checkout_key(job: dict[str, Any]) -> str:
-    """The checkout job `job` runs in on a build server (docs/queue.md, "Build outputs per host"):
+    """The checkout job `job` runs in on a build server (docs/scheduling.md, "Build outputs per machine"):
     one of its source identity, shared by every job of that identity there, unless the job's
     writers return results, which change its tree: then its own (its id)."""
     ident = source_identity(job["manifest"])
@@ -2444,7 +2444,7 @@ def plan(
             default=0.0,
         )
 
-    # Placement (docs/queue.md, "Placement"): each tick, in stage 3's order, every ready shard that
+    # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order, every ready shard that
     # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
     # and may start this tick only there, by the admission rules. On host h it would start at
     #   start = max(drain(h), ready(h), memory(h)),

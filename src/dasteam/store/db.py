@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS shards (
 );
 
 -- Where a job's build outputs are: one row per (job, build shard, host) that has them, builds
--- them or was asked to (docs/queue.md, "Build outputs per host"). `host`: a worker's name (`__local__`
+-- them or was asked to (docs/scheduling.md, "Build outputs per machine"). `host`: a worker's name (`__local__`
 -- or the dispatcher's host name in a row from before every shard ran on a worker); `run`: the shard
 -- row that builds them there, the build itself or its instance `<build>@<host>`; `state`: pending
 -- (asked for, not started), running, done, failed; `tree`: where it ran (`host`, the worker's

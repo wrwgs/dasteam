@@ -15,6 +15,8 @@ The queue admits and places work by predicted memory, CPU and time. This page co
 - [Tagged workload identity](#tagged-workload-identity)
 - [Evaluating by replay](#evaluating-by-replay)
 - [The model's status](#the-models-status)
+- [Versioned memory measurements](#versioned-memory-measurements)
+- [Workload metadata](#workload-metadata)
 - [Settings](#settings)
 
 ## Command keys
@@ -63,9 +65,9 @@ A new shard is admitted when the running shards' committed memory plus its own f
 - A command with 3 or more runs that measured their mean memory is expected to hold that mean: its growth term is `max(0, mean - mem)`, its tail the distance from the mean to the bound. A command at its peak only briefly reserves little; a steady one nearly its peak.
 - Otherwise the running shards' uncommitted growth is `min(sum(bound - mem), mem_pending_factor * sum(max(0, typical - mem)) + sqrt(sum(max(0, bound - max(mem, typical))^2)))`.
 
-Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty host admits any need once its room is at least 1 GiB.
+Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty machine admits any need once its room is at least 1 GiB.
 
-With `private_memory_admission`, a qualifying shard's bound is the spread reservation of that level's private typical, and the mapped files of its checkout are one charge beside `committed_mem_gib`: linear, not scaled by `mem_pending_factor`, and outside the tail quadrature ([queue.md](queue.md#versioned-memory-measurements)).
+With `private_memory_admission`, a qualifying shard's bound is the spread reservation of that level's private typical, and the mapped files of its checkout are one charge beside `committed_mem_gib`: linear, not scaled by `mem_pending_factor`, and outside the tail quadrature ([queue.md](#versioned-memory-measurements)).
 
 ## Start estimates
 
@@ -80,13 +82,13 @@ A predictor answers what a set of shards will need on a machine over the next mi
 
 The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
 
-The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, host) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
+The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, machine) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
 
 `queue predictor` shows the predictor in force and its answer for the running shards.
 
 ## The trainer
 
-The trainer (package `dasteam.train`, the extra `dasteam[train]`, the only code importing PyTorch) runs once per queue, as the `trainer` service on the hosts in `train_hosts`, at the low class's nice with `train_threads` threads.
+The trainer (package `dasteam.train`, the extra `dasteam[train]`, the only code importing PyTorch) runs once per queue, as the `trainer` service on the machines in `train_hosts`, at the low class's nice with `train_threads` threads.
 
 - **`queue train-serve`** takes clipped Adam steps on the quantile loss of each run's time series, from the run-data file: each step the runs finished since the last look plus `train_replay` (4) older runs drawn by their fading weights, so rare commands keep being learned. It replaces the weights file whole (its one writer).
 - **`queue train-init`** trains afresh on the event and series logs, read-only and in memory, for `--epochs` passes; it is refused while `train-serve` runs.
@@ -102,9 +104,8 @@ The model's high estimates of peak, CPU and remaining time are calibrated by spl
 ## Tagged workload identity
 
 The queue records the admitted workload key alongside the legacy command and family
-keys in each tagged attempt's history row. Database migration 34 adds a nullable
-column. Earlier rows keep their legacy history and contribute to family and global
-fallback. The queue starts collecting tagged rows even with the feature off.
+keys in each tagged attempt's history row. A row without one keeps the command key only
+and contributes to family and global fallback. The queue starts collecting tagged rows even with the feature off.
 
 Set `workload_identity = true` under a queue to opt in. To begin with a single
 profile, list its exact name in `workload_identity_profiles`. An empty list
@@ -140,7 +141,7 @@ namespace and native state directory. For example, from the approved
 checkout:
 
 ```sh
-PYTHONPATH=src python3 - /path/to/state default 2026-12-31T22:00:00Z <<'PYTHON'
+PYTHONPATH=src python3 - /path/to/state default <deadline, as YYYY-MM-DDTHH:MM:SSZ> <<'PYTHON'
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -164,7 +165,7 @@ permit, or missing permit closes collection. This prototype requires
 or extends a permit. A remote worker may receive its start assignment
 later than the dispatcher records that decision.
 
-To stop early, run the following on the dispatcher host. Collection
+To stop early, run the following on the dispatcher machine. Collection
 stops for subsequent start decisions. The dispatcher still processes
 receipts for already-recorded starts, including after restart when the
 start is in its event replay window. Older retained starts can be combined
@@ -199,9 +200,9 @@ each eligible start. The entry records the exact neighbour token lists used in
 the workload roll, including any context retained with a cached prediction.
 Both online training records and the offline rebuild use that snapshot at
 every slot, matching the roll's fixed neighbour context. Later starts remain in
-the event log. Earlier workload-v2 draft starts that lack the snapshot
-are skipped and counted during offline training. This revision uses a separate `workload-v2-roll`
-directory and weights flag for fresh training and calibration. To train the workload model, use `queue train-init --workload-model`
+the event log. Starts that lack the snapshot are skipped and counted during offline training.
+The workload model keeps its own `workload-v2-roll` directory and weights flag for training and
+calibration. To train the workload model, use `queue train-init --workload-model`
 after recording representative runs. The trainer requires a matching versioned
 start for each training series. It writes weights under `<state>/workload-v2-roll/`.
 Both `train-init` and `train-serve` select the original model by default.
@@ -214,10 +215,9 @@ event with the attempt and reason. Separate shadow
 scores under `<logs>/workload-v2-roll/` calibrate the new weights when
 `predictor_shadow` is enabled. A tagged shard uses its workload-aware history
 estimate until valid workload-v2 weights and sufficient calibration are available.
-CPU and duration still use the legacy predictor. An old weights file belongs only
-in the legacy location. Workload-v1 draft weights and calibration used
-legacy-derived default inputs. Version 2 uses fresh checkpoints and its
-own training and calibration paths.
+CPU and duration use the legacy predictor. A legacy weights file belongs only in the
+legacy location; the workload model (version 2) has its own checkpoints, training and
+calibration paths.
 
 To roll back, set `workload_identity = false` and restart the dispatcher. New
 starts select the legacy model and memory keys, and collection stops. Running attempts retain the
@@ -235,6 +235,128 @@ Settings are chosen by replaying the queue's own history, split in time and neve
 ## The model's status
 
 `queue predictor` (`--window hour|day`, `--machines`, `--details`), the dashboard's Model card and `dasteam top` state in plain words whether the model is shadowing, active, not ready or off; when the current weights went live; per window and machine the typical error of model and default and how often their high estimate holds (target 90 %), with a verdict; the hourly trend; and the training window.
+
+## Versioned memory measurements
+
+Attempt receipts and run-data records carry `memory_v1`: the sampled private peak, raised
+when possible by the largest child's maximum RSS minus the largest sampled per-process mapped
+file size, and the largest sampled per-process mapped size. `source` identifies an adjusted
+RSS measurement, a conservative RSS fallback, or a sampled-only result. The maximum RSS and the
+maximum mapped sample may come from different processes, so their difference can understate the
+private peak; the recorded value is never below the sampled private peak. Missing mapped data is
+reported as null rather than zero; on platforms without that measurement the RSS fallback is
+kept conservative. Rebuilding old series marks their sampled private maximum `sampled_only`.
+Existing `peak_gib` and `anon_gib` retain their previous meaning. These fields do not change
+admission unless `private_memory_admission` is on. Worker status also reports per-tree mapped
+samples and the cgroup working set, so a replay can compare `file_mapped` with the charge.
+
+With `private_memory_admission = true` (default false), a qualifying shard reserves the spread
+of its private peaks and the queue charges mapped files once per checkout. The private typical
+and the mapped expectation come from the same level only: the command's own runs when those
+include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
+least three non-censored private peaks, otherwise the global level: the median of the last
+2,000 non-censored private peaks of all commands and the largest adjusted mapped figure among
+the runs read, made again with the global private fit (every 200 runs recorded). The bound
+is that typical under the same spread rule as the combined reservation: the command shrunk to its family, the family to the global
+private fit, at the same exceedance target. A private peak cannot exceed the overall peak,
+so the private reservation is the minimum of that spread and the combined reservation of
+the same start. A run's score compares its private peak with the
+private typical that level would have planned from earlier private peaks (the last twenty,
+the same median, 0.25 GiB floor and rounding), not with the stored combined `typ_gib`. A run
+with no such prior typical is not scored; the global level plans no scored typical, so a
+command on it is bounded by the global private fit of the runs scored at their own or their
+family's level. The order statistic applies only once the
+command's own window defines one. The levels are ordered, exact > family > global: a
+command takes the first that qualifies, whether or not it has a completed run of its own,
+and a censored run floors its bound: one with a split at the private size that run recorded,
+one without a split at the total size it reached (an upper bound on its private size). A level with no private
+spread fit, or no level with an adjusted mapped figure, keeps today's combined reservation
+and adds no tree charge. The charge key is the git checkout of `cwd`, or the
+job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
+with a charge key takes the private reservation and one tree charge on that key, either
+kind of key. No charge key keeps the combined reservation and adds no tree charge. On a
+worker, where a job runs in its own checkout, the job id prefixes the key. The checkout is the working tree the shard's `cwd` belongs to
+(`checkout.checkout_root`), not the job's workspace. A `.git` directory or a
+linked-worktree gitfile ends the walk. A verified submodule gitfile does not, so
+the submodule belongs to its owner. A gitfile that cannot be verified stays its
+own root.
+`rss_conservative` rows and rows with no `memory_v1` stay out of the private series.
+`sampled_only` private peaks enter the spread only once the history holds an adjusted
+mapped figure, and a level still needs its own adjusted figure to qualify.
+When the predictor is the model, cores and expected seconds stay the model's; its memory
+numbers, which were fitted to combined peaks, are replaced for a qualifying shard that
+has a charge key, and that reservation is capped by the model's combined bound. A shard
+with no charge key keeps the model's memory and adds no tree charge.
+
+Admission stays on the combined reservation while
+the flag is off. With the flag on, a qualifying shard with a charge key reserves the
+capped private bound and is charged once on that key. The machine commits the smaller of
+two upper bounds of that same memory. Today's is the quadrature of each shard's
+combined reservation, with no tree charge, because that reservation already contains
+the shard's mapped files. Stage 2 is the quadrature of the private reservations plus
+one charge per key. One helper computes both wherever the tree charge enters, so
+stage 2 never commits more than today.
+
+The charge for a key is its largest expected mapped size minus the largest size resident
+in one of its shards, and at least zero. The key is the git checkout, or the job workspace
+when `cwd` is outside one. That amount is linear and is not scaled by
+`mem_pending_factor`, and it does not enter the quadrature of the private tails. The
+commitment above takes it only on the stage-2 side. One
+maximum per checkout is an assumption: shards of one tree that map disjoint libraries (two
+packages of one workspace) can need more than that maximum. Two
+checkouts that share files are both charged. A job running in a checkout on a worker is charged
+on its own key, because it maps its own copy. The per-shard kill cap stays on the combined
+peak (`mem_peak_gib` over `anon_gib`).
+
+## Workload metadata
+
+A shard in a job manifest, a static queue node, or a generator's output may declare a stable logical workload
+alongside its history profile.
+
+```json
+{
+  "profile": "smoke/fixtures/development-compiled",
+  "workload": {
+    "version": 1,
+    "items": ["maps/insert", "maps/remove"],
+    "categories": {"suite": "maps"},
+    "quantities": {"case_count": 2}
+  }
+}
+```
+
+- Use integer version `1` and an ordered list of 1–128 logical item names. Repeated items
+  are allowed and affect identity. Sort the list in the generator if execution order
+  is immaterial. Use stable names that include semantic variants and survive checkout
+  moves and input-list reordering.
+- Profile, item and feature names and categorical values are printable strings of 1–256
+  UTF-8 bytes without leading or trailing whitespace. Keep secrets and transient paths
+  out of these strings because the queue logs them.
+- `categories` and `quantities` are optional objects with up to 32 entries each. Quantities
+  are finite nonnegative numbers. Recipe authors define the units and should use names
+  such as `case_count` and `archive_bytes`. An absent quantity has a different meaning
+  from zero. Input-file counts and bytes are measured separately from declared `inputs`.
+- `key_workload` is `workload:v1:` followed by the SHA-256 digest of compact UTF-8 JSON
+  `[profile, items]`. The normalized profile and the ordered item names determine the
+  digest. The queue records both history keys, the workload digest and its original
+  features with the attempt. Pair the event and series records by `job`, `shard` and
+  `attempt`. The queue retains its existing admission and training behavior.
+
+For a build, use producer-verified logical items such as `["lake", "LibA", "LibB"]`
+and include meaningful build flags. Keep checkout paths, output directories, attempt IDs and
+source revisions out of these items. Opaque wrappers can leave the workload untagged. Build
+`categories` may include `build_tree` (`fresh`, `reused` or `unknown`) and `artifact_cache`
+(`enabled`, `disabled` or `unknown`). Declare these only from conditions known at submit
+time, and omit them if the conditions may change before the attempt starts. The queue's
+`tree` placement (`home` or `host`) does not establish whether build artifacts can be reused.
+
+To analyze collected builds, select tagged build start events with a `workload_model`
+payload. That payload remains subject to the existing profile allowlist and collection
+permit. Join the terminal event and any series line by `job`, `shard` and `attempt`.
+The terminal records carry optional outcome details and `memory_v1` when measured.
+Failed and preempted attempts carry no build outcome and can contribute censored
+measurements. An unmatched start or missing peak remains unknown. The outcome fields
+are recorded only after execution and are excluded from predictor inputs.
 
 ## Settings
 

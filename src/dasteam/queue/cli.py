@@ -1036,7 +1036,7 @@ def build_parser() -> StrictQueueParser:
 
     # worker / workers
     pwk = sub.add_parser("worker", help="run headless remote queue worker (connects via DASTEAM_URL)")
-    pwk.add_argument("--name", help="worker name (default: hostname)")
+    pwk.add_argument("--name", help="worker name (default: [machine] name)")
     pwk.add_argument("--target-cpu", type=float, dest="target_cpu", help="override target CPU utilization fraction")
     pwk.add_argument("--cpu-limit", type=float, dest="cpu_limit", help="override cgroup CPU core ceiling")
     pwk.add_argument("--mem-limit", type=float, dest="mem_limit", help="override cgroup memory ceiling in GiB")

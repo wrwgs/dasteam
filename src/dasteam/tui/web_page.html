@@ -183,7 +183,7 @@ svg.spark { display: block; }
 button.theme, select.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
-/* The cards in the user's columns (docs/layout.md): `applyLayout` sets each column's width and each
+/* The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` sets each column's width and each
    card's height; a grip at a column's right edge sizes the column, one at a card's bottom edge the
    card, and a card's header moves it. The page scrolls when the columns or a column's cards do not
    fit the window; a card's body scrolls inside it, under its header. */
@@ -803,7 +803,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in the
-   file card, placed and sized like the other cards (docs/layout.md). */
+   file card, placed and sized like the other cards (docs/dashboard.md, "Layout"). */
 #sec-file { outline: none; }
 #sec-file > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
 #filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
@@ -965,7 +965,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div id="mailnote"></div>
 </aside>
 <div class="err" id="err"></div>
-<!-- The cards in the user's columns (docs/layout.md): `applyLayout` builds the columns and places
+<!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
@@ -1129,7 +1129,7 @@ function applySettings(cfg) {
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
 
-// The cards (docs/layout.md): the page is a row of the user's columns, each a stack of cards. The
+// The cards (docs/dashboard.md, "Layout"): the page is a row of the user's columns, each a stack of cards. The
 // arrangement is one record per browser (`dasteam-layout`): the columns in order, each with an id,
 // the width the user gave it (`w`, px) and its cards in order, each with the height the user gave
 // it (`h`, px, or null: its natural height), and `kept: true` on an empty column added with
@@ -3347,7 +3347,7 @@ function setFileOpen(on) {
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
 }
 
-// The cards on the page (docs/layout.md). `layoutUpdate` brings the browser's record to the cards
+// The cards on the page (docs/dashboard.md, "Layout"). `layoutUpdate` brings the browser's record to the cards
 // shown (layoutReconcile), saves it when it changed, and `applyLayout` places the cards: only those
 // whose column or position changed move, so an open terminal keeps its connection and scrollback.
 // A phone (the narrow layout) has one column, whose cards its stylesheet shows in the flow or as
@@ -3957,7 +3957,7 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault(); ev.stopPropagation();
   termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
 }, true);
-// A member's terminal card (docs/layout.md): its header has the member's name, its team in the
+// A member's terminal card (docs/dashboard.md, "Layout"): its header has the member's name, its team in the
 // all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
 // state too, and Start while it is asleep.

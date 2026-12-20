@@ -1,5 +1,5 @@
 """Placement through the dispatcher's real ticks with a fake remote worker that has host trees
-(docs/queue.md, "Placement"). Each ready shard is placed on its own, on the host of its earliest
+(docs/scheduling.md, "Placement"). Each ready shard is placed on its own, on the host of its earliest
 predicted finish (its start there by the work ahead of it over the host's cores, or later when the
 build outputs it needs are not there, plus its predicted duration there; a tie goes to the host
 with more free cores), and placed again each tick until it starts; nothing binds a job to a host.

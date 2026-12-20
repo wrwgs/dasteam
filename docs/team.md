@@ -13,7 +13,6 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 - [Sub-agents](#sub-agents)
 - [Levels and free slots](#levels-and-free-slots)
 - [Members down and takeover](#members-down-and-takeover)
-- [Scratch trees](#scratch-trees)
 - [Teams and the team channel](#teams-and-the-team-channel)
 - [Multi-CLI integration](#multi-cli-integration)
 
@@ -33,7 +32,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg limit`, `msg quiet`, `msg standby`, `msg takeover` | Manager (and architect) controls: WIP limit, low-traffic members, no work for free slots, hand a member's work on |
 | `msg leave`, `msg retire "outcome"` | Leave; retire ends the session (a sub-agent's is removed) |
 | `msg ask-owner "question" [--options A,B]` | A decision only the owner can make, shown on the dashboard until answered ([dashboard](dashboard.md#owner-questions)) |
-| `msg pr watch\|unwatch\|list`, `msg run watch\|unwatch\|list` | Mail on GitHub pull request changes and workflow run completion ([github](github.md)) |
+| `msg pr watch\|unwatch\|list`, `msg run watch\|unwatch\|list` | Mail on GitHub pull request changes and workflow run completion ([github](monitor.md#github-watches)) |
 | `msg export --out DIR` | Export a topic as Markdown |
 
 Global flags (`--as`, `--topic`, `--session`, `--home`, `--url`, `--json`) may stand before or after the command; `--as` and `--topic` resolve from the session binding when omitted. A wrong flag is a one-line error with exit status 64, never text in a message body.
@@ -118,14 +117,6 @@ Free slots follow sub-agents between declarations: a new sub-agent takes a slot 
 The Stop hook records each Claude Code and Codex session's transcript path. Each monitor pass reads the transcript's end and decides whether the session stopped on a failure it does not recover from: usage limit (with its reset time), login expired, model or rate limit, API unavailable, budget exceeded, context full. Only these labels and times leave the module, never transcript text. The member shows `[down: usage limit, resets 17:00 PST]`, and `member_down` goes to the managers (a manager's own, to the team's architect) with what the member holds (open tasks, jobs, scratch trees); when the reset has passed by 10 minutes and the session is still stopped, a new alert says so.
 
 `msg takeover <member> --to <successor>` (managers) reassigns the member's and its sub-agents' open tasks, renames its scratch trees not in use to the successor (repairing git worktrees inside), and mails the successor a handover note listing tasks, trees and active jobs.
-
-## Scratch trees
-
-With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there is a scratch tree owned by the agent it is named after: the name equals the owner's or starts with it followed by `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). A tree that a queued or running job's manifest names is in use.
-
-dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
-
-`dasteam scratch report` lists every tree with its sizes (what removing it alone frees, hardlink- and reflink-aware), its git state and a verdict (`in-use`, `unlanded-work`, `unknown`, `landed`, `build-output-only`); see [scratch.md](scratch.md).
 
 ## Teams and the team channel
 

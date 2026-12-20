@@ -76,7 +76,7 @@ from .worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
-# many ticks (docs/queue.md, "Why a host takes no work").
+# many ticks (docs/scheduling.md, "Why a machine takes no work").
 HOST_WAITS_EVERY_TICKS = 6
 
 
@@ -176,7 +176,7 @@ class Dispatcher:
         self.queue_name = queue_name
         self.qcfg: QueueConfig = config.queue_config(queue_name)
         if self.qcfg.archive_transfer and (missing := archive.zstd_missing()):
-            # Archives are tar.zst (docs/queue.md, "Archive transfer"): no start without zstd.
+            # Archives are tar.zst (docs/scheduling.md, "Archive transfer"): no start without zstd.
             raise RuntimeError(f"queue {queue_name}: archive_transfer is on, but {missing} "
                                f"(install {archive.ZSTD} or turn archive_transfer off)")
         self.logs_dir = config.logs_dir / queue_name
@@ -1207,8 +1207,8 @@ class Dispatcher:
         return got
 
     def _shared_builds(self, jobs: list[dict[str, Any]], online: dict[str, dict[str, Any]], now: float) -> set[tuple[str, str]]:
-        """A build runs once per build key per build server (docs/queue.md, "Build outputs per
-        host"), across the jobs of one source identity, which share their checkout there
+        """A build runs once per build key per build server (docs/scheduling.md, "Build outputs per
+        machine"), across the jobs of one source identity, which share their checkout there
         (`checkout_key`). For each such job, before the plan: a build has outputs on every online
         server that holds its key in a checkout the job may use (`build_keys` of its state; a row
         `via` `key`), and such a row of a server that holds it no longer, where the job holds no

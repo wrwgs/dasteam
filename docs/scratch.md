@@ -4,7 +4,7 @@
 `dasteam tree gc` run the same code for one more release and name it.
 
 `dasteam scratch report [--owner X] [--json] [--fresh [TREE,...]]` lists the scratch trees under
-`[scratch] root` ([team.md](team.md#scratch-trees)), one row per tree: owner, kind, sizes, age,
+`[scratch] root` ([team.md](#scratch-trees)), one row per tree: owner, kind, sizes, age,
 git state and a verdict. It removes, moves and renames nothing; git runs with
 `--no-optional-locks`.
 
@@ -12,8 +12,15 @@ The report reads a snapshot (`$DASTEAM_HOME/scratch-snapshot.json`). `--fresh` w
 first, `--fresh A,B` only those (the others keep their facts); without a snapshot the report asks
 for `--fresh`. One walk runs at a time per home: a second exits 75 (run again). The verdicts are
 decided at report time, with the owners' states and the in-use set as they are then; sizes and
-git state are as of the walk. A nightly walk is the next step (a scheduled queue job); today a
-walk runs on `--fresh` only.
+git state are as of the walk. A walk runs on `--fresh` only.
+
+## Scratch trees
+
+With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there is a scratch tree owned by the agent it is named after: the name equals the owner's or starts with it followed by `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). A tree that a queued or running job's manifest names is in use.
+
+dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
+
+`dasteam scratch report` lists every tree with its sizes (what removing it alone frees, hardlink- and reflink-aware), its git state and a verdict (`in-use`, `unlanded-work`, `unknown`, `landed`, `build-output-only`); see [scratch.md](scratch.md).
 
 ## Classes
 
@@ -206,7 +213,7 @@ bundle has passed its restore control.**
 `dasteam scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
 per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
 `cache_prune` callers, and there is **no cache apply command**: `dasteam scratch apply` accepts only the
-tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
+tier-1 and tier-2 plan kinds above. The existing pruner is described in [workers.md](workers.md#the-checkouts-directory).
 
 The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache
 directory, requires both to be on one device, and scans only that directory's direct entries. A

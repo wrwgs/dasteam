@@ -1,4 +1,4 @@
-"""The shared services of one machine (docs/queue.md, "Shared services and local servers"): a
+"""The shared services of one machine (docs/scheduling.md, "Shared services and local servers"): a
 compile server such as sccache is a process of the machine, shared by the shards that run there.
 The machine's worker starts and keeps the managed ones of its machine's config
 (`[queues.<q>.services.<name>]`), finds every one (`services = [...]` names those that run outside

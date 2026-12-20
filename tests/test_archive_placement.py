@@ -1,4 +1,4 @@
-"""Archive transfer in the plan (docs/queue.md, "Archive transfer"): a host that lacks a build's
+"""Archive transfer in the plan (docs/scheduling.md, "Archive transfer"): a host that lacks a build's
 outputs fetches them as an archive packed on the host that built them when that is done sooner
 than building them there; a pack is asked once per (job, build, source host), however many hosts
 fetch it; the pack's and the fetch's times are their rows' own estimates on their hosts (their

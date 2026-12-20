@@ -1,4 +1,4 @@
-"""Archive transfer end to end (docs/queue.md, "Archive transfer"): a dispatcher, the
+"""Archive transfer end to end (docs/scheduling.md, "Archive transfer"): a dispatcher, the
 coordinator's build server and a second one (`mac2`, whose machine names its ssh address), each
 with its own checkouts, no directory shared between them, and a Git workspace. The build B runs on
 mac2 in a checkout of the job's commit; a task W of the job runs only on the coordinator and needs

@@ -115,7 +115,7 @@ message = "the inspection needs its producer in the same job"
 
 `queue.toml` describes a project's jobs; the limits of a queue are set once in `config.toml`, in a
 `[queues.<name>]` table. The dispatcher reads it when `queue serve` starts, so restart it after a
-change (`dasteam restart dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and `msg` command reads it.
+change (`dasteam restart dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and `msg` command reads it. What each setting does: [scheduling.md](../../../docs/scheduling.md), [prediction.md](../../../docs/prediction.md#settings), [queue.md](../../../docs/queue.md#queue-settings); a build server's own settings: [workers.md](../../../docs/workers.md#config).
 
 ```toml
 [queues.default]
@@ -140,13 +140,13 @@ max_shard_mem_cap_gib = 24.0
 # job_cap = 8                  # unset: admission alone limits the running jobs
 # delivered_window_s = 300.0   # window the delivered standard shard-seconds are summed over (`dasteam top`, event log)
 # log_archive_gib = 2.0        # size bound of the compressed archive of rotated event/series logs (0: none)
-# predictor = "default"        # "model": the learned model's weights (`queue train-serve`) answer `queue predictor`;
-                               # the default applies without valid weights. The scheduler does not use it yet
+# predictor = "default"        # "model": the learned model's weights (`queue train-serve`) estimate what the
+                               # scheduler plans with; the default applies without valid weights
 # predictor_max_age_s = 86400  # weights written longer ago are stale (the default applies)
 # predictor_per_machine = false # true: the model takes a vector per machine; false: one shared (zero) vector
 # predictor_shadow = false     # true: the dispatcher logs the model's prediction beside the default's and the
                                # outcome of each shard (<logs>/queue-<name>-shadow.jsonl); deciding nothing
-# train_exclude = { moderato = "before 2026-12-13T01:03:22-08:00" }  # runs the trainer skips: by machine,
+# train_exclude = { builder2 = "all" }  # runs the trainer skips: by machine,
                                # "all" or "before <ISO-8601 time with UTC offset>"
 # train_half_life_h = 0        # hours in which a run's weight in `queue train-init` (and the online replay)
                                # halves, its age taken from the newest run in the logs (0, the default: no fading)

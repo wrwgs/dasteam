@@ -1,4 +1,4 @@
-"""One cluster in process for the tests (docs/machines.md): a store, its dispatcher and the build
+"""One cluster in process for the tests (docs/workers.md): a store, its dispatcher and the build
 servers on it (in-process `QueueWorker`s with checkouts), ticked together. A test names hosts by
 name and states their load through `metrics`; where a shard ran it reads from the events. The
 coordinator runs a build server of its own, named `coordinator`, as every machine that runs
@@ -38,7 +38,7 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
 def git_server_toml(git_root: Path, queue: str = "default", queue_lines: str = "") -> str:
     """The config (TOML) of a machine that submits to the coordinator's git server `git_root`, on
     the coordinator itself (`[machine] remote`, `[queues.<queue>] git_root`), with `queue_lines`
-    in the queue's table: a job runs from a commit of its workspace (docs/machines.md)."""
+    in the queue's table: a job runs from a commit of its workspace (docs/deployment.md, "Git server and checkouts")."""
     return (f'[machine]\nremote = "{git_root}"\n[queues.{queue}]\ngit_root = "{git_root}"\n'
             + (queue_lines.rstrip("\n") + "\n" if queue_lines else ""))
 

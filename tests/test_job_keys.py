@@ -1,7 +1,7 @@
 """A job's checkout and build keys are taken once per job in a plan (`scheduler.job_keys`): each
 walks the job's manifest, so taking them per shard costs a job of n shards n*n per tick. And a
 server that holds a build's outputs as another job's build of the same key (a row `via` `key`) is
-a source a fetch may take them from: one build per key is the point (docs/queue.md, "Archive
+a source a fetch may take them from: one build per key is the point (docs/scheduling.md, "Archive
 transfer")."""
 
 from __future__ import annotations
