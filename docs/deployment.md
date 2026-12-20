@@ -111,6 +111,7 @@ What a machine's own `config.toml` says of it, read once by every process on it:
 | `ssh` | The address other machines fetch its build archives from ([workers.md](workers.md#archive-transfer-over-ssh)) |
 | `env` | Variables every shard run on this machine gets, over the shard's own (a per-machine tool cache) |
 | `exclusive` | Its worker takes exclusive shards (`pools.exclusive`), each alone on it |
+| `only` | Capabilities: its worker takes only shards that require one of them, and the builds such a shard needs there ([scheduling.md](scheduling.md#placement)) |
 
 ## Git server and checkouts
 

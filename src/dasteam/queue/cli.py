@@ -1593,6 +1593,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "backpressure": val.get("backpressure"),
             "pressure_reason": val.get("pressure_reason"),
             "capabilities": val.get("capabilities"),
+            "only": val.get("only") or [],  # it takes only shards that require one of these
         })
         if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
             items[-1]["checkouts"] = val["checkouts"]
@@ -1612,11 +1613,12 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                f" from {co.get('url')}") if co.get("url") else ""
         code = f" code={str(it['commit'])[:12]}" if it.get("commit") else ""
+        only = f" only={','.join(it['only'])}" if it["only"] else ""
         print(
             f"{it['name']:<14} {st:<12}{code} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-            f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
+            f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{cos}"
         )
     return 0
 

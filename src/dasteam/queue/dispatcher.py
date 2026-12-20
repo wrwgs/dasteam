@@ -2376,6 +2376,7 @@ class Dispatcher:
                     backpressure=w_bp,
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
                     capabilities=worker_caps[wname],
+                    only=frozenset(wstate.get("only") or ()),
                 )
             )
 
