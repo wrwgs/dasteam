@@ -20,7 +20,7 @@ git clone https://github.com/wrwgs/dasteam.git ~/dasteam
 ~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
 ```
 
-This puts `dasteam`, `dasteam_ctrl`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, and the SubagentStart/SubagentStop hooks for Claude Code and Codex. `--cli claude|codex|agy|grok` installs one CLI's integration. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
+This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, and the SubagentStart/SubagentStop hooks for Claude Code and Codex. `--cli claude|codex|agy|grok` installs one CLI's integration. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
 
 State lives in `$DASTEAM_HOME` (default `~/.local/share/dasteam/`): the database `state.db`, logs, artifacts and `config.toml`. A user config at `~/.config/dasteam/config.toml` is read first; the home's own `config.toml` overrides it. Everything in it is optional.
 
@@ -30,10 +30,10 @@ Shared installs across containers, a decoupled `--prefix`, and the Mac-host-to-c
 
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a topic
-dasteam_ctrl up        # monitor, queue dispatcher, listener recovery, web dashboard; prints the dashboard's link
+dasteam up        # monitor, queue dispatcher, listener recovery, web dashboard; prints the dashboard's link
 ```
 
-Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web|recovery|trainer|managed]` manages the services:
+Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam down|restart|status [monitor|dispatcher|web|recovery|trainer|managed]` manages the services:
 
 - **monitor**: one for all teams; raises alerts (dead listeners, overdue tasks, stalled jobs, low memory or disk) to the managers and polls watched pull requests. See [docs/monitor.md](docs/monitor.md).
 - **dispatcher** (`queue serve`): one per queue in `config.toml` (`[queues.<name>]`, else `default`), shared by every team.
@@ -70,14 +70,14 @@ Following the installed `team` skill, each agent joins (`msg join`), arms a list
 What you may type yourself:
 
 ```bash
-dasteam_ctrl status web              # the dashboard's link
+dasteam status web              # the dashboard's link
 dasteam top                          # the dashboard in a terminal
 queue list                           # jobs
 queue show <id>                      # one job, with its errors
 queue cancel <id>                    # cancel a runaway job
 queue apply <id> [--shard W] [--force|--diff]  # apply a kept result (a writer's writes) to the workspace
 queue prio <id> high|medium|low      # move a job to another class (high needs --reason and an architect's approval)
-queue serve --drain                  # before a reboot, after `dasteam_ctrl down dispatcher`: start nothing, exit when running shards end
+queue serve --drain                  # before a reboot, after `dasteam down dispatcher`: start nothing, exit when running shards end
 dasteam alerts --resolve <id>        # dismiss an alert (or Clear on the dashboard)
 dasteam load --tier medium           # one-line host load and concurrency advice
 ```
@@ -133,7 +133,7 @@ dasteam managed reset Hermes             # a new conversation with the team's re
 dasteam managed restore                  # after a host or container restart
 ```
 
-`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+`dasteam up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
 
 ## Operating tips
 
@@ -142,7 +142,7 @@ dasteam managed restore                  # after a host or container restart
 - **Change priorities in one place**: through the manager or architect, not in developer windows.
 - **Cancel runaway jobs yourself** with `queue cancel <id>`; no agent turn needed.
 - **Ask for verbatim quotes** (the exact error or message id) when a result surprises you.
-- **Stop cleanly before reboots**: ask the manager to collect handovers, then drain the queue (`dasteam_ctrl down dispatcher`, `queue serve --drain`).
+- **Stop cleanly before reboots**: ask the manager to collect handovers, then drain the queue (`dasteam down dispatcher`, `queue serve --drain`).
 - **Strong models for judgment, fast ones for volume**: architect and reviewers on your strongest models, developers and operators on faster ones.
 
 ## Further reading

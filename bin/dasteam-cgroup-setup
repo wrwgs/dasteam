@@ -13,7 +13,7 @@
 # It changes nothing, and asks for no password, where there is nothing to do: not Linux, no
 # writable cgroup v2, or already set up. Otherwise it runs itself again with sudo. Needed again
 # after a container restart (the layout does not survive one); restart the dispatcher afterwards
-# (`dasteam_ctrl restart dispatcher`).
+# (`dasteam restart dispatcher`).
 set -eu
 
 cg=/sys/fs/cgroup

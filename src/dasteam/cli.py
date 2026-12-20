@@ -1,4 +1,4 @@
-"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
+"""`dasteam` meta-CLI: the daemons (up, down, restart, status), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .adapters.install import install_cli_integrations
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
-from .daemon import recovery
+from .daemon import recovery, roles
 from . import github_usage
 from .daemon.github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 from .daemon.monitor import TeamMonitor
@@ -48,6 +48,15 @@ def build_parser() -> StrictMetaParser:
     p.add_argument("--json", action="store_true")
 
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    # up, down, restart, status: the daemons on this host
+    for action in roles.ACTIONS:
+        pr = sub.add_parser(action, help=f"{action} the daemons on this host (default: those wanted here)")
+        pr.add_argument("roles", nargs="*", metavar="|".join(roles.ROLES),
+                        help="default: all daemons (web unless [web] enabled = false; a queue's trainer only on its train_hosts; "
+                             "a queue's worker only with its [queues.<q>.worker] table; "
+                             "managed on a team's host unless [managed] enabled = false)")
+        pr.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
 
     # daemon
     pd = sub.add_parser("daemon", help="run optional HTTP+SSE bridge daemon (for Mac <-> container / remote)")
@@ -189,6 +198,9 @@ def run_cli(argv: list[str] | None = None) -> int:
     config = load_config(home=args.home, url=args.url)
 
     try:
+        if args.cmd in roles.ACTIONS:
+            return roles.run(config, args.cmd, args.roles, args.queue)
+
         if args.cmd == "daemon":
             return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
 

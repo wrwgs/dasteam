@@ -70,7 +70,7 @@ def register(store, config, agent, topics, sid, thread, socket_path, manager, wa
             or (session.get("thread_id") or sid) != thread):
         raise UsageError("recovery requires this host's active Codex root session and its original thread")
     if not singleton.holder(lock_path(config)):
-        raise UsageError("start dasteam_ctrl up recovery in this container before registering")
+        raise UsageError("start dasteam up recovery in this container before registering")
     topics = [validate_topic(t)[0] for t in topics]
     path = state_path(config, sid).with_suffix(".json")
     write_state(path, dict(sid=sid, agent=session["agent"], thread=thread, topics=topics,

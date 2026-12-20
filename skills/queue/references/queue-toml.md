@@ -115,7 +115,7 @@ message = "the inspection needs its producer in the same job"
 
 `queue.toml` describes a project's jobs; the limits of a queue are set once in `config.toml`, in a
 `[queues.<name>]` table. The dispatcher reads it when `queue serve` starts, so restart it after a
-change (`dasteam_ctrl restart dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and `msg` command reads it.
+change (`dasteam restart dispatcher`, where it runs); submissions read it each time. Keep the file valid: every `queue` and `msg` command reads it.
 
 ```toml
 [queues.default]
@@ -153,7 +153,7 @@ max_shard_mem_cap_gib = 24.0
 # train_replay = 4             # online, each step of `queue train-serve` takes the new runs plus this many
                                # older stored runs drawn with the same fading weights (0: a step per run)
 # train_threads = 2            # PyTorch threads of `queue train-init` / `queue train-serve` (run at the low nice)
-# train_hosts = ["myhost"]     # hosts on which `dasteam_ctrl up` runs the queue's trainer (none by default)
+# train_hosts = ["myhost"]     # hosts on which `dasteam up` runs the queue's trainer (none by default)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 

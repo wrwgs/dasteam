@@ -1,6 +1,6 @@
 # The monitor: alerts, escalation, liveness
 
-`dasteam monitor` is a plain Python loop that watches the teams, the queue and the host, and wakes a manager only when something actually needs one. It replaces manager polling loops, watchdog timers and memory watchdogs that cost a full-context LLM turn each time. One monitor serves every team; `dasteam_ctrl up` runs it.
+`dasteam monitor` is a plain Python loop that watches the teams, the queue and the host, and wakes a manager only when something actually needs one. It replaces manager polling loops, watchdog timers and memory watchdogs that cost a full-context LLM turn each time. One monitor serves every team; `dasteam up` runs it.
 
 ## Contents
 

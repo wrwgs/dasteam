@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam import ctrl
+from dasteam.daemon import roles
 from dasteam.adapters.codex import default_codex_socket
 from dasteam.adapters.launch import adapter
 from dasteam.adapters.stop_hook import evaluate_stop_hook
@@ -1270,13 +1270,13 @@ class TestBridge(unittest.TestCase):
             ws.release()
 
 
-class TestCtrlEntry(unittest.TestCase):
+class TestDaemonRoles(unittest.TestCase):
     def test_bridge_runs_by_default_only_on_the_managed_team_host(self) -> None:
         self.enterContext(mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "dev2"}))
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             cfg = load_config(home=home, allow_unsafe_fs=True)
-            c = ctrl.Ctrl(cfg, "default")
+            c = roles.Control(cfg, "default")
             store = LocalStore(cfg)
             self.addCleanup(store.close)
             store.create_topic("other")
@@ -1297,13 +1297,13 @@ class TestCtrlEntry(unittest.TestCase):
             self.assertTrue(c.bridges_here())
             self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
             self.assertEqual(c.lock_path("managed").name, "managed-dev2.lock")
-            with (mock.patch("dasteam.ctrl.load_config", return_value=cfg),
-                  mock.patch.object(ctrl.Ctrl, "up", return_value=0) as up):
-                self.assertEqual(ctrl.run_cli(["up"]), 0)
+            with (mock.patch("dasteam.cli.load_config", return_value=cfg),
+                  mock.patch.object(roles.Control, "up", return_value=0) as up):
+                self.assertEqual(run_cli(["up"]), 0)
                 self.assertIn(mock.call("managed"), up.call_args_list)
                 cfg.managed["enabled"] = False
                 up.reset_mock()
-                self.assertEqual(ctrl.run_cli(["up"]), 0)
+                self.assertEqual(run_cli(["up"]), 0)
                 self.assertNotIn(mock.call("managed"), up.call_args_list)
 
     def test_bridge_listen_defaults_to_separate_port_and_keeps_overrides(self) -> None:
@@ -1316,7 +1316,7 @@ class TestCtrlEntry(unittest.TestCase):
                 args = mock.Mock(managed_cmd="serve", listen=None)
                 self.assertEqual(run_managed(args, store, cfg), 0)
                 serve.assert_called_once_with(store, cfg, "127.0.0.1:8767")
-                self.assertNotEqual(ctrl.Ctrl(cfg, "default").listen(), "127.0.0.1:8767")
+                self.assertNotEqual(roles.Control(cfg, "default").listen(), "127.0.0.1:8767")
 
                 cfg.managed["listen"] = "100.64.0.1:9000"
                 self.assertEqual(run_managed(args, store, cfg), 0)

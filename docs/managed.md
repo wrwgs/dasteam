@@ -69,7 +69,7 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
 ## The tmux server
 
 - **Socket.** `tmux -L dasteam`: one fixed socket name, since a host has at most one managed team. Attaching by hand needs no lookup.
-- **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux -L dasteam ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam_ctrl restart` therefore detaches viewers at most and never ends a session.
+- **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux -L dasteam ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam restart` therefore detaches viewers at most and never ends a session.
 - **Configuration.** The server reads a configuration file shipped with dasteam, which first sources the user's `~/.tmux.conf` and then sets what dasteam relies on:
   - `remain-on-exit on`: a CLI that exits leaves its pane, showing its exit status, so the member's row shows what happened and `start` can respawn it in place;
   - `window-size latest` and `aggressive-resize on`: with a browser and a terminal attached at the same time, the window takes the size of the one used last; the other shows the area outside it filled with dots until it is used again;
@@ -160,16 +160,16 @@ The live state, meaning sessions present, panes alive or dead with exit status, 
 
 ## The terminal bridge
 
-The terminal bridge runs as a `dasteam_ctrl` service. The host's normal `dasteam_ctrl up` at
+The terminal bridge runs as a `dasteam up` service. The host's normal `dasteam up` at
 startup starts it whenever the configured store registers a managed team on this host.
-Use `dasteam_ctrl up managed` to start just the bridge or set `enabled = false` under
+Use `dasteam up managed` to start just the bridge or set `enabled = false` under
 `[managed]` to leave it out. Each host's bridge has its own service lock.
 
 Configuration (`config.toml`):
 
 ```toml
 [managed]
-enabled = true                  # false: dasteam_ctrl leaves the bridge out
+enabled = true                  # false: dasteam up leaves the bridge out
 listen = "100.64.0.1:8767"      # every host's bridge, unless its host has an entry
 ssh_hosts = ["build1", "build2"] # hosts Add member may select, locally validated by grammar
 
@@ -188,7 +188,7 @@ A member's **this machine** choice is always the local default and needs no conf
 
 The dashboard and the bridge read `[managed]` again when `config.toml` changes, within a refresh (the bridge every 2 s), so a host added to `ssh_hosts` is offered and accepted without a restart; a file that does not load keeps the configuration in use. A configured host is listed whether or not it answers: nothing probes it. Adding a member on a host that does not answer starts its pane, whose `ssh` fails; the card shows ssh's message in the terminal and the exit status ("exited (255)").
 
-**After an update** of the checkout, restart the bridge on each team host (`dasteam_ctrl restart managed`) as well as the dashboard: a running bridge serves the code it started with. It publishes with its host state whether that code is still its checkout's (each loaded source file unchanged); the Add member popup says when it is not, or when the bridge publishes no such state (code from before the check), since Browse and Add then answer as the old code does.
+**After an update** of the checkout, restart the bridge on each team host (`dasteam restart managed`) as well as the dashboard: a running bridge serves the code it started with. It publishes with its host state whether that code is still its checkout's (each loaded source file unchanged); the Add member popup says when it is not, or when the bridge publishes no such state (code from before the check), since Browse and Add then answer as the old code does.
 
 - **Listens** on its host's `[managed.hosts.<host>] listen`, else `[managed] listen`, else `127.0.0.1:8767` (on a tailnet, the host's tailnet address), and records the address as `bridge_url`. `--listen` overrides all three.
 - **Controls.** `POST /control/<NAME>` with `start`, `stop` or `restart` (each with an optional `fresh`), and `POST /add` with the fields of `dasteam managed add`, run the same code as the `dasteam managed` commands of those names. The bridge only respawns panes in the existing server; it never starts the server (see [The tmux server](#the-tmux-server)).
@@ -246,12 +246,12 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 |---|---|---|
 | Browser closed | That client detaches | Open the terminal again |
 | Network lost, computer asleep | The link falls silent: the dashboard ends it within 30 s (the tmux client detaches), and so does the page | The card attaches again by itself |
-| `dasteam_ctrl restart` (web, bridge, any service) | Viewers detach | The cards attach again by themselves; sessions are untouched |
+| `dasteam restart` (web, bridge, any service) | Viewers detach | The cards attach again by themselves; sessions are untouched |
 | A member's CLI crashes or exits | Pane shows exit status; its row and card show "exited (status)" | **Start** on the row or the card, or `dasteam managed start NAME`; all resume it |
 | tmux server killed | All sessions and CLIs end | `dasteam managed restore` |
-| Host or container restart | All sessions and CLIs end. The host's usual `dasteam_ctrl up` starts the bridge. | `dasteam managed restore` (or from the host's start script) |
-| Bridge down | The Team card shows the host offline after 30 s; tmux attach by hand still works | `dasteam_ctrl up` |
-| Bridge older than its checkout (not restarted after an update) | It answers as the old code: a route it lacks is "not found", an add is checked by the old rules. The Add member popup says so | `dasteam_ctrl restart managed` on the team's host |
+| Host or container restart | All sessions and CLIs end. The host's usual `dasteam up` starts the bridge. | `dasteam managed restore` (or from the host's start script) |
+| Bridge down | The Team card shows the host offline after 30 s; tmux attach by hand still works | `dasteam up` |
+| Bridge older than its checkout (not restarted after an update) | It answers as the old code: a route it lacks is "not found", an add is checked by the old rules. The Add member popup says so | `dasteam restart managed` on the team's host |
 
 The monitor gains one alert: `managed_session_exited`, sent to the team's managers when a member's pane has exited while the member is not retired.
 
@@ -288,7 +288,7 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 | The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
 | The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`, the gateway `PROXIES`) | `adapters/launch.py` |
 | The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
-| The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `ctrl.py` |
+| The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `daemon/roles.py` |
 | `managed_session_exited` | `daemon/monitor.py` |
 | The relay, the terminal cards, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
 
@@ -316,8 +316,8 @@ Restart the store daemon (`dasteam daemon`, where one serves the store over `DAS
 Teams created before a host was named this way are keyed by `[queue] local_name`. Move such a team once, on the host where its tmux server runs, with its bridge stopped before the checkout updates (the bridge's lock is named by the key):
 
 ```bash
-dasteam_ctrl down managed                         # before the update, under the old key
+dasteam down managed                         # before the update, under the old key
 # update the checkout; restart a store daemon only where one serves a client of the new call
 dasteam managed rehost --from <old key>           # e.g. --from allegro, with $DASTEAM_HOST_NAME set
-dasteam_ctrl up managed
+dasteam up managed
 ```

@@ -352,7 +352,7 @@ In a job with a commit and builds, a task that declares writes (its `outputs`) r
 
 Off by default. With `[queues.<q>] busy_core_h = 8` (and optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode.
 
-While busy (and its tick at most 60 s old: a stopped dispatcher refuses nothing), `queue submit` and `queue run` refuse a job with exit status 76 and subscribe its submitter; each gets one `queue_room` mail when there is room. An approved `high` job is admitted. The dispatcher reads the setting at start: `dasteam_ctrl restart dispatcher` after a change.
+While busy (and its tick at most 60 s old: a stopped dispatcher refuses nothing), `queue submit` and `queue run` refuse a job with exit status 76 and subscribe its submitter; each gets one `queue_room` mail when there is room. An approved `high` job is admitted. The dispatcher reads the setting at start: `dasteam restart dispatcher` after a change.
 
 ## CPU budget
 
@@ -369,7 +369,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 
 ## Containment
 
-**Linux with cgroup v2.** Run `bin/dasteam-cgroup-setup` after each boot or container start (it asks for sudo only when there is something to set up: it moves the root's processes to `init`, enables the cpu, memory and pids controllers, and delegates `dasteam` to the dispatcher's user), then `dasteam_ctrl restart dispatcher`. A container needs writable cgroups.
+**Linux with cgroup v2.** Run `bin/dasteam-cgroup-setup` after each boot or container start (it asks for sudo only when there is something to set up: it moves the root's processes to `init`, enables the cpu, memory and pids controllers, and delegates `dasteam` to the dispatcher's user), then `dasteam restart dispatcher`. A container needs writable cgroups.
 
 - The dispatcher moves itself into `dasteam/ctl` and runs each shard attempt in its own cgroup with `memory.max` at its cap, no swap, and `memory.oom.group`, so the kernel enforces the cap and kills the whole shard.
 - `[queues.<q>] mem_limit_gib` caps the queue's shards together (`memory.max`, with a soft `memory.high` below it), and `cpu_limit_cores` caps their CPU (`cpu.max`).
@@ -449,7 +449,7 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 
 A receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only the phase keys it reached. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most ten numbers, at most about 450 bytes, per consuming event.
 
-### `worker`: the coordinator's worker and `dasteam_ctrl`
+### `worker`: the coordinator's worker and `dasteam up`
 
 A queue may opt into a worker outside `queue worker` by setting `[queues.<q>.worker]`:
 
@@ -462,7 +462,7 @@ The table's presence, not an `enabled` key, marks this host a build server for t
 
 Every table row names only worker-local values: `checkouts` (the directory of its Git mirrors and checkouts), `name` (defaults to hostname), `cache_dirs`, `cache_cap` and `checkout_limit`. Any other key is rejected. The worker reads it directly; command-line `--checkouts`, `--name`, `--cache-dir`, `--cache-cap` and `--checkout-limit` each override that one value (`--cache-dir` replaces the table's list). More than one `cache_dirs` entry is allowed; the worker prunes a cache only for a listed directory. The queue's target CPU/memory/group limits remain in `[queues.<q>]` rather than duplicated here; `[machine] env`, `[machine] exclusive` and `[local] host_cgroups` stay in their own keys. `[machine] remote` names the git server and must be set independently.
 
-This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the same configuration. It does not introduce a bootstrap executor or special coordinator execution path: the coordinator still schedules without running shards, and a missing worker remains a worker whose heartbeat is absent. The worker's own heartbeat, `worker:<name>:state`, receipt acknowledgement and `MachineServices` continue to own those responsibilities. The controller does not supervise shards or start a service for them. See [machines.md](machines.md#remote-workers) for the single lock and lifecycle.
+This supports a hand `queue worker`, a service script and `dasteam up` on the same configuration. It does not introduce a bootstrap executor or special coordinator execution path: the coordinator still schedules without running shards, and a missing worker remains a worker whose heartbeat is absent. The worker's own heartbeat, `worker:<name>:state`, receipt acknowledgement and `MachineServices` continue to own those responsibilities. The controller does not supervise shards or start a service for them. See [machines.md](machines.md#remote-workers) for the single lock and lifecycle.
 
 ## Queue settings
 

@@ -475,7 +475,7 @@ class Dashboard:
         if team is None:
             raise NotFound(f"{topic} is not a managed team")
         if not team.get("bridge_url"):
-            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam_ctrl up managed` there)")
+            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam up managed` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
     def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
