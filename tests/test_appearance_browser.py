@@ -977,17 +977,27 @@ const server = http.createServer((req, res) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(s => accept(s), snapshot);
     check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
-    check(await page.locator("#machinebody .wentry").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#machinebody tr.mrow").count() === 2, "two distinct machines share only their publication");
+    check(await page.locator("#machinebody table.mtable thead th").count() === 7
+          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUMemoryFreediskCodeRunning",
+          "one header row names the columns once");
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
           "the dashboard worker is not duplicated");
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
     const summary = await page.locator("#machinebody").textContent();
-    for (const part of ["online", "25% CPU", "40G used", "10G used", "0 running"])
+    for (const part of ["25%", "40G", "10G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);
+    check(!/online|offline|CPU|used|running/.test(await page.locator("#machinebody tbody").textContent()), "no repeated labels in the rows");
+    const dots = page.locator("#machinebody tbody .mdot");
+    check(await dots.count() === 2 && await dots.first().getAttribute("aria-label") === "online"
+          && await dots.first().getAttribute("title") === "online" && await dots.first().getAttribute("role") === "img",
+          "a state dot with its word as label");
+    check(await page.locator("#machinebody tbody tr").nth(1).locator("td").nth(4).getAttribute("title")
+          === "free of 100g: the filesystem containing this machine's work", "free disk cell names the total");
     check(!/Disk|Servers|Swap|slab|reclaimable|cgroup/.test(summary), "details stay out of the compact rows");
-    const marks = page.locator("#machinebody .wentry").nth(1).locator("[aria-label]");
+    const marks = page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun [aria-label]");
     const assertMark = async (glyph, label) => {
       const mark = marks.filter({ hasText: glyph });
       check(await mark.count() === 1 && await mark.getAttribute("title") === label
@@ -995,10 +1005,10 @@ const server = http.createServer((req, res) => {
     };
     await assertMark("◔", "backpressure: CPU throttled");
     await assertMark("◇", "draining for a waiting exclusive shard");
-    check(/0 running\s*◔\s*◇$/.test(summary), "state indicators follow running");
-    check(await page.locator("#machinebody .wentry").first().locator("[aria-label]").count() === 0,
+    check(/0\s*◔\s*◇$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators follow the count");
+    check(await page.locator("#machinebody tr.mrow").first().locator("td.mrun [aria-label]").count() === 0,
           "healthy row has no marks");
-    const heights = await page.locator("#machinebody .wentry").evaluateAll(rows => rows.map(row => row.offsetHeight));
+    const heights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
     check(heights[1] <= heights[0] + 1, "state indicators add no height");
     const details = page.locator("#card.on .machine-details");
     const local = page.locator(".wchip").first(), remote = page.locator(".wchip").nth(1);
@@ -1035,8 +1045,9 @@ const server = http.createServer((req, res) => {
       machine_series: { ...snapshot.machine_series, machines: { ...snapshot.machine_series.machines,
         default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
     });
-    const stale = page.locator("#machinebody .wentry").last();
-    check((await stale.textContent()).includes("offline"), "offline state in row");
+    const stale = page.locator("#machinebody tr.mrow").last();
+    check(await stale.locator(".mdot.off").getAttribute("aria-label") === "offline", "offline dot in row");
+    check((await stale.locator("td").allTextContents()).slice(2, 5).every(t => t === ""), "offline row's live cells are empty, not 0");
     await capture("machines-1440.png");
     await stale.locator(".wchip").hover();
     await details.filter({ hasText: "stale" }).waitFor();
@@ -1058,7 +1069,9 @@ const server = http.createServer((req, res) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.click("#machinesbtn");
     await page.locator("#sec-machines").waitFor({ state: "visible" });
-    check(await page.locator("#machinebody .wentry").count() === 3, "all three machines on phone");
+    check(await page.locator("#machinebody tr.mrow").count() === 3, "all three machines on phone");
+    check(await page.locator("#machinebody th.mcode").isHidden() && await page.locator("#machinebody th", { hasText: "CPU" }).isVisible()
+          && await page.locator("#machinebody th", { hasText: "Free disk" }).isVisible(), "Code hides first on the phone; CPU, memory and free disk stay");
     check((await page.locator("#sec-machines").boundingBox()).height < 300, "the short phone sheet fits its rows");
     await assertMark("◆", "held by an exclusive shard");
     check(!(await marks.allTextContents()).includes("◇"), "held replaces draining");
@@ -1074,7 +1087,7 @@ const server = http.createServer((req, res) => {
     await tap(local);
     await details.filter({ hasText: "dashboard" }).waitFor();
     await capture("machines-hover-390.png");
-    const bounds = await page.locator("#machinebody .wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
+    const bounds = await page.locator("#machinebody").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
     check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
     const box = await page.locator("#sec-machines").boundingBox();
     check(box.x >= 0 && box.x + box.width <= 390, "the full Machines sheet fits the phone viewport");

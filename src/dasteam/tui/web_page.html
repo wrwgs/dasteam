@@ -265,13 +265,24 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   font-size: 11px; font-weight: inherit; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
 .wchip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
-.wentry { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%; }
 .wmetrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
 .wmem, .wstale { overflow-wrap: anywhere; }
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
-#machinebody .wentry { padding: 5px 12px; }
-#machinebody .wentry + .wentry { border-top: 1px solid var(--line); }
+#machinebody { container-type: inline-size; }
+table.mtable { width: 100%; border-collapse: collapse; font-size: 11px; }
+table.mtable th { font-weight: 400; font-size: 10px; color: var(--faint); text-align: right; padding: 4px 6px; white-space: nowrap; }
+table.mtable td { padding: 5px 6px; text-align: right; white-space: nowrap; vertical-align: baseline; }
+table.mtable tr + tr td { border-top: 1px solid var(--line); }
+table.mtable :is(th, td):nth-child(1) { width: 1%; padding-left: 12px; text-align: center; }
+table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; max-width: 0; width: 100%; }
+table.mtable :is(th, td):last-child { padding-right: 12px; }
+table.mtable td:nth-child(2) .wchip { max-width: 100%; }
+.mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+.mdot.off { background: var(--red); }
+.srtext { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@container (max-width: 520px) { table.mtable .mcode { display: none; } }
+@container (max-width: 340px) { table.mtable .mrun { display: none; } }
 .wchip { cursor: pointer; max-width: 100%; }
 #card .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
 #card .mfree { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
@@ -1866,18 +1877,44 @@ function machineExclusive(w) {
   return w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
 }
 
+// The state as a dot only; the word stays for a screen reader and on hover.
+function stateDot(on) {
+  const label = on ? "online" : "offline";
+  return el("span", { class: "mdot" + (on ? "" : " off"), title: label, "aria-label": label, role: "img" });
+}
+
+// Free space as the heartbeat's own short form: "412g", "1.8t"; the byte counts when present, else the
+// text of `disk_summary` ("412g/1.8t free") before its slash.
+function diskShort(bytes) {
+  const g = bytes / 2 ** 30;
+  return g >= 1024 ? (g / 1024).toFixed(1) + "t" : g >= 1 ? Math.round(g) + "g" : Math.round(bytes / 2 ** 20) + "m";
+}
+function machineDisk(w) {
+  if (w.disk_free_bytes != null)
+    return [diskShort(w.disk_free_bytes), w.disk_total_bytes != null ? `free of ${diskShort(w.disk_total_bytes)}: the filesystem containing this machine's work` : null];
+  const m = typeof w.disk_summary === "string" && w.disk_summary.match(/^(\S+?)\/(\S+?) free$/);
+  return m ? [m[1], `free of ${m[2]}: the filesystem containing this machine's work`] : [null, null];
+}
+
+// One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Memory, Free
+// disk, Code, Running. An offline machine keeps its dot, name and code; its live cells are empty.
 function machineRow(w) {
   const on = w.online !== false, cpu = machineCPU(w);
   const exclusive = machineExclusive(w), pressure = w.backpressure_words || w.backpressure;
   const mark = (text, label, color) => el("span", { class: color, title: label, "aria-label": label, role: "img", text });
-  return el("div", { class: "wentry" }, workerChip(w),
-    el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }),
-    on && cpu != null ? valueToken(cpu.toFixed(0) + "% CPU") : null,
-    on && w.mem_used_gib != null ? valueToken(gib(w.mem_used_gib) + " used") : null,
-    on && (w.running != null || pressure || exclusive) ? el("span", { class: "num" },
-      w.running != null ? w.running + " running" : null,
+  const [free, freeTitle] = on ? machineDisk(w) : [null, null];
+  const live = (text, attrs = {}) => el("td", { class: "num", ...attrs, text: on && text != null ? text : null });
+  return el("tr", { class: "mrow" },
+    el("td", {}, stateDot(on)),
+    el("td", {}, workerChip(w)),
+    live(cpu != null ? cpu.toFixed(0) + "%" : null),
+    live(w.mem_used_gib != null ? gib(w.mem_used_gib) : null),
+    live(free, { title: freeTitle }),
+    el("td", { class: "num mcode faint", text: w.commit ? String(w.commit).slice(0, 7) : null }),
+    el("td", { class: "num mrun" }, ...(on ? [
+      w.running != null ? String(w.running) : null,
       pressure ? [" ", mark(w.backpressure_glyph || "[" + pressure + "]", "backpressure: " + pressure, "yellow")] : null,
-      exclusive ? [" ", mark(w.exclusive ? "◆" : "◇", exclusive, "red")] : null) : null);
+      exclusive ? [" ", mark(w.exclusive ? "◆" : "◇", exclusive, "red")] : null] : [])));
 }
 
 function machineCard(w) {
@@ -1885,8 +1922,7 @@ function machineCard(w) {
   const seen = w.seen_t != null ? `${age(t - w.seen_t)} ago` : null;
   const caps = w.capabilities === null ? "probing" : Array.isArray(w.capabilities) ? (w.capabilities.join(", ") || "none") : null;
   const lacks = Object.entries(w.capabilities_absent || {}).map(([k, why]) => `${k} (${why})`).join("; ");
-  const head = el("div", { class: "chead" }, nameToken("@" + w.name), " ",
-    el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }));
+  const head = el("div", { class: "chead" }, nameToken("@" + w.name), " ", stateDot(on));
   const pressure = w.backpressure_words
     ? [w.backpressure_glyph, w.backpressure_words, "(" + w.backpressure + ")"].filter(Boolean).join(" ")
     : w.backpressure;
@@ -1996,10 +2032,15 @@ function renderMachines(s) {
   const focused = document.activeElement?.dataset?.card;
   const rows = machineRows(s).map(machineRow);
   setText("machinecount", String(rows.length));
-  replace("machinebody", rows);
+  const heads = ["State", "Machine", "CPU", "Memory", "Free disk", "Code", "Running"];
+  const th = (text, i) => el("th", { scope: "col", class: i === 5 ? "mcode" : i === 6 ? "mrun" : null },
+    i === 0 ? el("span", { class: "srtext", text }) : text);
+  replace("machinebody", el("table", { class: "mtable" },
+    el("thead", {}, el("tr", {}, heads.map(th))), el("tbody", {}, rows)));
   if (focused?.startsWith("machine:")) {
     const open = card.key === focused;
-    rows.find(row => row.firstChild.dataset.card === focused)?.firstChild.focus({ preventScroll: true });
+    const chip = rows.map(row => row.querySelector(".wchip")).find(c => c.dataset.card === focused);
+    chip?.focus({ preventScroll: true });
     if (!open && card.key === focused) hideCard();
   }
 }

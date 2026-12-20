@@ -277,7 +277,8 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
         stale = seen_t is not None and now - seen_t > WORKER_STALE_S
         entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {})}
         for k in ("host", "machine", "cores_effective", "cpu_busy_pct", "runq", "busy_cores",
-              "mem_used_gib", "mem_total_gib", "mem_slab_gib", "disk_summary", "swap_out_mib_s",
+              "mem_used_gib", "mem_total_gib", "mem_slab_gib", "disk_free_bytes", "disk_total_bytes", "disk_summary",
+              "swap_out_mib_s",
               "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
