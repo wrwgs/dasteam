@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from ..util import (
+    BRIEF_REQUIRED,
     clean_brief,
     flatten_one_line,
     now_ts,
@@ -161,6 +162,52 @@ class TasksMixin:
             task["message_id"] = self._notify_owner(task, assigner_disp)
         return task
 
+    def move_tasks(
+        self, *, task_ids: list[int], topic: str, actor: str, owner: str | None = None, backlog: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Move the entire selection in one transaction, checking authority in every source."""
+        if not task_ids:
+            raise UsageError("name at least one task to move")
+        if backlog and owner is not None:
+            raise UsageError("use --owner or --backlog, not both")
+        dest, _ = validate_topic(topic)
+        key, display = validate_agent(actor)
+        replacement = validate_agent(owner) if owner is not None else None
+        moved = []
+        notifications = []
+        with self._tx(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM topics WHERE name = ? AND archived_at IS NULL", (dest,)).fetchone():
+                raise UsageError(f"topic missing or archived: {dest}")
+            ts = now_ts()
+            for tid in dict.fromkeys(task_ids):
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if not row:
+                    raise UsageError(f"task #{tid} not found")
+                source = row["topic"]
+                member = self._joined(conn, key, source)
+                if not member or member["role"] not in STAFFING_ROLES:
+                    raise UsageError(f"only a manager or architect of {source} can move task #{tid}")
+                if source == dest:
+                    raise UsageError(f"task #{tid} already belongs to {dest}")
+                if "." in row["owner"] and row["state"] in OPEN_TASK_STATES:
+                    brief = self._task_dict(row)["brief"]
+                    if all(brief.get(field) for field in BRIEF_REQUIRED):
+                        raise UsageError(f"task #{tid} is an open sub-agent brief")
+                target, name = replacement or (row["owner"], row["owner_disp"])
+                closed = row["state"] in ("done", "cancelled")
+                if not closed and not backlog and target and not self._joined(conn, target, dest):
+                    raise UsageError(f"{name} is not joined to {dest}: use --owner MEMBER or --backlog")
+                task, notify = self._update_task_in_tx(
+                    conn, row, ts, actor=display, topic=dest,
+                    owner=None if closed else owner, backlog=backlog and not closed,
+                )
+                moved.append(task)
+                if notify:
+                    notifications.append(task)
+        for task in notifications:
+            task["message_id"] = self._notify_owner(task, display)
+        return moved
+
     def update_task(
         self,
         *,
@@ -190,89 +237,113 @@ class TasksMixin:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if not row:
                 raise UsageError(f"task #{task_id} not found")
-            old = dict(row)
-            new: dict[str, Any] = {}
-            changes: list[str] = []
-            if owner is not None:
-                ok, od = validate_agent(owner)
-                if ok != old["owner"]:
-                    new.update(owner=ok, owner_disp=od)
-                    changes.append(f"owner {old['owner_disp'] or '-'} -> {od}")
-                    if old["state"] == "backlog" and state is None:
-                        state = "assigned"
-            if state is not None:
-                st = state.strip().lower()
-                if st not in VALID_TASK_STATES:
-                    raise UsageError(f"invalid task state {state!r}")
-                if st != "backlog" and not (new.get("owner") or old["owner"]):
-                    raise UsageError(f"task #{task_id} has no owner: assign it with --owner")
-                if st != old["state"]:
-                    new["state"] = st
-                    changes.append(f"state {old['state']} -> {st}")
-                    if st == "assigned":
-                        new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
-            if level is not None:
-                lv = self._task_level(conn, level, validate_agent(actor)[0] if actor else "", old["topic"])
-                if lv != old["level"]:
-                    new["level"] = lv
-                    changes.append(f"level {'L' + str(old['level']) if old['level'] is not None else '-'} -> L{lv}")
-            if kind is not None:
-                k = kind.strip().lower()
-                if k not in VALID_TASK_KINDS:
-                    raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
-                if k != old["kind"]:
-                    new["kind"] = k
-                    changes.append(f"kind {old['kind']} -> {k}")
-            if priority is not None:
-                pv = priority.strip().lower()
-                if pv not in VALID_QUEUE_PRIOS:
-                    raise UsageError(f"invalid task priority {priority!r} (expected high|medium|low)")
-                if pv != old["priority"]:
-                    new["priority"] = pv
-                    changes.append(f"priority {old['priority']} -> {pv}")
-            if title is not None and title != old["title"]:
-                new["title"] = title
-                changes.append("title changed")
-            if pr is not None and (pr or None) != old["pr"]:
-                new["pr"] = pr or None
-                changes.append(f"PR {pr}" if pr else "PR link removed")
-            if summary is not None and summary != old["summary"]:
-                new["summary"] = summary
-                changes.append("summary: " + new["summary"])
-            if brief:
-                was = json.loads(old["brief"]) if old.get("brief") else {}
-                now = {k: v for k, v in {**was, **brief}.items() if v}
-                if now != was:
-                    new["brief"] = json.dumps(now) if now else None
-                    changes.append("brief: " + ", ".join(k for k in brief if brief[k] != was.get(k, "")))
-            if new:
-                new["updated_at"] = ts
-                conn.execute(
-                    f"UPDATE tasks SET {', '.join(f'{k} = ?' for k in new)} WHERE id = ?",
-                    [*new.values(), int(task_id)],
-                )
-                self._task_event(conn, int(task_id), actor_disp, "; ".join(changes))
-                if actor:
-                    conn.execute(
-                        "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
-                        (validate_agent(actor)[0],),
-                    )
-            if new.get("state", old["state"]) != "assigned":
-                conn.execute(
-                    "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
-                    (ts, f"ack_overdue:task:{int(task_id)}"),
-                )
-            task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
-            actor_key = validate_agent(actor)[0] if actor else None
-            if "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
-                self._reset_capacity(conn, new["owner"], ts)
-            over = (self._over_limit(conn, task["topic"], new["owner"])
-                    if "owner" in new and task["state"] in ASSIGNED_WIP_STATES else None)
-            task["over_limit"] = [over] if over else []
-        # Mail an owner who has just been given the task, unless they took it themselves.
-        if notify and "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
+            task, assigned = self._update_task_in_tx(
+                conn, row, ts, actor=actor, state=state, owner=owner, summary=summary, kind=kind,
+                priority=priority, title=title, pr=pr, ack_minutes=ack_minutes, brief=brief, level=level,
+            )
+        if notify and assigned:
             task["message_id"] = self._notify_owner(task, actor_disp if actor else task["assigner_disp"])
         return task
+
+    def _update_task_in_tx(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, ts: float, *, actor: str | None,
+        state: str | None = None, owner: str | None = None, summary: str | None = None,
+        kind: str | None = None, priority: str | None = None, title: str | None = None,
+        pr: str | None = None, ack_minutes: float | None = 10.0, brief: dict[str, Any] | None = None,
+        level: Any = None, topic: str | None = None, backlog: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """Record one change and return whether to mail the new owner after commit."""
+        actor_disp = validate_agent(actor)[1] if actor else "?"
+        task_id = row["id"]
+        old = dict(row)
+        new: dict[str, Any] = {}
+        changes: list[str] = []
+        if topic is not None:
+            new["topic"] = topic
+            changes.append(f"topic {old['topic']} -> {topic}")
+        if backlog:
+            new.update(owner="", owner_disp="", ack_due_at=None)
+            if old["owner"]:
+                changes.append(f"owner {old['owner_disp']} -> backlog")
+            state = "backlog"
+        elif owner is not None:
+            ok, od = validate_agent(owner)
+            if ok != old["owner"]:
+                new.update(owner=ok, owner_disp=od)
+                changes.append(f"owner {old['owner_disp'] or '-'} -> {od}")
+                if old["state"] == "backlog" and state is None:
+                    state = "assigned"
+        if state is not None:
+            st = state.strip().lower()
+            if st not in VALID_TASK_STATES:
+                raise UsageError(f"invalid task state {state!r}")
+            if st != "backlog" and not (new.get("owner") or old["owner"]):
+                raise UsageError(f"task #{task_id} has no owner: assign it with --owner")
+            if st != old["state"]:
+                new["state"] = st
+                changes.append(f"state {old['state']} -> {st}")
+                if st == "assigned":
+                    new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
+        if level is not None:
+            lv = self._task_level(conn, level, validate_agent(actor)[0] if actor else "", old["topic"])
+            if lv != old["level"]:
+                new["level"] = lv
+                changes.append(f"level {'L' + str(old['level']) if old['level'] is not None else '-'} -> L{lv}")
+        if kind is not None:
+            k = kind.strip().lower()
+            if k not in VALID_TASK_KINDS:
+                raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
+            if k != old["kind"]:
+                new["kind"] = k
+                changes.append(f"kind {old['kind']} -> {k}")
+        if priority is not None:
+            pv = priority.strip().lower()
+            if pv not in VALID_QUEUE_PRIOS:
+                raise UsageError(f"invalid task priority {priority!r} (expected high|medium|low)")
+            if pv != old["priority"]:
+                new["priority"] = pv
+                changes.append(f"priority {old['priority']} -> {pv}")
+        if title is not None and title != old["title"]:
+            new["title"] = title
+            changes.append("title changed")
+        if pr is not None and (pr or None) != old["pr"]:
+            new["pr"] = pr or None
+            changes.append(f"PR {pr}" if pr else "PR link removed")
+        if summary is not None and summary != old["summary"]:
+            new["summary"] = summary
+            changes.append("summary: " + new["summary"])
+        if brief:
+            was = json.loads(old["brief"]) if old.get("brief") else {}
+            now = {k: v for k, v in {**was, **brief}.items() if v}
+            if now != was:
+                new["brief"] = json.dumps(now) if now else None
+                changes.append("brief: " + ", ".join(k for k in brief if brief[k] != was.get(k, "")))
+        if new:
+            new["updated_at"] = ts
+            conn.execute(
+                f"UPDATE tasks SET {', '.join(f'{k} = ?' for k in new)} WHERE id = ?",
+                [*new.values(), int(task_id)],
+            )
+            self._task_event(conn, int(task_id), actor_disp, "; ".join(changes))
+            if actor:
+                conn.execute(
+                    "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
+                    (validate_agent(actor)[0],),
+                )
+        if new.get("state", old["state"]) != "assigned":
+            conn.execute(
+                "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                (ts, f"ack_overdue:task:{int(task_id)}"),
+            )
+        task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+        actor_key = validate_agent(actor)[0] if actor else None
+        assigned = "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key
+        if assigned:
+            self._reset_capacity(conn, new["owner"], ts)
+        over = (self._over_limit(conn, task["topic"], new["owner"])
+                if "owner" in new and task["state"] in ASSIGNED_WIP_STATES else None)
+        task["over_limit"] = [over] if over else []
+        return task, assigned
 
     def get_task(self, *, task_id: int) -> dict[str, Any]:
         """A task with its history (`events`, oldest first)."""

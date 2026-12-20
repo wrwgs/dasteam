@@ -63,13 +63,13 @@ const controls = [], termControl = (c, action, b) => controls.push([c.name, acti
 const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
 let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
-const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
+const openDir = () => {}, addCard = (team, choice) => ({ team, choice, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
@@ -203,7 +203,7 @@ const teamNodes = () => ids.roster.firstElementChild.children;
 const teamOf = i => [teamNodes()[i].children[0].textContent, teamNodes()[i].children[1].children.map(nameOf)];
 const header = c => c.box.children[0];
 // All teams: a card per member of each managed team, by team and member, each with its team in its
-// header; each team's roster entry leads to its own card. Add member and the host need one team.
+// header; each team's roster entry leads to its own card. Only the host label needs one team.
 ui.topic = null;
 show(two);
 const t = T.term.cards.get("term:t/ada"), u = T.term.cards.get("term:u/ada");
@@ -211,7 +211,7 @@ assert.ok(t && u && t !== u);
 assert.deepEqual([t.id, t.topic, u.id, u.topic, T.term.cards.size], ["term:t/ada", "t", "term:u/ada", "u", 2]);
 assert.deepEqual([teamOf(0), teamOf(1)], [["t", ["T:Ada", "Plain"]], ["u", ["T:Ada"]]]);
 assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(u)).slice(0, 2)], [["Ada", "t"], ["Ada", "u"]]);
-assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [true, ""]);
+assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [false, ""]);
 // Ada of u never joined: her entry does not show the state of Ada of t, who did.
 assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
 assert.ok(!texts_(entry(teamNodes()[0].children[1].children[0])).includes("not joined"));
@@ -237,7 +237,7 @@ assert.deepEqual([texts_(header(t)).slice(0, 2), ids.termaddbtn.hidden, texts.te
 ui.topic = null;
 show(two);
 const u2 = T.term.cards.get("term:u/ada");
-assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [true, ""]]);
+assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [false, ""]]);
 // The other team selected: t's card detaches, u's stays, closed in u's view, which has none open.
 ui.topic = "u";
 show(two);

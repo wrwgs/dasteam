@@ -27,7 +27,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg send --to A[,B] --kind K "text"` | Direct mail; also `--cc`, `--broadcast`, `--team T`, `--re ID`, `--task ID`, `--attach FILE` |
 | `msg ack ID [note]` | Receipt that wakes nobody; accepts a task linked to the message |
 | `msg status "line"`, `msg status --history` | Presence line, with its history |
-| `msg task add\|update\|list\|show`, `msg brief ID` | The task board and backlog; a task's brief for its owner |
+| `msg task add\|update\|move\|list\|show`, `msg brief ID` | The task board and backlog; a task's brief for its owner |
 | `msg who`, `msg digest`, `msg thread ID`, `msg search Q` | Roster, catch-up, a thread, full-text search |
 | `msg limit`, `msg quiet`, `msg standby`, `msg takeover` | Manager (and architect) controls: WIP limit, low-traffic members, no work for free slots, hand a member's work on |
 | `msg leave`, `msg retire "outcome"` | Leave; retire ends the session (a sub-agent's is removed) |
@@ -91,6 +91,7 @@ Every root member's `msg wait` requires `--status`, so each re-arm reports what 
 
 The task board (`msg task`) holds each task's owner, assigner, priority, kind (`task|bug|feature|chore`), state (`backlog|assigned|acked|in_progress|blocked|done|cancelled`), an optional linked pull request (`--pr owner/name#N`; its merge closes the task) and least level (`--level L6`). `msg task show` prints the task with its history of changes.
 
+- **Moving tasks.** `msg task move 12 34 --topic review` moves both tasks together or leaves both unchanged. You must be a manager or architect of each source team. The destination must already exist and be unarchived. Each task keeps its ID, owner, state and history, with one entry recording who moved it and between which teams. Done and cancelled tasks keep their state and owner regardless of membership or assignment flags. For other tasks, owners must belong to the destination. Use `--owner NAME` to substitute a destination member under the same assignment and ACK rules as `msg task update --owner`, or `--backlog` to clear ownership and the ACK deadline and return unfinished tasks to backlog. Assignment mail goes to the destination with the mover as sender, even if the mover has not joined that team. An open sub-agent task with a complete brief (goal, done-criterion and cap) cannot move, even before the sub-agent joins.
 - **Backlog.** A task without `--to` has no owner and no ACK deadline. Giving it an owner assigns it: the deadline starts (`--ack-min`) and the owner is mailed. The monitor alerts the task's owner and the managers on an overdue ACK (`ack_overdue`) and on a task without change for 4 hours (`task_stuck`).
 - **WIP limit.** `msg limit <member> <n>` (manager or architect) sets how many tasks a member works on at once. `msg who` shows `[n/limit]`; an assignment above it prints a warning and is not refused.
 - **Leaving with tasks.** A member retires only once it owns no open task, its sub-agents' included. `--tasks backlog` moves them to the backlog, `--tasks <Member>` to another member, who is mailed the list. A sub-agent's open tasks go to its parent whenever its session ends.

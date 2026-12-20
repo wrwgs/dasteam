@@ -13,6 +13,7 @@ from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
+from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue import results, source
 from dasteam.queue.cli import COMMANDS, run_cli
 from dasteam.store.db import LocalStore
@@ -89,6 +90,14 @@ class TestQueueRemote(TempDirCase):
         ])
 
     def test_each_command_with_a_remote_store(self) -> None:
+        self.store.create_topic("other")
+        task = self.store.add_task(topic="team", title="Review", assigner="Arch", owner="Dev", notify=False)
+        with mock.patch.dict(os.environ, DASTEAM_TOKEN="test-token"), contextlib.redirect_stdout(io.StringIO()):
+            rc = msg_cli(["--home", str(self.home), "--url", self.url, "task", "move", str(task["id"]),
+                          "--as", "Arch", "--topic", "other", "--backlog"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_task(task_id=task["id"])["topic"], "other")
+
         jid = self.submit_writer()
         recipe = ("--file", str(self.graph), "check")
         manifest = self.tmp / "manifest.json"

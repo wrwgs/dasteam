@@ -934,7 +934,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tterm .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
 .tterm .xterm-viewport::-webkit-scrollbar-thumb { background: var(--faint); border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
 @supports not selector(::-webkit-scrollbar) { .tterm .xterm-viewport { scrollbar-width: thin; scrollbar-color: var(--faint) transparent; } }
-.taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
+.taddform { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
 .taddform textarea { min-height: 4.5em; resize: vertical; width: 100%; }
@@ -998,7 +998,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -1728,6 +1728,7 @@ function renderFilters(s) {
   const topics = new Set();
   for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
   for (const m of s.messages) topics.add(m.topic);
+  for (const t of s.managed || []) topics.add(t.topic);  // even before the first member joins
   if (ui.topic) topics.add(ui.topic);  // a saved team may not be in this snapshot yet
   const sorted = [...topics].sort(), signature = JSON.stringify(sorted), select = document.getElementById("teamselect");
   // A live native popup keeps its own pending value and open option list. Reconcile on blur instead.
@@ -4457,7 +4458,7 @@ function addWrite(topic, saved) {
   all[topic] = saved;
   try { localStorage.setItem("dasteam-add-member", JSON.stringify(all)); } catch (e) {}
 }
-function addCard(team) {
+function addCard(team, choose = null) {
   const f = {};
   const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
   f.cli = el("select", { name: "cli" }, (team.clis || ["claude", "codex"]).map(x => el("option", { value: x, text: x })));
@@ -4502,7 +4503,9 @@ function addCard(team) {
   a.button = el("button", { type: "submit", text: "Add member" });
   a.bridgeNote = el("div", { class: "tnote bad tbridge" });
   const row = (label, field) => [el("label", { text: label }), field];
+  if (choose) a.choice = el("select", { id: "addteam", onchange: ev => choose(ev.target.value) });
   a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } }, a.bridgeNote,
+    ...(choose ? [el("label", { for: "addteam", text: "team" }), a.choice] : []),
     // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
@@ -4528,6 +4531,13 @@ function addPromptNote(a) {
 // did; it reports no code state when it is older than the check itself.
 function addSync(a, team) {
   a.team = team;
+  if (a.choice) {
+    const topics = term.teams.map(t => t.topic);
+    if ([...a.choice.children].map(o => o.value).join("\n") !== topics.join("\n")) {
+      a.choice.replaceChildren(...topics.map(value => el("option", { value, text: value })));
+      a.choice.value = team.topic;
+    }
+  }
   const f = a.f, hosts = team.ssh_hosts || [];
   if ([...f.host.children].slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
     const want = f.host.value || addSaved(team).host || "";
@@ -4579,6 +4589,7 @@ async function submitAdd(a) {
                  proxy: f.proxy.value || null, host: f.host.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
+  if (a.choice) a.choice.disabled = true;
   a.button.disabled = true; a.note.className = "muted";
   a.note.textContent = body.name ? "adding… (moving a running member waits for its turn to end)"
                                  : "adding… (asking the model for a name in the team's theme)";
@@ -4589,9 +4600,32 @@ async function submitAdd(a) {
     a.note.textContent = "";
     addPromptNote(a);
     f.name.value = ""; f.model.value = ""; f.args.value = "";
-    if (activePopup === "addmember") setPopup(null);
-  } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
+    if (a.form.isConnected && activePopup === "addmember") setPopup(null);
+  } catch (e) {
+    const error = String(e.message || e);
+    // A snapshot may have retired this form while the bridge was adding the member.
+    if (!a.form.isConnected) window.alert(`Could not add a member to ${a.team.topic}: ${error}`);
+    else { a.note.className = "tnote bad"; a.note.textContent = error; }
+  }
+  if (a.choice) a.choice.disabled = false;
   a.button.disabled = false;
+}
+// The popup's destination is independent of the dashboard filter in the all-teams view.
+function addShow(team) {
+  const choose = topic => {
+    const previous = term.add.f;
+    addShow(term.teams.find(t => t.topic === topic));
+    const next = term.add.f;
+    for (const key of ["name", "role", "model", "args"]) next[key].value = previous[key].value;
+    if ([...next.cli.options].some(o => o.value === previous.cli.value)) {
+      next.cli.value = previous.cli.value;
+      next.cli.dispatchEvent(new Event("change"));  // update gateway availability for this team
+    }
+    term.add.choice.focus();
+  };
+  term.add = addCard(team, ui.topic ? null : choose);
+  document.getElementById("addbody").replaceChildren(term.add.box);
+  setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
 }
 // The managed teams shown (`term.teams`), when the page has the token: those the team filter shows,
 // every managed team in the all-teams view. This keeps one terminal card per member of each, by its
@@ -4600,18 +4634,21 @@ async function submitAdd(a) {
 // attaches those this browser has open (`dasteam-layout`, by team and member), so they reopen after a
 // reload or when their team is shown again. A team no longer shown detaches its cards; those of the
 // teams still shown stay. A member removed from its team takes its card, and what this browser saved
-// of it, with it. Add member and the host label need one team: the selected team, when it is managed;
-// in the all-teams view there is none.
+// of it, with it.
 function termSync(s) {
   const teams = s.token ? (s.managed || []).filter(t => inTopic(t.topic)) : [];
   const team = ui.topic ? teams[0] || null : null;
   term.teams = teams;
-  if ((term.add ? term.add.team.topic : null) !== (team ? team.topic : null)) {
+  const destination = term.add && teams.find(t => t.topic === term.add.team.topic);
+  // Close a stale form instead of silently redirecting an in-progress submission.
+  const stale = term.add && (!destination || !!term.add.choice !== !ui.topic);
+  if (stale) {
     term.add = null;
     document.getElementById("addbody").replaceChildren();
-    if (activePopup === "addmember") setPopup(null);
   }
-  document.getElementById("termaddbtn").hidden = !team;
+  const addButton = document.getElementById("termaddbtn");
+  addButton.hidden = !teams.length;
+  addButton.title = team ? "add a member to this team" : "choose a team and add a member";
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
   const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
   for (const t of teams) {
@@ -4655,19 +4692,17 @@ function termSync(s) {
   }
   const focus = term.focusShell && term.cards.get(term.focusShell);
   if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
-  // Add member is a popup (the Team header's button): its form is built once per team.
-  if (team && !term.add) {
-    term.add = addCard(team);
-    document.getElementById("addbody").replaceChildren(term.add.box);
-    setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
-  } else if (team) addSync(term.add, team);
+  if (term.add) addSync(term.add, destination);
+  else if (teams.length) addShow(teams[0]);
+  // Closing renders again. Finish updating the destination before that nested render.
+  if (stale && activePopup === "addmember") setPopup(null);
 }
 function render() {
   if (!snap) return;
   const s = snap;
   applySettings(s.ui);
   renderHeader(s);
-  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
+  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("machines", [s.queue, s.host, s.machine_series], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));
