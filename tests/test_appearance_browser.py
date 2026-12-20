@@ -23,7 +23,6 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_files_dialog_and_terminal_file_links(self) -> None:
         subprocess.run(["node", "-e", FILES_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
-
     def test_header_control_spacing(self) -> None:
         subprocess.run(["node", "-e", HEADER_SPACING_BROWSER, str(PAGE)], check=True, env=os.environ)
 
@@ -363,13 +362,19 @@ let checks = 0;
 const check = (value, message) => { assert.ok(value, message); checks++; };
 const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
 const requests = [], files = new Map([
-  ["docs/note.txt", "/workspace/docs/note.txt"],
-  ["/workspace/docs/note.txt", "/workspace/docs/note.txt"],
+  ["documents/note.txt", "/workspace/documents/note.txt"],
+  ["/workspace/documents/note.txt", "/workspace/documents/note.txt"],
+  ["/workspace/documents/guide.md", "/workspace/documents/guide.md"],
+  ["/workspace/documents/large.txt", "/workspace/documents/large.txt"],
 ]);
+let note = { text: "alpha\nbeta\ngamma\n", version: "first" };
 const listings = new Map([
-  ["", { path: "/workspace", entries: [{ name: "docs", dir: true }, { name: "README.txt", dir: false, size: 12 }] }],
-  ["/workspace/docs", { path: "/workspace/docs", entries: [{ name: "note.txt", dir: false, size: 17 }] }],
+  ["", { path: "/workspace", entries: [{ name: "documents", dir: true }, { name: "README.txt", dir: false, size: 12 }] }],
+  ["/workspace/documents", { path: "/workspace/documents", entries: [
+    { name: "note.txt", dir: false, size: 17 }, { name: "guide.md", dir: false, size: 9 }, { name: "large.txt", dir: false, size: 2 ** 21 },
+  ] }],
 ]);
+const file = (path, data, truncated = false) => ({ path, ...data, size: truncated ? 2 ** 21 : Buffer.byteLength(data.text), truncated });
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
@@ -390,11 +395,28 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (url.pathname === "/term/demo/Alice/file") {
+    res.setHeader("content-type", "application/json");
+    if (req.method === "POST") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        const data = JSON.parse(body);
+        requests.push({ kind: "save", token: req.headers["x-dasteam-token"], ...data });
+        if (data.path !== "/workspace/documents/note.txt" || data.version !== note.version) {
+          res.writeHead(409); res.end(JSON.stringify({ error: "file changed" })); return;
+        }
+        note = { text: data.text, version: note.version + "-next" };
+        res.end(JSON.stringify(file(data.path, note)));
+      });
+      return;
+    }
     const requested = url.searchParams.get("path");
     requests.push({ kind: "file", path: requested, token: req.headers["x-dasteam-token"] });
-    res.setHeader("content-type", "application/json");
     if (!files.has(requested)) { res.writeHead(404); res.end(JSON.stringify({ error: "no such file" })); }
-    else res.end(JSON.stringify({ path: files.get(requested), text: "alpha\nbeta\ngamma\n", size: 17, truncated: false }));
+    else if (requested.endsWith("guide.md")) res.end(JSON.stringify(file(requested, { text: "# Guide\r\n", version: "guide" })));
+    else if (requested.endsWith("large.txt")) res.end(JSON.stringify(file(requested, { text: "file preview", edit_error: "File is too large to edit" }, true)));
+    else res.end(JSON.stringify(file(files.get(requested), note)));
     return;
   }
   res.writeHead(404); res.end();
@@ -430,27 +452,27 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => fileView.open && fileView.kind === "dir" && fileView.path === "/workspace");
     check(await page.locator("#sec-file").isVisible(), "the card's Files button opens its working directory");
     const rootNames = await page.locator("#filebody .fname").allTextContents();
-    check(rootNames.includes("docs") && rootNames.includes("README.txt"), "the real directory response renders directory and file entries");
+    check(rootNames.includes("documents") && rootNames.includes("README.txt"), "the real directory response renders directory and file entries");
     check(requests.length === 1 && requests[0].kind === "list" && requests[0].path === "" && requests[0].token === "browser-token",
           "Files requests the member's working directory with the page token");
-    await page.locator("#filebody .fent").filter({ hasText: "docs" }).click();
-    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
-    check(await page.locator("#fileinfo").textContent() === "1 entries" && await page.locator("#fileback").isVisible(),
+    await page.locator("#filebody .fent").filter({ hasText: "documents" }).click();
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/documents");
+    check(await page.locator("#fileinfo").textContent() === "3 entries" && await page.locator("#fileback").isVisible(),
           "a directory entry navigates in place and creates Back history");
     check((await page.locator("#filebody .fname").allTextContents()).includes("note.txt"), "the nested directory renders its served entries");
     await page.locator("#filebody .fent").filter({ hasText: "note.txt" }).click();
-    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt");
-    check(await page.locator("#filepath").textContent() === "/workspace/docs/note.txt" && await page.locator("#fileinfo").textContent() === "3 lines",
+    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/documents/note.txt");
+    check(await page.locator("#filepath").textContent() === "/workspace/documents/note.txt" && await page.locator("#fileinfo").textContent() === "3 lines",
           "a file entry opens the file at its resolved path");
     check((await page.locator("#filebody .fl").allTextContents()).join("") === "alpha\nbeta\ngamma\n", "the served file's lines render in the file card");
     await page.click("#filefiles");
-    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/documents");
     check(await page.locator("#filebody .fname").filter({ hasText: "note.txt" }).count() === 1, "the file card's Files button returns to its directory");
     await page.click("#fileback");
-    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt");
+    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/documents/note.txt");
     check(await page.locator("#filebody .fl").count() === 3, "Back returns from the directory to the file");
     await page.click("#fileback");
-    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/documents");
     check(await page.locator("#filebody .fname").filter({ hasText: "note.txt" }).count() === 1, "Back returns from the file to its directory");
     await page.click("#fileclose");
     await page.waitForFunction(() => !fileView.open);
@@ -487,27 +509,138 @@ const server = http.createServer((req, res) => {
       await page.locator(".tcard .xterm-cursor-pointer").waitFor({ state: "attached", timeout: 5000 });
       check(await page.locator(".tcard .xterm-cursor-pointer").count() > 0, `${text} shows xterm's hover pointer`);
       await page.mouse.down(); await page.mouse.up();
-      await page.waitForFunction(() => fileView.open && fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt"
+      await page.waitForFunction(() => fileView.open && fileView.kind === "file" && fileView.path === "/workspace/documents/note.txt"
                                     && document.querySelectorAll("#filebody .fl").length === 3);
     };
-    await write("read docs/note.txt:2:3 now\r\n");
-    await clickLink("docs/note.txt:2:3");
+    await write("read documents/note.txt:2:3 now\r\n");
+    await clickLink("documents/note.txt:2:3");
     check(await page.locator("#fileinfo").textContent() === "3 lines · line 2", "a terminal path opens at its line");
     check(await page.locator("#filebody .fl.hit").getAttribute("data-n") === "2" && await page.locator("#filebody .fl.hit").textContent() === "beta\n",
           "the target source line is highlighted in the real file view");
-    const relative = requests.filter(r => r.kind === "file" && r.path === "docs/note.txt");
+    const relative = requests.filter(r => r.kind === "file" && r.path === "documents/note.txt");
     check(relative.length === 1 && relative[0].token === "browser-token", "the path link preserves its relative path and page token in the file request");
     await page.click("#fileclose");
     await page.waitForFunction(() => !fileView.open);
 
-    const absoluteBefore = requests.filter(r => r.kind === "file" && r.path === "/workspace/docs/note.txt").length;
-    await write("\u001b]8;;file:///workspace/docs/note.txt\u0007linked note\u001b]8;;\u0007\r\n");
+    const absoluteBefore = requests.filter(r => r.kind === "file" && r.path === "/workspace/documents/note.txt").length;
+    await write("\u001b]8;;file:///workspace/documents/note.txt\u0007linked note\u001b]8;;\u0007\r\n");
     await clickLink("linked note");
     check(await page.locator("#filebody .fl").count() === 3, "a file:// OSC 8 hyperlink opens the same real file view");
-    const absolute = requests.filter(r => r.kind === "file" && r.path === "/workspace/docs/note.txt");
+    const absolute = requests.filter(r => r.kind === "file" && r.path === "/workspace/documents/note.txt");
     check(absolute.length === absoluteBefore + 1 && absolute[absolute.length - 1].token === "browser-token",
           "the file:// link requests its absolute path with the page token");
-    console.log(`Files and terminal-link Chromium checks: ${checks}/20`);
+
+    const edit = page.locator("textarea.fedit");
+    const openEntry = name => page.locator("#filebody .fent").filter({ hasText: name }).click();
+    const startEdit = () => page.click("#fileedit");
+    const closeEditor = () => page.click("#fileclose");
+    await startEdit();
+    check(await edit.inputValue() === note.text, "Edit starts with the original text, including its final newline");
+    check(await page.locator("#filesave").isDisabled(), "Save is disabled before an edit");
+    await edit.fill("saved text\nwithout a final newline");
+    check(await page.locator("#filedirty").isVisible(), "editing marks unsaved changes");
+    let prompt = "";
+    const replyToPrompt = (accept) => page.once("dialog", dialog => {
+      prompt = dialog.message();
+      return accept ? dialog.accept() : dialog.dismiss();
+    });
+    replyToPrompt(false);
+    await closeEditor();
+    check(prompt.includes("unsaved changes") && await edit.inputValue() === "saved text\nwithout a final newline",
+          "cancelling Close keeps the source and the draft");
+    replyToPrompt(false);
+    const navigationRequests = requests.length;
+    await page.click("#filefiles");
+    check(requests.length === navigationRequests && await edit.isVisible(), "cancelling file navigation keeps the draft");
+    replyToPrompt(false);
+    await page.evaluate(() => location.reload());
+    check(await edit.isVisible(), "cancelling browser reload keeps the draft");
+    await edit.press("Control+s");
+    await page.locator("#fileedit").waitFor();
+    check(requests.at(-1).kind === "save" && requests.at(-1).token === "browser-token"
+          && requests.at(-1).path === "/workspace/documents/note.txt" && requests.at(-1).version === "first"
+          && note.text === "saved text\nwithout a final newline", "Ctrl-S sends the path, version and editor bytes with the dashboard token");
+    await page.click("#filefiles");
+    await openEntry("note.txt");
+    await startEdit();
+    check(await edit.inputValue() === note.text, "reopening the file fetches the saved text");
+    await edit.fill("draft");
+    note = { text: "changed elsewhere\n", version: "external" };
+    await page.click("#filesave");
+    await page.getByRole("button", { name: "Reload file" }).waitFor();
+    check(requests.at(-1).version === "first-next", "the next save uses the updated version");
+    check(await edit.inputValue() === "draft" && await page.getByText("The file changed on disk.", { exact: false }).isVisible()
+          && await page.locator("#filesave").isDisabled() && note.text === "changed elsewhere\n",
+          "409 explains the conflict, keeps the draft and prevents overwriting");
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "Copy changes" }).click();
+    check(await page.evaluate(() => navigator.clipboard.readText()) === "draft", "conflict copy writes the draft to the clipboard");
+    await page.getByText("Changes copied.", { exact: false }).waitFor();
+    await edit.fill("newer draft");
+    const conflictMessage = page.getByText("The file changed on disk.", { exact: false });
+    check(await conflictMessage.isVisible(), "typing clears the notice for a completed copy");
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = text => new Promise(resolve => {
+        window.finishCopy = () => { resolve(); return text; };
+      });
+    });
+    await page.getByRole("button", { name: "Copy changes" }).click();
+    await edit.fill("latest draft");
+    check(await page.evaluate(() => window.finishCopy()) === "newer draft", "pending copy uses the draft at the time of the click");
+    check(await conflictMessage.isVisible() && await page.getByRole("button", { name: "Copy changes" }).isVisible()
+          && await page.getByRole("button", { name: "Reload file" }).isVisible(), "pending copy cannot report success for a newer draft or remove conflict actions");
+    const backEntries = await page.evaluate(() => fileView.history.length);
+    replyToPrompt(false);
+    await page.click("#fileback");
+    check(await edit.isVisible() && await page.evaluate(() => fileView.history.length) === backEntries, "cancelling Back keeps the history and draft");
+    replyToPrompt(true);
+    await page.getByRole("button", { name: "Reload file" }).click();
+    await page.locator("#fileedit").waitFor();
+    check(await page.getByText("changed elsewhere", { exact: true }).isVisible(), "conflict reload shows the current saved file");
+    await startEdit();
+    await edit.fill("new uncommitted wording");
+    await page.click("#filediscard");
+    check(await page.getByText("changed elsewhere", { exact: true }).isVisible(), "Discard restores the saved view");
+
+    await page.click("#filefiles");
+    await openEntry("large.txt");
+    await page.getByText("file preview", { exact: true }).waitFor();
+    check(await page.locator("#fileedit").isHidden() && (await page.locator("#fileinfo").textContent()).includes("File is too large to edit"),
+          "truncated files have no Edit button and explain why");
+    await page.click("#filefiles");
+    await openEntry("guide.md");
+    await page.getByRole("heading", { name: "Guide", exact: true }).waitFor();
+    check(await page.locator("#fileedit").isHidden(), "rendered Markdown has no Edit button");
+    await page.click("#filemode");
+    await startEdit();
+    check(await page.locator("#filesave").isDisabled(), "opening CRLF source does not mark it edited");
+    const draft = "# Guide\n\nEdit documentation in the source view.\n\n"
+      + "This line wraps in the editor when the card is narrow. ".repeat(9) + "\n";
+    await edit.fill(draft);
+    const shots = process.env.DASTEAM_TEST_FILE_EDIT_SCREENSHOTS;
+    const checkWidth = async (width, height, name) => {
+      await page.setViewportSize({ width, height });
+      if (shots) await page.screenshot({ path: path.join(shots, `file-edit-${name}.png`) });
+      check(await edit.evaluate(e => e.clientWidth === e.parentElement.clientWidth && e.scrollWidth === e.clientWidth),
+            `${name} editor fills the card and wraps long lines`);
+      if (name === "phone") {
+        const layout = await page.evaluate(() => {
+          window.scrollTo(1000, scrollY);
+          const card = document.getElementById("sec-file").getBoundingClientRect();
+          return { scrollX, left: card.left, right: card.right, viewport: document.documentElement.clientWidth };
+        });
+        check(layout.scrollX === 0 && layout.left >= 0 && layout.right <= layout.viewport,
+              `phone page cannot scroll horizontally and the card fits the viewport: ${JSON.stringify(layout)}`);
+      }
+      for (const id of ["#filesave", "#filediscard"]) {
+        const box = await page.locator(id).boundingBox();
+        check(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height,
+              `${name} ${id} is reachable in the header`);
+      }
+    };
+    await checkWidth(1440, 900, "desktop");
+    await checkWidth(375, 812, "phone");
+    console.log(`Files, terminal links and editing Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
