@@ -367,10 +367,13 @@ def serve_until_signalled(
     never beats the handlers (a signal arriving during `ready` stops the loop as soon as it runs)."""
 
     stop = stop if stop is not None else threading.Event()
+    ended = threading.Event()  # the loop's own end, which releases the shutdown thread; `stop` is the caller's
 
     def _shutdown() -> None:
-        stop.wait()
-        server.shutdown()
+        while not ended.is_set():
+            if stop.wait(poll_interval):
+                server.shutdown()
+                return
 
     with handle_stop_signals(stop.set):
         if ready is not None:
@@ -379,4 +382,4 @@ def serve_until_signalled(
         try:
             server.serve_forever(poll_interval=poll_interval)
         finally:
-            stop.set()
+            ended.set()

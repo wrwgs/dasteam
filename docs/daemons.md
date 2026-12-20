@@ -26,15 +26,32 @@ One process runs four roles. Each keeps its own lock and runs on a thread of its
 | `web` | `web-<hostname>.lock` (one per container) | unless `[web] enabled = false` | `dasteam top --http` |
 | `managed` | `managed-<host>.lock` (one per managed host) | on a managed team's host, unless `[managed] enabled = false` | `dasteam managed serve` |
 
-- A role whose lock is held elsewhere waits as standby and takes the lock when its holder exits.
-  The monitor, one per store, thus fails over to the `serve` of another container.
+- A role whose lock is held elsewhere waits as standby. Failover is for a holder that is gone,
+  not for one restarting: once a standby has seen the lock held, it takes the lock only after it
+  has been free for 60 s (longer than a `dasteam restart serve`), so a restarting holder takes it
+  back first. A `serve` that finds a role's lock free at its start takes it at once. The monitor,
+  one per store, thus fails over to the `serve` of another container.
+- Each role reads and writes through a store of its own, opened when the role starts and closed
+  when it ends.
 - A role not wanted here is asked again every 5 s: a managed team created or rehosted here later
   gets its bridge without a restart.
 - A role that raises is logged and runs again alone after a back-off (1 s, doubling to 60 s); the
   others go on.
 - SIGTERM and SIGINT are handled once, in the main thread: every role stops and releases its lock.
+- The by-hand commands (`dasteam monitor`, `dasteam recovery`, `dasteam top --http`,
+  `dasteam managed serve`) take the same locks: while `serve` holds one, the command refuses to
+  start and names the holder, and while the command runs, `serve`'s role waits as standby.
 - `status` shows each role under `serve`, with the dashboard's link. `up`, `down` and `restart`
   take `serve`; given a role's name they refuse and name `serve`.
+
+### Where the monitor runs
+
+The monitor is one per store, but what it sees is its container's: the GitHub token it polls
+watched pull requests with (that container's `gh` login, `GH_TOKEN` or `GITHUB_TOKEN`), the host
+memory, swap and disk it samples for alerts (`disk_alert_gib`), and the Lake caches it prunes
+(`[monitor] lake_caches`, paths of that container). After a failover these are the standby
+container's: give the containers that may run it the same login and cache paths, or expect those
+checks to change with the holder. `dasteam status` names the host that holds the monitor.
 
 ## What a restart interrupts
 

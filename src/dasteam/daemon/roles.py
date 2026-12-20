@@ -147,12 +147,11 @@ ROLES: dict[str, Role] = {r.name: r for r in (
 class Control:
     """The daemons of one queue on this host."""
 
-    def __init__(self, config: DasteamConfig, queue: str, *, named: bool = False, store: Any = None) -> None:
+    def __init__(self, config: DasteamConfig, queue: str, *, named: bool = False) -> None:
         self.config = config
         self.queue = queue
         self.named = named  # several dispatchers: say which
         self.host = socket.gethostname()
-        self.store = store  # `serve`'s store, which `bridges_here` then reads instead of opening one
 
     def name(self, role: Role) -> str:
         return f"{role.name} {self.queue}" if role.per_queue and self.named else role.name
@@ -187,11 +186,11 @@ class Control:
         """Whether the configured store has a managed team for this host."""
         if self.config.managed.get("enabled", True) is False:
             return False
-        store = self.store if self.store is not None else open_store(self.config)
+        store = open_store(self.config)
         try:
             return store.managed_team(host=managed_host(os.environ)) is not None
         finally:
-            if store is not self.store and isinstance(store, LocalStore):
+            if isinstance(store, LocalStore):
                 store.close()
 
     def describe(self, role: Role, h: dict[str, Any]) -> str:

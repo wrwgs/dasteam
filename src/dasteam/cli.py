@@ -265,18 +265,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(a)
             return 0
 
-        store = open_store(config)
-
-        if args.cmd == "serve":
+        if args.cmd == "serve":  # each role opens its own store
             try:  # one per container
                 lock = singleton.acquire(roles.Control(config, "default").lock_path("serve"))  # held until exit
             except singleton.AlreadyRunning as e:
                 print(f"dasteam serve: {e}", file=sys.stderr)
                 return 1
             try:
-                return serve(store, config)
+                return serve(config)
             finally:
                 singleton.release(lock)
+
+        store = open_store(config)
         if args.cmd == "recovery":
             try:
                 lock = singleton.acquire(recovery.lock_path(config))
