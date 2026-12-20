@@ -73,11 +73,12 @@ ROOT = Path(__file__).resolve().parents[1]
 HAS_TMUX = shutil.which("tmux") is not None
 
 # A stand-in agent CLI: records its arguments and environment, then idles until it is told to exit.
+# Publish each capture atomically because wait_file reads it as soon as it appears.
 FAKE_CLI = """#!/bin/sh
 out="$FAKE_OUT/$(basename "$0")-${DASTEAM_MANAGED##*/}"
 { printf '%s\\n' "$@"; } > "$out.argv.tmp" && mv "$out.argv.tmp" "$out.argv"
-env > "$out.env"
-echo $$ > "$out.pid"
+env > "$out.env.tmp" && mv "$out.env.tmp" "$out.env"
+echo $$ > "$out.pid.tmp" && mv "$out.pid.tmp" "$out.pid"
 echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
 trap 'echo bye; exit 0' HUP
 while :; do sleep 1; done
@@ -323,10 +324,25 @@ class TestManagedTmux(unittest.TestCase):
         """Codex runs a thread's tool commands in the host's shared server, whose environment is not
         the client's: the member's session reaches them only through the thread's
         `shell_environment_policy.set`, so its first `msg join` passes `join_refusal`."""
+        # Hold the writer after the shell has opened its output file. A slow
+        # environment capture must stay invisible to wait_file until complete.
+        slow_env = """env() {
+    : > "$out.env-writing"
+    while [ ! -f "$out.env-release" ]; do sleep 0.05; done
+    command env
+}
+"""
+        (self.h.bin / "codex").write_text(FAKE_CLI.replace("#!/bin/sh\n", "#!/bin/sh\n" + slow_env, 1))
         self.mg.create("alpha")
         self.add("Ares", cli="codex")
         argv = self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines()
-        client = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "codex-Ares.env").splitlines()
+        env_path = self.h.out / "codex-Ares.env"
+        try:
+            self.h.wait_file(env_path.with_suffix(".env-writing"))
+            self.assertFalse(env_path.exists(), "fake Codex published its environment before writing it")
+        finally:
+            env_path.with_suffix(".env-release").touch()
+        client = dict(line.split("=", 1) for line in self.h.wait_file(env_path).splitlines()
                       if "=" in line)
         prefix = "shell_environment_policy.set."
         tool = {}  # what Codex sets in a tool command over the server's environment, here none of the member's

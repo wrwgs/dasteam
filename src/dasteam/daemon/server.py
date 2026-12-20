@@ -15,6 +15,7 @@ import signal
 import socket
 import socketserver
 import shutil
+import sys
 import threading
 import urllib.parse
 import uuid
@@ -440,6 +441,8 @@ def start_daemon(
     else:
         ThreadingHTTPServer.allow_reuse_address = True
         srv = ThreadingHTTPServer((host, int(port)), handler)
+    if any(q.git_root for q in config.queues.values()) and shutil.which("git") is None:
+        print("dasteam daemon: git_root is configured but git is not on PATH", file=sys.stderr, flush=True)
     return srv, broker
 
 
