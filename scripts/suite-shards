@@ -123,7 +123,8 @@ class TimingResult(unittest.TextTestResult):
 
     def stopTest(self, test: unittest.TestCase) -> None:
         elapsed = time.perf_counter() - self._started
-        name = test.id().split(".", 1)[0]
+        # Discovery from ROOT imports tests.test_*; keep measurements keyed by module_names().
+        name = test.__class__.__module__.removeprefix("tests.")
         self.durations[name] += elapsed
         self.counts[name] += 1
         super().stopTest(test)
@@ -165,7 +166,7 @@ def run_modules(names: list[str], timings: Path | None = None) -> int:
         for name in names:
             if name not in module_names():
                 raise ValueError(f"not a discovered test module: {name}")
-            suite.addTests(loader.discover(str(tests_dir), pattern=f"{name}.py", top_level_dir=str(tests_dir)))
+            suite.addTests(loader.discover(str(tests_dir), pattern=f"{name}.py", top_level_dir=str(ROOT)))
         runner = unittest.TextTestRunner(resultclass=TimingResult)
         result = runner.run(suite)
     if timings is not None:
