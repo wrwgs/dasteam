@@ -12,6 +12,7 @@ from typing import Any
 
 from ..queue import source
 from ..queue.eventlog import QueueEventLog
+from ..queue.manifest import pin_refused_team
 from ..util import (
     atomic_write_bytes,
     Conflict,
@@ -34,6 +35,10 @@ class QueueMixin:
     # ------------------------------------------------------------------
     # Queue Tables
     # ------------------------------------------------------------------
+
+    def queue_pin_teams(self, *, queue_name: str) -> list[str]:
+        """The coordinator's policy for preflight validation of a pinned job."""
+        return list(self.config.queue_config(queue_name).pin_teams)
 
     def submit_job(
         self,
@@ -63,6 +68,9 @@ class QueueMixin:
         first candidate no stored job has, so two jobs submitted in the same second never share one.
         An explicit `job_id` (tests) is taken as given and refused when a stored job has it. The
         label defaults to the id. Returns the stored job, its id included."""
+        # A remote submitter may have validated against a different queue config.
+        if manifest.get("pin") is not None and team not in self.queue_pin_teams(queue_name=queue_name):
+            raise UsageError(pin_refused_team(team))
         if approval not in (None, "pending", "approved"):
             raise UsageError(f"invalid approval {approval!r}")
         if busy_admission not in (None, "admitted") or (busy_admission and approval != "pending"):

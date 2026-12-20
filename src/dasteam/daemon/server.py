@@ -125,6 +125,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "resolve_alert",
     "dismiss_alert",
     "claim_alert_escalation",
+    "queue_pin_teams",
     "submit_job",
     "queue_project",
     "queue_promote",

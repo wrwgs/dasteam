@@ -53,7 +53,7 @@ class TestWithdraw(TempDirCase):
         _git(ws, "commit", "--quiet", "-m", "source")
         git_root = self.tmp / "git"
         cfg = load_config(home=self.tmp / "home")
-        qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, git_root=str(git_root))
+        qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, git_root=str(git_root), pin_teams=["default"])
         cfg.queues["default"] = qcfg
         store = LocalStore(cfg)
         c = Cluster(store, cfg, self.tmp, lock=False)

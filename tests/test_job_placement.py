@@ -157,7 +157,7 @@ class _Case(unittest.TestCase):
         self.ws.mkdir()
         self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
-                                             cpu_limit_cores=self.local_cores)
+                                             cpu_limit_cores=self.local_cores, pin_teams=["default"])
         self.store = LocalStore(self.cfg)
         self.c = Cluster(self.store, self.cfg, self.root, queue_name=QUEUE, coordinator=False)
         self.home = FakeTreeWorker(self.store, self.c.coordinator)

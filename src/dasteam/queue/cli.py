@@ -1338,7 +1338,9 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if args.pin_reason is not None:
         raw["pin_reason"] = args.pin_reason
 
-    pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
+    pinned = raw.get("pin") is not None
+    if pinned:  # refuse before taking and sending the workspace snapshot
+        qcfg = replace(qcfg, pin_teams=store.queue_pin_teams(queue_name=queue_name))
     manifest, warns = validate_manifest(
         raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
         capabilities=_defined_capabilities(store, queue_name),
