@@ -64,10 +64,6 @@
       "seconds": 14.045814,
       "tests": 30
     },
-    "test_collection_window": {
-      "seconds": 0.121007,
-      "tests": 7
-    },
     "test_containment": {
       "seconds": 0.113565,
       "tests": 8

@@ -1,8 +1,8 @@
 """The estimates the dispatcher plans and starts shards with (`Estimator`).
 
 Three predictors (the default, the learned model and the workload model, `workload_model.py`),
-each model behind its `PredictorSwitch` and beside its `ShadowRecorder`, the neighbour trackers
-their rolls read, and the collection window that gates new workload records. The dispatcher's
+each model behind its `PredictorSwitch` and beside its `ShadowRecorder`, and the neighbour
+trackers their rolls read. The dispatcher's
 tick asks four things of them: `prepare` (this tick's estimators), `estimate` (a shard on a
 worker, for `plan()`), `on_start` (the `start` event's estimate fields and shadow predictions)
 and `on_end` (score an outcome). Every failure of the workload model is noted once
@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
-from . import collection_window, workload_model
+from . import workload_model
 from .calibration import Calibrator
 from .eventlog import QueueShadowLog
 from .manifest import normalize_cmd_tokens
@@ -46,10 +46,7 @@ class Estimator:
         self.shadow = ShadowRecorder(qcfg, self.switch, shadow_log)
         self.workload_switch: PredictorSwitch | None = None
         self.workload_shadow: ShadowRecorder | None = None
-        self.collection_window: collection_window.CollectionWindow | None = None
         if qcfg.workload_identity:
-            self.collection_window = collection_window.CollectionWindow(
-                collection_window.permit_path(config.home, queue_name))
             self.init_workload()
         # The plan's estimates of waiting shards by (weights version, job, shard, attempt, machine or
         # the default's source, history version): kept from tick to tick while the shard waits in
@@ -122,8 +119,7 @@ class Estimator:
                                      raw=None if tagged else raw)
         default = self.default_event(history, legacy_spec)
         if (self.workload_neighbours is not None and self.workload_shadow is not None
-                and cand.spec.get("key_workload") and self.qcfg.workload_enabled(cand.spec.get("profile"))
-                and self.collection_open()):
+                and cand.spec.get("key_workload") and self.qcfg.workload_enabled(cand.spec.get("profile"))):
             payload = self._workload_start_payload(
                 history, cand, machine, key, now, tagged, self._legacy, self._workload)
             if payload is not None:
@@ -160,18 +156,6 @@ class Estimator:
             self.workload_switch = None
             self.workload_shadow = None
             self.note_failure("initialize", exc)
-
-    def collection_open(self) -> bool:
-        window = self.collection_window
-        if window is not None and window.allows_start():
-            return True
-        if window is not None:
-            self.note_failure("collect new starts: " + (window.closed_reason or "closed"), ValueError())
-        return False
-
-    def check_collection_at_start(self, default: dict[str, Any]) -> None:
-        if "workload_model" in default and not self.collection_open():
-            default.pop("workload_model")
 
     def _observe_workload(self, rec: dict[str, Any]) -> None:
         if self.workload_neighbours is not None:

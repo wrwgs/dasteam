@@ -856,7 +856,6 @@ class Dispatcher:
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
 
-        self.estimator.check_collection_at_start(default)
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],

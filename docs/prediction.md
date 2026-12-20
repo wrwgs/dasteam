@@ -139,53 +139,6 @@ the online ring's slot size stays in the logs for `train-init --workload-model`,
 original model and memory keys and collection stops; running attempts keep the estimate of their
 start, and both history keys stay.
 
-#### Fixed collection window
-
-Versioned records are written only while a local permit allows it. The operator sets one absolute
-UTC deadline and, before starting the dispatcher, creates the permit in its state directory on its
-machine, from the deployed checkout:
-
-```sh
-PYTHONPATH=src python3 - /path/to/state default <deadline, as YYYY-MM-DDTHH:MM:SSZ> <<'PYTHON'
-from datetime import datetime, timezone
-from pathlib import Path
-import sys
-from dasteam.queue.collection_window import arm, permit_path
-
-deadline = datetime.fromisoformat(sys.argv[3])
-if deadline.utcoffset() != timezone.utc.utcoffset(None):
-    raise SystemExit("the deadline must be in UTC")
-arm(permit_path(Path(sys.argv[1]), sys.argv[2]), deadline.timestamp())
-PYTHON
-```
-
-The permit also records the boot identity and the deadline on the boot clock (`CLOCK_BOOTTIME`,
-which counts suspend); both clocks must be before their deadlines, which assumes the wall clock was
-right when the permit was made. The dispatcher checks at its start and at each shard start, once
-more before it logs a prepared payload. A restart in the same boot keeps the deadlines; a new boot,
-a missing boot clock, or an invalid or missing permit closes collection. A forward jump of the wall
-clock between checks may go unseen but cannot extend the boot-clock deadline. The dispatcher never
-creates or extends a permit: a new collection needs a new permit, and an active one is not replaced
-in place.
-
-To stop early, on the dispatcher's machine:
-
-```sh
-PYTHONPATH=src python3 - /path/to/state default <<'PYTHON'
-from pathlib import Path
-import sys
-from dasteam.queue.collection_window import permit_path, stop
-
-stop(permit_path(Path(sys.argv[1]), sys.argv[2]))
-PYTHON
-```
-
-Collection stops for later starts; the receipts of starts already recorded are still processed. At
-expiry the dispatcher removes the permit and syncs the directory; when the removal cannot be made
-durable it still closes collection, and the removal is to be checked before a restart. A storage
-rollback that restores an old permit is outside the guarantee. The permit changes no admission,
-placement or tagged history row.
-
 ## Evaluating by replay
 
 Settings are chosen by replaying the queue's own history, split in time and never at random:
@@ -297,7 +250,7 @@ time, and omit them if the conditions may change before the attempt starts. The 
 `tree` placement (`home` or `host`) does not establish whether build artifacts can be reused.
 
 To analyze collected builds, select tagged build start events with a `workload_model`
-payload, written only for the allowed profiles and while the collection permit holds. Join the terminal event and any series line by `job`, `shard` and `attempt`.
+payload, written for the allowed profiles. Join the terminal event and any series line by `job`, `shard` and `attempt`.
 The terminal records carry optional outcome details and `memory_v1` when measured.
 Failed and preempted attempts carry no build outcome and can contribute censored
 measurements. An unmatched start or missing peak remains unknown. The outcome fields
