@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from .scheduler import (
     CandidateShard,
     History,
     PlanEstimate,
+    PlanResult,
     RunningShardView,
     WorkerView,
     advance_dag,
@@ -162,6 +164,131 @@ def track_idle(
         return True
     idle_since.pop(key, None)
     return False
+
+@dataclass
+class TickState:
+    """One tick's state (`Dispatcher.tick`): what its inputs gave and what its phases hand on, in
+    their order: `_tick_inputs`, `_reconcile`, `_memory_pressure`, `_plan_and_start`,
+    `_publish_commands`, `_summaries`. A field is set by the phase that names it and read by those
+    after it."""
+
+    # The tick's time, and whether it only drains (starts nothing).
+    now: float
+    drain: bool
+    # The history of finished runs (`_current_history`): the running shards' estimates and caps, the
+    # plan, the waiting work of admission control.
+    history: History
+    # The fair-share accounts, debited for each running shard (reconcile) and stored at the end.
+    accounts: Accounts
+    # The jobs a hold lets start (the queue's `hold`), None without a hold: for the plan.
+    hold_allow: set[str] | None
+    # The active jobs at the tick's start: what reconcile reconciles.
+    jobs: list[dict[str, Any]]
+    # Every worker's state, those online (`_load_workers`), and each worker's last command.
+    worker_states: dict[str, dict[str, Any]]
+    online_workers: dict[str, dict[str, Any]]
+    prev_cmds: dict[str, dict[str, Any]]
+    # Each worker's next command: the runs it keeps or starts, the units it kills, the receipts it
+    # may drop. Kills carried over from its last command first, then reconcile, memory pressure and
+    # the starts add to them; publish sends them.
+    next_runs: dict[str, dict[str, dict[str, Any]]]
+    next_kills: dict[str, set[str]]
+    next_acks: dict[str, set[str]]
+    # Per worker: the jobs whose checkouts it keeps (`tree_jobs` of its command).
+    tree_jobs: dict[str, set[str]]
+    # The shards running after reconcile, as the plan sees them (memory pressure drops a killed one).
+    running_views: list[RunningShardView] = field(default_factory=list)
+    # Measured CPU (cores) of each job's running shards by worker, for display only: a shard
+    # counts once it has a measured rate, until then as 0.
+    job_cpu_by_host: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Running shards using next to no CPU, for the monitor.
+    stalled: list[dict[str, Any]] = field(default_factory=list)
+    # Current private memory of each job's running shards.
+    job_mem_gib: dict[str, float] = field(default_factory=dict)
+    # What the memory pressure loop needs to find and update a victim shard: per running shard,
+    # (worker, token, job, spec).
+    remote_kill_targets: dict[tuple[str, str], tuple[str, str, dict[str, Any], dict[str, Any]]] = field(
+        default_factory=dict)
+    # The workers that preempted a shard this tick (backpressure for the plan), and the shards
+    # preempted (their wait is `preempted`, not the plan's).
+    worker_preempted: set[str] = field(default_factory=set)
+    preempted_keys: set[tuple[str, str]] = field(default_factory=set)
+    # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
+    credits: dict[str, list[float]] = field(default_factory=dict)
+    # Set by `_plan_and_start`: the active jobs after reconcile, those the plan saw (less the
+    # shards withheld), its result, each online worker's capabilities, the estimates' statistics,
+    # and the number of shards started.
+    active_jobs: list[dict[str, Any]] = field(default_factory=list)
+    plan_jobs: list[dict[str, Any]] = field(default_factory=list)
+    plan_res: PlanResult = field(default_factory=PlanResult)
+    worker_caps: dict[str, frozenset[str]] = field(default_factory=dict)
+    est_stats: dict[str, Any] = field(default_factory=dict)
+    started_n: int = 0
+
+    def add_job_cpu(self, job_id: str, host: str, cores: float) -> None:
+        by_host = self.job_cpu_by_host.setdefault(job_id, {})
+        by_host[host] = by_host.get(host, 0.0) + cores
+
+    def remote_tokens(self) -> dict[str, set[str]]:
+        """The tokens of the shards that still run, by worker: those reconcile kept
+        (`remote_kill_targets`; each branch that keeps a shard's token sets its target). Read by
+        reconcile's orphan sweep, before memory pressure: once that phase kills a victim, the
+        victim's target stays here though its shard no longer runs."""
+        tokens: dict[str, set[str]] = {}
+        for wname, tok, _, _ in self.remote_kill_targets.values():
+            tokens.setdefault(wname, set()).add(tok)
+        return tokens
+
+
+@dataclass
+class _JobRec:
+    """One job as reconcile goes through its shards (`Dispatcher._reconcile_job`)."""
+
+    job: dict[str, Any]
+    spec_by_id: dict[str, dict[str, Any]]
+    rows_by_id: dict[str, dict[str, Any]]
+    # Whether the whole job is cancelled, and the shards cancelled.
+    cancel_all: bool
+    cancel_shards: set[str]
+    # Its rows' changes, written at the end (`_settle_job`).
+    shard_updates: list[dict[str, Any]]
+    # Its hosts whose checkout is unusable, when changed this tick (`jobs.tree_unusable`).
+    tree_unusable: list[str] | None
+    # Where its build runs ran before this tick's changes (`_build_row`).
+    run_hosts: dict[str, str]
+    # Its build outputs' rows' changes (`build_hosts`).
+    build_updates: list[dict[str, Any]]
+
+
+@dataclass
+class _ShardRec:
+    """One running shard as reconcile sees it (`Dispatcher._reconcile_shard`)."""
+
+    sh: dict[str, Any]
+    sid: str
+    spec: dict[str, Any]
+    key: tuple[str, str]
+    att_n: int
+    # The estimate made at its start, for as long as it runs, and its reservation; its memory cap.
+    est: PlanEstimate
+    typical_gib: float
+    bound_gib: float
+    mean_gib: float | None
+    cap_gib: float
+    # Its worker, its attempt's token, the worker's state, whether it is online, its receipts and units.
+    wname: str
+    tok: str
+    wstate: dict[str, Any] | None
+    w_online: bool
+    w_receipts: dict[str, Any]
+    w_units: dict[str, Any]
+    started_at: float
+    # Its unit on the worker (None: not seen), its run in the worker's last command, and its time
+    # since its start.
+    u: dict[str, Any] | None
+    prev_run_spec: dict[str, Any] | None
+    elapsed: float
+
 
 class Dispatcher:
     def __init__(
@@ -1594,7 +1721,18 @@ class Dispatcher:
         self._source_sweep_thread.start()
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
-        """Run one scheduling & monitoring tick."""
+        """Run one scheduling & monitoring tick: its phases (below) over one state (`TickState`)."""
+        st = self._tick_inputs(drain)
+        self._reconcile(st)
+        self._memory_pressure(st)
+        self._plan_and_start(st)
+        self._publish_commands(st)
+        return self._summaries(st)
+
+    def _tick_inputs(self, drain: bool) -> TickState:
+        """The tick's inputs: its time, the history, the accounts, the hold, the active jobs, the
+        workers and their commands (kills carried over from the last one); and a sweep of the git
+        server, when due."""
         now = now_ts()
         self._keys_of = {}  # each job's keys, once this tick (`_job_keys`)
         self._write_lease()
@@ -1611,7 +1749,6 @@ class Dispatcher:
         next_runs: dict[str, dict[str, dict[str, Any]]] = {}
         next_kills: dict[str, set[str]] = {}
         next_acks: dict[str, set[str]] = {}
-        active_remote_tokens: dict[str, set[str]] = {}
         for wname, pcmd in prev_cmds.items():
             wstate = worker_states.get(wname)
             w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
@@ -1623,597 +1760,22 @@ class Dispatcher:
                 if ktok in w_units or seen_cmd_t < cmd_t:
                     next_kills.setdefault(wname, set()).add(str(ktok))
 
-        running_views: list[RunningShardView] = []
-        # Measured CPU (cores) of each job's running shards by worker, for display only: a shard
-        # counts once it has a measured rate, until then as 0.
-        job_cpu_by_host: dict[str, dict[str, float]] = {}
-
-        def add_job_cpu(job_id: str, host: str, cores: float) -> None:
-            by_host = job_cpu_by_host.setdefault(job_id, {})
-            by_host[host] = by_host.get(host, 0.0) + cores
-
-        stalled: list[dict[str, Any]] = []  # running shards using next to no CPU, for the monitor
-        job_mem_gib: dict[str, float] = {}  # current private memory of each job's running shards
-        # What the memory pressure loop needs to find and update a victim shard.
-        remote_kill_targets: dict[tuple[str, str], tuple[str, str, dict[str, Any], dict[str, Any]]] = {}
-        worker_preempted: set[str] = set()
-        preempted_keys: set[tuple[str, str]] = set()
-        # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
-        credits: dict[str, list[float]] = {}
-
         # Per worker: the jobs whose checkouts it keeps (`tree_jobs` of its command).
         tree_jobs: dict[str, set[str]] = {w: set() for w in online_workers}
+        return TickState(now=now, drain=drain, history=history, accounts=accounts, hold_allow=hold_allow, jobs=jobs,
+                         worker_states=worker_states, online_workers=online_workers, prev_cmds=prev_cmds,
+                         next_runs=next_runs, next_kills=next_kills, next_acks=next_acks, tree_jobs=tree_jobs)
 
-        # 1. Reconcile running shards, receipts, cancellations, and runaway caps (the workers)
+    def _reconcile(self, st: TickState) -> None:
+        """1. Reconcile running shards, receipts, cancellations, and runaway caps (the workers): each
+        job (`_reconcile_job`); then the shards that ended without a receipt, the orphaned receipts
+        and units, and the pending kills."""
         running_seen = 0
-        for job in jobs:
-            spec_by_id = shard_specs(job)
-            rows_by_id = {s["shard_id"]: s for s in job["shards"]}
-            cancel_all = bool(job.get("cancel_requested"))
-            cancel_shards = set(job.get("cancel_shards") or [])
-            shard_updates: list[dict[str, Any]] = []
-            tree_unusable: list[str] | None = None  # changed this tick (`jobs.tree_unusable`)
-            # Where its build runs ran before this tick's changes (`_build_row`).
-            run_hosts = {sh["shard_id"]: self._run_host(sh) for sh in job["shards"] if sh["state"] == "running"}
-            # The build outputs on a worker that is gone are lost with it (`_outputs_lost`).
-            build_updates: list[dict[str, Any]] = []
-            for host in sorted({r["host"] for r in job.get("build_hosts") or []}):
-                if host not in online_workers:
-                    build_updates.extend(self._outputs_lost(job, host, "worker offline", now))
-
-            for sh in job["shards"]:
-                sid = sh["shard_id"]
-                if sid not in spec_by_id:  # an instance row of a job from before #2555: nothing runs it
-                    continue
-                spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
-                key = (job["id"], sid)
-
-                if sh["state"] in ("pending", "ready") and (cancel_all or sid in cancel_shards):
-                    sh["state"] = "cancelled"
-                    sh["ended_at"] = now
-                    shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": now})
-                    continue
-
-                if sh["state"] != "running":
-                    continue
-
-                att_n = max(1, int(sh["attempts"]))
-                live = self._live_units.get(key)
-                # The estimate made at its start, for as long as it runs (the cap is containment).
-                est = self._running_est(key, att_n, spec, history)
-                running_seen += 1
-                typical_gib, bound_gib, mean_gib = est.typical_gib, est.bound_gib, est.mean_gib
-                if live:
-                    cap_gib = float(live["cap_gib"])
-                else:
-                    peak_gib = history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
-                    cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
-
-                sh_host = str(sh.get("attempt_host") or "")
-                wname = sh_host[len(REMOTE_HOST_PREFIX) :]
-                tok = str(sh.get("attempt_token") or "")
-                wstate = worker_states.get(wname)
-                w_online = wname in online_workers
-                w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
-                w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
-                started_at = float(sh.get("started_at") or now)
-
-                # 1a. Remote receipt arrived
-                if tok and tok in w_receipts:
-                    rec = w_receipts[tok]
-                    next_acks.setdefault(wname, set()).add(tok)
-                    times = _receipt_times(rec)
-                    prep = rec.get("tree_preparation")
-                    if isinstance(prep, dict):
-                        self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
-                                          attempt=att_n, **prep)
-                    else:
-                        prep = {}
-                    for note in (rec.get("delivered") or {}).get("notes") or []:
-                        # What its worker did not deliver of the attempt as it is (`attempt_files`).
-                        self.events.event("attempt_files", now, worker=wname, job=job["id"], shard=sid,
-                                          attempt=att_n, note=str(note))
-                    rc = int(rec.get("exit_code", 1))
-                    wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
-                    peak_gib = float(rec.get("peak_gib", 0.0))
-                    cpu_s = float(rec.get("cpu_s", 0.0))
-                    unit_oom = bool(rec.get("unit_oom", False))
-                    oom_killed = bool(rec.get("oom_killed", False))
-                    cap_killed = bool(rec.get("cap_killed", False))
-                    mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
-                    self._add_credit(credits, wname, self._credit.end(
-                        key, worker=wname, now=min(now, started_at + wall_s), cpu_s=cpu_s,
-                        success=rc == 0 and not cap_killed and not (cancel_all or sid in cancel_shards),
-                        **self._standards(history, spec),
-                    ))
-
-                    if cap_killed:
-                        self.events.event(
-                            "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
-                            who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
-                            bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
-                            **self._workload_fields(spec),
-                        )
-                        self._record_shard_history(spec,
-                            anon_gib=peak_gib,
-                            mean_cores=max(mean_cores, float(spec["cores"])),
-                            wall_s=wall_s,
-                            exit_code=MEMORY_KILL_EXIT,
-                            typ_gib=typical_gib,
-                            censored=True,
-                        )
-                        self.store.create_alert(
-                            kind="mem_kill",
-                            detail=f"shard {job['id']}/{sid} on worker {wname} killed: {peak_gib:.1f}G > cap {cap_gib:.1f}G",
-                        )
-                        sh["state"] = "failed"
-                        sh["exit_code"] = MEMORY_KILL_EXIT
-                        sh["peak_gib"] = peak_gib
-                        sh["cpu_s"] = cpu_s
-                        sh["wall_s"] = wall_s
-                        sh["ended_at"] = now
-                        shard_updates.append({
-                            "shard_id": sid,
-                            "state": "failed",
-                            "exit_code": MEMORY_KILL_EXIT,
-                            "peak_gib": peak_gib,
-                            "cpu_s": cpu_s,
-                            "wall_s": wall_s,
-                            "ended_at": now,
-                        })
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        self._preemptions.pop(key, None)
-                        continue
-
-                    if (rc == KEYS_GONE_EXIT and sh.get("tree") == "host"
-                            and not (cancel_all or sid in cancel_shards)):
-                        # The outputs other jobs' builds left on that worker (rows `via` `key`)
-                        # are gone: a miss, like a refused fetch. The rows go, the shard is placed
-                        # again and its builds are built there. Never a failure of the shard or the job.
-                        self.events.event("build_keys_lost", now, worker=wname, job=job["id"], shard=sid,
-                                          attempt=att_n, reason=(prep or {}).get("reason", "keys gone"))
-                        for r in [r for r in job.get("build_hosts") or [] if r["host"] == wname and r.get("via") == "key"]:
-                            row = self._build_row(job, r["build_id"], None, wname, now)
-                            if row is not None:
-                                build_updates.append(row)
-                        if spec.get("instance_of"):
-                            sh["state"], sh["ended_at"] = "cancelled", now
-                        else:
-                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                        sh["ready_at"] = now
-                        shard_updates.append({
-                            "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
-                            "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
-                            **({"ended_at": now} if sh["state"] == "cancelled" else {}),
-                        })
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        continue
-
-                    if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
-                            and not (cancel_all or sid in cancel_shards)):
-                        # Its checkout could not be used: the job runs no more shards on that
-                        # worker (`jobs.tree_unusable`), its build
-                        # outputs there are lost, and the shard is placed again (an instance
-                        # there ends). Never a failure of the shard or the job.
-                        self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
-                                          attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
-                                          times=times, **self._workload_fields(spec))
-                        if wname not in job["tree_unusable"]:
-                            job["tree_unusable"] = [*job["tree_unusable"], wname]
-                            tree_unusable = job["tree_unusable"]
-                        build_updates.extend(self._outputs_lost(job, wname, "tree unusable", now))
-                        if spec.get("instance_of"):
-                            sh["state"], sh["ended_at"] = "cancelled", now
-                        else:
-                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                        sh["ready_at"] = now
-                        shard_updates.append({
-                            "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
-                            "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
-                            **({"ended_at": now} if sh["state"] == "cancelled" else {}),
-                        })
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        continue
-
-                    is_queue_oom = (
-                        oom_killed
-                        and not unit_oom
-                        and rc != 0
-                        and peak_gib < cap_gib * 0.9
-                        and not (cancel_all or sid in cancel_shards)
-                    )
-                    if is_queue_oom and bool(spec.get("idempotent")) and self._preemptions.get(key, 0) < self.qcfg.max_preemptions:
-                        self._preemptions[key] = self._preemptions.get(key, 0) + 1
-                        worker_preempted.add(wname)
-                        preempted_keys.add(key)
-                        self._record_shard_history(spec,
-                            anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
-                            mean_cores=mean_cores,
-                            wall_s=wall_s,
-                            exit_code=MEMORY_KILL_EXIT,
-                            typ_gib=typical_gib,
-                            censored=True,
-                        )
-                        self.events.event(
-                            "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
-                            attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
-                            **self._build_completion_fields(spec, rec, success=False),
-                            **self._workload_fields(spec),
-                        )
-                        sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                        sh["blocked_why"] = "preempted"
-                        shard_updates.append({
-                            "shard_id": sid,
-                            "state": sh["state"],
-                            "blocked_why": "preempted",
-                            "attempt_pid": None,
-                            "attempt_pgid": None,
-                            "attempt_host": None,
-                            "attempt_token": None,
-                        })
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        continue
-
-                    self._record_shard_history(spec,
-                        anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
-                        mean_gib=rec.get("mean_gib"),
-                        mean_cores=mean_cores,
-                        wall_s=wall_s,
-                        exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
-                        typ_gib=typical_gib,
-                        censored=oom_killed,
-                    )
-                    final_sh_state = (
-                        "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
-                    )
-                    if "source_ident" in rec and spec.get("kind") == "build":
-                        self._run_sources[(job["id"], sid)] = rec.get("source_ident")
-                        self._run_bytes[(job["id"], sid)] = rec.get("output_bytes")
-                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
-                    self.events.event(
-                        "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
-                        state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
-                        mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
-                        mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
-                        bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
-                        queue_oom=is_queue_oom,
-                        backend=str((wstate or {}).get("containment") or "remote"), times=times,
-                        **self._build_completion_fields(
-                            spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
-                        **self._workload_fields(spec),
-                        **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
-                    )
-                    self.estimator.on_end((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
-                                      mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
-                    self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, state=final_sh_state, wall_s=wall_s,
-                                     peak_gib=peak_gib)
-                    sh["state"] = final_sh_state
-                    sh["exit_code"] = rc
-                    sh["peak_gib"] = peak_gib
-                    sh["cpu_s"] = cpu_s
-                    sh["wall_s"] = wall_s
-                    sh["ended_at"] = now
-                    shard_updates.append({
-                        "shard_id": sid,
-                        "state": final_sh_state,
-                        "exit_code": rc,
-                        "peak_gib": peak_gib,
-                        "cpu_s": cpu_s,
-                        "wall_s": wall_s,
-                        "ended_at": now,
-                    })
-                    self._live_units.pop(key, None)
-                    self._lost_since.pop(key, None)
-                    self._preemptions.pop(key, None)
-                    continue
-
-                # 1b. Cancel remote running shard
-                if cancel_all or sid in cancel_shards:
-                    self.events.event(
-                        "cancel", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                        ran_s=round(now - started_at, 1), **self._workload_fields(spec),
-                    )
-                    if tok:
-                        next_kills.setdefault(wname, set()).add(tok)
-                    sh["state"] = "cancelled"
-                    sh["ended_at"] = now
-                    shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": now})
-                    self._live_units.pop(key, None)
-                    self._lost_since.pop(key, None)
-                    self._preemptions.pop(key, None)
-                    continue
-
-                # 1c. Remote live telemetry or lost-worker / missing-unit recovery
-                u = w_units.get(tok) if (w_online and tok) else None
-                prev_run_spec = ((prev_cmds.get(wname) or {}).get("run") or {}).get(tok)
-                expected_cores = est.cores
-                elapsed = max(0.0, now - started_at)
-
-                if u is not None and bool(u.get("alive", False)):
-                    self._lost_since.pop(key, None)
-                    if prev_run_spec:
-                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                    active_remote_tokens.setdefault(wname, set()).add(tok)
-                    r_pid = u.get("pid")
-                    r_pgid = u.get("pgid")
-                    if (r_pid and not sh.get("attempt_pid")) or (r_pgid and not sh.get("attempt_pgid")):
-                        shard_updates.append({"shard_id": sid, "attempt_pid": r_pid, "attempt_pgid": r_pgid})
-                    r_mem = float(u.get("mem_gib") or 0.0)
-                    r_cpu = float(u.get("cpu_s") or 0.0)
-                    # Older workers report only the CPU of the shard's live processes.
-                    r_cpu_used = float(u.get("cpu_used_s") if u.get("cpu_used_s") is not None else r_cpu)
-                    self._add_credit(credits, wname, self._credit.observe(
-                        key, worker=wname, now=now, cpu_s=r_cpu_used, **self._standards(history, spec),
-                    ))
-                    r_ema = float(u.get("ema_cores") if u.get("ema_cores") is not None else expected_cores)
-                    w_throttled = float((wstate or {}).get("throttled_cores") or 0.0)
-                    if elapsed < self.qcfg.ramp_s:
-                        counted_cores = expected_cores
-                    elif w_throttled >= 0.1:
-                        counted_cores = max(r_ema, expected_cores)
-                    else:
-                        counted_cores = r_ema
-                    job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + r_mem
-                    # Measured only: an older worker without `meas_cores` adds nothing.
-                    add_job_cpu(job["id"], wname, float(u.get("meas_cores") or 0.0))
-                    if track_idle(self._idle_since, key, r_ema, elapsed, self.qcfg.ramp_s, now):
-                        stalled.append({
-                            "job_id": job["id"], "shard_id": sid, "who": job["who"],
-                            "team": job.get("team", "default"), "label": str(job.get("label") or ""),
-                            "idle_since": self._idle_since[key], "mem_gib": round(r_mem, 2),
-                            "bound_gib": round(bound_gib, 2), "worker": wname,
-                        })
-                    overrun = max(1.0, r_ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
-                    accounts.debit(
-                        team=job.get("team", "default"),
-                        prio=effective_prio(job),
-                        who=job["who"],
-                        shard_s=5.0 * overrun,
-                        now=now,
-                    )
-                    remote_kill_targets[key] = (wname, tok, job, spec)
-                    running_views.append(
-                        RunningShardView(
-                            job_id=job["id"],
-                            shard_id=sid,
-                            who=job["who"],
-                            checkout_key=self._job_keys(job).checkout,
-                            team=job.get("team", "default"),
-                            prio=effective_prio(job),
-                            writes=list(spec.get("writes") or []),
-                            pools=dict(spec.get("pools") or {}),
-                            bound_gib=bound_gib,
-                            typical_gib=typical_gib,
-                            mean_gib=mean_gib,
-                            **_combined_view_fields(est),
-                            mem_gib=r_mem,
-                            counted_cores=counted_cores,
-                            started_at=started_at,
-                            expected_s=est.expected_s,
-                            timeout_s=spec.get("timeout_s"),
-                            idempotent=bool(spec.get("idempotent")),
-                            worker=wname,
-                            **_mapped_fields(
-                                est, job["id"],
-                                resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
-                            ),
-                        )
-                    )
-                    prev_peak = float(sh.get("peak_gib") or 0.0)
-                    prev_cpu = float(sh.get("cpu_s") or 0.0)
-                    if r_mem > prev_peak or r_cpu > prev_cpu + 0.1:
-                        shard_updates.append({
-                            "shard_id": sid,
-                            "peak_gib": round(max(prev_peak, r_mem), 4),
-                            "cpu_s": round(r_cpu, 3),
-                        })
-                    continue
-
-                # Worker hasn't picked up freshly dispatched token yet (<= 15s startup grace while online)
-                if w_online and u is None and elapsed <= 15.0:
-                    if prev_run_spec:
-                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                    active_remote_tokens.setdefault(wname, set()).add(tok)
-                    remote_kill_targets[key] = (wname, tok, job, spec)
-                    running_views.append(
-                        RunningShardView(
-                            job_id=job["id"],
-                            shard_id=sid,
-                            who=job["who"],
-                            checkout_key=self._job_keys(job).checkout,
-                            team=job.get("team", "default"),
-                            prio=effective_prio(job),
-                            writes=list(spec.get("writes") or []),
-                            pools=dict(spec.get("pools") or {}),
-                            bound_gib=bound_gib,
-                            typical_gib=typical_gib,
-                            mean_gib=mean_gib,
-                            **_combined_view_fields(est),
-                            mem_gib=0.0,
-                            counted_cores=expected_cores,
-                            started_at=started_at,
-                            expected_s=est.expected_s,
-                            timeout_s=spec.get("timeout_s"),
-                            idempotent=bool(spec.get("idempotent")),
-                            worker=wname,
-                            **_mapped_fields(est, job["id"], resident=0.0),
-                        )
-                    )
-                    continue
-
-                # Lost remote shard (unit dead without receipt, or worker stale > WORKER_STALE_S)
-                lost_t = self._lost_since.setdefault(key, now)
-                if (not w_online and (now - lost_t) >= 5.0) or (w_online and elapsed > 5.0 and (now - lost_t) >= 5.0):
-                    retry = bool(spec.get("idempotent") and att_n < self.qcfg.max_attempts)
-                    self.events.event(
-                        "lost", now, worker=wname, reason="worker_stale" if not w_online else "unit_gone",
-                        job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                        ran_s=round(elapsed, 1), retry=retry, **self._workload_fields(spec),
-                    )
-                    if tok:
-                        next_kills.setdefault(wname, set()).add(tok)
-                    if retry:
-                        sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                        sh["ready_at"] = now
-                        shard_updates.append({
-                            "shard_id": sid,
-                            "state": sh["state"],
-                            "ready_at": now,
-                            "attempt_pid": None,
-                            "attempt_pgid": None,
-                            "attempt_host": None,
-                            "attempt_token": None,
-                        })
-                        if w_online and tok:
-                            self._pending_remote_kills[key] = (wname, tok)
-                    else:
-                        sh["state"] = "failed"
-                        sh["exit_code"] = 137
-                        sh["ended_at"] = now
-                        shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
-                        self._preemptions.pop(key, None)
-                    self._live_units.pop(key, None)
-                    self._lost_since.pop(key, None)
-                else:
-                    # Keep write/pool locks held during the 5s lost grace window
-                    if prev_run_spec and w_online:
-                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                    active_remote_tokens.setdefault(wname, set()).add(tok)
-                    # A fresh pressure signal may still preempt this attempt during grace.
-                    remote_kill_targets[key] = (wname, tok, job, spec)
-                    running_views.append(
-                        RunningShardView(
-                            job_id=job["id"],
-                            shard_id=sid,
-                            who=job["who"],
-                            checkout_key=self._job_keys(job).checkout,
-                            team=job.get("team", "default"),
-                            prio=effective_prio(job),
-                            writes=list(spec.get("writes") or []),
-                            pools=dict(spec.get("pools") or {}),
-                            bound_gib=bound_gib,
-                            typical_gib=typical_gib,
-                            mean_gib=mean_gib,
-                            **_combined_view_fields(est),
-                            mem_gib=float(sh.get("peak_gib") or 0.0),
-                            counted_cores=expected_cores,
-                            started_at=started_at,
-                            expected_s=est.expected_s,
-                            timeout_s=spec.get("timeout_s"),
-                            idempotent=bool(spec.get("idempotent")),
-                            worker=wname,
-                            **_mapped_fields(est, job["id"], resident=0.0),
-                        )
-                    )
-
-            # A writer's result from another host is applied home (`results`); then the DAG advances.
-            shard_updates.extend(self._apply_rows(job, now, online_workers, unstored={
-                u["shard_id"] for u in shard_updates if "result" in u}))
-            # Advance DAG & check job terminal state
-            shard_updates.extend(advance_dag(job, now))
-            if job["state"] in ("queued", "running"):
-                shard_updates.extend(self._end_instances(job, now))
-            # An instance waiting on a worker the job's tree is unusable on ends; so does a pack
-            # waiting on a worker that is gone (its outputs went with it): the fetch waiting for
-            # it is built instead (`archive_miss`).
-            for sh in job["shards"]:
-                if (sh.get("instance_of") and sh["state"] in ("pending", "ready")
-                        and (instance_host(sh["shard_id"]) in (job.get("tree_unusable") or ())
-                             or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) not in online_workers))):
-                    sh["state"], sh["ended_at"] = "cancelled", now
-                    shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
-            # The build runs that ended or went back to wait this tick (`build_hosts`).
-            ended: dict[str, str] = {}
-            for u in shard_updates:
-                if "state" in u:
-                    ended[u["shard_id"]] = u["state"]
-            spec_by_id = shard_specs(job)  # with the rows made this tick (instances, `via`)
-            for sid, state in list(ended.items()):
-                # A fetch that did not fetch (no archive, other sources, its server went away, its
-                # pack failed or did not run) is built there instead: never a wait for outputs
-                # that will not come.
-                spec = spec_by_id.get(sid) or {}
-                if spec.get("archive") != "fetch" or state not in ("failed", "skipped"):
-                    continue
-                host = instance_host(sid)
-                if host not in online_workers:
-                    continue
-                sh = next(x for x in job["shards"] if x["shard_id"] == sid)
-                self.events.event("archive_miss", now, job=job["id"], who=job["who"], shard=sid,
-                                  host=host, exit=sh.get("exit_code"), state=state,
-                                  reason=self._archive_miss_reason(job, spec, sh, state))
-                sh.update(state="ready", ready_at=now, ended_at=None, archive_source=None)
-                shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now, "ended_at": None,
-                                      "archive_source": None})
-                row = self._build_row(job, sid, "pending", host, now, via=None)
-                if row is not None:
-                    build_updates.append(row)
-                ended[sid] = "ready"
-            spec_by_id = shard_specs(job)
-            for sid, state in ended.items():
-                spec = spec_by_id.get(sid) or {}
-                if spec.get("kind") != "build" or state == "running":
-                    continue
-                if spec.get("instance_of"):
-                    host = instance_host(sid)
-                elif sid in run_hosts:
-                    host = run_hosts[sid]
-                else:
-                    continue
-                lost_host = host not in online_workers
-                if state == "done" and not lost_host:
-                    # Its outputs' sources (archive transfer): what its run reported, else unknown.
-                    row = self._build_row(job, sid, "done", host, now,
-                                          source=self._run_sources.pop((job["id"], sid), None),
-                                          out_bytes=self._run_bytes.pop((job["id"], sid), None))
-                elif state == "failed" and not lost_host:
-                    row = self._build_row(job, sid, "failed", host, now)
-                elif state in ("ready", "pending") and spec_by_id.get(sid, {}).get("instance_of") and not lost_host:
-                    row = self._build_row(job, sid, "pending", host, now)  # an instance waits to run again
-                else:
-                    row = self._build_row(job, sid, None, host, now)
-                if row is not None:
-                    build_updates.append(row)
-            build_ids = {sid for sid, spec in spec_by_id.items()
-                         if spec.get("kind") == "build" and not spec.get("instance_of")}
-            newly_done = {u["shard_id"] for u in shard_updates if u.get("state") == "done"} & build_ids
-            build_rows = [sh for sh in job["shards"] if sh["shard_id"] in build_ids]
-            if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
-                                                and sh.get("ended_at") is not None for sh in build_rows):
-                hosts = {self._run_host(sh) for sh in build_rows}
-                starts = [float(sh["started_at"]) for sh in build_rows]
-                ends = [float(sh["ended_at"]) for sh in build_rows]
-                single_host = len(hosts) == 1
-                self.events.event("build_closure", now, job=job["id"],
-                                  host=next(iter(hosts)) if single_host else None,
-                                  single_host=single_host, build_shards=len(build_rows),
-                                  elapsed_s=round(max(ends) - min(starts), 3),
-                                  shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
-            term = job_terminal_state(job)
-            if term:
-                job["state"] = term
-                job["ended_at"] = now
-                self.store.update_job_state(
-                    job_id=job["id"], state=term, ended_at=now, shards=shard_updates, build_hosts=build_updates,
-                    tree_unusable=tree_unusable,
-                )
-                self._notify_job_terminal(job, term)
-            elif shard_updates or build_updates or tree_unusable is not None:
-                self.store.update_job_state(job_id=job["id"], shards=shard_updates, build_hosts=build_updates,
-                                            tree_unusable=tree_unusable)
-            if not term:  # a worker keeps the tree of a job while it has its outputs or runs a shard in it
-                for host in {r["host"] for r in job.get("build_hosts") or []} | {
-                        self._run_host(sh) for sh in job["shards"] if sh["state"] == "running" and sh.get("tree") == "host"}:
-                    if host in tree_jobs:
-                        tree_jobs[host].add(job["id"])
-        self._flush_held_results(jobs, now)
+        for job in st.jobs:
+            running_seen += self._reconcile_job(st, job)
+        self._flush_held_results(st.jobs, st.now)
         # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
-        running_keys = {(j["id"], sh["shard_id"]) for j in jobs for sh in j["shards"] if sh["state"] == "running"}
+        running_keys = {(j["id"], sh["shard_id"]) for j in st.jobs for sh in j["shards"] if sh["state"] == "running"}
         self._credit.retain(running_keys)
         self.estimator.retain(running_keys)
         for k in [k for k in self._start_est if k not in running_keys]:
@@ -2223,34 +1785,635 @@ class Dispatcher:
                 print(f"queue {self.queue_name}: est_restored {self._est_found}/{running_seen}", file=sys.stderr, flush=True)
             self._restored = None
 
+        active_remote_tokens = st.remote_tokens()
         # Acknowledge orphaned receipts and kill orphaned units on workers for tokens no longer running
-        for wname, wstate in worker_states.items():
+        for wname, wstate in st.worker_states.items():
             active_toks = active_remote_tokens.get(wname, set())
             for rtok in (wstate.get("receipts") or {}).keys():
                 if rtok not in active_toks:
-                    next_acks.setdefault(wname, set()).add(str(rtok))
+                    st.next_acks.setdefault(wname, set()).add(str(rtok))
             for utok in (wstate.get("units") or {}).keys():
                 if utok not in active_toks:
-                    next_kills.setdefault(wname, set()).add(str(utok))
+                    st.next_kills.setdefault(wname, set()).add(str(utok))
 
         # Prune completed remote kills; while an online worker still has a pending kill for a
         # requeued shard, keep that shard from re-launching on any host until confirmed dead.
         for pk_key in list(self._pending_remote_kills.keys()):
             pk_w, pk_tok = self._pending_remote_kills[pk_key]
-            w_units = ((worker_states.get(pk_w) or {}).get("units") or {})
-            if pk_w not in online_workers or (pk_tok not in next_kills.get(pk_w, set()) and pk_tok not in w_units):
+            w_units = ((st.worker_states.get(pk_w) or {}).get("units") or {})
+            if pk_w not in st.online_workers or (pk_tok not in st.next_kills.get(pk_w, set()) and pk_tok not in w_units):
                 self._pending_remote_kills.pop(pk_key, None)
 
+    def _reconcile_job(self, st: TickState, job: dict[str, Any]) -> int:
+        """Reconcile one job: each of its shards (`_reconcile_shard`), then what follows of them
+        (`_settle_job`). The number of its shards that run."""
+        spec_by_id = shard_specs(job)
+        rows_by_id = {s["shard_id"]: s for s in job["shards"]}
+        cancel_all = bool(job.get("cancel_requested"))
+        cancel_shards = set(job.get("cancel_shards") or [])
+        shard_updates: list[dict[str, Any]] = []
+        tree_unusable: list[str] | None = None  # changed this tick (`jobs.tree_unusable`)
+        # Where its build runs ran before this tick's changes (`_build_row`).
+        run_hosts = {sh["shard_id"]: self._run_host(sh) for sh in job["shards"] if sh["state"] == "running"}
+        # The build outputs on a worker that is gone are lost with it (`_outputs_lost`).
+        build_updates: list[dict[str, Any]] = []
+        for host in sorted({r["host"] for r in job.get("build_hosts") or []}):
+            if host not in st.online_workers:
+                build_updates.extend(self._outputs_lost(job, host, "worker offline", st.now))
+        jr = _JobRec(job=job, spec_by_id=spec_by_id, rows_by_id=rows_by_id, cancel_all=cancel_all,
+                     cancel_shards=cancel_shards, shard_updates=shard_updates, tree_unusable=tree_unusable,
+                     run_hosts=run_hosts, build_updates=build_updates)
+        running = 0
+        for sh in job["shards"]:
+            if self._reconcile_shard(st, jr, sh):
+                running += 1
+        self._settle_job(st, jr)
+        return running
+
+    def _reconcile_shard(self, st: TickState, jr: _JobRec, sh: dict[str, Any]) -> bool:
+        """Reconcile one shard row: cancel it while it waits; while it runs, by what its worker
+        shows (one method each): its receipt, its cancel, its telemetry, its start not seen yet, or
+        its loss. Whether it runs."""
+        sid = sh["shard_id"]
+        if sid not in jr.spec_by_id:  # an instance row of a job from before #2555: nothing runs it
+            return False
+        spec = planning_spec(jr.spec_by_id[sid], str(jr.job["manifest"].get("workspace") or ""))
+        key = (jr.job["id"], sid)
+
+        if sh["state"] in ("pending", "ready") and (jr.cancel_all or sid in jr.cancel_shards):
+            sh["state"] = "cancelled"
+            sh["ended_at"] = st.now
+            jr.shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": st.now})
+            return False
+
+        if sh["state"] != "running":
+            return False
+
+        att_n = max(1, int(sh["attempts"]))
+        live = self._live_units.get(key)
+        # The estimate made at its start, for as long as it runs (the cap is containment).
+        est = self._running_est(key, att_n, spec, st.history)
+        typical_gib, bound_gib, mean_gib = est.typical_gib, est.bound_gib, est.mean_gib
+        if live:
+            cap_gib = float(live["cap_gib"])
+        else:
+            peak_gib = st.history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
+            cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
+
+        sh_host = str(sh.get("attempt_host") or "")
+        wname = sh_host[len(REMOTE_HOST_PREFIX) :]
+        tok = str(sh.get("attempt_token") or "")
+        wstate = st.worker_states.get(wname)
+        w_online = wname in st.online_workers
+        w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
+        w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
+        started_at = float(sh.get("started_at") or st.now)
+        u = w_units.get(tok) if (w_online and tok) else None
+        prev_run_spec = ((st.prev_cmds.get(wname) or {}).get("run") or {}).get(tok)
+        elapsed = max(0.0, st.now - started_at)
+        sr = _ShardRec(sh=sh, sid=sid, spec=spec, key=key, att_n=att_n, est=est, typical_gib=typical_gib,
+                       bound_gib=bound_gib, mean_gib=mean_gib, cap_gib=cap_gib, wname=wname, tok=tok, wstate=wstate,
+                       w_online=w_online, w_receipts=w_receipts, w_units=w_units, started_at=started_at, u=u,
+                       prev_run_spec=prev_run_spec, elapsed=elapsed)
+
+        # 1a. Remote receipt arrived
+        if tok and tok in w_receipts:
+            self._shard_receipt(st, jr, sr)
+        # 1b. Cancel remote running shard
+        elif jr.cancel_all or sid in jr.cancel_shards:
+            self._shard_cancel(st, jr, sr)
+        # 1c. Remote live telemetry or lost-worker / missing-unit recovery
+        elif u is not None and bool(u.get("alive", False)):
+            self._shard_live(st, jr, sr)
+        # Worker hasn't picked up freshly dispatched token yet (<= 15s startup grace while online)
+        elif w_online and u is None and elapsed <= 15.0:
+            self._shard_starting(st, jr, sr)
+        # Lost remote shard (unit dead without receipt, or worker stale > WORKER_STALE_S)
+        else:
+            self._shard_lost(st, jr, sr)
+        return True
+
+    def _shard_receipt(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """1a. Its receipt arrived: it ended (killed at its cap, its build keys gone, its tree
+        unusable, preempted by an OOM of the queue's, or done, failed or cancelled)."""
+        rec = sr.w_receipts[sr.tok]
+        st.next_acks.setdefault(sr.wname, set()).add(sr.tok)
+        times = _receipt_times(rec)
+        prep = rec.get("tree_preparation")
+        if isinstance(prep, dict):
+            self.events.event("tree_preparation", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                              attempt=sr.att_n, **prep)
+        else:
+            prep = {}
+        for note in (rec.get("delivered") or {}).get("notes") or []:
+            # What its worker did not deliver of the attempt as it is (`attempt_files`).
+            self.events.event("attempt_files", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                              attempt=sr.att_n, note=str(note))
+        rc = int(rec.get("exit_code", 1))
+        wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
+        peak_gib = float(rec.get("peak_gib", 0.0))
+        cpu_s = float(rec.get("cpu_s", 0.0))
+        unit_oom = bool(rec.get("unit_oom", False))
+        oom_killed = bool(rec.get("oom_killed", False))
+        cap_killed = bool(rec.get("cap_killed", False))
+        mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
+        self._add_credit(st.credits, sr.wname, self._credit.end(
+            sr.key, worker=sr.wname, now=min(st.now, sr.started_at + wall_s), cpu_s=cpu_s,
+            success=rc == 0 and not cap_killed and not (jr.cancel_all or sr.sid in jr.cancel_shards),
+            **self._standards(st.history, sr.spec),
+        ))
+
+        if cap_killed:
+            self.events.event(
+                "kill", st.now, reason="cap", worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n,
+                who=jr.job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(sr.cap_gib, 2),
+                bound_gib=round(sr.bound_gib, 2), ran_s=round(wall_s, 1), times=times,
+                **self._workload_fields(sr.spec),
+            )
+            self._record_shard_history(sr.spec,
+                anon_gib=peak_gib,
+                mean_cores=max(mean_cores, float(sr.spec["cores"])),
+                wall_s=wall_s,
+                exit_code=MEMORY_KILL_EXIT,
+                typ_gib=sr.typical_gib,
+                censored=True,
+            )
+            self.store.create_alert(
+                kind="mem_kill",
+                detail=f"shard {jr.job['id']}/{sr.sid} on worker {sr.wname} killed: {peak_gib:.1f}G > cap {sr.cap_gib:.1f}G",
+            )
+            sr.sh["state"] = "failed"
+            sr.sh["exit_code"] = MEMORY_KILL_EXIT
+            sr.sh["peak_gib"] = peak_gib
+            sr.sh["cpu_s"] = cpu_s
+            sr.sh["wall_s"] = wall_s
+            sr.sh["ended_at"] = st.now
+            jr.shard_updates.append({
+                "shard_id": sr.sid,
+                "state": "failed",
+                "exit_code": MEMORY_KILL_EXIT,
+                "peak_gib": peak_gib,
+                "cpu_s": cpu_s,
+                "wall_s": wall_s,
+                "ended_at": st.now,
+            })
+            self._live_units.pop(sr.key, None)
+            self._lost_since.pop(sr.key, None)
+            self._preemptions.pop(sr.key, None)
+            return
+
+        if (rc == KEYS_GONE_EXIT and sr.sh.get("tree") == "host"
+                and not (jr.cancel_all or sr.sid in jr.cancel_shards)):
+            # The outputs other jobs' builds left on that worker (rows `via` `key`)
+            # are gone: a miss, like a refused fetch. The rows go, the shard is placed
+            # again and its builds are built there. Never a failure of the shard or the job.
+            self.events.event("build_keys_lost", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                              attempt=sr.att_n, reason=(prep or {}).get("reason", "keys gone"))
+            for r in [r for r in jr.job.get("build_hosts") or [] if r["host"] == sr.wname and r.get("via") == "key"]:
+                row = self._build_row(jr.job, r["build_id"], None, sr.wname, st.now)
+                if row is not None:
+                    jr.build_updates.append(row)
+            if sr.spec.get("instance_of"):
+                sr.sh["state"], sr.sh["ended_at"] = "cancelled", st.now
+            else:
+                sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+            sr.sh["ready_at"] = st.now
+            jr.shard_updates.append({
+                "shard_id": sr.sid, "state": sr.sh["state"], "ready_at": st.now, "attempt_pid": None,
+                "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                **({"ended_at": st.now} if sr.sh["state"] == "cancelled" else {}),
+            })
+            self._live_units.pop(sr.key, None)
+            self._lost_since.pop(sr.key, None)
+            return
+
+        if (rc == TREE_UNUSABLE_EXIT and sr.sh.get("tree") == "host"
+                and not (jr.cancel_all or sr.sid in jr.cancel_shards)):
+            # Its checkout could not be used: the job runs no more shards on that
+            # worker (`jobs.tree_unusable`), its build
+            # outputs there are lost, and the shard is placed again (an instance
+            # there ends). Never a failure of the shard or the job.
+            self.events.event("tree_unusable", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                              attempt=sr.att_n, reason=(prep or {}).get("reason", "tree unusable"),
+                              times=times, **self._workload_fields(sr.spec))
+            if sr.wname not in jr.job["tree_unusable"]:
+                jr.job["tree_unusable"] = [*jr.job["tree_unusable"], sr.wname]
+                jr.tree_unusable = jr.job["tree_unusable"]
+            jr.build_updates.extend(self._outputs_lost(jr.job, sr.wname, "tree unusable", st.now))
+            if sr.spec.get("instance_of"):
+                sr.sh["state"], sr.sh["ended_at"] = "cancelled", st.now
+            else:
+                sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+            sr.sh["ready_at"] = st.now
+            jr.shard_updates.append({
+                "shard_id": sr.sid, "state": sr.sh["state"], "ready_at": st.now, "attempt_pid": None,
+                "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                **({"ended_at": st.now} if sr.sh["state"] == "cancelled" else {}),
+            })
+            self._live_units.pop(sr.key, None)
+            self._lost_since.pop(sr.key, None)
+            return
+
+        is_queue_oom = (
+            oom_killed
+            and not unit_oom
+            and rc != 0
+            and peak_gib < sr.cap_gib * 0.9
+            and not (jr.cancel_all or sr.sid in jr.cancel_shards)
+        )
+        if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
+            self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
+            st.worker_preempted.add(sr.wname)
+            st.preempted_keys.add(sr.key)
+            self._record_shard_history(sr.spec,
+                anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
+                mean_cores=mean_cores,
+                wall_s=wall_s,
+                exit_code=MEMORY_KILL_EXIT,
+                typ_gib=sr.typical_gib,
+                censored=True,
+            )
+            self.events.event(
+                "preempt", st.now, reason="cgroup_oom", worker=sr.wname, requeued=True, job=jr.job["id"], shard=sr.sid,
+                attempt=sr.att_n, who=jr.job["who"], prio=effective_prio(jr.job), mem_gib=round(peak_gib, 2),
+                bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), ran_s=round(wall_s, 1), times=times,
+                **self._build_completion_fields(sr.spec, rec, success=False),
+                **self._workload_fields(sr.spec),
+            )
+            sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+            sr.sh["blocked_why"] = "preempted"
+            jr.shard_updates.append({
+                "shard_id": sr.sid,
+                "state": sr.sh["state"],
+                "blocked_why": "preempted",
+                "attempt_pid": None,
+                "attempt_pgid": None,
+                "attempt_host": None,
+                "attempt_token": None,
+            })
+            self._live_units.pop(sr.key, None)
+            self._lost_since.pop(sr.key, None)
+            return
+
+        self._record_shard_history(sr.spec,
+            anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
+            mean_gib=rec.get("mean_gib"),
+            mean_cores=mean_cores,
+            wall_s=wall_s,
+            exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
+            typ_gib=sr.typical_gib,
+            censored=oom_killed,
+        )
+        final_sh_state = (
+            "cancelled" if (jr.cancel_all or sr.sid in jr.cancel_shards) else ("done" if rc == 0 else "failed")
+        )
+        if "source_ident" in rec and sr.spec.get("kind") == "build":
+            self._run_sources[(jr.job["id"], sr.sid)] = rec.get("source_ident")
+            self._run_bytes[(jr.job["id"], sr.sid)] = rec.get("output_bytes")
+        self._take_result(jr.job, sr.sh, sr.spec, rec, jr.shard_updates, st.now, worker=sr.wname, state=final_sh_state)
+        self.events.event(
+            "end", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
+            prio=effective_prio(jr.job),
+            state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
+            mean_cores=round(mean_cores, 2), cores=sr.spec["cores"], peak_gib=round(peak_gib, 2),
+            mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
+            bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), oom_killed=oom_killed,
+            queue_oom=is_queue_oom,
+            backend=str((sr.wstate or {}).get("containment") or "remote"), times=times,
+            **self._build_completion_fields(
+                sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
+            **self._workload_fields(sr.spec),
+            **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
+        )
+        self.estimator.on_end((jr.job["id"], sr.sid), sr.att_n, state=final_sh_state, wall_s=wall_s,
+                          mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=st.now)
+        self._log_series(st.now, jr.job, sr.sh, sr.spec, sr.att_n, rec, worker=sr.wname, rc=rc, state=final_sh_state,
+                         wall_s=wall_s, peak_gib=peak_gib)
+        sr.sh["state"] = final_sh_state
+        sr.sh["exit_code"] = rc
+        sr.sh["peak_gib"] = peak_gib
+        sr.sh["cpu_s"] = cpu_s
+        sr.sh["wall_s"] = wall_s
+        sr.sh["ended_at"] = st.now
+        jr.shard_updates.append({
+            "shard_id": sr.sid,
+            "state": final_sh_state,
+            "exit_code": rc,
+            "peak_gib": peak_gib,
+            "cpu_s": cpu_s,
+            "wall_s": wall_s,
+            "ended_at": st.now,
+        })
+        self._live_units.pop(sr.key, None)
+        self._lost_since.pop(sr.key, None)
+        self._preemptions.pop(sr.key, None)
+
+    def _shard_cancel(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """1b. Cancelled while it runs: its unit is killed."""
+        self.events.event(
+            "cancel", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
+            ran_s=round(st.now - sr.started_at, 1), **self._workload_fields(sr.spec),
+        )
+        if sr.tok:
+            st.next_kills.setdefault(sr.wname, set()).add(sr.tok)
+        sr.sh["state"] = "cancelled"
+        sr.sh["ended_at"] = st.now
+        jr.shard_updates.append({"shard_id": sr.sid, "state": "cancelled", "ended_at": st.now})
+        self._live_units.pop(sr.key, None)
+        self._lost_since.pop(sr.key, None)
+        self._preemptions.pop(sr.key, None)
+
+    def _shard_live(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """1c. Its unit is alive: its telemetry, credit and debit; it runs on."""
+        self._lost_since.pop(sr.key, None)
+        if sr.prev_run_spec:
+            st.next_runs.setdefault(sr.wname, {})[sr.tok] = sr.prev_run_spec
+        r_pid = sr.u.get("pid")
+        r_pgid = sr.u.get("pgid")
+        if (r_pid and not sr.sh.get("attempt_pid")) or (r_pgid and not sr.sh.get("attempt_pgid")):
+            jr.shard_updates.append({"shard_id": sr.sid, "attempt_pid": r_pid, "attempt_pgid": r_pgid})
+        r_mem = float(sr.u.get("mem_gib") or 0.0)
+        r_cpu = float(sr.u.get("cpu_s") or 0.0)
+        # Older workers report only the CPU of the shard's live processes.
+        r_cpu_used = float(sr.u.get("cpu_used_s") if sr.u.get("cpu_used_s") is not None else r_cpu)
+        self._add_credit(st.credits, sr.wname, self._credit.observe(
+            sr.key, worker=sr.wname, now=st.now, cpu_s=r_cpu_used, **self._standards(st.history, sr.spec),
+        ))
+        r_ema = float(sr.u.get("ema_cores") if sr.u.get("ema_cores") is not None else sr.est.cores)
+        w_throttled = float((sr.wstate or {}).get("throttled_cores") or 0.0)
+        if sr.elapsed < self.qcfg.ramp_s:
+            counted_cores = sr.est.cores
+        elif w_throttled >= 0.1:
+            counted_cores = max(r_ema, sr.est.cores)
+        else:
+            counted_cores = r_ema
+        st.job_mem_gib[jr.job["id"]] = st.job_mem_gib.get(jr.job["id"], 0.0) + r_mem
+        # Measured only: an older worker without `meas_cores` adds nothing.
+        st.add_job_cpu(jr.job["id"], sr.wname, float(sr.u.get("meas_cores") or 0.0))
+        if track_idle(self._idle_since, sr.key, r_ema, sr.elapsed, self.qcfg.ramp_s, st.now):
+            st.stalled.append({
+                "job_id": jr.job["id"], "shard_id": sr.sid, "who": jr.job["who"],
+                "team": jr.job.get("team", "default"), "label": str(jr.job.get("label") or ""),
+                "idle_since": self._idle_since[sr.key], "mem_gib": round(r_mem, 2),
+                "bound_gib": round(sr.bound_gib, 2), "worker": sr.wname,
+            })
+        overrun = max(1.0, r_ema / max(0.5, float(sr.spec["cores"]))) if sr.elapsed >= self.qcfg.ramp_s else 1.0
+        st.accounts.debit(
+            team=jr.job.get("team", "default"),
+            prio=effective_prio(jr.job),
+            who=jr.job["who"],
+            shard_s=5.0 * overrun,
+            now=st.now,
+        )
+        st.remote_kill_targets[sr.key] = (sr.wname, sr.tok, jr.job, sr.spec)
+        st.running_views.append(
+            RunningShardView(
+                job_id=jr.job["id"],
+                shard_id=sr.sid,
+                who=jr.job["who"],
+                checkout_key=self._job_keys(jr.job).checkout,
+                team=jr.job.get("team", "default"),
+                prio=effective_prio(jr.job),
+                writes=list(sr.spec.get("writes") or []),
+                pools=dict(sr.spec.get("pools") or {}),
+                bound_gib=sr.bound_gib,
+                typical_gib=sr.typical_gib,
+                mean_gib=sr.mean_gib,
+                **_combined_view_fields(sr.est),
+                mem_gib=r_mem,
+                counted_cores=counted_cores,
+                started_at=sr.started_at,
+                expected_s=sr.est.expected_s,
+                timeout_s=sr.spec.get("timeout_s"),
+                idempotent=bool(sr.spec.get("idempotent")),
+                worker=sr.wname,
+                **_mapped_fields(
+                    sr.est, jr.job["id"],
+                    resident=float(sr.u["mapped_v1_gib"]) if sr.u.get("mapped_v1_gib") is not None else 0.0,
+                ),
+            )
+        )
+        prev_peak = float(sr.sh.get("peak_gib") or 0.0)
+        prev_cpu = float(sr.sh.get("cpu_s") or 0.0)
+        if r_mem > prev_peak or r_cpu > prev_cpu + 0.1:
+            jr.shard_updates.append({
+                "shard_id": sr.sid,
+                "peak_gib": round(max(prev_peak, r_mem), 4),
+                "cpu_s": round(r_cpu, 3),
+            })
+
+    def _shard_starting(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """Its worker has not shown its unit yet, within the startup grace: it runs on."""
+        if sr.prev_run_spec:
+            st.next_runs.setdefault(sr.wname, {})[sr.tok] = sr.prev_run_spec
+        st.remote_kill_targets[sr.key] = (sr.wname, sr.tok, jr.job, sr.spec)
+        st.running_views.append(
+            RunningShardView(
+                job_id=jr.job["id"],
+                shard_id=sr.sid,
+                who=jr.job["who"],
+                checkout_key=self._job_keys(jr.job).checkout,
+                team=jr.job.get("team", "default"),
+                prio=effective_prio(jr.job),
+                writes=list(sr.spec.get("writes") or []),
+                pools=dict(sr.spec.get("pools") or {}),
+                bound_gib=sr.bound_gib,
+                typical_gib=sr.typical_gib,
+                mean_gib=sr.mean_gib,
+                **_combined_view_fields(sr.est),
+                mem_gib=0.0,
+                counted_cores=sr.est.cores,
+                started_at=sr.started_at,
+                expected_s=sr.est.expected_s,
+                timeout_s=sr.spec.get("timeout_s"),
+                idempotent=bool(sr.spec.get("idempotent")),
+                worker=sr.wname,
+                **_mapped_fields(sr.est, jr.job["id"], resident=0.0),
+            )
+        )
+
+    def _shard_lost(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """Its unit is gone without a receipt, or its worker is stale: after the grace it is lost
+        (run again or failed); within it, it runs on."""
+        lost_t = self._lost_since.setdefault(sr.key, st.now)
+        if (not sr.w_online and (st.now - lost_t) >= 5.0) or (sr.w_online and sr.elapsed > 5.0 and (st.now - lost_t) >= 5.0):
+            retry = bool(sr.spec.get("idempotent") and sr.att_n < self.qcfg.max_attempts)
+            self.events.event(
+                "lost", st.now, worker=sr.wname, reason="worker_stale" if not sr.w_online else "unit_gone",
+                job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
+                ran_s=round(sr.elapsed, 1), retry=retry, **self._workload_fields(sr.spec),
+            )
+            if sr.tok:
+                st.next_kills.setdefault(sr.wname, set()).add(sr.tok)
+            if retry:
+                sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+                sr.sh["ready_at"] = st.now
+                jr.shard_updates.append({
+                    "shard_id": sr.sid,
+                    "state": sr.sh["state"],
+                    "ready_at": st.now,
+                    "attempt_pid": None,
+                    "attempt_pgid": None,
+                    "attempt_host": None,
+                    "attempt_token": None,
+                })
+                if sr.w_online and sr.tok:
+                    self._pending_remote_kills[sr.key] = (sr.wname, sr.tok)
+            else:
+                sr.sh["state"] = "failed"
+                sr.sh["exit_code"] = 137
+                sr.sh["ended_at"] = st.now
+                jr.shard_updates.append({"shard_id": sr.sid, "state": "failed", "exit_code": 137, "ended_at": st.now})
+                self._preemptions.pop(sr.key, None)
+            self._live_units.pop(sr.key, None)
+            self._lost_since.pop(sr.key, None)
+        else:
+            # Keep write/pool locks held during the 5s lost grace window
+            if sr.prev_run_spec and sr.w_online:
+                st.next_runs.setdefault(sr.wname, {})[sr.tok] = sr.prev_run_spec
+            # A fresh pressure signal may still preempt this attempt during grace.
+            st.remote_kill_targets[sr.key] = (sr.wname, sr.tok, jr.job, sr.spec)
+            st.running_views.append(
+                RunningShardView(
+                    job_id=jr.job["id"],
+                    shard_id=sr.sid,
+                    who=jr.job["who"],
+                    checkout_key=self._job_keys(jr.job).checkout,
+                    team=jr.job.get("team", "default"),
+                    prio=effective_prio(jr.job),
+                    writes=list(sr.spec.get("writes") or []),
+                    pools=dict(sr.spec.get("pools") or {}),
+                    bound_gib=sr.bound_gib,
+                    typical_gib=sr.typical_gib,
+                    mean_gib=sr.mean_gib,
+                    **_combined_view_fields(sr.est),
+                    mem_gib=float(sr.sh.get("peak_gib") or 0.0),
+                    counted_cores=sr.est.cores,
+                    started_at=sr.started_at,
+                    expected_s=sr.est.expected_s,
+                    timeout_s=sr.spec.get("timeout_s"),
+                    idempotent=bool(sr.spec.get("idempotent")),
+                    worker=sr.wname,
+                    **_mapped_fields(sr.est, jr.job["id"], resident=0.0),
+                )
+            )
+
+    def _settle_job(self, st: TickState, jr: _JobRec) -> None:
+        """What follows of the job's reconciled shards: results applied home, the DAG advanced,
+        instances ended, fetches built instead, the build rows, the job's end or its rows' changes
+        written, and the trees its workers keep."""
+        # A writer's result from another host is applied home (`results`); then the DAG advances.
+        jr.shard_updates.extend(self._apply_rows(jr.job, st.now, st.online_workers, unstored={
+            u["shard_id"] for u in jr.shard_updates if "result" in u}))
+        # Advance DAG & check job terminal state
+        jr.shard_updates.extend(advance_dag(jr.job, st.now))
+        if jr.job["state"] in ("queued", "running"):
+            jr.shard_updates.extend(self._end_instances(jr.job, st.now))
+        # An instance waiting on a worker the job's tree is unusable on ends; so does a pack
+        # waiting on a worker that is gone (its outputs went with it): the fetch waiting for
+        # it is built instead (`archive_miss`).
+        for sh in jr.job["shards"]:
+            if (sh.get("instance_of") and sh["state"] in ("pending", "ready")
+                    and (instance_host(sh["shard_id"]) in (jr.job.get("tree_unusable") or ())
+                         or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) not in st.online_workers))):
+                sh["state"], sh["ended_at"] = "cancelled", st.now
+                jr.shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": st.now})
+        # The build runs that ended or went back to wait this tick (`build_hosts`).
+        ended: dict[str, str] = {}
+        for u in jr.shard_updates:
+            if "state" in u:
+                ended[u["shard_id"]] = u["state"]
+        spec_by_id = shard_specs(jr.job)  # with the rows made this tick (instances, `via`)
+        for sid, state in list(ended.items()):
+            # A fetch that did not fetch (no archive, other sources, its server went away, its
+            # pack failed or did not run) is built there instead: never a wait for outputs
+            # that will not come.
+            spec = spec_by_id.get(sid) or {}
+            if spec.get("archive") != "fetch" or state not in ("failed", "skipped"):
+                continue
+            host = instance_host(sid)
+            if host not in st.online_workers:
+                continue
+            sh = next(x for x in jr.job["shards"] if x["shard_id"] == sid)
+            self.events.event("archive_miss", st.now, job=jr.job["id"], who=jr.job["who"], shard=sid,
+                              host=host, exit=sh.get("exit_code"), state=state,
+                              reason=self._archive_miss_reason(jr.job, spec, sh, state))
+            sh.update(state="ready", ready_at=st.now, ended_at=None, archive_source=None)
+            jr.shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": st.now, "ended_at": None,
+                                  "archive_source": None})
+            row = self._build_row(jr.job, sid, "pending", host, st.now, via=None)
+            if row is not None:
+                jr.build_updates.append(row)
+            ended[sid] = "ready"
+        spec_by_id = shard_specs(jr.job)
+        for sid, state in ended.items():
+            spec = spec_by_id.get(sid) or {}
+            if spec.get("kind") != "build" or state == "running":
+                continue
+            if spec.get("instance_of"):
+                host = instance_host(sid)
+            elif sid in jr.run_hosts:
+                host = jr.run_hosts[sid]
+            else:
+                continue
+            lost_host = host not in st.online_workers
+            if state == "done" and not lost_host:
+                # Its outputs' sources (archive transfer): what its run reported, else unknown.
+                row = self._build_row(jr.job, sid, "done", host, st.now,
+                                      source=self._run_sources.pop((jr.job["id"], sid), None),
+                                      out_bytes=self._run_bytes.pop((jr.job["id"], sid), None))
+            elif state == "failed" and not lost_host:
+                row = self._build_row(jr.job, sid, "failed", host, st.now)
+            elif state in ("ready", "pending") and spec_by_id.get(sid, {}).get("instance_of") and not lost_host:
+                row = self._build_row(jr.job, sid, "pending", host, st.now)  # an instance waits to run again
+            else:
+                row = self._build_row(jr.job, sid, None, host, st.now)
+            if row is not None:
+                jr.build_updates.append(row)
+        build_ids = {sid for sid, spec in spec_by_id.items()
+                     if spec.get("kind") == "build" and not spec.get("instance_of")}
+        newly_done = {u["shard_id"] for u in jr.shard_updates if u.get("state") == "done"} & build_ids
+        build_rows = [sh for sh in jr.job["shards"] if sh["shard_id"] in build_ids]
+        if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
+                                            and sh.get("ended_at") is not None for sh in build_rows):
+            hosts = {self._run_host(sh) for sh in build_rows}
+            starts = [float(sh["started_at"]) for sh in build_rows]
+            ends = [float(sh["ended_at"]) for sh in build_rows]
+            single_host = len(hosts) == 1
+            self.events.event("build_closure", st.now, job=jr.job["id"],
+                              host=next(iter(hosts)) if single_host else None,
+                              single_host=single_host, build_shards=len(build_rows),
+                              elapsed_s=round(max(ends) - min(starts), 3),
+                              shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
+        term = job_terminal_state(jr.job)
+        if term:
+            jr.job["state"] = term
+            jr.job["ended_at"] = st.now
+            self.store.update_job_state(
+                job_id=jr.job["id"], state=term, ended_at=st.now, shards=jr.shard_updates, build_hosts=jr.build_updates,
+                tree_unusable=jr.tree_unusable,
+            )
+            self._notify_job_terminal(jr.job, term)
+        elif jr.shard_updates or jr.build_updates or jr.tree_unusable is not None:
+            self.store.update_job_state(job_id=jr.job["id"], shards=jr.shard_updates, build_hosts=jr.build_updates,
+                                        tree_unusable=jr.tree_unusable)
+        if not term:  # a worker keeps the tree of a job while it has its outputs or runs a shard in it
+            for host in {r["host"] for r in jr.job.get("build_hosts") or []} | {
+                    self._run_host(sh) for sh in jr.job["shards"] if sh["state"] == "running" and sh.get("tree") == "host"}:
+                if host in st.tree_jobs:
+                    st.tree_jobs[host].add(jr.job["id"])
+
+    def _memory_pressure(self, st: TickState) -> None:
         # 2. Memory pressure response (strictly scoped to each pressured worker;
         # at most one eviction per fresh worker state snapshot and never while a kill is in flight)
-        for wname, wstate in sorted(online_workers.items()):
+        for wname, wstate in sorted(st.online_workers.items()):
             w_reason = wstate.get("pressure_reason")
             w_updated_at = float(wstate.get("_updated_at") or 0.0)
-            w_running = [r for r in running_views if r.worker == wname]
+            w_running = [r for r in st.running_views if r.worker == wname]
             if (
                 not w_reason
                 or not w_running
-                or next_kills.get(wname)
+                or st.next_kills.get(wname)
                 or w_updated_at <= self._last_worker_pressure_t.get(wname, 0.0)
             ):
                 continue
@@ -2270,19 +2433,19 @@ class Dispatcher:
             if not victim:
                 continue
             self._last_worker_pressure_t[wname] = w_updated_at
-            worker_preempted.add(wname)
+            st.worker_preempted.add(wname)
             vkey = (victim["job_id"], victim["shard_id"])
-            rtarget = remote_kill_targets.get(vkey)
+            rtarget = st.remote_kill_targets.get(vkey)
             vspec = {}
             vjob = {}
             vtok = ""
             if rtarget:
                 _, vtok, vjob, vspec = rtarget
                 if vtok:
-                    next_kills.setdefault(wname, set()).add(vtok)
-                    if wname in next_runs:
-                        next_runs[wname].pop(vtok, None)
-            ran_s = max(1.0, now - float(victim["started_at"]))
+                    st.next_kills.setdefault(wname, set()).add(vtok)
+                    if wname in st.next_runs:
+                        st.next_runs[wname].pop(vtok, None)
+            ran_s = max(1.0, st.now - float(victim["started_at"]))
             if vspec:
                 self._record_shard_history(vspec,
                     anon_gib=float(victim["mem_gib"]),
@@ -2305,11 +2468,11 @@ class Dispatcher:
                 }
             if can_requeue:
                 self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
-                preempted_keys.add(vkey)
+                st.preempted_keys.add(vkey)
                 if vtok:
                     self._pending_remote_kills[vkey] = (wname, vtok)
                 self.events.event(
-                    "preempt", now, worker=wname, reason=w_reason, requeued=True,
+                    "preempt", st.now, worker=wname, reason=w_reason, requeued=True,
                     job=victim["job_id"], shard=victim["shard_id"], who=vjob.get("who"),
                     prio=victim["prio"], mem_gib=round(victim["mem_gib"], 2),
                     bound_gib=round(victim["bound_gib"], 2), ran_s=round(ran_s, 1),
@@ -2332,7 +2495,7 @@ class Dispatcher:
                 # Keep victim in running_views this tick so its write/pool locks hold until kill is confirmed
             else:
                 self.events.event(
-                    "kill", now, worker=wname, reason=w_reason, job=victim["job_id"], shard=victim["shard_id"],
+                    "kill", st.now, worker=wname, reason=w_reason, job=victim["job_id"], shard=victim["shard_id"],
                     mem_gib=round(victim["mem_gib"], 2), bound_gib=round(victim["bound_gib"], 2),
                     headroom_gib=wstate.get("mem_headroom_gib"),
                     queue_mem_room_gib=wstate.get("queue_mem_room_gib"),
@@ -2350,22 +2513,24 @@ class Dispatcher:
                         "state": "failed",
                         "exit_code": MEMORY_KILL_EXIT,
                         "peak_gib": victim["mem_gib"],
-                        "ended_at": now,
+                        "ended_at": st.now,
                     }],
                 )
                 self._preemptions.pop(vkey, None)
-                running_views = [r for r in running_views if (r.job_id, r.shard_id) != vkey]
+                st.running_views = [r for r in st.running_views if (r.job_id, r.shard_id) != vkey]
             self._live_units.pop(vkey, None)
             self._lost_since.pop(vkey, None)
 
+    def _plan_and_start(self, st: TickState) -> None:
+        """3. The plan over the online workers, and the starts it admits."""
         # 3. Run the pure 4-stage planner across the online workers and launch admitted shards
         self._publish_probes()
         # Each online worker's capabilities: what it found by the current probes (else none yet).
-        worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in online_workers.items()}
+        st.worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in st.online_workers.items()}
         worker_views: list[WorkerView] = []
-        for wname, wstate in sorted(online_workers.items()):
-            w_running = [r for r in running_views if r.worker == wname]
-            w_bp = wstate.get("backpressure") or ("preempted" if wname in worker_preempted else None)
+        for wname, wstate in sorted(st.online_workers.items()):
+            w_running = [r for r in st.running_views if r.worker == wname]
+            w_bp = wstate.get("backpressure") or ("preempted" if wname in st.worker_preempted else None)
             w_ms = wstate.get("max_starts_per_tick")
             worker_views.append(
                 WorkerView(
@@ -2378,91 +2543,92 @@ class Dispatcher:
                     running=w_running,
                     backpressure=w_bp,
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
-                    capabilities=worker_caps[wname],
+                    capabilities=st.worker_caps[wname],
                     only=frozenset(wstate.get("only") or ()),
                 )
             )
 
-        active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
-        same_key_held = self._shared_builds(active_jobs, online_workers, now)
-        plan_jobs = active_jobs
+        st.active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        same_key_held = self._shared_builds(st.active_jobs, st.online_workers, st.now)
+        st.plan_jobs = st.active_jobs
         withheld = set(self._pending_remote_kills) | same_key_held
         if withheld:
-            plan_jobs = []
-            for j in active_jobs:
+            st.plan_jobs = []
+            for j in st.active_jobs:
                 if any((j["id"], s["shard_id"]) in withheld for s in j["shards"]):
                     j_copy = dict(j)
                     j_copy["shards"] = [s for s in j["shards"] if (j["id"], s["shard_id"]) not in withheld]
-                    plan_jobs.append(j_copy)
+                    st.plan_jobs.append(j_copy)
                 else:
-                    plan_jobs.append(j)
-            preempted_keys.update(self._pending_remote_kills.keys())
+                    st.plan_jobs.append(j)
+            st.preempted_keys.update(self._pending_remote_kills.keys())
         # The tick plans on one source per predictor (`Estimator.prepare`).
-        est_stats: dict[str, Any] = {}
-        plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in plan_jobs for s in j["shards"]}
-        self.estimator.prepare(history, now, plan_attempts, est_stats)
+        st.est_stats = {}
+        plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in st.plan_jobs for s in j["shards"]}
+        self.estimator.prepare(st.history, st.now, plan_attempts, st.est_stats)
 
         # A running build's predicted remaining time, as the running shard that builds it counts it.
-        remaining = {(r.job_id, r.shard_id): r.remaining_s(now) for r in running_views}
-        plan_res = plan(
-            jobs=plan_jobs,
-            running=running_views,
-            accounts=accounts,
-            history=history,
+        remaining = {(r.job_id, r.shard_id): r.remaining_s(st.now) for r in st.running_views}
+        st.plan_res = plan(
+            jobs=st.plan_jobs,
+            running=st.running_views,
+            accounts=st.accounts,
+            history=st.history,
             cfg=self.qcfg,
-            now=now,
-            hold_allow=hold_allow if not drain else set(),
+            now=st.now,
+            hold_allow=st.hold_allow if not st.drain else set(),
             workers=worker_views,
             estimate=self.estimator.estimate,
-            fetch_from=self._fetch_from(plan_jobs, remaining, online_workers),
+            fetch_from=self._fetch_from(st.plan_jobs, remaining, st.online_workers),
         )
-        est_stats["ms"] = round(est_stats["ms"], 1)
-        if est_stats["ms"] > EST_ALERT_MS:
+        st.est_stats["ms"] = round(st.est_stats["ms"], 1)
+        if st.est_stats["ms"] > EST_ALERT_MS:
             self.store.create_alert(
                 kind="est_slow", dedup_key=f"est_slow:{self.queue_name}",
-                detail=(f"queue {self.queue_name}: the model's estimates took {est_stats['ms']:.0f} ms in one tick "
-                        f"({est_stats['rolls']} rolls)"))
+                detail=(f"queue {self.queue_name}: the model's estimates took {st.est_stats['ms']:.0f} ms in one tick "
+                        f"({st.est_stats['rolls']} rolls)"))
 
-        skip_starts = drain
-        waits: dict[str, int] = {}
-        for why in plan_res.blocked_reasons.values():
-            waits[why] = waits.get(why, 0) + 1
 
-        jobs_by_id = {j["id"]: j for j in active_jobs}
-        started_n = 0
-        if not skip_starts:
-            for cand in plan_res.starts:
+        jobs_by_id = {j["id"]: j for j in st.active_jobs}
+        st.started_n = 0
+        if not st.drain:
+            for cand in st.plan_res.starts:
                 j = jobs_by_id[cand.job_id]
                 attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 key = (j["id"], cand.shard_id)
                 machine = str(cand.worker)
-                shadow, default = self.estimator.on_start(history, cand, key, now)
+                shadow, default = self.estimator.on_start(st.history, cand, key, st.now)
                 spec_run = self._dispatch_remote_shard(
-                    j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default)
-                next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
-                if cand.tree == "host" and machine in tree_jobs:
-                    tree_jobs[machine].add(j["id"])
+                    j, cand, cand.bound_gib, machine, st.online_workers[machine], st.now, shadow, default)
+                st.next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
+                if cand.tree == "host" and machine in st.tree_jobs:
+                    st.tree_jobs[machine].add(j["id"])
                 self.estimator.started(key, attempt_n, machine, shadow, default)
-                accounts.aged_dispatches += 1
-                started_n += 1
-            self._ask_builds(jobs_by_id, plan_res.host_builds, now, plan_res.fetch)
-            self._withdraw_builds(jobs_by_id, plan_res.wanted, {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
-        self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
-        archives_in_use = self._archives_in_use(plan_jobs)
-        limit_acks = self._worker_limits_restored(worker_states, now)
-        service_acks = self._worker_services_restarted(worker_states)
-        self._sync_worker_events(online_workers)
+                st.accounts.aged_dispatches += 1
+                st.started_n += 1
+            self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch)
+            self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
+                                  st.now)
+        self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
+
+    def _publish_commands(self, st: TickState) -> None:
+        """Each worker's command, published when it changed."""
+        archives_in_use = self._archives_in_use(st.plan_jobs)
+        limit_acks = self._worker_limits_restored(st.worker_states, st.now)
+        service_acks = self._worker_services_restarted(st.worker_states)
+        self._sync_worker_events(st.online_workers)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
-        all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
+        all_cmd_workers = (set(st.worker_states.keys()) | set(st.prev_cmds.keys()) | set(st.next_runs.keys())
+                           | set(st.next_kills.keys()) | set(st.next_acks.keys()))
         for wname in sorted(all_cmd_workers):
-            new_run = next_runs.get(wname, {})
-            new_kill = sorted(next_kills.get(wname, set()))
-            new_ack = sorted(next_acks.get(wname, set()))
+            new_run = st.next_runs.get(wname, {})
+            new_kill = sorted(st.next_kills.get(wname, set()))
+            new_ack = sorted(st.next_acks.get(wname, set()))
             new_limit_ack = limit_acks.get(wname, [])
             new_service_ack = service_acks.get(wname, [])
             # A worker releases the checkouts of jobs not listed (and not running there).
-            new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
-            pcmd = prev_cmds.get(wname) or {}
+            new_trees = sorted(st.tree_jobs[wname]) if wname in st.tree_jobs else None
+            pcmd = st.prev_cmds.get(wname) or {}
             if (
                 (pcmd.get("run") or {}) != new_run
                 or sorted(pcmd.get("kill") or []) != new_kill
@@ -2474,7 +2640,7 @@ class Dispatcher:
                 or pcmd.get("archives_in_use") != archives_in_use
             ):
                 new_cmd: dict[str, Any] = {
-                    "t": now,
+                    "t": st.now,
                     "dispatcher_host": host_name(),
                     "run": new_run,
                     "kill": new_kill,
@@ -2489,24 +2655,30 @@ class Dispatcher:
                     new_cmd["tree_jobs"] = new_trees
                 self._set_worker_cmd(wname, new_cmd)
 
+    def _summaries(self, st: TickState) -> dict[str, Any]:
+        """Admission control, the tick's event and summary, the waits, the accounts."""
+        waits: dict[str, int] = {}
+        for why in st.plan_res.blocked_reasons.values():
+            waits[why] = waits.get(why, 0) + 1
+
         busy = self._admission(
-            active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
+            st.active_jobs, st.history, set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now)
 
         # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
         # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
         # exclusive shard holds it or it drains for a waiting one.
-        started = [] if skip_starts else plan_res.starts
+        started = [] if st.drain else st.plan_res.starts
 
         def host_cpu_meas(host: str) -> float:
-            return round(sum((by_host.get(host, 0.0) for by_host in job_cpu_by_host.values()), 0.0), 2)
+            return round(sum((by_host.get(host, 0.0) for by_host in st.job_cpu_by_host.values()), 0.0), 2)
 
         def holds_exclusive(running: list[RunningShardView], starts: list[CandidateShard]) -> bool:
             return any(r.pools.get("exclusive", 0) > 0 for r in running) or any(
                 (c.spec.get("pools") or {}).get("exclusive", 0) > 0 for c in starts)
 
         workers_summary: dict[str, dict[str, Any]] = {}
-        for wname, wstate in sorted(online_workers.items()):
-            w_running = [r for r in running_views if r.worker == wname]
+        for wname, wstate in sorted(st.online_workers.items()):
+            w_running = [r for r in st.running_views if r.worker == wname]
             w_starts = [c for c in started if c.worker == wname]
             workers_summary[wname] = {
                 "running": len(w_running) + len(w_starts),
@@ -2527,9 +2699,9 @@ class Dispatcher:
                 "services_mem_gib": wstate.get("services_mem_gib"),
                 "mem_model": mem_model_summary(w_running, self.qcfg),
                 "exclusive": holds_exclusive(w_running, w_starts),
-                "draining": wname in plan_res.draining,
+                "draining": wname in st.plan_res.draining,
                 "capabilities": (None if self._probes and (wstate.get("capabilities") or {}).get("probes") != self._probes
-                                 else sorted(worker_caps[wname])),
+                                 else sorted(st.worker_caps[wname])),
             }
             # Its host's CPU as the worker measured it (`WORKER_CPU_FIELDS`); absent what a worker of
             # an earlier version does not report.
@@ -2538,65 +2710,67 @@ class Dispatcher:
                     workers_summary[wname][key] = wstate[wkey]
 
         tick_ev: dict[str, Any] = {
-            "running": len(running_views),
-            "started": started_n,
-            "waiting": len(plan_res.blocked_reasons),
+            "running": len(st.running_views),
+            "started": st.started_n,
+            "waiting": len(st.plan_res.blocked_reasons),
             "waits": waits,
-            "aged_hold": list(plan_res.aged_hold_for) if plan_res.aged_hold_for else None,
-            "shadow_s": plan_res.shadow_s,
-            "hold": hold_allow is not None,
-            "drain": drain,
+            "aged_hold": list(st.plan_res.aged_hold_for) if st.plan_res.aged_hold_for else None,
+            "shadow_s": st.plan_res.shadow_s,
+            "hold": st.hold_allow is not None,
+            "drain": st.drain,
             "waiting_core_h": busy["waiting_core_h"],
             "busy": busy["active"],
-            "est": est_stats,
+            "est": st.est_stats,
         }
         if workers_summary:
             tick_ev["workers"] = workers_summary
-        closed = self._delivered.add(now, {w: (r, u) for w, (r, u) in credits.items()}, len(running_views))
+        closed = self._delivered.add(st.now, {w: (r, u) for w, (r, u) in st.credits.items()}, len(st.running_views))
         if closed is not None:
-            self.events.event("window", now, **closed)
-        delivered = self._delivered.trailing(now)
+            self.events.event("window", st.now, **closed)
+        delivered = self._delivered.trailing(st.now)
         tick_ev["delivered"] = delivered
-        self.events.event("tick", now, **tick_ev)
-        self._log_host_waits(now, plan_res.host_waits)
+        self.events.event("tick", st.now, **tick_ev)
+        self._log_host_waits(st.now, st.plan_res.host_waits)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
-        started_keys = set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}
-        for j in active_jobs:
+        started_keys = set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}
+        for j in st.active_jobs:
             for sh in j["shards"]:
                 key = (j["id"], sh["shard_id"])
-                new_why = plan_res.blocked_reasons.get(key)
+                new_why = st.plan_res.blocked_reasons.get(key)
                 if (sh["state"] == "ready" and new_why is not None and new_why != sh.get("blocked_why")
-                        and key not in preempted_keys and key not in started_keys):
-                    self.events.event("wait", now, job=j["id"], shard=sh["shard_id"], old=sh.get("blocked_why"), new=new_why)
+                        and key not in st.preempted_keys and key not in started_keys):
+                    self.events.event("wait", st.now, job=j["id"], shard=sh["shard_id"], old=sh.get("blocked_why"),
+                                      new=new_why)
 
         # Persist blocked_why annotations for `queue list` (keep `"preempted"` on freshly preempted shards)
         blocked_by_job: dict[str, list[dict[str, Any]]] = {}
-        for (jid, sid), why in plan_res.blocked_reasons.items():
-            if (jid, sid) in preempted_keys:
+        for (jid, sid), why in st.plan_res.blocked_reasons.items():
+            if (jid, sid) in st.preempted_keys:
                 continue
             blocked_by_job.setdefault(jid, []).append({"shard_id": sid, "blocked_why": why})
         for jid, upd in blocked_by_job.items():
             self.store.update_job_state(job_id=jid, shards=upd)
 
-        self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
+        self.store.set_queue_meta(self.queue_name, "accounts", st.accounts.to_dict())
         tick_summary: dict[str, Any] = {
-            "t": now,
-            "running_shards": len(running_views) + started_n,
-            "started": started_n,
-            "hold": bool(hold_allow is not None),
-            "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()} for j, by_host in job_cpu_by_host.items()},
-            "stalled": stalled,
-            "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
+            "t": st.now,
+            "running_shards": len(st.running_views) + st.started_n,
+            "started": st.started_n,
+            "hold": bool(st.hold_allow is not None),
+            "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()}
+                                for j, by_host in st.job_cpu_by_host.items()},
+            "stalled": st.stalled,
+            "job_mem_gib": {k: round(v, 3) for k, v in st.job_mem_gib.items()},
             "delivered": delivered,
             "busy": busy,
-            "model": self.estimator.switch.info(now),
+            "model": self.estimator.switch.info(st.now),
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary
         # Forget shards that are no longer running.
-        live_stalled = {(x["job_id"], x["shard_id"]) for x in stalled}
+        live_stalled = {(x["job_id"], x["shard_id"]) for x in st.stalled}
         for k in [k for k in self._idle_since if k not in live_stalled]:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)

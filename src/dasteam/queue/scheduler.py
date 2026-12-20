@@ -2220,6 +2220,869 @@ def build_outputs(
     return state
 
 
+@dataclass
+class _Plan:
+    """One plan's state (`plan`): its inputs, and what its phases hand on, in their order:
+    `_candidates`, `_admission` (the exclusive drain and the job cap), placement (`_Placement`),
+    picking (`_aged_hold`, then `_fair_share`). A field is set by the phase that names it and read
+    by those after it."""
+
+    # The inputs (`plan`'s arguments).
+    jobs: list[dict[str, Any]]
+    running: list[RunningShardView]
+    accounts: Accounts
+    history: History
+    cfg: QueueConfig
+    now: float
+    hold_allow: set[str] | None
+    estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None
+    fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None
+    # Each online worker's capacity, which picking lowers by each start it commits there.
+    worker_states: list[_WorkerState]
+    jobs_by_id: dict[str, dict[str, Any]]
+    # The result: every phase adds to it.
+    res: PlanResult = field(default_factory=PlanResult)
+    # Each job's checkout and build keys, once per plan (`job_keys`): for the candidates and the
+    # shards placement estimates.
+    keys_of: dict[str, JobKeys] = field(default_factory=dict)
+    # The ready shards that may start, as `_candidates` found them: the host-waits summary counts
+    # all of them.
+    ready_cands: list[CandidateShard] = field(default_factory=list)
+    # Of them, those not held back by an exclusive drain (`_admission` removes the others):
+    # placement estimates them.
+    candidates: list[CandidateShard] = field(default_factory=list)
+    # Of those, the ones the job cap lets start (`_admission`), less those placement finds no host
+    # for: picking starts from them.
+    pool_cands: list[CandidateShard] = field(default_factory=list)
+    # The exclusive shard the hosts that may run it drain for (`_admission`), and the instance rows
+    # of the builds it needs: `_usable` reads them.
+    drain_lead: CandidateShard | None = None
+    lead_builds: frozenset[str] = frozenset()
+    # Each candidate's reason per host from its last admission check (`_pick_worker`), for the log.
+    host_why: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    # What picking commits starts against, set up by `_admission` from what runs: the write sets
+    # held (by landing tree), the build keys started (by checkout, `CandidateShard.build_key`),
+    # the pool units, the jobs and the number of shards running.
+    active_writes: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
+    keys_started: set[tuple[str | None, str]] = field(default_factory=set)
+    running_pools: dict[str, int] = field(default_factory=dict)
+    running_jobs: set[str] = field(default_factory=set)
+    running_count: int = 0
+    # The accounts' usage (`Accounts.totals`, from `_admission`) and the provisional debits of the
+    # starts committed (`_commit`): the fair-share order of placement and picking (`_fair_order`).
+    totals: dict[str, dict[str, float]] = field(default_factory=dict)
+    provisional: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def of(
+        cls,
+        *,
+        jobs: list[dict[str, Any]],
+        running: list[RunningShardView],
+        accounts: Accounts,
+        history: History,
+        cfg: QueueConfig,
+        now: float,
+        workers: list[WorkerView],
+        hold_allow: set[str] | None = None,
+        estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
+        fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
+    ) -> _Plan:
+        """The state of a plan of `plan`'s arguments, before its first phase."""
+        worker_states = [
+            _WorkerState(
+                name=w.name,
+                allow_exclusive=bool(w.allow_exclusive),
+                cpu_budget=max(1.0, float(w.cpu_budget)),
+                cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
+                cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
+                avail_room_gib=float(w.avail_room_gib),
+                active_mem_items=[r.mem_item for r in w.running],
+                mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
+                running=list(w.running),
+                running_count=len(w.running),
+                backpressure=w.backpressure,
+                max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
+                exclusive_running=_exclusive_units(w.running),
+                checkouts=bool(w.checkouts),
+                capabilities=frozenset(w.capabilities),
+                only=frozenset(w.only),
+            )
+            for w in workers
+        ]
+        return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
+                   hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
+                   jobs_by_id={job["id"]: job for job in jobs})
+
+    @staticmethod
+    def _pin(job: dict[str, Any]) -> str | None:
+        """The worker the job is pinned to."""
+        host = (job["manifest"].get("pin") or {}).get("host")
+        return None if host is None else str(host)
+
+    def _keys(self, job: dict[str, Any]) -> JobKeys:
+        got = self.keys_of.get(job["id"])
+        if got is None:
+            got = self.keys_of[job["id"]] = job_keys(job)
+        return got
+
+    def _candidates(self) -> None:
+        """The ready shards that may start (`candidates`): of the jobs queued or running and not
+        cancelled, those not held (`hold`) and not waiting for an architect (`approval`), with
+        their estimators."""
+        # Build ready candidate list
+        candidates: list[CandidateShard] = []
+        for job in self.jobs:
+            if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
+                continue
+            if self.hold_allow is not None and job["id"] not in self.hold_allow:
+                for sh in job["shards"]:
+                    if sh["state"] == "ready":
+                        self.res.blocked_reasons[(job["id"], sh["shard_id"])] = "hold"
+                continue
+            spec_by_id = shard_specs(job)
+            cancel_shards = set(job.get("cancel_shards") or [])
+            has_commit = isinstance(job["manifest"].get("source"), dict)
+            for sh in job["shards"]:
+                sid = sh["shard_id"]
+                if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":
+                    continue
+                spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
+                ready_at = float(sh.get("ready_at") or job["created_at"])
+                if job.get("approval") == "pending" and (
+                        job.get("busy_admission") == "admitted" or (spec.get("pools") or {}).get("exclusive", 0) > 0):
+                    # An architect decides: on exclusive shards, and on every shard of a job admitted
+                    # only because it asked for high while the queue was busy.
+                    self.res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
+                    continue
+                est = (default_plan_estimate(self.history, spec) if self.estimate is None
+                       else PlanEstimate(0.0, 0.0, None, 0.0, 0.0))
+                candidates.append(
+                    CandidateShard(
+                        job_id=job["id"],
+                        shard_id=sh["shard_id"],
+                        who=job["who"],
+                        team=job.get("team", "default"),
+                        prio=effective_prio(job),
+                        spec=spec,
+                        ready_at=ready_at,
+                        bound_gib=est.bound_gib,
+                        typical_gib=est.typical_gib,
+                        peak_gib=self.history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
+                        mean_gib=est.mean_gib,
+                        need_cores=est.cores,
+                        expected_s=est.expected_s,
+                        est=est if self.estimate is None else None,
+                        # An instance row runs its build on the host it names.
+                        target=instance_host(sid) if spec.get("instance_of") else None,
+                        has_commit=has_commit,
+                        requires=frozenset(spec.get("requires") or ()),
+                        pin=self._pin(job),
+                        tree_unusable=frozenset(job.get("tree_unusable") or ()),
+                        checkout_key=self._keys(job).checkout,
+                        # A build of a job that shares its checkout (`same-key-build` below).
+                        build_key=(self._keys(job).builds.get(sh["shard_id"])
+                                   if self._keys(job).shares and not spec.get("instance_of") else None),
+                    )
+                )
+
+        ready_cands = list(candidates)
+        if self.estimate is not None:
+            for c in candidates:
+                c.estimator = functools.partial(self.estimate, c)
+        by_job: dict[str, list[CandidateShard]] = {}
+        for c in candidates:
+            by_job.setdefault(c.job_id, []).append(c)
+        self.candidates, self.ready_cands = candidates, ready_cands
+
+    def _admission(self) -> None:
+        """Admission of the candidates: the exclusive drain, then the job cap (stage 1); and what
+        picking commits starts against."""
+        # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
+        # nothing of its own class or a lower one starts on a host that may run it (`draining`);
+        # otherwise a busy host never empties and the shard waits forever. Such shards still start on
+        # other workers, and a strictly higher class starts anywhere. Without a host that may run the
+        # lead no worker drains, else the drain would never end.
+        drain_lead: CandidateShard | None = None
+        lead_builds: frozenset[str] = frozenset()  # the instance rows of the builds the lead needs
+        excl = [c for c in self.candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
+        if excl:
+            drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
+            lead_specs = shard_specs(self.jobs_by_id[drain_lead.job_id])
+            before = builds_before(lead_specs, drain_lead.shard_id)
+            lead_builds = frozenset(sid for sid, sp in lead_specs.items() if sp.get("instance_of") in before)
+            for w in self.worker_states:
+                w.draining = w.allow_exclusive and w.eligible(drain_lead)
+            self.res.draining = [w.name for w in self.worker_states if w.draining]
+        self.drain_lead, self.lead_builds = drain_lead, lead_builds
+
+        if any(w.draining for w in self.worker_states):
+            kept: list[CandidateShard] = []
+            for c in self.candidates:
+                if any(self._usable(w, c) for w in self.worker_states):
+                    kept.append(c)
+                else:
+                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = self._host_reason(c) or "drain-for-exclusive"
+            self.candidates = kept
+
+        # Stage 1: Job-cap & class draining (global)
+        self.pool_cands, stage1_blocked = _stage1_jobcap_filter(self.candidates, self.running, self.cfg)
+        self.res.blocked_reasons.update(stage1_blocked)
+
+        # Track mutable global resources as we commit starts in this tick
+        self.active_writes = [(r.write_scope(), r.writes) for r in self.running if r.writes]
+        # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
+        self.keys_started = set()
+        self.running_pools = {}
+        for r in self.running:
+            for pk, pv in r.pools.items():
+                self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
+        self.running_jobs = {r.job_id for r in self.running}
+        self.running_count = len(self.running)
+        self.totals = self.accounts.totals(self.now)
+        self.provisional = {}
+
+    def _usable(self, w: _WorkerState, c: CandidateShard) -> bool:
+        """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
+        shard of `c`'s class or a higher one."""
+        if not w.eligible(c):
+            return False
+        return not (
+            w.draining
+            and self.drain_lead is not None
+            and c is not self.drain_lead
+            and not (c.job_id == self.drain_lead.job_id and c.shard_id in self.lead_builds)  # the lead waits for them
+            and PRIO_RANK[c.prio] >= PRIO_RANK[self.drain_lead.prio]
+        )
+
+    def _host_reason(self, c: CandidateShard) -> str | None:
+        """Why no host may run `c` whatever the load, None when one may: its pinned host offline
+        (`pinned:<host>`) or not taking it (`pinned:<host>:<its reason there>`), else the
+        capabilities no online host has (`needs_reason`)."""
+        if c.pin is not None:
+            pinned = next((w for w in self.worker_states if w.host == c.pin), None)
+            name = str(self.jobs_by_id[c.job_id]["manifest"]["pin"]["host"])
+            if pinned is None:
+                return f"pinned:{name}"
+            why = pinned.ineligible_reason(c, c.target)
+            return None if why is None else f"pinned:{name}:{why}"
+        return needs_reason(c.requires, (w.capabilities for w in self.worker_states))
+
+    def _no_host_reason(self, c: CandidateShard) -> str:
+        """Why no host is eligible for `c` (`_host_reason`), else no worker."""
+        return self._host_reason(c) or "no-worker"
+
+    def _fair_order(self, c: CandidateShard) -> tuple[Any, ...]:
+        """Stage 3's order: lower usage/weight ratio first, then priority, then ready_at."""
+        return (
+            self.accounts.fair_key(team=c.team, prio=c.prio, who=c.who, cfg=self.cfg, totals=self.totals,
+                                   provisional=self.provisional),
+            PRIO_RANK[c.prio],
+            c.ready_at,
+        )
+
+    def _writes_wait(self, cand: CandidateShard, host: str | None) -> float:
+        """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
+        remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
+        in a host tree, do not delay it."""
+        writes = cand.spec.get("writes") or []
+        scope = cand.write_scope(host)
+        return max(
+            (r.remaining_s(self.now) for r in self.running
+             if writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes)),
+            default=0.0,
+        )
+
+    def _pick_worker(
+        self,
+        cand: CandidateShard,
+        *,
+        held_cand: CandidateShard | None = None,
+        held_shadow: float = 0.0,
+    ) -> tuple[_WorkerState | None, str | None]:
+        """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`."""
+        noted = self.host_why[(cand.job_id, cand.shard_id)] = {}  # this check's reasons per host
+        cand_pools = cand.spec.get("pools") or {}
+        pool_why = _pool_conflict(cand_pools, self.running_pools, self.cfg)
+        if pool_why:
+            return None, pool_why
+        # Per-host exclusive conflicts rank with the pools: before writes, and before each host's
+        # backpressure, pacing and holds.
+        elig = [w for w in self.worker_states if self._usable(w, cand)]
+        excl_whys = [
+            _pool_conflict(
+                cand_pools,
+                self.running_pools,
+                self.cfg,
+                host_running_count=w.running_count,
+                host_exclusive=w.exclusive_running,
+            )
+            for w in elig
+        ]
+        if elig and all(excl_whys):
+            return None, excl_whys[0]
+        if cand.build_key is not None and (cand.checkout_key, cand.build_key) in self.keys_started:
+            # Another job's build of the same key starts this tick: this one's outputs come of it.
+            return None, "same-key-build"
+        if cand.spec.get("writes"):
+            cand_scope = cand.write_scope()
+            for scope, ws in self.active_writes:
+                if _write_sets_conflict(cand_scope, cand.spec["writes"], scope, ws):
+                    return None, "writes"
+
+        def admission(w: _WorkerState) -> str | None:
+            """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
+            return _check_admission(
+                cand,
+                cpu_avail=w.cpu_avail,
+                avail_room_gib=w.avail_room_gib,
+                active_mem_items=w.active_mem_items,
+                active_writes=self.active_writes,
+                cand_write_scope=cand.write_scope(w.host),
+                running_pools=self.running_pools,
+                total_running_count=self.running_count,
+                worker_running_count=w.running_count,
+                worker_exclusive=w.exclusive_running,
+                cfg=self.cfg,
+                worker=w.name,
+                mapped_parts=w.mapped_parts,
+                cand_part=candidate_mapped(cand, worker=w.name),
+            )
+
+        def only_why() -> str | None:
+            """When `cand` waits: a machine with room for it that takes only shards requiring one
+            of its `only` capabilities (`ineligible_reason`, as if not weighed onto a host) is the
+            reason it names."""
+            target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
+            return next((why for w in self.worker_states
+                         if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
+                         and w.backpressure is None and admission(w) is None), None)
+
+        if not elig:
+            return None, only_why() or self._no_host_reason(cand)
+
+        admitting: list[_WorkerState] = []
+        reasons: list[str] = []
+
+        def refuse(w: _WorkerState, why: str) -> None:
+            reasons.append(why)
+            noted[w.host] = why
+
+        for w, excl_why in zip(elig, excl_whys):
+            if excl_why:
+                refuse(w, excl_why)
+                continue
+            if w.backpressure is not None:
+                refuse(w, w.backpressure)
+                continue
+            if w.max_starts > 0 and w.starts >= w.max_starts:
+                refuse(w, "pace")
+                continue
+            # Priority-scoped EASY backfill check only applies on workers also eligible for `held_cand`.
+            if (
+                held_cand is not None
+                and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
+                and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
+                and self._usable(w, held_cand)
+                and cand.est_on(w.name).expected_s > held_shadow
+                and not _fits_beside(
+                    cand,
+                    held_cand,
+                    cpu_avail=w.cpu_avail,
+                    avail_room_gib=w.avail_room_gib,
+                    active_mem_items=w.active_mem_items,
+                    running_pools=self.running_pools,
+                    worker_running_count=w.running_count,
+                    worker_exclusive=w.exclusive_running,
+                    cfg=self.cfg,
+                    worker=w.name,
+                    mapped_parts=w.mapped_parts,
+                    cand_part=candidate_mapped(cand, worker=w.name),
+                    held_part=candidate_mapped(held_cand, worker=w.name),
+                )
+            ):
+                refuse(w, "aged-hold")
+                continue
+            why = admission(w)
+            if why is None:
+                admitting.append(w)
+            else:
+                refuse(w, why)
+
+        if admitting:
+            best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
+            return best, None
+        if (why := only_why()) is not None:
+            return None, why
+        for pref in ("aged-hold", "mem", "cpu", "pace"):
+            if pref in reasons:
+                return None, pref
+        return None, (reasons[0] if reasons else "no-worker")
+
+    def _commit(self, c: CandidateShard, w: _WorkerState) -> None:
+        c.place(w.name)
+        c.worker = w.name
+        c.tree = "home" if c.spec.get("apply") else "host"
+        self.res.starts.append(c)
+        w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
+        w.active_mem_items.append(c.mem_item)
+        w.mapped_parts.append(candidate_mapped(c, worker=w.name))
+        w.running_count += 1
+        w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
+        w.starts += 1
+        if c.spec.get("writes"):
+            self.active_writes.append((c.write_scope(w.host), c.spec["writes"]))
+        for pk, pv in (c.spec.get("pools") or {}).items():
+            self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
+        self.running_jobs.add(c.job_id)
+        if c.build_key is not None:
+            self.keys_started.add((c.checkout_key, c.build_key))
+        self.running_count += 1
+        # Provisional debit (~1 tick) so one member doesn't grab all slots in one tick
+        c_key = f"{c.team}|{c.prio}"
+        m_key = f"{c_key}|{c.who.lower()}"
+        self.provisional[f"t:{c.team}"] = self.provisional.get(f"t:{c.team}", 0.0) + 5.0
+        self.provisional[f"c:{c_key}"] = self.provisional.get(f"c:{c_key}", 0.0) + 5.0
+        self.provisional[f"m:{m_key}"] = self.provisional.get(f"m:{m_key}", 0.0) + 5.0
+
+    def _shadow_time_multi(self, holder: CandidateShard) -> float:
+        elig = [w for w in self.worker_states if self._usable(w, holder)]
+        if not elig:
+            return max(30.0, self._writes_wait(holder, holder.target))
+        return min(
+            max(
+                self._writes_wait(holder, w.host),
+                _shadow_time(
+                    holder,
+                    w.running,
+                    self.now,
+                    cpu_avail_raw=w.cpu_avail_raw,
+                    avail_room_gib=w.avail_room_gib,
+                    cfg=self.cfg,
+                    worker=w.name,
+                    held_part=candidate_mapped(holder, worker=w.name),
+                    held_write_scope=holder.write_scope(w.host),
+                ),
+            )
+            for w in elig
+        )
+
+    def _aged_hold(self) -> tuple[CandidateShard | None, float]:
+        """Stage 2 (below): start the oldest aged shard, or hold for one; the shard held and its
+        shadow time (None, 0.0: none)."""
+        # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
+        # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
+        # only blocking medium/low, never high); low never holds.
+        aged = sorted(
+            [c for c in self.pool_cands if (self.now - c.ready_at) >= self.cfg.aging_s],
+            key=lambda c: (PRIO_RANK[c.prio], c.ready_at),
+        )
+        held: CandidateShard | None = None
+        shadow_time = 0.0
+        if aged:
+            oldest = aged[0]
+            w_old, why = self._pick_worker(oldest)
+            if w_old is not None and (self.accounts.aged_dispatches % max(1, self.cfg.aging_every) == 0
+                                      or len(self.running) == 0):
+                self._commit(oldest, w_old)
+                self.pool_cands = [c for c in self.pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
+            else:
+                # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
+                # that is actually blocked on cpu/mem/writes (a pool-blocked shard must not mask others).
+                for holder in aged:
+                    if not (
+                        holder.prio == "high"
+                        or (holder.prio == "medium" and (self.now - holder.ready_at) >= 2.0 * self.cfg.aging_s)
+                    ):
+                        continue
+                    if holder is oldest:
+                        h_why = why
+                    else:
+                        _, h_why = self._pick_worker(holder)
+                    if h_why in ("cpu", "mem", "writes"):
+                        self.res.aged_hold_for = (holder.job_id, holder.shard_id)
+                        held = holder
+                        shadow_time = self._shadow_time_multi(holder)
+                        self.res.shadow_s = round(shadow_time, 1)
+                        break
+        return held, shadow_time
+
+    def _fair_share(self, held: CandidateShard | None, shadow_time: float) -> None:
+        """Stages 3 and 4 (below), under the hold `_aged_hold` set (`held`, `shadow_time`)."""
+        # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
+        remaining = list(self.pool_cands)
+        while remaining:
+            # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
+            remaining.sort(key=self._fair_order)
+            picked: tuple[CandidateShard, _WorkerState] | None = None
+            for c in remaining:
+                if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
+                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
+                    self.host_why.pop((c.job_id, c.shard_id), None)
+                    continue
+                # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
+                if (
+                    held is not None
+                    and (c.job_id, c.shard_id) != self.res.aged_hold_for
+                    and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
+                ):
+                    held_writes = held.spec.get("writes") or []
+                    if held_writes and _write_sets_conflict(
+                        c.write_scope(), c.spec.get("writes") or [], held.write_scope(), held_writes,
+                    ):
+                        self.res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
+                        self.host_why.pop((c.job_id, c.shard_id), None)
+                        continue
+                chosen, why = self._pick_worker(c, held_cand=held, held_shadow=shadow_time)
+                if chosen is not None:
+                    self.res.blocked_reasons.pop((c.job_id, c.shard_id), None)
+                    picked = (c, chosen)
+                    break
+                if why == "pace":
+                    self.res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
+                else:
+                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = why or "no-worker"
+
+            if picked is None:
+                break
+            self._commit(picked[0], picked[1])
+            remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
+
+
+@dataclass
+class _Placement:
+    """The placement pass of one plan (`run`, below), with what it keeps while it places."""
+
+    # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order, every ready shard that
+    # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
+    # and may start this tick only there, by the admission rules. On host h it would start at
+    #   start = max(drain(h), ready(h), memory(h)),
+    #   drain(h) = (core-seconds ahead of it on h) / cores(h),
+    # the work ahead being h's running shards for their predicted remaining time, the not-started
+    # work of the jobs bound to h, and the shards placed on h earlier in this pass (all jobs, in
+    # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`), and
+    # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
+    # It finishes at start + its predicted duration there; the least finish wins, an exact tie
+    # the host with more free cores. Nothing of it is kept: an
+    # unstarted shard is placed again next tick, a started one never moves.
+    # Admission's own facts bound the start from below: a shard waits until no running shard writes
+    # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
+    # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
+    # running shards, never while nothing of the queue runs there (the pressure comes from
+    # outside); one running an exclusive shard, nothing before its running shards have ended; one
+    # draining for an exclusive shard ahead of it, nothing before that shard has run there too. A
+    # host that would not admit it even when empty is never chosen.
+    plan: _Plan
+    # Where the jobs' build outputs are (`build_outputs`).
+    host_builds: Callable[[str, str, str], tuple[str, float | None] | None] = field(init=False)
+    # Per host: the core-seconds ahead (above).
+    ahead: dict[str, float] = field(default_factory=dict)
+    # Per host: its running shards and earlier placements, by predicted end (`_memory_work`).
+    memory_ends: dict[str, list[_WorkEnd]] = field(default_factory=dict)
+    # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
+    memory_timelines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
+    # The placement of each candidate placed.
+    targets: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    # Each shard as a candidate for its estimates: the plan's candidates, and others as asked (`_shard_cand`).
+    shard_cands: dict[tuple[str, str], CandidateShard] = field(init=False)
+    # The builds requested in this pass, and the packs asked, by when done.
+    in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    packs_in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    # Memos: `_builds_before`, and each job's shard specs and build shards (`_facts`).
+    before_memo: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
+    job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        plan = self.plan
+        self.host_builds = build_outputs(plan.jobs, plan.running, plan.now)
+        self.shard_cands = {(c.job_id, c.shard_id): c for c in plan.candidates}
+
+    def _facts(self, job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
+        """The job's shard specs by id and its build shards, once per plan."""
+        got = self.job_facts.get(job_id)
+        if got is None:
+            specs = shard_specs(self.plan.jobs_by_id[job_id])
+            got = self.job_facts[job_id] = (specs, frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
+        return got
+
+    def _shard_cand(self, job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
+        """Shard `sid` of the job (of spec `spec`, by default its own) as a candidate, for its
+        estimates: a ready shard's own, any other made once, so that each asks its estimate on a
+        host once."""
+        got = self.shard_cands.get((job_id, sid))
+        if got is None:
+            job = self.plan.jobs_by_id[job_id]
+            specs, _ = self._facts(job_id)
+            spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
+            got = self.shard_cands[(job_id, sid)] = CandidateShard(
+                job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
+                prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
+                expected_s=0.0,
+                est=default_plan_estimate(self.plan.history, spec) if self.plan.estimate is None else None,
+                has_commit=isinstance(job["manifest"].get("source"), dict),
+                requires=frozenset(spec.get("requires") or ()),
+                pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
+                checkout_key=self.plan._keys(job).checkout)
+            if self.plan.estimate is not None:
+                got.estimator = functools.partial(self.plan.estimate, got)
+        return got
+
+    def _memory_work(self, w: _WorkerState) -> list[_WorkEnd]:
+        """The work ahead on `w` for placement's memory walk, initialized from what runs there and
+        extended by each placement on it earlier in this pass."""
+        got = self.memory_ends.get(w.host)
+        if got is None:
+            got = self.memory_ends[w.host] = sorted(
+                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item,
+                          (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
+                 for r in w.running),
+                key=lambda e: e.at_s,
+            )
+        return got
+
+    def _memory_timeline(self, w: _WorkerState) -> list[tuple[int, float, float]]:
+        """The distinct ends of this work version and the room at each, computed once per host."""
+        got = self.memory_timelines.get(w.host)
+        if got is not None:
+            return got
+        work = self._memory_work(w)
+        got = []
+        room, i, at = w.avail_room_gib, 0, 0.0
+        while i < len(work):
+            got.append((i, at, room))
+            at = work[i].at_s
+            while i < len(work) and work[i].at_s == at:
+                room += work[i].freed_gib
+                i += 1
+        got.append((len(work), at, room))
+        self.memory_timelines[w.host] = got
+        return got
+
+    def _memory_wait(self, w: _WorkerState, c: CandidateShard) -> float:
+        return _memory_s(w, c, work=self._memory_work(w), timeline=self._memory_timeline(w), cfg=self.plan.cfg)
+
+    def _record_end(self, w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
+        """Record one chosen placement once, for the candidates placed after it."""
+        end_s = start_s + run_s
+        if math.isinf(end_s):
+            return
+        work = self._memory_work(w)
+        work.append(_WorkEnd(
+            end_s, c.item_on(w.name),
+            candidate_mapped(c, worker=w.name),
+        ))
+        work.sort(key=lambda e: e.at_s)
+        self.memory_timelines.pop(w.host, None)
+
+    def _ahead(self, w: _WorkerState) -> float:
+        got = self.ahead.get(w.host)
+        if got is None:
+            got = sum(r.counted_cores * r.remaining_s(self.plan.now) for r in w.running)
+            self.ahead[w.host] = got
+        return got
+
+    def _drain_s(self, w: _WorkerState) -> float:
+        """The work ahead on `w` over its cores (`_ahead`)."""
+        return self._ahead(w) / w.cpu_budget
+
+    def _floor_s(self, w: _WorkerState, c: CandidateShard) -> float:
+        """The earliest start admission allows `c` on `w` (above)."""
+        not_before = self.plan._writes_wait(c, w.host)
+        ends = [r.remaining_s(self.plan.now) for r in w.running]
+        if w.backpressure is not None:
+            not_before = max(not_before, min(ends, default=math.inf))
+        if w.exclusive_running > 0:
+            return max(not_before, max(ends, default=0.0))
+        if not self.plan._usable(w, c):  # draining for an exclusive shard ahead of `c`
+            assert self.plan.drain_lead is not None
+            return max(not_before, max(ends, default=0.0) + self.plan.drain_lead.est_on(w.name).expected_s)
+        return not_before
+
+    def _builds_before(self, job_id: str, sid: str) -> frozenset[str]:
+        """The builds shard `sid` comes after, directly or through other shards of any kind: the
+        outputs it needs (a task after a task after a build needs that build's outputs too)."""
+        got = self.before_memo.get((job_id, sid))
+        if got is None:
+            specs, builds = self._facts(job_id)
+            acc: set[str] = set()
+            for d in specs[sid].get("after") or []:
+                if d in specs:
+                    acc |= self._builds_before(job_id, d) | ({d} if d in builds else set())
+            got = self.before_memo[(job_id, sid)] = frozenset(acc)
+        return got
+
+    def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]]]:
+        """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each build
+        `w` lacks and is not building with its own finish time: 0 for those it has, the remaining
+        time of one it runs, never for one that failed there, else its predicted duration there
+        after the builds before it there (a second host builds them), or, sooner, after them and
+        its archive's pack, its fetch there (`_fetch_s`). Each missing one maps to its finish and
+        the host it is fetched from (None: built there)."""
+        need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
+        done_at: dict[str, float] = {}
+        missing: dict[str, tuple[float, str | None]] = {}
+        for b in need:  # each after the builds before it
+            o = self._shard_cand(c.job_id, b)
+            state = self.host_builds(c.job_id, b, w.host)
+            got = None if state is None else state[0]
+            if got == "done":
+                done_at[b] = 0.0
+            elif got == "running" and state is not None and state[1] is not None:
+                done_at[b] = max(0.0, float(state[1]))
+            elif got == "failed":
+                done_at[b] = math.inf
+            elif (c.job_id, b, w.host) in self.in_flight:
+                done_at[b] = self.in_flight[(c.job_id, b, w.host)]
+            else:  # not there: built after its own builds there (asked for already, or now)
+                before = max((done_at[d] for d in self._builds_before(c.job_id, b)), default=0.0)
+                done_at[b] = o.est_on(w.name).expected_s + before
+                src = None
+                if got is None:
+                    fetched = self._fetch_s(c.job_id, b, w.host)
+                    if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
+                        src = fetched[0]
+                        done_at[b] = max(before, fetched[1]) + fetched[2]
+                    missing[b] = (done_at[b], src)
+        return max(done_at.values(), default=0.0), missing
+
+    def _archive_s(self, job_id: str, b: str, host: str, src: str) -> float | None:
+        """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
+        `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
+        history (`queue-archive:pack`, `queue-archive:fetch`), before its first run from the bytes of
+        the outputs on `src` (`archive.first_estimate_s`, `archive_row_spec`). None without the identity of the sources `b`
+        was built from on `src`."""
+        specs = self._facts(job_id)[0]
+        sid = pack_id(b, src) if host == src else instance_id(b, host)
+        spec = specs.get(sid)
+        if spec is None or spec.get("archive") is None:
+            row = next((r for r in self.plan.jobs_by_id[job_id].get("build_hosts") or []
+                        if r["build_id"] == b and r["host"] == src), None)
+            if row is None or not row.get("source"):
+                return None
+            spec = archive_row_spec(specs, b, host, src, job_roots(self.plan.jobs_by_id[job_id]["manifest"]),
+                                    str(row["source"]), row.get("out_bytes"))
+        return self._shard_cand(job_id, sid, spec).est_on(host).expected_s
+
+    def _fetch_s(self, job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
+        """The host build `b`'s outputs may be fetched from to `host`, when their archive is
+        packed (0 packed, a running pack's remaining time, else the pack's estimate, `_archive_s`)
+        and the fetch's estimate on `host`; None when none may."""
+        if self.plan.fetch_from is None:
+            return None
+        got = self.plan.fetch_from(job_id, b, host)
+        if got is None:
+            return None
+        src, packed_in = got
+        if packed_in is None:
+            packed_in = self.packs_in_flight.get((job_id, b, src))
+            if packed_in is None:
+                packed_in = self._archive_s(job_id, b, src, src)
+        fetch_s = self._archive_s(job_id, b, host, src)
+        if packed_in is None or fetch_s is None:
+            return None
+        return src, max(0.0, float(packed_in)), fetch_s
+
+    @staticmethod
+    def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
+        return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail))
+
+    def _ask(self, c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
+        """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
+        per (job, build, host) in this pass, which the placements after it see in flight; one
+        fetched from a host whose archive is neither packed, packing nor asked for (no row
+        `B#pack@S`) asks that pack once."""
+        for b, (done_at, src) in missing.items():
+            self.in_flight[(c.job_id, b, host)] = done_at
+            self.plan.res.host_builds.append((c.job_id, b, host))
+            if src is None:
+                continue
+            self.plan.res.fetch[(c.job_id, b, host)] = src
+            pk = (c.job_id, b, src)
+            if (pk not in self.packs_in_flight and self.plan.fetch_from is not None
+                    and self.plan.fetch_from(c.job_id, b, host) == (src, None)
+                    and not any(sh["shard_id"] == pack_id(b, src) for sh in self.plan.jobs_by_id[c.job_id]["shards"])):
+                pack_s = self._archive_s(c.job_id, b, src, src)
+                assert pack_s is not None  # `_fetch_s` chose this source with it
+                self.packs_in_flight[pk] = pack_s
+                self.plan.res.packs.append(pk)
+
+    def run(self) -> None:
+        """Place the candidates that may start (above): their targets, the builds they ask for,
+        and those no host may run (out of `pool_cands`)."""
+        unplaceable: set[tuple[str, str]] = set()
+        for c in sorted(self.plan.pool_cands, key=self.plan._fair_order):
+            key = (c.job_id, c.shard_id)
+            if key in self.targets:
+                continue
+            if c.target is not None:
+                # Bound to its host (an instance row): its work holds that host from here in this
+                # order, and it waits there for the builds it needs (an instance's builds before it).
+                bound = next((w for w in self.plan.worker_states if w.host == c.target), None)
+                if bound is not None and bound.ineligible_reason(c, c.target) is None:
+                    e = c.est_on(bound.name)
+                    self.ahead[bound.host] = self._ahead(bound) + e.cores * e.expected_s
+                    ready_s, missing = self._ready_s(c, bound)
+                    self._ask(c, bound.host, missing)
+                    if math.isinf(ready_s):
+                        self.plan.res.build_failed.append(key)
+                        self.plan.res.blocked_reasons[key] = "host-build-failed"
+                        unplaceable.add(key)
+                    elif ready_s > 0:
+                        self.targets[key] = {"host": bound.host, "ready_s": _secs(ready_s)}
+                        c.placed = self.targets[key]
+                continue
+            hosts = [w for w in self.plan.worker_states if w.ineligible_reason(c, None) is None]
+            if not hosts:
+                unplaceable.add(key)
+                continue
+            options: dict[str, tuple[float, float, float, dict[str, float]]] = {}
+            for w in hosts:
+                run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, self.plan.cfg) else math.inf
+                ready_s, missing = self._ready_s(c, w)
+                options[w.host] = (
+                    max(self._drain_s(w), ready_s, self._floor_s(w, c), self._memory_wait(w, c)),
+                    run_s, ready_s, missing,
+                )
+            if all(math.isinf(v[2]) for v in options.values()):
+                self.plan.res.build_failed.append(key)
+                self.plan.res.blocked_reasons[key] = "host-build-failed"
+                unplaceable.add(key)
+                continue
+            best = self._best(hosts, {h: v[0] + v[1] for h, v in options.items()})
+            start_s, run_s, ready_s, missing = options[best.host]
+            e = c.est_on(best.name)
+            self.ahead[best.host] = self._ahead(best) + e.cores * e.expected_s
+            self._record_end(best, c, start_s, run_s)
+            # The builds are asked for only when their outputs bind its start there: while it waits
+            # there for the work ahead, a core floor or memory longer, its placement may still change
+            # (it is revised every tick), and a build asked for now would be one it does not need.
+            if ready_s >= start_s:
+                self._ask(c, best.host, missing)
+            c.target = best.host
+            c.placed = self.targets[key] = {
+                "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
+                **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
+                "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
+        self.plan.res.placed = self.targets
+        for (job_id, sid), where in self.targets.items():
+            host = where.get("host")
+            for b in self._builds_before(job_id, sid) if host is not None else ():
+                if (self.host_builds(job_id, b, host) or (None,))[0] != "done":
+                    self.plan.res.wanted.add((job_id, b, host))
+        # A shard placed on a host its build outputs have not reached waits there for them.
+        for c in self.plan.pool_cands:
+            if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)
+                self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build"
+                unplaceable.add((c.job_id, c.shard_id))
+        if unplaceable:
+            # No host may run it (or, for a unit, all of its shards): when no online host has every
+            # capability it requires, it waits for one (`needs_reason`).
+            for c in self.plan.pool_cands:
+                if (c.job_id, c.shard_id) in unplaceable and (c.job_id, c.shard_id) not in self.plan.res.blocked_reasons:
+                    self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = self.plan._no_host_reason(c)
+            self.plan.pool_cands = [c for c in self.plan.pool_cands if (c.job_id, c.shard_id) not in unplaceable]
+
+
 def plan(
     *,
     jobs: list[dict[str, Any]],
@@ -2249,766 +3112,18 @@ def plan(
     may ship them, else None. A missing build then comes by archive when that is done sooner than
     building it there, by the pack's and the fetch's own estimates on their hosts (`PlanResult.fetch`;
     a pack the job has no row for is asked once, `PlanResult.packs`)."""
-    host_builds = build_outputs(jobs, running, now)
-    worker_states = [
-        _WorkerState(
-            name=w.name,
-            allow_exclusive=bool(w.allow_exclusive),
-            cpu_budget=max(1.0, float(w.cpu_budget)),
-            cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
-            cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
-            avail_room_gib=float(w.avail_room_gib),
-            active_mem_items=[r.mem_item for r in w.running],
-            mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
-            running=list(w.running),
-            running_count=len(w.running),
-            backpressure=w.backpressure,
-            max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
-            exclusive_running=_exclusive_units(w.running),
-            checkouts=bool(w.checkouts),
-            capabilities=frozenset(w.capabilities),
-            only=frozenset(w.only),
-        )
-        for w in workers
-    ]
-    res = PlanResult()
-
-    jobs_by_id = {job["id"]: job for job in jobs}
-
-    def _pin(job: dict[str, Any]) -> str | None:
-        """The worker the job is pinned to."""
-        host = (job["manifest"].get("pin") or {}).get("host")
-        return None if host is None else str(host)
-
-    # Each job's checkout and build keys, once per plan (`job_keys`).
-    keys_of: dict[str, JobKeys] = {}
-
-    def _keys(job: dict[str, Any]) -> JobKeys:
-        got = keys_of.get(job["id"])
-        if got is None:
-            got = keys_of[job["id"]] = job_keys(job)
-        return got
-
-    # Build ready candidate list
-    candidates: list[CandidateShard] = []
-    for job in jobs:
-        if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
-            continue
-        if hold_allow is not None and job["id"] not in hold_allow:
-            for sh in job["shards"]:
-                if sh["state"] == "ready":
-                    res.blocked_reasons[(job["id"], sh["shard_id"])] = "hold"
-            continue
-        spec_by_id = shard_specs(job)
-        cancel_shards = set(job.get("cancel_shards") or [])
-        has_commit = isinstance(job["manifest"].get("source"), dict)
-        for sh in job["shards"]:
-            sid = sh["shard_id"]
-            if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":
-                continue
-            spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
-            ready_at = float(sh.get("ready_at") or job["created_at"])
-            if job.get("approval") == "pending" and (
-                    job.get("busy_admission") == "admitted" or (spec.get("pools") or {}).get("exclusive", 0) > 0):
-                # An architect decides: on exclusive shards, and on every shard of a job admitted
-                # only because it asked for high while the queue was busy.
-                res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
-                continue
-            est = default_plan_estimate(history, spec) if estimate is None else PlanEstimate(0.0, 0.0, None, 0.0, 0.0)
-            candidates.append(
-                CandidateShard(
-                    job_id=job["id"],
-                    shard_id=sh["shard_id"],
-                    who=job["who"],
-                    team=job.get("team", "default"),
-                    prio=effective_prio(job),
-                    spec=spec,
-                    ready_at=ready_at,
-                    bound_gib=est.bound_gib,
-                    typical_gib=est.typical_gib,
-                    peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
-                    mean_gib=est.mean_gib,
-                    need_cores=est.cores,
-                    expected_s=est.expected_s,
-                    est=est if estimate is None else None,
-                    # An instance row runs its build on the host it names.
-                    target=instance_host(sid) if spec.get("instance_of") else None,
-                    has_commit=has_commit,
-                    requires=frozenset(spec.get("requires") or ()),
-                    pin=_pin(job),
-                    tree_unusable=frozenset(job.get("tree_unusable") or ()),
-                    checkout_key=_keys(job).checkout,
-                    # A build of a job that shares its checkout (`same-key-build` below).
-                    build_key=(_keys(job).builds.get(sh["shard_id"])
-                               if _keys(job).shares and not spec.get("instance_of") else None),
-                )
-            )
-
-    ready_cands = list(candidates)
-    # Each candidate's reason per host from its last admission check (`_pick_worker`), for the log.
-    host_why: dict[tuple[str, str], dict[str, str]] = {}
-    if not candidates:
-        res.host_waits = _host_waits_summary(ready_cands, worker_states, res, {}, host_why, lambda w, c: True)
-        return res
-    if estimate is not None:
-        for c in candidates:
-            c.estimator = functools.partial(estimate, c)
-    by_job: dict[str, list[CandidateShard]] = {}
-    for c in candidates:
-        by_job.setdefault(c.job_id, []).append(c)
-
-    # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
-    # nothing of its own class or a lower one starts on a host that may run it (`draining`);
-    # otherwise a busy host never empties and the shard waits forever. Such shards still start on
-    # other workers, and a strictly higher class starts anywhere. Without a host that may run the
-    # lead no worker drains, else the drain would never end.
-    drain_lead: CandidateShard | None = None
-    lead_builds: frozenset[str] = frozenset()  # the instance rows of the builds the lead needs
-    excl = [c for c in candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
-    if excl:
-        drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
-        lead_specs = shard_specs(jobs_by_id[drain_lead.job_id])
-        before = builds_before(lead_specs, drain_lead.shard_id)
-        lead_builds = frozenset(sid for sid, sp in lead_specs.items() if sp.get("instance_of") in before)
-        for w in worker_states:
-            w.draining = w.allow_exclusive and w.eligible(drain_lead)
-        res.draining = [w.name for w in worker_states if w.draining]
-
-    def _usable(w: _WorkerState, c: CandidateShard) -> bool:
-        """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
-        shard of `c`'s class or a higher one."""
-        if not w.eligible(c):
-            return False
-        return not (
-            w.draining
-            and drain_lead is not None
-            and c is not drain_lead
-            and not (c.job_id == drain_lead.job_id and c.shard_id in lead_builds)  # the lead waits for them
-            and PRIO_RANK[c.prio] >= PRIO_RANK[drain_lead.prio]
-        )
-
-    def _host_reason(c: CandidateShard) -> str | None:
-        """Why no host may run `c` whatever the load, None when one may: its pinned host offline
-        (`pinned:<host>`) or not taking it (`pinned:<host>:<its reason there>`), else the
-        capabilities no online host has (`needs_reason`)."""
-        if c.pin is not None:
-            pinned = next((w for w in worker_states if w.host == c.pin), None)
-            name = str(jobs_by_id[c.job_id]["manifest"]["pin"]["host"])
-            if pinned is None:
-                return f"pinned:{name}"
-            why = pinned.ineligible_reason(c, c.target)
-            return None if why is None else f"pinned:{name}:{why}"
-        return needs_reason(c.requires, (w.capabilities for w in worker_states))
-
-    def _no_host_reason(c: CandidateShard) -> str:
-        """Why no host is eligible for `c` (`_host_reason`), else no worker."""
-        return _host_reason(c) or "no-worker"
-
-    if any(w.draining for w in worker_states):
-        kept: list[CandidateShard] = []
-        for c in candidates:
-            if any(_usable(w, c) for w in worker_states):
-                kept.append(c)
-            else:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = _host_reason(c) or "drain-for-exclusive"
-        candidates = kept
-
-    # Stage 1: Job-cap & class draining (global)
-    pool_cands, stage1_blocked = _stage1_jobcap_filter(candidates, running, cfg)
-    res.blocked_reasons.update(stage1_blocked)
-
-    # Track mutable global resources as we commit starts in this tick
-    active_writes = [(r.write_scope(), r.writes) for r in running if r.writes]
-    # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
-    keys_started: set[tuple[str | None, str]] = set()
-    running_pools: dict[str, int] = {}
-    for r in running:
-        for pk, pv in r.pools.items():
-            running_pools[pk] = running_pools.get(pk, 0) + pv
-    running_jobs = {r.job_id for r in running}
-    running_count = len(running)
-    totals = accounts.totals(now)
-    provisional: dict[str, float] = {}
-
-    def _fair_order(c: CandidateShard) -> tuple[Any, ...]:
-        """Stage 3's order: lower usage/weight ratio first, then priority, then ready_at."""
-        return (
-            accounts.fair_key(team=c.team, prio=c.prio, who=c.who, cfg=cfg, totals=totals, provisional=provisional),
-            PRIO_RANK[c.prio],
-            c.ready_at,
-        )
-
-    def _writes_wait(cand: CandidateShard, host: str | None) -> float:
-        """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
-        remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
-        in a host tree, do not delay it."""
-        writes = cand.spec.get("writes") or []
-        scope = cand.write_scope(host)
-        return max(
-            (r.remaining_s(now) for r in running
-             if writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes)),
-            default=0.0,
-        )
-
-    # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order, every ready shard that
-    # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
-    # and may start this tick only there, by the admission rules. On host h it would start at
-    #   start = max(drain(h), ready(h), memory(h)),
-    #   drain(h) = (core-seconds ahead of it on h) / cores(h),
-    # the work ahead being h's running shards for their predicted remaining time, the not-started
-    # work of the jobs bound to h, and the shards placed on h earlier in this pass (all jobs, in
-    # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`), and
-    # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
-    # It finishes at start + its predicted duration there; the least finish wins, an exact tie
-    # the host with more free cores. Nothing of it is kept: an
-    # unstarted shard is placed again next tick, a started one never moves.
-    # Admission's own facts bound the start from below: a shard waits until no running shard writes
-    # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
-    # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
-    # running shards, never while nothing of the queue runs there (the pressure comes from
-    # outside); one running an exclusive shard, nothing before its running shards have ended; one
-    # draining for an exclusive shard ahead of it, nothing before that shard has run there too. A
-    # host that would not admit it even when empty is never chosen.
-    ahead: dict[str, float] = {}  # per host: the core-seconds ahead (above)
-    memory_ends: dict[str, list[_WorkEnd]] = {}  # running and earlier placements, by predicted end
-    # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
-    memory_timelines: dict[str, list[tuple[int, float, float]]] = {}
-    targets: dict[tuple[str, str], dict[str, Any]] = {}  # the placement of each candidate placed
-    shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
-    in_flight: dict[tuple[str, str, str], float] = {}  # builds requested in this pass, by when done
-    packs_in_flight: dict[tuple[str, str, str], float] = {}  # packs asked in this pass, by when done
-    before_memo: dict[tuple[str, str], frozenset[str]] = {}  # (`_builds_before`)
-    job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = {}
-
-    def _facts(job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
-        """The job's shard specs by id and its build shards, once per plan."""
-        got = job_facts.get(job_id)
-        if got is None:
-            specs = shard_specs(jobs_by_id[job_id])
-            got = job_facts[job_id] = (specs, frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
-        return got
-
-    def _shard_cand(job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
-        """Shard `sid` of the job (of spec `spec`, by default its own) as a candidate, for its
-        estimates: a ready shard's own, any other made once, so that each asks its estimate on a
-        host once."""
-        got = shard_cands.get((job_id, sid))
-        if got is None:
-            job = jobs_by_id[job_id]
-            specs, _ = _facts(job_id)
-            spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
-            got = shard_cands[(job_id, sid)] = CandidateShard(
-                job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
-                prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
-                expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
-                has_commit=isinstance(job["manifest"].get("source"), dict),
-                requires=frozenset(spec.get("requires") or ()),
-                pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
-                checkout_key=_keys(job).checkout)
-            if estimate is not None:
-                got.estimator = functools.partial(estimate, got)
-        return got
-
-    def _memory_work(w: _WorkerState) -> list[_WorkEnd]:
-        """The work ahead on `w` for placement's memory walk, initialized from what runs there and
-        extended by each placement on it earlier in this pass."""
-        got = memory_ends.get(w.host)
-        if got is None:
-            got = memory_ends[w.host] = sorted(
-                (_WorkEnd(r.remaining_s(now), r.mem_item,
-                          (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
-                 for r in w.running),
-                key=lambda e: e.at_s,
-            )
-        return got
-
-    def _memory_timeline(w: _WorkerState) -> list[tuple[int, float, float]]:
-        """The distinct ends of this work version and the room at each, computed once per host."""
-        got = memory_timelines.get(w.host)
-        if got is not None:
-            return got
-        work = _memory_work(w)
-        got = []
-        room, i, at = w.avail_room_gib, 0, 0.0
-        while i < len(work):
-            got.append((i, at, room))
-            at = work[i].at_s
-            while i < len(work) and work[i].at_s == at:
-                room += work[i].freed_gib
-                i += 1
-        got.append((len(work), at, room))
-        memory_timelines[w.host] = got
-        return got
-
-    def _memory_wait(w: _WorkerState, c: CandidateShard) -> float:
-        return _memory_s(w, c, work=_memory_work(w), timeline=_memory_timeline(w), cfg=cfg)
-
-    def _record_end(w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
-        """Record one chosen placement once, for the candidates placed after it."""
-        end_s = start_s + run_s
-        if math.isinf(end_s):
-            return
-        work = _memory_work(w)
-        work.append(_WorkEnd(
-            end_s, c.item_on(w.name),
-            candidate_mapped(c, worker=w.name),
-        ))
-        work.sort(key=lambda e: e.at_s)
-        memory_timelines.pop(w.host, None)
-
-    def _ahead(w: _WorkerState) -> float:
-        got = ahead.get(w.host)
-        if got is None:
-            got = sum(r.counted_cores * r.remaining_s(now) for r in w.running)
-            ahead[w.host] = got
-        return got
-
-    def _drain_s(w: _WorkerState) -> float:
-        """The work ahead on `w` over its cores (`_ahead`)."""
-        return _ahead(w) / w.cpu_budget
-
-    def _floor_s(w: _WorkerState, c: CandidateShard) -> float:
-        """The earliest start admission allows `c` on `w` (above)."""
-        not_before = _writes_wait(c, w.host)
-        ends = [r.remaining_s(now) for r in w.running]
-        if w.backpressure is not None:
-            not_before = max(not_before, min(ends, default=math.inf))
-        if w.exclusive_running > 0:
-            return max(not_before, max(ends, default=0.0))
-        if not _usable(w, c):  # draining for an exclusive shard ahead of `c`
-            assert drain_lead is not None
-            return max(not_before, max(ends, default=0.0) + drain_lead.est_on(w.name).expected_s)
-        return not_before
-
-    def _builds_before(job_id: str, sid: str) -> frozenset[str]:
-        """The builds shard `sid` comes after, directly or through other shards of any kind: the
-        outputs it needs (a task after a task after a build needs that build's outputs too)."""
-        got = before_memo.get((job_id, sid))
-        if got is None:
-            specs, builds = _facts(job_id)
-            acc: set[str] = set()
-            for d in specs[sid].get("after") or []:
-                if d in specs:
-                    acc |= _builds_before(job_id, d) | ({d} if d in builds else set())
-            got = before_memo[(job_id, sid)] = frozenset(acc)
-        return got
-
-    def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]]]:
-        """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each build
-        `w` lacks and is not building with its own finish time: 0 for those it has, the remaining
-        time of one it runs, never for one that failed there, else its predicted duration there
-        after the builds before it there (a second host builds them), or, sooner, after them and
-        its archive's pack, its fetch there (`_fetch_s`). Each missing one maps to its finish and
-        the host it is fetched from (None: built there)."""
-        need = sorted(_builds_before(c.job_id, c.shard_id), key=lambda b: (len(_builds_before(c.job_id, b)), b))
-        done_at: dict[str, float] = {}
-        missing: dict[str, tuple[float, str | None]] = {}
-        for b in need:  # each after the builds before it
-            o = _shard_cand(c.job_id, b)
-            state = host_builds(c.job_id, b, w.host)
-            got = None if state is None else state[0]
-            if got == "done":
-                done_at[b] = 0.0
-            elif got == "running" and state is not None and state[1] is not None:
-                done_at[b] = max(0.0, float(state[1]))
-            elif got == "failed":
-                done_at[b] = math.inf
-            elif (c.job_id, b, w.host) in in_flight:
-                done_at[b] = in_flight[(c.job_id, b, w.host)]
-            else:  # not there: built after its own builds there (asked for already, or now)
-                before = max((done_at[d] for d in _builds_before(c.job_id, b)), default=0.0)
-                done_at[b] = o.est_on(w.name).expected_s + before
-                src = None
-                if got is None:
-                    fetched = _fetch_s(c.job_id, b, w.host)
-                    if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
-                        src = fetched[0]
-                        done_at[b] = max(before, fetched[1]) + fetched[2]
-                    missing[b] = (done_at[b], src)
-        return max(done_at.values(), default=0.0), missing
-
-    def _archive_s(job_id: str, b: str, host: str, src: str) -> float | None:
-        """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
-        `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
-        history (`queue-archive:pack`, `queue-archive:fetch`), before its first run from the bytes of
-        the outputs on `src` (`archive.first_estimate_s`, `archive_row_spec`). None without the identity of the sources `b`
-        was built from on `src`."""
-        specs = _facts(job_id)[0]
-        sid = pack_id(b, src) if host == src else instance_id(b, host)
-        spec = specs.get(sid)
-        if spec is None or spec.get("archive") is None:
-            row = next((r for r in jobs_by_id[job_id].get("build_hosts") or []
-                        if r["build_id"] == b and r["host"] == src), None)
-            if row is None or not row.get("source"):
-                return None
-            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]),
-                                    row.get("out_bytes"))
-        return _shard_cand(job_id, sid, spec).est_on(host).expected_s
-
-    def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
-        """The host build `b`'s outputs may be fetched from to `host`, when their archive is
-        packed (0 packed, a running pack's remaining time, else the pack's estimate, `_archive_s`)
-        and the fetch's estimate on `host`; None when none may."""
-        if fetch_from is None:
-            return None
-        got = fetch_from(job_id, b, host)
-        if got is None:
-            return None
-        src, packed_in = got
-        if packed_in is None:
-            packed_in = packs_in_flight.get((job_id, b, src))
-            if packed_in is None:
-                packed_in = _archive_s(job_id, b, src, src)
-        fetch_s = _archive_s(job_id, b, host, src)
-        if packed_in is None or fetch_s is None:
-            return None
-        return src, max(0.0, float(packed_in)), fetch_s
-
-    def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
-        return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail))
-
-    def _ask(c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
-        """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
-        per (job, build, host) in this pass, which the placements after it see in flight; one
-        fetched from a host whose archive is neither packed, packing nor asked for (no row
-        `B#pack@S`) asks that pack once."""
-        for b, (done_at, src) in missing.items():
-            in_flight[(c.job_id, b, host)] = done_at
-            res.host_builds.append((c.job_id, b, host))
-            if src is None:
-                continue
-            res.fetch[(c.job_id, b, host)] = src
-            pk = (c.job_id, b, src)
-            if (pk not in packs_in_flight and fetch_from is not None and fetch_from(c.job_id, b, host) == (src, None)
-                    and not any(sh["shard_id"] == pack_id(b, src) for sh in jobs_by_id[c.job_id]["shards"])):
-                pack_s = _archive_s(c.job_id, b, src, src)
-                assert pack_s is not None  # `_fetch_s` chose this source with it
-                packs_in_flight[pk] = pack_s
-                res.packs.append(pk)
-
-    unplaceable: set[tuple[str, str]] = set()
-    for c in sorted(pool_cands, key=_fair_order):
-        key = (c.job_id, c.shard_id)
-        if key in targets:
-            continue
-        if c.target is not None:
-            # Bound to its host (an instance row): its work holds that host from here in this
-            # order, and it waits there for the builds it needs (an instance's builds before it).
-            bound = next((w for w in worker_states if w.host == c.target), None)
-            if bound is not None and bound.ineligible_reason(c, c.target) is None:
-                e = c.est_on(bound.name)
-                ahead[bound.host] = _ahead(bound) + e.cores * e.expected_s
-                ready_s, missing = _ready_s(c, bound)
-                _ask(c, bound.host, missing)
-                if math.isinf(ready_s):
-                    res.build_failed.append(key)
-                    res.blocked_reasons[key] = "host-build-failed"
-                    unplaceable.add(key)
-                elif ready_s > 0:
-                    targets[key] = {"host": bound.host, "ready_s": _secs(ready_s)}
-                    c.placed = targets[key]
-            continue
-        hosts = [w for w in worker_states if w.ineligible_reason(c, None) is None]
-        if not hosts:
-            unplaceable.add(key)
-            continue
-        options: dict[str, tuple[float, float, float, dict[str, float]]] = {}
-        for w in hosts:
-            run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
-            ready_s, missing = _ready_s(c, w)
-            options[w.host] = (
-                max(_drain_s(w), ready_s, _floor_s(w, c), _memory_wait(w, c)),
-                run_s, ready_s, missing,
-            )
-        if all(math.isinf(v[2]) for v in options.values()):
-            res.build_failed.append(key)
-            res.blocked_reasons[key] = "host-build-failed"
-            unplaceable.add(key)
-            continue
-        best = _best(hosts, {h: v[0] + v[1] for h, v in options.items()})
-        start_s, run_s, ready_s, missing = options[best.host]
-        e = c.est_on(best.name)
-        ahead[best.host] = _ahead(best) + e.cores * e.expected_s
-        _record_end(best, c, start_s, run_s)
-        # The builds are asked for only when their outputs bind its start there: while it waits
-        # there for the work ahead, a core floor or memory longer, its placement may still change
-        # (it is revised every tick), and a build asked for now would be one it does not need.
-        if ready_s >= start_s:
-            _ask(c, best.host, missing)
-        c.target = best.host
-        c.placed = targets[key] = {
-            "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
-            **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
-            "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
-    res.placed = targets
-    for (job_id, sid), where in targets.items():
-        host = where.get("host")
-        for b in _builds_before(job_id, sid) if host is not None else ():
-            if (host_builds(job_id, b, host) or (None,))[0] != "done":
-                res.wanted.add((job_id, b, host))
-    # A shard placed on a host its build outputs have not reached waits there for them.
-    for c in pool_cands:
-        if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)
-            res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build"
-            unplaceable.add((c.job_id, c.shard_id))
-    if unplaceable:
-        # No host may run it (or, for a unit, all of its shards): when no online host has every
-        # capability it requires, it waits for one (`needs_reason`).
-        for c in pool_cands:
-            if (c.job_id, c.shard_id) in unplaceable and (c.job_id, c.shard_id) not in res.blocked_reasons:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = _no_host_reason(c)
-        pool_cands = [c for c in pool_cands if (c.job_id, c.shard_id) not in unplaceable]
-
-    def _pick_worker(
-        cand: CandidateShard,
-        *,
-        held_cand: CandidateShard | None = None,
-        held_shadow: float = 0.0,
-    ) -> tuple[_WorkerState | None, str | None]:
-        """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`."""
-        noted = host_why[(cand.job_id, cand.shard_id)] = {}  # this check's reasons per host
-        cand_pools = cand.spec.get("pools") or {}
-        pool_why = _pool_conflict(cand_pools, running_pools, cfg)
-        if pool_why:
-            return None, pool_why
-        # Per-host exclusive conflicts rank with the pools: before writes, and before each host's
-        # backpressure, pacing and holds.
-        elig = [w for w in worker_states if _usable(w, cand)]
-        excl_whys = [
-            _pool_conflict(
-                cand_pools,
-                running_pools,
-                cfg,
-                host_running_count=w.running_count,
-                host_exclusive=w.exclusive_running,
-            )
-            for w in elig
-        ]
-        if elig and all(excl_whys):
-            return None, excl_whys[0]
-        if cand.build_key is not None and (cand.checkout_key, cand.build_key) in keys_started:
-            # Another job's build of the same key starts this tick: this one's outputs come of it.
-            return None, "same-key-build"
-        if cand.spec.get("writes"):
-            cand_scope = cand.write_scope()
-            for scope, ws in active_writes:
-                if _write_sets_conflict(cand_scope, cand.spec["writes"], scope, ws):
-                    return None, "writes"
-
-        def admission(w: _WorkerState) -> str | None:
-            """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
-            return _check_admission(
-                cand,
-                cpu_avail=w.cpu_avail,
-                avail_room_gib=w.avail_room_gib,
-                active_mem_items=w.active_mem_items,
-                active_writes=active_writes,
-                cand_write_scope=cand.write_scope(w.host),
-                running_pools=running_pools,
-                total_running_count=running_count,
-                worker_running_count=w.running_count,
-                worker_exclusive=w.exclusive_running,
-                cfg=cfg,
-                worker=w.name,
-                mapped_parts=w.mapped_parts,
-                cand_part=candidate_mapped(cand, worker=w.name),
-            )
-
-        def only_why() -> str | None:
-            """When `cand` waits: a machine with room for it that takes only shards requiring one
-            of its `only` capabilities (`ineligible_reason`, as if not weighed onto a host) is the
-            reason it names."""
-            target = None if (cand.job_id, cand.shard_id) in targets else cand.target
-            return next((why for w in worker_states
-                         if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
-                         and w.backpressure is None and admission(w) is None), None)
-
-        if not elig:
-            return None, only_why() or _no_host_reason(cand)
-
-        admitting: list[_WorkerState] = []
-        reasons: list[str] = []
-
-        def refuse(w: _WorkerState, why: str) -> None:
-            reasons.append(why)
-            noted[w.host] = why
-
-        for w, excl_why in zip(elig, excl_whys):
-            if excl_why:
-                refuse(w, excl_why)
-                continue
-            if w.backpressure is not None:
-                refuse(w, w.backpressure)
-                continue
-            if w.max_starts > 0 and w.starts >= w.max_starts:
-                refuse(w, "pace")
-                continue
-            # Priority-scoped EASY backfill check only applies on workers also eligible for `held_cand`.
-            if (
-                held_cand is not None
-                and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
-                and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
-                and _usable(w, held_cand)
-                and cand.est_on(w.name).expected_s > held_shadow
-                and not _fits_beside(
-                    cand,
-                    held_cand,
-                    cpu_avail=w.cpu_avail,
-                    avail_room_gib=w.avail_room_gib,
-                    active_mem_items=w.active_mem_items,
-                    running_pools=running_pools,
-                    worker_running_count=w.running_count,
-                    worker_exclusive=w.exclusive_running,
-                    cfg=cfg,
-                    worker=w.name,
-                    mapped_parts=w.mapped_parts,
-                    cand_part=candidate_mapped(cand, worker=w.name),
-                    held_part=candidate_mapped(held_cand, worker=w.name),
-                )
-            ):
-                refuse(w, "aged-hold")
-                continue
-            why = admission(w)
-            if why is None:
-                admitting.append(w)
-            else:
-                refuse(w, why)
-
-        if admitting:
-            best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, cfg))
-            return best, None
-        if (why := only_why()) is not None:
-            return None, why
-        for pref in ("aged-hold", "mem", "cpu", "pace"):
-            if pref in reasons:
-                return None, pref
-        return None, (reasons[0] if reasons else "no-worker")
-
-    def _commit(c: CandidateShard, w: _WorkerState) -> None:
-        nonlocal running_count
-        c.place(w.name)
-        c.worker = w.name
-        c.tree = "home" if c.spec.get("apply") else "host"
-        res.starts.append(c)
-        w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
-        w.active_mem_items.append(c.mem_item)
-        w.mapped_parts.append(candidate_mapped(c, worker=w.name))
-        w.running_count += 1
-        w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
-        w.starts += 1
-        if c.spec.get("writes"):
-            active_writes.append((c.write_scope(w.host), c.spec["writes"]))
-        for pk, pv in (c.spec.get("pools") or {}).items():
-            running_pools[pk] = running_pools.get(pk, 0) + pv
-        running_jobs.add(c.job_id)
-        if c.build_key is not None:
-            keys_started.add((c.checkout_key, c.build_key))
-        running_count += 1
-        # Provisional debit (~1 tick) so one member doesn't grab all slots in one tick
-        c_key = f"{c.team}|{c.prio}"
-        m_key = f"{c_key}|{c.who.lower()}"
-        provisional[f"t:{c.team}"] = provisional.get(f"t:{c.team}", 0.0) + 5.0
-        provisional[f"c:{c_key}"] = provisional.get(f"c:{c_key}", 0.0) + 5.0
-        provisional[f"m:{m_key}"] = provisional.get(f"m:{m_key}", 0.0) + 5.0
-
-    def _shadow_time_multi(holder: CandidateShard) -> float:
-        elig = [w for w in worker_states if _usable(w, holder)]
-        if not elig:
-            return max(30.0, _writes_wait(holder, holder.target))
-        return min(
-            max(
-                _writes_wait(holder, w.host),
-                _shadow_time(
-                    holder,
-                    w.running,
-                    now,
-                    cpu_avail_raw=w.cpu_avail_raw,
-                    avail_room_gib=w.avail_room_gib,
-                    cfg=cfg,
-                    worker=w.name,
-                    held_part=candidate_mapped(holder, worker=w.name),
-                    held_write_scope=holder.write_scope(w.host),
-                ),
-            )
-            for w in elig
-        )
-
-    # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
-    # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
-    # only blocking medium/low, never high); low never holds.
-    aged = sorted(
-        [c for c in pool_cands if (now - c.ready_at) >= cfg.aging_s],
-        key=lambda c: (PRIO_RANK[c.prio], c.ready_at),
-    )
-    held: CandidateShard | None = None
-    shadow_time = 0.0
-    if aged:
-        oldest = aged[0]
-        w_old, why = _pick_worker(oldest)
-        if w_old is not None and (accounts.aged_dispatches % max(1, cfg.aging_every) == 0 or len(running) == 0):
-            _commit(oldest, w_old)
-            pool_cands = [c for c in pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
-        else:
-            # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
-            # that is actually blocked on cpu/mem/writes (a pool-blocked shard must not mask others).
-            for holder in aged:
-                if not (
-                    holder.prio == "high"
-                    or (holder.prio == "medium" and (now - holder.ready_at) >= 2.0 * cfg.aging_s)
-                ):
-                    continue
-                if holder is oldest:
-                    h_why = why
-                else:
-                    _, h_why = _pick_worker(holder)
-                if h_why in ("cpu", "mem", "writes"):
-                    res.aged_hold_for = (holder.job_id, holder.shard_id)
-                    held = holder
-                    shadow_time = _shadow_time_multi(holder)
-                    res.shadow_s = round(shadow_time, 1)
-                    break
-
-    # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
-    remaining = list(pool_cands)
-    while remaining:
-        # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
-        remaining.sort(key=_fair_order)
-        picked: tuple[CandidateShard, _WorkerState] | None = None
-        for c in remaining:
-            if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
-                host_why.pop((c.job_id, c.shard_id), None)
-                continue
-            # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
-            if (
-                held is not None
-                and (c.job_id, c.shard_id) != res.aged_hold_for
-                and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
-            ):
-                held_writes = held.spec.get("writes") or []
-                if held_writes and _write_sets_conflict(
-                    c.write_scope(), c.spec.get("writes") or [], held.write_scope(), held_writes,
-                ):
-                    res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
-                    host_why.pop((c.job_id, c.shard_id), None)
-                    continue
-            chosen, why = _pick_worker(c, held_cand=held, held_shadow=shadow_time)
-            if chosen is not None:
-                res.blocked_reasons.pop((c.job_id, c.shard_id), None)
-                picked = (c, chosen)
-                break
-            if why == "pace":
-                res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
-            else:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = why or "no-worker"
-
-        if picked is None:
-            break
-        _commit(picked[0], picked[1])
-        remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
-
-    res.host_waits = _host_waits_summary(ready_cands, worker_states, res, targets, host_why, _usable)
-    return res
+    p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
+                 hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from)
+    p._candidates()
+    if not p.candidates:
+        p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)
+        return p.res
+    p._admission()
+    _Placement(p).run()
+    held, shadow_time = p._aged_hold()
+    p._fair_share(held, shadow_time)
+    p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, p.res.placed, p.host_why, p._usable)
+    return p.res
 
 
 def _host_waits_summary(
