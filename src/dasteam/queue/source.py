@@ -1,4 +1,4 @@
-"""A job's sources as a commit on the queue's git server (`docs/machines.md`, "Git server").
+"""A job's sources as a commit on the queue's git server (`docs/deployment.md`, "Git server and checkouts").
 
 Submit (`snapshot`) turns the Git checkout that holds a job's workspace into one commit, as the
 workspace is: its tree is the checkout's tree as it is (`gittree.write_tree`: tracked changes,

@@ -1,10 +1,9 @@
 # Scratch report
 
-`dasteam scratch` is the command (`report`, `plan`, `apply`, `gc`); `msg scratch` and
-`dasteam tree gc` run the same code for one more release and name it.
+`dasteam scratch` is the command (`report`, `plan`, `apply`, `gc`).
 
 `dasteam scratch report [--owner X] [--json] [--fresh [TREE,...]]` lists the scratch trees under
-`[scratch] root` ([team.md](team.md#scratch-trees)), one row per tree: owner, kind, sizes, age,
+`[scratch] root` ([Scratch trees](#scratch-trees)), one row per tree: owner, kind, sizes, age,
 git state and a verdict. It removes, moves and renames nothing; git runs with
 `--no-optional-locks`.
 
@@ -12,8 +11,13 @@ The report reads a snapshot (`$DASTEAM_HOME/scratch-snapshot.json`). `--fresh` w
 first, `--fresh A,B` only those (the others keep their facts); without a snapshot the report asks
 for `--fresh`. One walk runs at a time per home: a second exits 75 (run again). The verdicts are
 decided at report time, with the owners' states and the in-use set as they are then; sizes and
-git state are as of the walk. A nightly walk is the next step (a scheduled queue job); today a
-walk runs on `--fresh` only.
+git state are as of the walk.
+
+## Scratch trees
+
+With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there is a scratch tree owned by the agent it is named after: the name equals the owner's or starts with it followed by `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). A tree that a queued or running job's manifest names is in use.
+
+dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
 
 ## Classes
 
@@ -160,10 +164,9 @@ from another tree into any part of the planned tree blocks it; git's own `worktr
 repository hosting foreign worktrees unremovable.
 
 Each checkout's facts carry the version of the code that recorded them (`CHECKOUT_FACTS_VERSION`).
-The plan accepts only facts at the running code's version: a snapshot written by older code (for
-instance one without `branch_tips`) excludes the tree with "checkout facts predate the running code",
-and the next walk records those facts afresh instead of reusing them. A change to what a checkout
-records bumps the version.
+The plan accepts only facts at the running code's version: facts of another version exclude the
+tree ("checkout facts predate the running code"), and the next walk records them afresh. A change
+to what a checkout records bumps the version.
 
 `dasteam scratch apply plan.json --as NAME` re-walks each candidate and refuses changed checkout heads or
 other git state, a changed verdict, age or preservation rule, a replaced tree, an open file, in-use
@@ -204,9 +207,9 @@ bundle has passed its restore control.**
 ## Lake cache plan (read-only)
 
 `dasteam scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
-per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
-`cache_prune` callers, and there is **no cache apply command**: `dasteam scratch apply` accepts only the
-tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
+per-host, reviewable census of one Lake cache. It changes nothing, and there is **no cache apply
+command**: `dasteam scratch apply` accepts only the tier-1 and tier-2 plans above. The pruner that
+keeps a cache under its cap is in [workers.md](workers.md#the-checkouts-directory).
 
 The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache
 directory, requires both to be on one device, and scans only that directory's direct entries. A
@@ -225,35 +228,17 @@ quiescence claim, and not an apply authorization. Repeating a dry run is idempot
 
 ## Cost
 
-The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is linear in the
-entries of the trees walked. It reads no source contents; dependency records do read Git alternates,
-linked-worktree metadata, and local remote URLs in Git config. Dependency records are part of that
-same pass; planning and partial snapshot reuse add no walk.
-A cache plan adds one `lstat` per direct entry of its single `artifacts/` directory and walks no other files.
-A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on,
-and none for a checkout whose tips are all a landed HEAD or ancestors of a remote default branch.
-Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
-the root: it dominates an apply's time, whatever the number of candidates (over two minutes for one
-tree on a root of 10.9M entries). Tier 2 also re-walks each candidate and clones every required bundle into a temporary
-restore directory; those checks are linear in the candidate and preserved Git objects. Git runs `status` (which does not descend into ignored directories) and a few ref queries
-per checkout; the git state and an
-identifier's answer are reused from the previous snapshot while their keys are unchanged
-(`HEAD`, the index's mtime, a digest of the repository's remote-tracking refs, and the newest
-ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime)
-and they were recorded at the running code's facts version, so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
-heads cost one `gh` call per GitHub repository per walk. The report itself reads the snapshot,
-the job list and this host's `/proc`: no walk. Run whole-root walks at idle priority (`nice -n
-19 ionice -c3`, or as a queue job).
+A walk is linear in the entries of the trees it walks and reads no source contents; an apply walks
+the whole root once more for its dependency records, which dominates its time on a large root. Run
+whole-root walks at idle priority (`nice -n 19 ionice -c3`, or as a queue job).
 
 ## Not shown
 
 - Exact freed bytes of shared extents, and the bytes a set of trees frees together (both need the
   referrers of shared extents);
-- processes of other hosts (each host's process record in the store is not built yet): the
-  in-use column covers job manifests and this host's processes;
+- processes of other hosts: the in-use column covers job manifests and this host's processes;
 - dependents outside the scratch root, including Git object directories reached only through a
   redirected `.git` file outside it. Git operations cover worktrees registered with the checkout,
   but cannot discover every external consumer of a repository or bundle. The live walk is a
   point-in-time guard, not a lock against a dependent created after its directory was visited, and
-  worktree operations and the final unlink are not one atomic transaction;
-- tier 3 (the answerer's disposition of remaining files) is a later increment.
+  worktree operations and the final unlink are not one atomic transaction.

@@ -1,4 +1,4 @@
-"""Placement per shard, queue-aware (docs/queue.md, "Placement"): each ready shard goes to the host
+"""Placement per shard, queue-aware (docs/scheduling.md, "Placement"): each ready shard goes to the host
 where it would finish first, start = max(drain, ready) plus its predicted duration there, drain
 being the core-seconds ahead of it on that host over the host's cores and ready the time until the
 build outputs it needs are there; an exact tie goes to the host with more free cores; a shard is

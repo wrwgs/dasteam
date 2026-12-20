@@ -9,7 +9,7 @@ A team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordi
 - **Built for heavy compute.** Builds and test suites run through one queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and stops runaways before the host runs out of memory.
 - **Little infrastructure.** Python standard library and one SQLite file. A few local services (monitor, dispatcher, dashboard) run as plain processes; you watch everything on a live web page or with `dasteam top`.
 
-[DESIGN.md](DESIGN.md) explains the design; the pages under [docs/](#further-reading) cover each part in depth.
+[DESIGN.md](DESIGN.md) explains the design; the pages under [docs/](#pages) cover each part in depth.
 
 ## Install
 
@@ -24,28 +24,16 @@ This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` an
 
 State lives in `$DASTEAM_HOME` (default `~/.local/share/dasteam/`): the database `state.db`, logs, artifacts and `config.toml`. A user config at `~/.config/dasteam/config.toml` is read first; the home's own `config.toml` overrides it. Everything in it is optional.
 
-Shared installs across containers, a decoupled `--prefix`, and the Mac-host-to-container bridge are in [docs/machines.md](docs/machines.md).
+Shared installs across hosts, a decoupled `--prefix`, and the store server for hosts on another kernel are in [docs/deployment.md](docs/deployment.md).
 
-## Start the services
+## Start
 
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a topic
-dasteam up        # serve (monitor, listener recovery, web dashboard), queue dispatcher; prints the dashboard's link
+dasteam up        # the daemons wanted on this host; prints the dashboard's link
 ```
 
-Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam down|restart|status [serve|dispatcher|worker|trainer|daemon]` manages the services ([docs/daemons.md](docs/daemons.md)):
-
-- **serve** (`dasteam serve`): one process per container with four roles:
-  - **monitor**: one for all teams; raises alerts (dead listeners, overdue tasks, stalled jobs, low memory or disk) to the managers and polls watched pull requests. A second `serve` waits as its standby. See [docs/monitor.md](docs/monitor.md).
-  - **recovery**: restores lost Codex listeners on this host ([docs/team.md](docs/team.md#listeners-and-recovery)).
-  - **web**: the dashboard, one per container ([docs/dashboard.md](docs/dashboard.md)).
-  - **managed**: the terminal bridge of a managed team's host, unless `[managed] enabled = false` ([docs/managed.md](docs/managed.md)).
-- **dispatcher** (`queue serve`): one per queue in `config.toml` (`[queues.<name>]`, else `default`), shared by every team.
-- **worker** (`queue worker`): a queue's worker on this machine, where `[queues.<name>.worker]` is configured.
-- **trainer**: a queue's model trainer, only on the hosts its `train_hosts` names ([docs/prediction.md](docs/prediction.md)).
-- **daemon**: the store server, where `[daemon] listen` is configured ([docs/store.md](docs/store.md)).
-
-Each service holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the service runs. On Linux with writable cgroup v2, run `bin/dasteam-cgroup-setup` after each boot so the kernel enforces each job's memory cap ([docs/queue.md](docs/queue.md#containment)).
+Open the printed link (`http://localhost:8765/`), or run `dasteam top` for the same view in a terminal. `dasteam up` starts `dasteam serve` (the monitor, listener recovery, the web dashboard and a managed team's terminal bridge, in one process), the queue's dispatcher, and, where configured, the machine's worker, the model trainer and the store server; `dasteam down|restart|status` manage them ([docs/operations.md](docs/operations.md)). On Linux with writable cgroup v2, run `bin/dasteam-cgroup-setup` after each boot so the kernel enforces each job's memory cap ([docs/scheduling.md](docs/scheduling.md#containment)).
 
 ## Run a team
 
@@ -73,41 +61,19 @@ Following the installed `team` skill, each agent joins (`msg join`), arms a list
 What you may type yourself:
 
 ```bash
-dasteam status                  # where each daemon runs, and the dashboard's link
-dasteam top                          # the dashboard in a terminal
-queue list                           # jobs
-queue show <id>                      # one job, with its errors
-queue cancel <id>                    # cancel a runaway job
-queue apply <id> [--shard W] [--force|--diff]  # apply a kept result (a writer's writes) to the workspace
-queue prio <id> high|medium|low      # move a job to another class (high needs --reason and an architect's approval)
-queue serve --drain                  # before a reboot, after `dasteam down dispatcher`: start nothing, exit when running shards end
-dasteam alerts --resolve <id>        # dismiss an alert (or Clear on the dashboard)
-dasteam load --tier medium           # one-line host load and concurrency advice
+dasteam status                         # where each daemon runs, and the dashboard's link
+dasteam top                            # the dashboard in a terminal
+queue list                             # jobs
+queue show <id>                        # one job, with its errors
+queue cancel <id>                      # cancel a runaway job
+queue apply <id>                       # apply a kept result (a writer's writes) to the workspace
+queue prio <id> high|medium|low        # move a job to another class (high needs --reason and an architect's approval)
+dasteam alerts --resolve <id>          # dismiss an alert (or Clear on the dashboard)
+dasteam load --tier medium             # one-line host load and concurrency advice
+dasteam scratch report                 # the scratch trees, their sizes and verdicts
 ```
 
-What agents run, taught by the skills (listed for reference and debugging):
-
-```bash
-msg join --as Hector --topic perf-sprint
-msg wait --status "waiting on Bob" --free L6=1     # arm the listener; --free: free slots by level (0 if none)
-msg send --to Bob --kind review "Check PR #42"
-msg ack 12 "on it"                                 # non-waking receipt; accepts a linked task
-msg task add --to Bob --title "Fix parser" --prio high
-msg pr watch https://github.com/org/repo/pull/42   # mail on merge, push, conflict, review, checks
-msg ask-owner "Ship the API change?" --task 12     # architect or manager: a decision for you
-
-queue run build --wait                             # a recipe of the project's queue.toml, in one call
-queue submit --cores 4 --no-writes --after none --wait -- pytest -q
-queue submit --manifest - --notify Hector --on-fail-only < job.json
-```
-
-`msg --help`, `queue --help` and `dasteam --help` (and `<command> --help`) list every command and flag.
-
-No project configuration is needed up front. As work recurs, agents write a `queue.toml` in your repository that defines its builds and tests as a dependency graph of named recipes ([skills/queue/references/queue-toml.md](skills/queue/references/queue-toml.md)).
-
-## The dashboard
-
-The web page shows the team roster (sub-agents folded under their parent), jobs with their hosts, CPU and memory, watched pull requests with CI marks, open tasks, alerts and recent mail, updated every second. With `[web] as = "<your name>"` in `config.toml` it also has a **Mail** panel to write to a team's managers and a **Questions for you** panel for `msg ask-owner`. Settings, remote access and what each mark means: [docs/dashboard.md](docs/dashboard.md).
+Agents learn their commands (`msg join`, `msg wait`, `msg send`, `queue run`, `queue submit`, ...) from the installed skills; `msg --help`, `queue --help` and `dasteam --help` (and `<command> --help`) list every command and flag. As work recurs, agents write a `queue.toml` in your repository that defines its builds and tests as recipes ([skills/queue/references/queue-toml.md](skills/queue/references/queue-toml.md)).
 
 ## Several teams
 
@@ -122,45 +88,21 @@ claude "You are Loki and the manager on the team on topic frontend."
 
 Use distinct agent names across teams. Teams talk through their managers (`msg send --team frontend --kind question "..."`); nobody joins another team's topic. To you this means one rule: ask your own team's manager to pass things on. Pass `--team <topic>` to `queue run` and `queue submit` so the queue shares capacity fairly between teams. There is one dispatcher and one `config.toml`: let one manager restart it or change a limit, and tell the others. Details: [docs/team.md](docs/team.md#teams-and-the-team-channel).
 
-## Managed teams
-
-A managed team gives every member a terminal dasteam knows: a tmux session on the team's host, named after the member, which keeps running when you close the window you watched it in.
-
-```bash
-msg topic create perf-sprint
-dasteam managed create --team perf-sprint --prompt-template first-prompt.md   # this host, its tmux server
-dasteam managed add Hermes --cli claude --role manager --cwd ~/work/repo --model opus
-dasteam managed attach Hermes            # or: tmux -L dasteam attach -t Hermes
-dasteam managed restart Hermes           # resumes its conversation; --fresh starts a new one
-dasteam managed reset Hermes             # a new conversation with the team's reset (recovery) prompt
-dasteam managed restore                  # after a host or container restart
-```
-
-`dasteam serve` also runs the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
-
-## Operating tips
-
-- **Check `dasteam top` before interrupting an agent.** Asking for status wakes a large context. Look for a quiet queue while work is open (a review bottleneck or a hold), high message churn (tighten addressing), a `[down: ...]` member (its CLI stopped on a usage limit, expired login or API failure: continue it in its terminal, or have the manager hand its work on with `msg takeover`), or a `silent` member (no listener, no activity for 25 minutes, no job: check its terminal).
-- **Move personas freely.** Names belong to roles, not terminals or providers. When a session hits a spend cap, fills its context or needs a stronger model, tell it to hand over and retire, then start a fresh session with the same persona prompt.
-- **Change priorities in one place**: through the manager or architect, not in developer windows.
-- **Cancel runaway jobs yourself** with `queue cancel <id>`; no agent turn needed.
-- **Ask for verbatim quotes** (the exact error or message id) when a result surprises you.
-- **Stop cleanly before reboots**: ask the manager to collect handovers, then drain the queue (`dasteam down dispatcher`, `queue serve --drain`).
-- **Strong models for judgment, fast ones for volume**: architect and reviewers on your strongest models, developers and operators on faster ones.
-
-## Further reading
+## Pages
 
 | Page | What it covers |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Goals, the problems that drove them, the architecture and the decisions with their reasons |
-| [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, sub-agents, levels and free slots, scratch trees, the team channel |
-| [docs/scratch.md](docs/scratch.md) | The scratch report: classes, hardlink- and reflink-aware sizes, git state and landed rules, identifiers, verdicts, cost |
-| [docs/queue.md](docs/queue.md) | Manifests and `queue.toml`, priorities and approval, `after`, `requires`, placement, admission control, memory protection, containment, services |
-| [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
-| [docs/machines.md](docs/machines.md) | Remote workers, checkouts, local mirrors, Lake cache pruning, deployment topologies, shared installs |
-| [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, `[web]` settings, Tailscale access, mail and owner questions |
-| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards of the dashboard |
-| [docs/github.md](docs/github.md) | Pull request and workflow run watches, the GitHub quota |
-| [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, the `[monitor]` settings |
-| [docs/store.md](docs/store.md) | The SQLite store, its tables, the daemon bridge, artifacts and the top-level settings |
+| [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |
+| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards |
+| [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, GitHub pull request and workflow run watches, the `[monitor]` settings |
+| [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, cards and layout, `[web]` settings, remote access, mail and owner questions |
+| [docs/queue.md](docs/queue.md) | Jobs, manifests and `queue.toml`, checks, priorities, `after`, `requires`, `pin`, results, logs, the queue settings |
+| [docs/scheduling.md](docs/scheduling.md) | The scheduler, placement, builds per machine, archive transfer, admission control, the CPU budget, memory protection, containment, workers and checkouts, the git server |
+| [docs/prediction.md](docs/prediction.md) | History, memory reservation, admission, the predictor, the model and its trainer, calibration, workload identity |
+| [docs/store.md](docs/store.md) | The SQLite store, its tables, the store server, artifacts, queries and the top-level settings |
+| [docs/deployment.md](docs/deployment.md) | Machine and host, deployment topologies, the store server, shared installs, `[machine]`, the git server |
+| [docs/workers.md](docs/workers.md) | What a machine needs to run shards: setup, archive transfer, containment, starting, checking, draining |
+| [docs/operations.md](docs/operations.md) | `dasteam up/down/restart/status`, `dasteam serve`, what a restart interrupts, deploying a change, reboots and drains |
+| [docs/scratch.md](docs/scratch.md) | Scratch trees and `dasteam scratch`: the report, the cleanup plans, the Lake cache plan |
 | [skills/team](skills/team/SKILL.md), [skills/queue](skills/queue/SKILL.md) | What agents are taught |

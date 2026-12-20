@@ -1,5 +1,5 @@
 """A build's outputs as one archive, kept by the build server that packed it and fetched from it
-directly (docs/queue.md, "Archive transfer").
+directly (docs/scheduling.md, "Archive transfer").
 
     python -m dasteam.queue.archive pack  --dir <archives> --key <key> --root <label>=<tree>... --built-from <tree id> -- <outputs>
     python -m dasteam.queue.archive send  --dir <archives> --key <key>

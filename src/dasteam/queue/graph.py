@@ -114,9 +114,10 @@ class QueueGraph:
 
     def carry_project_env(self, manifest: dict[str, Any], submitter_env: Mapping[str, str]) -> None:
         """Give each shard of the validated `manifest` the project's variables as its submitter has
-        them (docs/queue.md, "A shard's environment"): a value the shard's own `env` states stays;
-        else the submitter's value, when set and not empty; else the name goes to the shard's
-        `unset_env`, and the shard runs without it, whatever the host that runs it has."""
+        them (a shard's environment, docs/queue.md, "Jobs, shards and manifests"): a value the
+        shard's own `env` states stays; else the submitter's value, when set and not empty; else
+        the name goes to the shard's `unset_env`, and the shard runs without it, whatever the host
+        that runs it has."""
         names = self.project_env_names()
         for sh in manifest["shards"]:
             env = sh.setdefault("env", {})

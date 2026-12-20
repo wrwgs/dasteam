@@ -1,4 +1,4 @@
-"""The dashboard's cards (docs/layout.md): the user's columns of cards, one saved record per browser.
+"""The dashboard's cards (docs/dashboard.md, "Layout"): the user's columns of cards, one saved record per browser.
 A card has a minimum size; a move goes anywhere and removes the columns it leaves empty, a column
 added with the button stays until the next move ends; a card shown for the first time goes to the
 end of the shortest column, a terminal card below the roster and its terminals, the file card next

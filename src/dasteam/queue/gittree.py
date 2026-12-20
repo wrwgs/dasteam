@@ -1,6 +1,6 @@
 """Git for the queue: its one git command (`git`), a repository's garbage collection by its owner
-(`gc_auto`), and the tree of a Git checkout as it is (docs/queue.md, "Archive transfer";
-docs/machines.md, "Git server").
+(`gc_auto`), and the tree of a Git checkout as it is (docs/scheduling.md, "Archive transfer";
+docs/deployment.md, "Git server and checkouts").
 
 `write_tree(top, tmp)` writes the tree the checkout at `top` would have if its working tree were
 committed now: tracked changes, untracked files and deletions included, ignored files left out by

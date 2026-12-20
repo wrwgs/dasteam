@@ -124,7 +124,7 @@ class QueueConfig:
     attempt_job_cap_mib: float = 1024.0
     # How long after its job ended the coordinator keeps an attempt's files: the history window.
     attempt_keep_days: float = 7.0
-    # Archive transfer (docs/queue.md, "Archive transfer"): a second build server may get a
+    # Archive transfer (docs/scheduling.md, "Archive transfer"): a second build server may get a
     # build's outputs as one archive, fetched over ssh from the server that packed it, instead of
     # building them, when its sources are the same. Off: outputs reach a second server only by
     # building them there.

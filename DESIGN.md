@@ -49,26 +49,24 @@ Measured on a three-week multi-agent production workload (6-10 concurrent top-le
 ### Components
 
 ```
- agent CLI sessions                      services (dasteam up)
- ┌───────────────┐   msg / queue   ┌────────────────────────────────────────┐
- │ Claude Code   │ ──────────────▶ │ state.db (SQLite WAL + FTS5)           │
- │ Codex, agy,   │ ◀── listener ── │   messages, tasks, sessions, alerts,   │
- │ Grok Build    │   (msg wait,    │   jobs, shards, history, watches       │
- └──────┬────────┘    dasteam watch)└──▲──────────▲──────────▲─────────▲────┘
-        │ Stop / Subagent hooks          │          │          │         │
-        └────────────────────────────────┘   monitor   dispatcher   web dashboard
-                                             (alerts,  (queue serve, (snapshot → page)
-                                              GitHub)   one per queue)
-                                                            │ run / kill commands
-                                                       remote queue workers
+ agent CLI sessions                         daemons on a host (dasteam up)
+ ┌───────────────┐    msg / queue    ┌─────────────────────────────────────────────┐
+ │ Claude Code   │ ────────────────▶ │ state.db (SQLite WAL + FTS5), or the store  │
+ │ Codex, agy,   │ ◀── listener ──── │ server (dasteam daemon) in front of it      │
+ │ Grok Build    │   (msg wait,      └──▲───────────────▲──────────────▲───────▲───┘
+ └──────┬────────┘    dasteam watch)     │               │              │       │
+        │ Stop / Subagent hooks   dasteam serve      dispatcher      worker   trainer
+        └─────────────────────────(monitor, recovery, (queue serve, (queue   (queue
+                                   web, managed        one per       worker,  train-serve,
+                                   bridge)             queue)        one per  optional)
+                                                            │ run / kill  machine)
+                                                            └────────────▶
 ```
-
 - **`msg`** reads and writes the store directly (or through `dasteam daemon` across kernels). There is no mail server: a message is a row, a wake is a listener noticing a new row.
 - **Listeners** (`msg wait`, `dasteam watch`, the `recovery` service for Codex, the Claude channel) block outside the model and end their CLI's wait only for actionable mail.
 - **Hooks** run at each turn end (Stop) and at sub-agent start and stop: they hold a member that has no listener or unread mail, register sub-agents, and record the session's model and transcript.
 - **The dispatcher** (`queue serve`) is the only scheduler and the only writer of queue state; remote **workers** publish their state and carry out its commands.
-- **The monitor** turns conditions into deduplicated alerts and polls GitHub.
-- **The dashboard** gathers one snapshot and renders it as a web page or in a terminal.
+- **`dasteam serve`** runs four roles in one process, each with its own lock: **the monitor** turns conditions into deduplicated alerts and polls GitHub; **recovery** keeps Codex listeners alive; **the dashboard** gathers one snapshot and renders it as a web page (or, by hand, in a terminal); a managed team's terminal **bridge**. They are I/O-bound loops. The dispatcher, the worker, the trainer and the store server stay processes of their own: the dispatcher's tick is CPU work that would stall those loops under one interpreter lock, the worker owns the host's queue cgroups, the trainer alone imports PyTorch, and the store server outlives the restarts of the dashboard ([docs/operations.md](docs/operations.md#what-a-restart-interrupts)).
 - **The trainer** (optional, PyTorch) learns a model of shard resource use from the run logs, outside the dispatcher.
 - **Managed teams** (optional) give every root member a tmux session on the team's host; a terminal **bridge** there attaches the dashboard's terminal cards to them.
 
@@ -76,29 +74,22 @@ A typical task: the manager adds a task (`msg task add`), which mails the owner;
 
 ### Repository layout
 
+The packages and what each holds:
+
 ```
-bin/                 launchers (dasteam, msg, queue) and dasteam-cgroup-setup
-src/dasteam/
-  cli.py             `dasteam`: up, down, restart, status, daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, scratch, tree (alias), github-usage, install
-  config.py          homes, config.toml, queue settings, unsafe-filesystem guard
-  util.py, levels.py, github_usage.py, cli_common.py (parser, exit statuses), identity.py (who acts)
-  scratch/           owners (__init__), report.py, clean.py, cache.py, cli.py (`dasteam scratch`)
-  store/             db.py (LocalStore, schema, migrations), client.py (RemoteStore), artifacts.py
-  msg/               cli.py, service.py (waiting, coalescing, formatting), worker_card.md
-  queue/             cli.py, manifest.py, graph.py, checks.py, scheduler.py (plan, History, Accounts),
-                     dispatcher.py, worker.py, runner.py, mem_spread.py, predictor.py, calibration.py,
-                     shadow.py, model_weights.py, model_status.py, train_status.py, runrecord.py,
-                     runstore.py, rundata.py, capabilities.py, blocked.py, delivered.py, eventlog.py,
-                     queue_cpu.py, mirror.py, cache_prune.py
-  train/             the trainer (PyTorch): model.py, init.py, serve.py, holdout.py
-  daemon/            roles.py (`dasteam up|down|restart|status`: the daemons, one lock file each),
-                     serve.py (`dasteam serve`: monitor, recovery, web and bridge as roles of one process),
-                     server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
-  adapters/          base.py, codex.py, grok.py, claude_channel.py, stop_hook.py, subagent_hook.py,
-                     transcript.py, install.py, launch.py (managed CLIs' command lines)
-  managed/           team.py (the commands), cli.py, tmux.py, tmux.conf, bridge.py, websocket.py
-  platform/          metrics.py, containment.py, fstype.py, local_guard.py, singleton.py, process.py
-  tui/               snapshot.py, top.py, web.py, web_page.html, static/ (xterm.js)
+bin/                 launchers (dasteam, msg, queue, dasteam-archive-send) and dasteam-cgroup-setup
+src/dasteam/         the `dasteam` command, configuration, identity, levels
+  adapters/          one adapter per CLI: hooks, transcripts, install, launch command lines
+  daemon/            dasteam up/serve, the store server, monitor, GitHub watches, recovery
+  managed/           managed teams: commands, tmux, the terminal bridge
+  msg/               the mailbox command and its waiting and formatting
+  platform/          metrics, containment, locks and processes per platform
+  queue/             manifests, the scheduler, dispatcher, worker, runner, checkouts and git
+                     server, archives, the predictor and its records
+  scratch/           dasteam scratch: report, plans, apply
+  store/             the SQLite store (one module per domain) and its remote client
+  train/             the trainer (PyTorch)
+  tui/               the dashboard: snapshot, terminal view, web page
 skills/              team/ and queue/: SKILL.md and references/
 docs/                one page per part (see the README)
 tests/               unittest suite, one module per feature
@@ -140,23 +131,23 @@ Details: [docs/team.md](docs/team.md), [docs/store.md](docs/store.md).
 
 ## 5. Decisions: the queue
 
-Details: [docs/queue.md](docs/queue.md), [docs/prediction.md](docs/prediction.md), [docs/machines.md](docs/machines.md).
+Details: [docs/queue.md](docs/queue.md), [docs/scheduling.md](docs/scheduling.md), [docs/prediction.md](docs/prediction.md), [docs/workers.md](docs/workers.md).
 
-**5.1 One scheduler, one writer.** The dispatcher is the only process that plans and writes queue state; submitters write a job, workers write their own state. The plan itself is a pure function of the queue state, the history and the hosts' measurements, which makes it testable and replayable.
+**5.1 One scheduler, one writer.** The dispatcher is the only process that plans and writes queue state; submitters write a job, workers write their own state. The plan itself is a pure function of the queue state, the history and the machines' measurements, which makes it testable and replayable.
 
 **5.2 Two manifests.** A project declares its builds and tests once as a DAG of nodes, generators and recipes (`queue.toml`), so an agent runs a whole workflow in one call; ad-hoc work comes as a job manifest. Both compile to the same jobs.
 
 **5.3 Rules the tool enforces, not prose.** Checks at submission (a string split into characters, a `long` that is not long, overlapping writes, repeated single submits, project `[[submit.rule]]`s) and hints in the result replaced skill prose that did not change how members submit.
 
-**5.4 Every shard states what it needs: `after`.** A shard that is no build names the build shards of its own job it needs, or none. There is no sharing of builds between jobs: a job is self-contained, so its builds can run again on any host where a shard needs their outputs, and a re-run build in an already built tree is a Lake no-op or cache hit.
+**5.4 Every shard states what it needs: `after`.** A shard that is no build names the build shards of its own job it needs, or none. There is no sharing of builds between jobs: a job is self-contained, so its builds can run again on any machine where a shard needs their outputs, and a re-run build in an already built tree is a Lake no-op or cache hit.
 
-**5.5 Placement per shard, by predicted finish.** Each ready shard goes to the host where it would finish first: its start is the work queued ahead of it there (running, bound, and placed earlier in the tick, all jobs, in priority order) over the host's cores, or later when the build outputs it needs are not there yet; an exact tie goes to the host with more free cores. Unstarted shards are placed again each tick, so a backlog goes to whichever host frees first. Run times are learned per command, not per host; only capacity is per host. Writing tasks of a job with builds stay home, where their writes land. Build outputs are kept per host: a shard placed on a host its builds have not run on waits there while they run there, once per job, build and host; so one job runs on several hosts at once. The manifest never names a host.
+**5.5 Placement per shard, by predicted finish.** Each ready shard goes to the machine where it would finish first: its start is the work queued ahead of it there (running, bound, and placed earlier in the tick, all jobs, in priority order) over the host's cores, or later when the build outputs it needs are not there yet; an exact tie goes to the machine with more free cores. Unstarted shards are placed again each tick, so a backlog goes to whichever machine frees first. Run times are learned per command, not per machine; only capacity is per machine. Writing tasks of a job with builds stay home, where their writes land. Build outputs are kept per machine: a shard placed on a machine its builds have not run on waits there while they run there, once per job, build and machine; so one job runs on several machines at once. The manifest never names a machine.
 
-**5.6 Capabilities by probe.** A shard that needs installed software states `requires`; each host probes the names the dispatcher's config defines and publishes what it has. Placement then needs only a set inclusion, and an unknown name is refused at submit. A pin (`pin` with a required `pin_reason`, for the queue's own tests only, accepted only from a team in the queue's `pin_teams`) is a host filter in the same place: its job's shards are eligible only on the pinned host.
+**5.6 Capabilities by probe.** A shard that needs installed software states `requires`; each machine probes the names the dispatcher's config defines and publishes what it has. Placement then needs only a set inclusion, and an unknown name is refused at submit. A pin (`pin` with a required `pin_reason`, for the queue's own tests only, accepted only from a team in the queue's `pin_teams`) is a machine filter in the same place: its job's shards are eligible only on the pinned machine.
 
 **5.7 Memory reserved at a quantile, learned per command.** Each shard reserves the peak its command's next run passes with a chance of `mem_exceed_target` (2 %): the order-statistic bound of the command's own peak sizes once it has enough runs (no tail assumption, the predictive bound for its next run), else a censored Student-t fit shrunk to its family and the whole queue, and at least an empirical floor. A run killed for memory counts as a lower bound, so a kill widens its command's reservation instead of lowering it. Because every bound is a peak at the same quantile, independent tails add in quadrature with factor 1, and a command whose memory averaged over its run is low reserves little. This replaced a fixed tail factor that had no meaning per command.
 
-**5.8 Active memory protection.** Admission is a prediction; the dispatcher also reacts: per-shard caps (kernel-enforced in cgroups), backpressure on swap-out, reclaim or CPU throttling, and eviction under pressure, newest idempotent shards first, re-queued rather than failed. A host must not run out of memory because a prediction was wrong.
+**5.8 Active memory protection.** Admission is a prediction; the dispatcher also reacts: per-shard caps (kernel-enforced in cgroups), backpressure on swap-out, reclaim or CPU throttling, and eviction under pressure, newest idempotent shards first, re-queued rather than failed. A machine must not run out of memory because a prediction was wrong.
 
 **5.9 Kernel containment where available.** On Linux with cgroup v2 each shard runs in its own cgroup with its memory cap and no swap, the queue under its own limits, and the agents weighted 4:1 above the queue so the queue fills idle CPU and yields it. The limits are re-applied every tick, since a process outside the queue can rewrite them. Only the home that declares it owns the host's cgroups touches them, so a test's temporary home can never change a live queue. Elsewhere process groups do the job.
 
@@ -172,7 +163,7 @@ Details: [docs/queue.md](docs/queue.md), [docs/prediction.md](docs/prediction.md
 
 **5.15 Results come by mail, batched.** A job's result is mailed to its submitter; successes wait while the submitter has more jobs in the queue and come in one mail. This replaced status mail and polling of `queue list`.
 
-**5.16 Network workspaces: retired.** A tool reading a directory over NFS paid a round trip per file open, and `dasteam mirror` gave it a local mirror of the directories in its search paths. Since every shard runs in a checkout of its job's commit on the worker's own disk, and logs and out files reach the coordinator through the worker, no directory is shared between machines; the mirror, `dasteam tree sync` and the NFS sampling are gone.
+**5.16 No directory is shared between machines.** A tool reading a directory over a network filesystem pays a round trip per file open. Every shard runs in a checkout of its job's commit on the worker's own disk, and logs and out files reach the coordinator through the worker.
 
 **5.17 A job is a commit.** With a git server (`git_root` on the coordinator, which each machine reaches at its own `[machine] remote`, over ssh or by path), submit turns the workspace, dirty or not, into a commit through a temporary index, never writing the submitter's repository, and pushes it to a bare repository per project on the coordinator under `refs/queue/<job>`. A worker runs every shard in a checkout of its job's commit, leased from a pool per project and reused from job to job, so ignored build outputs stay and builds are incremental; only the job's own repository is replaced, paths outside it are reached as before. A large untracked file, or untracked files that together are large, refuse the submit rather than slowing it. A job that gets no commit (a workspace outside Git, a submodule, a failure of git) runs only on the dispatcher's host.
 
@@ -180,7 +171,7 @@ Details: [docs/queue.md](docs/queue.md), [docs/prediction.md](docs/prediction.md
 
 ## 6. Decisions: monitor, GitHub and dashboard
 
-Details: [docs/monitor.md](docs/monitor.md), [docs/github.md](docs/github.md), [docs/dashboard.md](docs/dashboard.md).
+Details: [docs/monitor.md](docs/monitor.md), [docs/dashboard.md](docs/dashboard.md), [docs/managed.md](docs/managed.md).
 
 **6.1 A non-LLM monitor.** Overdue ACKs, dead listeners, idle or unresponsive members, free capacity, members down, stuck tasks, stalled shards, a dead dispatcher, low memory or disk: each is a condition the monitor checks in Python and turns into a deduplicated alert. Managers are woken only when a condition trips, not to look.
 
@@ -194,15 +185,62 @@ Details: [docs/monitor.md](docs/monitor.md), [docs/github.md](docs/github.md), [
 
 
 **6.6 Managed teams: one tmux session per member.** A managed team is bound to one host and owns a tmux server there (one fixed socket, so one team per host), with a session per root member named after it: the owner attaches by name from a terminal or opens it as a card on the dashboard, and closing either view does not end the member. The server is started by the `dasteam managed` commands only, outside every service, so no service restart ends a session. Restarts resume the member's conversation by default; a member already running elsewhere on the host is moved between turns, not refused. The dashboard relays terminals and controls to the host's bridge, so the page talks to one origin, and checks the page's token and Origin on every terminal. Details: [docs/managed.md](docs/managed.md).
+### Managed teams
+
+1. **One fixed socket, one team per host.** "Attach by member name" then needs no team or socket argument, and the store's host key makes the rule checkable. The cost: two managed teams need two hosts or containers.
+2. **Session name = member display name.** It is what the owner types. Matching in `dasteam managed attach` ignores case, as `msg` does; plain `tmux attach -t` is case-sensitive.
+3. **Joins enforced inside the session.** Without invariant 3, a member could run outside its session, and its terminal would attach to an empty or stale terminal.
+4. **The server starts outside dasteam services.** Services are restarted routinely, and a session must outlive every restart .
+5. **The dashboard relays; the browser never talks to hosts.** That means one origin, one TLS endpoint behind `tailscale serve`, and one place for the origin and token checks. The cost is one hop through the dashboard process, which is negligible for terminal traffic.
+6. **Resume by default.** The Stop hook already records each member's CLI session id, so restarting a member keeps its context. A fresh start is the exception and has to be asked for.
+7. **Lifecycle buttons on the page from the start**. Restarting an exited member should not need a terminal: its row has **Start**.
+8. **Running members are moved, not refused**. Making a team managed must not cost the members their context.
+9. **A first-prompt template per team**. Teams differ in what a new member reads first; the template says it once.
+10. **Members can be added from the page**. Adding runs the command's own code on the team's host. Removing a member stays on the command line, so it cannot happen by a stray click.
+11. **A terminal card per member; the roster a navigator**. The user sizes and places each terminal like any card, several at once; the roster shows each member once, and a managed member that is not on the roster still has a row to open and start it from.
+12. **A blank name is the model's, from the team's names**. The model recognises the theme of the existing names; dasteam keeps no name pool and reads no theme from the topic. The name is chosen before launch, so nothing that keys on it is ever renamed.
+13. **A remote CLI keeps its local terminal**. Only the pane command crosses SSH. Cards, attach, layout and the single bridge are unchanged; there is no remote tmux, helper process, second bridge or lease. The remote-only registration exception to the join socket rule authenticates the registration's latest start token, not a hostname or DNS result.
+14. **Plain shells are sessions, not members**. The session name under a prefix no member can take is the shell's only record: it survives every restart the session does, a reload re-lists it from the host's state, and nothing in the store must be kept in step with it. A closed number is reused (the lowest free), so the names stay `shell-1` to `shell-N`.
+
+### Managed teams: where each part is
+
+| Part | Where |
+|---|---|
+| Store tables and methods (`create_managed_team`, `add_managed_member`, `update_managed_member_start_token`, `cli_session`, `end_turn`, ...) | `store/db.py` |
+| The commands, moving a running member, the first prompt, join enforcement (`join_refusal`, called by `msg join`) | `managed/team.py`, `managed/cli.py` |
+| The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
+| The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`, the gateway `PROXIES`) | `adapters/launch.py` |
+| The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
+| The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `daemon/roles.py` |
+| `managed_session_exited` | `daemon/monitor.py` |
+| The relay, the terminal cards, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
+
+Details the design left open, as built:
+
+- **CLIs.** A managed team runs Claude Code, Codex, agy and Grok Build, each through an adapter whose launch and resume command lines were verified by a real launch (`adapters/launch.py`, `MANAGED_CLIS`); a CLI without one is refused by `add` and the bridge's `/add`. A CLI started for the first time in a directory, or agy for the first time through the gateway, asks in its terminal to trust the directory or accept its terms; whoever opens the terminal answers once.
+
+- **Host and socket.** A team's host is `$DASTEAM_HOST_NAME` there, else `socket.gethostname()` (`managed_host`, `Managed.host`); a CLI's session row records `socket.gethostname()`, which `add` compares to decide whether a running member is on this host. The socket is `$TMUX_TMPDIR/tmux-<uid>/dasteam`, so a test with its own `TMUX_TMPDIR` has its own server.
+- **Scope.** `systemd-run --user --scope` is used where the user manager's private socket (`$XDG_RUNTIME_DIR/systemd/private`) exists; elsewhere (a container without systemd, macOS) tmux daemonizes itself.
+- **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
+- **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. For a remote member, one remote command changes to the member's `shlex.quote`d working directory and runs `exec env DASTEAM_MANAGED=TEAM/NAME DASTEAM_MANAGED_START=TOKEN` followed by that `shlex.join`-quoted argv, through the fixed SSH options above. The local pane's process is `ssh` in that case. A local pane receives the token through tmux's `-e` option. The wrapper strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, preserves `DASTEAM_MANAGED_START`, and execs the CLI, so a local pane's process is the CLI's.
+- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id (agy: `ANTIGRAVITY_CONVERSATION_ID`; Grok Build: `GROK_SESSION_ID`); a session `msg` made up (`local-...`) or recorded on another host is not resumed. Resume command lines: `claude --resume ID ... PROMPT`, `codex resume ... ID PROMPT`, `agy --conversation ID ... --prompt-interactive PROMPT` and `grok --resume ID ... PROMPT`. Fresh starts pass the first prompt as the last argument (agy: as `--prompt-interactive PROMPT`, its option for a first prompt that keeps the session). The model flag is `--model` for all four. With a gateway, `--proxy=<gateway>` comes first.
+- **The first prompt.** Only the eight placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member popup sends a prompt only when it was edited away from the template.
+- **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed. Each exits on it in about a second at most, keeping its conversation for resume (Claude Code with status 129, agy and Grok Build with 0). The signal goes to the CLI's process: `stop` sends it to the process the Stop hook recorded when that runs in the member's pane, else to the pane's process. A launcher that runs the CLI as its child, as `agent-dispatch` runs agy, is the pane's process; hung up itself, it would end before the CLI and skip its own step after it (agy's state backup).
+- **Between turns.** The Stop hook records the CLI's process (the first ancestor of the hook that is not a shell or Python) at each turn end, and the time of each turn end it lets happen (`turn_end_at`; not when it continues the turn). A member is between turns when it has a live listener that started no later than that time: a listener armed after it belongs to a turn in progress. A member whose recorded CLI process, on this host, no longer exists is between turns too, whatever ended it (by hand, a crash): no turn runs, so none can be cut off, and `add` skips ending the process and resumes the conversation (no `msg leave` needed first). `add` polls this once a second; when it gives up, it unregisters the member and removes the session it made, so nothing starts the conversation twice.
+- **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.
+- **State.** The bridge publishes through `report_service` (`service_status`, fresh for 30 s). `managed list` reads tmux itself on the team's host and the published state elsewhere; the dashboard always reads the published state. The monitor resolves `managed_session_exited` when the pane runs again or the member retires; while the host is offline, an open alert stays.
+- **Bridge.** It refuses to listen on all interfaces; it records `bridge_url` when it starts and rereads its team every publication, so a team created after it started is served. The tmux client runs in a new pseudo-terminal that is its controlling terminal (so a resize reaches it as `SIGWINCH`); closing the connection sends it `SIGHUP`, which detaches it. A WebSocket carries the initial size as `?cols=&rows=`.
+- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls and file reads; an `Origin` is required on the WebSocket. The terminal cards are cards of the layout ([docs/dashboard.md](docs/dashboard.md#layout)); a member's msg state is its roster state, or `not joined`.
+
 ---
 
 ## 7. Decisions: platforms and machines
 
-Details: [docs/machines.md](docs/machines.md).
+Details: [docs/deployment.md](docs/deployment.md), [docs/workers.md](docs/workers.md), [docs/operations.md](docs/operations.md).
 
 **7.1 A platform layer.** Metrics (CPU, memory, swap, pressure, private memory per process, boot id) and containment (cgroup v2, else POSIX process groups) are behind one interface, with Linux and macOS implementations. The rest of the code never reads `/proc` or calls a GNU-only tool.
 
-**7.2 Private memory includes swap.** A process's memory is its private resident memory plus swap (or macOS's physical footprint), and admission uses available memory less reclaimable slab. Leaving swap out hid zram pressure until the host was exhausted.
+**7.2 Private memory includes swap.** A process's memory is its private resident memory plus swap (or macOS's physical footprint), and admission uses available memory less reclaimable slab. Leaving swap out hid zram pressure until the machine was exhausted.
 
 **7.3 Transparent huge pages off in shards.** Shards run with transparent huge pages disabled (one `prctl` per shard start in the gate process): synchronous compaction for huge pages, which mostly fails, cost allocation-heavy builds kernel time.
 

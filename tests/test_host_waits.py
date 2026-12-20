@@ -1,7 +1,7 @@
 """Why a host takes no work: the plan counts, per host, the ready shards it could take, those
 whose host it is, those it starts, and why each other one does not start there
 (`PlanResult.host_waits`); the dispatcher logs it as the `host_waits` event when it changes, at
-most once per `HOST_WAITS_EVERY_TICKS` ticks (docs/queue.md, "Why a host takes no work"). It is
+most once per `HOST_WAITS_EVERY_TICKS` ticks (docs/scheduling.md, "Why a machine takes no work"). It is
 for the log only: it changes no decision (the decisions of `SCENARIOS` seeded scenarios are
 recorded in `host_waits_decisions_main.json`, by `record_main_decisions`; the planner before the
 summary decided the same). The record was made again when the whole-job placement went, on the
