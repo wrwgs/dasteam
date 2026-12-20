@@ -209,12 +209,17 @@ const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
 const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 const machineCode = page.slice(page.indexOf("function workerChip("), page.indexOf("function renderJobs("));
+const layoutHas = new Set(["machines"]);
+const narrowLayout = () => false;
+snap.host.machine_name = "presto";
+const ui = { machineFocus: "machine:default:presto" };
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), fn("memParts"), machineCode,
-      "globalThis.api = { chips: () => snap.queue.workers.map(workerChip), show: w => { box.replaceChildren(...[machineCard(w)].flat(9).filter(k => k != null)); }, memParts, REST_WORDS };"].join("\n"));
+      "globalThis.api = { chips: () => snap.queue.workers.map(workerChip), show: w => { box.replaceChildren(...[machineCard(w)].flat(9).filter(k => k != null)); }, memParts }"].join("\n"));
 const rows = () => { const n = box.all(); const dt = n.filter(x => x.tag === "dt").map(x => x.textContent);
   const dd = n.filter(x => x.tag === "dd").map(x => x.textContent); return Object.fromEntries(dt.map((k, i) => [k, dd[i]])); };
 const memoryPartsOf = n => n.all().filter(x => x.className.split(" ").includes("wmem"))
-  .flatMap(w => w.children.filter(c => c.className.split(" ").includes("num")).map(c => c.textContent));
+  .flatMap(w => w.children.map(c => c.className.split(" ").includes("mfree")
+    ? c.children[0].textContent : c.textContent));
 const [presto, lento, gone] = api.chips();
 // The chip: no capability marker, in its text or its tooltip.
 for (const c of [presto, lento, gone]) {
@@ -228,9 +233,13 @@ const r = rows();
 assert.deepEqual(r, {
   "Machine": "worker", "Heartbeat": "3s ago", "Containment": "cgroup", "Capabilities": "lean, cargo",
   "CPU budget": "6.0c", "CPU limit": "8.0c (its cores)", "Queue CPU now": "2.5c measured · 3.0c counted",
-  "Memory available": "40G · room 32G", "Swap out (average)": "Swap 90.0 GiB/min avg", "Backpressure": "memory reclaim",
+  "Memory available": "40G · room 32G", "Backpressure": "memory reclaim",
   "Exclusive": "draining for a waiting exclusive shard", "Running": "2 shards" });
 assert.deepEqual(memoryPartsOf(box), ["Queue shards 3.5G", "Free 20G"]);
+assert.ok(!("Swap out (average)" in r), "swap appears only in the compact measurement line");
+const free = box.all().find(n => n.className.split(" ").includes("mfree"));
+assert.equal(free.children[0].textContent, "Free 20G");
+assert.equal(free.all().filter(n => n.tag === "svg").length, 1, "the Free value has exactly one nested history curve");
 const text = box.textContent;
 assert.ok(text.includes("j-split") && text.includes("build · 2 shards · 2.5c · 3.5G"), text);
   // The compact CPU and free-memory histories share the 30-second steps.
@@ -305,6 +314,8 @@ const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
 const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 const machineCode = page.slice(page.indexOf("function workerChip("), page.indexOf("function renderJobs("));
+const narrowLayout = () => false;
+const layoutHas = new Set(["machines"]);
 eval([fn("valueToken"), fn("nameToken"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode, fn("machineMemoryParts"), fn("memParts"), machineCode].join("\n"));
 const text = n => n.all().map(x => x.textContent).join("");
 const initial = machineRows(snap).map(({ worker }) => el("div", { class: "wentry" }, ...machineCard(worker)));

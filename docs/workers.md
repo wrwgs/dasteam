@@ -160,7 +160,7 @@ queue workers --json              # with its checkout pool and the git URL it us
 dasteam status worker             # the local worker's lock holder
 ```
 
-The dashboard's machine card shows each worker's load ([dashboard.md](dashboard.md#the-machines-card)).
+The dashboard's Machines card shows every worker's load and detail ([dashboard.md](dashboard.md#the-machines-card)).
 
 ## Stopping and draining
 

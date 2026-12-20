@@ -66,7 +66,7 @@ const host = "host.with.a.very.long.identifier";
 const jobId = "1220-identifier-with.a.long.job-suffix";
 const snapshot = {
   t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "tokens-test", page: "tokens-test",
-  ui: { layout: { top: ["team", "queue", "tasks"] } },
+  ui: { layout: { top: ["team", "queue", "machines", "tasks"] } },
   host: { machine_name: machine, cpu_busy_pct: 25, cores_effective: 4, runq: 0,
           mem_used_gib: 32, mem_total_gib: 64, mem_headroom_gib: 20, mem_slab_gib: 4,
           disk_summary: "100g/500g free", swap_out_mib_s: 1.5, pressure_level: "normal" },
@@ -862,8 +862,6 @@ const server = http.createServer((req, res) => {
       if (dir) fs.writeFileSync(path.join(dir, name), png);
       if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT ${name} ${png.toString("base64")}`);
     };
-    await capture("worker-metrics-1440.png");
-
     await page.evaluate(s => accept(s), {
       ...snapshot, queue: { ...snapshot.queue, workers: [...snapshot.queue.workers,
         { name: "stale", queue: "default", online: false, seen_t: 1900, containment: "cgroup", capabilities: ["node"] }] },
@@ -875,6 +873,27 @@ const server = http.createServer((req, res) => {
           && await stale.locator("svg").count() === 0, "stale worker shows age, not stale numbers or history");
     check(!(await stale.textContent()).includes("99999") && !(await stale.textContent()).includes("99G"),
           "offline rates are withheld even when the old series has samples");
+    // The desktop capture includes the third, offline machine and its heartbeat age.
+    await capture("worker-metrics-1440.png");
+
+    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
+    await page.evaluate(() => {
+      window.__beforeNext = document.getElementById("machine:default:worker-b");
+      const next = structuredClone(snap);
+      next.t += 1;
+      next.host.mem_used_gib -= 1;
+      accept(next);
+    });
+    const focusMark = await page.evaluate(() => {
+      const row = document.getElementById("machine:default:worker-b");
+      return { replaced: !window.__beforeNext.isConnected,
+        id: document.querySelector("#machinebody .wentry.selected")?.id,
+        outlineStyle: getComputedStyle(row).outlineStyle,
+        outlineWidth: getComputedStyle(row).outlineWidth };
+    });
+    check(focusMark.replaced && focusMark.id === "machine:default:worker-b"
+          && focusMark.outlineStyle === "solid" && focusMark.outlineWidth === "2px",
+          "the selected row is actually replaced and its outline is restored by the next snapshot");
     await page.setViewportSize({ width: 390, height: 844 });
     await page.click("#queuebtn");
     await page.locator("#sec-queue").waitFor({ state: "visible" });
@@ -890,8 +909,23 @@ const server = http.createServer((req, res) => {
     check(box.x >= 0 && box.x + box.width <= 390, "the full Machines sheet fits the phone viewport");
     const cpuTitle = await page.locator("#machinebody .wentry .wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
     check(cpuTitle === "dashboard: CPU load, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
-    const freeTitle = await page.locator("#machinebody .wentry .wmem").first().locator("xpath=./span[contains(., 'Free 20G')]/following-sibling::*[1]").getAttribute("title");
-    check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "the free-memory history follows Free 20G and names last hour at 30 s steps");
+    const freeTitle = await page.locator("#machinebody .mfree").first().locator("xpath=./span[contains(@title, 'free memory')]").getAttribute("title");
+    check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "Free 20G and its curve share one unit with the named interval");
+    const freeUnit = await page.locator("#machinebody .mfree").first().evaluate(unit => ({
+      value: unit.children[0].textContent,
+      curve: unit.children[1].querySelector("svg") !== null,
+      display: getComputedStyle(unit).display,
+      whiteSpace: getComputedStyle(unit).whiteSpace,
+    }));
+    check(freeUnit.value === "Free 20G" && freeUnit.curve
+          && freeUnit.display === "flex" && freeUnit.whiteSpace === "nowrap",
+          "the Free value and its curve are an unbreakable unit: " + JSON.stringify(freeUnit));
+    check(await page.locator("#machinebody .wmetrics [title^='swap-out: ']").count() === 2,
+          "each active worker has one compact swap entry, whether zero or averaged");
+    check(await page.locator("#machinebody .wmetrics [title^='swap-out: mean']").count() === 1,
+          "a reported mean is shown exactly once in its compact line");
+    check((await page.locator("#machinebody dt").allTextContents()).every(t => !t.startsWith("Swap out")),
+          "averaged swap has no duplicate detail row");
     check(desktop.includes("90.0 GiB/min avg") && !desktop.includes("90.00 GiB/min avg"),
           "averaged swap is shown with one decimal");
     const swapTooltip = await page.locator(".wmetrics [title^='swap-out: mean']").getAttribute("title");
@@ -909,7 +943,6 @@ const server = http.createServer((req, res) => {
     const zeroRow = page.locator("#machinebody .wentry").filter({ hasText: "worker-b" });
     check((await zeroRow.textContent()).includes("Swap 0") && !(await zeroRow.textContent()).includes("GiB/min avg"),
           "a measured zero is just Swap 0, not a zero rate and unit noise");
-    // The card menu can hide Machines; an explicit chip focus reveals it without a new popup.
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(s => accept(s), snapshot);
     await page.evaluate(() => {
@@ -917,17 +950,27 @@ const server = http.createServer((req, res) => {
       applySettings(snap.ui);
       render();
     });
-    const hidden = await page.evaluate(() => ({ has: layoutHas.has("machines"), popup: document.body.dataset.popup,
+    const hidden = await page.evaluate(() => ({ has: layoutHas.has("machines"),
       visible: document.getElementById("sec-machines").getClientRects().length > 0,
-      parent: document.getElementById("sec-machines").parentElement.id, placed: layoutFind(layoutRec(), "machines") }));
-    check(!(await page.locator("#sec-machines").isVisible())
-          && await page.locator("#sec-machines").evaluate(n => n.parentElement.id === "area-hidden"),
-          `the layout card menu can hide the Machines card (${JSON.stringify(hidden)})`);
-    await page.click("#qworkers .wentry:nth-of-type(2) .wchip");
-    const focused = await page.evaluate(() => ({ focused: document.activeElement.id, popup: document.body.dataset.popup,
+      parent: document.getElementById("sec-machines").parentElement.id }));
+    check(!hidden.visible && hidden.parent === "area-hidden" && !hidden.has,
+          `the configuration hides the Machines card (${JSON.stringify(hidden)})`);
+    const excludedChips = await page.locator("#qworkers .wchip").evaluateAll(chips => chips.every(chip =>
+      chip.tagName === "SPAN" && chip.getAttribute("aria-disabled") === "true"));
+    check(excludedChips, "desktop chips are non-interactive when [web] layout excludes Machines");
+    const beforeExcludedClick = await page.evaluate(() => ui.machineFocus);
+    await page.click("#qworkers .wentry .wchip");
+    const focused = await page.evaluate(() => ({ focused: ui.machineFocus, popup: document.body.dataset.popup,
       cards: document.querySelectorAll("#sec-machines").length, known: layoutHas.has("machines") }));
-    check(focused.focused === "machine:default:worker-b" && focused.popup === "" && focused.cards === 1 && focused.known,
-          "a worker click reveals one persistent card and focuses it without a popup");
+    check(focused.focused === beforeExcludedClick && focused.popup === "" && focused.cards === 1 && !focused.known
+          && !(await page.locator("#sec-machines").isVisible()),
+          "an excluded chip cannot expose the card or override the configured layout");
+    await page.evaluate(() => {
+      snap.ui = { ...snap.ui, layout: { ...snap.ui.layout, top: [...snap.ui.layout.top, "machines"] } };
+      applySettings(snap.ui);
+      render();
+    });
+    check(await page.locator("#sec-machines").isVisible(), "an explicitly enabled Machines card is visible again");
     await page.evaluate(() => {
       const col = layoutRec().cols.at(-1).id;
       layoutChange(r => layoutMove(r, "machines", col, 0, layoutShown(r)));

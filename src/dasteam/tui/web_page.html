@@ -263,11 +263,14 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .workersbar[hidden] { display: none; }
-.wchip { display: inline-flex; gap: 5px; align-items: baseline; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
+.wchip { display: inline-flex; gap: 5px; align-items: baseline; border: 0; font: inherit; font-family: var(--mono);
+  font-size: 11px; font-weight: inherit; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
+.wchip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
 .wchip .wbp { color: var(--yellow); }
 .wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
 .wchip.off { opacity: .7; } .wchip.off .wn { color: var(--faint); }
+.wchip.excluded { opacity: .65; cursor: default; }
 .wentry { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%; }
 .wmetrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
@@ -275,9 +278,10 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
 #machinebody .wentry { display: block; padding: 6px 12px; }
 #machinebody .wentry + .wentry { border-top: 1px solid var(--line); margin-top: 6px; }
-#machinebody .wentry:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+#machinebody .wentry:focus, #machinebody .wentry.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
 #machinebody .chead { font-weight: 650; margin-bottom: 4px; }
 #machinebody .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
+#machinebody .mfree { display: inline-flex; align-items: baseline; gap: 4px; flex: 0 0 auto; white-space: nowrap; }
 #machinebody .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px;
   margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); font-size: 11px; }
 #machinebody .kv dt { color: var(--faint); }
@@ -396,9 +400,6 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
-#card .mload { margin-top: 6px; } #card .mlrow { display: grid; grid-template-columns: 9em 160px auto; gap: 8px; align-items: center; }
-#card .mlrow .num { color: var(--faint); }
-#card .mmem { margin-top: 6px; } #card .mmem .bar { margin: 2px 0 4px; }
 /* Mail to the team ([web] as): a button in the header opens the panel. */
 .hactions { display: inline-flex; align-items: center; gap: var(--header-gap); }
 .mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
@@ -798,10 +799,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #card .chead { font-size: 16px; margin-bottom: 6px; }
   #card .kv { gap: 4px 12px; }
   #card .hist { font-size: 13.5px; }
-  #card .mlrow { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
-  #card .mlrow svg { grid-column: 1 / -1; grid-row: 2; width: 100%; height: 22px; }
-}
-@media (hover: none) {
+}@media (hover: none) {
   [data-card] { cursor: pointer; }
   /* A long-press on a job opens the job menu, not the text callout or a selection. */
   table.jobs tr[data-job] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -1830,9 +1828,11 @@ function jobWorkerBadge(j) {
 // A click or tap reveals the shared Machines card and focuses that worker's section.
 function workerChip(w) {
   const open = ev => { ev.stopPropagation(); machineShow(w); };
-  const key = "machine:" + w.queue + ":" + w.name;
+  const key = "machine:" + w.queue + ":" + w.name, interactive = narrowLayout() || layoutHas.has("machines");
   if (w.online === false) {
-    return el("button", { type: "button", class: "wchip off", "data-machine": key, onclick: open },
+    return el(interactive ? "button" : "span", { type: interactive ? "button" : null,
+      class: "wchip off" + (interactive ? "" : " excluded"), "data-machine": key,
+      onclick: interactive ? open : null, "aria-disabled": interactive ? null : true },
       nameToken("@" + w.name, { class: "wn" }), el("span", { class: "muted", text: "offline" }));
   }
   const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
@@ -1842,7 +1842,9 @@ function workerChip(w) {
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
   const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
-  return el("button", { type: "button", class: "wchip", title: tip, "data-machine": key, onclick: open },
+  return el(interactive ? "button" : "span", {
+    type: interactive ? "button" : null, class: interactive ? "wchip" : "wchip excluded", title: tip,
+    "data-machine": key, onclick: interactive ? open : null, "aria-disabled": interactive ? null : true },
     nameToken("@" + w.name, { class: "wn" }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
     load + mem ? valueToken(load + mem) : null,
@@ -1870,7 +1872,6 @@ function machineCard(w) {
     ["Queue CPU now", on && w.cpu_meas != null ? valueToken(`${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "")) : null],
     ["CPU throttled", on && w.throttled_cores > 0 ? valueToken(cores(w.throttled_cores)) : null],
     ["Memory available", on && w.mem_avail_gib != null ? valueToken(gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "")) : null],
-    ["Swap out (average)", on ? workerSwapAverage(w) : null],
     ["Backpressure", on ? (w.backpressure ? w.backpressure_words || w.backpressure : "none") : null],
     ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
     ["Running", on && w.running != null ? valueToken(plural(w.running, "shard")) : null],
@@ -1885,36 +1886,10 @@ function machineCard(w) {
 
 const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers", rest: "Rest",
                     slab: "Slab (reclaimable)", free: "Free" };
-const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, services and local servers: "
-  + "the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.";
-// A machine's memory by part: the parts its worker's heartbeat reports (its shards, its machine's
-// services, free).
-function machineMemory(w) {
-  const parts = machineMemoryParts(w).filter(p => p[1] != null);
-  if (!parts.length) return null;
-  return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
-    kv(parts.map(([k, v]) => [MEM_WORDS[k], valueToken(gib(v))])));
-}
+// A machine's memory by part: the parts its worker's heartbeat reports, including shards, services and free space.
 
-// The machine's last hour from the web process's ring buffer (`MachineSeries`): queue CPU and
-// memory available, one point per step, right-aligned at now; less than an hour while the web
-// process has run for less (it says so).
-function machineLoad(w) {
-  const ms = snap.machine_series, t = snap.t;
-  if (!ms) return null;
-  const sr = ((ms.machines || {})[w.queue] || {})[w.name];
-  const short = ms.end_t - ms.since < ms.slots * ms.step_s;
-  const span = short ? `since the web started ${age(t - ms.since)} ago` : "last hour";
-  if (!sr || !sr.cpu.length) return el("div", { class: "mload muted", text: `Load: no samples yet (${span})` });
-  const known = a => a.filter(v => v != null);
-  const cpu = known(sr.cpu), mem = known(sr.mem);
-  const range = (a, f) => a.length ? (Math.min(...a) === Math.max(...a) ? f(a[0]) : `${f(Math.min(...a))}–${f(Math.max(...a))}`) : "–";
-  return el("div", { class: "mload" }, el("div", { class: "faint", text: `Load, ${span}` }),
-    el("div", { class: "mlrow" }, el("span", { text: "Queue CPU" }), sparkNode(sr.cpu, ms.slots, Math.max(w.cpu_budget || 0, ...cpu), "--accent"),
-      el("span", { class: "num", text: range(cpu, cores) })),
-    el("div", { class: "mlrow" }, el("span", { text: "Memory available" }), sparkNode(sr.mem, ms.slots, Math.max(...mem, 0), "--cyan"),
-      el("span", { class: "num", text: range(mem, gib) })));
-}
+// A machine's memory by part: shards, services, local servers, rest, slab and free headroom when provided.
+// Samples already in `machine_series` power its CPU and free-memory histories.
 
 // A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
 // a run of samples is one line, a single sample a dot.
@@ -1970,8 +1945,11 @@ function workerChipMeasures(w) {
   const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
   const cpu = pct == null ? null : el("span", { class: "num", title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
   const parts = machineMemoryParts(w).filter(p => p[1] != null), distribution = [];
-  for (const [k, value] of parts) distribution.push(el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }));
-  if (parts.length) distribution.push(machineHistory(w, "mem", "--cyan"));
+  for (const [k, value] of parts) {
+    if (k === "free") distribution.push(el("span", { class: "mfree" },
+      el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }), machineHistory(w, "mem", "--cyan")));
+    else distribution.push(el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }));
+  }
   const memory = distribution.length ? el("span", { class: "wmem", title: "current memory distribution" }, distribution) : null;
   const disk = w.disk_summary == null ? null : el("span", { class: "num", title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
   const swap = workerSwapAverage(w);
@@ -1991,16 +1969,17 @@ function machineRows(s) {
 // it at the chosen worker. Unlike a queue chip, it is not a separate machine card in the arrangement.
 function renderMachines(s) {
   const rows = machineRows(s).map(({ worker }) => el("div", {
-    class: "wentry", id: "machine:" + worker.queue + ":" + worker.name, tabindex: -1,
+    class: "wentry" + (ui.machineFocus === "machine:" + worker.queue + ":" + worker.name ? " selected" : ""),
+    id: "machine:" + worker.queue + ":" + worker.name, tabindex: -1,
   }, machineCard(worker)));
   setText("machinecount", rows.length ? String(rows.length) : "");
   replace("machinebody", rows.length ? rows : el("div", { class: "empty", text: "no reported machines" }));
 }
 function machineShow(w) {
+  if (!narrowLayout() && !layoutHas.has("machines")) return;
   const id = "machine:" + w.queue + ":" + w.name;
   hideCard();
   ui.machineFocus = id;
-  layoutHas.add("machines");
   if (narrowLayout()) setPopup("machines");
   else {
     setPopup(null);
@@ -4565,7 +4544,7 @@ function render() {
   renderHeader(s);
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
-  section("machines", [s.queue, s.host, s.machine_series, ui.machineFocus, Math.floor(s.t / 60)], () => renderMachines(s));
+  section("machines", [s.queue, s.host, s.machine_series, ui.machineFocus], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.

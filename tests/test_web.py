@@ -267,6 +267,7 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const workers = JSON.parse(process.argv[2]);
 const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
 const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
+const narrowLayout = () => false, layoutHas = new Set(["machines"]);
 const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
                   page.match(/^function valueToken\(.*?^}/ms)[0] + "\n" + page.match(/^function nameToken\(.*?^}/ms)[0] + "\n" +
                   page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
