@@ -270,13 +270,15 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wmem, .wstale { overflow-wrap: anywhere; }
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
 #machinebody { container-type: inline-size; }
-table.mtable { width: 100%; border-collapse: collapse; font-size: 11px; }
+/* The table is as wide as its content (the card's width at most), so the figures sit next to the name instead of
+   past a stretched name column. */
+table.mtable { width: max-content; max-width: 100%; border-collapse: collapse; font-size: 11px; }
 table.mtable th { font-weight: 400; font-size: 10px; color: var(--faint); text-align: right; padding: 4px 6px; white-space: nowrap; }
 table.mtable td { padding: 5px 6px; text-align: right; white-space: nowrap; vertical-align: baseline; }
 table.mtable :is(th, td):nth-child(n+3) { text-align: right; padding-left: 6px; padding-right: 6px; }
 table.mtable tr + tr td { border-top: 1px solid var(--line); }
 table.mtable :is(th, td):nth-child(1) { width: 1%; padding-left: 12px; text-align: center; }
-table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; max-width: 0; width: 100%; }
+table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; }
 table.mtable :is(th, td):nth-child(8) { padding-right: 12px; }
 @container (max-width: 340px) { table.mtable :is(th, td):nth-child(6) { padding-right: 12px; } }
 /* The last hour: two stacked charts per row (queue CPU, free memory); every row is as tall as one with both. */
@@ -293,6 +295,11 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mdot.off { background: var(--red); }
 .srtext { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @container (max-width: 520px) { table.mtable .mcode { display: none; } }
+/* In a narrow card the table fills it and the name column takes what is left (its chip ellipsizes). */
+@container (max-width: 520px) {
+  table.mtable { width: 100%; }
+  table.mtable :is(th, td):nth-child(2) { max-width: 0; width: 100%; }
+}
 @container (max-width: 340px) { table.mtable .mrun { display: none; } }
 .wchip { cursor: pointer; max-width: 100%; }
 #card .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
