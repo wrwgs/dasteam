@@ -731,7 +731,8 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
             continue
         owner = f"queue apply:{host_name()}:{os.getpid()}"
         held = (sh["result"].get("apply") or {}).get("owner")
-        claimed = store.claim_result_apply(job["id"], sid, owner=owner, take_over=held if _gone(held) else None)
+        claimed = store.claim_result_apply(job_id=job["id"], shard_id=sid, owner=owner,
+                                           take_over=held if _gone(held) else None)
         if claimed is None:
             print(f"{sid}: being applied by {held or 'another apply'}; try again when it ended", file=sys.stderr)
             rc = 1
@@ -743,12 +744,12 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
             got = results.apply_result(str(src["root"]), bare, commit, job=str(job["id"]), shard=sid,
                                        paths=paths, force=args.force)
         except results.ResultError as e:
-            store.record_result_apply(job["id"], sid, {"state": "error", "error": str(e), "by": "queue apply"},
-                                      owner=owner)
+            store.record_result_apply(job_id=job["id"], shard_id=sid, owner=owner,
+                                      apply={"state": "error", "error": str(e), "by": "queue apply"})
             print(f"{sid}: cannot apply: {e}", file=sys.stderr)
             rc = 1
             continue
-        store.record_result_apply(job["id"], sid, {**got, "by": "queue apply"}, owner=owner)
+        store.record_result_apply(job_id=job["id"], shard_id=sid, apply={**got, "by": "queue apply"}, owner=owner)
         if got["state"] == "applied":
             line = f"{sid}: applied {got['files']} files"
             if got.get("already"):

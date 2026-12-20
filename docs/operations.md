@@ -22,6 +22,7 @@ less the agent session and identity (shards inherit it); `dasteam down`, `restar
 act on them, each with a daemon's name or, without one, on all wanted here. Each holds a lock
 file in `$DASTEAM_HOME` that names its host and pid, so a second one, on any host sharing that
 directory, does not start, and `down` works on the host where the daemon runs.
+`dasteam up` reports a running holder wherever it is.
 
 ```bash
 dasteam up                          # every daemon wanted on this host; prints the dashboard's link

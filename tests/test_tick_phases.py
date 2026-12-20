@@ -233,11 +233,20 @@ class TestSummaries(_Phases):
         [tick] = self.events("tick")
         self.assertEqual(tick["duration_ms"], 123.456)
 
+    def test_tick_phase_durations_partition_the_total(self) -> None:
+        boundaries = [0, 1, 3, 6, 10, 15, 21]
+        with patch("dasteam.queue.dispatcher.time.monotonic_ns", side_effect=[n * 1_000_000 for n in boundaries]):
+            self.disp.tick()
+        [tick] = self.events("tick")
+        self.assertEqual(tick["phase_ms"], {"inputs": 1, "reconcile": 2, "memory_pressure": 3,
+                                            "plan_and_start": 4, "publish": 5, "summaries": 6})
+        self.assertEqual(sum(tick["phase_ms"].values()), tick["duration_ms"])
+
     def test_waits_are_logged_and_kept_and_the_tick_is_published(self) -> None:
         job = self.submit(_spec("a"))
         res = PlanResult(blocked_reasons={(job["id"], "a"): "cpu"})
         st = self.state(active_jobs=self.store.list_jobs(queue_name="q", active_only=True), plan_res=res)
-        summary = self.disp._summaries(st, time.monotonic_ns())
+        summary = self.disp._summaries(st, time.monotonic_ns(), {})
         self.assertEqual((summary["started"], summary["running_shards"]), (0, 0))
         self.assertEqual([(e["old"], e["new"]) for e in self.events("wait")], [(None, "cpu")])
         self.assertEqual(self.events("tick")[0]["waits"], {"cpu": 1})
