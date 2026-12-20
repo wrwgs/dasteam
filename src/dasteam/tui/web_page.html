@@ -1593,7 +1593,7 @@ function renderModelCard(s) {
         }
       }
     }
-    details.append(el("div", { class: "muted", text: "Exact figures from the shadow log (model and default predictions next to each run's outcome)" }),
+    details.append(el("div", { class: "muted", text: "Exact figures from the outcome log (model and default predictions next to each run's outcome)" }),
       el("div", { class: "mexactbox" }, el("table", { class: "mexact" }, ...rows)));
   }
   kids.push(details);

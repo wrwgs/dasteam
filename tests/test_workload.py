@@ -13,7 +13,8 @@ from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.mem_spread import GLOBAL_EVERY, GLOBAL_MIN
 from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_series, records_from_logs
 from dasteam.queue.runrecord import Neighbour, RunRecord
-from dasteam.queue.runstore import RunStoreWriter
+from dasteam.queue.runstore import RunStoreWriter, decode, encode
+from dasteam.queue.predictor import ModelPredictor
 from dasteam.queue.scheduler import History
 from dasteam.queue.workload_model import VOCABULARY, model_key, model_profile, model_tokens, shard_tokens
 from dasteam.util import UsageError
@@ -125,7 +126,7 @@ class TestWorkload(unittest.TestCase):
 
     def test_one_vocabulary_for_every_shard(self):
         # a tagged shard is known by its workload tokens and key, any other by `legacy:` and its
-        # command tokens and its command key; the profile comes from that key by one rule
+        # command tokens and its command key; the profile is the declared one, from its family
         tagged = self.normalize(dict(self.shard, profile="a|b", workload=self.workload))
         plain = self.normalize(dict(self.shard, cmd=["example", "|", "x"]))
         command = ["example", "--out", "out"]
@@ -181,6 +182,35 @@ class TestWorkload(unittest.TestCase):
             tracker.observe(event)
         self.assertEqual(tracker.running("w", ("job", "plain")), [tuple(rolled)])
         self.assertEqual(record_from_series(dict(line), tracker), record)
+
+    def test_the_profile_is_the_declared_one_in_the_roll_and_in_the_record(self):
+        # the profile is read from the shard's family, never parsed out of a key, where a command
+        # token and a profile name may both hold `|`: the dispatcher's roll and the run record
+        # built from the run's series line (and stored) name the declared profile, tagged or not
+        class Weights:
+            def roll(self, tokens, profile, *_):
+                rolled.append(profile)
+                return (0.0,) * 8
+
+        predictor = ModelPredictor(Weights(), History([], QueueConfig()), None, 0.0)
+        cases = {"a command with a `|` token": dict(self.shard, profile="smoke/fixtures/default",
+                                                     cmd=["python3", "x.py", "--sep", "|"]),
+                 "a profile name with a `|`": dict(self.shard, profile="a|b")}
+        for name, shard in cases.items():
+            for workload in (None, self.workload):
+                with self.subTest(name, tagged=workload is not None):
+                    spec = self.normalize(dict(shard, workload=workload) if workload else shard)
+                    tokens = normalize_cmd_tokens(spec["cmd"])
+                    rolled = []
+                    predictor.roll(spec, shard_tokens(spec, tokens), "w", [], default=(1, 1, 1, 1))
+                    fields = {k: spec[k] for k in ("key_workload", "workload", "key_exact", "key_family") if k in spec}
+                    line = dict(t=14, job="job", shard="case", worker="w", attempt=1, started_at=10, wall_s=4,
+                                exit=0, tokens=tokens, series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
+                                **fields)
+                    record = record_from_series(line, NeighbourTracker("local"))
+                    self.assertEqual(rolled, [shard["profile"]])
+                    self.assertEqual(record.profile, shard["profile"])
+                    self.assertEqual(decode(encode(record)).profile, shard["profile"])
 
     def test_memory_history_fallback_expiration_and_rollback(self):
         spec = self.normalize(dict(self.shard, workload=self.workload))

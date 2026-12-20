@@ -324,7 +324,9 @@ class TestTrainer(unittest.TestCase):
         with torch.no_grad():
             base = float(model.run_loss(run))
             self.assertEqual(float(model.run_loss(replace(run, key_exact="other|cargo build"))), base)
-            self.assertNotEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+            # the profile is the record's own field, never parsed out of its key
+            self.assertEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+            self.assertNotEqual(float(model.run_loss(replace(run, profile="rust"))), base)
 
     def test_one_trainer_per_queue(self) -> None:
         with TrainerLock(lock_path(self.home, "qm")):

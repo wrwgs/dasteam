@@ -59,6 +59,9 @@ class RunRecord:
     # made now); None for a record stored before one vocabulary served every shard, which is not
     # learned from.
     vocabulary: int | None = VOCABULARY
+    # Its declared profile (`workload_model.model_profile` of its series line), the name of its
+    # profile vector; None when it declared none, or the record was stored before the field existed.
+    profile: str | None = None
     memory_v1: dict[str, Any] | None = None  # private and mapped peaks, when measured
 
     @property

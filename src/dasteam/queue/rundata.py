@@ -7,13 +7,13 @@ tracker follows the event log's `start` events and the events that end a run (`e
 with the neighbours the tracker knows at that moment. The rebuild replays the logs (archive,
 previous file, current file) merged by time.
 
-Every record is in the model's one vocabulary (`workload_model`): a run's tokens and key, and
-those of its neighbours, are derived from the manifest fields its `start` event and series line
-carry (`shard_tokens`, `model_key`), the same functions the dispatcher's rolls use; a tagged
-start written before start events carried its workload fields trains as untagged. A run's
-neighbours are the other runs on its machine whose time overlaps it (the neighbours of the run,
-not of the roll its start was planned with), at most `NEIGHBOURS_MAX` by duration of overlap
-(ties: earlier start first). A run's default estimate (`RunRecord.default`) is its `start`
+Every record is in the model's one vocabulary (`workload_model`): a run's tokens, key and
+profile, and its neighbours' tokens, are derived from the manifest fields its `start` event and
+series line carry (`shard_tokens`, `model_key`, `model_profile`), the same functions the
+dispatcher's rolls use; a tagged start written before start events carried its workload fields
+trains as untagged. A run's neighbours are the other runs on its machine whose time overlaps it
+(the neighbours of the run, not of the roll its start was planned with), at most
+`NEIGHBOURS_MAX` by duration of overlap (ties: earlier start first). A run's default estimate (`RunRecord.default`) is its `start`
 event's, which the tracker keeps until the run's record is built (at most `DEFAULTS_MAX` runs,
 oldest dropped first).
 """
@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .workload_model import model_key, shard_tokens
+from .workload_model import model_key, model_profile, shard_tokens
 from .runrecord import Neighbour, RunRecord, start_default
 from .runstore import RunStoreError, RunStoreWriter
 
@@ -181,7 +181,7 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
         input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
         input_unknown=_count(inputs.get("unknown")),
-        default=default,
+        default=default, profile=model_profile(line),
         memory_v1=(line["memory_v1"] if isinstance(line.get("memory_v1"), dict) else
                    {"private_peak_gib": max(mem), "mapped_peak_gib": None, "source": "sampled_only"} if mem else None),
     )

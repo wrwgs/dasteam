@@ -107,6 +107,8 @@ def encode(rec: RunRecord) -> bytes:
         obj["memory_v1"] = rec.memory_v1
     if rec.vocabulary is not None:
         obj["vocabulary"] = rec.vocabulary
+    if rec.profile is not None:
+        obj["profile"] = rec.profile
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
 
 
@@ -123,6 +125,7 @@ def decode(payload: bytes) -> RunRecord:
         default=_default(obj.get("default")),  # absent in records stored before
         memory_v1=obj.get("memory_v1"),
         vocabulary=obj.get("vocabulary"),  # absent in records stored before
+        profile=obj.get("profile"),  # absent without a declared profile, and in records stored before
     )
 
 

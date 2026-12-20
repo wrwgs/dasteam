@@ -155,6 +155,7 @@ class TestTrainInit(unittest.TestCase):
                                                  log_files(self.logs / "queue-qm-series.jsonl", self.logs / "archive"),
                                                  "allegro", stats) if r.start == 20000]
         self.assertEqual(tagged.tokens, tuple(model_tokens(spec)))
+        self.assertEqual(tagged.profile, "example|route")
         rc, err = self.init()
         self.assertEqual(rc, 0, err)
         self.assertTrue(weights_path(self.home, "qm").exists())

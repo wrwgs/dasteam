@@ -13,7 +13,7 @@ from torch import nn
 from ..queue.model_weights import (
     Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
 )
-from ..queue.workload_model import VOCABULARY, key_profile, token_terms
+from ..queue.workload_model import VOCABULARY, token_terms
 from ..queue.runrecord import RunRecord
 
 # The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
@@ -146,9 +146,8 @@ class ShardModel(nn.Module):
             return torch.zeros(0, self.dims.outputs)
         shard = self.token_sums([r.tokens for r in recs])
         for i, rec in enumerate(recs):
-            profile = key_profile(rec.key_exact)
-            if profile:
-                shard[i] = shard[i] + self.profiles[bucket(profile, self.dims.profiles)]
+            if rec.profile:
+                shard[i] = shard[i] + self.profiles[bucket(rec.profile, self.dims.profiles)]
         lists = [[nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0] for rec in recs]
         counts = torch.tensor([float(len(x)) for x in lists])
         neigh = torch.zeros(len(recs), self.dims.embed)
@@ -180,9 +179,8 @@ class ShardModel(nn.Module):
             return None
         t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
         shard = self.token_sum(rec.tokens)
-        profile = key_profile(rec.key_exact)
-        if profile:
-            shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
+        if rec.profile:
+            shard = shard + self.profiles[bucket(rec.profile, self.dims.profiles)]
         shard = shard.expand(n, -1)
         if rec.neighbours:
             nvecs = self.token_sums([nb.tokens for nb in rec.neighbours])

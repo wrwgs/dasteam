@@ -131,8 +131,14 @@ since a rollback to the old code needs the old format; stop the trainer (`dastea
 before moving the checkout; after the move run `queue train-init` once, which trains on the whole
 log, then start the dispatcher and the trainer. Files the new code no longer reads (a collection
 permit in the state directory, `workload-v2-roll/` under the state and the logs, an old
-`queue-<name>-shadow.jsonl`) are inert; remove or archive them. A rollback is the previous commit,
-the backed-up files and the same restarts.
+`queue-<name>-shadow.jsonl`) are inert; remove or archive them. The runs in flight at the restart
+get no line in the outcome log: their `start` events carry the old `shadow` field, which the new
+code does not read. The calibration window starts empty, as the old shadow file is not read, so
+the model plans only once the calibrator has its minimum of new outcomes (`CAL_MIN_RUNS` in
+`calibration.py`); until then each tick plans on the default, and its tick event says so
+(`est.src`: `default (uncalibrated: <n> of <min> runs)`, also in the dispatcher log once). `queue
+predictor` shows the runs the outcome log has scored since the restart. A rollback is the previous
+commit, the backed-up files and the same restarts.
 
 A store below the schema floor (`MIGRATION_FLOOR` in `store/db.py`) is refused: open it once
 with a dasteam from before the floor, which migrates it, then with the current one

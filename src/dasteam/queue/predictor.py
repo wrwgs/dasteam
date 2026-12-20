@@ -116,12 +116,12 @@ class DefaultPredictor:
 
 class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
-    set as its neighbours, the vector of its declared profile, if any, as its model key names it
+    set as its neighbours, the vector of its declared profile, if any
     (`workload_model.model_profile`; none otherwise: a shard is known by its model tokens alone,
-    never by its history key), the default's estimate
-    for it from `history` (`default_estimate`) and the size of its named inputs its spec carries
-    from its submit (`inputs_size`; `model_weights.input_size`); its high estimates of the peak, the CPU and the
-    remaining time moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
+    never by its history key), the default's estimate for it from `history` (`default_estimate`)
+    and the size of its named inputs its spec carries from its submit (`inputs_size`;
+    `model_weights.input_size`); its high estimates of the peak, the CPU and the remaining time
+    moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
     margins the outcome log applies at that time (none before the calibrator has enough runs).
 
     Work beyond the forward pass, per call: the margins (cached by the calibrator, recomputed
@@ -158,8 +158,8 @@ class ModelPredictor:
              neighbours: Sequence[Sequence[str]], default: Sequence[float] | None = None) -> tuple[float, ...]:
         """The model's raw roll for a shard starting on `machine` beside `neighbours`
         (`ModelWeights.roll`, with the default's estimate `default`, else from the history, and
-        the spec's input size among its inputs): what the calibrator is fitted on and the shadow
-        scores."""
+        the spec's input size among its inputs): what the calibrator is fitted on and the outcome
+        log scores."""
         return self.weights.roll(tokens, model_profile(spec), neighbours, machine,
                                  default_estimate(self.history, spec) if default is None else default,
                                  input_size(spec.get("inputs_size")))

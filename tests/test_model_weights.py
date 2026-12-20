@@ -17,7 +17,6 @@ from dasteam.queue.model_weights import (
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate
 from dasteam.queue.scheduler import History
 from dasteam.queue import workload_model
-from dasteam.queue.workload_model import key_profile
 
 NOW = 1_000_000.0
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
@@ -225,12 +224,6 @@ class TestWeightsFile(unittest.TestCase):
         with self.assertRaisesRegex(WeightsInvalid, "bad dimensions"):
             ModelWeights(self.path)
 
-    def test_key_profile(self) -> None:
-        self.assertEqual(key_profile("profile:lean-build|lake build"), "lean-build")
-        self.assertIsNone(key_profile("verex|lake build"))
-        # one rule for every key: the text before the last `|`, so a profile may hold one
-        self.assertEqual(key_profile("profile:a|b|workload:v1:00"), "a|b")
-
     def test_a_file_of_the_old_version_or_with_the_retired_flag_is_refused_with_why(self) -> None:
         write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1)
         self._corrupt(8, struct.pack("<I", 5))
@@ -280,11 +273,12 @@ class TestModelPredictorSwitch(unittest.TestCase):
                          pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
         self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
         self.assertIn("model: weights v6 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
-        # a shard is known by its tokens and declared profile (as its key names it), not by its history key
+        # a shard is known by its tokens and declared profile (as its family names it), not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
         self.assertEqual(pred.need(plain[:1], "mac1"), pred.need(plain[1:], "mac1"))
-        profiled = {**plain[0].spec, "key_exact": "profile:lean|lake build", "profile": "lean"}
+        profiled = {**plain[0].spec, "key_exact": "profile:lean|lake build", "key_family": "profile:lean",
+                    "profile": "lean"}
         self.assertNotEqual(pred.need([ShardQuery(profiled, ("lake", "build"), 30.0)], "mac1"),
                             pred.need(plain[:1], "mac1"))
 

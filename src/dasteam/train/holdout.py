@@ -52,7 +52,6 @@ from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.runstore import RunStoreWriter
 from ..queue.scheduler import expected_remaining_s
-from ..queue.workload_model import key_profile
 from .init import BATCH, EPOCHS, SHUFFLE, selected, train_init
 from .model import Trainer
 from .serve import ReplayPool, StoreFollower, limit_resources, serve
@@ -120,7 +119,7 @@ def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]
     estimate its start event recorded (the runs train-init uses all have one) and its input size."""
     nbs = [nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0]
     assert rec.default is not None
-    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine, rec.default, rec.input_size)
+    return weights.roll(rec.tokens, rec.profile, nbs, rec.machine, rec.default, rec.input_size)
 
 
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,
