@@ -73,7 +73,7 @@ class CensoredReservationTests(unittest.TestCase):
                 self.assertEqual(estimate.src, 'private')
                 self.assertEqual(estimate.bound_gib, 11)
                 self.assertIsNotNone(estimate.mapped_gib)
-                self.assertEqual(history.private_shadow(spec, 24, 'default')['source'], level)
+                self.assertEqual(history.private_admission_profile(spec)[2], level)
 
     def test_completed_history_does_not_remove_prior_kill_floor(self):
         cfg = QueueConfig(name='q', private_memory_admission=True)
@@ -130,7 +130,7 @@ class CensoredReservationTests(unittest.TestCase):
         estimate = default_plan_estimate(history, spec)
         self.assertEqual(estimate.src, 'private')
         self.assertEqual(estimate.bound_gib, bound)
-        self.assertEqual(history.private_shadow(spec, 24, 'default')['source'], 'global(60)')
+        self.assertEqual(history.private_admission_profile(spec)[2], 'global(60)')
 
     def test_killed_unseen_command_reruns_at_least_at_its_kill_size(self):
         """The rerun of a command killed on its first run stays on the global level, floored

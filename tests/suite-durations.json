@@ -396,10 +396,6 @@
       "seconds": 0.173539,
       "tests": 13
     },
-    "test_workload_shadow": {
-      "seconds": 0.071831,
-      "tests": 13
-    },
     "test_write_scope": {
       "seconds": 0.00071,
       "tests": 8

@@ -27,7 +27,6 @@ from . import collection_window, source, workload_model
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
-from .workload_shadow import WorkloadReservationShadow
 from ..platform import singleton
 from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
@@ -208,17 +207,11 @@ class Dispatcher:
         self._workload_switch = None
         self._workload_model_shadow = None
         self._collection_window = None
-        if self.qcfg.workload_identity or self.qcfg.workload_model_collect:
+        if self.qcfg.workload_identity:
             self._collection_window = collection_window.CollectionWindow(
                 collection_window.permit_path(config.home, queue_name))
             self._init_workload_model()
         self._workload_est_memo: dict[tuple[Any, ...], Any] = {}
-        self._workload_reservation_shadow: WorkloadReservationShadow | None = None
-        if self.qcfg.workload_reservation_shadow and not self.qcfg.workload_identity:
-            try:
-                self._workload_reservation_shadow = WorkloadReservationShadow()
-            except Exception as exc:
-                self._disable_workload_shadow(exc)
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -344,16 +337,14 @@ class Dispatcher:
 
     def _init_workload_model(self) -> None:
         try:
-            workload_cfg = dataclasses.replace(
-                self.qcfg, predictor_shadow=self.qcfg.predictor_shadow or self.qcfg.workload_model_collect)
             workload_log = QueueShadowLog(self.config.logs_dir / workload_model.NAMESPACE, self.queue_name)
             self._workload_neighbours = NeighbourTracker(self.config.queue_local_name, workload=True)
             self._workload_switch = PredictorSwitch(
-                workload_cfg, weights_path(self.config.home / workload_model.NAMESPACE, self.queue_name),
+                self.qcfg, weights_path(self.config.home / workload_model.NAMESPACE, self.queue_name),
                 lambda line: print(f"{workload_model.NAMESPACE}: {line}", file=sys.stderr, flush=True),
                 Calibrator(source=workload_log.path), workload_v2=True,
             )
-            self._workload_model_shadow = ShadowRecorder(workload_cfg, self._workload_switch, workload_log)
+            self._workload_model_shadow = ShadowRecorder(self.qcfg, self._workload_switch, workload_log)
         except Exception as exc:
             self._workload_switch = None
             self._workload_model_shadow = None
@@ -401,7 +392,7 @@ class Dispatcher:
                 restored.pop(key, None)
                 workload_open.pop(key, None)
         if workload_open and self._workload_neighbours is None:
-            # Both flags may have been switched off since these starts. Keep receipt handling alive.
+            # workload_identity may have been switched off since these starts. Keep receipt handling alive.
             self._init_workload_model()
             if self._workload_neighbours is not None:
                 for rec in workload_open.values():
@@ -765,7 +756,6 @@ class Dispatcher:
         now: float,
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
-        history: History,
     ) -> dict[str, Any]:
         """Assign a shard to a remote `queue worker` and return its declarative `run` spec."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -834,7 +824,7 @@ class Dispatcher:
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
             tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot,
-            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
+            **self._start_fields(cand, bound_gib, attempt_n, shadow),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {
@@ -864,16 +854,11 @@ class Dispatcher:
         )
         return run_spec
 
-    def _record_shard_history(self, spec: dict[str, Any], now: float, **result: Any) -> None:
+    def _record_shard_history(self, spec: dict[str, Any], **result: Any) -> None:
         self.store.record_shard_history(
             queue_name=self.queue_name, key_exact=spec["key_exact"], key_family=spec["key_family"],
             key_workload=spec.get("key_workload"), **result,
         )
-        if self._workload_reservation_shadow is not None:
-            try:
-                self._workload_reservation_shadow.observe(spec, now, result)
-            except Exception as exc:
-                self._disable_workload_shadow(exc)
 
     def _note_workload_failure(self, operation: str, exc: Exception) -> None:
         if operation in self._workload_failures:
@@ -884,14 +869,6 @@ class Dispatcher:
                   file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
-
-    def _disable_workload_shadow(self, exc: Exception) -> None:
-        self._workload_reservation_shadow = None
-        try:
-            print(f"queue {self.queue_name}: workload reservation shadow disabled ({type(exc).__name__})",
-                  file=sys.stderr, flush=True)
-        except (OSError, ValueError):
-            pass  # The diagnostic must not interrupt a production transition.
 
     @staticmethod
     def _default_event(history: History, spec: dict[str, Any]) -> dict[str, Any]:
@@ -1039,14 +1016,12 @@ class Dispatcher:
         return payload
 
     def _start_fields(self, cand: CandidateShard, bound_gib: float, attempt: int,
-                      shadow: dict[str, Any] | None, history: History) -> dict[str, Any]:
+                      shadow: dict[str, Any] | None) -> dict[str, Any]:
         """Freeze the estimate `cand` starts with (`_start_est`) and give the `start` event's fields
-        that record it: `est`, `private_shadow` (the private reservation, flag or not), and `shadow`
-        when the model shadow predicted for this start."""
+        that record it: `est`, and `shadow` when the model shadow predicted for this start."""
         est = cand.start_estimate(bound_gib)
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
-        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec),
-                               "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
+        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec)}
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
         if cand.pin is not None:  # its job's pin: the only host it may be placed on
@@ -1056,17 +1031,6 @@ class Dispatcher:
         if shadow is not None:
             out["shadow"] = shadow
         return out
-
-    def _private_shadow_event(self, history: History, cand: CandidateShard, bound_gib: float) -> dict[str, Any]:
-        """The private profile beside the reservation this start used. A failure is recorded
-        and does not stop the start."""
-        src = cand.est.src if cand.est is not None else None
-        try:
-            return history.private_shadow(cand.spec, bound_gib, src)
-        except Exception as exc:
-            return {"status": "error", "error_type": type(exc).__name__,
-                    "typical_gib": None, "bound_gib": None, "source": None, "checkout": None,
-                    "mapped_gib": None, "actual_bound_gib": bound_gib, "actual_src": src}
 
     def _running_est(self, key: tuple[str, str], attempt: int, spec: dict[str, Any], history: History) -> PlanEstimate:
         """The estimate a running shard's attempt started with: frozen at its start, read back after
@@ -2010,7 +1974,7 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
                             **self._workload_fields(spec),
                         )
-                        self._record_shard_history(spec, now,
+                        self._record_shard_history(spec,
                             anon_gib=peak_gib,
                             mean_cores=max(mean_cores, float(spec["cores"])),
                             wall_s=wall_s,
@@ -2105,7 +2069,7 @@ class Dispatcher:
                         self._preemptions[key] = self._preemptions.get(key, 0) + 1
                         worker_preempted.add(wname)
                         preempted_keys.add(key)
-                        self._record_shard_history(spec, now,
+                        self._record_shard_history(spec,
                             anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                             mean_cores=mean_cores,
                             wall_s=wall_s,
@@ -2135,7 +2099,7 @@ class Dispatcher:
                         self._lost_since.pop(key, None)
                         continue
 
-                    self._record_shard_history(spec, now,
+                    self._record_shard_history(spec,
                         anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
                         mean_gib=rec.get("mean_gib"),
                         mean_cores=mean_cores,
@@ -2565,7 +2529,7 @@ class Dispatcher:
                         next_runs[wname].pop(vtok, None)
             ran_s = max(1.0, now - float(victim["started_at"]))
             if vspec:
-                self._record_shard_history(vspec, now,
+                self._record_shard_history(vspec,
                     anon_gib=float(victim["mem_gib"]),
                     mean_cores=float(vspec.get("cores", 1.0)),
                     wall_s=ran_s,
@@ -2682,18 +2646,13 @@ class Dispatcher:
         est_stats: dict[str, Any] = {"src": est_src, "rolls": 0, "memo_hits": 0, "ms": 0.0}
         plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in plan_jobs for s in j["shards"]}
         legacy_estimate = self._plan_estimator(predictor, est_src, history, plan_attempts, est_stats)
-        def prepare_workload_estimate(stats: dict[str, Any]) -> Any:
-            if self._workload_switch is None:
-                return None
+        workload_estimate = None
+        if self.qcfg.workload_identity and self._workload_switch is not None:
             try:
-                comparison_history = history.workload_view()
-                model, source = self._workload_switch.plan_predictor(comparison_history, now)
-                return self._plan_estimator(model, source, comparison_history, plan_attempts, stats, workload=True)
+                model, source = self._workload_switch.plan_predictor(history, now)
+                workload_estimate = self._plan_estimator(model, source, history, plan_attempts, est_stats, workload=True)
             except Exception as exc:
                 self._note_workload_failure("prepare estimate", exc)
-                return None
-
-        workload_estimate = prepare_workload_estimate(est_stats) if self.qcfg.workload_identity else None
 
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             legacy = legacy_estimate(cand, worker)
@@ -2735,17 +2694,6 @@ class Dispatcher:
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
         started_n = 0
-        workload_comparisons = {}
-        if self._workload_reservation_shadow is not None and not skip_starts and plan_res.starts:
-            try:
-                workload_tick = self._workload_reservation_shadow.tick(history, predictor, now)
-                workload_comparisons = workload_tick.compare_plan(plan_res.starts)
-            except Exception as exc:
-                self._disable_workload_shadow(exc)
-        if self.qcfg.workload_model_collect and not self.qcfg.workload_identity and not skip_starts:
-            if any(cand.spec.get("key_workload") and self.qcfg.workload_collects(cand.spec.get("profile"))
-                   for cand in plan_res.starts) and self._collection_open():
-                workload_estimate = prepare_workload_estimate({"rolls": 0, "memo_hits": 0, "ms": 0.0})
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
@@ -2762,26 +2710,17 @@ class Dispatcher:
                                               raw=None if tagged else raw)
                 default = self._default_event(history, legacy_spec)
                 if (self._workload_neighbours is not None and self._workload_model_shadow is not None
-                        and cand.spec.get("key_workload") and self.qcfg.workload_collects(cand.spec.get("profile"))
+                        and cand.spec.get("key_workload") and self.qcfg.workload_enabled(cand.spec.get("profile"))
                         and self._collection_open()):
                     payload = self._workload_start_payload(
                         history, cand, machine, key, now, tagged, legacy_estimate, workload_estimate)
                     if payload is not None:
                         default["workload_model"] = payload
-                comparison = workload_comparisons.get(key)
                 spec_run = self._dispatch_remote_shard(
-                    j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default, history)
+                    j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default)
                 next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                 if cand.tree == "host" and machine in tree_jobs:
                     tree_jobs[machine].add(j["id"])
-                if comparison is not None:
-                    try:
-                        self.events.event("workload_reservation_shadow", now, job=j["id"], shard=cand.shard_id,
-                                          attempt=attempt_n, worker=machine, key_workload=cand.spec["key_workload"],
-                                          **comparison)
-                    except Exception as exc:
-                        self._disable_workload_shadow(exc)
-                        workload_comparisons.clear()
                 if shadow is not None:
                     self._shadow.hold(key, attempt_n, machine, shadow)
                 self._hold_workload_shadow(key, attempt_n, machine, default.get("workload_model"))

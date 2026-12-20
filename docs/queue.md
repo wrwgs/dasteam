@@ -62,7 +62,7 @@ only when the producer has a count. It must be a nonnegative integer, and it mus
 zero if `work_done` is false. A successful link or cache restore can do work and compile
 zero modules. An inconsistent report is treated as unknown.
 
-With `exclude_noop_build_memory = true`, successful reported no-ops do not enter memory history
+Successful reported no-ops do not enter memory history
 or spread. Runs recorded before the outcome field existed count as work, so filtering takes
 full effect only after they leave the seven-day history window. They still contribute to CPU
 and duration history. The existing trained model may
@@ -122,14 +122,7 @@ numbers, which were fitted to combined peaks, are replaced for a qualifying shar
 has a charge key, and that reservation is capped by the model's combined bound. A shard
 with no charge key keeps the model's memory and adds no tree charge.
 
-Every start records `private_shadow` on its `start` event whether or not admission uses it:
-`typical_gib`, `bound_gib`, `source`, `checkout` and `mapped_gib` of the private profile,
-beside `actual_bound_gib` and `actual_src` of the reservation the start used. `bound_gib`
-is that private spread capped by `actual_bound_gib`. The private typical is not capped.
-`status` is `reserved` when the level qualifies and there is a charge key, and
-`unavailable` otherwise. `checkout` records that key. A missing profile leaves the
-private numbers null. No charge key leaves `checkout` null. A failure of the shadow is
-`error` and does not stop the start. Admission stays on the combined reservation while
+Admission stays on the combined reservation while
 the flag is off. With the flag on, a qualifying shard with a charge key reserves the
 capped private bound and is charged once on that key. The host commits the smaller of
 two upper bounds of that same memory. Today's is the quadrature of each shard's
@@ -485,9 +478,7 @@ This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the 
 | `mem_kill_gib` | 4 | Host headroom below which a shard is evicted |
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
 | `memory_predictor` | `model` | `history` uses history for memory while retaining model CPU and duration |
-| `exclude_noop_build_memory` | false | Exclude successful reported no-ops from memory history and spread |
 | `private_memory_admission` | false | Reserve a qualifying shard by the spread of its private peaks and charge mapped files once per checkout ([above](#versioned-memory-measurements)) |
-| `workload_model_collect` | false | Collect tagged workload training and prospective estimates before enabling workload planning |
 | `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
@@ -511,4 +502,4 @@ This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the 
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
 | `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |
 
-Machine-wide: `[queue] local_name` (this machine's name: where the results of a job submitted here are applied; its worker publishes it), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [machines.md](machines.md#git-server-and-checkouts)). A removed key (`mem_tail_k`, the per-worker `workers` table) is ignored and named at the dispatcher's start.
+Machine-wide: `[queue] local_name` (this machine's name: where the results of a job submitted here are applied; its worker publishes it), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [machines.md](machines.md#git-server-and-checkouts)). A removed key (`mem_tail_k`, the per-worker `workers` table, `exclude_noop_build_memory`, `workload_model_collect`, `workload_reservation_shadow`) is ignored and named at the dispatcher's start.
