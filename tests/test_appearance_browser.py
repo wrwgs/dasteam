@@ -30,11 +30,23 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_asleep_member_remove_confirmation(self) -> None:
         subprocess.run(["node", "-e", MEMBER_REMOVE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_two_windows_on_two_teams_keep_their_arrangements(self) -> None:
+        subprocess.run(["node", "-e", TEAMS_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
+    def test_selected_text_reads_in_every_palette(self) -> None:
+        subprocess.run(["node", "-e", SELECTION_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
+    def test_cards_narrow_to_their_minimum_whatever_they_hold(self) -> None:
+        subprocess.run(["node", "-e", WIDTH_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_two_tabs_settle(self) -> None:
         subprocess.run(["node", "-e", SETTLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
     def test_arrangement_and_team_survive_reload_team_change_and_tabs(self) -> None:
         subprocess.run(["node", "-e", STATE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
+    def test_queue_worker_metrics(self) -> None:
+        subprocess.run(["node", "-e", WORKER_METRICS_BROWSER, str(PAGE)], check=True, env=os.environ)
 
 BROWSER = r"""
 const assert = require("node:assert/strict");
@@ -162,12 +174,19 @@ const server = http.createServer((req, res) => {
       const label = `${item.id} ${mode}`;
       check(actual.pageBackground === rgb(expected.bg), `${label} page background`);
       check(actual.pageText === rgb(expected.text), `${label} page text`);
+      // The palette's selection pair as published where it reads (4.5:1), else its colour with text that
+      // does (selectionPair; test_selected_text_reads_in_every_palette measures it as painted).
+      const reads = (fg, bg) => page.evaluate(([fg, bg]) => contrastRatio(fg, bg) >= 4.5, [fg, bg]);
+      const published = await reads(expected.selectionText, expected.selection);
+      const hexOf = css => "#" + css.match(/\d+/g).slice(0, 3).map(v => Number(v).toString(16).padStart(2, "0")).join("");
       check(actual.selectionBackground === rgb(expected.selection), `${label} page selection background`);
-      check(actual.selectionForeground === rgb(expected.selectionText), `${label} page selection text`);
+      check(published ? actual.selectionForeground === rgb(expected.selectionText) : await reads(hexOf(actual.selectionForeground), expected.selection),
+            `${label} page selection text`);
       check(actual.terminalBackground === actual.expectedTerminalBackground, `${label} terminal background resolves its palette`);
       check(actual.terminalForeground === expected.text, `${label} terminal text`);
       check(actual.terminalSelectionBackground === expected.selection, `${label} terminal selection background`);
-      check(actual.terminalSelectionForeground === expected.selectionText, `${label} terminal selection text`);
+      check(published ? actual.terminalSelectionForeground === expected.selectionText : await reads(actual.terminalSelectionForeground, expected.selection),
+            `${label} terminal selection text`);
     }
     console.log(`Appearance Chromium checks: ${checks}`);
   } finally {
@@ -597,6 +616,100 @@ const server = http.createServer((req, res) => {
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
 """
 
+WORKER_METRICS_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8");
+const wave = (base, amplitude) => Array.from({ length: 120 }, (_, i) => base + amplitude * Math.sin(i / 11));
+const swap = [...Array(118).fill(null), 1024, 2048];
+const snapshot = {
+  t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "metrics-token", page: "metrics-test",
+  ui: { layout: { top: ["queue", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
+  host: { machine_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
+          mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
+          disk_summary: "100g/500g free", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
+           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
+                     { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
+                       busy_cores: 2, cores_effective: 8, mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0,
+                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free" }],
+           model: {} },
+  machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100,
+    machines: { default: { dashboard: { cpu: wave(0.35, 0.2), mem: wave(25, 7), swap },
+                           "worker-b": { cpu: wave(0.5, 0.25), mem: wave(20, 8), swap } } } },
+  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [], mail: null, questions: [],
+};
+const server = http.createServer((req, res) => {
+  if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (req.url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(s => accept(s), snapshot);
+    check(await page.locator(".wentry").count() === 2, "two distinct machines share only their publication");
+    check(((await page.locator("#qworkers").textContent()).match(/@dashboard/g) || []).length === 1,
+          "the dashboard worker is not duplicated");
+    check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
+          && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
+    const desktop = await page.locator("#qworkers").textContent();
+    for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G",
+                        "Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G",
+                        "Disk 100g/500g free", "Disk 50g/100g free", "90.00 GiB/min avg"])
+      check(desktop.includes(part), `queue contains ${part}`);
+    check(await page.locator("#qworkers svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
+    check((await page.locator("#qworkers svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
+          "history curves reference the active palette variable, not a raw hex variable name");
+    const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
+    if (dir) fs.mkdirSync(dir, { recursive: true });
+    const capture = async name => {
+      const png = await page.screenshot({ fullPage: true });
+      if (dir) fs.writeFileSync(path.join(dir, name), png);
+      if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT ${name} ${png.toString("base64")}`);
+    };
+    await capture("worker-metrics-1440.png");
+
+    await page.evaluate(s => accept(s), {
+      ...snapshot, queue: { ...snapshot.queue, workers: [...snapshot.queue.workers,
+        { name: "stale", queue: "default", online: false, seen_t: 1900 }] },
+      machine_series: { ...snapshot.machine_series, machines: { ...snapshot.machine_series.machines,
+        default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
+    });
+    const stale = page.locator(".wentry").last();
+    check((await stale.textContent()).includes("last heartbeat 2m ago; no current measurements")
+          && await stale.locator("svg").count() === 0, "stale worker shows age, not stale numbers or history");
+    check(!(await stale.textContent()).includes("99999") && !(await stale.textContent()).includes("99G"),
+          "offline rates are withheld even when the old series has samples");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.click("#queuebtn");
+    await page.locator("#sec-queue").waitFor({ state: "visible" });
+    check(await page.locator(".wentry").count() === 3 && await page.locator("#qworkers svg.wspark").count() === 4,
+          "the phone Queue sheet preserves both complete machine rows and stale distinction");
+    const bounds = await page.locator(".wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
+    check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
+    const box = await page.locator("#sec-queue").boundingBox();
+    check(box.x >= 0 && box.x + box.width <= 390, "the full Queue sheet fits the phone viewport");
+    await capture("worker-metrics-390.png");
+    console.log(`Worker metrics Chromium checks: ${checks}/24`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -693,19 +806,19 @@ STATE_BROWSER = STATE_SERVER + r"""
     await b.selectOption("#teamselect", "alpha");
     await a.reload(); await loaded(a);
     check(JSON.stringify(await team(a)) === JSON.stringify(["beta", "beta"]), "a reload of A keeps A's team, not the one B selected");
-    // A moves a card; B, which loaded the record before, then changes it (opens Ares): A's move stays.
+    // B on A's team: the team's one arrangement, each tab following the other's changes. A moves a
+    // card; B, which loaded the record before, then changes it (sizes Bob's card): A's move stays.
+    await b.selectOption("#teamselect", "beta");
     await a.evaluate(() => layoutChange(r => layoutMove(r, "alerts", 0, 0, layoutShown(r))));
     await b.waitForFunction(() => layoutRec().cols[0].cards[0].id === "alerts");
-    await b.locator(".tmember").filter({ hasText: "Ares" }).click();
-    await b.waitForFunction(() => layoutRec().open.includes(termId("alpha", "ares")));
+    await b.evaluate(() => layoutChange(r => layoutSizeCard(r, termId("beta", "bob"), 420)));
     await a.reload(); await loaded(a);
     const after = await shown(a);
-    check(after[0][0] === "alerts" && JSON.stringify(after[2]) === JSON.stringify(arranged[2]), `B's change keeps A's move (${JSON.stringify(after)})`);
-    // B closes Ares's terminal: A, which follows the record, has it closed too.
-    await a.selectOption("#teamselect", "alpha");
-    await a.waitForFunction(() => term.cards.get(termId("alpha", "ares")).open);
-    await b.locator(".tcard .x").first().click();
-    await a.waitForFunction(() => !term.cards.get(termId("alpha", "ares")).open);
+    check(after[0][0] === "alerts" && JSON.stringify(after[2]) === JSON.stringify(arranged[2])
+          && await a.evaluate(() => term.cards.get(termId("beta", "bob")).box.style.height) === "420px", `B's change keeps A's move (${JSON.stringify(after)})`);
+    // B closes Cyd's terminal: A, which follows the team's record, has it closed too.
+    await b.evaluate(() => termClose(term.cards.get(termId("beta", "cyd"))));
+    await a.waitForFunction(() => !term.cards.get(termId("beta", "cyd")).open);
     check(true, "a terminal closed in B is closed in A");
     console.log(`Arrangement and team across reloads and tabs Chromium checks: ${checks}/10`);
   } finally {
@@ -765,6 +878,292 @@ const quiet = async (tabs, message) => {  // no write of the record in any tab f
     await quiet([a, b, c, d], "a move in A beside a narrow tab and one without a snapshot");
     check(await d.evaluate(() => layoutRec().cols[0].cards[0].id) === "alerts", "the narrow tab has A's move");
     console.log(`Two tabs settle Chromium checks: ${checks}/8`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): "Same address but two chrome windows, pointing to different teams." Each team has
+# its own arrangement (docs/dashboard.md, "Saved state"): two windows on two teams arranged at once
+# (their changes milliseconds apart) keep each its own, the cards other than terminals included,
+# across reloads of either or both; the browser's single record of before migrates into its teams.
+TEAMS_BROWSER = STATE_SERVER + r"""
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    const a = await context.newPage(), b = await context.newPage();
+    for (const p of [a, b]) { p.on("pageerror", error => console.error("Page error:", error)); await p.goto(url); await loaded(p); }
+    await a.selectOption("#teamselect", "alpha");
+    await b.selectOption("#teamselect", "beta");
+    // Each window its team's terminals in a column of their own, with one other card under them.
+    const arrange = (page, team, names, card) => page.evaluate(([team, names, card]) => {
+      for (const n of names) termShow(term.cards.get(termId(team, n)));
+      layoutChange(layoutAddColumn);
+      const col = layoutRec().cols.at(-1).id;
+      names.forEach((n, i) => layoutChange(r => layoutMove(r, termId(team, n), col, i, layoutShown(r))));
+      layoutChange(r => layoutMove(r, card, col, names.length, layoutShown(r)));
+    }, [team, names, card]);
+    await Promise.all([arrange(a, "alpha", ["ares"], "prs"), arrange(b, "beta", ["bob", "cyd"], "tasks")]);
+    await a.waitForTimeout(300);
+    const alpha = [["team", "queue"], ["messages", "tasks", "alerts"], ["term:alpha/ares", "prs"]];
+    const beta = [["team", "queue", "prs"], ["messages", "alerts"], ["term:beta/bob", "term:beta/cyd", "tasks"]];
+    const both = async message => {
+      const [sa, sb] = [await shown(a), await shown(b)], [ta, tb] = [await team(a), await team(b)];
+      check(JSON.stringify([ta[0], sa]) === JSON.stringify(["alpha", alpha]) && JSON.stringify([tb[0], sb]) === JSON.stringify(["beta", beta]),
+            `${message}: ${JSON.stringify({ a: [ta[0], sa], b: [tb[0], sb] })}`);
+    };
+    await both("arranged at once: each window its team's arrangement, B's Tasks not in A");
+    for (const [message, pages] of [["reload A", [a]], ["reload B", [b]], ["reload both", [a, b]]]) {
+      for (const p of pages) { await p.reload(); await loaded(p); }
+      await both(message);
+    }
+    // A third window on alpha shares alpha's arrangement and follows its changes.
+    const c = await context.newPage();
+    await c.goto(url); await loaded(c);
+    await c.selectOption("#teamselect", "alpha");
+    check(JSON.stringify(await shown(c)) === JSON.stringify(alpha), "a window on the same team: the same arrangement");
+    await c.evaluate(() => layoutChange(r => layoutMove(r, "queue", layoutRec().cols[1].id, 0, layoutShown(r))));
+    await a.waitForFunction(() => layoutRec().cols[1].cards[0].id === "queue");
+    check(JSON.stringify(await shown(b)) === JSON.stringify(beta), "beta's window is not moved by alpha's");
+    await c.close();
+
+    // The browser's single record of before: as the page of before saved it in a window on alpha
+    // (beta's open terminal out of its column, its place kept), and the browser's last team alpha.
+    await a.evaluate(() => {
+      localStorage.clear();
+      localStorage.setItem("dasteam-topic", "alpha");
+      localStorage.setItem("dasteam-layout", JSON.stringify({ v: 2, next: 3, open: ["term:alpha/ares", "term:beta/bob"],
+        places: { "term:beta/bob": { col: 0, at: 1, h: null } },
+        cols: [{ id: 0, w: 600, cards: [{ id: "team", h: null }, { id: "queue", h: null }] },
+               { id: 1, w: 600, cards: ["messages", "tasks", "alerts"].map(id => ({ id, h: null })) },
+               { id: 2, w: 700, cards: [{ id: "term:alpha/ares", h: 500 }, { id: "prs", h: null }] }] }));
+    });
+    const fresh = await context.newPage();
+    await fresh.goto(url); await loaded(fresh);
+    check(JSON.stringify([await team(fresh), await shown(fresh)]) === JSON.stringify([["alpha", "alpha"], alpha])
+          && await fresh.evaluate(() => term.cards.get(termId("alpha", "ares")).box.style.height) === "500px", "migrated: alpha's arrangement");
+    await fresh.selectOption("#teamselect", "beta");
+    check(JSON.stringify(await shown(fresh)) === JSON.stringify([["team", "term:beta/bob", "queue"], ["messages", "tasks", "alerts"], ["prs"]]),
+          `migrated: beta's open terminal at its last place (${JSON.stringify(await shown(fresh))})`);
+    check(await fresh.evaluate(() => localStorage.getItem("dasteam-layout") === null && localStorage.getItem("dasteam-layout:all") !== null),
+          "the record of before is gone; the all-teams view has it");
+    console.log(`Two windows on two teams Chromium checks: ${checks}/9`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): selecting text in a terminal card in dark mode gave white text on a light
+# highlight. Selected text must read (4.5:1) in every palette, by day and by night: on the page (a
+# textarea, an input, text) and in a terminal, wherever the selection is (default, dim, bold, ANSI,
+# bright, inverse and true-colour text, a prompt line with its own background, the scrollback). The
+# terminal is measured as painted: per line of a screenshot, its most frequent colour (the
+# selection) against the colour that contrasts most with it among the next ones (the text).
+SELECTION_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path"), zlib = require("node:zlib");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+// A PNG screenshot's pixels, rows of [r, g, b].
+function pixels(png) {
+  let i = 8, data = [], w = 0, h = 0, bpp = 4;
+  while (i < png.length) {
+    const len = png.readUInt32BE(i), type = png.toString("ascii", i + 4, i + 8), body = png.subarray(i + 8, i + 8 + len);
+    if (type === "IHDR") { w = body.readUInt32BE(0); h = body.readUInt32BE(4); bpp = body[9] === 6 ? 4 : 3; }
+    if (type === "IDAT") data.push(body);
+    i += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(data)), stride = w * bpp, rows = [];
+  let prev = Buffer.alloc(stride);
+  for (let y = 0, o = 0; y < h; y++, o += stride + 1) {
+    const f = raw[o], line = Buffer.from(raw.subarray(o + 1, o + 1 + stride));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? line[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+      const p = a + b - c, pr = Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : Math.abs(p - b) <= Math.abs(p - c) ? b : c;
+      line[x] = (line[x] + [0, a, b, (a + b) >> 1, pr][f]) & 255;
+    }
+    rows.push(Array.from({ length: w }, (_, x) => [line[x * bpp], line[x * bpp + 1], line[x * bpp + 2]]));
+    prev = line;
+  }
+  return rows;
+}
+const hex = c => "#" + c.map(v => v.toString(16).padStart(2, "0")).join("");
+// The contrast ratio (WCAG 2) of two #rrggbb colours, computed here, not by the page.
+const contrast = (a, b) => {
+  const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+    .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+};
+const rgbHex = css => hex(css.match(/\d+/g).slice(0, 3).map(Number));
+const LINES = ["plain", "\x1b[2mdim", "\x1b[1mbold", ...[30, 31, 32, 33, 34, 35, 36, 37, 90, 91, 92, 93, 94, 95, 96, 97].map(n => `\x1b[${n}mansi${n}`),
+               "\x1b[7minverse", "\x1b[2;7mdim inverse", "\x1b[38;2;255;255;255mwhite", "\x1b[48;2;55;55;55m\x1b[38;2;230;230;230m> prompt line  "]
+  .map(t => t + "\x1b[0m" + " MMMMMMMMMMMM".slice(0, Math.max(0, 16 - t.replace(/\x1b\[[\d;]*m/g, "").length)));
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  const failures = [];
+  let checks = 0;
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(() => loadXterm());
+    const names = await page.evaluate(() => PALETTE_NAMES);
+    for (const phase of ["dark", "light"]) for (const palette of names) {
+      const where = `${phase} ${palette}`;
+      // The page: each kind of text entry, and text.
+      const pagePairs = await page.evaluate(([phase, palette]) => {
+        appearance = { v: 1, mode: phase, pairs: { light: { page: palette, terminal: palette }, dark: { page: palette, terminal: palette } } };
+        applyAppearance();
+        const kinds = { textarea: document.getElementById("maildraft"), input: document.createElement("input"), text: document.createElement("div") };
+        document.body.append(kinds.input, kinds.text);
+        const out = Object.fromEntries(Object.entries(kinds).map(([k, e]) => { const s = getComputedStyle(e, "::selection"); return [k, [s.color, s.backgroundColor]]; }));
+        kinds.input.remove(); kinds.text.remove();
+        return out;
+      }, [phase, palette]);
+      for (const [kind, [fg, bg]] of Object.entries(pagePairs)) {
+        const r = contrast(rgbHex(fg), rgbHex(bg));
+        checks++; if (r < 4.5) failures.push(`${where} page ${kind}: ${rgbHex(fg)} on ${rgbHex(bg)} ${r.toFixed(2)}`);
+      }
+      // A terminal card's terminal with the page's theme, 40 lines of scrollback and the probe lines.
+      const lineH = await page.evaluate(async lines => {
+        document.getElementById("xtprobe")?.remove();
+        const host = Object.assign(document.createElement("div"), { id: "xtprobe" });
+        Object.assign(host.style, { position: "fixed", left: "0", top: "0", width: "420px", height: `${(lines.length + 1) * 26}px`, zIndex: 99999 });
+        document.body.append(host);
+        window.xtp?.dispose();
+        const xt = window.xtp = new Terminal({ cursorBlink: false, fontSize: 20, scrollback: 500, theme: termTheme(), fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
+        xt.open(host);
+        await new Promise(r => xt.write([...lines, ...lines].join("\r\n"), r));
+        xt.focus();
+        xt.selectAll();
+        return host.querySelector(".xterm-rows > div").getBoundingClientRect().height;
+      }, LINES);
+      for (const at of ["bottom", "top"]) {  // the last screen, and the scrollback
+        if (at === "top") await page.evaluate(() => xtp.scrollToTop());
+        await page.waitForTimeout(50);
+        const rows = pixels(await page.screenshot({ clip: { x: 0, y: 0, width: 400, height: Math.floor(lineH * LINES.length) } }));
+        for (let i = 0; i < LINES.length; i++) {
+          const count = new Map();
+          for (const row of rows.slice(Math.round(i * lineH) + 2, Math.round((i + 1) * lineH) - 2))
+            for (const c of row) { const k = hex(c); count.set(k, (count.get(k) || 0) + 1); }
+          const ranked = [...count.entries()].sort((a, b) => b[1] - a[1]).map(e => e[0]);
+          const bg = ranked[0];
+          const r = Math.max(...ranked.slice(1, 8).map(c => contrast(bg, c)));
+          checks++; if (r < 4.5) failures.push(`${where} terminal ${at} line ${JSON.stringify(LINES[i].replace(/\x1b/g, "ESC").slice(0, 24))}: ${r.toFixed(2)} on ${bg}`);
+        }
+      }
+    }
+    assert.deepEqual(failures, [], `selected text below 4.5:1:\n${failures.join("\n")}`);
+    console.log(`Selected text Chromium checks: ${checks}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): "Minimal size of tasks is sometimes flexible to a point (text is wrapped),
+# sometimes can't be made smaller than a large amount." Every standard card, filled with the worst
+# rows (long unbroken ids, names, titles, paths and URLs), fits its column at the column's minimum
+# with nothing beyond its edge and no sideways scrolling; and a column is as narrow as the cards it
+# shows let it be, not held wide by a card waiting off the page (here the file card after a reload).
+WIDTH_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const LONG = "averyveryverylongunbrokentokenwithoutanyspacesatall_0123456789_abcdefghijklmnopqrstuvwxyz";
+const URL_ = "https://github.com/wrwgs/dasteam/pull/270/files/" + LONG, PATH = "/home/user/work/scratch/" + LONG + "/" + LONG + ".html";
+const snapshot = {
+  t: 2000, clock: "13:00 PST", timezone: "America/Los_Angeles", token: "tok", page: "width", can_clear_alerts: true,
+  ui: { layout: { top: ["team", "queue", "prs", "alerts", "tasks", "messages"] } },
+  host: { cpu_busy_pct: 0, cores_effective: 1, runq: 0, mem_used_gib: 0, mem_total_gib: 1, mem_headroom_gib: 1, mem_slab_gib: 0, disk_summary: "", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { running: 1, ready: 0, delivered: null, workers: [], mem: null, model: {} },
+  roster: [{ agent: "Member." + LONG, agent_key: "m", role: "developer-" + LONG, state: "listening", cli: "claude", model: "claude-" + LONG,
+             topics: ["team-" + LONG], age_s: 5, status: PATH + " " + URL_ }],
+  jobs: [{ id: "1220-" + LONG, label: LONG, prio: "medium", state: "running", who: "Member." + LONG, team: "team-" + LONG,
+           shards: [{ id: "shard-" + LONG, state: "running" }], created_at: 1000 }],
+  prs: [{ label: "owner/" + LONG, trees: [{ number: 270, url: "https://github.com/o/r/pull/270", state: {}, children: [], title: LONG }] }],
+  alerts: [{ id: 1, kind: "kind_" + LONG, agent: "Agent." + LONG, topic: "team-" + LONG, created_at: 1000, detail: PATH + URL_ }],
+  messages: [{ id: 1, time: "12:00", sender_disp: "Sender." + LONG, to: ["To." + LONG], cc: ["Cc." + LONG], kind: "note", topic: "team-" + LONG,
+               subject: "Subject" + LONG + URL_, priority: "normal" }],
+  tasks: [{ id: 5504, topic: "team-" + LONG, state: "in_progress", priority: "high", title: "Title" + LONG, updated_at: 1000,
+            owner_disp: "Owner." + LONG, kind: "kind" + LONG, pr: URL_, summary: PATH }],
+  mail: null, questions: [], managed: [],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  if (url.pathname === "/api/events") { res.writeHead(200, { "content-type": "text/event-stream" }); res.write("data: " + JSON.stringify(snapshot) + "\n\n"); return; }
+  res.writeHead(404); res.end();
+});
+const loaded = page => page.waitForFunction(() => snap && [...document.querySelector("main").children].some(w => w._box && w._box.children.length));
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 2800, height: 1200 } });
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.goto(`http://127.0.0.1:${server.address().port}/`); await loaded(page);
+    // Each card alone in a column at the column's minimum.
+    const cards = await page.evaluate(long => {
+      const ids = ["team", "queue", "prs", "messages", "tasks", "alerts"];
+      layoutChange(r => ({ ...r, next: ids.length, places: {}, cols: ids.map((id, i) => ({ id: i, w: 0, cards: [{ id, h: null }] })) }));
+      return ids.map(id => {
+        const sec = document.getElementById("sec-" + id), body = sec.querySelector(".cbody"), edge = sec.getBoundingClientRect().right;
+        const beyond = [...sec.querySelectorAll("*")].filter(e => e.getClientRects().length && e.getBoundingClientRect().right > edge + 0.5)
+          .slice(0, 3).map(e => `${e.tagName.toLowerCase()}.${e.className}`);
+        return { id, width: sec.getBoundingClientRect().width, min: layoutColMin({ cards: [{ id }] }), sideways: body.scrollWidth - body.clientWidth,
+                 beyond, rows: body.textContent.includes(long.slice(0, 20)) };
+      });
+    }, LONG);
+    for (const c of cards)
+      check(c.rows && c.width <= c.min + 0.5 && c.sideways <= 0 && !c.beyond.length,
+            `${c.id} fits its column's minimum: ${JSON.stringify(c)}`);
+    // A column holding the file card off the page (it waits there after a reload) is as narrow as
+    // its Tasks card lets it be, not the file card's minimum.
+    await page.evaluate(() => {
+      fileGo({ id: "term:none/none" }, {});
+      layoutChange(r => layoutMove(r, "file", layoutRec().cols.find(c => c.cards.some(x => x.id === "tasks")).id, 1, layoutShown(r)));
+    });
+    await page.reload(); await loaded(page);
+    const before = await page.evaluate(() => { const w = [...document.querySelector("main").children].find(w => w._box.querySelector("#sec-tasks"));
+      const g = w._grip.getBoundingClientRect(); return { x: g.x + g.width / 2, y: g.y + 20, held: layoutRec().cols.some(c => c.cards.some(x => x.id === "file")) }; });
+    check(before.held, "the file card waits in the Tasks column, off the page");
+    await page.mouse.move(before.x, before.y); await page.mouse.down();
+    await page.mouse.move(before.x - 1200, before.y, { steps: 10 }); await page.mouse.up();
+    const width = await page.evaluate(() => document.getElementById("sec-tasks").getBoundingClientRect().width);
+    check(width <= 340.5, `the Tasks column narrows to its minimum (340 px): ${width}`);
+    console.log(`Card minimum width Chromium checks: ${checks}/8`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

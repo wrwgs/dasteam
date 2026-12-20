@@ -118,6 +118,29 @@ def _round_opt(v: float | None) -> float | None:
     return None if v is None else round(v, 2)
 
 
+def machine_metric_fields(metrics: HostMetrics, disk: DiskSpace | None) -> dict[str, Any]:
+    """One machine's dashboard/host and worker-heartbeat metrics, with the same meanings and rounding.
+
+    `mem_used_gib` excludes reclaimable slab, as the host's existing memory breakdown does. A disk that
+    cannot be sampled is unavailable, not free space zero. Offline filtering decides later what is stale.
+    """
+    headroom = metrics.mem_headroom_gib if metrics.mem_headroom_gib is not None else metrics.mem_avail_gib
+    return {
+        "cpu_busy_pct": round(metrics.cpu_busy_pct, 1),
+        "cores_effective": round(metrics.cores_effective, 2),
+        "runq": metrics.runq,
+        "mem_used_gib": round(max(0.0, metrics.mem_total_gib - headroom - (metrics.mem_slab_gib or 0.0)), 2),
+        "mem_total_gib": round(metrics.mem_total_gib, 2),
+        "mem_avail_gib": round(metrics.mem_avail_gib, 2),
+        "mem_headroom_gib": round(headroom, 2),
+        "mem_slab_gib": _round_opt(metrics.mem_slab_gib),
+        "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
+        "disk_free_bytes": disk.free if disk else None,
+        "disk_total_bytes": disk.total if disk else None,
+        "disk_summary": disk.summary() if disk else None,
+    }
+
+
 def is_container() -> bool:
     if sys.platform != "linux":
         return False
