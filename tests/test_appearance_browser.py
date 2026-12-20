@@ -941,7 +941,7 @@ const snapshot = {
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 2048, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
-           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
+           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0, cpu_meas: 1, cpu_budget: 4 },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
                        draining: true, commit: "f9abcd123456", checkouts: { ready: 1, checkouts: 3, limit: 8 },
                        backpressure: "cpu_throttled", backpressure_words: "CPU throttled", backpressure_glyph: "◔",
@@ -987,7 +987,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
           && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
     const summary = await page.locator("#machinebody").textContent();
-    for (const part of ["25%", "24G", "40G", "f9abcd1", "100g", "50g"])
+    for (const part of ["1/4c", "24G", "3/4c", "40G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);
     check(!/online|offline|CPU|used|running/.test(await page.locator("#machinebody tbody").textContent()), "no repeated labels in the rows");
     const dots = page.locator("#machinebody tbody .mdot");

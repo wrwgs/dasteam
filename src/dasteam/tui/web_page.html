@@ -1906,18 +1906,30 @@ function machineAvailTitle(w) {
   return parts.length ? parts.join(" · ") : null;
 }
 
+// The CPU cell: the queue's share, as `queue workers` prints it: measured cores over the worker's CPU
+// budget ("4/20c", whole cores; "4c" without a budget). The title has one decimal, what the queue counts
+// and the machine's own load.
+function machineCpuCell(w) {
+  if (w.cpu_meas == null) return [null, null];
+  const budget = w.cpu_budget > 0 ? w.cpu_budget : null, pct = machineCPU(w);
+  const title = "queue shards: " + (budget != null ? `${w.cpu_meas.toFixed(1)} of ${budget.toFixed(1)} cores measured` : `${w.cpu_meas.toFixed(1)} cores measured`)
+    + (w.cpu_used != null ? ` · ${w.cpu_used.toFixed(1)} counted` : "") + (pct != null ? ` · machine load ${pct.toFixed(0)}%` : "");
+  return [budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`, title];
+}
+
 // One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Free mem, Free
 // disk, Code, Running. An offline machine keeps its dot, name and code; its live cells are empty.
 function machineRow(w) {
-  const on = w.online !== false, cpu = machineCPU(w);
+  const on = w.online !== false;
   const exclusive = machineExclusive(w), pressure = w.backpressure_words || w.backpressure;
   const mark = (text, label, color) => el("span", { class: color, title: label, "aria-label": label, role: "img", text });
   const [free, freeTitle] = on ? machineDisk(w) : [null, null];
+  const [cpuText, cpuTitle] = on ? machineCpuCell(w) : [null, null];
   const live = (text, attrs = {}) => el("td", { class: "num", ...attrs, text: on && text != null ? text : null });
   return el("tr", { class: "mrow" },
     el("td", {}, stateDot(on)),
     el("td", {}, workerChip(w)),
-    live(cpu != null ? cpu.toFixed(0) + "%" : null),
+    live(cpuText, { title: cpuTitle }),
     live(w.mem_avail_gib != null ? gib(w.mem_avail_gib) : null, { title: machineAvailTitle(w) }),
     live(free, { title: freeTitle }),
     el("td", { class: "num mcode faint", text: w.commit ? String(w.commit).slice(0, 7) : null }),
