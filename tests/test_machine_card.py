@@ -361,7 +361,7 @@ const dot = r => r.all().find(n => (n.className || "").startsWith("mdot"));
 assert.equal(dot(rows[1]).className, "mdot");
 assert.equal(dot(rows[1]).attrs["aria-label"], "online");
 assert.equal(dot(rows[1]).attrs.role, "img");
-assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["25%", "30G", "412g", "0123456"], "CPU, available memory, free disk, code");
+assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["25%", "30G", "412g", "0123456"], "CPU, free memory, free disk, code");
 assert.equal(cells(rows[1])[3].attrs.title, "room 18G", "no total on a worker that sent none");
 assert.equal(cells(rows[0])[3].attrs.title, "of 64G", "the dashboard's own total");
 assert.equal(cells(rows[1])[4].attrs.title, "free of 1.8t: the filesystem containing this machine's work");

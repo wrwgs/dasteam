@@ -979,7 +979,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
     check(await page.locator("#machinebody tr.mrow").count() === 2, "two distinct machines share only their publication");
     check(await page.locator("#machinebody table.mtable thead th").count() === 7
-          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUMemavailFreediskCodeRunning",
+          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUFreememFreediskCodeRunning",
           "one header row names the columns once");
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
@@ -1008,7 +1008,14 @@ const server = http.createServer((req, res) => {
     };
     await assertMark("◔", "backpressure: CPU throttled");
     await assertMark("◇", "draining for a waiting exclusive shard");
-    check(/0\s*◔\s*◇$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators follow the count");
+    check(/^◔\s*◇\s*0$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators precede the count");
+    // Header and cells of the numeric columns end at the same right edge in every row (content, not box).
+    const edges = await page.locator("#machinebody table").evaluate(t => [2, 3, 4, 6].map(i => {
+      const right = c => { const r = document.createRange(); r.selectNodeContents(c); return Math.round(r.getBoundingClientRect().right); };
+      const cells = [t.tHead.rows[0].cells[i], ...[...t.tBodies[0].rows].map(r => r.cells[i])];
+      return cells.filter(c => c.textContent.trim()).map(right);
+    }));
+    check(edges.every(col => col.length > 1 && col.every(x => Math.abs(x - col[0]) <= 1)), "numeric columns align with their headers: " + JSON.stringify(edges));
     check(await page.locator("#machinebody tr.mrow").first().locator("td.mrun [aria-label]").count() === 0,
           "healthy row has no marks");
     const heights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
