@@ -940,7 +940,7 @@ const snapshot = {
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
            workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
-                       commit: "f9abcd123456", checkouts: { ready: 1, checkouts: 3, limit: 8 },
+                       draining: true, commit: "f9abcd123456", checkouts: { ready: 1, checkouts: 3, limit: 8 },
                        backpressure: "cpu_throttled", backpressure_words: "CPU throttled", backpressure_glyph: "◔",
                        busy_cores: 2, cores_effective: 8, cpu_meas: 2.5, cpu_used: 3.0, cpu_budget: 4,
                        mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 40, avail_room_gib: 32,
@@ -984,6 +984,19 @@ const server = http.createServer((req, res) => {
     for (const part of ["online", "25% CPU", "40G used", "10G used", "0 running"])
       check(summary.includes(part), "missing summary " + part);
     check(!/Disk|Servers|Swap|slab|reclaimable|cgroup/.test(summary), "details stay out of the compact rows");
+    const marks = page.locator("#machinebody .wentry").nth(1).locator("[aria-label]");
+    const assertMark = async (glyph, label) => {
+      const mark = marks.filter({ hasText: glyph });
+      check(await mark.count() === 1 && await mark.getAttribute("title") === label
+            && await mark.getAttribute("aria-label") === label, "missing labelled " + glyph);
+    };
+    await assertMark("◔", "backpressure: CPU throttled");
+    await assertMark("◇", "draining for a waiting exclusive shard");
+    check(/0 running\s*◔\s*◇$/.test(summary), "state indicators follow running");
+    check(await page.locator("#machinebody .wentry").first().locator("[aria-label]").count() === 0,
+          "healthy row has no marks");
+    const heights = await page.locator("#machinebody .wentry").evaluateAll(rows => rows.map(row => row.offsetHeight));
+    check(heights[1] <= heights[0] + 1, "state indicators add no height");
     const details = page.locator("#card.on .machine-details");
     const local = page.locator(".wchip").first(), remote = page.locator(".wchip").nth(1);
     await local.focus();
@@ -1033,7 +1046,7 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => {
       const next = structuredClone(snap);
       next.t += 1;
-      next.queue.workers[1].running = 3;
+      Object.assign(next.queue.workers[1], { running: 3, exclusive: true, draining: false });
       accept(next);
     });
     check((await details.textContent()).includes("3 shards"), "open hover follows the new snapshot");
@@ -1044,6 +1057,8 @@ const server = http.createServer((req, res) => {
     await page.locator("#sec-machines").waitFor({ state: "visible" });
     check(await page.locator("#machinebody .wentry").count() === 3, "all three machines on phone");
     check((await page.locator("#sec-machines").boundingBox()).height < 300, "the short phone sheet fits its rows");
+    await assertMark("◆", "held by an exclusive shard");
+    check(!(await marks.allTextContents()).includes("◇"), "held replaces draining");
     await capture("machines-390.png");
     const touch = await context.newCDPSession(page);
     await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true });

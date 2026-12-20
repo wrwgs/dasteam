@@ -1861,13 +1861,22 @@ function machineCPU(w) {
   return w.cpu_busy_pct ?? (w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null);
 }
 
+function machineExclusive(w) {
+  return w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
+}
+
 function machineRow(w) {
   const on = w.online !== false, cpu = machineCPU(w);
+  const exclusive = machineExclusive(w), pressure = w.backpressure_words || w.backpressure;
+  const mark = (text, label, color) => el("span", { class: color, title: label, "aria-label": label, role: "img", text });
   return el("div", { class: "wentry" }, workerChip(w),
     el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }),
     on && cpu != null ? valueToken(cpu.toFixed(0) + "% CPU") : null,
     on && w.mem_used_gib != null ? valueToken(gib(w.mem_used_gib) + " used") : null,
-    on && w.running != null ? valueToken(w.running + " running") : null);
+    on && (w.running != null || pressure || exclusive) ? el("span", { class: "num" },
+      w.running != null ? w.running + " running" : null,
+      pressure ? [" ", mark(w.backpressure_glyph || "[" + pressure + "]", "backpressure: " + pressure, "yellow")] : null,
+      exclusive ? [" ", mark(w.exclusive ? "◆" : "◇", exclusive, "red")] : null) : null);
 }
 
 function machineCard(w) {
@@ -1896,7 +1905,7 @@ function machineCard(w) {
     ["CPU throttled", on && w.throttled_cores > 0 ? valueToken(cores(w.throttled_cores)) : null],
     ["Memory available", on && w.mem_avail_gib != null ? valueToken(gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "")) : null],
     ["Backpressure", on ? pressure || "none" : null],
-    ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
+    ["Exclusive", on ? machineExclusive(w) || "no" : null],
     ["Running", on && w.running != null ? valueToken(plural(w.running, "shard")) : null],
   ]);
   const jobs = on && (w.jobs || []).length ? el("div", { class: "hist" }, w.jobs.map(j => {
