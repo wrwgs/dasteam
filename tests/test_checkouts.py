@@ -218,14 +218,14 @@ class TestCheckoutPool(_Case):
         both, inits, errors = threading.Barrier(2), [], []
         real_git = checkouts.git
 
-        def git(*args: str) -> str:
+        def git(*args: str, **kw: object) -> str:
             if args[0] == "init":
                 inits.append(args)
                 try:
                     both.wait(timeout=1.0)
                 except threading.BrokenBarrierError:
                     pass
-            return real_git(*args)
+            return real_git(*args, **kw)
 
         def first_shard() -> None:
             try:

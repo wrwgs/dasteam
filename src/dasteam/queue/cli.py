@@ -358,7 +358,7 @@ def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
 
 
 def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, snap: source.Snapshot,
-                           named: dict[str, str], manifest: dict[str, Any],
+                           named: dict[str, str], manifest: dict[str, Any], token: str | None = None,
                            ) -> tuple[dict[str, source.Snapshot] | None, str | None]:
     """The commits of the job's second repositories (`named`: name -> variable,
     `source.snapshot_repositories`), each of the checkout its variable names in the job's shards;
@@ -375,7 +375,7 @@ def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, 
         snap, named, values, remote, ensure_project=lambda p: _queue_project(store, queue_name, p),
         has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
         max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
-        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20), token=token)
 
 
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
@@ -446,6 +446,7 @@ def _submit_manifest(
     remote: str | None,
     machine: str,
     manifest: dict[str, Any],
+    token: str | None = None,
     label: str | None,
     hist: History,
     rules_graph: QueueGraph | None,
@@ -456,7 +457,8 @@ def _submit_manifest(
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
     (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
-    results are applied (`source["machine"]`)."""
+    results are applied (`source["machine"]`). `token`: the store server's, for an http(s) `remote`
+    (`gittree.remote_env`)."""
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -508,11 +510,12 @@ def _submit_manifest(
                                 ensure_project=lambda p: _queue_project(store, queue_name, p),
                                 has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
                                 max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
-                                max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+                                max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20),
+                                token=token)
     named = rules_graph.repositories if rules_graph is not None else {}
     repos: dict[str, source.Snapshot] = {}
     if snap is not None and named:  # the second repositories' commits (`[repositories]`)
-        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest)
+        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest, token)
         if got is None:
             snap = None
         else:
@@ -665,7 +668,7 @@ def _gone(owner: str | None) -> bool:
     return False
 
 
-def _apply_results(store: Any, remote: str | None, args: argparse.Namespace) -> int:
+def _apply_results(store: Any, remote: str | None, args: argparse.Namespace, token: str | None = None) -> int:
     """`queue apply`: each kept result of the job (or of `--shard`), fetched from the git server
     this machine names (`remote`, its `[machine] remote`) and applied to its workspace by the same
     check as the dispatcher's apply (`results.apply_result`), on this host; the outcome is
@@ -682,12 +685,13 @@ def _apply_results(store: Any, remote: str | None, args: argparse.Namespace) -> 
                          "cannot be fetched here")
     with tempfile.TemporaryDirectory(prefix="queue-apply-") as td:
         bare = results.reader(str(src["root"]), td)
-        return _apply_fetched(store, job, src, bare, source.project_url(remote, str(src["project"])), args)
+        return _apply_fetched(store, job, src, bare, source.project_url(remote, str(src["project"])), args, token)
 
 
 def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: str, url: str,
-                   args: argparse.Namespace) -> int:
-    """`_apply_results` with each result fetched from `url` into the reader `bare` before use."""
+                   args: argparse.Namespace, token: str | None = None) -> int:
+    """`_apply_results` with each result fetched from `url` (with the store server's `token`, for an
+    http(s) URL) into the reader `bare` before use."""
     rows = [sh for sh in job["shards"] if not sh.get("instance_of") and isinstance(sh.get("result"), dict)
             and sh["result"].get("commit") and not sh["result"].get("home")]
     unknown = sorted(set(args.shard) - {sh["shard_id"] for sh in rows})
@@ -706,7 +710,7 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
     for sh in rows:
         sid, commit = sh["shard_id"], str(sh["result"]["commit"])
         try:
-            results.fetch(bare, url, commit)
+            results.fetch(bare, url, commit, token)
         except source.GitError as e:
             print(f"{sid}: the result {commit[:12]} expired on the git server, or it cannot be reached: {e}",
                   file=sys.stderr)
@@ -1288,7 +1292,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     )
     return _submit_manifest(
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-        machine=config.machine.name, manifest=manifest,
+        token=config.daemon_token, machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
         remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
     )
@@ -1347,7 +1351,7 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                 print(f"note: {w}", file=sys.stderr)
     return _submit_manifest(
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-        machine=config.machine.name, manifest=manifest,
+        token=config.daemon_token, machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label"), hist=hist,
         rules_graph=_rules_graph(args, bg, manifest["workspace"]),
         remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
@@ -1491,7 +1495,7 @@ def cmd_cancel(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_apply(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`apply`."""
-    return _apply_results(store, config.machine.remote, args)
+    return _apply_results(store, config.machine.remote, args, config.daemon_token)
 
 
 def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
@@ -1579,6 +1583,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "online": online,
             "age_s": round(age_s, 1),
             "host": val.get("host"),
+            "commit": val.get("commit"),  # of the dasteam code it runs
             "containment": val.get("containment"),
             "running": len(val.get("units") or {}),
             "cpu_budget": val.get("cpu_budget"),
@@ -1606,8 +1611,9 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         co = it.get("checkouts") or {}
         cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                f" from {co.get('url')}") if co.get("url") else ""
+        code = f" code={str(it['commit'])[:12]}" if it.get("commit") else ""
         print(
-            f"{it['name']:<14} {st:<12} run={it['running']} "
+            f"{it['name']:<14} {st:<12}{code} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"

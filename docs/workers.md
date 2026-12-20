@@ -14,8 +14,10 @@ keeps its checkouts, is in [scheduling.md](scheduling.md#workers-and-checkouts).
 
 ## Prerequisites
 
-- Python 3.11 or later, `git`, and a dasteam install whose `bin` is on `PATH`
-  ([deployment.md](deployment.md#shared-installs)).
+- Python 3.11 or later, `git` (with its HTTP transport, for a [remote](#the-git-remote) through
+  the store server), and a dasteam install whose `bin` is on `PATH`
+  ([deployment.md](deployment.md#shared-installs); a machine without the coordinator's checkout
+  fetches the deployed commit [through the store server](deployment.md#a-machine-without-the-checkout)).
 - For [archive transfer](#archive-transfer-over-ssh): `zstd`, an ssh client, and an ssh server
   the other workers reach.
 - Linux with cgroup v2 for memory limits ([containment](#containment)); elsewhere shards are
@@ -32,10 +34,18 @@ worker opens the store directly.
 
 ## The git remote
 
-`[machine] remote` names the coordinator's bare repositories as this machine reaches them: a git
-URL, or the directory where this machine sees them. The worker fetches each job's commit and pushes
-a writer's result there, so its account needs read and push access
-([deployment.md](deployment.md#git-server-and-checkouts)). Without it the worker does not start.
+`[machine] remote` names the coordinator's bare repositories as this machine reaches them. The
+worker fetches each job's commit and pushes a writer's result there, and `queue submit` and
+`queue apply` on this machine push and fetch there; without it the worker does not start
+([deployment.md](deployment.md#git-server-and-checkouts)). Three forms:
+
+- **Through the store server** (the usual one for another machine):
+  `remote = "http://<coordinator>:7742/git/<queue>"`, the queue's `git_root` as the store server
+  serves it, with the same token as the store connection; nothing else to set up.
+- **By path**, where this machine sees the directory itself: `remote = "/srv/dasteam-git"` (the
+  coordinator's own worker).
+- **Any other git URL**, such as `ssh://git@coordinator.example/srv/dasteam-git`, with read and
+  push access for the worker's account.
 
 ## The checkouts directory
 
@@ -66,7 +76,7 @@ daemon_token = "<token>"                      # or DASTEAM_TOKEN
 
 [machine]
 name = "builder2"                             # default: the short host name
-remote = "ssh://git@coordinator.example/srv/dasteam-git"
+remote = "http://coordinator.example:7742/git/default"  # the queue's git_root, through the store server
 checkouts = "/var/cache/dasteam/checkouts"
 cache_dirs = ["/var/cache/lake"]              # Lake caches to prune
 cache_cap = 200                               # GiB per cache
@@ -145,7 +155,7 @@ memory overrides) replaces its one value. Its log is `$DASTEAM_HOME/logs/worker-
 ## Checking it
 
 ```bash
-queue workers                     # each worker: online, capabilities, running shards
+queue workers                     # each worker: online, the commit of its code, capabilities, running shards
 queue workers --json              # with its checkout pool and the git URL it uses
 dasteam status worker             # the local worker's lock holder
 ```
@@ -164,7 +174,7 @@ wait until `queue workers` shows nothing running there ([operations.md](operatio
 A development setup with two Macs, each running one Linux container as its worker's host. The
 coordinator, `mac1`, runs the store server, the dispatcher and a worker, with the bare
 repositories on its disk. `mac2` runs only a worker, mounts nothing of `mac1`'s and reaches the
-store with `DASTEAM_URL` and `DASTEAM_TOKEN`. Each container runs an sshd; its start script
+store and the bare repositories through the store server, with `DASTEAM_URL` and `DASTEAM_TOKEN`. Each container runs an sshd; its start script
 installs the machine's key pair, the peer's public key with the forced command and the peer's
 alias, then runs `bin/dasteam-cgroup-setup` and `dasteam up`. What each is given:
 
@@ -185,7 +195,7 @@ url = "http://mac1.example:7742"
 queues.default.worker = {}
 [machine]
 name = "mac2"
-remote = "ssh://builder@mac1.example/srv/dasteam-git"
+remote = "http://mac1.example:7742/git/default"  # mac1's git_root, through its store server
 checkouts = "/var/cache/dasteam/checkouts"
 ssh = "dasteam-mac2"                           # mac1's alias for mac2
 ```
