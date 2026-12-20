@@ -244,11 +244,7 @@ assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
-    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_backpressure_as_glyphs(self) -> None:
-        # A host's backpressure shows as its glyph from the blocked-reason table, the words in its
-        # tooltip and label, not as the reason's name ("[cpu_throttled]", "[reclaim]"); a reason
-        # outside the table keeps its name.
         from dasteam.queue.blocked import BLOCKED
 
         self.store.set_queue_meta("default", "last_tick", {
@@ -260,29 +256,6 @@ assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile
         workers = collect(self.store, self.cfg, HostSampler())["queue"]["workers"]
         self.assertEqual([(w["name"], w.get("backpressure_glyph"), w.get("backpressure_words")) for w in workers],
                          [("moderato", *BLOCKED["reclaim"]), ("presto", *BLOCKED["cpu_throttled"]), ("vivace", None, None)])
-        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
-        script = r"""
-const assert = require("node:assert/strict");
-const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const workers = JSON.parse(process.argv[2]);
-const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
-const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
-const narrowLayout = () => false, layoutHas = new Set(["machines"]);
-const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
-                  page.match(/^function valueToken\(.*?^}/ms)[0] + "\n" + page.match(/^function nameToken\(.*?^}/ms)[0] + "\n" +
-                  page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
-const [moderato, presto, vivace] = workers.map(chip);
-const bp = c => c.kids.find(k => k.attrs && k.attrs.class === "wbp");
-for (const [c, glyph, words] of [[presto, "◔", "CPU throttled"], [moderato, "▤", "memory reclaim"]]) {
-  assert.equal(bp(c).attrs.text, glyph);
-  assert.equal(bp(c).attrs.title, "backpressure: " + words);
-  assert.equal(bp(c).attrs["aria-label"], "backpressure: " + words);
-  assert.ok(!/throttled|reclaim/.test(text(c)), text(c));
-  assert.ok(c.attrs.title.includes("backpressure: " + words), c.attrs.title);
-}
-assert.equal(bp(vivace).attrs.text, "[swap_out]");
-"""
-        subprocess.run(["node", "-e", script, str(page), json.dumps(workers)], check=True)
 
     def test_pr_links_in_chains_and_trees(self) -> None:
         from dasteam.tui.snapshot import pr_groups
@@ -353,14 +326,14 @@ assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 shards on prest
         self.assertNotIn('id="qmodel"', html)
 
     def test_model_chip_placement(self) -> None:
-        # On a wide page the chip is the first line of the Queue section, above the workers bar (the
-        # machine load), and the header's chip is not shown; on a narrow page (<= 760px) the header's
+        # On a wide page the chip is the first line of the Queue section, above jobs, and the header's chip is not shown; on a narrow page (<= 760px) the header's
         # chip is shown and the Queue section's is not. A wide page shows exactly one chip.
         html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
         queue = html[html.index('<section id="sec-queue">'):html.index("</section>", html.index('<section id="sec-queue">'))]
-        self.assertLess(queue.index('id="modelchipq"'), queue.index('id="qworkers"'))
+        self.assertNotIn('id="qworkers"', queue)
+        self.assertLess(queue.index('id="modelchipq"'), queue.index('id="jobs"'))
         self.assertLess(queue.index("</h2>"), queue.index('id="modelrow"'))
-        self.assertIn('data-open-popup="model"', queue[queue.index('id="modelchipq"') - 80:queue.index('id="qworkers"')])
+        self.assertIn('data-open-popup="model"', queue[queue.index('id="modelchipq"') - 80:queue.index('id="jobs"')])
         self.assertIn('id="modelchip" data-open-popup="model" hidden', html[html.index("<header>"):html.index("</header>")])
         wide, narrow = html[:html.index("@media (max-width: 760px)")], html[html.index("@media (max-width: 760px)"):]
         self.assertIn("header .modelchip { display: none; }", wide)

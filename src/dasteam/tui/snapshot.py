@@ -283,6 +283,12 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
                 entry[k] = state[k]
         if entry.get("containment") is None and state.get("containment") is not None:
             entry["containment"] = state["containment"]
+        if state.get("commit"):
+            entry["commit"] = state["commit"]
+        # Only publish pool counts, never the checkout source URL.
+        co = state.get("checkouts")
+        if isinstance(co, dict) and all(isinstance(co.get(k), int) for k in ("ready", "checkouts", "limit")):
+            entry["checkouts"] = {k: co[k] for k in ("ready", "checkouts", "limit")}
         caps = state.get("capabilities")
         if name in listed and not stale:
             if isinstance(entry.get("capabilities"), list) and isinstance(caps, dict) and caps.get("absent"):

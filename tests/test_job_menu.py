@@ -400,8 +400,18 @@ jobContextMenu(ended);
 assert.equal(ended.prevented, false);
 assert.equal(jobMenu.id, null);  // and the open menu closed
 assert.equal(box.classList.on, false);
-// Closing: Esc first, a click outside (a click inside stays in the menu), scroll and resize.
-assert.match(page, /if \(e\.key === "Escape"\) \{\n    if \(jobMenu\.id !== null\) closeJobMenu\(\);/);
+// Escape dismisses machine details first, then the job menu on a second press.
+const card = {key: "machine:default:worker"}, hideCard = () => { card.key = null; };
+const escape = eval(page.match(/document\.addEventListener\("keydown", (e => \{\s+if \(e\.key === "Escape"\).*?^\})\);/ms)[1]);
+openJobMenu(snap.jobs[0], 500, 120);
+escape({key: "Escape"});
+assert.equal(card.key, null);
+assert.equal(jobMenu.id, "j1");
+assert.equal(box.classList.on, true);
+escape({key: "Escape"});
+assert.equal(jobMenu.id, null);
+assert.equal(box.classList.on, false);
+// A click outside (a click inside stays in the menu), scroll and resize.
 assert.ok(page.includes('document.addEventListener("click", () => closeJobMenu());'));
 assert.ok(page.includes('jobMenu.box.addEventListener("click", ev => ev.stopPropagation());'));
 assert.ok(page.includes('window.addEventListener("scroll", () => closeJobMenu(), true);'));

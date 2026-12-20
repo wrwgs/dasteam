@@ -261,31 +261,21 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var(--yellow); white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 .jstate .run { color: var(--green); }
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
-.workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
-.workersbar[hidden] { display: none; }
 .wchip { display: inline-flex; gap: 5px; align-items: baseline; border: 0; font: inherit; font-family: var(--mono);
   font-size: 11px; font-weight: inherit; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
 .wchip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
-.wchip .wbp { color: var(--yellow); }
-.wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
-.wchip.off { opacity: .7; } .wchip.off .wn { color: var(--faint); }
-.wchip.excluded { opacity: .65; cursor: default; }
 .wentry { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%; }
 .wmetrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
 .wmem, .wstale { overflow-wrap: anywhere; }
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
-#machinebody .wentry { display: block; padding: 6px 12px; }
-#machinebody .wentry + .wentry { border-top: 1px solid var(--line); margin-top: 6px; }
-#machinebody .wentry:focus, #machinebody .wentry.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
-#machinebody .chead { font-weight: 650; margin-bottom: 4px; }
-#machinebody .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
-#machinebody .mfree { display: inline-flex; align-items: baseline; gap: 4px; flex: 0 0 auto; white-space: nowrap; }
-#machinebody .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px;
-  margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); font-size: 11px; }
-#machinebody .kv dt { color: var(--faint); }
-#machinebody .kv dd { margin: 0; overflow-wrap: anywhere; }
+#machinebody .wentry { padding: 5px 12px; }
+#machinebody .wentry + .wentry { border-top: 1px solid var(--line); }
+.wchip { cursor: pointer; max-width: 100%; }
+#card .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
+#card .mfree { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+#card .machine-details :is(.kv dd, .hist div) { overflow-wrap: normal; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -450,7 +440,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .modelchip[hidden] { display: none; }
 /* Where the chip is shown is decided here, once: on a wide page it is the first line of the Queue section, above
-   the workers bar (the modelrow); on a narrow page (the 760px breakpoint below) it stays in the header. */
+   the jobs (the modelrow); on a narrow page (the 760px breakpoint below) it stays in the header. */
 header .modelchip { display: none; }
 .modelrow { padding: 5px 12px; border-bottom: 1px solid var(--line); }
 .modelrow[hidden] { display: none; }
@@ -576,7 +566,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
   /* Header: brand + Filter/Mail buttons, compact host load, Queue popup button. The full host memory
-     distribution and disk stay beside each machine's Queue chip, including on the phone. */
+     distribution and disk stay in the Machines details, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
   header h1 { order: 1; font-size: 19px; }
@@ -697,9 +687,10 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; margin: 0; overflow: hidden;
     box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  body[data-popup="machines"] #sec-machines {
+    top: auto; max-height: calc(100dvh - max(48px, env(safe-area-inset-top, 0px))); }
   #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
-  #sec-queue .workersbar { flex: 0 0 auto; padding: 10px 14px; gap: 8px; }
   :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-file) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
@@ -799,6 +790,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #card { max-width: calc(100vw - 20px); max-height: 60dvh; font-size: 15px; line-height: 1.45; padding: 12px 14px; border-radius: 12px; }
   #card .chead { font-size: 16px; margin-bottom: 6px; }
   #card .kv { gap: 4px 12px; }
+  #card .machine-details .kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  #card .machine-details dt { margin-top: 5px; font-size: 12px; }
   #card .hist { font-size: 13.5px; }
 }@media (hover: none) {
   [data-card] { cursor: pointer; }
@@ -983,6 +976,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <div id="backdrop"></div>
 <nav class="mobbar" id="mobbar" aria-label="sections">
   <button type="button" class="mobpill alert" id="alertsbtn" data-open-popup="alerts" hidden>Alerts <span class="pilln" id="alertsbtn-n"></span></button>
+  <button type="button" class="mobpill" id="machinesbtn" data-open-popup="machines">Machines</button>
   <button type="button" class="mobpill" id="prsbtn" data-open-popup="prs">PRs <span class="pilln" id="prsbtn-n"></span></button>
   <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
   <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
@@ -1007,7 +1001,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -1056,7 +1050,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 "use strict";
 const HIST = 180;
 const ui = { topic: null, openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set(), machineFocus: null };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -1160,6 +1154,7 @@ function applySettings(cfg) {
   const placed = new Set([...(lists.top || []), ...(lists.left || []), ...(lists.right || [])]);
   layoutHas = placed;  // the cards follow in render (`layoutUpdate`)
   document.getElementById("queuebtn").hidden = !placed.has("queue");
+  document.getElementById("machinesbtn").hidden = !placed.has("machines");
   document.getElementById("prsbtn").hidden = !placed.has("prs");
   document.getElementById("tasksbtn").hidden = !placed.has("tasks");
   document.getElementById("msgsbtn").hidden = !placed.has("messages");
@@ -1178,7 +1173,7 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], machines: [390, 200], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
+const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";
@@ -1614,6 +1609,7 @@ function leaveCard() {
 function hideCard() { card.box.classList.remove("on"); card.anchor = card.key = null; card.pinned = false; }
 function showCard(e) {
   const fresh = card.key !== e.dataset.card;
+  if (fresh) card.box.scrollLeft = card.box.scrollTop = 0;
   card.anchor = e; card.key = e.dataset.card; card.pinned = false;
   fillCard(e._card(), fresh);
 }
@@ -1637,7 +1633,9 @@ function followCard() {
   const n = [...document.querySelectorAll("[data-card]")].find(x => x.dataset.card === card.key);
   if (n) { card.anchor = n; fillCard(n._card(), false); } else if (!card.over) hideCard();
 }
-window.addEventListener("scroll", () => { if (!card.over) hideCard(); }, true);
+window.addEventListener("scroll", ev => {
+  if (!card.over && ev.target !== card.box) hideCard();
+}, true);
 // A click on an entry (`onclick: ev => pinCard(ev)` next to its `card`) opens its card and keeps it
 // until a click elsewhere or on the entry again; on touch the tap of `el`'s `card` does it.
 function pinCard(ev) {
@@ -1711,24 +1709,14 @@ function spark(id, values, max, color) {
   svg.replaceChildren(line);
 }
 
-// The host's memory as the header bar splits it: the queue's shards, services, local servers
-// (as the guards report them), the rest in use, reclaimable slab (`snapshot.collect`'s
-// `queue.mem`, the services those of this machine's worker; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
-// machine card shows the same parts (`machineMemory`).
-function memParts(s) {
-  const h = s.host, slab = h.mem_slab_gib, q = s.queue.mem;
-  return q ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
-           : [["rest", h.mem_used_gib], ["slab", slab]];
-}
-// Queue-card workers and a detailed machine card share this distribution. Undefined measurements
-// stay unknown; a remainder is derived only when every measured allocation is present.
+// Queue shards are part of the remainder. Keep their separate measurement for detail.
 function machineMemoryParts(w) {
-  const q = w.mem || { shards: w.queue_priv_gib,
-                       services: w.services_mem_gib == null ? null : Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0),
-                       local: w.local_mem_gib,
-                       rest: w.mem_used_gib == null || [w.queue_priv_gib, w.services_mem_gib, w.local_mem_gib].some(v => v == null) ? null
-                        : Math.max(0, w.mem_used_gib - w.queue_priv_gib - Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0) - w.local_mem_gib) };
-  return [...memParts({ host: w, queue: { mem: q } }), ["free", w.mem_headroom_gib]];
+  const services = w.mem ? w.mem.services : w.services_mem_gib == null ? null
+    : Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0);
+  const servers = w.mem ? w.mem.local : w.local_mem_gib;
+  const rest = [w.mem_used_gib, services, servers].some(v => v == null) ? null
+    : Math.max(0, w.mem_used_gib - services - servers);
+  return [["services", services], ["local", servers], ["rest", rest], ["free", w.mem_headroom_gib]];
 }
 
 function renderHeader(s) {
@@ -1756,7 +1744,7 @@ function renderFilters(s) {
   document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
   setText("filterbadge", ui.topic || "");
 }
-let activePopup = null;  // "filter" | "appearance" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
+let activePopup = null;  // "filter" | "appearance" | "queue" | "machines" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
@@ -1845,35 +1833,52 @@ function jobWorkerBadge(j) {
 // the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
 // Backpressure is its glyph from the blocked-reason table, with the words as tooltip and label
 // (a reason outside the table: its name). A host whose heartbeats stopped: its name, offline.
-// A click or tap reveals the shared Machines card and focuses that worker's section.
 function workerChip(w) {
-  const open = ev => { ev.stopPropagation(); machineShow(w); };
-  const key = "machine:" + w.queue + ":" + w.name, interactive = narrowLayout() || layoutHas.has("machines");
-  if (w.online === false) {
-    return el(interactive ? "button" : "span", { type: interactive ? "button" : null,
-      class: "wchip off" + (interactive ? "" : " excluded"), "data-machine": key,
-      onclick: interactive ? open : null, "aria-disabled": interactive ? null : true },
-      nameToken("@" + w.name, { class: "wn" }), el("span", { class: "muted", text: "offline" }));
-  }
-  const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
-  const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
-  const bp = w.backpressure_words || w.backpressure;
-  const tip = `worker ${w.name} (${w.containment || "remote"})`
-    + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
-    + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
-  const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
-  return el(interactive ? "button" : "span", {
-    type: interactive ? "button" : null, class: interactive ? "wchip" : "wchip excluded", title: tip,
-    "data-machine": key, onclick: interactive ? open : null, "aria-disabled": interactive ? null : true },
-    nameToken("@" + w.name, { class: "wn" }),
-    excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
-    load + mem ? valueToken(load + mem) : null,
-    w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
-      : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
+  const key = "machine:" + w.queue + ":" + w.name;
+  return el("button", { type: "button", class: "wchip", card: [key, () => machineCard(w)],
+    onclick: pinCard, onfocus: ev => {
+      if (ev.target.matches(":focus-visible")) {
+        clearTimeout(card.timer);
+        showCard(ev.target);
+      }
+    },
+    onblur: ev => { if (card.anchor === ev.target && !card.pinned) leaveCard(); },
+    onkeydown: ev => {
+      if (card.anchor !== ev.target) return;
+      const box = card.box, delta = { ArrowUp: -36, ArrowDown: 36, PageUp: -box.clientHeight, PageDown: box.clientHeight };
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        ev.preventDefault();
+        box.scrollLeft += ev.key === "ArrowLeft" ? -36 : 36;
+      } else if (Object.hasOwn(delta, ev.key)) {
+        ev.preventDefault();
+        box.scrollTop += delta[ev.key];
+      }
+    }
+  }, nameToken("@" + w.name, { class: "wn" }));
 }
 
-// Each worker's section in the one Machines card. The compact measurements and these detail rows
-// are one rendering of the shared worker record, not a second machine model or a separate popup.
+function machineCPU(w) {
+  return w.cpu_busy_pct ?? (w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null);
+}
+
+function machineExclusive(w) {
+  return w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
+}
+
+function machineRow(w) {
+  const on = w.online !== false, cpu = machineCPU(w);
+  const exclusive = machineExclusive(w), pressure = w.backpressure_words || w.backpressure;
+  const mark = (text, label, color) => el("span", { class: color, title: label, "aria-label": label, role: "img", text });
+  return el("div", { class: "wentry" }, workerChip(w),
+    el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }),
+    on && cpu != null ? valueToken(cpu.toFixed(0) + "% CPU") : null,
+    on && w.mem_used_gib != null ? valueToken(gib(w.mem_used_gib) + " used") : null,
+    on && (w.running != null || pressure || exclusive) ? el("span", { class: "num" },
+      w.running != null ? w.running + " running" : null,
+      pressure ? [" ", mark(w.backpressure_glyph || "[" + pressure + "]", "backpressure: " + pressure, "yellow")] : null,
+      exclusive ? [" ", mark(w.exclusive ? "◆" : "◇", exclusive, "red")] : null) : null);
+}
+
 function machineCard(w) {
   const on = w.online !== false, t = snap.t, plural = (n, x) => `${n} ${x}${n === 1 ? "" : "s"}`;
   const seen = w.seen_t != null ? `${age(t - w.seen_t)} ago` : null;
@@ -1881,10 +1886,17 @@ function machineCard(w) {
   const lacks = Object.entries(w.capabilities_absent || {}).map(([k, why]) => `${k} (${why})`).join("; ");
   const head = el("div", { class: "chead" }, nameToken("@" + w.name), " ",
     el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }));
+  const pressure = w.backpressure_words
+    ? [w.backpressure_glyph, w.backpressure_words, "(" + w.backpressure + ")"].filter(Boolean).join(" ")
+    : w.backpressure;
+  const co = w.checkouts, shards = w.mem ? w.mem.shards : w.queue_priv_gib;
   const rows = kv([
     ["Machine", nameToken("worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : ""))],
     [on ? "Heartbeat" : "Last heartbeat", seen ? valueToken(seen) : null],
     ["Containment", w.containment],
+    ["Code", w.commit ? nameToken(w.commit) : null],
+    ["Checkouts", on && co ? valueToken(co.ready + " ready / " + co.checkouts + " total / " + co.limit + " limit") : null],
+    ["Queue shards", on && shards != null ? valueToken(gib(shards)) : null],
     ["Capabilities", caps ? nameToken(caps) : null],
     ["Lacks", lacks || null],
     ["CPU budget", on && w.cpu_budget != null ? valueToken(cores(w.cpu_budget)) : null],
@@ -1892,8 +1904,8 @@ function machineCard(w) {
     ["Queue CPU now", on && w.cpu_meas != null ? valueToken(`${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "")) : null],
     ["CPU throttled", on && w.throttled_cores > 0 ? valueToken(cores(w.throttled_cores)) : null],
     ["Memory available", on && w.mem_avail_gib != null ? valueToken(gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "")) : null],
-    ["Backpressure", on ? (w.backpressure ? w.backpressure_words || w.backpressure : "none") : null],
-    ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
+    ["Backpressure", on ? pressure || "none" : null],
+    ["Exclusive", on ? machineExclusive(w) || "no" : null],
     ["Running", on && w.running != null ? valueToken(plural(w.running, "shard")) : null],
   ]);
   const jobs = on && (w.jobs || []).length ? el("div", { class: "hist" }, w.jobs.map(j => {
@@ -1901,15 +1913,10 @@ function machineCard(w) {
       j.mem_gib != null ? gib(j.mem_gib) : null].filter(x => x != null && x !== "").join(" · ");
     return el("div", {}, nameToken(j.id), j.label, j.label != null && j.label !== "" && specs ? " · " : null, valueToken(specs));
   })) : null;
-  return [head, workerChipMeasures(w), rows, jobs];
+  return el("div", { class: "machine-details" }, head, workerChipMeasures(w), rows, jobs);
 }
 
-const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers", rest: "Rest",
-                    slab: "Slab (reclaimable)", free: "Free" };
-// A machine's memory by part: the parts its worker's heartbeat reports, including shards, services and free space.
-
-// A machine's memory by part: shards, services, local servers, rest, slab and free headroom when provided.
-// Samples already in `machine_series` power its CPU and free-memory histories.
+const MEM_WORDS = { services: "Services", local: "Servers", rest: "Rest", free: "Free" };
 
 // A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
 // a run of samples is one line, a single sample a dot.
@@ -1962,7 +1969,7 @@ function workerChipMeasures(w) {
     return el("span", { class: "wmetrics" },
       el("span", { class: "wstale" }, w.seen_t == null ? "offline: no current measurements"
         : ["offline: last heartbeat ", valueToken(age(snap.t - w.seen_t) + " ago"), "; no current measurements"]));
-  const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
+  const pct = machineCPU(w);
   const cpu = pct == null ? null : el("span", { class: "num", title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
   const parts = machineMemoryParts(w).filter(p => p[1] != null), distribution = [];
   for (const [k, value] of parts) {
@@ -1981,33 +1988,19 @@ function machineRows(s) {
   const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.machine_name);
   const head = { ...(local || { name: s.host.machine_name, queue: s.queue.name, online: true }),
                  ...s.host, mem: s.queue.mem, local: true };
-  const rows = [{ worker: head, chip: workerChip(local || head) }, ...workers.filter(w => w !== local).map(w => ({ worker: w, chip: workerChip(w) }))];
-  return rows;
+  return [head, ...workers.filter(w => w !== local)];
 }
 
-// One placeable card for all workers, rather than a popup for each one. Its chip action reveals
-// it at the chosen worker. Unlike a queue chip, it is not a separate machine card in the arrangement.
 function renderMachines(s) {
-  const rows = machineRows(s).map(({ worker }) => el("div", {
-    class: "wentry" + (ui.machineFocus === "machine:" + worker.queue + ":" + worker.name ? " selected" : ""),
-    id: "machine:" + worker.queue + ":" + worker.name, tabindex: -1,
-  }, machineCard(worker)));
-  setText("machinecount", rows.length ? String(rows.length) : "");
-  replace("machinebody", rows.length ? rows : el("div", { class: "empty", text: "no reported machines" }));
-}
-function machineShow(w) {
-  if (!narrowLayout() && !layoutHas.has("machines")) return;
-  const id = "machine:" + w.queue + ":" + w.name;
-  hideCard();
-  ui.machineFocus = id;
-  if (narrowLayout()) setPopup("machines");
-  else {
-    setPopup(null);
-    if (!layoutFind(layoutRec(), "machines")) layoutChange(r => layoutShow(r, "machines"));
-    else layoutUpdate();
+  const focused = document.activeElement?.dataset?.card;
+  const rows = machineRows(s).map(machineRow);
+  setText("machinecount", String(rows.length));
+  replace("machinebody", rows);
+  if (focused?.startsWith("machine:")) {
+    const open = card.key === focused;
+    rows.find(row => row.firstChild.dataset.card === focused)?.firstChild.focus({ preventScroll: true });
+    if (!open && card.key === focused) hideCard();
   }
-  const row = document.getElementById(id);
-  if (row) { row.scrollIntoView({ block: "nearest" }); row.focus({ preventScroll: true }); }
 }
 
 function renderJobs(s) {
@@ -2034,9 +2027,6 @@ function renderJobs(s) {
   } else {
     setText("qextra", "");
   }
-  const workers = machineRows(s), qworkers = document.getElementById("qworkers");
-  qworkers.hidden = !workers.length;
-  replace("qworkers", workers.map(({ chip }) => el("div", { class: "wentry" }, chip)));
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {
@@ -2906,7 +2896,8 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (jobMenu.id !== null) closeJobMenu();
+    if (card.key?.startsWith("machine:")) hideCard();
+    else if (jobMenu.id !== null) closeJobMenu();
     else if (fileView.open && document.getElementById("sec-file").contains(document.activeElement)) setFileOpen(false);
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
@@ -4678,7 +4669,7 @@ function render() {
   renderHeader(s);
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
-  section("machines", [s.queue, s.host, s.machine_series, ui.machineFocus], () => renderMachines(s));
+  section("machines", [s.queue, s.host, s.machine_series], () => renderMachines(s));
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
