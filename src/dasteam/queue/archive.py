@@ -54,6 +54,7 @@ import os
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -213,6 +214,19 @@ def pack_refusal(roots: dict[str, str], outputs: Iterable[str], built_from: str 
     return text
 
 
+class _OutputTarFile(tarfile.TarFile):
+    """Build outputs whose hard-linked files become independent copies; symbolic links stay links."""
+
+    def gettarinfo(self, name: str | None = None, arcname: str | None = None,
+                   fileobj: Any = None) -> tarfile.TarInfo | None:
+        info = super().gettarinfo(name, arcname, fileobj)
+        if info is not None and info.islnk():
+            info.type = tarfile.REGTYPE
+            info.linkname = ""
+            info.size = os.stat(name).st_size if fileobj is None else os.fstat(fileobj.fileno()).st_size
+        return info
+
+
 def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], outputs: Iterable[str],
          ident: str | None, built_from: str | None) -> tuple[bool, str]:
     """Pack the outputs `outputs` (`rooted` names in the trees `roots`) as archive `key`, when the
@@ -238,7 +252,7 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
             z = subprocess.Popen([ZSTD, "-3", "-T0", "-q", "-c"], stdin=subprocess.PIPE, stdout=out)
             assert z.stdin is not None
             try:
-                with tarfile.open(fileobj=z.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                with _OutputTarFile.open(fileobj=z.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
                     for name in sorted(set(outputs)):
                         tree, rel = _unroot(name, roots) or (Path("/nonexistent"), name)
                         if os.path.lexists(tree / rel):
@@ -385,6 +399,8 @@ def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable
                     m.linkname = to[1]
                 partial = target if m.isfile() else None
                 tf.extract(m, tree, filter="tar")
+                if m.isfile() or m.islnk():
+                    target.chmod(target.stat().st_mode | stat.S_IWUSR)
                 partial = None
                 n += 1
     except tarfile.TarError as e:

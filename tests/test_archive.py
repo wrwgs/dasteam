@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -267,6 +268,36 @@ class TestPackUnpack(ArchiveCase):
         self.assertTrue(self.fetch({"self": str(tgt)}, self.ident(tgt))[0])
         self.assertEqual(cache.read_bytes(), b"cached")
         self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
+
+    def test_cached_hardlinks_become_writable_independent_outputs(self) -> None:
+        cache = self.tmp / "cache-object"
+        cache.write_bytes(b"cache-copy")
+        cache.chmod(0o444)
+        outputs = ["pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/New.olean"]
+        for rel in outputs:
+            (self.home / rel).unlink()
+            os.link(cache, self.home / rel)
+        os.symlink("A.olean", self.home / "pkg/.lake/build/lib/Alias.olean")
+
+        self.assertTrue(self.pack()[0])
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        for rel in outputs:
+            fetched = tgt / rel
+            source = self.home / rel
+            source_alias = self.home / "pkg/.lake/build/lib/Alias.olean"
+            self.assertEqual(fetched.read_bytes(), b"cache-copy")
+            self.assertNotEqual(fetched.stat().st_ino, source.stat().st_ino)
+            self.assertTrue(stat.S_IMODE(fetched.stat().st_mode) & stat.S_IWUSR)
+            self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o444)
+            self.assertTrue(source_alias.is_symlink())
+            fetched_alias = tgt / "pkg/.lake/build/lib/Alias.olean"
+            self.assertTrue(fetched_alias.is_symlink())
+            self.assertEqual(os.readlink(fetched_alias), "A.olean")
+            fetched.write_bytes(b"downstream build wrote this output")
+        self.assertNotEqual((tgt / outputs[0]).stat().st_ino, (tgt / outputs[1]).stat().st_ino)
+        self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o444)
 
     def test_a_pack_does_not_wait_for_the_disk(self) -> None:
         # The archive is reproducible and a torn one is refused at the fetch: no fsync.
