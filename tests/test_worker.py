@@ -148,6 +148,8 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         prio: str = "medium",
         ready_at: float = 100.0,
     ) -> dict:
+        if writes is None and kind == "build":
+            writes = ["/ws"]
         spec = {
             "id": sid,
             "kind": kind,

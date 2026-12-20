@@ -37,6 +37,8 @@ COMMIT = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS}
 
 def _spec(sid: str, *, kind: str = "task", cores: int = 1, expected_s: float = 30.0,
           writes: list[str] | None = None, after: list[str] | None = None, cwd: str = WS) -> dict[str, Any]:
+    if writes is None:
+        writes = [WS] if kind == "build" else []
     return {"id": sid, "kind": kind, "cmd": ["echo", sid], "cwd": cwd, "cores": cores, "expected_s": expected_s,
             "mem_gib": 0.5, "writes": writes or [], "pools": {}, "after": after or [], "requires": [],
             "key_exact": f"cmd:{sid.rstrip('0123456789')}", "key_family": f"fam:{sid.rstrip('0123456789')}"}

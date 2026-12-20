@@ -230,6 +230,13 @@ class TestNoBuildAncestryRule(_CliCase):
         rc, _, err = self.submit_manifest(build)
         self.assertEqual(rc, 0, err)
 
+    def test_empty_build_outputs_are_refused_at_submit(self) -> None:
+        bad = self.build()
+        bad["outputs"] = []
+        rc, _, err = self.submit_manifest(bad)
+        self.assertEqual(rc, 64)
+        self.assertIn("shard produce: kind='build' forbids empty outputs=[] (use kind='task')", err)
+
     def test_unrelated_build_does_not_exempt_a_shard(self) -> None:
         rc, _, err = self.submit_manifest(self.build(), self.check([]))
         self.assertEqual(rc, 64)
