@@ -165,6 +165,7 @@ header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; 
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .live.on .dot { background: var(--green); } .live.off .dot { background: var(--red); }
 .metric { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
+.hostload { min-width: 0; gap: 3px; }
 .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 .metric .value { font-family: var(--mono); font-size: 13px; }
 .bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: var(--free); min-width: 160px; }
@@ -257,6 +258,11 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wchip .wbp { color: var(--yellow); }
 .wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
 .wchip.off { opacity: .7; } .wchip.off .wn { color: var(--faint); }
+.wentry { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%; }
+.wmetrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; max-width: 100%;
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.wmem, .wstale { overflow-wrap: anywhere; }
+.wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -549,7 +555,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
-  /* Header: brand + Filter/Mail buttons, then CPU + Queue popup button, then Memory + Swap. */
+  /* Header: brand + Filter/Mail buttons, compact host load, Queue popup button. The full host memory
+     distribution and disk stay beside each machine's Queue chip, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
   header h1 { order: 1; font-size: 19px; }
@@ -565,7 +572,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
-  .metric-cpu { order: 4; flex: 1 1 52%; }
+  .hostload { order: 4; }
   .queuebtn { order: 5; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
     flex: 0 1 auto; min-width: 120px; min-height: 48px; padding: 6px 12px; text-align: left;
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
@@ -600,9 +607,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .queuebtn.on, .queuebtn:active { border-color: var(--accent); }
   .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
   .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
-  .metric-mem { order: 6; flex: 1 1 100%; }
-  .metric-disk { order: 7; }
-  .metric-swap { order: 8; flex: 1 1 100%; flex-direction: row; align-items: baseline; gap: 8px; }
+  .hostload .value { white-space: nowrap; }
   .metric .label { font-size: 11.5px; }
   .metric .value { font-size: 15px; }
   .bar { min-width: 0; width: 100%; height: 9px; border-radius: 5px; }
@@ -928,12 +933,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <header>
   <h1>dasteam</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
-  <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
+  <div class="metric hostload" title="dashboard host CPU load and memory headroom"><span class="label">Dashboard</span><span class="value" id="hostloadvalue">–</span></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
   <button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>
-  <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
-  <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
-  <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter by team">Filter <span class="fbadge" id="filterbadge"></span></button>
   </div>
@@ -1620,26 +1622,24 @@ function spark(id, values, max, color) {
 // `queue.mem`, the services those of this machine's worker; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
 // machine card shows the same parts (`machineMemory`).
 function memParts(s) {
-  const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
+  const h = s.host, slab = h.mem_slab_gib, q = s.queue.mem;
   return q ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
            : [["rest", h.mem_used_gib], ["slab", slab]];
+}
+// Queue-card workers and a detailed machine card share this distribution. Undefined measurements
+// stay unknown; a remainder is derived only when every measured allocation is present.
+function machineMemoryParts(w) {
+  const q = w.mem || { shards: w.queue_priv_gib,
+                       services: w.services_mem_gib == null ? null : Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0),
+                       local: w.local_mem_gib,
+                       rest: w.mem_used_gib == null || [w.queue_priv_gib, w.services_mem_gib, w.local_mem_gib].some(v => v == null) ? null
+                        : Math.max(0, w.mem_used_gib - w.queue_priv_gib - Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0) - w.local_mem_gib) };
+  return [...memParts({ host: w, queue: { mem: q } }), ["free", w.mem_headroom_gib]];
 }
 
 function renderHeader(s) {
   const h = s.host;
-  setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
-  const used = h.mem_used_gib, total = h.mem_total_gib, parts = memParts(s);
-  setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
-  replace("membar", parts.filter(p => p[1] > 0).map(([k, v]) =>
-    el("span", { style: `width:${(100 * v / total).toFixed(2)}%;background:var(--${k})`, title: `${k} ${gib(v)}` })));
-  replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
-    el("span", {}, el("i", { style: `background:var(--${k})` }), `${k} ${gib(v)}`)),
-    el("span", {}, el("i", { style: "background:var(--free)" }), `free ${gib(h.mem_headroom_gib)}`));
-  setText("disk", h.disk_summary || "–");
-  replace("swap", `${h.swap_out_mib_s.toFixed(1)} MiB/s `,
-    h.pressure_level !== "normal" ? el("span", { class: "pressure " + h.pressure_level, text: h.pressure_level }) : null);
-  spark("cpuspark", hist.cpu, 100, cssColor("--accent"));
-  spark("swapspark", hist.swap, 16, cssColor("--red"));
+  setText("hostloadvalue", `${h.cpu_busy_pct.toFixed(0)}% CPU · ${gib(h.mem_headroom_gib)} free`);
 }
 
 function renderFilters(s) {
@@ -1764,10 +1764,11 @@ function workerChip(w) {
   const tip = `worker ${w.name} (${w.containment || "remote"})`
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
+  const load = w.cpu_budget == null ? "" : `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${w.cpu_budget.toFixed(1)}c`;
   return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
     el("span", { class: "wn", text: "@" + w.name }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
-    `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
+    load + mem,
     w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
       : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
 }
@@ -1813,9 +1814,7 @@ const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, serv
 // A machine's memory by part: the parts its worker's heartbeat reports (its shards, its machine's
 // services, free).
 function machineMemory(w) {
-  const services = w.services_mem_gib ? Object.values(w.services_mem_gib).reduce((a, g) => a + g, 0) : null;
-  const parts = [["shards", w.queue_priv_gib], ["services", services], ["free", w.mem_headroom_gib]]
-    .filter(p => p[1] != null);
+  const parts = machineMemoryParts(w).filter(p => p[1] != null);
   if (!parts.length) return null;
   return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
     kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])));
@@ -1843,11 +1842,12 @@ function machineLoad(w) {
 
 // A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
 // a run of samples is one line, a single sample a dot.
-function sparkNode(values, slots, top, color) {
-  const ns = "http://www.w3.org/2000/svg", w = 160, h = 22, svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "mspark"); svg.setAttribute("width", w); svg.setAttribute("height", h);
-  svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.setAttribute("preserveAspectRatio", "none");
-  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * w, y = v => h - 1 - (v / Math.max(top, 1e-9)) * (h - 2);
+function sparkNode(values, slots, top, color, width = 160, height = 22) {
+  const ns = "http://www.w3.org/2000/svg", w = width, h = height, svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", width === 160 && height === 22 ? "mspark" : "wspark");
+  svg.setAttribute("width", width); svg.setAttribute("height", height);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.setAttribute("preserveAspectRatio", "none");
+  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * width, y = v => height - 1 - (v / Math.max(top, 1e-9)) * (height - 2);
   let run = [];
   const flush = () => {
     if (!run.length) return;
@@ -1861,6 +1861,48 @@ function sparkNode(values, slots, top, color) {
   values.forEach((v, i) => { if (v == null) flush(); else run.push([x(i), y(v)]); });
   flush();
   return svg;
+}
+
+// One point in a worker's history, using only samples already in the snapshot. The compact line
+// hides missing history as well as every live value of an offline worker.
+function machineHistory(w, kind, color) {
+  if (w.online === false) return null;
+  const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
+  const values = sr && sr[kind] ? sr[kind].filter(v => v != null) : [];
+  if (!values.length) return null;
+  const label = kind === "cpu" ? "CPU load" : "memory available";
+  return el("span", { title: `${w.name}: ${label}, snapshot history at 30-second steps` },
+            sparkNode(values, ms.slots, Math.max(0, ...values), color, 84, 16));
+}
+const SWAP_WINDOW_S = 60, SWAP_BUCKETS = SWAP_WINDOW_S / 30;
+function workerSwapAverage(w) {
+  if (w.online === false) return null;
+  const sr = snap.machine_series && (snap.machine_series.machines[w.queue] || {})[w.name];
+  const values = sr && sr.swap ? sr.swap.slice(-SWAP_BUCKETS).filter(v => v != null) : [];
+  if (!values.length) return null;  // no interval estimate yet: do not invent one from a single current tick
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  return el("span", { title: `swap-out: mean snapshot rate over up to ${SWAP_WINDOW_S} seconds of 30-second buckets`, text: `Swap ${(mean * 60 / 1024).toFixed(2)} GiB/min avg` });
+}
+function workerChipMeasures(w) {
+  if (w.online === false)
+    return el("span", { class: "wmetrics" }, el("span", { class: "wstale", text: w.seen_t == null ? "offline: no current measurements" : `offline: last heartbeat ${age(snap.t - w.seen_t)} ago; no current measurements` }));
+  const pct = w.cpu_busy_pct != null ? w.cpu_busy_pct : w.busy_cores != null && w.cores_effective ? 100 * w.busy_cores / w.cores_effective : null;
+  const cpu = pct == null ? null : el("span", { title: "machine CPU load", text: `${pct.toFixed(0)}% CPU${w.cores_effective != null ? ` of ${w.cores_effective}c` : ""}` });
+  const parts = machineMemoryParts(w).filter(p => p[1] != null);
+  const memory = parts.length ? el("span", { class: "wmem", title: "current memory distribution", text: parts.map(([k, v]) => `${MEM_WORDS[k]} ${gib(v)}`).join(" · ") }) : null;
+  const disk = w.disk_summary == null ? null : el("span", { title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
+  const swap = workerSwapAverage(w);
+  return el("span", { class: "wmetrics" }, cpu, machineHistory(w, "cpu", "--accent"), memory,
+             machineHistory(w, "mem", "--cyan"), disk, swap);
+}
+// The dashboard worker already has its metrics locally; reuse its worker entry when present instead
+// of publishing or drawing it twice. The machine's queue-local identity, not a hostname, decides it.
+function machineWorkerRows(s) {
+  const workers = s.queue.workers || [], local = workers.find(w => w.machine === s.host.queue_local_name);
+  const head = { ...(local || { name: s.host.queue_local_name, queue: s.queue.name, online: true }),
+                 ...s.host, mem: s.queue.mem, local: true };
+  const rows = [{ worker: head, chip: workerChip(local || head) }, ...workers.filter(w => w !== local).map(w => ({ worker: w, chip: workerChip(w) }))];
+  return rows.map(({ worker, chip }) => el("div", { class: "wentry" }, chip, workerChipMeasures(worker)));
 }
 
 function renderJobs(s) {
@@ -1887,14 +1929,9 @@ function renderJobs(s) {
   } else {
     setText("qextra", "");
   }
-  const workers = s.queue.workers || [];
-  const qworkers = document.getElementById("qworkers");
+  const workers = machineWorkerRows(s), qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
-  if (workers.length) {
-    replace("qworkers", ...workers.map(workerChip));
-  } else {
-    replace("qworkers");
-  }
+  replace("qworkers", workers);
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {

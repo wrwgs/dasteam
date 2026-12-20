@@ -29,7 +29,7 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
+from ..platform.metrics import DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, host_name, now_ts
@@ -996,6 +996,7 @@ class QueueWorker:
         self.services.ensure(table, shard_pgids, now)
 
         state: dict[str, Any] = {
+            **machine_metric_fields(metrics, DiskSpace.sample(self.config.home)),
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
             "host": host_name(),

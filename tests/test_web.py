@@ -616,7 +616,7 @@ assert.equal(cssColor("--term"), "#ccd4df");
         status, page = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"<title>dasteam</title>", page)
-        self.assertLess(page.index(b'id="disk"'), page.index(b'id="swap"'))
+        self.assertLess(page.index(b'id="hostloadvalue"'), page.index(b'id="queuebtn"'))
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")
         self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))

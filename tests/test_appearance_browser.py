@@ -36,6 +36,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_arrangement_and_team_survive_reload_team_change_and_tabs(self) -> None:
         subprocess.run(["node", "-e", STATE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_queue_worker_metrics(self) -> None:
+        subprocess.run(["node", "-e", WORKER_METRICS_BROWSER, str(PAGE)], check=True, env=os.environ)
+
 BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -590,6 +593,100 @@ const server = http.createServer((req, res) => {
     check(await row.count() === 0 && await page.locator(".tcard").count() === 0,
           "the asleep row and exited card both disappear from the page");
     console.log(`Asleep member removal Chromium checks: ${checks}/9`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+WORKER_METRICS_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8");
+const wave = (base, amplitude) => Array.from({ length: 120 }, (_, i) => base + amplitude * Math.sin(i / 11));
+const swap = [...Array(118).fill(null), 1024, 2048];
+const snapshot = {
+  t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "metrics-token", page: "metrics-test",
+  ui: { layout: { top: ["queue", "jobs", "team", "messages", "tasks", "prs", "alerts"] } },
+  host: { queue_local_name: "dashboard", cpu_busy_pct: 25.0, cores_effective: 4, runq: 0, mem_used_gib: 40.0,
+          mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
+          disk_summary: "100g/500g free", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
+           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0 },
+                     { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
+                       busy_cores: 2, cores_effective: 8, mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0,
+                       queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free" }],
+           model: {} },
+  machine_series: { slots: 120, step_s: 30, end_t: 2000, since: 100,
+    machines: { default: { dashboard: { cpu: wave(0.35, 0.2), mem: wave(25, 7), swap },
+                           "worker-b": { cpu: wave(0.5, 0.25), mem: wave(20, 8), swap } } } },
+  roster: [], jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [], mail: null, questions: [],
+};
+const server = http.createServer((req, res) => {
+  if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (req.url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(s => accept(s), snapshot);
+    check(await page.locator(".wentry").count() === 2, "two distinct machines share only their publication");
+    check(((await page.locator("#qworkers").textContent()).match(/@dashboard/g) || []).length === 1,
+          "the dashboard worker is not duplicated");
+    check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
+          && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
+    const desktop = await page.locator("#qworkers").textContent();
+    for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G",
+                        "Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G",
+                        "Disk 100g/500g free", "Disk 50g/100g free", "90.00 GiB/min avg"])
+      check(desktop.includes(part), `queue contains ${part}`);
+    check(await page.locator("#qworkers svg.wspark").count() === 4, "two machines each get separate CPU and free-memory history curves");
+    check((await page.locator("#qworkers svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
+          "history curves reference the active palette variable, not a raw hex variable name");
+    const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR;
+    if (dir) fs.mkdirSync(dir, { recursive: true });
+    const capture = async name => {
+      const png = await page.screenshot({ fullPage: true });
+      if (dir) fs.writeFileSync(path.join(dir, name), png);
+      if (process.env.DASTEAM_TEST_SCREENSHOT_BASE64) console.log(`SCREENSHOT ${name} ${png.toString("base64")}`);
+    };
+    await capture("worker-metrics-1440.png");
+
+    await page.evaluate(s => accept(s), {
+      ...snapshot, queue: { ...snapshot.queue, workers: [...snapshot.queue.workers,
+        { name: "stale", queue: "default", online: false, seen_t: 1900 }] },
+      machine_series: { ...snapshot.machine_series, machines: { ...snapshot.machine_series.machines,
+        default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
+    });
+    const stale = page.locator(".wentry").last();
+    check((await stale.textContent()).includes("last heartbeat 2m ago; no current measurements")
+          && await stale.locator("svg").count() === 0, "stale worker shows age, not stale numbers or history");
+    check(!(await stale.textContent()).includes("99999") && !(await stale.textContent()).includes("99G"),
+          "offline rates are withheld even when the old series has samples");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.click("#queuebtn");
+    await page.locator("#sec-queue").waitFor({ state: "visible" });
+    check(await page.locator(".wentry").count() === 3 && await page.locator("#qworkers svg.wspark").count() === 4,
+          "the phone Queue sheet preserves both complete machine rows and stale distinction");
+    const bounds = await page.locator(".wentry").evaluateAll(rows => rows.map(row => ({ scroll: row.scrollWidth, client: row.clientWidth })));
+    check(bounds.every(b => b.scroll <= b.client + 1), "metric parts wrap within the phone card without horizontal overflow");
+    const box = await page.locator("#sec-queue").boundingBox();
+    check(box.x >= 0 && box.x + box.width <= 390, "the full Queue sheet fits the phone viewport");
+    await capture("worker-metrics-390.png");
+    console.log(`Worker metrics Chromium checks: ${checks}/24`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

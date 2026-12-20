@@ -130,8 +130,8 @@ class TestMachineDetails(unittest.TestCase):
 class TestMachineSeries(unittest.TestCase):
     STEP = MachineSeries.STEP_S
 
-    def m(self, name: str, cpu: float | None, mem: float | None, online: bool = True) -> dict:
-        return {"name": name, "queue": "q", "online": online, "cpu_meas": cpu, "mem_avail_gib": mem}
+    def m(self, name: str, cpu: float | None, mem: float | None, online: bool = True, swap: float | None = None) -> dict:
+        return {"name": name, "queue": "q", "online": online, "cpu_meas": cpu, "mem_avail_gib": mem, "swap_out_mib_s": swap}
 
     def test_one_point_per_step_the_mean_of_its_samples(self) -> None:
         t0 = 1000 * self.STEP
@@ -141,13 +141,15 @@ class TestMachineSeries(unittest.TestCase):
         same = s.add(t0 + 2, [self.m("a", 3.0, None)])
         self.assertIs(same, out)  # unchanged within a step: the page receives nothing new
         out = s.add(t0 + self.STEP, [self.m("a", 5.0, 30.0), self.m("off", 9.0, 9.0, online=False)])
-        self.assertEqual(out["machines"], {"q": {"a": {"cpu": [2.0], "mem": [10.0]}}})
+        self.assertEqual(out["machines"], {"q": {"a": {"cpu": [2.0], "mem": [10.0], "swap": [None]}}})
+        out = s.add(t0 + 2 * self.STEP, [self.m("a", None, None, swap=50.0), self.m("a", None, None, swap=150.0)])
+        out = s.add(t0 + self.STEP, [self.m("a", 5.0, 30.0), self.m("off", 9.0, 9.0, online=False)])
         self.assertEqual((out["end_t"], out["since"]), (t0 + self.STEP, t0))
         # A step without samples of a machine is a gap; a value it never had is None.
         out = s.add(t0 + 3 * self.STEP, [self.m("a", None, 20.0)])
-        self.assertEqual(out["machines"]["q"]["a"], {"cpu": [2.0, 5.0, None], "mem": [10.0, 30.0, None]})
+        self.assertEqual(out["machines"]["q"]["a"], {"cpu": [2.0, 5.0, None], "mem": [10.0, 30.0, None], "swap": [None, None, 100.0]})
         out = s.add(t0 + 4 * self.STEP, [])
-        self.assertEqual(out["machines"]["q"]["a"], {"cpu": [2.0, 5.0, None, None], "mem": [10.0, 30.0, None, 20.0]})
+        self.assertEqual(out["machines"]["q"]["a"], {"cpu": [2.0, 5.0, None, None], "mem": [10.0, 30.0, None, 20.0], "swap": [None, None, 100.0, None]})
 
     def test_bounded_ordered_and_dropped_after_an_hour(self) -> None:
         t0 = 1000 * self.STEP
@@ -207,7 +209,7 @@ const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")
 const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
 const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
 eval([fn("el"), fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
-      fn("workerChip"), fn("machineCard"), fn("machineLoad"), fn("sparkNode"), fn("memParts"), memWords, fn("machineMemory"),
+      fn("workerChip"), fn("machineCard"), fn("machineLoad"), fn("sparkNode"), fn("memParts"), fn("machineMemoryParts"), memWords, fn("machineMemory"),
       "globalThis.api = { card, chips: () => snap.queue.workers.map(workerChip), touch: v => { isTouch = v; }, hideCard, memParts, REST_WORDS };"].join("\n"));
 const { card } = api;
 const rows = () => { const n = box.all(); const dt = n.filter(x => x.tag === "dt").map(x => x.textContent);
@@ -282,5 +284,77 @@ setTimeout(() => {
         subprocess.run(["node", "-e", script, str(PAGE), json.dumps(snap)], check=True)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_queue_worker_metrics_share_distribution_history_and_settled_swap(self) -> None:
+        t = 2000.0
+        snap = {
+            "t": t,
+            "host": {"queue_local_name": "dispatcher", "cpu_busy_pct": 25.0, "cores_effective": 4.0,
+                     "mem_used_gib": 40.0, "mem_headroom_gib": 20.0, "mem_slab_gib": 4.0,
+                     "disk_summary": "100g/500g free"},
+            "queue": {"name": "default", "mem": {"shards": 3.5, "services": 2.0, "local": 6.5, "rest": 28.0},
+                      "workers": [{"name": "dispatcher", "queue": "default", "machine": "dispatcher", "running": 0},
+                                  {"name": "worker", "queue": "default", "machine": "other", "online": True,
+                                   "busy_cores": 2.0, "cores_effective": 8.0, "queue_priv_gib": 4.0,
+                                   "services_mem_gib": {"web": 1.0}, "local_mem_gib": 2.0, "mem_used_gib": 10.0,
+                                   "mem_headroom_gib": 22.0, "mem_slab_gib": 0.0, "disk_summary": "50g/100g free"}]},
+            "machine_series": {"slots": 120, "step_s": 30, "end_t": t, "since": 100.0,
+                                "machines": {"default": {"dispatcher": {"cpu": [0.3, 0.5], "mem": [40.0, 38.0], "swap": [1024.0, 2048.0]},
+                                                         "worker": {"cpu": [0.5, 1.5], "mem": [20.0, 22.0], "swap": [0.0, 1024.0, 2048.0]}}}},
+        }
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+let snap = JSON.parse(process.argv[2]);
+class N {
+  constructor(tag) { this.tag = tag; this.children = []; this.className = ""; this.textContent = ""; this.attrs = {}; this.on = {}; }
+  append(...kids) { this.children.push(...kids); }
+  addEventListener(kind, f) { this.on[kind] = f; }
+  all() { return [this, ...this.children.flatMap(c => c.all())]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+}
+const el = (tag, attrs, ...kids) => {
+  const n = new N(tag); attrs = attrs || {}; n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
+  n.attrs.title = attrs.title || "";
+  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
+  n.append(...kids.flat().filter(k => k != null && typeof k === "object")); return n;
+};
+const cssColor = name => name;
+const document = { createElement: t => new N(t), createElementNS: (ns, t) => new N(t), addEventListener() {},
+                   querySelectorAll: () => [], getElementById: id => new N(id) };
+const window = { addEventListener() {} };
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const memWords = page.slice(page.indexOf("const MEM_WORDS = "), page.indexOf("// A machine's memory by part"));
+const swapWindow = page.match(/^const SWAP_WINDOW_S = .*$/m)[0];
+const cardCode = page.slice(page.indexOf("// Hover cards (desktop)"), page.indexOf("function when(ts)"));
+eval([fn("age"), page.match(/^const gib = .*$/m)[0], page.match(/^const cores = .*$/m)[0], cardCode,
+      fn("workerChip"), fn("machineCard"), fn("machineLoad"), fn("sparkNode"), fn("memParts"), fn("machineMemoryParts"), memWords, fn("machineMemory"),
+      fn("machineHistory"), fn("workerSwapAverage"), swapWindow, fn("workerChipMeasures"), fn("machineWorkerRows")].join("\n"));
+const text = n => n.all().map(x => x.textContent).join("");
+const initial = machineWorkerRows(snap);
+assert.equal(initial.length, 2, "the dashboard worker is rendered once, not duplicated");
+assert.equal(text(initial[0]).includes("25% CPU of 4c"), true);
+assert.equal(text(initial[0]).includes("Disk 100g/500g free"), true);
+for (const part of ["Queue shards 3.5G", "Services 2.0G", "Local servers 6.5G", "Rest 28G", "Slab (reclaimable) 4.0G", "Free 20G"])
+  assert.ok(text(initial[0]).includes(part), `${part}: ${text(initial[0])}`);
+assert.ok(text(initial[0]).includes("90.00 GiB/min avg"), "both 1024 and 2048 MiB/s average to 90 GiB/min");
+assert.ok(initial[0].all().some(n => n.attrs.title && n.attrs.title.includes("60 seconds")), "the average's tooltip names its window");
+assert.equal(text(initial[0]).includes("0.0c/"), false, "missing queue budgets are not invented");
+for (const row of initial) assert.equal(row.all().filter(n => n.tag === "svg").length, 2, "separate CPU and available-memory curves");
+for (const part of ["Queue shards 4.0G", "Services 1.0G", "Local servers 2.0G", "Rest 3.0G", "Free 22G"])
+  assert.ok(text(initial[1]).includes(part), `${part}: ${text(initial[1])}`);
+assert.equal(text(initial[1]).includes("50g/100g free"), true);
+// Three machines: an incomplete but online worker shows no invented remainder or zero budget.
+snap.queue.workers.push({ name: "partial", queue: "default" });
+const three = machineWorkerRows(snap);
+assert.equal(three.length, 3);
+assert.equal(/undefined|NaN|null/.test(text(three[2])), false);
+assert.equal(three[2].all().filter(n => n.tag === "svg").length, 0, "no series exists for the partial worker");
+// A stale worker has its age, but no stale number or history, even if the series still holds old data.
+snap.machine_series.machines.default.stale = { cpu: [99.0], mem: [99.0], swap: [99999.0] };
+snap.queue.workers.push({ name: "stale", queue: "default", online: false, seen_t: snap.t - 600.0 });
+const withStale = machineWorkerRows(snap), stale = withStale[withStale.length - 1];
+assert.equal(text(stale).includes("last heartbeat 10m ago; no current measurements"), true);
+assert.equal(text(stale).includes("99G"), false);
+assert.equal(text(stale).includes("99999"), false);
+assert.equal(stale.all().filter(n => n.tag === "svg").length, 0, "offline history is withheld too");
+""", str(PAGE), json.dumps(snap)], check=True)
