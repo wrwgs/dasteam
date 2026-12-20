@@ -294,6 +294,22 @@ class TestCtrl(unittest.TestCase):
             self.assertEqual(worker.checkouts_dir, Path(expected_checkouts))
             self.assertEqual(worker.cache_dirs, [os.path.expanduser("~/cache")])
 
+    def test_a_worker_refuses_to_start_where_it_cannot_read_cpu_time(self) -> None:
+        """macOS without psutil: every shard's CPU time would read 0."""
+        from dasteam.platform import metrics
+        (self.home / "bare").mkdir()
+        (self.home / "config.toml").write_text(
+            f'[queues.q.worker]\ncheckouts = "{self.home}/checkouts"\n[machine]\nremote = "{self.home}/bare"\n',
+            encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(metrics, "psutil", None), mock.patch.object(sys, "platform", "darwin"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = queue_cli(["--home", str(self.home), "--queue", "q", "worker", "--once"])
+        self.assertEqual(rc, 64)
+        self.assertIn("queue worker: this host gives no process CPU time without psutil (macOS)", out.getvalue())
+        with mock.patch.object(metrics, "psutil", None):  # Linux reads it from /proc
+            self.assertTrue(metrics.cpu_seconds_readable())
+
     def test_worker_table_options_are_strict_and_do_not_start_a_worker(self) -> None:
         for fragment, reason in [
             ("enabled = true", "unsupported key 'enabled'"),

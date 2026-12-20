@@ -23,6 +23,7 @@ from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.platform import process
 from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
@@ -856,7 +857,7 @@ class TestDiscipline(unittest.TestCase):
             f'[local]\nservers = ["beam-daemon"]\ncap_gib = {cap}\nidle_minutes = 30\n', encoding="utf-8")
         return load_config(home=self.home, allow_unsafe_fs=True).local
 
-    @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
+    @unittest.skipUnless(sys.platform == "linux" or process.psutil is not None, "owners are read from /proc/<pid>/environ or through psutil")
     def test_a_listener_guards_its_own_local_servers(self) -> None:
         from dasteam.platform.local_guard import LocalServerGuard
         qcfg = self.local_qcfg()
@@ -892,7 +893,7 @@ class TestDiscipline(unittest.TestCase):
                         p.kill()
                     p.wait()
 
-    @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
+    @unittest.skipUnless(sys.platform == "linux" or process.psutil is not None, "owners are read from /proc/<pid>/environ or through psutil")
     def test_idle_timer_survives_a_rearm(self) -> None:
         from dasteam.platform.local_guard import LocalServerGuard
         qcfg = self.local_qcfg(cap=10)

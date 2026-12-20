@@ -243,7 +243,21 @@ class TestServiceMemory(unittest.TestCase):
             self.assertEqual(load_config(home=d, allow_unsafe_fs=True).queue_config("default").services, ["sccache"])
             self.assertEqual(load_config(home=d, allow_unsafe_fs=True).queue_config("other").services, [])
 
-    @unittest.skipUnless(sys.platform == "linux", "the token scan of escaped processes is Linux-only")
+    def test_a_process_that_escaped_its_group_is_found_by_its_token_on_macos_too(self) -> None:
+        from dasteam.platform import containment as cm
+        if cm.psutil is None:
+            self.skipTest("the token scan needs psutil")
+        token = f"tok-{uuid.uuid4().hex}"
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                env={**os.environ, "QUEUE_TOKEN": token}, start_new_session=True)
+        try:
+            time.sleep(0.3)
+            with mock.patch.object(sys, "platform", "darwin"):
+                self.assertIn(proc.pid, cm.PosixPgidBackend().unit_stats({"token": token}).pids)
+        finally:
+            proc.kill()
+            proc.wait()
+
     def test_a_shared_server_started_by_a_shard_is_not_the_shards(self) -> None:
         from dasteam.platform import containment as cm
         if cm.psutil is None:

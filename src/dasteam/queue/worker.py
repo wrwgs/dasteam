@@ -29,8 +29,8 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import (DiskSpace, HostSampler, boot_id, machine_metric_fields, mapped_file_sample, platform_id,
-                                process_table)
+from ..platform.metrics import (DiskSpace, HostSampler, boot_id, cpu_seconds_readable, machine_metric_fields,
+                                mapped_file_sample, platform_id, process_table)
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
@@ -152,6 +152,9 @@ class QueueWorker:
         if checkout_limit is None:
             checkout_limit = worker_cfg.checkout_limit
         self.name = validate_worker_name(name or config.machine.name)
+        if not cpu_seconds_readable():  # every shard's CPU would read 0: placement and history would learn it
+            raise UsageError("queue worker: this host gives no process CPU time without psutil (macOS): "
+                             "install it (dasteam's `metrics` extra, `pip install psutil`)")
         self.platform = platform_id()  # published: archives come only from workers of the same
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,

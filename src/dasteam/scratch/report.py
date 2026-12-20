@@ -884,15 +884,33 @@ def refresh(config: DasteamConfig, trees: Iterable[str] | None = None,
 # In use, owners, verdicts
 
 
-def processes_using(root: Path, proc: Path = Path("/proc")) -> set[str]:
+# Where this host's processes are listed (Linux); none on macOS.
+PROC = Path("/proc")
+
+
+class ProcessesUnseen(PermissionError):
+    """This host's processes cannot be listed: what uses a tree is unknown, so nothing is planned
+    or removed."""
+
+
+def process_ids(proc: Path | None = None) -> list[str]:
+    """The pids in `proc` (default `PROC`); `ProcessesUnseen` when it cannot be listed (macOS has
+    no /proc), never an empty list in its place."""
+    proc = PROC if proc is None else proc
+    try:
+        return [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError as e:
+        raise ProcessesUnseen(f"cannot list this host's processes in {proc} ({e.strerror or e}): scratch "
+                              "cleanup refuses where it cannot see what uses a tree") from None
+
+
+def processes_using(root: Path, proc: Path | None = None) -> set[str]:
     """The trees under `root` that a process of this host has its cwd or an open file in."""
+    proc = PROC if proc is None else proc
     prefix = str(root).rstrip("/") + "/"
     used: set[str] = set()
     me = str(os.getpid())
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit() and p != me]
-    except OSError:
-        return used
+    pids = [p for p in process_ids(proc) if p != me]
     for pid in pids:
         paths: list[str] = []
         try:

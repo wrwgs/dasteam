@@ -22,6 +22,8 @@ keeps its checkouts, is in [scheduling.md](scheduling.md#workers-and-checkouts).
   the other workers reach.
 - Linux with cgroup v2 for memory limits ([containment](#containment)); elsewhere shards are
   contained by process groups.
+- On macOS, `psutil`: a shard's CPU time and the environments the escaped-process scan reads come
+  from it there (Linux reads them from `/proc`); a worker without it refuses to start.
 - The software the queue's shards require ([capabilities](#capabilities)).
 
 ## The store connection
