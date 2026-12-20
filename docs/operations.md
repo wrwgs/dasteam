@@ -143,8 +143,32 @@ queue serve --drain                 # starts nothing; exits when the running sha
 ```
 
 A worker is stopped with `dasteam down worker` on its host; its shards are lost unless it is
-back within 30 s ([workers.md](workers.md#stopping-and-draining)). After the reboot, run
+back within 30 s ([workers.md](workers.md#stopping-and-draining)). After a Linux reboot, run
 `bin/dasteam-cgroup-setup` ([scheduling.md](scheduling.md#containment)) and `dasteam up`.
+
+**macOS login startup, logout and sleep.** On macOS with FileVault, nothing starts before the
+owner logs in, and logging out ends the desktop session's daemons, tmux server and agent CLIs
+(lock the screen instead of logging out). Install the per-user LaunchAgent so logging in restores
+them automatically:
+
+```bash
+dasteam install --service --dry-run # print the LaunchAgent plist (on Linux: start-script guidance)
+dasteam install --service           # write ~/Library/LaunchAgents/com.dasteam.up.plist and load it
+dasteam install --remove-service    # unload and remove the LaunchAgent
+```
+
+The agent runs `/bin/zsh -lc 'dasteam up && dasteam managed restore'` (or `dasteam up` when
+`[managed] enabled = false`) at login in `gui/<uid>` with `RunAtLoad`,
+`KeepAlive = {SuccessfulExit = false}`, `ThrottleInterval = 30` (retrying while a remote store
+server is not yet reachable, since `dasteam up` exits non-zero until it answers),
+`AbandonProcessGroup = true` (leaving detached daemons running), and output to
+`$DASTEAM_HOME/logs/launchagent.log`.
+
+While `dasteam serve` and `queue worker` run on macOS, each holds a sleep assertion
+(`/usr/bin/caffeinate -i -s -w <pid>`) so idle sleep cannot interrupt running shards or sessions
+(shown in `dasteam status`; disable per machine with `[machine] keep_awake = false`,
+[deployment.md](deployment.md#machine)). The assertion ends with the process and returns on every
+restart or deploy.
 
 ## Operating tips
 

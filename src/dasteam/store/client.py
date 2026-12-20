@@ -51,6 +51,24 @@ class RemoteStore:
             hdrs["Authorization"] = f"Bearer {tok}"
         return hdrs
 
+    def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Probe `GET /health` on the store server; raises OSError/RuntimeError if unreachable."""
+        conn, base = self._make_conn(timeout=timeout)
+        try:
+            conn.request("GET", f"{base}/health", headers=self._auth_headers())
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status != 200:
+                raise RuntimeError(f"store server returned HTTP {resp.status}")
+            data = json.loads(raw) if raw else {}
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise RuntimeError("store server health check did not report ok")
+            return data
+        except (http.client.HTTPException, json.JSONDecodeError) as e:
+            raise RuntimeError(f"store server transport error: {e}") from e
+        finally:
+            conn.close()
+
     def _call(self, method: str, **params: Any) -> Any:
         conn, base = self._make_conn(timeout=30.0)
         payload = json.dumps({"method": method, "params": params}).encode("utf-8")
