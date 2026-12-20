@@ -88,7 +88,8 @@ configured identifier such a directory is plain files (`unknown`).
 First match wins:
 
 1. `in-use`: a queued or running job's manifest names a path in the tree, or a process of this
-   host has its cwd or an open file under it;
+   host has its cwd or an open file under it (read from `/proc`: on a host without it, macOS, `report`,
+   `plan` and `apply` refuse, since what uses a tree cannot be seen);
 2. `unlanded-work`: some checkout has any of the git findings above, a `HEAD` that is not landed,
    hosts worktrees of other trees, or an identified side that is not exactly a landed commit;
 3. `unknown`: every checkout is landed and clean, but the tree holds other files (their count,

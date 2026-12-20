@@ -149,8 +149,11 @@ def _scratch_report(store: Any, config: DasteamConfig, args: argparse.Namespace)
     snap = scratch_report.load_snapshot(config)
     if snap is None:
         raise UsageError(f"no snapshot of {root} yet: `dasteam scratch report --fresh` walks it")
-    rows = scratch_report.rows(snap, config, store.agent_states(), scratch_report.in_use_now(store, root),
-                               owner=args.owner)
+    try:
+        used = scratch_report.in_use_now(store, root)
+    except scratch_report.ProcessesUnseen as e:
+        raise UsageError(str(e)) from None
+    rows = scratch_report.rows(snap, config, store.agent_states(), used, owner=args.owner)
     if args.json:
         _emit_json({"root": str(root), "walked_at": snap.get("walked_at"), "host": snap.get("host"),
                     "cap_sys_admin": snap.get("cap_sys_admin"), "answerer": config.scratch_answerer,

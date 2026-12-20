@@ -486,15 +486,13 @@ def live_dependents(root: Path, targets: list[tuple[str, str]]) -> tuple[dict[tu
              for key, rs in matches.items()}, entries)
 
 
-def open_files_below(path: Path, proc: Path = Path("/proc")) -> list[str]:
-    """Processes holding an open file below path, read from /proc without signalling anything."""
+def open_files_below(path: Path, proc: Path | None = None) -> list[str]:
+    """Processes holding an open file below path, read from /proc without signalling anything
+    (`scratch_report.ProcessesUnseen` where it cannot be read)."""
+    proc = scratch_report.PROC if proc is None else proc
     prefix = str(path).rstrip(os.sep) + os.sep
     found: list[str] = []
-    try:
-        pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
-    except OSError:
-        return found
-    for pid in pids:
+    for pid in scratch_report.process_ids(proc):
         try:
             fds = os.listdir(proc / pid / "fd")
         except OSError:
@@ -872,6 +870,8 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
             result["reason"] = "already absent"
         except GuardSkip as e:
             result["reason"] = str(e)
+        except scratch_report.ProcessesUnseen:
+            raise  # nothing is removed where what uses a tree cannot be seen
         except OSError as e:
             result["reason"] = f"removal failed: {e.strerror or e}"
         except (KeyError, TypeError, ValueError) as e:
