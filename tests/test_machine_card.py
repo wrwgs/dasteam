@@ -263,7 +263,7 @@ const text = box.textContent;
 assert.ok(text.includes("j-split") && text.includes("build · 2 shards · 2.5c · 3.5G"), text);
   // The compact CPU and free-memory histories share the 30-second steps.
 const titles = box.all().filter(n => n.attrs.title).map(n => n.attrs.title);
-assert.ok(titles.includes("presto: CPU load, last hour, 30 s steps") && titles.includes("presto: free memory, last hour, 30 s steps"), JSON.stringify(titles));
+assert.ok(titles.includes("presto: queue CPU, last hour, 30 s steps") && titles.includes("presto: free memory, last hour, 30 s steps"), JSON.stringify(titles));
 const lines = box.all().filter(n => n.tag === "polyline");
 assert.equal(lines.length, 2);  // one compact CPU and one compact free-memory history
 const xs = lines[0].attrs.points.split(" ").map(p => Number(p.split(",")[0]));
@@ -362,7 +362,7 @@ const dot = r => r.all().find(n => (n.className || "").startsWith("mdot"));
 assert.equal(dot(rows[1]).className, "mdot");
 assert.equal(dot(rows[1]).attrs["aria-label"], "online");
 assert.equal(dot(rows[1]).attrs.role, "img");
-assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["4/20c", "30G", "412g", "0123456"], "the queue's cores over its budget, free memory, free disk, code");
+assert.deepEqual(cells(rows[1]).slice(2, 5).map(text), ["4/20c", "30G", "412g"], "the queue's cores over its budget, free memory, free disk");
 assert.equal(cells(rows[1])[2].attrs.title, "queue shards: 4.2 of 20.0 cores measured · 5.0 counted · machine load 25%");
 assert.equal(cells(rows[0])[2].attrs.title, "queue shards: 1.0 of 4.0 cores measured · machine load 25%");
 const cpuCell = w => text(cells(machineRow(w))[2]) + "|" + cells(machineRow(w))[2].attrs.title;
@@ -379,8 +379,29 @@ snap.queue.workers.push({ name: "gone", queue: "default", online: false, seen_t:
 const off = machineRow(machineRows(snap)[2]);
 assert.equal(dot(off).className, "mdot off");
 assert.equal(dot(off).attrs["aria-label"], "offline");
-assert.deepEqual(cells(off).slice(2).map(text), ["", "", "", "fedcba9", ""], "an offline row keeps its dot, name and code; live cells are empty, not 0");
+assert.equal(text(cells(rows[1])[6]), "0123456", "the code follows the charts");
+// Last hour: two stacked labelled charts on fixed scales for an online row, none for an offline row.
+const charts = r => cells(r)[5].children.filter(c => (c.className || "").startsWith("mchart"));
+assert.equal(charts(rows[1]).length, 2);
+assert.deepEqual(charts(rows[1]).map(c => c.attrs["aria-label"]), ["worker: queue CPU, last hour, 30 s steps", "worker: free memory, last hour, 30 s steps"]);
+assert.deepEqual(charts(rows[1]).map(c => c.attrs.title), charts(rows[1]).map(c => c.attrs["aria-label"]));
+assert.equal(charts(rows[1]).every(c => c.attrs.role === "img" && c.all().some(n => n.tag === "svg")), true);
+assert.equal(charts(rows[1])[0].className.includes("mcpu") && charts(rows[1])[1].className.includes("mmem"), true, "queue CPU on top, free memory under it");
+const lineYs = c => c.all().find(n => n.tag === "svg").all().find(n => n.tag === "polyline").attrs.points.split(" ").map(p => p.split(",")[1]);
+const yAt = (v, top) => (15 - (v / top) * 14).toFixed(1);
+// Fixed scales: queue CPU 0..the worker's CPU budget, memory 0..the machine's total, else the series' maximum.
+assert.equal(lineYs(charts(rows[1])[0]).at(-1), yAt(1.5, 20), "budget 20: 1.5 cores near the bottom");
+assert.equal(lineYs(charts(rows[0])[0])[0], yAt(0.3, 4), "the dashboard's budget is 4");
+assert.equal(lineYs(charts(rows[1])[1]).at(-1), "1.0", "no total: the series maximum is the top");
+assert.equal(lineYs(charts(rows[0])[1])[0], yAt(40, 64), "with a total, 0 to that total");
+const noBudget = machineCharts({ ...snap.queue.workers[1], cpu_budget: undefined });
+assert.equal(lineYs(noBudget[0]).at(-1), "1.0", "no budget: the series maximum is the top");
+assert.equal(charts(off).length, 0, "an offline row has no charts");
+assert.deepEqual(cells(off).slice(2).map(text), ["", "", "", "", "fedcba9", ""], "an offline row keeps its dot, name and code; live cells are empty, not 0");
 snap.queue.workers.pop();
+// The details card's chart draws the same cpu series, now labelled queue CPU.
+const spark = machineCard(machineRows(snap)[1]).all().find(n => n.attrs.title && n.attrs.title.includes("queue CPU"));
+assert.equal(spark.attrs.title, "worker: queue CPU, last hour, 30 s steps");
 // The details card heads with the same dot, not the word.
 const head = machineCard(machineRows(snap)[1]).all().find(n => n.className === "chead");
 assert.equal(dot(head).attrs["aria-label"], "online");
