@@ -1,6 +1,7 @@
-"""Live macOS proof that `queue worker` and `dasteam serve` hold `pmset -g assertions` sleep assertions.
+"""Manual macOS proof that `queue worker` and `dasteam serve` hold `pmset -g assertions` sleep assertions.
 
-Run on a `mac` worker:
+Not named `test_*.py`, so unittest discovery and `dasteam-suite` do not run it automatically; run it
+by hand on a macOS host (or a `mac` worker):
     PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest tests.mac_keepawake -v
 """
 

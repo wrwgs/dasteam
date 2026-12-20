@@ -252,7 +252,9 @@ def _run(args: argparse.Namespace) -> int:
         if args.service and args.remove_service:
             raise UsageError("pass either --service or --remove-service, not both")
         actions: list[str] = []
-        service_only = (args.service or args.remove_service) and not (args.cli or args.prefix or args.bin_dir)
+        service_only = (args.service or args.remove_service) and not (
+            args.cli or args.prefix or args.bin_dir or args.editable
+        )
         if not service_only:
             if "none" in args.cli:
                 targets: list[str] = []

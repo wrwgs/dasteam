@@ -164,6 +164,36 @@ class TestInstallService(unittest.TestCase):
             self.assertIn("macOS LaunchAgent", out)
             run_mock.assert_not_called()
 
+    def test_service_with_editable_runs_install_and_service(self) -> None:
+        prefix = Path(self.tmp.name) / "prefix"
+        plist_path = self.user_home / "Library" / "LaunchAgents" / f"{service.DEFAULT_LABEL}.plist"
+        ok = subprocess.CompletedProcess([], 0, "", "")
+
+        with mock.patch.dict(os.environ, {"DASTEAM_PREFIX": str(prefix), "GROK_HOME": str(self.user_home / ".grok")}), \
+                mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(service.subprocess, "run", return_value=ok):
+            rc, out = self._run("install", "--service", "--editable")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue((prefix / "lib" / "dasteam").is_symlink(), out)
+            self.assertTrue((prefix / "skills").is_symlink(), out)
+            self.assertTrue((self.user_home / ".claude").exists(), out)
+            self.assertTrue(plist_path.is_file(), out)
+            self.assertIn("pkg: linked ", out)
+            self.assertIn(f"wrote {plist_path}", out)
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("dasteam.cli.install_cli_integrations", return_value=["cli-editable"]) as cli_mock:
+            rc, out = self._run("install", "--service", "--editable", "--dry-run")
+            self.assertEqual(rc, 0, out)
+            cli_mock.assert_called_once_with(
+                ["all"],
+                prefix=None,
+                bin_dir=None,
+                editable=True,
+                dry_run=True,
+            )
+            self.assertIn("cli-editable", out)
+
     def test_service_and_remove_service_are_mutually_exclusive(self) -> None:
         rc, out = self._run("install", "--service", "--remove-service")
         self.assertEqual(rc, 64, out)
