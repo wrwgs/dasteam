@@ -409,14 +409,8 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertGreaterEqual(shard_mem_cap_gib(4.0, None, cfg), 24.0)
 
         # Error extractor ignores benign '0 failed' / '0 errors' / 'ok'
-        with tempfile.TemporaryDirectory() as td:
-            lp = Path(td) / "s.log"
-            lp.write_text(
-                "test error_handling ... ok\n0 errors, 0 failed\nFATAL: assertion failed at line 42\n",
-                encoding="utf-8",
-            )
-            errs = extract_error_lines(lp)
-            self.assertEqual(errs, ["FATAL: assertion failed at line 42"])
+        errs = extract_error_lines("test error_handling ... ok\n0 errors, 0 failed\nFATAL: assertion failed at line 42\n")
+        self.assertEqual(errs, ["FATAL: assertion failed at line 42"])
 
     def test_no_job_cap_unless_configured(self) -> None:
         now = now_ts()

@@ -34,7 +34,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import archive, cache_prune, checkouts, mirror, source
+from . import archive, attempt_files, cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .services import MachineServices
@@ -390,9 +390,8 @@ class QueueWorker:
         attempt_n = int(spec.get("attempt", 1))
         cwd = str(spec.get("cwd") or os.getcwd())
         cap_gib = float(spec.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
-        shared_io = bool(spec.get("shared_io", False))
 
-        token_p, claim_p, receipt_p, wreceipt_p, local_log_p, local_out_dir = self._local_attempt_paths(
+        token_p, claim_p, receipt_p, wreceipt_p, log_p, out_dir = self._local_attempt_paths(
             job_id, shard_id, attempt_n, token
         )
         tree: dict[str, Any] | None = None
@@ -424,13 +423,6 @@ class QueueWorker:
                     # Shared with the other jobs of its source identity, and the build outputs it
                     # relies on there (`checkouts`).
                     "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or [])}
-        if shared_io and spec.get("log_path") and spec.get("out_dir"):
-            log_p = Path(str(spec["log_path"]))
-            out_dir = Path(str(spec["out_dir"]))
-        else:
-            log_p = local_log_p
-            out_dir = local_out_dir
-
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -476,7 +468,6 @@ class QueueWorker:
             **({"apply": spec["apply"]} if apply is not None else {}),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
-            "shared_io": shared_io,
             "started_at": now,
             "who": spec.get("who"),
             "env": shard_env,
@@ -524,7 +515,6 @@ class QueueWorker:
             "cores": float(spec.get("cores", 1)),
             "cap_gib": cap_gib,
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
-            "shared_io": shared_io,
             "unit": unit,
             "token_path": str(token_p),
             "claim_path": str(claim_p),
@@ -537,6 +527,14 @@ class QueueWorker:
             "tree_path": tree["path"] if tree is not None else None,
             "checkout": bool(tree and tree.get("checkout")),
         }
+
+    def _deliver(self, job_id: str, shard_id: str, attempt: int, log_p: Path, rec: dict[str, Any]) -> None:
+        """Deliver the attempt's log and `$QUEUE_OUT` files (beside the log, `.out`) to the
+        coordinator before its receipt is published (`attempt_files`), and note what it kept in
+        the receipt (`delivered`)."""
+        rec["delivered"] = attempt_files.deliver(
+            self.store, job_id, shard_id, attempt, log_p, log_p.with_suffix(".out"),
+            file_cap=int(self.qcfg.attempt_file_cap_mib * attempt_files.MIB))
 
     @staticmethod
     def _runner_env() -> dict[str, str]:
@@ -590,7 +588,6 @@ class QueueWorker:
             receipt_p = Path(str(data.get("receipt_path") or ""))
             wreceipt_p = Path(str(data.get("wreceipt_path") or tok_p.with_name(tok_p.name.replace(".token.json", ".wreceipt.json"))))
             log_p = Path(str(data.get("log_path") or ""))
-            shared_io = bool(data.get("shared_io", False))
             cap_gib = float(data.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
             started_at = float(data.get("started_at", now_ts()))
             unit = data.get("unit") or {"backend": "posix", "token": token}
@@ -605,8 +602,11 @@ class QueueWorker:
                         continue
                     rec = json.loads(src_receipt.read_text(encoding="utf-8"))
                     note_time(rec, "worker_read_at", now_ts())
-                    if not shared_io and "log_tail" not in rec:
+                    if "log_tail" not in rec:
                         rec["log_tail"] = _read_log_tail(log_p)
+                    if "delivered" not in rec:
+                        self._deliver(str(data.get("job_id") or ""), str(data.get("shard_id") or ""),
+                                      int(data.get("attempt", 1)), log_p, rec)
                     self._receipts[token] = rec
                     self._receipt_files[token] = ctrl_files
                     self._done_tokens.add(token)
@@ -633,7 +633,6 @@ class QueueWorker:
                     "cores": float(data.get("cores", 1)),
                     "cap_gib": cap_gib,
                     "reap_grace_s": float(data.get("reap_grace_s", self.qcfg.reap_grace_s)),
-                    "shared_io": shared_io,
                     "unit": unit,
                     "token_path": str(tok_p),
                     "claim_path": str(claim_p),
@@ -770,8 +769,8 @@ class QueueWorker:
                 self._queue_cpu.add(float(rec.get("cpu_s") or 0.0) - self._cpu_used.get(tok, 0.0))
                 be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=float(entry.get("reap_grace_s", 5.0)))
                 be.cleanup_unit(unit)
-                if not entry.get("shared_io"):
-                    rec["log_tail"] = _read_log_tail(log_p)
+                rec["log_tail"] = _read_log_tail(log_p)
+                self._deliver(str(entry["job_id"]), str(entry["shard_id"]), int(entry["attempt"]), log_p, rec)
                 if entry.get("checkout"):  # the runner's record names the commit it ran at
                     rec["snapshot"] = self._prep_record(receipt_p).get("snapshot")
                 self._receipts[tok] = rec
@@ -830,8 +829,8 @@ class QueueWorker:
                     "cpu_s": round(st.cpu_s, 3),
                     "ended_at": now,
                 }
-                if not entry.get("shared_io"):
-                    rec["log_tail"] = _read_log_tail(log_p)
+                rec["log_tail"] = _read_log_tail(log_p)
+                self._deliver(str(entry["job_id"]), str(entry["shard_id"]), int(entry["attempt"]), log_p, rec)
                 self._queue_cpu.add(st.cpu_s - self._cpu_used.get(tok, 0.0))
                 wreceipt_p = Path(entry["wreceipt_path"])
                 try:

@@ -414,6 +414,14 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
 
+### Logs and out files
+
+Each attempt runs on a worker, which writes its log and gives the command a directory of its own, `$QUEUE_OUT`, on its own disk. At the receipt the worker delivers both to the coordinator: the log as the attempt's file `log`, each regular file under `$QUEUE_OUT` as `out/<path>` (the store's `attempt_files`; a worker on another machine sends them to the daemon, `PUT /blob`). That copy is what `queue show` (the error lines and the tail of a shard's last attempt), `queue out JOB SHARD [NAME]` (an attempt's out files: their list, or one file's bytes) and result mails read. No directory is shared between machines. The receipt keeps its log tail for the live views.
+
+Limits (`[queues.<q>]`), the coordinator's own: a file is at most `attempt_file_cap_mib` (64) and all files of a job together at most `attempt_job_cap_mib` (1024). The daemon refuses an upload over the file cap (413) before it reads it, and the store keeps no file that would take its job over the job cap; a client sends no cap. The worker cuts a log over the file cap to its head and tail, with a line between them saying how much is not kept, before it sends it, and sends no out file over it. Each file not kept as it is gets a note in the receipt (`delivered`) and an `attempt_files` event; nothing is cut silently. `remote_dir`, the shared directory that logs and `$QUEUE_OUT` were written to before, is ignored with a note.
+
+The files are files on the coordinator, beside the artifacts (`<artifacts>/../attempts/<job>/<shard>/<attempt>/<name>`, written under a temporary name and renamed); the store keeps each one's name, size, sha256, note and path, not its bytes. They go with the job's history: the hourly sweep of the git server (the one that deletes a job's refs) removes the files of jobs that ended more than `attempt_keep_days` (7) ago (`attempt_files_swept` event).
+
 ### Host CPU in the tick event
 
 Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval included), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it (an earlier version has no `busy_cores`). Cost: about 90 bytes per worker and tick.
@@ -498,7 +506,7 @@ This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the 
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
 | `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-host-for-the-queues-own-tests) a host |
 | `services` | `[]` | The machine's shared services (names, or `[queues.<q>.services.<name>]` tables), which its worker starts and keeps |
-| `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
+| `attempt_file_cap_mib`, `attempt_job_cap_mib`, `attempt_keep_days` | 64, 1024, 7 | [Logs and out files](#logs-and-out-files) a worker delivers: per file, per job; how long they are kept after their job ended |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](#archive-transfer) of build outputs between build servers; each server's cache cap |
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
 | `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |

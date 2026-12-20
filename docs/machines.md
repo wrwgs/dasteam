@@ -63,7 +63,7 @@ The worker reads the real `[queues.<q>.worker]` table at construction, whether s
 - It takes exclusive shards only when its machine config says so, `[machine] exclusive = true` (a quiet host for benchmarks); it publishes that. The coordinator's worker needs it too to take them.
 - Other build servers fetch the build archives it packs from its own disk over ssh, at the address its machine config names, `[machine] ssh = "user@host"` ([queue.md](queue.md#archive-transfer)); it publishes that with its archive directory (`<checkouts>/.archives`), which it keeps under `archive_cache_gib`. Without it, its outputs reach other servers only by building them there.
 - It has its own CPU and memory settings (`--target-cpu`, `--cpu-limit`, `--mem-limit`, `--mem-reserve`, `--mem-cgroup-reserve`, `--mem-kill`, `--max-starts`), probes the dispatcher's `[capabilities]`, and owns its host's queue cgroups only with `--host-cgroups`.
-- With `[queues.<q>] remote_dir` on the shared mount, both hosts read remote shard logs and `$QUEUE_OUT` directly; otherwise receipts carry the log's tail.
+- A worker delivers each attempt's log and `$QUEUE_OUT` files to the coordinator at the receipt ([queue.md](queue.md#logs-and-out-files)); no directory is shared, and the receipt carries the log's tail for the live views.
 - A worker silent for 30 s is stale: its shards are lost (an idempotent shard is retried, any other fails with 137), and it reaps its stale units when it reconnects.
 - `queue workers` lists the workers with their state and capabilities; the dashboard shows a chip per host, which opens its card ([dashboard.md](dashboard.md#the-machine-card)).
 

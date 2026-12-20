@@ -22,7 +22,7 @@ jobs:
       - name: Unit tests
         env:
           PYTHONPATH: src
-        run: python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -v
+        run: python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -t . -v
       - name: CLI smoke test (no PYTHONPATH)
         run: |
           bin/dasteam --help >/dev/null

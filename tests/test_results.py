@@ -37,7 +37,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
-from cluster import BUSY, Cluster
+from cluster import BUSY, Cluster, shard_log
 from test_git_source import _Case, _git, _repo, coordinator, over_ssh
 
 BINARY = bytes(range(256)) * 4 + b"\0\r\n\xff"
@@ -547,7 +547,7 @@ class _ResultsCase(_Case):
         return next(s for s in job["shards"] if s["shard_id"] == sid)
 
     def log(self, job: dict, sid: str) -> str:
-        return Path(self.row(job, sid)["log_path"]).read_text()
+        return shard_log(self.store, job, sid)
 
     def events(self, ev: str) -> list[dict]:
         return self.c.events(ev)

@@ -33,7 +33,7 @@ from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
-from . import archive, results
+from . import archive, attempt_files, results
 from .scheduler import (
     MEMORY_KILL_EXIT,
     REMOTE_HOST_PREFIX,
@@ -736,7 +736,7 @@ class Dispatcher:
 
 
     def _build_shard_env(
-        self, job: dict[str, Any], cand: CandidateShard, attempt_n: int, token: str, out_dir: Path | None
+        self, job: dict[str, Any], cand: CandidateShard, attempt_n: int, token: str
     ) -> dict[str, str]:
         shard_env = dict(cand.spec.get("env") or {})
         jobs_s = str(cand.spec["cores"])
@@ -755,9 +755,6 @@ class Dispatcher:
             "VQ_SHARD": cand.shard_id,
             "VQ_JOBS": jobs_s,
         })
-        if out_dir is not None:
-            shard_env["QUEUE_OUT"] = str(out_dir)
-            shard_env["VQ_OUT"] = str(out_dir)
         return shard_env
 
     def _dispatch_remote_shard(
@@ -776,20 +773,8 @@ class Dispatcher:
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
-        safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in cand.shard_id)
-
-        if self.qcfg.remote_dir:
-            rbase = Path(self.qcfg.remote_dir).expanduser()
-            log_p = rbase / "logs" / self.queue_name / job["id"] / f"{safe_sh}.{attempt_n}.log"
-            out_dir: Path | None = rbase / "out" / self.queue_name / job["id"] / f"{safe_sh}.{attempt_n}.out"
-            shared_io = True
-        else:
-            log_p = self.logs_dir / job["id"] / f"{safe_sh}.{attempt_n}.log"
-            out_dir = None
-            shared_io = False
-
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
-        shard_env = self._build_shard_env(job, cand, attempt_n, token, out_dir)
+        shard_env = self._build_shard_env(job, cand, attempt_n, token)
         run_spec: dict[str, Any] = {
             "token": token,
             "job_id": job["id"],
@@ -808,9 +793,6 @@ class Dispatcher:
             "env": shard_env,
             # The project's variables the submitter did not have: the worker's own never reach the job.
             "unset_env": list(cand.spec.get("unset_env") or []),
-            "shared_io": shared_io,
-            "log_path": str(log_p) if shared_io else None,
-            "out_dir": str(out_dir) if (shared_io and out_dir is not None) else None,
         }
         snapshot = None
         if cand.tree == "host":
@@ -863,7 +845,6 @@ class Dispatcher:
             "bound_gib": bound_gib,
             "cap_gib": cap_gib,
             "token": token,
-            "log_path": str(log_p),
             "attempt": attempt_n,
             "worker": worker_name,
         }
@@ -875,7 +856,6 @@ class Dispatcher:
                 "shard_id": cand.shard_id,
                 "state": "running",
                 "attempts": attempt_n,
-                "log_path": str(log_p),
                 "started_at": now,
                 "blocked_why": None,
                 "attempt_token": token,
@@ -1682,8 +1662,9 @@ class Dispatcher:
 
         lines = [f"queue job {job['id']} ({job['label']}): {final_state} {done_n}/{total} in {dur:.0f}s"]
         for fs in failed[:3]:
-            errs = extract_error_lines(fs.get("log_path"), max_lines=4)
-            lines.append(f"  fail shard={fs['shard_id']} rc={fs.get('exit_code')} log={fs.get('log_path')}")
+            errs = extract_error_lines(attempt_files.log_text(self.store, job["id"], fs), max_lines=4)
+            lines.append(f"  fail shard={fs['shard_id']} rc={fs.get('exit_code')} "
+                         f"(`queue show {job['id']}/{fs['shard_id']}`)")
             for el in errs:
                 lines.append(f"    {el}")
         lines.extend(result_hints(job, self.qcfg.long_step_s))
@@ -1837,8 +1818,9 @@ class Dispatcher:
         """Every `SOURCE_SWEEP_S`, on a thread of its own (one run at a time; the tick does not
         wait for it): delete the git server's refs of jobs that ended, stale incoming refs,
         expired history-base refs and the result refs no longer needed (`source.sweep`), then run git's garbage collection of every
-        bare repository in the foreground (`source.gc`), one log line per repository. A failure
-        is logged and retried at the next sweep."""
+        bare repository in the foreground (`source.gc`), one log line per repository, then remove
+        the attempt files of jobs that ended more than `attempt_keep_days` ago
+        (`sweep_attempt_files`). A failure is logged and retried at the next sweep."""
         if not self.qcfg.git_root or now - self._source_sweep_at < SOURCE_SWEEP_S:
             return
         if self._source_sweep_thread is not None and self._source_sweep_thread.is_alive():
@@ -1877,6 +1859,13 @@ class Dispatcher:
                 source.gc(git_root, log)
             except Exception as e:
                 log(f"git server gc failed: {e}")
+            try:  # the attempt files of jobs that ended longer ago than they are kept (`attempt_files`)
+                swept = self.store.sweep_attempt_files(now - self.qcfg.attempt_keep_days * 86400.0)
+            except Exception as e:
+                log(f"attempt files sweep failed: {e}")
+            else:
+                if swept:
+                    self.events.event("attempt_files_swept", now, jobs=swept)
 
         self._source_sweep_thread = threading.Thread(target=run, name=f"dispatcher-source-sweep-{self.queue_name}",
                                                      daemon=True)
@@ -1998,15 +1987,10 @@ class Dispatcher:
                                           attempt=att_n, **prep)
                     else:
                         prep = {}
-                    log_tail = rec.get("log_tail")
-                    if log_tail and sh.get("log_path"):
-                        lp = Path(str(sh["log_path"]))
-                        if not lp.is_file():
-                            try:
-                                lp.parent.mkdir(parents=True, exist_ok=True)
-                                atomic_write_text(lp, str(log_tail))
-                            except OSError:
-                                pass
+                    for note in (rec.get("delivered") or {}).get("notes") or []:
+                        # What its worker did not deliver of the attempt as it is (`attempt_files`).
+                        self.events.event("attempt_files", now, worker=wname, job=job["id"], shard=sid,
+                                          attempt=att_n, note=str(note))
                     rc = int(rec.get("exit_code", 1))
                     wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
                     peak_gib = float(rec.get("peak_gib", 0.0))

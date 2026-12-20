@@ -84,6 +84,50 @@ class RemoteStore:
         finally:
             conn.close()
 
+    def _blob(self, method: str, query: dict[str, Any], body: bytes | None = None,
+              headers: dict[str, str] | None = None) -> tuple[int, bytes, Any]:
+        """One `/blob` request (the daemon's attempt files): status, body and response headers."""
+        conn, base = self._make_conn(timeout=120.0)
+        try:
+            conn.request(method, f"{base}/blob?{urllib.parse.urlencode(query)}", body=body,
+                         headers=self._auth_headers(headers))
+            resp = conn.getresponse()
+            return resp.status, resp.read(), resp.headers
+        except (http.client.HTTPException, OSError) as e:
+            raise RuntimeError(f"daemon blob transport error: {e}") from e
+        finally:
+            conn.close()
+
+    def put_attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str, data: bytes, *,
+                         note: str | None = None) -> dict[str, Any]:
+        """`LocalStore.put_attempt_file` on the daemon's store: the bytes as the body of `PUT /blob`."""
+        status, raw, _ = self._blob(
+            "PUT", {"job": job_id, "shard": shard_id, "attempt": int(attempt), "name": name},
+            body=data, headers={"Content-Type": "application/octet-stream",
+                                **({"X-Dasteam-Note": urllib.parse.quote(note)} if note else {})})
+        out = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+        if status == 413:  # over the daemon's file cap: not kept
+            return {"stored": False, "note": out.get("error", f"{name}: over the coordinator's file cap")}
+        if status == 404:
+            raise NotFound(out.get("error", "not found"))
+        if status == 400:
+            raise UsageError(out.get("error", "invalid usage"))
+        if status == 503:
+            raise StoreBusy(out.get("error", "store busy"))
+        if status >= 400:
+            raise RuntimeError(out.get("error", f"daemon blob error {status}"))
+        return out.get("result")
+
+    def get_attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str) -> dict[str, Any] | None:
+        """`LocalStore.get_attempt_file` on the daemon's store (`GET /blob`)."""
+        status, raw, hdrs = self._blob("GET", {"job": job_id, "shard": shard_id, "attempt": int(attempt), "name": name})
+        if status == 404:
+            return None
+        if status >= 400:
+            raise RuntimeError(f"daemon blob error {status}: {raw[:200]!r}")
+        note = hdrs.get("X-Dasteam-Note")
+        return {"data": raw, "size": len(raw), "note": urllib.parse.unquote(note) if note else None}
+
     def stream_events(self, *, timeout: float = 25.0,
                       on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
         """Yield SSE event dicts until timeout or disconnect; `on_connect` fires once subscribed."""

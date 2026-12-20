@@ -20,6 +20,7 @@ from unittest import mock
 from dasteam.config import DasteamConfig, QueueConfig
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue import attempt_files
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.scheduler import RunningShardView, WorkerView, host_capacity
 from dasteam.queue.worker import QueueWorker
@@ -83,6 +84,13 @@ def worker_view(cfg: QueueConfig, name: str = "h", *, cores_effective: float, ou
                       backpressure=backpressure, max_starts=cfg.start_limit(queue_mem_room_gib),
                       capabilities=frozenset(capabilities))
 
+
+
+def shard_log(store: LocalStore, job: dict[str, Any], sid: str) -> str:
+    """The log of shard `sid`'s last attempt of `job` as the coordinator keeps it (delivered by
+    its worker, `attempt_files`); "" when none was."""
+    row = next(s for s in job["shards"] if s["shard_id"] == sid)
+    return attempt_files.log_text(store, job["id"], row) or ""
 
 class Cluster:
     """The dispatcher of `queue_name` on `store`, the coordinator's build server `coordinator`

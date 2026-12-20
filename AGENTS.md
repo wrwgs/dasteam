@@ -27,7 +27,7 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 ## Verification
 Run the full test suite with strict warnings before committing:
 ```bash
-PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -v
+PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -t . -v
 ```
 The tests that run Node (the dashboard JavaScript) or PyTorch skip on a host without it. Submit the whole suite through the repository's sharded recipe and require a final total with 0 skipped:
 ```bash
