@@ -71,6 +71,7 @@ class TestMachineDetails(unittest.TestCase):
         self.job("j-split", ["moderato"])
         self.heartbeat("moderato", 2.0, host="mod.example", cores_effective=16.0, swap_out_mib_s=1.25, throttled_cores=0.75,
                        queue_priv_gib=1.5, mem_headroom_gib=17.0, containment="podman",
+                       disk_free_bytes=412 * 2**30, disk_total_bytes=1888 * 2**30, disk_summary="412g/1.8t free",
                        commit="abc123", checkouts={"ready": 1, "checkouts": 3, "limit": 8, "url": "private"},
                        capabilities={"probes": {"lean": "x", "cargo": "y"}, "has": ["lean"], "absent": {"cargo": "not found"}},
                        units={"u1": {"job_id": "j-split", "shard_id": "s2", "alive": True, "mem_gib": 1.5}})
@@ -96,6 +97,9 @@ class TestMachineDetails(unittest.TestCase):
                           "queue_priv_gib": 1.5, "mem_headroom_gib": 17.0,
                           "capabilities": ["lean"], "capabilities_absent": {"cargo": "not found"}, "cpu_meas": 1.5,
                           "exclusive": True})
+        # Free disk reaches the page as bytes (it formats one figure itself), beside the summary text.
+        self.assertEqual((moderato["disk_free_bytes"], moderato["disk_total_bytes"], moderato["disk_summary"]),
+                         (412 * 2**30, 1888 * 2**30, "412g/1.8t free"))
         self.assertAlmostEqual(moderato["seen_t"], time.time() - 2.0, delta=5.0)
         self.assertEqual(moderato["jobs"], [{"id": "j-split", "label": "label-j-split", "shards": 1, "cores": 1.5, "mem_gib": 1.5}])
         # Offline: when it was last heard from and what does not change between heartbeats; no live values.
@@ -299,7 +303,8 @@ assert.ok(box.textContent.startsWith("@gone offline"), box.textContent);
                                   {"name": "worker", "queue": "default", "machine": "other", "online": True,
                                    "busy_cores": 2.0, "cores_effective": 8.0, "queue_priv_gib": 4.0,
                                    "services_mem_gib": {"web": 1.0}, "local_mem_gib": 2.0, "mem_used_gib": 10.0,
-                                   "mem_headroom_gib": 22.0, "mem_slab_gib": 0.0, "disk_summary": "50g/100g free"}]},
+                                   "mem_headroom_gib": 22.0, "mem_slab_gib": 0.0, "disk_summary": "50g/100g free",
+                                   "disk_free_bytes": 412 * 2**30, "disk_total_bytes": 1888 * 2**30, "commit": "0123456789abcdef"}]},
             "machine_series": {"slots": 120, "step_s": 30, "end_t": t, "since": 100.0,
                                 "machines": {"default": {"dispatcher": {"cpu": [0.3, 0.5], "mem": [40.0, 38.0], "swap": [1024.0, 2048.0]},
                                                          "worker": {"cpu": [0.5, 1.5], "mem": [20.0, 22.0], "swap": [0.0, 1024.0, 2048.0]}}}},
@@ -318,7 +323,10 @@ class N {
 const el = (tag, attrs, ...kids) => {
   const n = new N(tag); attrs = attrs || {}; n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
   n.attrs.title = attrs.title || "";
-  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) n.on[k.slice(2)] = v;
+    else if (v != null && v !== false && k !== "class" && k !== "text") n.attrs[k] = String(v);
+  }
   n.append(...kids.flat().filter(k => k != null).map(k => typeof k === "object" ? k : { nodeType: 3, textContent: String(k), attrs: {}, all() { return [this]; } })); return n;
 };
 const cssColor = name => name;
@@ -343,6 +351,31 @@ for (const row of initial) assert.equal(row.all().filter(n => n.tag === "svg").l
 for (const part of ["Services 1.0G", "Servers 2.0G", "Rest 7.0G", "Free 22G"])
   assert.ok(text(initial[1]).includes(part), `${part}: ${text(initial[1])}`);
 assert.equal(text(initial[1]).includes("50g/100g free"), true);
+// The table: one row per machine; the dot says the state; no label repeats in a row; free disk is
+// the free part alone, its total in the title; the code is the short commit.
+const rows = machineRows(snap).map(machineRow);
+assert.equal(rows.length, 2);
+assert.ok(rows.every(r => r.tag === "tr"));
+const cells = r => r.children.filter(c => c.tag === "td");
+const dot = r => r.all().find(n => (n.className || "").startsWith("mdot"));
+assert.equal(dot(rows[1]).className, "mdot");
+assert.equal(dot(rows[1]).attrs["aria-label"], "online");
+assert.equal(dot(rows[1]).attrs.role, "img");
+assert.deepEqual(cells(rows[1]).slice(2, 6).map(text), ["25%", "10G", "412g", "0123456"], "CPU, memory, free disk, code");
+assert.equal(cells(rows[1])[4].attrs.title, "free of 1.8t: the filesystem containing this machine's work");
+assert.deepEqual(cells(rows[0]).slice(2, 5).map(text), ["25%", "40G", "100g"], "from disk_summary when no byte counts");
+assert.equal(cells(rows[0])[4].attrs.title, "free of 500g: the filesystem containing this machine's work");
+assert.equal(rows.every(r => !/online|offline|CPU|used|running|free/i.test(cells(r).slice(2).map(text).join(" "))), true, "no repeated labels");
+snap.queue.workers.push({ name: "gone", queue: "default", online: false, seen_t: snap.t - 600.0, commit: "fedcba98765", running: 3, mem_used_gib: 9, cpu_busy_pct: 50, disk_free_bytes: 2**30 });
+const off = machineRow(machineRows(snap)[2]);
+assert.equal(dot(off).className, "mdot off");
+assert.equal(dot(off).attrs["aria-label"], "offline");
+assert.deepEqual(cells(off).slice(2).map(text), ["", "", "", "fedcba9", ""], "an offline row keeps its dot, name and code; live cells are empty, not 0");
+snap.queue.workers.pop();
+// The details card heads with the same dot, not the word.
+const head = machineCard(machineRows(snap)[1]).all().find(n => n.className === "chead");
+assert.equal(dot(head).attrs["aria-label"], "online");
+assert.equal(text(head).includes("online"), false);
 // Three machines: an incomplete but online worker shows no invented remainder or zero budget.
 snap.queue.workers.push({ name: "partial", queue: "default" });
 const three = machineRows(snap).map(machineCard);
