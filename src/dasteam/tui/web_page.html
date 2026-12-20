@@ -277,9 +277,17 @@ table.mtable :is(th, td):nth-child(n+3) { text-align: right; padding-left: 6px; 
 table.mtable tr + tr td { border-top: 1px solid var(--line); }
 table.mtable :is(th, td):nth-child(1) { width: 1%; padding-left: 12px; text-align: center; }
 table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; max-width: 0; width: 100%; }
-table.mtable :is(th, td):nth-child(7) { padding-right: 12px; }
-@container (max-width: 520px) { table.mtable :is(th, td):nth-child(5) { padding-right: 12px; } }
-@container (max-width: 340px) { table.mtable :is(th, td):nth-child(4) { padding-right: 12px; } }
+table.mtable :is(th, td):nth-child(8) { padding-right: 12px; }
+@container (max-width: 340px) { table.mtable :is(th, td):nth-child(6) { padding-right: 12px; } }
+/* The last hour: two stacked charts per row (queue CPU, free memory); every row is as tall as one with both. */
+table.mtable tr.mrow { height: 46px; }
+table.mtable tr.mrow td { vertical-align: middle; }
+table.mtable td.mlast { line-height: 0; font-size: 0; padding-top: 3px; padding-bottom: 3px; }
+.mchart { display: block; height: 16px; line-height: 0; }
+.mchart + .mchart { margin-top: 2px; }
+.mchart .wspark { width: 120px; height: 16px; vertical-align: top; }
+@container (max-width: 520px) { .mchart .wspark { width: 72px; } }
+@container (max-width: 420px) { table.mtable tr.mrow { height: 30px; } .mchart.mmem { display: none; } }
 table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 .mdot.off { background: var(--red); }
@@ -1917,6 +1925,25 @@ function machineCpuCell(w) {
   return [budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`, title];
 }
 
+// One of the two charts of a row's "Last hour" cell, on a fixed scale so rows compare: `top` is the value
+// at the chart's top. A gap in the series stays a gap; a machine with less than an hour draws right-aligned.
+function machineChart(w, kind, color, top, label, cls) {
+  const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
+  const values = sr && sr[kind] ? sr[kind] : [];
+  const text = `${w.name}: ${label}, last hour, 30 s steps`;
+  return el("span", { class: "mchart " + cls, title: text, "aria-label": text, role: "img" },
+            values.some(v => v != null) ? sparkNode(values, ms.slots, top, color, 120, 16) : null);
+}
+// Queue CPU (the cores the queue's shards use) from 0 to the worker's CPU budget, free memory from 0 to
+// the machine's total; where that is unknown, to the series' maximum.
+function machineCharts(w) {
+  if (w.online === false) return [];
+  const sr = snap.machine_series && (snap.machine_series.machines[w.queue] || {})[w.name];
+  const top = kind => Math.max(0, ...((sr && sr[kind]) || []).filter(v => v != null));
+  return [machineChart(w, "cpu", "--accent", w.cpu_budget > 0 ? w.cpu_budget : top("cpu"), "queue CPU", "mcpu"),
+          machineChart(w, "mem", "--cyan", w.mem_total_gib > 0 ? w.mem_total_gib : top("mem"), "free memory", "mmem")];
+}
+
 // One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Free mem, Free
 // disk, Code, Running. An offline machine keeps its dot, name and code; its live cells are empty.
 function machineRow(w) {
@@ -1932,6 +1959,7 @@ function machineRow(w) {
     live(cpuText, { title: cpuTitle }),
     live(w.mem_avail_gib != null ? gib(w.mem_avail_gib) : null, { title: machineAvailTitle(w) }),
     live(free, { title: freeTitle }),
+    el("td", { class: "mlast" }, ...machineCharts(w)),
     el("td", { class: "num mcode faint", text: w.commit ? String(w.commit).slice(0, 7) : null }),
     el("td", { class: "num mrun" }, ...(on ? [
       // The marks come first so the counts of every row end at the same right edge, under the header.
@@ -2008,7 +2036,7 @@ function machineHistory(w, kind, color) {
   const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
   const values = sr && sr[kind] ? sr[kind].filter(v => v != null) : [];
   if (!values.length) return null;
-  const label = kind === "cpu" ? "CPU load" : "free memory";
+  const label = kind === "cpu" ? "queue CPU" : "free memory";
   return el("span", { title: `${w.name}: ${label}, last hour, 30 s steps` },
             sparkNode(values, ms.slots, Math.max(0, ...values), color, 84, 16));
 }
@@ -2055,8 +2083,8 @@ function renderMachines(s) {
   const focused = document.activeElement?.dataset?.card;
   const rows = machineRows(s).map(machineRow);
   setText("machinecount", String(rows.length));
-  const heads = ["State", "Machine", "CPU", "Free mem", "Free disk", "Code", "Running"];
-  const th = (text, i) => el("th", { scope: "col", class: i === 5 ? "mcode" : i === 6 ? "mrun" : null },
+  const heads = ["State", "Machine", "CPU", "Free mem", "Free disk", "Last hour", "Code", "Running"];
+  const th = (text, i) => el("th", { scope: "col", class: i === 6 ? "mcode" : i === 7 ? "mrun" : null },
     i === 0 ? el("span", { class: "srtext", text }) : text);
   replace("machinebody", el("table", { class: "mtable" },
     el("thead", {}, el("tr", {}, heads.map(th))), el("tbody", {}, rows)));

@@ -978,8 +978,8 @@ const server = http.createServer((req, res) => {
     await page.evaluate(s => accept(s), snapshot);
     check(await page.locator("#sec-machines").count() === 1, "one placeable Machines card contains all workers");
     check(await page.locator("#machinebody tr.mrow").count() === 2, "two distinct machines share only their publication");
-    check(await page.locator("#machinebody table.mtable thead th").count() === 7
-          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUFreememFreediskCodeRunning",
+    check(await page.locator("#machinebody table.mtable thead th").count() === 8
+          && (await page.locator("#machinebody thead").textContent()).replace(/\s+/g, "") === "StateMachineCPUFreememFreediskLasthourCodeRunning",
           "one header row names the columns once");
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
@@ -1010,12 +1010,20 @@ const server = http.createServer((req, res) => {
     await assertMark("◇", "draining for a waiting exclusive shard");
     check(/^◔\s*◇\s*0$/.test(await page.locator("#machinebody tr.mrow").nth(1).locator("td.mrun").textContent()), "state indicators precede the count");
     // Header and cells of the numeric columns end at the same right edge in every row (content, not box).
-    const edges = await page.locator("#machinebody table").evaluate(t => [2, 3, 4, 6].map(i => {
+    const edges = await page.locator("#machinebody table").evaluate(t => [2, 3, 4, 7].map(i => {
       const right = c => { const r = document.createRange(); r.selectNodeContents(c); return Math.round(r.getBoundingClientRect().right); };
       const cells = [t.tHead.rows[0].cells[i], ...[...t.tBodies[0].rows].map(r => r.cells[i])];
       return cells.filter(c => c.textContent.trim()).map(right);
     }));
     check(edges.every(col => col.length > 1 && col.every(x => Math.abs(x - col[0]) <= 1)), "numeric columns align with their headers: " + JSON.stringify(edges));
+    // Last hour: queue CPU over free memory, labelled, in every online row.
+    const rowCharts = page.locator("#machinebody tr.mrow").nth(1).locator(".mchart");
+    check(await rowCharts.count() === 2 && await rowCharts.nth(0).getAttribute("aria-label") === "worker-b: queue CPU, last hour, 30 s steps"
+          && await rowCharts.nth(1).getAttribute("aria-label") === "worker-b: free memory, last hour, 30 s steps"
+          && await rowCharts.nth(0).locator("svg").count() === 1 && await rowCharts.nth(1).locator("svg").count() === 1,
+          "two labelled charts, queue CPU above free memory");
+    const chartBoxes = await rowCharts.evaluateAll(n => n.map(c => c.getBoundingClientRect().toJSON()));
+    check(chartBoxes[0].bottom <= chartBoxes[1].top + 1 && Math.round(chartBoxes[0].width) === 120, "stacked, each 120 px wide");
     check(await page.locator("#machinebody tr.mrow").first().locator("td.mrun [aria-label]").count() === 0,
           "healthy row has no marks");
     const heights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
@@ -1056,6 +1064,9 @@ const server = http.createServer((req, res) => {
         default: { ...snapshot.machine_series.machines.default, stale: { cpu: [99], mem: [99], swap: [99999] } } } },
     });
     const stale = page.locator("#machinebody tr.mrow").last();
+    check(await stale.locator(".mchart").count() === 0, "an offline row has no charts");
+    const staleHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
+    check(staleHeights.every(h => Math.abs(h - staleHeights[0]) <= 1), "all rows, offline ones too, are equally tall: " + staleHeights);
     check(await stale.locator(".mdot.off").getAttribute("aria-label") === "offline", "offline dot in row");
     check((await stale.locator("td").allTextContents()).slice(2, 5).every(t => t === ""), "offline row's live cells are empty, not 0");
     await capture("machines-1440.png");
@@ -1082,6 +1093,11 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#machinebody tr.mrow").count() === 3, "all three machines on phone");
     check(await page.locator("#machinebody th.mcode").isHidden() && await page.locator("#machinebody th", { hasText: "CPU" }).isVisible()
           && await page.locator("#machinebody th", { hasText: "Free disk" }).isVisible(), "Code hides first on the phone; CPU, memory and free disk stay");
+    check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isVisible()
+          && await page.locator("#machinebody tr.mrow").nth(1).locator(".mmem").isHidden(), "the phone shows the CPU chart only");
+    const phoneHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
+    check(phoneHeights.every(h => Math.abs(h - phoneHeights[0]) <= 1), "equal row heights on the phone: " + phoneHeights);
+    check(await page.locator("#machinebody").evaluate(n => n.scrollWidth <= n.clientWidth + 1), "no sideways scrolling at 390 px");
     check((await page.locator("#sec-machines").boundingBox()).height < 300, "the short phone sheet fits its rows");
     await assertMark("◆", "held by an exclusive shard");
     check(!(await marks.allTextContents()).includes("◇"), "held replaces draining");
@@ -1102,7 +1118,7 @@ const server = http.createServer((req, res) => {
     const box = await page.locator("#sec-machines").boundingBox();
     check(box.x >= 0 && box.x + box.width <= 390, "the full Machines sheet fits the phone viewport");
     const cpuTitle = await details.locator(".wmetrics").first().locator("span[title='machine CPU load']").locator("xpath=following-sibling::*[1]").getAttribute("title");
-    check(cpuTitle === "dashboard: CPU load, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
+    check(cpuTitle === "dashboard: queue CPU, last hour, 30 s steps", "the CPU history follows its figure and names last hour at 30 s steps");
     const freeTitle = await details.locator(".mfree").first().locator("xpath=./span[contains(@title, 'free memory')]").getAttribute("title");
     check(freeTitle === "dashboard: free memory, last hour, 30 s steps", "Free 20G and its curve share one unit with the named interval");
     const freeUnit = await details.locator(".mfree").first().evaluate(unit => ({
