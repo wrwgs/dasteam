@@ -1724,11 +1724,16 @@ class Dispatcher:
         """Run one scheduling & monitoring tick: its phases (below) over one state (`TickState`)."""
         started_ns = time.monotonic_ns()
         st = self._tick_inputs(drain)
+        ends = {"inputs": time.monotonic_ns()}
         self._reconcile(st)
+        ends["reconcile"] = time.monotonic_ns()
         self._memory_pressure(st)
+        ends["memory_pressure"] = time.monotonic_ns()
         self._plan_and_start(st)
+        ends["plan_and_start"] = time.monotonic_ns()
         self._publish_commands(st)
-        return self._summaries(st, started_ns)
+        ends["publish"] = time.monotonic_ns()
+        return self._summaries(st, started_ns, ends)
 
     def _tick_inputs(self, drain: bool) -> TickState:
         """The tick's inputs: its time, the history, the accounts, the hold, the active jobs, the
@@ -2656,7 +2661,7 @@ class Dispatcher:
                     new_cmd["tree_jobs"] = new_trees
                 self._set_worker_cmd(wname, new_cmd)
 
-    def _summaries(self, st: TickState, started_ns: int) -> dict[str, Any]:
+    def _summaries(self, st: TickState, started_ns: int, ends: dict[str, int]) -> dict[str, Any]:
         """Admission control, the tick's event and summary, the waits, the accounts."""
         waits: dict[str, int] = {}
         for why in st.plan_res.blocked_reasons.values():
@@ -2774,7 +2779,14 @@ class Dispatcher:
         for k in [k for k in self._idle_since if k not in live_stalled]:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
-        tick_ev["duration_ms"] = (time.monotonic_ns() - started_ns) / 1_000_000
+        ends["summaries"] = time.monotonic_ns()
+        tick_ev["duration_ms"] = (ends["summaries"] - started_ns) / 1_000_000
+        phase_ms = {}
+        previous = started_ns
+        for phase, end in ends.items():
+            phase_ms[phase] = (end - previous) / 1_000_000
+            previous = end
+        tick_ev["phase_ms"] = phase_ms
         self.events.event("tick", st.now, **tick_ev)
         return tick_summary
 
