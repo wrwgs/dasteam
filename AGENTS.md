@@ -6,7 +6,9 @@ Guidance for coding agents working in `dasteam`. See [DESIGN.md](DESIGN.md) for 
 Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and Stop hooks **directly to this checkout**. Edits to `src/dasteam/`, `bin/`, or `skills/` take effect immediately across running sessions. Never test against the live `$DASTEAM_HOME` database — always use a temporary directory (`--home` or `tempfile.TemporaryDirectory()`).
 
 ## Repository Map
-- `bin/{dasteam,msg,queue}` — portable Python 3 live-checkout launchers (no venv / `PYTHONPATH` required).
+- `bin/` — portable live-checkout launchers (`dasteam`, `msg`, `queue`, and
+  `dasteam-archive-send`), the retired `dasteam_ctrl` command's migration notice, and the
+  privileged Linux helper `dasteam-cgroup-setup`.
 - `src/dasteam/store/` — SQLite WAL + FTS5 `LocalStore` (`db.py`), HTTP/UDS `RemoteStore` (`client.py`), `ArtifactStore` (`artifacts.py`).
 - `src/dasteam/platform/` — macOS + Linux + container-aware `metrics.py`, cgroup v2 / POSIX `containment.py`, and `statfs`-based `fstype.py`.
 - `src/dasteam/msg/` — mailbox service (`wait_for_mail` in-process heartbeats, burst coalescing, cold-context deferral) & CLI.
@@ -14,6 +16,10 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 - `src/dasteam/daemon/` — optional HTTP+SSE bridge (`server.py`), non-LLM SLA/memory `monitor.py`, zero-token Codex `watch.py`.
 - `src/dasteam/adapters/` — Claude Code, Codex (RFC 6455 WS over Unix socket), and `agy` session detection, Stop hook (`stop_hook.py`), and `install.py`.
 - `src/dasteam/tui/` — `dasteam top`: `snapshot.py` gathers the data once; `top.py` renders it for the terminal, `web.py` + `web_page.html` serve it as a live page (`--http`).
+- `src/dasteam/managed/` — managed tmux sessions, the bridge, and team orchestration.
+- `src/dasteam/scratch/` — scratch storage, usage accounting, and cleanup.
+- `src/dasteam/train/` — optional PyTorch predictor training and evaluation.
+- `scripts/` and `tests/` — development tools and the sharded unittest suite.
 - `skills/{team,queue}/` — lean generic agent skills (`SKILL.md` + on-demand `references/`).
 
 ## Design Invariants (Do Not Break)

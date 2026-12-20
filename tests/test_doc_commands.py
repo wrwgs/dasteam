@@ -11,6 +11,7 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
+from dasteam.adapters import install
 from dasteam.cli import build_parser as dasteam_parser
 from dasteam.msg.cli import build_parser as msg_parser
 from dasteam.queue.cli import build_parser as queue_parser
@@ -33,6 +34,12 @@ def command_lines(page: Path) -> list[tuple[int, str]]:
 
 
 class TestDocCommands(unittest.TestCase):
+    def test_installer_layout_documents_every_shared_launcher(self) -> None:
+        match = re.search(r"bin/\{([^}]+)\}", install.__doc__ or "")
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertCountEqual(match[1].split(","), install.LAUNCHERS)
+
     def test_the_pages_show_command_lines(self) -> None:
         for page in PAGES:
             self.assertTrue(command_lines(ROOT / page), page)

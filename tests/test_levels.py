@@ -186,6 +186,7 @@ class TestLevelTexts(unittest.TestCase):
         # Every text that tells an agent how to declare uses levels.
         texts = [p for d in ("skills", "src") for p in (self.ROOT / d).rglob("*") if p.suffix in (".md", ".py", ".html")]
         texts += [self.ROOT / "README.md", self.ROOT / "DESIGN.md"]
+        texts.extend((self.ROOT / "docs").rglob("*.md"))
         offenders = [str(p.relative_to(self.ROOT)) for p in texts
                      if any(f in p.read_text(encoding="utf-8") for f in ("--free <n>", "--free N]", "--free N "))]
         self.assertEqual(offenders, [])

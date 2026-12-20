@@ -5,7 +5,7 @@ containers or hosts:
   <prefix>/
     lib/dasteam/    (copied package, or symlink to repo src/dasteam with --editable)
     skills/{team,queue}/
-    bin/{dasteam,msg,queue}   (portable Python 3 launchers — no compiled venv binaries)
+    bin/{dasteam,msg,queue,dasteam-archive-send}   (portable Python 3 launchers)
 
 Each container (or native home) then links `~/.local/bin/*`, CLI skills, and Stop hooks
 to `<prefix>` via `<prefix>/bin/dasteam install --bin-dir ~/.local/bin --cli all`.
