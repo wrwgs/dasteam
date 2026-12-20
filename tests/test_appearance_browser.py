@@ -33,6 +33,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_two_windows_on_two_teams_keep_their_arrangements(self) -> None:
         subprocess.run(["node", "-e", TEAMS_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_selected_text_reads_in_every_palette(self) -> None:
+        subprocess.run(["node", "-e", SELECTION_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_two_tabs_settle(self) -> None:
         subprocess.run(["node", "-e", SETTLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
@@ -168,12 +171,19 @@ const server = http.createServer((req, res) => {
       const label = `${item.id} ${mode}`;
       check(actual.pageBackground === rgb(expected.bg), `${label} page background`);
       check(actual.pageText === rgb(expected.text), `${label} page text`);
+      // The palette's selection pair as published where it reads (4.5:1), else its colour with text that
+      // does (selectionPair; test_selected_text_reads_in_every_palette measures it as painted).
+      const reads = (fg, bg) => page.evaluate(([fg, bg]) => contrastRatio(fg, bg) >= 4.5, [fg, bg]);
+      const published = await reads(expected.selectionText, expected.selection);
+      const hexOf = css => "#" + css.match(/\d+/g).slice(0, 3).map(v => Number(v).toString(16).padStart(2, "0")).join("");
       check(actual.selectionBackground === rgb(expected.selection), `${label} page selection background`);
-      check(actual.selectionForeground === rgb(expected.selectionText), `${label} page selection text`);
+      check(published ? actual.selectionForeground === rgb(expected.selectionText) : await reads(hexOf(actual.selectionForeground), expected.selection),
+            `${label} page selection text`);
       check(actual.terminalBackground === actual.expectedTerminalBackground, `${label} terminal background resolves its palette`);
       check(actual.terminalForeground === expected.text, `${label} terminal text`);
       check(actual.terminalSelectionBackground === expected.selection, `${label} terminal selection background`);
-      check(actual.terminalSelectionForeground === expected.selectionText, `${label} terminal selection text`);
+      check(published ? actual.terminalSelectionForeground === expected.selectionText : await reads(actual.terminalSelectionForeground, expected.selection),
+            `${label} terminal selection text`);
     }
     console.log(`Appearance Chromium checks: ${checks}`);
   } finally {
@@ -940,6 +950,129 @@ TEAMS_BROWSER = STATE_SERVER + r"""
     check(await fresh.evaluate(() => localStorage.getItem("dasteam-layout") === null && localStorage.getItem("dasteam-layout:all") !== null),
           "the record of before is gone; the all-teams view has it");
     console.log(`Two windows on two teams Chromium checks: ${checks}/9`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# The owner (12-19): selecting text in a terminal card in dark mode gave white text on a light
+# highlight. Selected text must read (4.5:1) in every palette, by day and by night: on the page (a
+# textarea, an input, text) and in a terminal, wherever the selection is (default, dim, bold, ANSI,
+# bright, inverse and true-colour text, a prompt line with its own background, the scrollback). The
+# terminal is measured as painted: per line of a screenshot, its most frequent colour (the
+# selection) against the colour that contrasts most with it among the next ones (the text).
+SELECTION_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path"), zlib = require("node:zlib");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+// A PNG screenshot's pixels, rows of [r, g, b].
+function pixels(png) {
+  let i = 8, data = [], w = 0, h = 0, bpp = 4;
+  while (i < png.length) {
+    const len = png.readUInt32BE(i), type = png.toString("ascii", i + 4, i + 8), body = png.subarray(i + 8, i + 8 + len);
+    if (type === "IHDR") { w = body.readUInt32BE(0); h = body.readUInt32BE(4); bpp = body[9] === 6 ? 4 : 3; }
+    if (type === "IDAT") data.push(body);
+    i += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(data)), stride = w * bpp, rows = [];
+  let prev = Buffer.alloc(stride);
+  for (let y = 0, o = 0; y < h; y++, o += stride + 1) {
+    const f = raw[o], line = Buffer.from(raw.subarray(o + 1, o + 1 + stride));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? line[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+      const p = a + b - c, pr = Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : Math.abs(p - b) <= Math.abs(p - c) ? b : c;
+      line[x] = (line[x] + [0, a, b, (a + b) >> 1, pr][f]) & 255;
+    }
+    rows.push(Array.from({ length: w }, (_, x) => [line[x * bpp], line[x * bpp + 1], line[x * bpp + 2]]));
+    prev = line;
+  }
+  return rows;
+}
+const hex = c => "#" + c.map(v => v.toString(16).padStart(2, "0")).join("");
+// The contrast ratio (WCAG 2) of two #rrggbb colours, computed here, not by the page.
+const contrast = (a, b) => {
+  const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+    .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+};
+const rgbHex = css => hex(css.match(/\d+/g).slice(0, 3).map(Number));
+const LINES = ["plain", "\x1b[2mdim", "\x1b[1mbold", ...[30, 31, 32, 33, 34, 35, 36, 37, 90, 91, 92, 93, 94, 95, 96, 97].map(n => `\x1b[${n}mansi${n}`),
+               "\x1b[7minverse", "\x1b[2;7mdim inverse", "\x1b[38;2;255;255;255mwhite", "\x1b[48;2;55;55;55m\x1b[38;2;230;230;230m> prompt line  "]
+  .map(t => t + "\x1b[0m" + " MMMMMMMMMMMM".slice(0, Math.max(0, 16 - t.replace(/\x1b\[[\d;]*m/g, "").length)));
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  const failures = [];
+  let checks = 0;
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(() => loadXterm());
+    const names = await page.evaluate(() => PALETTE_NAMES);
+    for (const phase of ["dark", "light"]) for (const palette of names) {
+      const where = `${phase} ${palette}`;
+      // The page: each kind of text entry, and text.
+      const pagePairs = await page.evaluate(([phase, palette]) => {
+        appearance = { v: 1, mode: phase, pairs: { light: { page: palette, terminal: palette }, dark: { page: palette, terminal: palette } } };
+        applyAppearance();
+        const kinds = { textarea: document.getElementById("maildraft"), input: document.createElement("input"), text: document.createElement("div") };
+        document.body.append(kinds.input, kinds.text);
+        const out = Object.fromEntries(Object.entries(kinds).map(([k, e]) => { const s = getComputedStyle(e, "::selection"); return [k, [s.color, s.backgroundColor]]; }));
+        kinds.input.remove(); kinds.text.remove();
+        return out;
+      }, [phase, palette]);
+      for (const [kind, [fg, bg]] of Object.entries(pagePairs)) {
+        const r = contrast(rgbHex(fg), rgbHex(bg));
+        checks++; if (r < 4.5) failures.push(`${where} page ${kind}: ${rgbHex(fg)} on ${rgbHex(bg)} ${r.toFixed(2)}`);
+      }
+      // A terminal card's terminal with the page's theme, 40 lines of scrollback and the probe lines.
+      const lineH = await page.evaluate(async lines => {
+        document.getElementById("xtprobe")?.remove();
+        const host = Object.assign(document.createElement("div"), { id: "xtprobe" });
+        Object.assign(host.style, { position: "fixed", left: "0", top: "0", width: "420px", height: `${(lines.length + 1) * 26}px`, zIndex: 99999 });
+        document.body.append(host);
+        window.xtp?.dispose();
+        const xt = window.xtp = new Terminal({ cursorBlink: false, fontSize: 20, scrollback: 500, theme: termTheme(), fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
+        xt.open(host);
+        await new Promise(r => xt.write([...lines, ...lines].join("\r\n"), r));
+        xt.focus();
+        xt.selectAll();
+        return host.querySelector(".xterm-rows > div").getBoundingClientRect().height;
+      }, LINES);
+      for (const at of ["bottom", "top"]) {  // the last screen, and the scrollback
+        if (at === "top") await page.evaluate(() => xtp.scrollToTop());
+        await page.waitForTimeout(50);
+        const rows = pixels(await page.screenshot({ clip: { x: 0, y: 0, width: 400, height: Math.floor(lineH * LINES.length) } }));
+        for (let i = 0; i < LINES.length; i++) {
+          const count = new Map();
+          for (const row of rows.slice(Math.round(i * lineH) + 2, Math.round((i + 1) * lineH) - 2))
+            for (const c of row) { const k = hex(c); count.set(k, (count.get(k) || 0) + 1); }
+          const ranked = [...count.entries()].sort((a, b) => b[1] - a[1]).map(e => e[0]);
+          const bg = ranked[0];
+          const r = Math.max(...ranked.slice(1, 8).map(c => contrast(bg, c)));
+          checks++; if (r < 4.5) failures.push(`${where} terminal ${at} line ${JSON.stringify(LINES[i].replace(/\x1b/g, "ESC").slice(0, 24))}: ${r.toFixed(2)} on ${bg}`);
+        }
+      }
+    }
+    assert.deepEqual(failures, [], `selected text below 4.5:1:\n${failures.join("\n")}`);
+    console.log(`Selected text Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

@@ -144,7 +144,8 @@
   --hover: light-dark(#b7c1e3, #283457); --chip: light-dark(#b7c1e3, #283457);
   --selection: light-dark(#b7c1e3, #283457); --selection-text: light-dark(#3760bf, #c0caf5);
 }
-::selection { background: var(--selection); color: var(--selection-text); }
+/* The selection's pair is the palette's, made readable (selectionPair, set by applyAppearance). */
+::selection { background: var(--selection-pair-bg, var(--selection)); color: var(--selection-pair-text, var(--selection-text)); }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 /* The vertical scrollbar's room is kept whether or not the page scrolls, so the width the cards are
@@ -1608,6 +1609,34 @@ function when(ts) {
 // A palette colour as a computed colour (`#rrggbb`): a custom property holding `light-dark(day, night)`
 // reads back as that text, not as the colour in force, so the colour is read from an element that
 // uses it. For what takes a colour as a value (a terminal's theme, an SVG attribute, a meta tag).
+// The contrast ratio (WCAG 2) of two #rrggbb colours, from 1 to 21.
+function contrastRatio(a, b) {
+  const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+    .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+}
+// `a` moved toward `b` by `t` (0 to 1), #rrggbb.
+function mixColor(a, b, t) {
+  const ch = (h, i) => parseInt(h.slice(i, i + 2), 16);
+  return "#" + [1, 3, 5].map(i => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).padStart(2, "0")).join("");
+}
+// What selected text is drawn in, from a palette's selection colour (`sel`), its text and its
+// background: on the selection colour, whichever of text and background reads better; when that
+// reads below 4.5:1, the one of them nearer black or white (the one that reads better on the
+// selection colour) moved toward it until it does, which it does at the latest there (black or
+// white reads at least 4.58:1 on any colour). One rule for every palette, the page's and the
+// terminals' (termTheme); the selection colour stays the palette's.
+function selectionPair(sel, text, back) {
+  const best = contrastRatio(text, sel) >= contrastRatio(back, sel) ? text : back;
+  if (contrastRatio(best, sel) >= 4.5) return { background: sel, foreground: best };
+  const end = contrastRatio("#000000", sel) >= contrastRatio("#ffffff", sel) ? "#000000" : "#ffffff";
+  const lighter = contrastRatio(text, "#000000") >= contrastRatio(back, "#000000") ? text : back;
+  const start = end === "#ffffff" ? lighter : (lighter === text ? back : text);
+  let ink = start;
+  for (let t = 0.05; contrastRatio(ink, sel) < 4.5 && t < 1; t += 0.05) ink = mixColor(start, end, t);
+  return { background: sel, foreground: contrastRatio(ink, sel) < 4.5 ? end : ink };
+}
 function cssColor(name, palette = null) {
   const probe = document.createElement("span");
   if (palette) { probe.className = "palette-scope"; probe.dataset.palette = palette; }
@@ -1721,6 +1750,9 @@ function applyAppearance() {
   root.dataset.theme = active.phase;
   root.dataset.palette = active.page;
   root.dataset.terminalPalette = active.terminal;
+  const sel = selectionPair(cssColor("--selection"), cssColor("--text"), cssColor("--bg"));
+  root.style.setProperty("--selection-pair-bg", sel.background);
+  root.style.setProperty("--selection-pair-text", sel.foreground);
   renderAppearanceControls();
   updateThemeColor();
 }
@@ -3335,8 +3367,12 @@ function termTheme() {
   const v = cssColor;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   const palette = PALETTE_NAMES.includes(root.dataset.terminalPalette) ? root.dataset.terminalPalette : root.dataset.palette;
-  return { background: v("--term", palette), foreground: v("--text", palette), cursor: v("--text", palette), cursorAccent: v("--term", palette),
-           ...TERM_PALETTES[palette][dark ? "night" : "day"] };
+  const colors = TERM_PALETTES[palette][dark ? "night" : "day"], background = v("--term", palette), foreground = v("--text", palette);
+  // Selected text in the selection's pair (selectionPair): its foreground replaces every cell's
+  // colour (default, dim, bold, ANSI, inverse alike), also while the terminal does not have the focus.
+  const sel = selectionPair(colors.selectionBackground, foreground, background);
+  return { background, foreground, cursor: foreground, cursorAccent: background, ...colors,
+           selectionBackground: sel.background, selectionInactiveBackground: sel.background, selectionForeground: sel.foreground };
 }
 function termRetheme() {
   const theme = termTheme();

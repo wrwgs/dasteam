@@ -731,6 +731,7 @@ const matchMedia = q => ({ matches: scheme === "dark", addEventListener: (ev, f)
 const term = { cards: new Map() };
 function applyAppearance() { appearanceChanged(); }
 eval(pick(/^const PALETTE_NAMES = .*$/m).replace("const", "var") + pick(/^const TERM_PALETTES = \{.*?^\};/ms).replace("const", "var")
+    + ["contrastRatio", "mixColor", "selectionPair"].map(n => pick(new RegExp("^function " + n + "\\(.*?^\\}", "ms"))).join("\n")
     + pick(/^function cssColor\(name, palette = null\) \{.*?^\}/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
      + pick(/^function updateThemeColor\(\) \{.*?^\}/ms) + pick(/^function appearanceChanged\(\) .*$/m)
      + pick(/^new MutationObserver\(appearanceChanged\).*?\n[^\n]*$/ms) + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m)
@@ -773,7 +774,13 @@ for (const palette of PALETTE_NAMES) for (const mode of ["day", "night"]) {
   // The page colours are the ones in force, not the `light-dark(...)` text of the variable.
   assert.deepEqual([t.background, t.foreground, t.cursor, t.cursorAccent],
                    [vars[scheme]["--term"], vars[scheme]["--text"], vars[scheme]["--text"], vars[scheme]["--term"]]);
-  for (const [name, colour] of Object.entries(expected)) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
+  for (const [name, colour] of Object.entries(expected))
+    if (!name.startsWith("selection")) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
+  // The selection drawn: the palette's selection colour with text that reads on it (selectionPair),
+  // the same whether or not the terminal has the focus.
+  const pair = selectionPair(expected.selectionBackground, t.foreground, t.background);
+  assert.deepEqual([t.selectionBackground, t.selectionForeground, t.selectionInactiveBackground], [pair.background, pair.foreground, pair.background]);
+  assert.ok(contrastRatio(t.selectionForeground, t.selectionBackground) >= 4.5, `${palette} ${mode} selection reads`);
   if (OFFICIAL[palette]) {
     const official = OFFICIAL[palette][mode];
     assert.deepEqual(ANSI.map(name => expected[name]), official.colors, `${palette} ${mode} official ANSI`);
