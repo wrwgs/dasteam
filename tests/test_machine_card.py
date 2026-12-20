@@ -41,10 +41,10 @@ class TestMachineDetails(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def job(self, job_id: str, hosts: list[str]) -> None:
+    def job(self, job_id: str, hosts: list[str], *, queue_name: str = "default") -> None:
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
         manifest["shards"] = [{**manifest["shards"][0], "id": f"s{i}"} for i in range(len(hosts))]
-        self.store.submit_job(job_id=job_id, queue_name="default", who="Priam", team="t1", prio="medium",
+        self.store.submit_job(job_id=job_id, queue_name=queue_name, who="Priam", team="t1", prio="medium",
                               label=f"label-{job_id}", manifest=manifest)
         self.store.update_job_state(job_id=job_id, state="running", shards=[
             {"shard_id": f"s{i}", "state": "running", "started_at": time.time(),
@@ -99,6 +99,22 @@ class TestMachineDetails(unittest.TestCase):
         self.assertEqual(gone, {"name": "gone", "queue": "default", "host": "gone.example", "containment": "none", "cores_effective": 4.0, "capabilities": ["lean"], "online": False,
                                 "seen_t": gone["seen_t"]})
         self.assertAlmostEqual(gone["seen_t"], time.time() - 600.0, delta=5.0)
+
+    def test_snapshot_collects_metrics_and_workers_from_a_jobs_queue(self) -> None:
+        self.job("j-other-queue", ["presto"], queue_name="other")
+        self.store.set_queue_meta("other", "last_tick", {
+            "t": time.time(),
+            "job_cpu_by_host": {"j-other-queue": {"presto": 1.5}},
+            "job_mem_gib": {"j-other-queue": 5.0},
+            "workers": {"presto": {"running": 1, "cpu_meas": 1.5}},
+        })
+
+        snap = collect(self.store, self.cfg, _sampler())
+        [job] = snap["jobs"]
+        self.assertEqual((job["cpu_cores"], job["mem_gib"]), (1.5, 5.0))
+        [worker] = snap["queue"]["workers"]
+        self.assertEqual((worker["queue"], worker["name"]), ("other", "presto"))
+        self.assertEqual([row["id"] for row in worker["jobs"]], ["j-other-queue"])
 
     def test_unknown_values_are_absent(self) -> None:
         # A worker the dispatcher lists without a heartbeat row (an older worker, a test): nothing the
