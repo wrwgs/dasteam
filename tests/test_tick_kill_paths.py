@@ -169,8 +169,12 @@ def run_scenario(name: str) -> list[Any]:
     with tempfile.TemporaryDirectory() as td, \
             mock.patch.object(time, "time", lambda: clock[0]), \
             mock.patch.object(uuid, "uuid4", lambda: uuid.UUID(int=rng.getrandbits(128), version=4)), \
-            mock.patch.object(dmod, "host_name", lambda: "dispatcher-host"):
+            mock.patch.object(dmod, "host_name", lambda: "dispatcher-host"), \
+            mock.patch.dict(os.environ, {"DASTEAM_TZ": ""}):
         root = Path(td)
+        (root / "home").mkdir()
+        # The day admission control counts its refusals in starts at midnight of this zone, not the host's.
+        (root / "home" / "config.toml").write_text('timezone = "UTC"\n')
         cfg = load_config(home=root / "home", allow_unsafe_fs=True)
         cfg.queues["q"] = QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0)
         store = LocalStore(cfg)
