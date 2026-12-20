@@ -1414,7 +1414,7 @@ def cmd_out(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         raise UsageError(f"no shard {args.shard_id!r} of job {args.job_id!r}")
     attempt = args.attempt or int(sh.get("attempts") or 0)
     if not args.name:
-        for f in store.list_attempt_files(args.job_id, args.shard_id, attempt):
+        for f in store.list_attempt_files(job_id=args.job_id, shard_id=args.shard_id, attempt=attempt):
             if str(f["name"]).startswith("out/"):
                 print(f"{f['name'][4:]}\t{f['size']}" + (f"\t{f['note']}" if f.get("note") else ""))
         return 0
