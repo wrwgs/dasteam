@@ -30,6 +30,12 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_asleep_member_remove_confirmation(self) -> None:
         subprocess.run(["node", "-e", MEMBER_REMOVE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_two_tabs_settle(self) -> None:
+        subprocess.run(["node", "-e", SETTLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
+    def test_arrangement_and_team_survive_reload_team_change_and_tabs(self) -> None:
+        subprocess.run(["node", "-e", STATE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
 BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -594,3 +600,174 @@ const server = http.createServer((req, res) => {
 
 if __name__ == "__main__":
     unittest.main()
+
+# The owner (12-19): "Every time we reload web, my card arrangement is lost, often also it resets to
+# some arbitrary team." Terminal cards in a column of their own, another team shown, a reload, and a
+# second tab of the same browser: the arrangement and each tab's team survive.
+STATE_SERVER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const member = name => ({ name, cli: "claude", role: "developer", model: "opus", host: null, state_known: true, session: { running: true, activity: 100 } });
+const snapshot = {
+  t: 2000, clock: "13:00 PST", timezone: "America/Los_Angeles", token: "browser-token", page: "state-test",
+  ui: { team: "alpha", layout: { top: ["team", "queue", "prs", "alerts", "tasks", "messages"] } },
+  host: { cpu_busy_pct: 0, cores_effective: 1, runq: 0, mem_used_gib: 0, mem_total_gib: 1,
+          mem_headroom_gib: 1, mem_slab_gib: 0, disk_summary: "", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { running: 0, ready: 0, delivered: null, workers: [], mem: null, model: {} },
+  roster: ["Ares", "Bob", "Cyd"].map((agent, i) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
+                                                        topics: [i ? "beta" : "alpha"], age_s: 5 })),
+  jobs: [], prs: [], alerts: [], messages: [], tasks: [], mail: null, questions: [],
+  managed: [{ topic: "alpha", host: "central", online: true, shells: [], members: [member("Ares")] },
+            { topic: "beta", host: "central", online: true, shells: [], members: [member("Bob"), member("Cyd")] }],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  if (url.pathname === "/api/events") {  // the dashboard's stream: the whole snapshot first
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: " + JSON.stringify(snapshot) + "\n\n");
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+// The cards on the page, column by column, by their card ids; the selected team.
+const shown = page => page.evaluate(() => [...document.querySelector("main").children].map(w => [...w._box.children].map(n => n._cardId || n.id.replace(/^sec-/, ""))));
+const team = page => page.evaluate(() => [ui.topic, document.getElementById("teamselect").value]);
+const loaded = async page => {  // the first snapshot rendered: its cards placed in the columns
+  await page.waitForFunction(() => snap && [...document.querySelector("main").children].some(w => w._box && w._box.children.length));
+};
+"""
+
+STATE_BROWSER = STATE_SERVER + r"""
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    const a = await context.newPage();
+    a.on("pageerror", error => console.error("Page error:", error));
+    await a.goto(url); await loaded(a);
+    // Tab A: team beta, Bob's and Cyd's terminals in a column of their own, Cyd sized.
+    await a.selectOption("#teamselect", "beta");
+    await a.locator(".tmember").filter({ hasText: "Bob" }).click();
+    await a.locator(".tmember").filter({ hasText: "Cyd" }).click();
+    await a.evaluate(() => {
+      layoutChange(layoutAddColumn);
+      const col = layoutRec().cols.at(-1).id, bob = termId("beta", "bob"), cyd = termId("beta", "cyd");
+      layoutChange(r => layoutMove(r, bob, col, 0, layoutShown(r)));
+      layoutChange(r => layoutMove(r, cyd, col, 1, layoutShown(r)));
+      layoutChange(r => layoutSizeCard(r, cyd, 480));
+    });
+    const arranged = [["team", "queue", "prs"], ["messages", "tasks", "alerts"], ["term:beta/bob", "term:beta/cyd"]];
+    check(JSON.stringify(await shown(a)) === JSON.stringify(arranged), "the terminals are in a column of their own");
+    // Another team shown, then a reload, then beta again: the column is back as arranged.
+    await a.selectOption("#teamselect", "alpha");
+    check(JSON.stringify(await shown(a)) === JSON.stringify(arranged.slice(0, 2)), "alpha shows no column of beta's");
+    await a.reload(); await loaded(a);
+    check(JSON.stringify(await team(a)) === JSON.stringify(["alpha", "alpha"]), "the reload keeps the selected team");
+    await a.selectOption("#teamselect", "beta");
+    check(JSON.stringify(await shown(a)) === JSON.stringify(arranged), `beta shown again: its column as arranged (${JSON.stringify(await shown(a))})`);
+    check(await a.evaluate(() => term.cards.get(termId("beta", "cyd")).box.style.height) === "480px", "at its height");
+    await a.reload(); await loaded(a);
+    check(JSON.stringify(await team(a)) === JSON.stringify(["beta", "beta"]) && JSON.stringify(await shown(a)) === JSON.stringify(arranged),
+          `a reload in beta: the team and the arrangement (${JSON.stringify([await team(a), await shown(a)])})`);
+
+    // Tab B of the same browser, on alpha. Tab A's team and B's are each the tab's own.
+    const b = await context.newPage();
+    await b.goto(url); await loaded(b);
+    check(JSON.stringify(await team(b)) === JSON.stringify(["beta", "beta"]), "a new tab starts at the browser's last team");
+    await b.selectOption("#teamselect", "alpha");
+    await a.reload(); await loaded(a);
+    check(JSON.stringify(await team(a)) === JSON.stringify(["beta", "beta"]), "a reload of A keeps A's team, not the one B selected");
+    // A moves a card; B, which loaded the record before, then changes it (opens Ares): A's move stays.
+    await a.evaluate(() => layoutChange(r => layoutMove(r, "alerts", 0, 0, layoutShown(r))));
+    await b.waitForFunction(() => layoutRec().cols[0].cards[0].id === "alerts");
+    await b.locator(".tmember").filter({ hasText: "Ares" }).click();
+    await b.waitForFunction(() => layoutRec().open.includes(termId("alpha", "ares")));
+    await a.reload(); await loaded(a);
+    const after = await shown(a);
+    check(after[0][0] === "alerts" && JSON.stringify(after[2]) === JSON.stringify(arranged[2]), `B's change keeps A's move (${JSON.stringify(after)})`);
+    // B closes Ares's terminal: A, which follows the record, has it closed too.
+    await a.selectOption("#teamselect", "alpha");
+    await a.waitForFunction(() => term.cards.get(termId("alpha", "ares")).open);
+    await b.locator(".tcard .x").first().click();
+    await a.waitForFunction(() => !term.cards.get(termId("alpha", "ares")).open);
+    check(true, "a terminal closed in B is closed in A");
+    console.log(`Arrangement and team across reloads and tabs Chromium checks: ${checks}/10`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+# Two tabs share the record and follow each other's writes (the `storage` event). Each reconciles it
+# with its own cards shown, which differ: a file card open in one tab only, a narrow tab beside a wide
+# one, a tab whose first snapshot has not arrived. They settle: after a user's change, no tab writes
+# the record again.
+SETTLE_BROWSER = STATE_SERVER + r"""
+const writes = async page => page.evaluate(() => window.layoutWrites);
+const quiet = async (tabs, message) => {  // no write of the record in any tab for two seconds
+  const before = await Promise.all(tabs.map(writes));
+  await tabs[0].waitForTimeout(2000);
+  const after = await Promise.all(tabs.map(writes));
+  check(JSON.stringify(before) === JSON.stringify(after), `${message}: writes ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+};
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    await context.addInitScript(() => {  // count this tab's writes of the record
+      window.layoutWrites = 0;
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) { if (k === "dasteam-layout") window.layoutWrites++; return set.call(this, k, v); };
+    });
+    const a = await context.newPage(), b = await context.newPage();
+    for (const p of [a, b]) { p.on("pageerror", error => console.error("Page error:", error)); await p.goto(url); await loaded(p); }
+    await a.selectOption("#teamselect", "beta");
+    await b.selectOption("#teamselect", "beta");
+    await a.locator(".tmember").filter({ hasText: "Bob" }).click();
+    await quiet([a, b], "a terminal opened in A");
+    // A opens the file card from Bob's terminal; B has none open.
+    await a.evaluate(() => fileGo(term.cards.get(termId("beta", "bob")), {}));
+    await quiet([a, b], "the file card open in A only");
+    check((await shown(a)).flat().includes("file") && !(await shown(b)).flat().includes("file"), "A shows the file card, B does not");
+    // A moves it; then closes it.
+    await a.evaluate(() => layoutChange(r => layoutMove(r, "file", layoutRec().cols[1].id, 0, layoutShown(r))));
+    await quiet([a, b], "the file card moved in A");
+    check((await shown(a))[1][0] === "file", `it is where A moved it, at once (${JSON.stringify(await shown(a))})`);
+    await a.evaluate(() => setFileOpen(false));
+    await quiet([a, b], "the file card closed in A");
+    // A tab whose snapshot has not arrived, and a narrow tab beside the wide one.
+    const c = await context.newPage();
+    await c.route("**/api/events", route => route.abort());
+    await c.goto(url);
+    const d = await context.newPage();
+    await d.setViewportSize({ width: 600, height: 900 });
+    await d.goto(url); await loaded(d);
+    await a.evaluate(() => layoutChange(r => layoutMove(r, "alerts", layoutRec().cols[0].id, 0, layoutShown(r))));
+    await quiet([a, b, c, d], "a move in A beside a narrow tab and one without a snapshot");
+    check(await d.evaluate(() => layoutRec().cols[0].cards[0].id) === "alerts", "the narrow tab has A's move");
+    console.log(`Two tabs settle Chromium checks: ${checks}/8`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""

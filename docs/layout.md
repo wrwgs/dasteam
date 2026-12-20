@@ -31,7 +31,7 @@ The user places every card.
 - **Moving a card.** Dragging a card's header moves it to any column and any place in that column (on a touch screen after a long press). A line shows where it lands. A move never fails for lack of room, since the page scrolls.
 - **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
 - **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, the file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
-- **Hidden cards.** `[web] layout` names the cards shown ([dashboard.md](dashboard.md#settings-web)); a card not shown is not placed.
+- **Hidden cards.** `[web] layout` names the cards shown ([dashboard.md](dashboard.md#settings-web)); a card not shown is not placed. An open terminal card whose team is not shown (another team selected, a reload before its team's first snapshot, a shell's host offline) stays in its column, off the page: a column holding only such cards waits off the page with them, and is back where it was, with its width and its cards' order and heights, when they are shown again. A card that comes in by the shortest column goes to a column on the page.
 - **A card shown again** (a card `[web] layout` names again, a terminal card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)). The file card goes next to the terminal card it was opened from ([Terminal cards](#terminal-cards)).
 
 ## Team roster as a navigator
@@ -67,6 +67,8 @@ The whole arrangement is one record per browser (`localStorage`, `dasteam-layout
 - the columns in order, each with its width and its cards in order; a card that was sized has its height; an empty column added with **+ Column** is marked kept;
 - the last place (column, position, height) of each card that is not shown;
 - the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
+
+The record is the browser's, shared by its tabs: a change in one tab is the others' at once (the `storage` event), so a tab never saves the record it loaded over a newer one, and a terminal card closed in one tab closes in the others. The file card is the tab's own: its place is in the record, but only the tab that shows it takes it out (when it closes, or opens anew next to its opener); the other tabs leave it in place, off their pages. So tabs that show different cards (a file card open in one, a narrow tab beside a wide one, a tab whose snapshot has not arrived) agree on the record and settle: after a change, no tab writes it again. The selected team is the tab's ([dashboard.md](dashboard.md)).
 
 A record of another form (an older page's) is not used: the browser starts from the default.
 

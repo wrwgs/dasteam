@@ -1079,7 +1079,16 @@ let ownTopic = false;
 function appearanceSave() { try { localStorage.setItem("dasteam-appearance", JSON.stringify(appearance)); } catch (e) {} }
 if (appearanceSource.migrate) appearanceSave();
 applyAppearance();
-try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
+// The selected team is the tab's (`sessionStorage`, kept across its reloads), so tabs showing other
+// teams do not change it; a new tab starts at the browser's last selection (`localStorage`).
+function topicRead() {
+  for (const store of [sessionStorage, localStorage]) {
+    const t = store.getItem("dasteam-topic");
+    if (t !== null) return t;
+  }
+  return null;
+}
+try { const t = topicRead(); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
@@ -1132,6 +1141,8 @@ const CARD_MIN = { queue: [390, 200], team: [255, 160], messages: [340, 200], ta
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file";
+// A tab's own card: one that a tab shows by itself, not the browser (the file card, `fileView`).
+const cardOwn = id => id === "file";
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
@@ -1184,9 +1195,9 @@ function layoutHide(rec, id) {
 // its last place, at its last height, when its column is still there; else a terminal card in the
 // roster's column, directly below the roster card and the terminal cards directly below it (so they
 // stack in the order they opened), and any other card, or a terminal card while the roster is not
-// placed, at the end of the shortest column (`height(column id)` in px; the leftmost of equals); a
-// new column when there is none.
-function layoutShow(rec, id, height, opener) {
+// placed, at the end of the shortest column on the page (`height(column id)` in px; the leftmost of
+// equals; `onPage`, a column's id: whether the page shows it); a new column when there is none.
+function layoutShow(rec, id, height, opener, onPage = () => true) {
   const p = rec.places[id];
   delete rec.places[id];
   const by = opener ? layoutFind(rec, opener) : null;
@@ -1203,30 +1214,57 @@ function layoutShow(rec, id, height, opener) {
     col = rec.cols[team[0]];
     for (at = team[1] + 1; at < col.cards.length && col.cards[at].id.startsWith("term:"); at++);
   }
-  if (!col && rec.cols.length) col = rec.cols.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
+  const page = rec.cols.filter(c => onPage(c.id));
+  if (!col && page.length) col = page.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
   if (!col) rec.cols.push(col = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
 }
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
 // keeping their places, and those shown that are not placed come in (layoutShow, next to their
 // opener when `openers` names one: card id to the opener's id); a column left empty goes
-// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule.
+// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. Two kinds
+// of card not shown stay where they are, in the arrangement, off the page (layoutOnPage): an open
+// terminal card (its team not shown, a shell's host offline, a reload before its team's first
+// snapshot), and a tab's own card (cardOwn), which only the tab that shows it takes out
+// (layoutLeave), so that tabs sharing the record agree on it whatever each shows.
 function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
-  const want = new Set(shown);
-  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id)) layoutHide(rec, id);
+  const want = new Set(shown), open = new Set(rec.open);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id)) layoutHide(rec, id);
   layoutTidy(rec, false);
-  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id]);
+  const onPage = col => layoutOnPage(rec.cols.find(c => c.id === col), want);
+  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id], onPage);
   return layoutTidy(rec, false);
 }
-// A move: card `id` to column `col` (an id), at position `at` among that column's other cards. The
-// move ends: every empty column goes, the one it left and those added with the button alike.
-function layoutMove(rec, id, col, at) {
+// A card out of the arrangement, its place kept: the tab's own card closed, or opened anew (it then
+// comes in next to its opener).
+function layoutLeave(rec, id) {
+  rec = layoutCopy(rec);
+  layoutHide(rec, id);
+  return layoutTidy(rec, false);
+}
+// Whether the page shows a column: one with a card shown, or one added with "+ Column" (kept); a
+// column holding only open terminal cards not shown waits off the page, as they do.
+function layoutOnPage(col, shown) {
+  return Boolean(col) && (Boolean(col.kept) || col.cards.some(x => shown.has(x.id)));
+}
+// The columns on the page and their cards shown: the plan's columns (applyLayout).
+function layoutPage(rec, shown) {
+  const want = new Set(shown);
+  return rec.cols.filter(c => layoutOnPage(c, want)).map(c => ({ ...c, cards: c.cards.filter(x => want.has(x.id)) }));
+}
+// A move: card `id` to column `col` (an id), at position `at` among that column's other cards on
+// the page (`shown`, ids; all of them when not given): before the card at `at` there, else after its
+// last card. The move ends: every empty column goes, the one it left and those added with the button
+// alike.
+function layoutMove(rec, id, col, at, shown = null) {
   rec = layoutCopy(rec);
   const from = layoutFind(rec, id), to = rec.cols.find(c => c.id === col);
   if (from && to) {
     const [card] = rec.cols[from[0]].cards.splice(from[1], 1);
-    to.cards.splice(Math.max(0, Math.min(at, to.cards.length)), 0, card);
+    const seen = shown ? new Set(shown) : null, page = to.cards.filter(x => !seen || seen.has(x.id));
+    const before = page[Math.max(0, at)];
+    to.cards.splice(before ? to.cards.indexOf(before) : to.cards.length, 0, card);
   }
   return layoutTidy(rec, true);
 }
@@ -1689,7 +1727,11 @@ document.querySelector(".ainner").addEventListener("change", e => {
   appearanceSave();
   applyAppearance();
 });
-function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
+function setTopic(t) {
+  ui.topic = t; ownTopic = true;
+  for (const store of [sessionStorage, localStorage]) try { store.setItem("dasteam-topic", t || ""); } catch (e) {}
+  render();
+}
 
 const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
 // One compact row per job: CPU, memory, age, priority, the shard bar (done, running, rest)
@@ -3297,6 +3339,9 @@ function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, 
 // The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
 // be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
+  // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
+  // opener (layoutUpdate). A link followed in the open card leaves it where it is.
+  if (on !== fileView.open) layoutStore(layoutLeave(layoutRec(), "file"));
   fileView.open = on;
   layoutUpdate();  // the card is placed or leaves
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
@@ -3327,6 +3372,13 @@ function layoutStore(rec) {
   layoutState.saved = text;
   try { localStorage.setItem("dasteam-layout", text); } catch (e) {}
 }
+// The record is the browser's: another tab's change is this tab's too, so a tab never saves over a
+// newer arrangement with the one it loaded. Its open terminal cards follow (termSync).
+window.addEventListener("storage", e => {
+  if (e.key !== "dasteam-layout" || e.newValue === layoutState.saved) return;
+  layoutState.rec = layoutLoad(e.newValue); layoutState.saved = e.newValue;
+  if (snap) render();
+});
 // A user's change: the record it gives, saved and applied.
 function layoutChange(f) { layoutStore(f(layoutRec())); layoutUpdate(); }
 // A column's height on the page, for a card placed at the end of the shortest column.
@@ -3340,7 +3392,7 @@ function layoutUpdate() {
   // The file card opens next to the terminal card it was opened from (fileGo).
   layoutStore(layoutReconcile(rec, shown, layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
-    : { phone: false, cols: layoutState.rec.cols.map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
+    : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
 // run already in order stays, and only the others move or are inserted.
@@ -3382,8 +3434,11 @@ function applyLayout(plan) {
   const old = [...main.children], byId = new Map(old.map(w => [w._col, w]));
   const was = old.flatMap(w => [...w._box.children]), placed = new Set();
   const wraps = plan.cols.map(c => byId.get(c.id) || layoutColumn(c.id));
+  // Every card's node, found before any moves: a section is found by its id only while it is in the
+  // document, and one moving to a later column is out of it between the two columns' updates.
+  const nodeOf = new Map(plan.cols.flatMap(c => c.cards.map(x => [x.id, cardNode(x.id)])));
   plan.cols.forEach((c, i) => {
-    const w = wraps[i], nodes = c.cards.map(x => cardNode(x.id)).filter(Boolean);
+    const w = wraps[i], nodes = c.cards.map(x => nodeOf.get(x.id)).filter(Boolean);
     for (const n of nodes) placed.add(n);
     setChildren(w._box, nodes);
     w._empty.hidden = nodes.length > 0;
@@ -3391,7 +3446,7 @@ function applyLayout(plan) {
     const width = plan.phone ? "" : c.width + "px";
     if (w.style.width !== width) w.style.width = width;
     for (const x of c.cards) {
-      const n = cardNode(x.id);
+      const n = nodeOf.get(x.id);
       if (!n) continue;
       const h = plan.phone || !x.h ? "" : x.h + "px";
       if (n.style.height !== h) n.style.height = h;
@@ -3484,7 +3539,7 @@ function layoutDragStart(ev) {
     layoutState.drag = null;
     sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
     document.getElementById("layoutline").hidden = true;
-    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at));
+    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at, layoutShown(r)));
   };
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
@@ -4317,7 +4372,10 @@ function termSync(s) {
   for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
   if (gone.length) layoutStore(layoutForget(layoutRec(), gone));
   const open = new Set(layoutRec().open);
-  for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
+  for (const c of term.cards.values()) {
+    if (!c.open && open.has(c.id)) termAttach(c);
+    else if (c.open && !open.has(c.id)) termDetach(c);  // closed in another tab
+  }
   const focus = term.focusShell && term.cards.get(term.focusShell);
   if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
   // Add member is a popup (the Team header's button): its form is built once per team.
