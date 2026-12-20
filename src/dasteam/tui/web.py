@@ -30,7 +30,7 @@ from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, RAW_CSP
-from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, Managed
+from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
@@ -719,7 +719,13 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     if not self._origin_ok(required=False):
                         self._json({"error": "forbidden origin"}, 403)
                         return
-                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
+                    query_args = {"path": (params.get("path") or [""])[0]}
+                    if on_host := (params.get("host") or [""])[0]:  # list on this SSH host (the bridge checks the team's)
+                        if not SSH_HOST_RE.fullmatch(on_host):
+                            self._json({"error": f"invalid SSH host {on_host!r}"}, 400)
+                            return
+                        query_args["host"] = on_host
+                    q = urllib.parse.urlencode(query_args)
                     try:
                         code, res = dash.bridge_call(m.group(1).lower(), f"/dirs?{q}", None, timeout=30.0)
                         self._json(res, code)

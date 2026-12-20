@@ -14,7 +14,7 @@ from ..adapters.launch import PROXIES
 from ..config import DasteamConfig
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
-from .bridge import DEFAULT_LISTEN, configured_listen, serve_bridge
+from .bridge import DEFAULT_LISTEN, configured_listen, list_directories, serve_bridge
 from .bridge import lock_name as bridge_lock_name
 from .team import DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
 from .tmux import TmuxError
@@ -63,6 +63,9 @@ def add_parser(sub: Any) -> None:
         if cmd in ("start", "restart"):
             px.add_argument("--fresh", action="store_true", help="a new conversation with the first prompt")
     ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
+    pdr = ms.add_parser("dirs", help="the subdirectories of PATH on this host (what the add-member picker lists)")
+    pdr.add_argument("path", nargs="?", default="", help="an absolute directory; default: the home directory")
+    pdr.add_argument("--json", dest="dirs_json", action="store_true", help="accepted: the listing is always JSON")
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
     pat.add_argument("name")
     pr = ms.add_parser("remove", help="end a member's session and unregister it")
@@ -119,6 +122,13 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
     try:
         if cmd == "run":
             return mg.run(args.team, args.name, fresh=args.fresh, reset=args.reset)
+        if cmd == "dirs":  # a local listing: no store, no team (an execution host answers it over ssh)
+            try:
+                print(json.dumps(list_directories(args.path, mg.host)))
+            except (UsageError, NotFound) as e:
+                print(f"dasteam managed: {e}", file=sys.stderr)
+                return 1
+            return 0
         if cmd == "serve":
             listen = args.listen or configured_listen(config.managed, mg.host)
             try:  # one bridge per host

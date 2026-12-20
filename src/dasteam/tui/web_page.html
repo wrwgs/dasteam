@@ -4473,7 +4473,7 @@ function addCard(team, choose = null) {
   f.host = el("select", { name: "host" }, el("option", { value: "", text: "this machine" }));
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = saved.prompt === null ? template : saved.prompt;
-  f.cwd = input("cwd", { required: "", placeholder: "absolute, same path on each host", value: saved.cwd });
+  f.cwd = input("cwd", { required: "", placeholder: "absolute, a path on the host it runs on", value: saved.cwd });
   const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null,
               templateName: own ? "the team's template" : "the built-in template (the team has none of its own)" };
   a.promptNote = el("span", { class: "muted" });
@@ -4484,7 +4484,7 @@ function addCard(team, choose = null) {
     addWrite(team.topic, a.saved);
     addPromptNote(a);
   } });
-  a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the team's host",
+  a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the host chosen under Run on",
                             onclick: () => addBrowse(a) });
   a.dirUp = el("button", { type: "button", text: "Up", disabled: true, onclick: () => a.dirParent ? addBrowse(a, a.dirParent) : null });
   a.dirSelect = el("button", { type: "button", text: "Select", disabled: true, onclick: () => {
@@ -4499,6 +4499,8 @@ function addCard(team, choose = null) {
   a.picker = el("div", { class: "tdirpicker" },
     el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirWhere, a.dirList, a.dirNote);
   a.picker.hidden = true;
+  // The picker lists on the host the member runs on: another choice closes it and forgets its path.
+  f.host.addEventListener("change", () => addForgetBrowse(a));
   a.note = el("span", { class: "muted" });
   a.button = el("button", { type: "submit", text: "Add member" });
   a.bridgeNote = el("div", { class: "tnote bad tbridge" });
@@ -4542,16 +4544,24 @@ function addSync(a, team) {
   if ([...f.host.children].slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
     const want = f.host.value || addSaved(team).host || "";
     f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
+    const before = f.host.value;
     f.host.value = hosts.includes(want) ? want : "";
+    if (a.picker && f.host.value !== before) addForgetBrowse(a);
   }
   const code = team.bridge_code, restart = `restart it there: dasteam restart serve`;
   a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam up serve`
     : !code ? `the bridge on ${team.host} runs code older than this dashboard (it reports no code state), so Browse and Add may fail: ${restart}`
     : !code.current ? `the bridge on ${team.host} runs code older than its checkout, so Browse and Add may fail: ${restart}` : "";
 }
-// The directory picker lists on the team's host (the bridge's); a member on an SSH host runs in the
-// same path there. It starts at the working directory given (the last used one), else at the home
-// directory, and at the home directory when the given one cannot be listed.
+// The directory picker lists on the host chosen under Run on (the team's own host for "this machine",
+// else that SSH host, which the bridge asks over ssh). It starts at the working directory given (the
+// last used one), else at the home directory, and at the home directory when the given one cannot be listed.
+function addForgetBrowse(a) {
+  a.dirGeneration++;
+  a.picker.hidden = true; a.cwdPath = null; a.dirParent = null;
+  a.dirList.replaceChildren(); a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = "";
+  a.dirSelect.disabled = true; a.dirUp.disabled = true;
+}
 async function addBrowse(a, path = null) {
   if (path === null && !a.picker.hidden) { a.picker.hidden = true; return; }
   a.picker.hidden = false;
@@ -4560,12 +4570,12 @@ async function addBrowse(a, path = null) {
   a.dirList.replaceChildren(); a.dirNote.textContent = "loading…";
   a.dirSelect.disabled = true; a.dirUp.disabled = true;
   try {
-    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: start });
+    const on = a.f.host.value;
+    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, on ? { path: start, host: on } : { path: start });
     if (generation !== a.dirGeneration) return;
     a.cwdPath = res.path; a.dirParent = res.parent;
     a.dirPath.textContent = res.path;
-    const on = a.f.host.value;
-    a.dirWhere.textContent = res.host ? `directories on ${res.host}` + (on && on !== res.host ? `; ${on} runs the member in the same path` : "") : "";
+    a.dirWhere.textContent = res.host ? `directories on ${res.host}` : "";
     a.dirUp.disabled = !res.parent; a.dirSelect.disabled = false;
     for (const name of res.entries) {
       const to = (res.path === "/" ? "" : res.path) + "/" + name;

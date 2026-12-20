@@ -39,7 +39,7 @@ from typing import Any
 from ..config import DasteamConfig, load_config
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
 from . import websocket
-from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
+from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
@@ -55,7 +55,6 @@ RAW_MAX = 10 << 20
 # The entries of a directory the explorer shows; the rest are cut off.
 LIST_MAX = 5000
 # The subdirectory names one add-member picker listing shows.
-DIR_LIST_MAX = 200
 # What an image may do when opened by itself: nothing (an SVG runs no script, loads nothing).
 RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
@@ -134,6 +133,43 @@ def open_directory(path: Path) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+def list_directories(path: str, host: str) -> dict[str, Any]:
+    """Subdirectory names for the add-member picker, without following symbolic links (`dasteam
+    managed dirs` prints this; the bridge answers with it for its own host).
+
+    Opening each component relative to its parent keeps the whole walk inside real directories
+    the user can read. The entry scan never stats a symlink target or reads a file.
+    """
+    if "\0" in path:
+        raise UsageError("invalid path")
+    p = Path(path) if path else Path.home()
+    if not p.is_absolute():
+        raise UsageError("an absolute directory path is required")
+    p = Path(os.path.normpath(p))
+    fd: int | None = None
+    try:
+        fd = open_directory(p)
+        entries: list[str] = []
+        with os.scandir(fd) as found:
+            for entry in found:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:  # one removed meanwhile does not end the listing
+                    continue
+                entries.append(entry.name)
+        entries.sort(key=str.casefold)
+        return {"host": host, "path": str(p), "parent": None if p.parent == p else str(p.parent),
+                "entries": entries[:DIR_LIST_MAX], "truncated": len(entries) > DIR_LIST_MAX}
+    except OSError as e:
+        if e.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise UsageError(f"{p} is not a directory without symbolic links") from e
+        raise NotFound(f"{p}: {e.strerror}") from e
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -316,7 +352,16 @@ class Bridge:
         """`path` absolute, `~`-relative, or relative to member `name`'s working directory (empty:
         that directory). The bridge reads nothing the member's own shell could not, so no further
         root confines it."""
-        return self._member_path(Path(self.mg.member(name)["cwd"]), path)
+        return self._member_path(Path(self._local_member(name)["cwd"]), path)
+
+    def _local_member(self, name: str) -> dict[str, Any]:
+        """Member `name`, whose files this host serves. A member with an execution host has its working
+        directory, and so its files, on that host: the bridge reads none of them, and says so."""
+        member = self.mg.member(name)
+        if member.get("host"):
+            raise UsageError(f"{name} runs on {member['host']}: its working directory {member['cwd']} is on that "
+                             f"host, and the dashboard does not read files there")
+        return member
 
     @staticmethod
     def _member_path(cwd: Path, path: str) -> Path:
@@ -344,40 +389,11 @@ class Bridge:
         entries.sort(key=lambda x: (not x["dir"], x["name"].casefold()))
         return {"path": str(d), "entries": entries[:LIST_MAX], "truncated": len(entries) > LIST_MAX}
 
-    def directories(self, path: str) -> dict[str, Any]:
-        """Subdirectory names for the add-member picker, without following symbolic links.
-
-        Opening each component relative to its parent keeps the whole walk inside real directories
-        the bridge's user can read. The entry scan never stats a symlink target or reads a file.
-        """
-        if "\0" in path:
-            raise UsageError("invalid path")
-        p = Path(path) if path else Path.home()
-        if not p.is_absolute():
-            raise UsageError("an absolute directory path is required")
-        p = Path(os.path.normpath(p))
-        fd: int | None = None
-        try:
-            fd = open_directory(p)
-            entries: list[str] = []
-            with os.scandir(fd) as found:
-                for entry in found:
-                    try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:  # one removed meanwhile does not end the listing
-                        continue
-                    entries.append(entry.name)
-            entries.sort(key=str.casefold)
-            return {"host": self.mg.host, "path": str(p), "parent": None if p.parent == p else str(p.parent),
-                    "entries": entries[:DIR_LIST_MAX], "truncated": len(entries) > DIR_LIST_MAX}
-        except OSError as e:
-            if e.errno in (errno.ENOTDIR, errno.ELOOP):
-                raise UsageError(f"{p} is not a directory without symbolic links") from e
-            raise NotFound(f"{p}: {e.strerror}") from e
-        finally:
-            if fd is not None:
-                os.close(fd)
+    def directories(self, path: str, host: str | None = None) -> dict[str, Any]:
+        """The picker's listing: on this host, or (`host`) on an execution host of the team, over ssh."""
+        if host:
+            return self.mg.remote_dirs(self.mg.team()["topic"], host, path)
+        return list_directories(path, self.mg.host)
 
     @staticmethod
     def _read_preview(path: Path, limit: int) -> tuple[int, bytes]:
@@ -391,7 +407,7 @@ class Bridge:
         """A text preview, with a version when the whole file is eligible for editing."""
         if not path:
             raise UsageError("a file path is required")
-        cwd = Path(self.mg.member(name)["cwd"])
+        cwd = Path(self._local_member(name)["cwd"])
         p = self._member_path(cwd, path)
         size, data = self._read_preview(p, FILE_MAX)
         if b"\0" in data[:8192]:
@@ -444,7 +460,7 @@ class Bridge:
         # Keep the pathname/version check and rename together across all dashboard saves, including
         # two members viewing the same directory. Processes outside the bridge do not share this lock.
         with self._file_save_lock:
-            member = self.mg.member(name)
+            member = self._local_member(name)
             cwd = Path(member["cwd"])
             p = self._member_path(cwd, path)
             try:
@@ -617,9 +633,10 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 self._json(bridge.mg.local_state())
                 return
             if path == "/dirs":
-                want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
+                params = urllib.parse.parse_qs(query)
+                want = (params.get("path") or [""])[0]
                 try:
-                    self._json(bridge.directories(want))
+                    self._json(bridge.directories(want, (params.get("host") or [""])[0] or None))
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:

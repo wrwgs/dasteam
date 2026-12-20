@@ -10,7 +10,7 @@ import shlex
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -18,10 +18,16 @@ from unittest import mock
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.managed.bridge import Bridge
-from dasteam.managed.team import Managed, join_refusal
+from dasteam.managed.team import DIR_LIST_MAX, Managed, join_refusal
 from dasteam.store.db import LocalStore
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
-from dasteam.util import UsageError
+from dasteam.util import NotFound, UsageError
+
+
+def listing(path: str, **fields: object) -> bytes:
+    """What `dasteam managed dirs PATH --json` prints."""
+    parent = os.path.dirname(path) if path != "/" else None
+    return json.dumps({"host": "box", "path": path, "parent": parent, "entries": [], "truncated": False, **fields}).encode()
 
 
 class SSHMemberCase(unittest.TestCase):
@@ -96,7 +102,8 @@ class TestCommandAndRegistration(SSHMemberCase):
     def test_add_registers_and_launches_remote_without_executing_ssh(self) -> None:
         self.mg.tmux.running.return_value = True
         self.mg.tmux.session_name.return_value = None
-        member = self.mg.add("Hermes", cli="claude", role="developer", cwd=self.tmp.name, host="box")
+        with mock.patch.object(Managed, "run_bounded", return_value=(0, listing(self.tmp.name), "")):
+            member = self.mg.add("Hermes", cli="claude", role="developer", cwd=self.tmp.name, host="box")
         self.assertEqual(member["host"], "box")
         self.assertNotIn("start_token", member)
         stored = self.store.managed_member(topic="alpha", name="Hermes")
@@ -104,7 +111,7 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.assertNotEqual(stored["start_token"], "current-start")
         self.assertEqual(stored["host"], "box")
         name, cwd, argv = self.mg.tmux.new_session.call_args.args
-        self.assertEqual((name, cwd), ("Hermes", self.tmp.name))
+        self.assertEqual((name, cwd), ("Hermes", os.path.expanduser("~")))  # the path is the host's, not a local start directory
         expected = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=self.tmp.name,
                                     start_token=stored["start_token"])
         self.assertEqual(argv, expected)
@@ -408,6 +415,258 @@ class TestBridgeAndDashboard(SSHMemberCase):
             thread.join(5)
         self.assertEqual(relay.calls[0][2]["host"], "box")
 
+
+
+
+class TestDirectoryOnTheExecutionHost(SSHMemberCase):
+    """A member with a host has its working directory on that host: add checks it there (one bounded
+    `ssh HOST dasteam managed dirs PATH --json`, stubbed here), and no local pane starts in it."""
+    ABSENT = "/only/on/the/execution/host"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = None
+
+    def add(self, run: mock.Mock, cwd: str | None = None, **kw: object) -> dict:
+        with mock.patch.object(Managed, "run_bounded", run):
+            return self.mg.add("Hermes", cli="claude", role="developer", cwd=cwd or self.ABSENT, host="box", **kw)
+
+    def test_add_succeeds_for_a_path_absent_here_when_the_host_has_it(self) -> None:
+        self.assertFalse(os.path.exists(self.ABSENT))
+        run = mock.Mock(return_value=(0, listing(self.ABSENT), ""))
+        member = self.add(run)
+        self.assertEqual((member["host"], member["cwd"]), ("box", self.ABSENT))
+        self.assertEqual(self.store.managed_member(topic="alpha", name="Hermes")["cwd"], self.ABSENT)
+        run.assert_called_once()
+        argv, timeout, cap = run.call_args.args
+        self.assertEqual(argv, ["ssh", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0", "-o", "ConnectTimeout=5",
+                                "box", f"dasteam managed dirs {self.ABSENT} --json"])
+        self.assertEqual((timeout, cap), (10.0, 1 << 20))
+        name, cwd, pane = self.mg.tmux.new_session.call_args.args
+        self.assertEqual(cwd, os.path.expanduser("~"))  # not the host's path
+        self.assertIn(f"cd -- {self.ABSENT} && exec", pane[-1])
+
+    def test_the_path_is_quoted_and_a_home_is_not_expanded_here(self) -> None:
+        run = mock.Mock(return_value=(0, listing("/w/it's here"), ""))
+        self.add(run, cwd="/w/it's here")
+        self.assertEqual(run.call_args.args[0][-1], "dasteam managed dirs '/w/it'\"'\"'s here' --json")
+        for bad in ("~/work", "relative/dir", ""):
+            with self.subTest(cwd=bad), self.assertRaisesRegex(UsageError, "absolute"):
+                self.add(run, cwd=bad or " ")
+        self.assertEqual(run.call_count, 1)  # refused before any ssh
+
+    def test_refused_when_the_host_says_there_is_no_such_directory(self) -> None:
+        with self.assertRaisesRegex(UsageError, f"--cwd {self.ABSENT}: no such directory on box"):
+            self.add(mock.Mock(return_value=(1, b"", "")))
+        self.assertIsNone(self.store.managed_member(topic="alpha", name="Hermes"))
+        self.mg.tmux.new_session.assert_not_called()
+
+    def test_the_hosts_own_reason_reaches_add_and_the_bridge(self) -> None:
+        line = f"dasteam managed: {self.ABSENT} is not a directory without symbolic links"
+        with self.assertRaises(UsageError) as caught:
+            self.add(mock.Mock(return_value=(1, b"", line)))
+        self.assertEqual(str(caught.exception), f"--cwd {self.ABSENT} on box: {line[len('dasteam managed: '):]}")
+        self.assertNotIn("no such directory", str(caught.exception))
+        bridge = Bridge.__new__(Bridge)
+        bridge.mg = self.mg
+        with mock.patch.object(Managed, "run_bounded", mock.Mock(return_value=(1, b"", line))):
+            with self.assertRaisesRegex(NotFound, f"^{self.ABSENT} on box: {self.ABSENT} is not a directory without symbolic"):
+                bridge.directories(self.ABSENT, "box")
+
+    def test_refused_with_one_line_when_the_host_does_not_answer(self) -> None:
+        cases = [((255, b"", "ssh: connect to host box port 22: Connection timed out"), "box does not answer: ssh: connect"),
+                 ((None, b"", ""), "box does not answer: no complete reply within 10 s"),
+                 ((2, b"", "invalid choice: 'dirs'"), "box runs older dasteam code"),
+                 ((127, b"", "dasteam: not found"), "box has no dasteam on its PATH"),
+                 ((3, b"", ""), "box does not answer: exit 3")]
+        for result, message in cases:
+            with self.subTest(result=result), self.assertRaises(UsageError) as caught:
+                self.add(mock.Mock(return_value=result))
+            self.assertIn(message, str(caught.exception))
+            self.assertNotIn("\n", str(caught.exception))
+        self.assertIsNone(self.store.managed_member(topic="alpha", name="Hermes"))
+        self.mg.tmux.new_session.assert_not_called()
+
+    def test_a_local_add_is_unchanged(self) -> None:
+        run = mock.Mock()
+        with mock.patch.object(Managed, "run_bounded", run):
+            member = self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
+            self.assertEqual(member["cwd"], self.tmp.name)
+            self.assertEqual(self.mg.tmux.new_session.call_args.args[1], self.tmp.name)
+            with self.assertRaisesRegex(UsageError, f"--cwd {self.ABSENT}: no such directory on local"):
+                self.mg.add("Other", cli="claude", role="developer", cwd=self.ABSENT)
+            with self.assertRaisesRegex(UsageError, "absolute"):
+                self.mg.add("Other", cli="claude", role="developer", cwd="relative")
+        run.assert_not_called()
+
+    def test_start_restart_reset_and_restore_start_the_pane_in_the_home_directory(self) -> None:
+        home = os.path.expanduser("~")
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd=self.ABSENT,
+                                      host="box", start_token="t")
+        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd=self.tmp.name)
+        tmux = self.mg.tmux
+        tmux.panes.return_value = {}
+        self.mg.start("Remote")  # no session yet: a new one
+        self.assertEqual(tmux.new_session.call_args.args[:2], ("Remote", home))
+        tmux.session_name.return_value = "Remote"
+        tmux.panes.return_value = {"Remote": mock.Mock(dead=True)}
+        for action in ("start", "restart", "reset"):
+            getattr(self.mg, action)("Remote")
+            self.assertEqual(tmux.respawn.call_args.args[:2], ("Remote", home), action)
+            self.assertIn(f"cd -- {self.ABSENT} && exec", tmux.respawn.call_args.args[2][-1])
+        tmux.session_name.return_value = "Local"
+        tmux.panes.return_value = {"Local": mock.Mock(dead=True)}
+        self.mg.start("Local")
+        self.assertEqual(tmux.respawn.call_args.args[:2], ("Local", self.tmp.name))
+        tmux.reset_mock()
+        tmux.session_name.side_effect = lambda n: None
+        tmux.panes.return_value = {}
+        self.mg.restore()
+        started = {c.args[0]: c.args[1] for c in tmux.new_session.call_args_list}
+        self.assertEqual(started, {"Remote": home, "Local": self.tmp.name})
+        # The waiting session of a move or attach also starts in the home directory (none of it is the host's path).
+        remote = self.store.managed_member(topic="alpha", name="Remote")
+        for step, running in ((self.mg._move, {"cli_pid": 99999999, "thread_id": ""}),
+                              (self.mg._attach, {"cli_pid": 0, "thread_id": "t1"})):
+            tmux.reset_mock()
+            try:
+                step(self.mg.team(), remote, running, wait_s=0, say=lambda text: None)
+            except Exception:  # nothing runs: only where the waiting session started matters
+                pass
+            self.assertEqual(tmux.new_session.call_args.args[:2], ("Remote", home), step.__name__)
+        tmux.session_name.side_effect = None
+        tmux.session_name.return_value = "Remote"
+        tmux.reset_mock()
+        tmux.panes.return_value = {"Remote": mock.Mock(dead=True), "Local": mock.Mock(dead=True)}
+        tmux.session_name.side_effect = lambda n: n
+        self.mg.restore()
+        self.assertEqual({c.args[0]: c.args[1] for c in tmux.respawn.call_args_list},
+                         {"Remote": home, "Local": self.tmp.name})
+
+    def test_files_of_a_member_on_a_host_are_not_served_from_here(self) -> None:
+        bridge = Bridge.__new__(Bridge)
+        bridge.mg = self.mg
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd=self.ABSENT,
+                                      host="box", start_token="t")
+        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd=self.tmp.name)
+        for call in (lambda: bridge.file("Remote", "a.txt"), lambda: bridge.listing("Remote", ""),
+                     lambda: bridge.resolve("Remote", "")):
+            with self.assertRaisesRegex(UsageError, f"Remote runs on box: its working directory {self.ABSENT} is on that host"):
+                call()
+        self.assertEqual(bridge.resolve("Local", "x"), Path(self.tmp.name) / "x")
+
+
+class TestListingOnTheExecutionHost(SSHMemberCase):
+    """The bridge's /dirs with a host, and the strict reading of what another machine answers."""
+
+    def dirs(self, result: tuple, host: str = "box", path: str = "/w") -> dict:
+        bridge = Bridge.__new__(Bridge)
+        bridge.mg = self.mg
+        self.ran = mock.Mock(return_value=result)
+        with mock.patch.object(Managed, "run_bounded", self.ran):
+            return bridge.directories(path, host)
+
+    def test_bridge_asks_the_host_over_ssh_and_names_it(self) -> None:
+        out = self.dirs((0, listing("/w", entries=["a", "b"]), ""))
+        self.assertEqual(out, {"host": "box", "path": "/w", "parent": "/", "entries": ["a", "b"], "truncated": False})
+        argv = self.ran.call_args.args[0]
+        self.assertEqual(argv[:8], ["ssh", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0", "-o", "ConnectTimeout=5", "box"])
+        self.assertEqual(argv[8:], ["dasteam managed dirs /w --json"])
+        self.dirs((0, listing("/home/u", parent="/home"), ""), path="")
+        self.assertEqual(self.ran.call_args.args[0][-1], "dasteam managed dirs --json")  # the host's home
+
+    def test_a_host_outside_the_teams_ssh_hosts_is_refused_without_ssh(self) -> None:
+        for host in ("other", "global", "a b", "box;id", "-oProxyCommand=x"):
+            with self.subTest(host=host), self.assertRaises(UsageError):
+                self.dirs((0, listing("/w"), ""), host=host)
+            self.ran.assert_not_called()
+
+    def test_missing_directory_is_not_found_and_failures_are_one_line(self) -> None:
+        with self.assertRaisesRegex(NotFound, "/gone: no such directory on box"):
+            self.dirs((1, b"", ""), path="/gone")
+        with self.assertRaisesRegex(UsageError, "^box does not answer: Permission denied"):
+            self.dirs((255, b"", "Permission denied (publickey)."))
+        with self.assertRaisesRegex(UsageError, "older dasteam code"):
+            self.dirs((64, b"", ""))
+        with self.assertRaisesRegex(UsageError, "absolute"):
+            self.dirs((0, b"", ""), path="rel")
+
+    def test_malformed_oversized_and_timed_out_answers_are_refused(self) -> None:
+        good = json.loads(listing("/w"))
+        bad = [b"", b"not json", b"\xff\xfe", b"[]", b"null", json.dumps({**good, "path": 3}).encode(),
+               json.dumps({**good, "path": "w"}).encode(), json.dumps({**good, "parent": 3}).encode(),
+               json.dumps({**good, "entries": "a"}).encode(), json.dumps({**good, "entries": ["a", 3]}).encode(),
+               json.dumps({**good, "entries": ["a/b"]}).encode(), json.dumps({**good, "entries": [""]}).encode(),
+               json.dumps({**good, "entries": ["x"] * 201}).encode(), json.dumps({**good, "truncated": "no"}).encode(),
+               json.dumps({k: v for k, v in good.items() if k != "truncated"}).encode()]
+        for out in bad:
+            with self.subTest(out=out[:40]), self.assertRaisesRegex(UsageError, "not a directory listing"):
+                self.dirs((0, out, ""))
+        with self.assertRaisesRegex(UsageError, "box does not answer: no complete reply within 10 s"):
+            self.dirs((None, b"x", ""))  # timed out, or more output than the cap
+        self.assertEqual(self.dirs((0, listing("/", parent=None), ""))["parent"], None)
+
+    def test_run_bounded_kills_a_slow_call_and_caps_its_output(self) -> None:
+        import sys
+        run = Managed.run_bounded
+        self.assertEqual(run([sys.executable, "-c", "print('hi')"], 10, 100), (0, b"hi\n", ""))
+        self.assertEqual(run([sys.executable, "-c", "import sys; sys.stderr.write('why\\nmore'); sys.exit(255)"], 10, 100),
+                         (255, b"", "why"))
+        rc, out, _ = run([sys.executable, "-c", "import time; time.sleep(30)"], 0.3, 100)
+        self.assertEqual((rc, out), (None, b""))
+        rc, out, _ = run([sys.executable, "-c", "print('x' * 5000)"], 10, 100)
+        self.assertEqual((rc, len(out)), (None, 100))
+
+
+class TestManagedDirsCommand(unittest.TestCase):
+    """`dasteam managed dirs [PATH] --json`: the bridge's own listing, printed (a temporary tree only)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_dirs(self, *path: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = run_cli(["--home", str(self.root / "home"), "managed", "dirs", *path, "--json"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_lists_directories_only_with_parent_and_cap(self) -> None:
+        work = self.root / "work"
+        for name in ("beta", "Alpha"):
+            (work / name).mkdir(parents=True)
+        (work / "file.txt").write_text("x", encoding="utf-8")
+        (work / "link").symlink_to(work / "beta")
+        code, out, _ = self.run_dirs(str(work))
+        res = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual((res["path"], res["parent"], res["entries"], res["truncated"]),
+                         (str(work), str(self.root), ["Alpha", "beta"], False))
+        crowded = self.root / "crowded"
+        for i in range(DIR_LIST_MAX + 5):
+            (crowded / f"d{i:03}").mkdir(parents=True)
+        res = json.loads(self.run_dirs(str(crowded))[1])
+        self.assertEqual((len(res["entries"]), res["truncated"]), (DIR_LIST_MAX, True))
+        self.assertEqual(json.loads(self.run_dirs("/")[1])["parent"], None)
+
+    def test_without_a_path_it_lists_the_home_directory(self) -> None:
+        home = self.root / "h"
+        (home / "sub").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            res = json.loads(self.run_dirs()[1])
+        self.assertEqual((res["path"], res["entries"]), (str(home), ["sub"]))
+
+    def test_a_missing_path_or_a_file_exits_1_with_one_line(self) -> None:
+        (self.root / "f").write_text("x", encoding="utf-8")
+        for path in (str(self.root / "missing"), str(self.root / "f"), "relative"):
+            with self.subTest(path=path):
+                code, out, err = self.run_dirs(path)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(len(err.strip().splitlines()), 1)
 
 if __name__ == "__main__":
     unittest.main()
