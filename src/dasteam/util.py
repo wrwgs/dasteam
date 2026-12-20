@@ -8,7 +8,6 @@ import re
 import signal
 import socketserver
 import json
-import sys
 import tempfile
 import threading
 import time
@@ -320,11 +319,6 @@ def flatten_one_line(text: str, max_len: int = 200) -> str:
     if len(s) > max_len:
         return s[: max_len - 1] + "~"
     return s
-
-
-def die_usage(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(EX_USAGE)
 
 
 @contextmanager

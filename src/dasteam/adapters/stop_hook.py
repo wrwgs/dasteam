@@ -86,11 +86,6 @@ def turn_model_effort(payload: dict[str, Any], *, grok_session_id: str | None = 
     return (grok_session_model(grok_session_id) if grok_session_id else None), None
 
 
-def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
-    """The model of `turn_model_effort`."""
-    return turn_model_effort(payload, grok_session_id=grok_session_id)[0]
-
-
 def _entry_model(line: bytes) -> tuple[str, str | None] | None:
     """The model and reasoning effort of one transcript entry that records which model answered:
     a Claude reply (`type: assistant`, `message.model`, the entry's `effort`) or a Codex turn
@@ -116,11 +111,6 @@ def transcript_model_effort(path: str) -> tuple[str | None, str | None]:
     (None, None) when there is none. Codex records its model only where a turn starts, which in
     a long turn can be far back: `search_back` costs what that distance costs, not the file's size."""
     return search_back(path, _ENTRY_RE, _entry_model) or (None, None)
-
-
-def transcript_model(path: str) -> str | None:
-    """The model of `transcript_model_effort`."""
-    return transcript_model_effort(path)[0]
 
 
 def unfit_tasks(tasks: list[dict[str, Any]], roster: list[dict[str, Any]]) -> list[dict[str, Any]]:

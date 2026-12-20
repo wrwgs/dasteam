@@ -292,11 +292,11 @@ class TestSubagents(unittest.TestCase):
         path.write_text('{"type":"turn_context","payload":{"model":"gpt-old"}}\n'
                         '{"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}\n'
                         + filler * 15000 + decoy * 3 + filler * 50, encoding="utf-8")  # 1.4 MB after it
-        self.assertEqual(stop_hook.transcript_model(str(path)), "gpt-6.2-sol")
+        self.assertEqual(stop_hook.transcript_model_effort(str(path))[0], "gpt-6.2-sol")
         path.write_text(filler * 10, encoding="utf-8")
-        self.assertIsNone(stop_hook.transcript_model(str(path)))
+        self.assertIsNone(stop_hook.transcript_model_effort(str(path))[0])
         path.write_text("", encoding="utf-8")
-        self.assertIsNone(stop_hook.transcript_model(str(path)))
+        self.assertIsNone(stop_hook.transcript_model_effort(str(path))[0])
 
     def test_hooks_announce_and_remove_subagent(self) -> None:
         payload = {"session_id": "p-sid", "agent_id": "agent-9", "agent_type": "sonnet-a"}
