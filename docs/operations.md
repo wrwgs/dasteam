@@ -105,8 +105,8 @@ still reads). In order:
 
 1. Back up the store and the config while it is quiet: the store with sqlite's online backup from `python3 -I` (`Connection.backup`), then `PRAGMA integrity_check` on the copy, the config copied, both mode 600, in the state directory under a name with the date.
 2. `queue hold --reason ...` (staff only): running jobs finish, nothing new starts. Wait until no shard is running.
-3. Stop the dispatcher (`dasteam down dispatcher`), or move the checkout and `dasteam restart dispatcher` in one command so no `queue` or `msg` call runs between them; then move it: `git fetch` and `git switch --detach <sha>` of the commit to deploy (the live checkout has no branch checked out, see below).
-4. Start the dispatcher (`dasteam up dispatcher`), then restart each worker whose code changed (a worker that shares the checkout takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
+3. Stop the dispatcher (`dasteam down dispatcher`), or move the checkout and `dasteam restart dispatcher` in one command so no `queue` or `msg` call runs between them; then move it: `git fetch` and `git switch --detach <sha>` of the commit to deploy (the live checkout has no branch checked out, see below), and push it to the git server's `dasteam.git` for the machines without the checkout ([deployment.md](deployment.md#a-machine-without-the-checkout)).
+4. Start the dispatcher (`dasteam up dispatcher`), then restart each worker whose code changed (a worker that shares the checkout takes the new code at its restart; a machine without it first fetches the pushed commit, [deployment.md](deployment.md#a-machine-without-the-checkout)). Check `queue workers` (online, the commit of its code, capabilities, checkouts), `dasteam status` (the commit of each daemon's code) and the dispatcher log.
 5. `queue resume`.
 
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.

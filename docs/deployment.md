@@ -46,7 +46,8 @@ Hosts that cannot open `state.db` directly (another kernel, another machine) rea
 through `dasteam daemon`, the store server ([store.md](store.md#opening-the-store)). One runs per
 store; with `[daemon] listen = "HOST:PORT"` in the store's `config.toml`, `dasteam up` starts it.
 A client names it with `DASTEAM_URL` (or `url`) and its bearer token with `DASTEAM_TOKEN` (or
-`daemon_token`).
+`daemon_token`). It also serves the queues' git repositories at `/git/<queue>/`, with the same
+token ([below](#through-the-store-server)).
 
 ## Shared installs
 
@@ -64,6 +65,38 @@ A client names it with `DASTEAM_URL` (or `url`) and its bearer token with `DASTE
 ```
 
 **As a Python tool.** `uv tool install --editable .[metrics]` in the checkout, then `dasteam install --cli all`. The trainer needs the extra `dasteam[train]` (PyTorch).
+
+### A machine without the checkout
+
+A machine that shares no volume with the coordinator gets the deployed commit through the store
+server: the deploy pushes it to a bare repository `dasteam.git` under the queue's `git_root`, and
+the machine's start fetches it from there and runs it. On the coordinator, once:
+
+```bash
+git init --bare <git_root>/dasteam.git
+```
+
+and at each deploy, after the live checkout moved ([operations.md](operations.md#deploying-a-change)):
+
+```bash
+git -C <live checkout> push --quiet <git_root>/dasteam.git +HEAD:refs/heads/deployed
+```
+
+On the machine, at its start, before `dasteam up` (the token reaches git by environment, in no
+argv and no configuration; `DASTEAM_TOKEN` is the store connection's token):
+
+```bash
+url=http://<coordinator>:7742/git/<queue>/dasteam.git
+[ -d ~/dasteam/.git ] || git init --quiet ~/dasteam
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$url.extraHeader" \
+  GIT_CONFIG_VALUE_0="Authorization: Bearer $DASTEAM_TOKEN" \
+  git -C ~/dasteam fetch --quiet --no-tags "$url" deployed
+git -C ~/dasteam switch --quiet --detach FETCH_HEAD
+~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
+```
+
+Each daemon names the commit of its code in its lock (`dasteam status`) and each worker in its
+state (`queue workers`), so a deploy can see which commit every machine runs.
 
 ## `[machine]`
 
@@ -87,9 +120,32 @@ declared writes come back as a result commit on the same server
 [scheduling.md](scheduling.md#the-git-server).
 
 - **The git server** is one bare repository per project under `[queues.<q>] git_root` on the coordinator, outside the store's home, created at the project's first submit. A project is named by the smallest root commit of its history, so every clone and worktree of one repository shares one, and a submit sends only the objects the server lacks.
-- **Each machine names it** in its own config, `[machine] remote`: an `ssh://` (or any git) URL, or the directory itself where the machine sees it, which git reads by path. Submit pushes there and a worker fetches from there; a submitter needs push access, nothing else. `queue workers --json` shows the URL each worker fetches from.
+- **Each machine names it** in its own config, `[machine] remote`: the store server's `http://<coordinator>:7742/git/<queue>` ([below](#through-the-store-server)), the directory itself where the machine sees it, which git reads by path, or any other git URL (`ssh://`). Submit pushes there and a worker fetches from there; a submitter needs push access, nothing else. `queue workers --json` shows the URL each worker fetches from.
 - **Size limits.** An untracked file larger than `submit_untracked_max_mib` (default 50) refuses the submit, naming the file, its size and the limit: add it to `.gitignore` or commit it. So do untracked, not ignored files that together total more than `submit_untracked_total_mib` (default 500). Nothing is queued and no ref is made.
 - **No commit.** A workspace outside a Git checkout, a `HEAD` without a commit, unmerged index entries, a checked-out submodule or embedded repository (whose content would not be in the commit), a machine without `remote`, or a failure of git or the server leave the job without a commit, and submit refuses it, saying why.
+
+### Through the store server
+
+The store server serves the bare repositories under each queue's `git_root` over git's smart HTTP
+protocol, fetch and push, at `/git/<queue>/<repository>.git/`, so a machine needs no mount and no
+ssh key: `[machine] remote = "http://<coordinator>:7742/git/<queue>"`. Git's own server side runs
+it: each request starts `git http-backend`, which runs `upload-pack` or `receive-pack`.
+
+- **The token.** A request without the store's bearer token is answered 401 before any git process
+  starts. The worker and `queue submit` and `apply` send the token they reach the store with
+  (`DASTEAM_TOKEN` or `daemon_token`) to git as an `http.<url>.extraHeader` given by environment
+  (`GIT_CONFIG_COUNT`), for that URL only: it is in no command line, no repository's
+  configuration, no URL and no message. A worker hands it to its runners in their environment;
+  a shard's command does not get it.
+- **What it serves.** Only the three smart-protocol endpoints (`info/refs` with a service,
+  `git-upload-pack`, `git-receive-pack`) of a repository directly under a configured queue's
+  `git_root`, named by one path component, that is a directory there once symbolic links are
+  resolved; every other path is refused (404) without a git process.
+- **What a request costs the server.** One daemon thread (one per connection) and one
+  `http-backend` process, with its `upload-pack` and `pack-objects` (a fetch) or `receive-pack`
+  and `index-pack` (a push), for the request's duration. Bodies are streamed both ways in 64 KiB
+  pieces; `http-backend` holds a fetch's negotiation (at most 10 MB) in memory and streams a
+  push's pack. `/rpc` and `/events` are served by their own threads meanwhile.
 
 ## Platform metrics
 
