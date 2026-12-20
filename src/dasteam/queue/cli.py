@@ -12,20 +12,20 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import Any, Mapping, Sequence
 
 from dataclasses import asdict, replace
 
-from ..adapters.base import detect_cli_session
 from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
+from .. import identity
+from ..cli_common import StrictParser, run
 from ..util import (
     EX_BUSY,
     EX_TEMPFAIL,
     EX_UNAVAILABLE,
-    EX_USAGE,
     VALID_QUEUE_PRIOS,
     Conflict,
     NotFound,
@@ -62,10 +62,8 @@ from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
 from .worker import WORKER_STALE_S, QueueWorker
 
 
-class StrictQueueParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        print(f"queue: {message}", file=sys.stderr)
-        raise SystemExit(EX_USAGE)
+class StrictQueueParser(StrictParser):
+    name = "queue"
 
 
 WHO_HELP = "who acts: your own name (or prefix the command with QUEUE_WHO=NAME); default: your CLI session"
@@ -80,48 +78,12 @@ def _wait_slice(store: Any, args: argparse.Namespace) -> float:
     return wait_slice_s(_known_who(store, args.who))
 
 
-def _session_who(store: Any, ctx: Any) -> str | None:
-    """Resolve an unambiguous CLI session, never guessing between a root and its children.
-
-    Claude root and sub-agent shells share the session id and child-session marker. Consequently
-    active registered children make an unscoped call ambiguous even when there is only one child.
-    """
-    if not ctx.session_id:
-        return None
-    sess = store.get_session(session_id=ctx.session_id)
-    if not sess or sess.get("state") != "active":  # a retired session is no one to act as
-        return None
-    if sess.get("parent_agent"):
-        return sess["agent_disp"]
-    children = [s for s in store.subagent_sessions(parent=sess["agent_disp"])
-                if s.get("parent_session") == ctx.session_id]
-    if not children:
-        return sess["agent_disp"]
-    names = ", ".join(sorted(c["agent"] for c in children))
-    raise UsageError(
-        f"submitter ambiguous: CLI session {ctx.session_id} has active sub-agents {names}, and root and "
-        "sub-agent shells cannot be distinguished; pass --who NAME (root: its own name; sub-agent: its name) "
-        "or prefix the command with QUEUE_WHO=NAME"
-    )
-
-
 def _known_who(store: Any, explicit: str | None) -> str | None:
-    """Who acts, when any source names someone; None when none does. Raises UsageError when the
-    CLI session is ambiguous (`_session_who`).
-
-    Explicit --who and QUEUE_WHO win. Otherwise the active CLI session wins over DASTEAM_AS,
-    which is ambient inherited state, not a queue-specific override; DASTEAM_AS remains the
-    fallback for a script or caller without an active registered session. Only a command that
-    uses the identity calls this: a read-only command (list, show, status, workers, ...) never
-    resolves one, so it is never refused for an ambiguous session.
-    """
-    if explicit:
-        return explicit
-    if os.environ.get("QUEUE_WHO"):
-        return os.environ["QUEUE_WHO"]
-    if who := _session_who(store, detect_cli_session()):
-        return who
-    return os.environ.get("DASTEAM_AS") or None
+    """Who acts (`identity.known_who`: --who, QUEUE_WHO, the CLI session, DASTEAM_AS), when any
+    source names someone; None when none does. Only a command that uses the identity calls this:
+    a read-only command (list, show, status, workers, ...) never resolves one, so it is never
+    refused for an ambiguous session."""
+    return identity.known_who(store, explicit, flag="--who", env="QUEUE_WHO")
 
 
 def _resolve_who(store: Any, explicit: str | None) -> str:
@@ -1255,511 +1217,588 @@ def _load_graph_if_any(args: argparse.Namespace) -> QueueGraph | None:
     return QueueGraph.load(p) if p else None
 
 
+def cmd_graph(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`graph`."""
+    if not bg:
+        raise UsageError("no queue.toml found (pass --file PATH)")
+    if not args.target:
+        s = bg.summary()
+        if args.json:
+            print(json.dumps(s, indent=2))
+        else:
+            print(f"project={s['project']} queue={s['queue']} ({s['path']})")
+            print(f"  recipes:    {', '.join(s['recipes']) or '-'}")
+            print(f"  generators: {', '.join(s['generators']) or '-'}")
+            print(f"  nodes:      {', '.join(s['nodes']) or '-'}")
+            if s["required_env"]:
+                print(f"  env req:    {', '.join(s['required_env'])}")
+        return 0
+    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    manifest, warns = bg.compile_target(
+        args.target,
+        params=_parse_kv_params(args.param),
+        queue_cfg=qcfg,
+        history_lookup=hist,
+    )
+    if args.json or args.print_manifest:
+        print(json.dumps(manifest, indent=2))
+    else:
+        print(f"{manifest['label']} ({len(manifest['shards'])} shards):")
+        for sh in manifest["shards"]:
+            deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
+            print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
+        for w in warns:
+            print(f"  note: {w}", file=sys.stderr)
+    return 0
+
+
+def cmd_validate(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`validate`."""
+    raw, base = load_manifest_data(args.file)
+    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    norm, warns = validate_manifest(
+        raw,
+        base_dir=base,
+        queue_cfg=qcfg,
+        check_paths=not args.no_check_paths,
+        history_lookup=hist,
+        capabilities=_defined_capabilities(store, queue_name),
+    )
+    if args.json:
+        print(json.dumps({"manifest": norm, "warnings": warns}, indent=2))
+    else:
+        print(f"valid: {norm.get('label') or 'manifest'} ({len(norm['shards'])} shards)")
+        for sh in norm["shards"]:
+            deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
+            print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
+        for w in warns:
+            print(f"  note: {w}", file=sys.stderr)
+    return 0
+
+
+def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`run`."""
+    if not bg:
+        raise UsageError("no queue.toml found (pass --file PATH)")
+    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
+    manifest, warns = validate_manifest(
+        raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
+        capabilities=_defined_capabilities(store, queue_name),
+    )
+    return _submit_manifest(
+        store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+        machine=config.queue_local_name, manifest=manifest,
+        label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
+        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
+    )
+
+
+def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`submit`."""
+    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    if args.manifest:
+        raw, base = load_manifest_data(args.manifest)
+    else:
+        cmd = list(args.command or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            raise UsageError("provide --manifest FILE|- or `-- COMMAND...`")
+        pools = {k: int(v) for k, v in _parse_kv_params(args.pool).items()}
+        if args.exclusive:
+            pools["exclusive"] = 1
+        raw = single_shard_manifest(
+            cmd=cmd,
+            cwd=args.cwd,
+            cores=args.cores,
+            expected_s=args.expected,
+            writes=args.writes or None,
+            no_writes=args.no_writes,
+            idempotent=args.idempotent,
+            long_reason=args.long_reason,
+            timeout_s=args.timeout,
+            mem_cap_gib=args.mem_cap,
+            mem_gib=args.mem_gib,
+            profile=args.profile,
+            pools=pools or None,
+            label=args.label,
+            after=[] if args.after == "none" else None,
+            requires=args.requires or None,
+        )
+        if raw["shards"][0]["kind"] != "build" and args.after is None:
+            raise UsageError(single_after_missing(raw["label"]))
+        base = Path(args.cwd).expanduser().resolve()
+    if args.pin is not None:  # the flags state the manifest's pin
+        raw["pin"] = args.pin
+    if args.pin_reason is not None:
+        raw["pin_reason"] = args.pin_reason
+
+    pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
+    manifest, warns = validate_manifest(
+        raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
+        capabilities=_defined_capabilities(store, queue_name),
+        hosts=_queue_hosts(store, queue_name) if pinned else None,
+        team=_team(store, args, _resolve_who(store, args.who)) if pinned else None,
+    )
+    if args.verbose:
+        for w in warns:
+            if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
+                print(f"note: {w}", file=sys.stderr)
+    return _submit_manifest(
+        store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+        machine=config.queue_local_name, manifest=manifest,
+        label=args.label or manifest.get("label"), hist=hist,
+        rules_graph=_rules_graph(args, bg, manifest["workspace"]),
+        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
+    )
+
+
+def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`list`."""
+    jobs = store.list_jobs(
+        queue_name=queue_name,
+        who=args.who,
+        active_only=not args.all,
+        include_archived=args.all,
+    )
+    tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    hold = store.get_queue_meta(queue_name=queue_name, key="hold")
+    hold_s = ""
+    if hold and hold.get("active"):
+        who = f" by {hold['who']}" if hold.get("who") else ""
+        reason = f": {hold['reason']}" if hold.get("reason") else ""
+        hold_s = f" [HOLD{who}{reason}]"
+    if args.json:
+        print(json.dumps({"queue": queue_name, "tick": tick, "hold": hold, "jobs": jobs}, indent=2))
+        return 0
+    if tick:
+        hold_s = hold_s or (" [HOLD]" if tick.get("hold") else "")
+        hold_s += _waiting_words(tick)
+        # The workers' together (`last_tick.workers`): the scheduler's counted cores of their
+        # budgets, and their memory available.
+        workers_map = [w for w in (tick.get("workers") or {}).values() if isinstance(w, dict)]
+        used = sum(float(w.get("cpu_used") or 0.0) for w in workers_map)
+        budget = sum(float(w.get("cpu_budget") or 0.0) for w in workers_map)
+        avail = sum(float(w.get("mem_avail_gib") or 0.0) for w in workers_map)
+        print(
+            f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
+            f"| cpu {used:.1f}/{budget:.1f} | mem {avail:.1f}G avail | workers={len(workers_map)}"
+        )
+    elif hold_s:
+        print(f"queue={queue_name}{hold_s}")
+    if not jobs:
+        print("(queue idle)")
+        return 0
+    for j in jobs:
+        print(_format_job_oneline(j))
+        if args.shards:
+            for sh in j["shards"]:
+                why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
+                mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
+                ah = str(sh.get("attempt_host") or "")
+                loc = f" @{ah[len(REMOTE_HOST_PREFIX):]}" if ah.startswith(REMOTE_HOST_PREFIX) else ""
+                print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
+    return 0
+
+
+def cmd_out(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`out`."""
+    job = store.get_job(job_id=args.job_id)
+    sh = next((s for s in (job or {}).get("shards") or [] if s["shard_id"] == args.shard_id), None)
+    if sh is None:
+        raise UsageError(f"no shard {args.shard_id!r} of job {args.job_id!r}")
+    attempt = args.attempt or int(sh.get("attempts") or 0)
+    if not args.name:
+        for f in store.list_attempt_files(args.job_id, args.shard_id, attempt):
+            if str(f["name"]).startswith("out/"):
+                print(f"{f['name'][4:]}\t{f['size']}" + (f"\t{f['note']}" if f.get("note") else ""))
+        return 0
+    got = store.get_attempt_file(args.job_id, args.shard_id, attempt, f"out/{args.name}")
+    if got is None:
+        raise UsageError(f"no out file {args.name!r} of {args.job_id}/{args.shard_id} attempt {attempt}")
+    sys.stdout.buffer.write(bytes(got["data"]))
+    sys.stdout.flush()
+    return 0
+
+
+def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`show`."""
+    jid, sid = (args.target.split("/", 1) + [None])[:2]
+    job = store.get_job(job_id=jid)
+    if not job:
+        raise UsageError(f"job {jid!r} not found")
+    if args.json:
+        print(json.dumps(job, indent=2))
+        return 0
+    if args.full or sid:
+        print(_format_job_oneline(job))
+        if not sid:
+            ended = job["state"] in ("done", "failed", "cancelled")
+            hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
+            for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
+                       *(f"  {r}" for r in results.summaries(job))]:
+                print(ln)
+        for sh in job["shards"]:
+            if sid and sh["shard_id"] != sid:
+                continue
+            print(
+                f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
+                f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
+                f"wall={sh.get('wall_s')}s"
+            )
+            log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
+            for ln in (log or "").splitlines()[-args.tail:]:
+                print(f"    | {ln}")
+    else:
+        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
+                                waits=_writes_waits(job), store=store))
+        for ln in results.summaries(job):
+            print(f"  {ln}")
+    return 0
+
+
+def cmd_status(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`status`."""
+    job = store.get_job(job_id=args.job_id)
+    if not job:
+        raise UsageError(f"job {args.job_id!r} not found")
+    if args.json:
+        print(json.dumps(job, indent=2))
+    else:
+        print(_format_job_oneline(job))
+        for ln in results.summaries(job):
+            print(f"  {ln}")
+    return 0
+
+
+def cmd_wait(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`wait`."""
+    rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
+                              slice_s=_wait_slice(store, args))
+    if args.json:
+        print(json.dumps(final, indent=2))
+    return rc
+
+
+def cmd_cancel(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`cancel`."""
+    jid, sid = (args.target.split("/", 1) + [None])[:2]
+    res = store.request_cancel(job_id=jid, shard_id=sid, by=_resolve_who(store, args.who))
+    print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
+    return 0
+
+
+def cmd_apply(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`apply`."""
+    return _apply_results(store, config.machine.remote, args)
+
+
+def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`unpin`."""
+    print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
+    return 0
+
+
+def cmd_prio(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`prio`."""
+    return _change_prio(store, queue_name, args)
+
+
+def cmd_approve_deny(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`approve`, `deny`."""
+    return _decide(store, queue_name, args, approve=args.cmd == "approve")
+
+
+def cmd_serve(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`serve`."""
+    if not isinstance(store, LocalStore):
+        raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
+    disp = Dispatcher(store, config, queue_name=queue_name)
+    try:
+        return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
+    except RuntimeError as e:  # another dispatcher, or shards running on another host
+        print(f"queue serve: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_worker(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`worker`."""
+    wcfg = replace(qcfg)
+    if args.target_cpu is not None:
+        wcfg.target_cpu = float(args.target_cpu)
+    if args.cpu_limit is not None:
+        wcfg.cpu_limit_cores = float(args.cpu_limit) if args.cpu_limit > 0 else None
+    if args.mem_limit is not None:
+        wcfg.mem_limit_gib = float(args.mem_limit) if args.mem_limit > 0 else None
+    if args.mem_reserve is not None:
+        wcfg.mem_reserve_gib = float(args.mem_reserve)
+    if args.mem_cgroup_reserve is not None:
+        wcfg.mem_cgroup_reserve_gib = float(args.mem_cgroup_reserve)
+    if args.mem_kill is not None:
+        wcfg.mem_kill_gib = float(args.mem_kill)
+    if args.max_starts is not None:
+        wcfg.max_starts_per_tick = int(args.max_starts)
+    wk = QueueWorker(
+        store,
+        config,
+        name=args.name,
+        queue_name=queue_name,
+        qcfg_override=wcfg,
+        stop_shards_on_exit=bool(args.stop_shards),
+        checkouts_dir=args.checkouts_dir,
+        cache_dirs=args.cache_dirs,
+        cache_cap_gib=args.cache_cap,
+        host_cgroups=bool(args.host_cgroups),
+        checkout_limit=args.checkout_limit,
+    )
+    try:
+        return wk.serve(interval_s=args.interval, once=args.once)
+    except RuntimeError as e:
+        print(f"queue worker: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`workers`."""
+    now = now_ts()
+    probes = _defined_capabilities(store, queue_name)
+    rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        k = str(row.get("key") or "")
+        val = row.get("value")
+        parts = k.split(":")
+        if len(parts) != 3 or parts[2] != "state" or not isinstance(val, dict):
+            continue
+        updated_at = float(row.get("updated_at") or val.get("t") or 0.0)
+        age_s = max(0.0, now - updated_at)
+        online = age_s <= WORKER_STALE_S
+        items.append({
+            "name": parts[1],
+            "online": online,
+            "age_s": round(age_s, 1),
+            "host": val.get("host"),
+            "containment": val.get("containment"),
+            "running": len(val.get("units") or {}),
+            "cpu_budget": val.get("cpu_budget"),
+            "queue_busy_cores": val.get("queue_busy_cores"),
+            "mem_avail_gib": val.get("mem_avail_gib"),
+            "avail_room_gib": val.get("avail_room_gib"),
+            "backpressure": val.get("backpressure"),
+            "pressure_reason": val.get("pressure_reason"),
+            "capabilities": val.get("capabilities"),
+        })
+        if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
+            items[-1]["checkouts"] = val["checkouts"]
+    if args.json:
+        print(json.dumps({"queue": queue_name, "capabilities": probes, "workers": items}, indent=2))
+        return 0
+    if probes:
+        print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
+    if not items:
+        print(f"(no workers registered for queue {queue_name})")
+        return 0
+    for it in items:
+        st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"
+        bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
+        pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
+        co = it.get("checkouts") or {}
+        cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
+               f" from {co.get('url')}") if co.get("url") else ""
+        print(
+            f"{it['name']:<14} {st:<12} run={it['running']} "
+            f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
+            f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
+            f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
+        )
+    return 0
+
+
+def cmd_run_data(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`run-data`."""
+    return _run_data(config, queue_name, args)
+
+
+def cmd_hold(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`hold`."""
+    who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="hold")
+    meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "who": who, "at": now_ts()}
+    store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
+    QueueEventLog(config.logs_dir, queue_name).event(
+        "hold", meta["at"], by=who, reason=args.reason, allow=list(args.allow))
+    store.create_alert(
+        kind="queue_hold",
+        detail=f"queue {queue_name} placed on HOLD by {who}: {args.reason} (allow={args.allow})",
+    )
+    print(json.dumps(meta) if args.json else f"queue {queue_name} HOLD active by {who}: {args.reason}")
+    return 0
+
+
+def cmd_resume(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`resume`."""
+    who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="resume")
+    hold = store.get_queue_meta(queue_name=queue_name, key="hold") or {}
+    store.delete_queue_meta(queue_name=queue_name, key="hold")
+    QueueEventLog(config.logs_dir, queue_name).event("resume", now_ts(), by=who, held_by=hold.get("who"))
+    print(f"queue {queue_name} resumed")
+    return 0
+
+
+def cmd_load(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`load`."""
+    m = HostSampler().sample(0.25)
+    tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    if args.json:
+        print(json.dumps({"host": m.to_dict(), "tick": tick}, indent=2))
+    else:
+        print(
+            f"cpu busy={m.cpu_busy_pct:.0f}% idle={m.cpu_idle_pct:.0f}% ({m.cores_effective:g}c runq={m.runq}) | "
+            f"mem {m.mem_summary()} | "
+            f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
+            + (f" | queue={queue_name}{_waiting_words(tick)}" if tick else "")
+        )
+    return 0
+
+
+def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`history`."""
+    rows = store.load_shard_history(queue_name=queue_name)
+    hist = History(rows, qcfg)
+    seen_keys: dict[str, str] = {}
+    for r in rows:
+        if args.pattern and args.pattern.lower() not in r["key_exact"].lower():
+            continue
+        seen_keys[r["key_exact"]] = r["key_family"]
+    items = []
+    for ek, fk in list(seen_keys.items())[: args.limit]:
+        _, bound, src = hist.mem_profile_gib(ek, fk)
+        exp = hist.expected_s(ek, fk, 60.0)
+        mc = hist.mean_cores(ek, fk, 1.0)
+        items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
+    if args.json:
+        print(json.dumps(items, indent=2))
+    else:
+        for it in items:
+            print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
+    return 0
+
+
+def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`predictor`."""
+    now = now_ts()
+    switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
+                             Calibrator(source=shadow_log_path(config.logs_dir, queue_name)))
+    try:
+        status = switch.status(now)
+        info = switch.info(now)
+        pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name),
+                                        dataclasses.replace(qcfg, workload_identity=False)), now)
+        rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
+                              config.queue_local_name)
+    finally:
+        switch.close()
+    training = read_status(status_path(config.home, queue_name))
+    score = ShadowScore(shadow_log_path(config.logs_dir, queue_name))
+    accuracy = score.summary(now, born=(training or {}).get("born"))
+    status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
+    mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
+    weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
+               if "steps" in info else info.get("reason", ""))
+    if args.json:
+        print(json.dumps({"queue": queue_name, "predictor": status, "model": info, "accuracy": accuracy,
+                          "training": training, "panel": status_panel, "running": rows}, indent=2))
+    else:
+        print(f"queue {queue_name}: predictor {status}")
+        if any(accuracy.values()) or qcfg.predictor_shadow or training:
+            for line in text_lines(status_panel, window=args.window, machines=args.machines):
+                print(f"  {line}")
+        if args.details and any(accuracy.values()):
+            print(f"  details: model ({mode}; {weights}) against the default, from the shadow log: "
+                  f"model|default median absolute error, share at or below the high prediction")
+            for line in accuracy_lines(accuracy):
+                print(f"    {line}")
+        for r in rows:
+            print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
+                  f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "
+                  f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s "
+                  f"peak {r['peak_gib']:.2f}-{r['peak_hi_gib']:.2f}G")
+    return 0
+
+
+def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
+    """`train-serve`, `train-init`, `train-eval`."""
+    try:  # imports PyTorch: only here
+        from ..train.holdout import run_train_eval
+        from ..train.init import run_train_init
+        from ..train.serve import run_train_serve
+    except ImportError as e:
+        print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
+        return EX_UNAVAILABLE
+    if args.cmd == "train-serve":
+        namespace = WORKLOAD_MODEL_NAMESPACE if args.workload_model else ""
+        home = config.home / namespace
+        if args.workload_model:
+            home.mkdir(parents=True, exist_ok=True)
+        return run_train_serve(home, config.logs_dir / namespace, qcfg, interval_s=args.interval,
+                               workload_v2=args.workload_model)
+    if args.cmd == "train-eval":
+        return run_train_eval(
+            Path(args.logs) if args.logs else config.logs_dir, queue_name, config.queue_local_name, qcfg,
+            half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
+            replay=qcfg.train_replay if args.replay is None else args.replay,
+            cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
+            epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
+            as_json=bool(args.json))
+    return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                          epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
+                          include_unmatched=args.include_unmatched, workload_model=args.workload_model)
+
+
+# Each command's function, by command name.
+COMMANDS = {
+    "graph": cmd_graph,
+    "validate": cmd_validate,
+    "run": cmd_run,
+    "submit": cmd_submit,
+    "list": cmd_list,
+    "out": cmd_out,
+    "show": cmd_show,
+    "status": cmd_status,
+    "wait": cmd_wait,
+    "cancel": cmd_cancel,
+    "apply": cmd_apply,
+    "unpin": cmd_unpin,
+    "prio": cmd_prio,
+    "approve": cmd_approve_deny,
+    "deny": cmd_approve_deny,
+    "serve": cmd_serve,
+    "worker": cmd_worker,
+    "workers": cmd_workers,
+    "run-data": cmd_run_data,
+    "hold": cmd_hold,
+    "resume": cmd_resume,
+    "load": cmd_load,
+    "history": cmd_history,
+    "predictor": cmd_predictor,
+    "train-serve": cmd_train,
+    "train-init": cmd_train,
+    "train-eval": cmd_train,
+}
+
+
 def run_cli(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
+    return run("queue", lambda: _run(args))
+
+
+def _run(args: argparse.Namespace) -> int:
     config = load_config(home=args.home, url=args.url, token=args.token)
     store = open_store(config)
-
-    try:
-        bg = _load_graph_if_any(args)
-        queue_name = args.queue or (bg.queue_name if bg else "default")
-        qcfg = config.queue_config(queue_name)
-
-        if args.cmd == "graph":
-            if not bg:
-                raise UsageError("no queue.toml found (pass --file PATH)")
-            if not args.target:
-                s = bg.summary()
-                if args.json:
-                    print(json.dumps(s, indent=2))
-                else:
-                    print(f"project={s['project']} queue={s['queue']} ({s['path']})")
-                    print(f"  recipes:    {', '.join(s['recipes']) or '-'}")
-                    print(f"  generators: {', '.join(s['generators']) or '-'}")
-                    print(f"  nodes:      {', '.join(s['nodes']) or '-'}")
-                    if s["required_env"]:
-                        print(f"  env req:    {', '.join(s['required_env'])}")
-                return 0
-            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
-            manifest, warns = bg.compile_target(
-                args.target,
-                params=_parse_kv_params(args.param),
-                queue_cfg=qcfg,
-                history_lookup=hist,
-            )
-            if args.json or args.print_manifest:
-                print(json.dumps(manifest, indent=2))
-            else:
-                print(f"{manifest['label']} ({len(manifest['shards'])} shards):")
-                for sh in manifest["shards"]:
-                    deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
-                    print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
-                for w in warns:
-                    print(f"  note: {w}", file=sys.stderr)
-            return 0
-
-        if args.cmd == "validate":
-            raw, base = load_manifest_data(args.file)
-            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
-            norm, warns = validate_manifest(
-                raw,
-                base_dir=base,
-                queue_cfg=qcfg,
-                check_paths=not args.no_check_paths,
-                history_lookup=hist,
-                capabilities=_defined_capabilities(store, queue_name),
-            )
-            if args.json:
-                print(json.dumps({"manifest": norm, "warnings": warns}, indent=2))
-            else:
-                print(f"valid: {norm.get('label') or 'manifest'} ({len(norm['shards'])} shards)")
-                for sh in norm["shards"]:
-                    deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
-                    print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
-                for w in warns:
-                    print(f"  note: {w}", file=sys.stderr)
-            return 0
-
-        if args.cmd == "run":
-            if not bg:
-                raise UsageError("no queue.toml found (pass --file PATH)")
-            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
-            raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
-            manifest, warns = validate_manifest(
-                raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
-                capabilities=_defined_capabilities(store, queue_name),
-            )
-            return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-                machine=config.queue_local_name, manifest=manifest,
-                label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
-                remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
-            )
-
-        if args.cmd == "submit":
-            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
-            if args.manifest:
-                raw, base = load_manifest_data(args.manifest)
-            else:
-                cmd = list(args.command or [])
-                if cmd and cmd[0] == "--":
-                    cmd = cmd[1:]
-                if not cmd:
-                    raise UsageError("provide --manifest FILE|- or `-- COMMAND...`")
-                pools = {k: int(v) for k, v in _parse_kv_params(args.pool).items()}
-                if args.exclusive:
-                    pools["exclusive"] = 1
-                raw = single_shard_manifest(
-                    cmd=cmd,
-                    cwd=args.cwd,
-                    cores=args.cores,
-                    expected_s=args.expected,
-                    writes=args.writes or None,
-                    no_writes=args.no_writes,
-                    idempotent=args.idempotent,
-                    long_reason=args.long_reason,
-                    timeout_s=args.timeout,
-                    mem_cap_gib=args.mem_cap,
-                    mem_gib=args.mem_gib,
-                    profile=args.profile,
-                    pools=pools or None,
-                    label=args.label,
-                    after=[] if args.after == "none" else None,
-                    requires=args.requires or None,
-                )
-                if raw["shards"][0]["kind"] != "build" and args.after is None:
-                    raise UsageError(single_after_missing(raw["label"]))
-                base = Path(args.cwd).expanduser().resolve()
-            if args.pin is not None:  # the flags state the manifest's pin
-                raw["pin"] = args.pin
-            if args.pin_reason is not None:
-                raw["pin_reason"] = args.pin_reason
-
-            pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
-            manifest, warns = validate_manifest(
-                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
-                capabilities=_defined_capabilities(store, queue_name),
-                hosts=_queue_hosts(store, queue_name) if pinned else None,
-                team=_team(store, args, _resolve_who(store, args.who)) if pinned else None,
-            )
-            if args.verbose:
-                for w in warns:
-                    if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
-                        print(f"note: {w}", file=sys.stderr)
-            return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
-                machine=config.queue_local_name, manifest=manifest,
-                label=args.label or manifest.get("label"), hist=hist,
-                rules_graph=_rules_graph(args, bg, manifest["workspace"]),
-                remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
-            )
-
-        if args.cmd == "list":
-            jobs = store.list_jobs(
-                queue_name=queue_name,
-                who=args.who,
-                active_only=not args.all,
-                include_archived=args.all,
-            )
-            tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
-            hold = store.get_queue_meta(queue_name=queue_name, key="hold")
-            hold_s = ""
-            if hold and hold.get("active"):
-                who = f" by {hold['who']}" if hold.get("who") else ""
-                reason = f": {hold['reason']}" if hold.get("reason") else ""
-                hold_s = f" [HOLD{who}{reason}]"
-            if args.json:
-                print(json.dumps({"queue": queue_name, "tick": tick, "hold": hold, "jobs": jobs}, indent=2))
-                return 0
-            if tick:
-                hold_s = hold_s or (" [HOLD]" if tick.get("hold") else "")
-                hold_s += _waiting_words(tick)
-                # The workers' together (`last_tick.workers`): the scheduler's counted cores of their
-                # budgets, and their memory available.
-                workers_map = [w for w in (tick.get("workers") or {}).values() if isinstance(w, dict)]
-                used = sum(float(w.get("cpu_used") or 0.0) for w in workers_map)
-                budget = sum(float(w.get("cpu_budget") or 0.0) for w in workers_map)
-                avail = sum(float(w.get("mem_avail_gib") or 0.0) for w in workers_map)
-                print(
-                    f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
-                    f"| cpu {used:.1f}/{budget:.1f} | mem {avail:.1f}G avail | workers={len(workers_map)}"
-                )
-            elif hold_s:
-                print(f"queue={queue_name}{hold_s}")
-            if not jobs:
-                print("(queue idle)")
-                return 0
-            for j in jobs:
-                print(_format_job_oneline(j))
-                if args.shards:
-                    for sh in j["shards"]:
-                        why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
-                        mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
-                        ah = str(sh.get("attempt_host") or "")
-                        loc = f" @{ah[len(REMOTE_HOST_PREFIX):]}" if ah.startswith(REMOTE_HOST_PREFIX) else ""
-                        print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
-            return 0
-
-        if args.cmd == "out":
-            job = store.get_job(job_id=args.job_id)
-            sh = next((s for s in (job or {}).get("shards") or [] if s["shard_id"] == args.shard_id), None)
-            if sh is None:
-                raise UsageError(f"no shard {args.shard_id!r} of job {args.job_id!r}")
-            attempt = args.attempt or int(sh.get("attempts") or 0)
-            if not args.name:
-                for f in store.list_attempt_files(args.job_id, args.shard_id, attempt):
-                    if str(f["name"]).startswith("out/"):
-                        print(f"{f['name'][4:]}\t{f['size']}" + (f"\t{f['note']}" if f.get("note") else ""))
-                return 0
-            got = store.get_attempt_file(args.job_id, args.shard_id, attempt, f"out/{args.name}")
-            if got is None:
-                raise UsageError(f"no out file {args.name!r} of {args.job_id}/{args.shard_id} attempt {attempt}")
-            sys.stdout.buffer.write(bytes(got["data"]))
-            sys.stdout.flush()
-            return 0
-
-        if args.cmd == "show":
-            jid, sid = (args.target.split("/", 1) + [None])[:2]
-            job = store.get_job(job_id=jid)
-            if not job:
-                raise UsageError(f"job {jid!r} not found")
-            if args.json:
-                print(json.dumps(job, indent=2))
-                return 0
-            if args.full or sid:
-                print(_format_job_oneline(job))
-                if not sid:
-                    ended = job["state"] in ("done", "failed", "cancelled")
-                    hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
-                    for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
-                               *(f"  {r}" for r in results.summaries(job))]:
-                        print(ln)
-                for sh in job["shards"]:
-                    if sid and sh["shard_id"] != sid:
-                        continue
-                    print(
-                        f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
-                        f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
-                        f"wall={sh.get('wall_s')}s"
-                    )
-                    log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
-                    for ln in (log or "").splitlines()[-args.tail:]:
-                        print(f"    | {ln}")
-            else:
-                print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
-                                        waits=_writes_waits(job), store=store))
-                for ln in results.summaries(job):
-                    print(f"  {ln}")
-            return 0
-
-        if args.cmd == "status":
-            job = store.get_job(job_id=args.job_id)
-            if not job:
-                raise UsageError(f"job {args.job_id!r} not found")
-            if args.json:
-                print(json.dumps(job, indent=2))
-            else:
-                print(_format_job_oneline(job))
-                for ln in results.summaries(job):
-                    print(f"  {ln}")
-            return 0
-
-        if args.cmd == "wait":
-            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
-                                      slice_s=_wait_slice(store, args))
-            if args.json:
-                print(json.dumps(final, indent=2))
-            return rc
-
-        if args.cmd == "cancel":
-            jid, sid = (args.target.split("/", 1) + [None])[:2]
-            res = store.request_cancel(job_id=jid, shard_id=sid, by=_resolve_who(store, args.who))
-            print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
-            return 0
-
-        if args.cmd == "apply":
-            return _apply_results(store, config.machine.remote, args)
-
-        if args.cmd == "unpin":
-            print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
-            return 0
-
-        if args.cmd == "prio":
-            return _change_prio(store, queue_name, args)
-
-        if args.cmd in ("approve", "deny"):
-            return _decide(store, queue_name, args, approve=args.cmd == "approve")
-
-        if args.cmd == "serve":
-            if not isinstance(store, LocalStore):
-                raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
-            disp = Dispatcher(store, config, queue_name=queue_name)
-            try:
-                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
-            except RuntimeError as e:  # another dispatcher, or shards running on another host
-                print(f"queue serve: {e}", file=sys.stderr)
-                return 1
-
-        if args.cmd == "worker":
-            wcfg = replace(qcfg)
-            if args.target_cpu is not None:
-                wcfg.target_cpu = float(args.target_cpu)
-            if args.cpu_limit is not None:
-                wcfg.cpu_limit_cores = float(args.cpu_limit) if args.cpu_limit > 0 else None
-            if args.mem_limit is not None:
-                wcfg.mem_limit_gib = float(args.mem_limit) if args.mem_limit > 0 else None
-            if args.mem_reserve is not None:
-                wcfg.mem_reserve_gib = float(args.mem_reserve)
-            if args.mem_cgroup_reserve is not None:
-                wcfg.mem_cgroup_reserve_gib = float(args.mem_cgroup_reserve)
-            if args.mem_kill is not None:
-                wcfg.mem_kill_gib = float(args.mem_kill)
-            if args.max_starts is not None:
-                wcfg.max_starts_per_tick = int(args.max_starts)
-            wk = QueueWorker(
-                store,
-                config,
-                name=args.name,
-                queue_name=queue_name,
-                qcfg_override=wcfg,
-                stop_shards_on_exit=bool(args.stop_shards),
-                checkouts_dir=args.checkouts_dir,
-                cache_dirs=args.cache_dirs,
-                cache_cap_gib=args.cache_cap,
-                host_cgroups=bool(args.host_cgroups),
-                checkout_limit=args.checkout_limit,
-            )
-            try:
-                return wk.serve(interval_s=args.interval, once=args.once)
-            except RuntimeError as e:
-                print(f"queue worker: {e}", file=sys.stderr)
-                return 1
-
-        if args.cmd == "workers":
-            now = now_ts()
-            probes = _defined_capabilities(store, queue_name)
-            rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                k = str(row.get("key") or "")
-                val = row.get("value")
-                parts = k.split(":")
-                if len(parts) != 3 or parts[2] != "state" or not isinstance(val, dict):
-                    continue
-                updated_at = float(row.get("updated_at") or val.get("t") or 0.0)
-                age_s = max(0.0, now - updated_at)
-                online = age_s <= WORKER_STALE_S
-                items.append({
-                    "name": parts[1],
-                    "online": online,
-                    "age_s": round(age_s, 1),
-                    "host": val.get("host"),
-                    "containment": val.get("containment"),
-                    "running": len(val.get("units") or {}),
-                    "cpu_budget": val.get("cpu_budget"),
-                    "queue_busy_cores": val.get("queue_busy_cores"),
-                    "mem_avail_gib": val.get("mem_avail_gib"),
-                    "avail_room_gib": val.get("avail_room_gib"),
-                    "backpressure": val.get("backpressure"),
-                    "pressure_reason": val.get("pressure_reason"),
-                    "capabilities": val.get("capabilities"),
-                })
-                if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
-                    items[-1]["checkouts"] = val["checkouts"]
-            if args.json:
-                print(json.dumps({"queue": queue_name, "capabilities": probes, "workers": items}, indent=2))
-                return 0
-            if probes:
-                print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
-            if not items:
-                print(f"(no workers registered for queue {queue_name})")
-                return 0
-            for it in items:
-                st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"
-                bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
-                pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
-                co = it.get("checkouts") or {}
-                cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
-                       f" from {co.get('url')}") if co.get("url") else ""
-                print(
-                    f"{it['name']:<14} {st:<12} run={it['running']} "
-                    f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
-                    f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
-                )
-            return 0
-
-        if args.cmd == "run-data":
-            return _run_data(config, queue_name, args)
-
-        if args.cmd == "hold":
-            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="hold")
-            meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "who": who, "at": now_ts()}
-            store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
-            QueueEventLog(config.logs_dir, queue_name).event(
-                "hold", meta["at"], by=who, reason=args.reason, allow=list(args.allow))
-            store.create_alert(
-                kind="queue_hold",
-                detail=f"queue {queue_name} placed on HOLD by {who}: {args.reason} (allow={args.allow})",
-            )
-            print(json.dumps(meta) if args.json else f"queue {queue_name} HOLD active by {who}: {args.reason}")
-            return 0
-
-        if args.cmd == "resume":
-            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="resume")
-            hold = store.get_queue_meta(queue_name=queue_name, key="hold") or {}
-            store.delete_queue_meta(queue_name=queue_name, key="hold")
-            QueueEventLog(config.logs_dir, queue_name).event("resume", now_ts(), by=who, held_by=hold.get("who"))
-            print(f"queue {queue_name} resumed")
-            return 0
-
-        if args.cmd == "load":
-            m = HostSampler().sample(0.25)
-            tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
-            if args.json:
-                print(json.dumps({"host": m.to_dict(), "tick": tick}, indent=2))
-            else:
-                print(
-                    f"cpu busy={m.cpu_busy_pct:.0f}% idle={m.cpu_idle_pct:.0f}% ({m.cores_effective:g}c runq={m.runq}) | "
-                    f"mem {m.mem_summary()} | "
-                    f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
-                    + (f" | queue={queue_name}{_waiting_words(tick)}" if tick else "")
-                )
-            return 0
-
-        if args.cmd == "history":
-            rows = store.load_shard_history(queue_name=queue_name)
-            hist = History(rows, qcfg)
-            seen_keys: dict[str, str] = {}
-            for r in rows:
-                if args.pattern and args.pattern.lower() not in r["key_exact"].lower():
-                    continue
-                seen_keys[r["key_exact"]] = r["key_family"]
-            items = []
-            for ek, fk in list(seen_keys.items())[: args.limit]:
-                _, bound, src = hist.mem_profile_gib(ek, fk)
-                exp = hist.expected_s(ek, fk, 60.0)
-                mc = hist.mean_cores(ek, fk, 1.0)
-                items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
-            if args.json:
-                print(json.dumps(items, indent=2))
-            else:
-                for it in items:
-                    print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
-            return 0
-
-        if args.cmd == "predictor":
-            now = now_ts()
-            switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
-                                     Calibrator(source=shadow_log_path(config.logs_dir, queue_name)))
-            try:
-                status = switch.status(now)
-                info = switch.info(now)
-                pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name),
-                                                dataclasses.replace(qcfg, workload_identity=False)), now)
-                rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
-                                      config.queue_local_name)
-            finally:
-                switch.close()
-            training = read_status(status_path(config.home, queue_name))
-            score = ShadowScore(shadow_log_path(config.logs_dir, queue_name))
-            accuracy = score.summary(now, born=(training or {}).get("born"))
-            status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
-            mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
-            weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
-                       if "steps" in info else info.get("reason", ""))
-            if args.json:
-                print(json.dumps({"queue": queue_name, "predictor": status, "model": info, "accuracy": accuracy,
-                                  "training": training, "panel": status_panel, "running": rows}, indent=2))
-            else:
-                print(f"queue {queue_name}: predictor {status}")
-                if any(accuracy.values()) or qcfg.predictor_shadow or training:
-                    for line in text_lines(status_panel, window=args.window, machines=args.machines):
-                        print(f"  {line}")
-                if args.details and any(accuracy.values()):
-                    print(f"  details: model ({mode}; {weights}) against the default, from the shadow log: "
-                          f"model|default median absolute error, share at or below the high prediction")
-                    for line in accuracy_lines(accuracy):
-                        print(f"    {line}")
-                for r in rows:
-                    print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
-                          f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "
-                          f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s "
-                          f"peak {r['peak_gib']:.2f}-{r['peak_hi_gib']:.2f}G")
-            return 0
-
-        if args.cmd in ("train-serve", "train-init", "train-eval"):
-            try:  # imports PyTorch: only here
-                from ..train.holdout import run_train_eval
-                from ..train.init import run_train_init
-                from ..train.serve import run_train_serve
-            except ImportError as e:
-                print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
-                return EX_UNAVAILABLE
-            if args.cmd == "train-serve":
-                namespace = WORKLOAD_MODEL_NAMESPACE if args.workload_model else ""
-                home = config.home / namespace
-                if args.workload_model:
-                    home.mkdir(parents=True, exist_ok=True)
-                return run_train_serve(home, config.logs_dir / namespace, qcfg, interval_s=args.interval,
-                                       workload_v2=args.workload_model)
-            if args.cmd == "train-eval":
-                return run_train_eval(
-                    Path(args.logs) if args.logs else config.logs_dir, queue_name, config.queue_local_name, qcfg,
-                    half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
-                    replay=qcfg.train_replay if args.replay is None else args.replay,
-                    cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
-                    epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
-                    as_json=bool(args.json))
-            return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
-                                  epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
-                                  include_unmatched=args.include_unmatched, workload_model=args.workload_model)
-
-    except UsageError as e:
-        print(f"queue: {e}", file=sys.stderr)
-        return EX_USAGE
-    return 0
+    bg = _load_graph_if_any(args)
+    queue_name = args.queue or (bg.queue_name if bg else "default")
+    qcfg = config.queue_config(queue_name)
+    return COMMANDS[args.cmd](args=args, bg=bg, config=config, qcfg=qcfg, queue_name=queue_name, store=store) or 0
 
 
 def main() -> None:

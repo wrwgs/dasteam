@@ -9,7 +9,7 @@ import re
 import socket
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from .. import scratch, scratch_cache, scratch_clean, scratch_report
 from ..adapters.base import detect_cli_session
@@ -21,10 +21,9 @@ from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
 from ..store.client import open_store
 from ..store.db import LocalStore
+from .. import identity
+from ..cli_common import StrictParser, run
 from ..util import (
-    EX_UNAVAILABLE,
-    EX_USAGE,
-    ServiceUnavailable,
     STAFFING_ROLES,
     VALID_ROLES,
     VALID_TASK_KINDS,
@@ -54,19 +53,13 @@ from .service import (
 )
 
 
-class StrictParser(argparse.ArgumentParser):
-    """Emits a crisp 1-line error (never a 35-line usage dump) and exits 64."""
-
-    def error(self, message: str) -> NoReturn:
-        hint = ""
-        if "--body" in message:
-            hint = " (pass body via stdin or positional text)"
-        elif "--subject" in message and "unrecognized" in message:
-            hint = " (use -s/--subject on `msg send`)"
-        elif "--reply-to" in message:
-            hint = " (use --re <msg-id>)"
-        print(f"msg: {message}{hint}", file=sys.stderr)
-        raise SystemExit(EX_USAGE)
+class MsgParser(StrictParser):
+    name = "msg"
+    hints = (
+        (("--body",), " (pass body via stdin or positional text)"),
+        (("--subject", "unrecognized"), " (use -s/--subject on `msg send`)"),
+        (("--reply-to",), " (use --re <msg-id>)"),
+    )
 
 
 def _is_done(status: str | None) -> bool:
@@ -295,16 +288,20 @@ def _resolve_identity(
     require_agent: bool = True,
     require_topic: bool = True,
 ) -> tuple[str | None, list[str], str | None, str]:
-    """Resolve (agent, topics, session_id, role) from explicit flags -> session DB -> env (-> the
-    topics of the same agent's last join on this machine)."""
+    """Resolve (agent, topics, session_id, role): the agent in `identity`'s order (--as, the CLI
+    session when unambiguous, DASTEAM_AS), the topics from the flags, DASTEAM_TOPIC, the session,
+    else the topics of the same agent's last join on this machine."""
     ctx = detect_cli_session()
-    session_id = getattr(args, "session", None) or ctx.session_id
+    explicit_session = getattr(args, "session", None)
+    session_id = explicit_session or ctx.session_id
     sess = store.get_session(session_id=session_id, reject_replaced=True) if session_id else None
 
-    agent = getattr(args, "agent", None) or os.environ.get("DASTEAM_AS")
+    agent = getattr(args, "agent", None)
     if not agent and sess:
-        agent = sess["agent_disp"]
-    elif agent and not getattr(args, "session", None) and (not sess or sess["agent"] != agent.lower()):
+        agent = identity.session_who(store, sess, session_id, flag="--as", refuse=False)
+    if not agent:
+        agent = os.environ.get("DASTEAM_AS")
+    if agent and not explicit_session and (not sess or sess["agent"] != agent.lower()):
         # An explicit identity other than the CLI session's own, e.g. a sub-agent running
         # inside its parent's session: use that identity's session, never the parent's.
         sess = store.get_session(agent=agent)
@@ -556,8 +553,8 @@ def _task_line(t: dict[str, Any]) -> str:
     return f"#{t['id']} [{t['state']:<11} {prio:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
 
 
-def build_parser() -> StrictParser:
-    p = StrictParser(prog="msg", description="dasteam compact agent mailbox")
+def build_parser() -> MsgParser:
+    p = MsgParser(prog="msg", description="dasteam compact agent mailbox")
     _add_global_options(p)
 
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -846,818 +843,897 @@ def _emit_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2, default=str))
 
 
-def run_cli(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    config = load_config(home=args.home, url=args.url)
-    store = open_store(config)
-    tz = config.timezone
+def cmd_topic(*, args, cmd, config, store, tz) -> int | None:
+    """`topic`."""
+    if args.topic_cmd == "create":
+        res = store.create_topic(name=args.name, description=args.desc)
+        if args.json:
+            _emit_json(res)
+        else:
+            print(f"topic {res['name']} ready")
+        return 0
+    if args.topic_cmd == "list":
+        rows = store.list_topics(include_archived=args.all)
+        if args.json:
+            _emit_json(rows)
+        else:
+            for r in rows:
+                age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
+                arch = " [archived]" if r["archived_at"] else ""
+                print(f"{r['name']}  msgs={r['msg_count']}  last={age}{arch}")
+        return 0
+    if args.topic_cmd == "archive":
+        res = store.archive_topic(name=args.name)
+        print(json.dumps(res) if args.json else f"archived {res['name']}")
+        return 0
 
-    try:
-        cmd = args.cmd
-        if getattr(args, "free", None) is not None:
-            # Free slots by level (`L7=1,L6=2`, `0`): a plain number is refused before anything starts.
-            args.free = config.levels.parse_free(args.free)
 
-        if cmd == "topic":
-            if args.topic_cmd == "create":
-                res = store.create_topic(name=args.name, description=args.desc)
-                if args.json:
-                    _emit_json(res)
-                else:
-                    print(f"topic {res['name']} ready")
-                return 0
-            if args.topic_cmd == "list":
-                rows = store.list_topics(include_archived=args.all)
-                if args.json:
-                    _emit_json(rows)
-                else:
-                    for r in rows:
-                        age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
-                        arch = " [archived]" if r["archived_at"] else ""
-                        print(f"{r['name']}  msgs={r['msg_count']}  last={age}{arch}")
-                return 0
-            if args.topic_cmd == "archive":
-                res = store.archive_topic(name=args.name)
-                print(json.dumps(res) if args.json else f"archived {res['name']}")
-                return 0
+def cmd_topics(*, args, cmd, config, store, tz) -> int | None:
+    """`topics`."""
+    rows = store.list_topics(include_archived=args.all)
+    if args.json:
+        _emit_json(rows)
+    else:
+        for r in rows:
+            age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
+            print(f"{r['name']}  msgs={r['msg_count']}  last={age}")
+    return 0
 
-        if cmd == "topics":
-            rows = store.list_topics(include_archived=args.all)
-            if args.json:
-                _emit_json(rows)
-            else:
-                for r in rows:
-                    age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
-                    print(f"{r['name']}  msgs={r['msg_count']}  last={age}")
-            return 0
 
-        if cmd == "join":
-            ctx = detect_cli_session()
-            agent = args.agent or os.environ.get("DASTEAM_AS")
-            if not agent:
-                raise UsageError("--as NAME is required for `msg join`")
-            topics = list(args.topic or [])
-            hostname = socket.gethostname()
-            is_sub = "." in agent
-            if args.subagent and not is_sub:
-                raise UsageError("a sub-agent is named <member>.<name>")
-            if args.subagent_id and not is_sub:
-                raise UsageError("--subagent-id applies only to a sub-agent (<member>.<name>)")
-            if not is_sub and not topics:
-                raise UsageError("--topic T is required for `msg join`")
-            if is_sub:
-                # A sub-agent runs inside its parent's CLI session: it gets its own session,
-                # keyed by the CLI's sub-agent id when known so the SubagentStop hook can remove it.
-                parent_key = agent.split(".", 1)[0].lower()
-                host_sess = store.get_session(session_id=ctx.session_id) if ctx.session_id else None
-                if host_sess and host_sess["state"] == "active" and not host_sess.get("parent_agent") \
-                        and host_sess["agent"] != parent_key:
-                    raise UsageError(
-                        f"this session belongs to {host_sess['agent_disp']}; "
-                        f"name the sub-agent {host_sess['agent_disp']}.<name>"
-                    )
-                if not (args.status or "").strip():
-                    raise UsageError(
-                        f"a sub-agent joins with its task: add --status \"<what you are doing>\" "
-                        f"(and keep it current with `msg status --as {agent}`)"
-                    )
-                if ctx.cli in SUBAGENT_HOOK_CLIS and not args.subagent_id and not args.session:
-                    # Keyed by that id, the registration carries the sub-agent's model and leaves
-                    # when the sub-agent ends; without it, neither.
-                    raise UsageError(
-                        f"on {ctx.cli} a sub-agent joins with its id: add --subagent-id <id> from its "
-                        f"\"Team mailbox\" start notice (a parent registering it: the id its launch returned)"
-                    )
-                sid = args.session or args.subagent_id or (
-                    f"{ctx.session_id or f'local-{os.getpid()}'}/{agent.split('.', 1)[1].lower()}"
-                )
-            else:
-                # A managed team's root member runs in its session, so its card has a terminal.
-                refusal = join_refusal(store, agent, topics, os.environ)
-                if refusal:
-                    raise UsageError(refusal)
-                sid = args.session or ctx.session_id or f"local-{os.getpid()}"
-            model = args.model or None
-            if ctx.cli == "grok" and not model:
-                conversation = sid
-                if is_sub and not args.session and not args.subagent_id and ctx.session_id and not host_sess:
-                    conversation = ctx.session_id
-                model = grok_session_model(conversation)
-            res = store.join_session(
-                session_id=sid,
-                agent=agent,
-                topics=topics,
-                cli=ctx.cli,
-                host=hostname,
-                role=args.role,
-                thread_id=ctx.thread_id,
-                pid=os.getpid(),
-                status=args.status or "joined",
-                from_now=args.from_now,
-                create_topics=args.create,
-                proxy=args.proxy,
-                model=model,
-                effort=args.effort,
-                level=args.level,
-                # Named only when known, so a daemon of an older version still takes the join.
-                **({"cli_pid": own} if (own := _own_cli_process(sid)) else {}),
+def cmd_join(*, args, cmd, config, store, tz) -> int | None:
+    """`join`."""
+    ctx = detect_cli_session()
+    agent = args.agent or os.environ.get("DASTEAM_AS")
+    if not agent:
+        raise UsageError("--as NAME is required for `msg join`")
+    topics = list(args.topic or [])
+    hostname = socket.gethostname()
+    is_sub = "." in agent
+    if args.subagent and not is_sub:
+        raise UsageError("a sub-agent is named <member>.<name>")
+    if args.subagent_id and not is_sub:
+        raise UsageError("--subagent-id applies only to a sub-agent (<member>.<name>)")
+    if not is_sub and not topics:
+        raise UsageError("--topic T is required for `msg join`")
+    if is_sub:
+        # A sub-agent runs inside its parent's CLI session: it gets its own session,
+        # keyed by the CLI's sub-agent id when known so the SubagentStop hook can remove it.
+        parent_key = agent.split(".", 1)[0].lower()
+        host_sess = store.get_session(session_id=ctx.session_id) if ctx.session_id else None
+        if host_sess and host_sess["state"] == "active" and not host_sess.get("parent_agent") \
+                and host_sess["agent"] != parent_key:
+            raise UsageError(
+                f"this session belongs to {host_sess['agent_disp']}; "
+                f"name the sub-agent {host_sess['agent_disp']}.<name>"
             )
-            if not is_sub:
-                _save_local_default(config, res["agent_disp"], res["topics"], args.role)
-            open_tasks = store.list_tasks(owner=res["agent_disp"], states=["open"])
-            if args.json:
-                _emit_json({"session": res, "open_tasks": open_tasks})
-            else:
-                me = level_fields(config.levels, res)
-                label = f", {me['model_label']}" if me.get("model_label") else ""
-                print(
-                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}{label}) "
-                    f"topics={','.join(res['topics'])} open_tasks={len(open_tasks)}"
-                )
-                if res.get("model") and me.get("level") is None:
-                    print(f"  no level: the level table has none for {res['model']}; declare one with "
-                          f"`msg join --level L<n>`")
-                for t in open_tasks[:5]:
-                    print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
-            return 0
-
-        if cmd in ("leave", "retire"):
-            done_s = " ".join(args.outcome) if cmd == "retire" else args.done
-            agent, _, sid, _ = _resolve_identity(
-                store, config, args, require_agent=False, require_topic=False
+        if not (args.status or "").strip():
+            raise UsageError(
+                f"a sub-agent joins with its task: add --status \"<what you are doing>\" "
+                f"(and keep it current with `msg status --as {agent}`)"
             )
-            if not sid and not agent:
-                raise UsageError("identity unknown; pass --as NAME")
-            if done_s is not None:
-                me = agent or (store.get_session(session_id=sid) or {}).get("agent_disp")
-                if kept := (_kept_trees(store, config, me, _split_csv(args.keep), keep_all=args.keep_all) if me else []):
-                    done_s = f"{done_s} (kept: {', '.join(kept)})"
-            elif args.keep or args.keep_all:
-                raise UsageError(f"{'--keep-all' if args.keep_all else '--keep'} goes with retiring "
-                                 "(`msg retire` or `msg leave --done`)")
-            # Named only when given, so a daemon of an older version still takes a plain leave.
-            leave_kw: dict[str, Any] = {"done_status": done_s, **({"tasks": args.tasks} if args.tasks else {})}
-            res = store.leave_session(session_id=sid, agent=None if sid else agent, **leave_kw)
-            if not res.get("left") and sid and agent:  # a stale session id: the agent's own session
-                res = store.leave_session(agent=agent, **leave_kw)
-            if not res.get("left"):
-                raise UsageError(f"{agent or sid} has no active session to leave")
-            if args.json:
-                _emit_json(res)
-            else:
-                moved = res.get("tasks") or []
-                ids = ", ".join("#" + str(t["id"]) for t in moved)
-                tasks_s = f"; tasks {ids} -> {res.get('tasks_to') or 'backlog'}" if moved else ""
-                state = res.get("state", "ok")
-                # State `retired` is a leave for a restart: the member keeps its tasks and its conversation.
-                print(f"left ({'for a restart' if state == 'retired' else state}){tasks_s}")
-                _warn_over_limit(res.get("over_limit"))
-            return 0
-
-        if cmd == "brief":
-            print(_brief(store, config, args.task_id))
-            return 0
-
-        if cmd == "status":
-            if args.history:
-                if args.free is not None or len(args.text) > 1:
-                    raise UsageError("--history takes at most one member name: msg status --history [<Member>] [--since 24h]")
-                who_name = args.text[0] if args.text else None
-                if not who_name:
-                    who_name, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
-                rows = store.status_history(agent=who_name, since_s=parse_duration(args.since))
-                if args.json:
-                    _emit_json(rows)
-                else:
-                    print("\n".join(_status_history(config, rows))
-                          if rows else f"no status changes of {who_name} in the last {args.since}")
-                return 0
-            if not args.text:
-                raise UsageError("msg status \"what you are doing\" (or --history [<Member>])")
-            agent, topics, sid, _ = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=False
+        if ctx.cli in SUBAGENT_HOOK_CLIS and not args.subagent_id and not args.session:
+            # Keyed by that id, the registration carries the sub-agent's model and leaves
+            # when the sub-agent ends; without it, neither.
+            raise UsageError(
+                f"on {ctx.cli} a sub-agent joins with its id: add --subagent-id <id> from its "
+                f"\"Team mailbox\" start notice (a parent registering it: the id its launch returned)"
             )
-            res = _set_status(store, config, agent, topics, sid, " ".join(args.text), args.free)
-            if args.json:
-                _emit_json(res)
-            else:
-                cap = ""
-                if "free" in res:
-                    cap = f" [free {res['free']}{', standing by' if res.get('standby') else ''}]"
-                print(f"status {res['agent']}:{cap} {res['status']}")
-            return 0
+        sid = args.session or args.subagent_id or (
+            f"{ctx.session_id or f'local-{os.getpid()}'}/{agent.split('.', 1)[1].lower()}"
+        )
+    else:
+        # A managed team's root member runs in its session, so its card has a terminal.
+        refusal = join_refusal(store, agent, topics, os.environ)
+        if refusal:
+            raise UsageError(refusal)
+        sid = args.session or ctx.session_id or f"local-{os.getpid()}"
+    model = args.model or None
+    if ctx.cli == "grok" and not model:
+        conversation = sid
+        if is_sub and not args.session and not args.subagent_id and ctx.session_id and not host_sess:
+            conversation = ctx.session_id
+        model = grok_session_model(conversation)
+    res = store.join_session(
+        session_id=sid,
+        agent=agent,
+        topics=topics,
+        cli=ctx.cli,
+        host=hostname,
+        role=args.role,
+        thread_id=ctx.thread_id,
+        pid=os.getpid(),
+        status=args.status or "joined",
+        from_now=args.from_now,
+        create_topics=args.create,
+        proxy=args.proxy,
+        model=model,
+        effort=args.effort,
+        level=args.level,
+        # Named only when known, so a daemon of an older version still takes the join.
+        **({"cli_pid": own} if (own := _own_cli_process(sid)) else {}),
+    )
+    if not is_sub:
+        _save_local_default(config, res["agent_disp"], res["topics"], args.role)
+    open_tasks = store.list_tasks(owner=res["agent_disp"], states=["open"])
+    if args.json:
+        _emit_json({"session": res, "open_tasks": open_tasks})
+    else:
+        me = level_fields(config.levels, res)
+        label = f", {me['model_label']}" if me.get("model_label") else ""
+        print(
+            f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}{label}) "
+            f"topics={','.join(res['topics'])} open_tasks={len(open_tasks)}"
+        )
+        if res.get("model") and me.get("level") is None:
+            print(f"  no level: the level table has none for {res['model']}; declare one with "
+                  f"`msg join --level L<n>`")
+        for t in open_tasks[:5]:
+            print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
+    return 0
 
-        if cmd == "scratch":
-            return _scratch_report(store, config, args)
 
-        if cmd == "takeover":
-            agent, topics, _, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
+def cmd_leave_retire(*, args, cmd, config, store, tz) -> int | None:
+    """`leave`, `retire`."""
+    done_s = " ".join(args.outcome) if cmd == "retire" else args.done
+    agent, _, sid, _ = _resolve_identity(
+        store, config, args, require_agent=False, require_topic=False
+    )
+    if not sid and not agent:
+        raise UsageError("identity unknown; pass --as NAME")
+    if done_s is not None:
+        me = agent or (store.get_session(session_id=sid) or {}).get("agent_disp")
+        if kept := (_kept_trees(store, config, me, _split_csv(args.keep), keep_all=args.keep_all) if me else []):
+            done_s = f"{done_s} (kept: {', '.join(kept)})"
+    elif args.keep or args.keep_all:
+        raise UsageError(f"{'--keep-all' if args.keep_all else '--keep'} goes with retiring "
+                         "(`msg retire` or `msg leave --done`)")
+    # Named only when given, so a daemon of an older version still takes a plain leave.
+    leave_kw: dict[str, Any] = {"done_status": done_s, **({"tasks": args.tasks} if args.tasks else {})}
+    res = store.leave_session(session_id=sid, agent=None if sid else agent, **leave_kw)
+    if not res.get("left") and sid and agent:  # a stale session id: the agent's own session
+        res = store.leave_session(agent=agent, **leave_kw)
+    if not res.get("left"):
+        raise UsageError(f"{agent or sid} has no active session to leave")
+    if args.json:
+        _emit_json(res)
+    else:
+        moved = res.get("tasks") or []
+        ids = ", ".join("#" + str(t["id"]) for t in moved)
+        tasks_s = f"; tasks {ids} -> {res.get('tasks_to') or 'backlog'}" if moved else ""
+        state = res.get("state", "ok")
+        # State `retired` is a leave for a restart: the member keeps its tasks and its conversation.
+        print(f"left ({'for a restart' if state == 'retired' else state}){tasks_s}")
+        _warn_over_limit(res.get("over_limit"))
+    return 0
+
+
+def cmd_brief(*, args, cmd, config, store, tz) -> int | None:
+    """`brief`."""
+    print(_brief(store, config, args.task_id))
+    return 0
+
+
+def cmd_status(*, args, cmd, config, store, tz) -> int | None:
+    """`status`."""
+    if args.history:
+        if args.free is not None or len(args.text) > 1:
+            raise UsageError("--history takes at most one member name: msg status --history [<Member>] [--since 24h]")
+        who_name = args.text[0] if args.text else None
+        if not who_name:
+            who_name, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
+        rows = store.status_history(agent=who_name, since_s=parse_duration(args.since))
+        if args.json:
+            _emit_json(rows)
+        else:
+            print("\n".join(_status_history(config, rows))
+                  if rows else f"no status changes of {who_name} in the last {args.since}")
+        return 0
+    if not args.text:
+        raise UsageError("msg status \"what you are doing\" (or --history [<Member>])")
+    agent, topics, sid, _ = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=False
+    )
+    res = _set_status(store, config, agent, topics, sid, " ".join(args.text), args.free)
+    if args.json:
+        _emit_json(res)
+    else:
+        cap = ""
+        if "free" in res:
+            cap = f" [free {res['free']}{', standing by' if res.get('standby') else ''}]"
+        print(f"status {res['agent']}:{cap} {res['status']}")
+    return 0
+
+
+def cmd_scratch(*, args, cmd, config, store, tz) -> int | None:
+    """`scratch`."""
+    return _scratch_report(store, config, args)
+
+
+def cmd_takeover(*, args, cmd, config, store, tz) -> int | None:
+    """`takeover`."""
+    agent, topics, _, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    if role != "manager":
+        raise UsageError("only a manager hands a member's work on")
+    topic = _one_topic(topics, "handing work on")
+    res = _takeover(store, config, topic=topic, manager=agent or "", member=args.member, successor=args.successor)
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"{res['successor']} takes over from {res['member']}: {len(res['tasks'])} tasks, "
+              f"{len(res['trees']['moved'])} trees moved, {len(res['trees']['busy'])} in use, "
+              f"{len(res['trees']['failed'])} failed; told in #{res['message_id']}")
+        _warn_over_limit(res.get("over_limit"))
+    return 0
+
+
+def cmd_limit(*, args, cmd, config, store, tz) -> int | None:
+    """`limit`."""
+    agent, topics, _, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    if role not in STAFFING_ROLES:
+        raise UsageError("only a manager or architect sets a member's limit")
+    if args.off == (args.n is not None):
+        raise UsageError("give the limit or --off: msg limit <Member> <n> | --off")
+    topic = _one_topic(topics, "setting a limit")
+    res = store.set_wip_limit(topic=topic, agent=args.member, by=agent or "", limit=0 if args.off else args.n)
+    if args.json:
+        _emit_json(res)
+    elif res["limit"]:
+        print(f"{res['agent']} works on at most {res['limit']} task{'s' if res['limit'] != 1 else ''} at once "
+              f"in {res['topic']} (now {res['working']})")
+    else:
+        print(f"{res['agent']} has no task limit in {res['topic']}")
+    return 0
+
+
+def cmd_standby(*, args, cmd, config, store, tz) -> int | None:
+    """`standby`."""
+    agent, topics, _, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    if role not in STAFFING_ROLES:
+        raise UsageError("only a manager or architect puts a member on standby")
+    topic = _one_topic(topics, "standing by")
+    res = store.set_standby(agent=args.member, by=agent or "")
+    note = " ".join(args.note).strip()
+    body = (
+        (note + "\n\n" if note else "")
+        + f"No work for your free slots now (free {res['free']}): stand by. "
+        "Declare more with `msg status --free L6=1` when you have it; new work comes as a task."
+    )
+    # Passive: seen at the member's next check (and in `msg who`), it wakes no one.
+    sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="standby", priority="fyi",
+                              subject="Stand by: no work for your spare capacity now", body=body)
+    res["message_id"] = sent.get("id")
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"{res['agent']} stands by (free {res['free']}); told in #{res['message_id']}")
+    return 0
+
+
+def cmd_quiet(*, args, cmd, config, store, tz) -> int | None:
+    """`quiet`."""
+    agent, topics, _, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    if role not in STAFFING_ROLES:
+        raise UsageError("only a manager or architect marks a member low-traffic")
+    topic = _one_topic(topics, "marking a member low-traffic")
+    res = store.set_quiet(topic=topic, agent=args.member, by=agent or "", quiet=not args.off)
+    if args.json:
+        _emit_json(res)
+    elif res["quiet"]:
+        print(f"{res['agent']} is low-traffic in {res['topic']}" + (" (as architect)" if res["architect"] else ""))
+    else:
+        print(f"{res['agent']} gets ordinary mail in {res['topic']}")
+    return 0
+
+
+def cmd_send(*, args, cmd, config, store, tz) -> int | None:
+    """`send`."""
+    agent, topics, sid, _ = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    topic = _one_topic(topics, "sending")
+    if args.urgent and args.fyi:
+        raise UsageError("cannot combine --urgent and --fyi")
+    prio = "urgent" if args.urgent else ("fyi" if args.fyi else "normal")
+    if _is_done(args.status):
+        _kept_trees(store, config, agent or "", [])
+    to_list = _split_csv(args.to)
+    cc_list = _split_csv(args.cc)
+
+    if args.body is not None and args.text:
+        raise UsageError("give the body either with --body or as trailing text, not both")
+    if args.body is not None:
+        body = args.body
+    elif args.text:
+        body = " ".join(args.text)
+    elif not sys.stdin.isatty():
+        body = sys.stdin.read()
+    else:
+        body = args.subject
+    if not body and not args.subject and not args.attach:
+        raise UsageError("message body or --subject required")
+    if args.kind.strip().lower() == "ack":
+        raise UsageError("no acknowledgement mail: use `msg ack <msg-id> [note]` (wakes no one) and `msg status`")
+    if args.force is not None and not args.force.strip():
+        raise UsageError("--force needs a reason: --force \"<reason>\"")
+    if not args.force and not args.attach and _reads_as_ack(body or args.subject, to_list + cc_list):
+        raise UsageError(
+            "this reads as a bare acknowledgement: use `msg ack <msg-id> \"plan\"` (wakes no one) and "
+            "`msg status`; if a reader must act, say what (or send with --force \"<reason>\")"
+        )
+
+    attachments: list[dict[str, Any]] = []
+    if args.attach:
+        from ..store.artifacts import ArtifactStore
+
+        astore = ArtifactStore(config)
+        for pth in args.attach:
+            attachments.append(astore.store_file(topic, pth))
+
+    common: dict[str, Any] = dict(
+        topic=topic,
+        sender=agent or "",
+        kind=args.kind,
+        subject=args.subject,
+        body=body,
+        priority=prio,
+        reply_to=args.re,
+        task_id=args.task,
+        job_id=args.job,
+        status=args.status,
+        session_id=sid,
+        attachments=attachments,
+    )
+    if args.force:  # named only when given, so a daemon of an older version still takes plain mail
+        common["force"] = args.force
+    direct = bool(to_list or cc_list or args.broadcast)
+    if args.team and (cc_list or args.broadcast or args.create):
+        raise UsageError("--team excludes --cc, --broadcast and --create")
+    if args.team or (args.re is not None and not direct):
+        # A team message, or a recipient-less reply routed back to a team message's origin.
+        if args.new_task:
+            raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
+        if to_list:  # named only when given, so a daemon of an older version still takes plain team mail
+            common["to"] = to_list
+        msg = store.send_team_message(team=args.team, **common)
+    else:
+        if args.new_task:
+            common["new_task"] = args.new_task
+        msg = store.send_message(
+            to=to_list, cc=cc_list, broadcast=args.broadcast, create_topic=args.create, **common
+        )
+    if args.json:
+        _emit_json(msg)
+    elif msg.get("origin_topic"):
+        cc_s = f" cc:{','.join(msg['cc'])}" if msg.get("cc") else ""
+        print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}] to {','.join(msg['to'])}{cc_s}")
+    else:
+        print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]" + (f" task #{msg['task_id']}" if args.new_task else ""))
+    if relayed := _relayed(store, msg, body or "", args.re):
+        print(f"msg: all recipients already have {', '.join(f'#{i}' for i in relayed)}", file=sys.stderr)
+    if not args.status:
+        _warn_if_status_stale(store, agent, sid)
+    return 0
+
+
+def cmd_ack(*, args, cmd, config, store, tz) -> int | None:
+    """`ack`."""
+    agent, _, sid, _ = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=False
+    )
+    res = store.ack_message(
+        message_id=args.message_id,
+        agent=agent or "",
+        note=" ".join(args.note),
+        session_id=sid,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        extra = f" task=#{res['task_acked']}->acked" if res.get("task_acked") else ""
+        print(f"acked #{res['message_id']}{extra}")
+    return 0
+
+
+def cmd_check(*, args, cmd, config, store, tz) -> int | None:
+    """`check`."""
+    agent, topics, sid, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+    if args.status is not None:
+        sess = store.get_session(session_id=sid) if sid else None
+        if args.free is None and sess and declares_capacity(sess):
+            raise UsageError(
+                "a member or manager sets its status with its free slots: add --free L6=1 "
+                "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
             )
-            if role != "manager":
-                raise UsageError("only a manager hands a member's work on")
-            topic = _one_topic(topics, "handing work on")
-            res = _takeover(store, config, topic=topic, manager=agent or "", member=args.member, successor=args.successor)
-            if args.json:
-                _emit_json(res)
-            else:
-                print(f"{res['successor']} takes over from {res['member']}: {len(res['tasks'])} tasks, "
-                      f"{len(res['trees']['moved'])} trees moved, {len(res['trees']['busy'])} in use, "
-                      f"{len(res['trees']['failed'])} failed; told in #{res['message_id']}")
-                _warn_over_limit(res.get("over_limit"))
-            return 0
+        _status_first(store, config, agent, topics, sid, args.status, args.free, "check")
+    elif args.free is not None:
+        raise UsageError("--free goes with --status: msg check --status \"...\" --free L6=1")
+    res = store.check_inbox(
+        agent=agent or "",
+        topics=topics,
+        mode=mode,
+        session_id=sid,
+        wake_all=args.wake_all,
+        fyi_only=args.fyi,
+        include_fyi=args.all,
+        mark_read=True,
+    )
+    _warn_if_status_stale(store, agent, sid)
+    if args.json:
+        _emit_json(res)
+        return 0
+    if not res["messages"]:
+        # A live listener or watcher delivers new mail by itself: checking again buys nothing.
+        armed = bool(store.active_listeners(session_id=sid) if sid else store.active_listeners(agent=agent))
+        print(
+            (f"no new mail ({res['passive_pending']} passive fyi; run `msg check --fyi`)"
+             if res["passive_pending"] else "no new mail")
+            + ("; your listener wakes you when mail arrives: do not check again, continue your work or end your turn"
+               if armed and not args.fyi else "")
+        )
+        return 0
+    print(
+        format_delivery_batch(
+            res["messages"],
+            passive_pending=res["passive_pending"],
+            headlines_only=args.headlines,
+            inline_budget=config.wait_inline_budget,
+            tz=tz,
+        )
+    )
+    return 0
 
-        if cmd == "limit":
-            agent, topics, _, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            if role not in STAFFING_ROLES:
-                raise UsageError("only a manager or architect sets a member's limit")
-            if args.off == (args.n is not None):
-                raise UsageError("give the limit or --off: msg limit <Member> <n> | --off")
-            topic = _one_topic(topics, "setting a limit")
-            res = store.set_wip_limit(topic=topic, agent=args.member, by=agent or "", limit=0 if args.off else args.n)
-            if args.json:
-                _emit_json(res)
-            elif res["limit"]:
-                print(f"{res['agent']} works on at most {res['limit']} task{'s' if res['limit'] != 1 else ''} at once "
-                      f"in {res['topic']} (now {res['working']})")
-            else:
-                print(f"{res['agent']} has no task limit in {res['topic']}")
-            return 0
 
-        if cmd == "standby":
-            agent, topics, _, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            if role not in STAFFING_ROLES:
-                raise UsageError("only a manager or architect puts a member on standby")
-            topic = _one_topic(topics, "standing by")
-            res = store.set_standby(agent=args.member, by=agent or "")
-            note = " ".join(args.note).strip()
-            body = (
-                (note + "\n\n" if note else "")
-                + f"No work for your free slots now (free {res['free']}): stand by. "
-                "Declare more with `msg status --free L6=1` when you have it; new work comes as a task."
-            )
-            # Passive: seen at the member's next check (and in `msg who`), it wakes no one.
-            sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="standby", priority="fyi",
-                                      subject="Stand by: no work for your spare capacity now", body=body)
-            res["message_id"] = sent.get("id")
-            if args.json:
-                _emit_json(res)
-            else:
-                print(f"{res['agent']} stands by (free {res['free']}); told in #{res['message_id']}")
-            return 0
-
-        if cmd == "quiet":
-            agent, topics, _, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            if role not in STAFFING_ROLES:
-                raise UsageError("only a manager or architect marks a member low-traffic")
-            topic = _one_topic(topics, "marking a member low-traffic")
-            res = store.set_quiet(topic=topic, agent=args.member, by=agent or "", quiet=not args.off)
-            if args.json:
-                _emit_json(res)
-            elif res["quiet"]:
-                print(f"{res['agent']} is low-traffic in {res['topic']}" + (" (as architect)" if res["architect"] else ""))
-            else:
-                print(f"{res['agent']} gets ordinary mail in {res['topic']}")
-            return 0
-
-        if cmd == "send":
-            agent, topics, sid, _ = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            topic = _one_topic(topics, "sending")
-            if args.urgent and args.fyi:
-                raise UsageError("cannot combine --urgent and --fyi")
-            prio = "urgent" if args.urgent else ("fyi" if args.fyi else "normal")
-            if _is_done(args.status):
-                _kept_trees(store, config, agent or "", [])
-            to_list = _split_csv(args.to)
-            cc_list = _split_csv(args.cc)
-
-            if args.body is not None and args.text:
-                raise UsageError("give the body either with --body or as trailing text, not both")
-            if args.body is not None:
-                body = args.body
-            elif args.text:
-                body = " ".join(args.text)
-            elif not sys.stdin.isatty():
-                body = sys.stdin.read()
-            else:
-                body = args.subject
-            if not body and not args.subject and not args.attach:
-                raise UsageError("message body or --subject required")
-            if args.kind.strip().lower() == "ack":
-                raise UsageError("no acknowledgement mail: use `msg ack <msg-id> [note]` (wakes no one) and `msg status`")
-            if args.force is not None and not args.force.strip():
-                raise UsageError("--force needs a reason: --force \"<reason>\"")
-            if not args.force and not args.attach and _reads_as_ack(body or args.subject, to_list + cc_list):
-                raise UsageError(
-                    "this reads as a bare acknowledgement: use `msg ack <msg-id> \"plan\"` (wakes no one) and "
-                    "`msg status`; if a reader must act, say what (or send with --force \"<reason>\")"
-                )
-
-            attachments: list[dict[str, Any]] = []
-            if args.attach:
-                from ..store.artifacts import ArtifactStore
-
-                astore = ArtifactStore(config)
-                for pth in args.attach:
-                    attachments.append(astore.store_file(topic, pth))
-
-            common: dict[str, Any] = dict(
-                topic=topic,
-                sender=agent or "",
-                kind=args.kind,
-                subject=args.subject,
-                body=body,
-                priority=prio,
-                reply_to=args.re,
-                task_id=args.task,
-                job_id=args.job,
-                status=args.status,
-                session_id=sid,
-                attachments=attachments,
-            )
-            if args.force:  # named only when given, so a daemon of an older version still takes plain mail
-                common["force"] = args.force
-            direct = bool(to_list or cc_list or args.broadcast)
-            if args.team and (cc_list or args.broadcast or args.create):
-                raise UsageError("--team excludes --cc, --broadcast and --create")
-            if args.team or (args.re is not None and not direct):
-                # A team message, or a recipient-less reply routed back to a team message's origin.
-                if args.new_task:
-                    raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
-                if to_list:  # named only when given, so a daemon of an older version still takes plain team mail
-                    common["to"] = to_list
-                msg = store.send_team_message(team=args.team, **common)
-            else:
-                if args.new_task:
-                    common["new_task"] = args.new_task
-                msg = store.send_message(
-                    to=to_list, cc=cc_list, broadcast=args.broadcast, create_topic=args.create, **common
-                )
-            if args.json:
-                _emit_json(msg)
-            elif msg.get("origin_topic"):
-                cc_s = f" cc:{','.join(msg['cc'])}" if msg.get("cc") else ""
-                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}] to {','.join(msg['to'])}{cc_s}")
-            else:
-                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]" + (f" task #{msg['task_id']}" if args.new_task else ""))
-            if relayed := _relayed(store, msg, body or "", args.re):
-                print(f"msg: all recipients already have {', '.join(f'#{i}' for i in relayed)}", file=sys.stderr)
-            if not args.status:
-                _warn_if_status_stale(store, agent, sid)
-            return 0
-
-        if cmd == "ack":
-            agent, _, sid, _ = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=False
-            )
-            res = store.ack_message(
-                message_id=args.message_id,
-                agent=agent or "",
-                note=" ".join(args.note),
-                session_id=sid,
-            )
-            if args.json:
-                _emit_json(res)
-            else:
-                extra = f" task=#{res['task_acked']}->acked" if res.get("task_acked") else ""
-                print(f"acked #{res['message_id']}{extra}")
-            return 0
-
-        if cmd == "check":
-            agent, topics, sid, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
-            if args.status is not None:
-                sess = store.get_session(session_id=sid) if sid else None
-                if args.free is None and sess and declares_capacity(sess):
-                    raise UsageError(
-                        "a member or manager sets its status with its free slots: add --free L6=1 "
-                        "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
-                    )
-                _status_first(store, config, agent, topics, sid, args.status, args.free, "check")
-            elif args.free is not None:
-                raise UsageError("--free goes with --status: msg check --status \"...\" --free L6=1")
-            res = store.check_inbox(
-                agent=agent or "",
-                topics=topics,
-                mode=mode,
-                session_id=sid,
-                wake_all=args.wake_all,
-                fyi_only=args.fyi,
-                include_fyi=args.all,
-                mark_read=True,
-            )
-            _warn_if_status_stale(store, agent, sid)
-            if args.json:
-                _emit_json(res)
-                return 0
-            if not res["messages"]:
-                # A live listener or watcher delivers new mail by itself: checking again buys nothing.
-                armed = bool(store.active_listeners(session_id=sid) if sid else store.active_listeners(agent=agent))
-                print(
-                    (f"no new mail ({res['passive_pending']} passive fyi; run `msg check --fyi`)"
-                     if res["passive_pending"] else "no new mail")
-                    + ("; your listener wakes you when mail arrives: do not check again, continue your work or end your turn"
-                       if armed and not args.fyi else "")
-                )
-                return 0
+def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
+    """`wait`."""
+    agent, topics, sid, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+    sess = store.get_session(session_id=sid) if sid else None
+    _require_wait_flags(sess, status=args.status, free=args.free)
+    if args.status is not None:
+        # Set as `msg status` sets it, before the wait starts: one command instead of two.
+        _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
+    elif args.free is not None:
+        store.declare_free(agent=agent or "", free=args.free, session_id=sid)
+    _warn_if_status_stale(store, agent, sid)
+    # No timeout asked for: a sub-agent's wait comes back in slices (see `wait_slice_s`).
+    slice_s = wait_slice_s(agent, args.slice) if not args.timeout else 0.0
+    rc, res = wait_for_mail(
+        store,
+        config,
+        agent=agent or "",
+        topics=topics,
+        mode=mode,
+        session_id=sid,
+        wake_all=args.wake_all,
+        timeout_s=args.timeout or slice_s,
+        debounce_s=args.debounce,
+        max_debounce_s=args.max_debounce,
+        on_queued=lambda live: print(
+            f"msg wait: listener pid {live.get('pid')} is live; this one takes over when it ends",
+            file=sys.stderr, flush=True,
+        ),
+        cli_pid=_own_cli_process(sid),
+    )
+    if rc == 0:
+        if args.json:
+            _emit_json(res)
+        else:
             print(
                 format_delivery_batch(
                     res["messages"],
-                    passive_pending=res["passive_pending"],
+                    passive_pending=res.get("passive_pending", 0),
                     headlines_only=args.headlines,
                     inline_budget=config.wait_inline_budget,
                     tz=tz,
                 )
             )
-            return 0
-
-        if cmd == "wait":
-            agent, topics, sid, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
-            sess = store.get_session(session_id=sid) if sid else None
-            _require_wait_flags(sess, status=args.status, free=args.free)
-            if args.status is not None:
-                # Set as `msg status` sets it, before the wait starts: one command instead of two.
-                _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
-            elif args.free is not None:
-                store.declare_free(agent=agent or "", free=args.free, session_id=sid)
-            _warn_if_status_stale(store, agent, sid)
-            # No timeout asked for: a sub-agent's wait comes back in slices (see `wait_slice_s`).
-            slice_s = wait_slice_s(agent, args.slice) if not args.timeout else 0.0
-            rc, res = wait_for_mail(
-                store,
-                config,
-                agent=agent or "",
-                topics=topics,
-                mode=mode,
-                session_id=sid,
-                wake_all=args.wake_all,
-                timeout_s=args.timeout or slice_s,
-                debounce_s=args.debounce,
-                max_debounce_s=args.max_debounce,
-                on_queued=lambda live: print(
-                    f"msg wait: listener pid {live.get('pid')} is live; this one takes over when it ends",
-                    file=sys.stderr, flush=True,
-                ),
-                cli_pid=_own_cli_process(sid),
-            )
-            if rc == 0:
-                if args.json:
-                    _emit_json(res)
-                else:
-                    print(
-                        format_delivery_batch(
-                            res["messages"],
-                            passive_pending=res.get("passive_pending", 0),
-                            headlines_only=args.headlines,
-                            inline_budget=config.wait_inline_budget,
-                            tz=tz,
-                        )
-                    )
-            elif rc == 2 and slice_s:
-                print("no mail yet: run the same `msg wait` again (nothing else in between)", file=sys.stderr)
-                return EX_TEMPFAIL
-            elif rc == 3:
-                if res.get("orphaned"):
-                    print(f"msg wait: {agent} parent exited or stdout closed; listener stopped", file=sys.stderr)
-                else:
-                    print(f"msg wait: {agent} is no longer registered; listener stopped", file=sys.stderr)
-            elif rc == 4:
-                other = res["listener"]
-                if args.json:
-                    _emit_json({"already_listening": True, "queue_full": bool(res.get("queue_full")), "listener": other})
-                else:
-                    since = fmt_ts(other.get("started_at"), tz, include_date=False)
-                    live = f"pid {other.get('pid')} on {other.get('host')}, since {since}"
-                    if res.get("queue_full"):
-                        print(
-                            f"msg wait: {agent}: a listener is live and another is queued to take over; "
-                            f"do not arm more (live: {live}).",
-                            file=sys.stderr,
-                        )
-                    else:
-                        print(
-                            f"msg wait: {agent} was superseded by a broader listener ({live}); it may end, "
-                            f"so a later `msg wait` queues behind it and takes over.",
-                            file=sys.stderr,
-                        )
-                return 4
-            return rc
-
-        if cmd == "unread":
-            agent, topics, sid, role = _resolve_identity(
-                store, config, args, require_agent=True, require_topic=True
-            )
-            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
-            res = store.unread(
-                agent=agent or "",
-                topics=topics,
-                mode=mode,
-                session_id=sid,
-                include_fyi=args.include_fyi,
-            )
-            if args.json:
-                _emit_json(res)
-            elif args.count:
-                print(res["actionable_count"])
-            else:
-                for m in res["messages"]:
-                    print(format_message_headline(m, tz))
-            return 0
-
-        if cmd == "ask-owner":
-            agent, topics, sid, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
-            text = " ".join(args.text).strip()
-            if args.list:
-                if text or args.options is not None or args.task is not None:
-                    raise UsageError("--list takes no question, --options or --task")
-                rows = store.owner_questions(topics=topics)
-                if args.json:
-                    _emit_json(rows)
-                else:
-                    for q in rows:
-                        task_s = f" task #{q['task_id']}" if q.get("task_id") else ""
-                        waits = q["owner"] if q["state"] == "waiting_owner" else q["asker"]
-                        print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']} "
-                              f"[{'|'.join(q['options'])}]{task_s} waiting on {waits}: {q['subject']}")
-                        if q["state"] == "waiting_agent" and q["thread"]:
-                            print(f"  {q['thread'][-1]['who']}: {q['thread'][-1]['text'].splitlines()[0]}")
-                return 0
-            if args.reply is not None:
-                if args.options is not None or args.task is not None:
-                    raise UsageError("--reply takes only the text")
-                if not text:
-                    raise UsageError(f'msg ask-owner --reply {args.reply} "<text>"')
-                res = store.reply_owner_question(question_id=args.reply, by=agent or "", text=text, session_id=sid)
-                if args.json:
-                    _emit_json(res)
-                else:
-                    print(f"question #{res['id']}: reply sent, waiting on {res['owner']}")
-                return 0
-            if args.withdraw is not None:
-                if args.options is not None or args.task is not None:
-                    raise UsageError("--withdraw takes only the reason")
-                if not text:
-                    raise UsageError(f'say why: msg ask-owner --withdraw {args.withdraw} "<reason>"')
-                res = store.withdraw_owner_question(question_id=args.withdraw, by=agent or "", reason=text, session_id=sid)
-                if args.json:
-                    _emit_json(res)
-                else:
-                    print(f"question #{res['id']} withdrawn")
-                return 0
-            if not text:
-                raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>]')
-            res = store.ask_owner(
-                topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=text,
-                options=_split_csv([args.options]) if args.options is not None else None, task_id=args.task,
-                session_id=sid,
-            )
-            if args.json:
-                _emit_json(res)
-            else:
-                print(f"question #{res['id']} -> {res['owner']} [{'|'.join(res['options'])}]")
-            return 0
-
-        if cmd == "read":
-            msgs = store.read_messages(ids=args.ids)
-            if args.json:
-                _emit_json(msgs)
-            else:
-                print("\n\n".join(format_message_full(m, tz) for m in msgs))
-            return 0
-
-        if cmd == "thread":
-            msgs = store.get_thread(message_id=args.message_id)
-            if args.json:
-                _emit_json(msgs)
-            elif args.compact:
-                for m in msgs:
-                    print(format_message_headline(m, tz))
-            else:
-                print("\n\n".join(format_message_full(m, tz) for m in msgs))
-            return 0
-
-        if cmd == "search":
-            since_s = parse_duration(args.since) if args.since else None
-            topic = args.topic[0] if args.topic else None
-            msgs = store.search_messages(
-                query=args.query,
-                topic=topic,
-                sender=args.sender,
-                kind=args.kind,
-                since_s=since_s,
-                limit=args.limit,
-            )
-            if args.json:
-                _emit_json(msgs)
-            else:
-                for m in msgs:
-                    print(format_message_full(m, tz) if args.full else format_message_headline(m, tz))
-            return 0
-
-        if cmd == "task":
-            if args.task_cmd == "add":
-                agent, topics, _, _ = _resolve_identity(
-                    store, config, args, require_agent=True, require_topic=True
+    elif rc == 2 and slice_s:
+        print("no mail yet: run the same `msg wait` again (nothing else in between)", file=sys.stderr)
+        return EX_TEMPFAIL
+    elif rc == 3:
+        if res.get("orphaned"):
+            print(f"msg wait: {agent} parent exited or stdout closed; listener stopped", file=sys.stderr)
+        else:
+            print(f"msg wait: {agent} is no longer registered; listener stopped", file=sys.stderr)
+    elif rc == 4:
+        other = res["listener"]
+        if args.json:
+            _emit_json({"already_listening": True, "queue_full": bool(res.get("queue_full")), "listener": other})
+        else:
+            since = fmt_ts(other.get("started_at"), tz, include_date=False)
+            live = f"pid {other.get('pid')} on {other.get('host')}, since {since}"
+            if res.get("queue_full"):
+                print(
+                    f"msg wait: {agent}: a listener is live and another is queued to take over; "
+                    f"do not arm more (live: {live}).",
+                    file=sys.stderr,
                 )
-                res = store.add_task(
-                    topic=_one_topic(topics, "adding a task"),
-                    title=args.title,
-                    owner=args.to,
-                    assigner=agent or "",
-                    priority=args.prio,
-                    ack_minutes=args.ack_min,
-                    summary=args.summary,
-                    notify=not args.no_notify,
-                    kind=args.kind,
-                    pr=_pr_ref(args.pr),
-                    brief=_brief_args(args),
-                    level=args.level,
-                )
-                if args.json:
-                    _emit_json(res)
-                else:
-                    msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
-                    who_s = res["owner_disp"] or "backlog"
-                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}{_level_s(res)}]{msg_s}")
-                _warn_over_limit(res.get("over_limit"))
-                return 0
-            if args.task_cmd == "update":
-                if args.pr and args.no_pr:
-                    raise UsageError("use --pr or --no-pr, not both")
-                agent, _, _, _ = _resolve_identity(store, config, args, require_agent=False, require_topic=False)
-                res = store.update_task(
-                    task_id=args.task_id,
-                    state=args.state,
-                    owner=args.owner,
-                    summary=args.summary,
-                    kind=args.kind,
-                    priority=args.prio,
-                    title=args.title,
-                    pr="" if args.no_pr else _pr_ref(args.pr),
-                    actor=agent,
-                    ack_minutes=args.ack_min,
-                    brief=_brief_args(args),
-                    level=args.level,
-                )
-                if args.json:
-                    _emit_json(res)
-                else:
-                    msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
-                    print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp'] or '-'}{msg_s}")
-                _warn_over_limit(res.get("over_limit"))
-                return 0
-            if args.task_cmd == "list":
-                topic = args.topic[0] if args.topic else None
-                states = None if args.state == "all" else [x.strip() for x in args.state.split(",")]
-                rows = store.list_tasks(
-                    topic=topic, owner=args.owner, assigner=args.assigner, states=states, kind=args.kind
-                )
-                if args.json:
-                    _emit_json(rows)
-                else:
-                    for t in rows:
-                        print(_task_line(t))
-                return 0
-            if args.task_cmd == "show":
-                t = store.get_task(task_id=args.task_id)
-                if args.json:
-                    _emit_json(t)
-                else:
-                    print(_task_line(t))
-                    print(f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""))
-                    if t["summary"]:
-                        print(f"  {t['summary']}")
-                    for k, v in (t.get("brief") or {}).items():
-                        print(f"  {k}: {v}")
-                    for e in t["events"]:
-                        print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
-                return 0
-
-        if cmd in ("pr", "run"):
-            parse_ref = parse_pr_ref if cmd == "pr" else parse_run_ref
-            if args.watch_cmd == "watch":
-                agent, topics, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
-                target = args.notify or agent or ""
-                refs = [parse_ref(ref) for ref in args.ref]
-                require_poller(store, kind=cmd)
-                for repo, number in refs:
-                    w = store.add_github_watch(kind=cmd, repo=repo, number=number, agent=target, topic=_one_topic(topics, f"msg {cmd} watch"))
-                    if args.json:
-                        _emit_json(w)
-                    else:
-                        ref = f"{repo}#{number}" if cmd == "pr" else f"https://github.com/{repo}/actions/runs/{number}"
-                        print(f"watching {ref} for {w['agent_disp']} in {w['topic']}")
-                return 0
-            if args.watch_cmd == "unwatch":
-                agent = None
-                if not args.everyone:
-                    agent, _, _, _ = _resolve_identity(store, config, args, require_agent=not args.notify, require_topic=False)
-                    agent = args.notify or agent
-                n = 0
-                for ref in args.ref:
-                    repo, number = parse_ref(ref)
-                    n += store.remove_github_watch(kind=cmd, repo=repo, number=number, agent=agent)
-                print(json.dumps({"removed": n}) if args.json else f"removed {n} watch(es)")
-                return 0
-            if args.watch_cmd == "list":
-                agent = None
-                if not args.all:
-                    agent, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
-                rows = store.list_github_watches(kind=cmd, agent=agent)
-                if args.json:
-                    _emit_json(rows)
-                else:
-                    for w in rows:
-                        polled = "never polled" if not w["polled_at"] else f"polled {fmt_age(now_ts() - w['polled_at'])} ago"
-                        print(f"{w['repo']}#{w['number']:<6} {w['agent_disp']:<16} {w['topic']:<14} {polled}")
-                return 0
-
-        if cmd == "who":
-            topic = args.topic[0] if args.topic else None
-            rows = store.who(
-                topic=topic,
-                name=args.name,
-                since_s=parse_duration(args.since),
-                include_all=args.all,
-            )
-            if args.json:
-                _emit_json(rows)
             else:
-                if not rows:
-                    print("(no active members)")
-                    return 0
-                name_w = min(24, max(12, max(len(str(r["agent"])) + (2 if r.get("parent") else 0) for r in rows)))
-                tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
-                tag_w = max(len(t) for t in tags)
-                labels = [str(r.get("model_label") or "-") for r in rows]
-                label_w = max(len(x) for x in labels)
-                for r, tag, label in zip(rows, tags, labels):
-                    ag = ("  " if r.get("parent") else "") + str(r["agent"])  # sub-agents under their parent
-                    if len(ag) > name_w:
-                        ag = ag[: name_w - 1] + "~"
-                    print(
-                        f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"{tag:<{tag_w}} {label:<{label_w}}  {format_status(r, now_ts(), config.timezone)}"
-                    )
-            return 0
+                print(
+                    f"msg wait: {agent} was superseded by a broader listener ({live}); it may end, "
+                    f"so a later `msg wait` queues behind it and takes over.",
+                    file=sys.stderr,
+                )
+        return 4
+    return rc
 
-        if cmd == "digest":
-            _, topics, _, _ = _resolve_identity(
-                store, config, args, require_agent=False, require_topic=True
-            )
-            rows = store.digest(topic=topics[0], since_s=parse_duration(args.since), limit=args.limit)
-            if args.json:
-                _emit_json(rows)
-            else:
-                for r in rows:
-                    age = fmt_age(now_ts() - r["last_at"])
-                    peer = f", team={r['peer']}" if r.get("peer") else ""
-                    print(
-                        f"thread #{r['thread_id']} ({r['msg_count']} msgs, {age}, last={r['last_sender']}/{r['last_kind']}{peer}): {r['subject']}"
-                    )
-            return 0
 
-        if cmd == "export":
-            _, topics, _, _ = _resolve_identity(
-                store, config, args, require_agent=False, require_topic=True
-            )
-            n = export_topic_markdown(store, topic=topics[0], out_dir=Path(args.out), tz=tz)
-            print(f"exported {n} messages to {args.out}")
-            return 0
-
-        if cmd == "import-v1":
-            if not isinstance(store, LocalStore):
-                raise UsageError("import-v1 requires local SQLite store (unset DASTEAM_URL)")
-            res = import_v1_topic(
-                store, topic_dir=Path(args.dir), topic_name=args.name, limit=args.limit
-            )
-            if args.json:
-                _emit_json(res)
-            else:
-                print(f"imported={res['imported']} skipped={res['skipped']}")
-            return 0
-
-    except UsageError as e:
-        print(f"msg: {e}", file=sys.stderr)
-        return EX_USAGE
-    except ServiceUnavailable as e:
-        print(f"msg: {e}", file=sys.stderr)
-        return EX_UNAVAILABLE
+def cmd_unread(*, args, cmd, config, store, tz) -> int | None:
+    """`unread`."""
+    agent, topics, sid, role = _resolve_identity(
+        store, config, args, require_agent=True, require_topic=True
+    )
+    mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+    res = store.unread(
+        agent=agent or "",
+        topics=topics,
+        mode=mode,
+        session_id=sid,
+        include_fyi=args.include_fyi,
+    )
+    if args.json:
+        _emit_json(res)
+    elif args.count:
+        print(res["actionable_count"])
+    else:
+        for m in res["messages"]:
+            print(format_message_headline(m, tz))
     return 0
+
+
+def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
+    """`ask-owner`."""
+    agent, topics, sid, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
+    text = " ".join(args.text).strip()
+    if args.list:
+        if text or args.options is not None or args.task is not None:
+            raise UsageError("--list takes no question, --options or --task")
+        rows = store.owner_questions(topics=topics)
+        if args.json:
+            _emit_json(rows)
+        else:
+            for q in rows:
+                task_s = f" task #{q['task_id']}" if q.get("task_id") else ""
+                waits = q["owner"] if q["state"] == "waiting_owner" else q["asker"]
+                print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']} "
+                      f"[{'|'.join(q['options'])}]{task_s} waiting on {waits}: {q['subject']}")
+                if q["state"] == "waiting_agent" and q["thread"]:
+                    print(f"  {q['thread'][-1]['who']}: {q['thread'][-1]['text'].splitlines()[0]}")
+        return 0
+    if args.reply is not None:
+        if args.options is not None or args.task is not None:
+            raise UsageError("--reply takes only the text")
+        if not text:
+            raise UsageError(f'msg ask-owner --reply {args.reply} "<text>"')
+        res = store.reply_owner_question(question_id=args.reply, by=agent or "", text=text, session_id=sid)
+        if args.json:
+            _emit_json(res)
+        else:
+            print(f"question #{res['id']}: reply sent, waiting on {res['owner']}")
+        return 0
+    if args.withdraw is not None:
+        if args.options is not None or args.task is not None:
+            raise UsageError("--withdraw takes only the reason")
+        if not text:
+            raise UsageError(f'say why: msg ask-owner --withdraw {args.withdraw} "<reason>"')
+        res = store.withdraw_owner_question(question_id=args.withdraw, by=agent or "", reason=text, session_id=sid)
+        if args.json:
+            _emit_json(res)
+        else:
+            print(f"question #{res['id']} withdrawn")
+        return 0
+    if not text:
+        raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>]')
+    res = store.ask_owner(
+        topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=text,
+        options=_split_csv([args.options]) if args.options is not None else None, task_id=args.task,
+        session_id=sid,
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"question #{res['id']} -> {res['owner']} [{'|'.join(res['options'])}]")
+    return 0
+
+
+def cmd_read(*, args, cmd, config, store, tz) -> int | None:
+    """`read`."""
+    msgs = store.read_messages(ids=args.ids)
+    if args.json:
+        _emit_json(msgs)
+    else:
+        print("\n\n".join(format_message_full(m, tz) for m in msgs))
+    return 0
+
+
+def cmd_thread(*, args, cmd, config, store, tz) -> int | None:
+    """`thread`."""
+    msgs = store.get_thread(message_id=args.message_id)
+    if args.json:
+        _emit_json(msgs)
+    elif args.compact:
+        for m in msgs:
+            print(format_message_headline(m, tz))
+    else:
+        print("\n\n".join(format_message_full(m, tz) for m in msgs))
+    return 0
+
+
+def cmd_search(*, args, cmd, config, store, tz) -> int | None:
+    """`search`."""
+    since_s = parse_duration(args.since) if args.since else None
+    topic = args.topic[0] if args.topic else None
+    msgs = store.search_messages(
+        query=args.query,
+        topic=topic,
+        sender=args.sender,
+        kind=args.kind,
+        since_s=since_s,
+        limit=args.limit,
+    )
+    if args.json:
+        _emit_json(msgs)
+    else:
+        for m in msgs:
+            print(format_message_full(m, tz) if args.full else format_message_headline(m, tz))
+    return 0
+
+
+def cmd_task(*, args, cmd, config, store, tz) -> int | None:
+    """`task`."""
+    if args.task_cmd == "add":
+        agent, topics, _, _ = _resolve_identity(
+            store, config, args, require_agent=True, require_topic=True
+        )
+        res = store.add_task(
+            topic=_one_topic(topics, "adding a task"),
+            title=args.title,
+            owner=args.to,
+            assigner=agent or "",
+            priority=args.prio,
+            ack_minutes=args.ack_min,
+            summary=args.summary,
+            notify=not args.no_notify,
+            kind=args.kind,
+            pr=_pr_ref(args.pr),
+            brief=_brief_args(args),
+            level=args.level,
+        )
+        if args.json:
+            _emit_json(res)
+        else:
+            msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
+            who_s = res["owner_disp"] or "backlog"
+            print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}{_level_s(res)}]{msg_s}")
+        _warn_over_limit(res.get("over_limit"))
+        return 0
+    if args.task_cmd == "update":
+        if args.pr and args.no_pr:
+            raise UsageError("use --pr or --no-pr, not both")
+        agent, _, _, _ = _resolve_identity(store, config, args, require_agent=False, require_topic=False)
+        res = store.update_task(
+            task_id=args.task_id,
+            state=args.state,
+            owner=args.owner,
+            summary=args.summary,
+            kind=args.kind,
+            priority=args.prio,
+            title=args.title,
+            pr="" if args.no_pr else _pr_ref(args.pr),
+            actor=agent,
+            ack_minutes=args.ack_min,
+            brief=_brief_args(args),
+            level=args.level,
+        )
+        if args.json:
+            _emit_json(res)
+        else:
+            msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
+            print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp'] or '-'}{msg_s}")
+        _warn_over_limit(res.get("over_limit"))
+        return 0
+    if args.task_cmd == "list":
+        topic = args.topic[0] if args.topic else None
+        states = None if args.state == "all" else [x.strip() for x in args.state.split(",")]
+        rows = store.list_tasks(
+            topic=topic, owner=args.owner, assigner=args.assigner, states=states, kind=args.kind
+        )
+        if args.json:
+            _emit_json(rows)
+        else:
+            for t in rows:
+                print(_task_line(t))
+        return 0
+    if args.task_cmd == "show":
+        t = store.get_task(task_id=args.task_id)
+        if args.json:
+            _emit_json(t)
+        else:
+            print(_task_line(t))
+            print(f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""))
+            if t["summary"]:
+                print(f"  {t['summary']}")
+            for k, v in (t.get("brief") or {}).items():
+                print(f"  {k}: {v}")
+            for e in t["events"]:
+                print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
+        return 0
+
+
+def cmd_pr_run(*, args, cmd, config, store, tz) -> int | None:
+    """`pr`, `run`."""
+    parse_ref = parse_pr_ref if cmd == "pr" else parse_run_ref
+    if args.watch_cmd == "watch":
+        agent, topics, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
+        target = args.notify or agent or ""
+        refs = [parse_ref(ref) for ref in args.ref]
+        require_poller(store, kind=cmd)
+        for repo, number in refs:
+            w = store.add_github_watch(kind=cmd, repo=repo, number=number, agent=target, topic=_one_topic(topics, f"msg {cmd} watch"))
+            if args.json:
+                _emit_json(w)
+            else:
+                ref = f"{repo}#{number}" if cmd == "pr" else f"https://github.com/{repo}/actions/runs/{number}"
+                print(f"watching {ref} for {w['agent_disp']} in {w['topic']}")
+        return 0
+    if args.watch_cmd == "unwatch":
+        agent = None
+        if not args.everyone:
+            agent, _, _, _ = _resolve_identity(store, config, args, require_agent=not args.notify, require_topic=False)
+            agent = args.notify or agent
+        n = 0
+        for ref in args.ref:
+            repo, number = parse_ref(ref)
+            n += store.remove_github_watch(kind=cmd, repo=repo, number=number, agent=agent)
+        print(json.dumps({"removed": n}) if args.json else f"removed {n} watch(es)")
+        return 0
+    if args.watch_cmd == "list":
+        agent = None
+        if not args.all:
+            agent, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
+        rows = store.list_github_watches(kind=cmd, agent=agent)
+        if args.json:
+            _emit_json(rows)
+        else:
+            for w in rows:
+                polled = "never polled" if not w["polled_at"] else f"polled {fmt_age(now_ts() - w['polled_at'])} ago"
+                print(f"{w['repo']}#{w['number']:<6} {w['agent_disp']:<16} {w['topic']:<14} {polled}")
+        return 0
+
+
+def cmd_who(*, args, cmd, config, store, tz) -> int | None:
+    """`who`."""
+    topic = args.topic[0] if args.topic else None
+    rows = store.who(
+        topic=topic,
+        name=args.name,
+        since_s=parse_duration(args.since),
+        include_all=args.all,
+    )
+    if args.json:
+        _emit_json(rows)
+    else:
+        if not rows:
+            print("(no active members)")
+            return 0
+        name_w = min(24, max(12, max(len(str(r["agent"])) + (2 if r.get("parent") else 0) for r in rows)))
+        tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
+        tag_w = max(len(t) for t in tags)
+        labels = [str(r.get("model_label") or "-") for r in rows]
+        label_w = max(len(x) for x in labels)
+        for r, tag, label in zip(rows, tags, labels):
+            ag = ("  " if r.get("parent") else "") + str(r["agent"])  # sub-agents under their parent
+            if len(ag) > name_w:
+                ag = ag[: name_w - 1] + "~"
+            print(
+                f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
+                f"{tag:<{tag_w}} {label:<{label_w}}  {format_status(r, now_ts(), config.timezone)}"
+            )
+    return 0
+
+
+def cmd_digest(*, args, cmd, config, store, tz) -> int | None:
+    """`digest`."""
+    _, topics, _, _ = _resolve_identity(
+        store, config, args, require_agent=False, require_topic=True
+    )
+    rows = store.digest(topic=topics[0], since_s=parse_duration(args.since), limit=args.limit)
+    if args.json:
+        _emit_json(rows)
+    else:
+        for r in rows:
+            age = fmt_age(now_ts() - r["last_at"])
+            peer = f", team={r['peer']}" if r.get("peer") else ""
+            print(
+                f"thread #{r['thread_id']} ({r['msg_count']} msgs, {age}, last={r['last_sender']}/{r['last_kind']}{peer}): {r['subject']}"
+            )
+    return 0
+
+
+def cmd_export(*, args, cmd, config, store, tz) -> int | None:
+    """`export`."""
+    _, topics, _, _ = _resolve_identity(
+        store, config, args, require_agent=False, require_topic=True
+    )
+    n = export_topic_markdown(store, topic=topics[0], out_dir=Path(args.out), tz=tz)
+    print(f"exported {n} messages to {args.out}")
+    return 0
+
+
+def cmd_import_v1(*, args, cmd, config, store, tz) -> int | None:
+    """`import-v1`."""
+    if not isinstance(store, LocalStore):
+        raise UsageError("import-v1 requires local SQLite store (unset DASTEAM_URL)")
+    res = import_v1_topic(
+        store, topic_dir=Path(args.dir), topic_name=args.name, limit=args.limit
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        print(f"imported={res['imported']} skipped={res['skipped']}")
+    return 0
+
+
+# Each command's function, by command name.
+COMMANDS = {
+    "topic": cmd_topic,
+    "topics": cmd_topics,
+    "join": cmd_join,
+    "leave": cmd_leave_retire,
+    "retire": cmd_leave_retire,
+    "brief": cmd_brief,
+    "status": cmd_status,
+    "scratch": cmd_scratch,
+    "takeover": cmd_takeover,
+    "limit": cmd_limit,
+    "standby": cmd_standby,
+    "quiet": cmd_quiet,
+    "send": cmd_send,
+    "ack": cmd_ack,
+    "check": cmd_check,
+    "wait": cmd_wait,
+    "unread": cmd_unread,
+    "ask-owner": cmd_ask_owner,
+    "read": cmd_read,
+    "thread": cmd_thread,
+    "search": cmd_search,
+    "task": cmd_task,
+    "pr": cmd_pr_run,
+    "run": cmd_pr_run,
+    "who": cmd_who,
+    "digest": cmd_digest,
+    "export": cmd_export,
+    "import-v1": cmd_import_v1,
+}
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return run("msg", lambda: _run(args))
+
+
+def _run(args: argparse.Namespace) -> int:
+    config = load_config(home=args.home, url=args.url)
+    store = open_store(config)
+    tz = config.timezone
+    cmd = args.cmd
+    if getattr(args, "free", None) is not None:
+        # Free slots by level (`L7=1,L6=2`, `0`): a plain number is refused before anything starts.
+        args.free = config.levels.parse_free(args.free)
+    return COMMANDS[cmd](args=args, cmd=cmd, config=config, store=store, tz=tz) or 0
 
 
 def main() -> None:

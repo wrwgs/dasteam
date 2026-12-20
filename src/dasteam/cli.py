@@ -8,7 +8,6 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import NoReturn
 
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import wake_codex_thread
@@ -33,13 +32,12 @@ from .store.client import open_store
 from .tui.top import run_top
 from .tui.web import lock_name as web_lock_name
 from .tui.web import serve_dashboard
+from .cli_common import StrictParser, run
 from .util import EX_USAGE, UsageError
 
 
-class StrictMetaParser(argparse.ArgumentParser):
-    def error(self, message: str) -> NoReturn:
-        print(f"dasteam: {message}", file=sys.stderr)
-        raise SystemExit(EX_USAGE)
+class StrictMetaParser(StrictParser):
+    name = "dasteam"
 
 
 def build_parser() -> StrictMetaParser:
@@ -200,206 +198,205 @@ def run_cli(argv: list[str] | None = None) -> int:
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
         return _run_tree_cli(args)
 
+    return run("dasteam", lambda: _run(args))
+
+
+def _run(args: argparse.Namespace) -> int:
     config = load_config(home=args.home, url=args.url)
 
-    try:
-        if args.cmd in roles.ACTIONS:
-            return roles.run(config, args.cmd, args.roles, args.queue)
+    if args.cmd in roles.ACTIONS:
+        return roles.run(config, args.cmd, args.roles, args.queue)
 
-        if args.cmd == "daemon":
-            try:  # one store server per store
-                lock = singleton.acquire(roles.Control(config, "default").lock_path("daemon"))  # held until exit
+    if args.cmd == "daemon":
+        try:  # one store server per store
+            lock = singleton.acquire(roles.Control(config, "default").lock_path("daemon"))  # held until exit
+        except singleton.AlreadyRunning as e:
+            print(f"dasteam daemon: {e}", file=sys.stderr)
+            return 1
+        try:
+            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
+        finally:
+            singleton.release(lock)
+
+    if args.cmd == "load":
+        m = HostSampler().sample(args.sample)
+        rec = recommend_concurrency(args.tier, m, mem_per_job_gib=args.mem_per_job)
+        if args.json:
+            print(json.dumps(rec, indent=2))
+        elif rec["status"] == "ok":
+            print(
+                f"ok tier={rec['tier']} max_jobs={rec['max_jobs']} nice={rec['nice']} "
+                f"idle={m.cpu_idle_pct:.0f}% headroom={m.mem_headroom_gib:.1f}G pressure={m.pressure_level}"
+            )
+        else:
+            print(
+                f"backoff tier={rec['tier']} max_jobs=0 nice={rec['nice']} "
+                f"reason={'; '.join(rec['reasons'])}"
+            )
+        return 0
+
+    if args.cmd == "wake-codex":
+        res = wake_codex_thread(
+            thread_id=args.thread,
+            prompt=" ".join(args.prompt),
+            socket_path=Path(args.socket) if args.socket else None,
+            check_only=args.check,
+        )
+        print(json.dumps(res) if args.json else f"ok thread={res['thread_id']}")
+        return 0
+
+    if args.cmd == "install":
+        if "none" in args.cli:
+            targets: list[str] = []
+        elif args.cli:
+            targets = args.cli
+        elif args.prefix and not args.bin_dir:
+            # Staging a shared prefix alone defaults to staging only unless --cli is passed
+            targets = []
+        else:
+            targets = ["all"]
+        actions = install_cli_integrations(
+            targets,
+            prefix=args.prefix,
+            bin_dir=args.bin_dir,
+            editable=args.editable,
+            dry_run=args.dry_run,
+        )
+        for a in actions:
+            print(a)
+        return 0
+
+    if args.cmd == "serve":  # each role opens its own store
+        try:  # one per container
+            lock = singleton.acquire(roles.Control(config, "default").lock_path("serve"))  # held until exit
+        except singleton.AlreadyRunning as e:
+            print(f"dasteam serve: {e}", file=sys.stderr)
+            return 1
+        try:
+            return serve(config)
+        finally:
+            singleton.release(lock)
+
+    store = open_store(config)
+    if args.cmd == "recovery":
+        try:
+            lock = singleton.acquire(recovery.lock_path(config))
+        except singleton.AlreadyRunning as e:
+            raise UsageError(str(e)) from e
+        try:
+            recovery.Recovery(store, config).run()
+        finally:
+            singleton.release(lock)
+        return 0
+    if args.cmd == "claude-channel":
+        from .adapters.claude_channel import run_channel
+        return run_channel(store, config, args.session)
+    if args.cmd == "watch":
+        ctx = detect_cli_session()
+        sid = args.session or ctx.session_id
+        tid = args.thread or ctx.thread_id or sid
+        if not sid or not tid:
+            raise UsageError("--session and --thread required (or run inside Codex session)")
+        if args.recover and (args.once or args.dry_run):
+            raise UsageError("--recover is for a persistent watcher")
+        if not (args.once or args.dry_run) and (args.recover or singleton.holder(recovery.lock_path(config))):
+            recovery.register(store, config, args.agent, args.topic, sid, tid,
+                              Path(args.socket) if args.socket else None, args.manager, args.wake_all, args.debounce)
+            print("watch registered with this host's recovery service")
+            return 0
+        return run_codex_watcher(
+            store,
+            config,
+            agent=args.agent,
+            topics=args.topic,
+            session_id=sid,
+            thread_id=tid,
+            mode="manager" if args.manager else "direct",
+            wake_all=args.wake_all,
+            socket_path=Path(args.socket) if args.socket else None,
+            debounce_s=args.debounce,
+            dry_run=args.dry_run,
+            once=args.once,
+        )
+
+    if args.cmd == "monitor":
+        if not args.once:
+            try:  # one monitor serves every team
+                lock = singleton.acquire(config.home / "monitor.lock")  # held until exit
             except singleton.AlreadyRunning as e:
-                print(f"dasteam daemon: {e}", file=sys.stderr)
+                print(f"dasteam monitor: {e}", file=sys.stderr)
                 return 1
-            try:
-                return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
-            finally:
-                singleton.release(lock)
+        mon = configured_monitor(
+            store,
+            config,
+            manager=args.manager,
+            topic=args.topic,
+            github=not args.no_github,
+            github_interval=args.github_interval,
+            github_quota_floor=args.github_quota_floor,
+            mem_alert_gib=args.mem_alert_gib,
+            listener_grace_s=args.listener_grace,
+            dispatcher_grace_s=args.dispatcher_grace,
+            stall_s=max(0.0, args.stall_minutes) * 60.0,
+            subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
+            member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,
+            task_stuck_s=max(0.0, args.task_stuck_hours) * 3600.0,
+        )
+        return mon.run(interval_s=args.interval, once=args.once)
 
-        if args.cmd == "load":
-            m = HostSampler().sample(args.sample)
-            rec = recommend_concurrency(args.tier, m, mem_per_job_gib=args.mem_per_job)
-            if args.json:
-                print(json.dumps(rec, indent=2))
-            elif rec["status"] == "ok":
-                print(
-                    f"ok tier={rec['tier']} max_jobs={rec['max_jobs']} nice={rec['nice']} "
-                    f"idle={m.cpu_idle_pct:.0f}% headroom={m.mem_headroom_gib:.1f}G pressure={m.pressure_level}"
-                )
-            else:
-                print(
-                    f"backoff tier={rec['tier']} max_jobs=0 nice={rec['nice']} "
-                    f"reason={'; '.join(rec['reasons'])}"
-                )
+    if args.cmd == "top" and args.http:
+        if args.once or args.topic or args.all or args.plain:
+            raise UsageError("--http takes only --interval and --queue (the page filters by team itself)")
+        try:  # one dashboard per container
+            lock = singleton.acquire(config.home / web_lock_name())  # held until exit
+        except singleton.AlreadyRunning as e:
+            print(f"dasteam top --http: {e}", file=sys.stderr)
+            return 1
+        return serve_dashboard(store, config, args.http, queue_name=args.queue, interval_s=args.interval)
+
+    if args.cmd == "top":
+        return run_top(
+            store,
+            config,
+            interval_s=args.interval if args.interval is not None else 5.0,
+            once=args.once,
+            queue_name=args.queue,
+            topics=args.topic,
+            include_all=args.all,
+            plain=args.plain,
+        )
+
+    if args.cmd == "managed":
+        return run_managed(args, store, config)
+
+    if args.cmd == "sql":
+        rows = store.query_sql(sql=args.query, limit=args.limit)
+        print(json.dumps(rows, indent=2, default=str))
+        return 0
+
+    if args.cmd == "github-usage":
+        directory = github_usage.log_dir(args.dir, config.monitor)
+        since = time.time() - github_usage.parse_since(args.since)
+        gh, daemon = github_usage.read_logs(directory, since)
+        sessions = store.query_sql(sql="SELECT session_id, thread_id, agent_disp FROM sessions", limit=1_000_000)
+        rep = github_usage.report(gh, daemon, github_usage.Callers(sessions, config.scratch_root))
+        print(json.dumps(rep, indent=2) if args.json else github_usage.render(rep, directory=directory, since=since))
+        return 0
+
+    if args.cmd == "alerts":
+        if args.resolve is not None:
+            res = store.dismiss_alert(alert_id=args.resolve)
+            print(json.dumps(res) if args.json else f"dismissed alert #{args.resolve}")
             return 0
-
-        if args.cmd == "wake-codex":
-            res = wake_codex_thread(
-                thread_id=args.thread,
-                prompt=" ".join(args.prompt),
-                socket_path=Path(args.socket) if args.socket else None,
-                check_only=args.check,
-            )
-            print(json.dumps(res) if args.json else f"ok thread={res['thread_id']}")
-            return 0
-
-        if args.cmd == "install":
-            if "none" in args.cli:
-                targets: list[str] = []
-            elif args.cli:
-                targets = args.cli
-            elif args.prefix and not args.bin_dir:
-                # Staging a shared prefix alone defaults to staging only unless --cli is passed
-                targets = []
-            else:
-                targets = ["all"]
-            actions = install_cli_integrations(
-                targets,
-                prefix=args.prefix,
-                bin_dir=args.bin_dir,
-                editable=args.editable,
-                dry_run=args.dry_run,
-            )
-            for a in actions:
-                print(a)
-            return 0
-
-        if args.cmd == "serve":  # each role opens its own store
-            try:  # one per container
-                lock = singleton.acquire(roles.Control(config, "default").lock_path("serve"))  # held until exit
-            except singleton.AlreadyRunning as e:
-                print(f"dasteam serve: {e}", file=sys.stderr)
-                return 1
-            try:
-                return serve(config)
-            finally:
-                singleton.release(lock)
-
-        store = open_store(config)
-        if args.cmd == "recovery":
-            try:
-                lock = singleton.acquire(recovery.lock_path(config))
-            except singleton.AlreadyRunning as e:
-                raise UsageError(str(e)) from e
-            try:
-                recovery.Recovery(store, config).run()
-            finally:
-                singleton.release(lock)
-            return 0
-        if args.cmd == "claude-channel":
-            from .adapters.claude_channel import run_channel
-            return run_channel(store, config, args.session)
-        if args.cmd == "watch":
-            ctx = detect_cli_session()
-            sid = args.session or ctx.session_id
-            tid = args.thread or ctx.thread_id or sid
-            if not sid or not tid:
-                raise UsageError("--session and --thread required (or run inside Codex session)")
-            if args.recover and (args.once or args.dry_run):
-                raise UsageError("--recover is for a persistent watcher")
-            if not (args.once or args.dry_run) and (args.recover or singleton.holder(recovery.lock_path(config))):
-                recovery.register(store, config, args.agent, args.topic, sid, tid,
-                                  Path(args.socket) if args.socket else None, args.manager, args.wake_all, args.debounce)
-                print("watch registered with this host's recovery service")
-                return 0
-            return run_codex_watcher(
-                store,
-                config,
-                agent=args.agent,
-                topics=args.topic,
-                session_id=sid,
-                thread_id=tid,
-                mode="manager" if args.manager else "direct",
-                wake_all=args.wake_all,
-                socket_path=Path(args.socket) if args.socket else None,
-                debounce_s=args.debounce,
-                dry_run=args.dry_run,
-                once=args.once,
-            )
-
-        if args.cmd == "monitor":
-            if not args.once:
-                try:  # one monitor serves every team
-                    lock = singleton.acquire(config.home / "monitor.lock")  # held until exit
-                except singleton.AlreadyRunning as e:
-                    print(f"dasteam monitor: {e}", file=sys.stderr)
-                    return 1
-            mon = configured_monitor(
-                store,
-                config,
-                manager=args.manager,
-                topic=args.topic,
-                github=not args.no_github,
-                github_interval=args.github_interval,
-                github_quota_floor=args.github_quota_floor,
-                mem_alert_gib=args.mem_alert_gib,
-                listener_grace_s=args.listener_grace,
-                dispatcher_grace_s=args.dispatcher_grace,
-                stall_s=max(0.0, args.stall_minutes) * 60.0,
-                subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
-                member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,
-                task_stuck_s=max(0.0, args.task_stuck_hours) * 3600.0,
-            )
-            return mon.run(interval_s=args.interval, once=args.once)
-
-        if args.cmd == "top" and args.http:
-            if args.once or args.topic or args.all or args.plain:
-                raise UsageError("--http takes only --interval and --queue (the page filters by team itself)")
-            try:  # one dashboard per container
-                lock = singleton.acquire(config.home / web_lock_name())  # held until exit
-            except singleton.AlreadyRunning as e:
-                print(f"dasteam top --http: {e}", file=sys.stderr)
-                return 1
-            return serve_dashboard(store, config, args.http, queue_name=args.queue, interval_s=args.interval)
-
-        if args.cmd == "top":
-            return run_top(
-                store,
-                config,
-                interval_s=args.interval if args.interval is not None else 5.0,
-                once=args.once,
-                queue_name=args.queue,
-                topics=args.topic,
-                include_all=args.all,
-                plain=args.plain,
-            )
-
-        if args.cmd == "managed":
-            return run_managed(args, store, config)
-
-        if args.cmd == "sql":
-            rows = store.query_sql(sql=args.query, limit=args.limit)
-            print(json.dumps(rows, indent=2, default=str))
-            return 0
-
-        if args.cmd == "github-usage":
-            directory = github_usage.log_dir(args.dir, config.monitor)
-            since = time.time() - github_usage.parse_since(args.since)
-            gh, daemon = github_usage.read_logs(directory, since)
-            sessions = store.query_sql(sql="SELECT session_id, thread_id, agent_disp FROM sessions", limit=1_000_000)
-            rep = github_usage.report(gh, daemon, github_usage.Callers(sessions, config.scratch_root))
-            print(json.dumps(rep, indent=2) if args.json else github_usage.render(rep, directory=directory, since=since))
-            return 0
-
-        if args.cmd == "alerts":
-            if args.resolve is not None:
-                res = store.dismiss_alert(alert_id=args.resolve)
-                print(json.dumps(res) if args.json else f"dismissed alert #{args.resolve}")
-                return 0
-            rows = store.list_alerts(open_only=not args.all, topics=args.topic, include_dismissed=args.all)
-            if args.json:
-                print(json.dumps(rows, indent=2))
-            else:
-                for a in rows:
-                    st = "open" if a["resolved_at"] is None else "resolved"
-                    st = f"{st}, dismissed" if a.get("dismissed_at") is not None else st
-                    print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
-            return 0
-
-    except UsageError as e:
-        print(f"dasteam: {e}", file=sys.stderr)
-        return EX_USAGE
+        rows = store.list_alerts(open_only=not args.all, topics=args.topic, include_dismissed=args.all)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for a in rows:
+                st = "open" if a["resolved_at"] is None else "resolved"
+                st = f"{st}, dismissed" if a.get("dismissed_at") is not None else st
+                print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
+        return 0
     return 0
 
 

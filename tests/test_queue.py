@@ -365,14 +365,12 @@ class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
     def test_job_without_submitter_is_rejected(self) -> None:
         names = ("QUEUE_WHO", "DASTEAM_AS")
         saved = {k: os.environ.pop(k) for k in names if k in os.environ}
-        detect = queue_cli.detect_cli_session
-        queue_cli.detect_cli_session = lambda: SimpleNamespace(session_id=None)
         try:
-            with self.assertRaises(UsageError):
+            with mock.patch("dasteam.identity.detect_cli_session", lambda: SimpleNamespace(session_id=None)), \
+                    self.assertRaises(UsageError):
                 queue_cli._resolve_who(None, None)
             self.assertEqual(queue_cli._resolve_who(None, "Paris"), "Paris")
         finally:
-            queue_cli.detect_cli_session = detect
             os.environ.update(saved)
 
 
