@@ -50,9 +50,11 @@ def _workers(*names: str) -> list[WorkerView]:
             *[_view(n, 16.0) for n in names]]
 
 
-def _backlog(n: int = 40, out_bytes: int | None = None) -> dict[str, Any]:
-    """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown)."""
-    job = _job("j", [_spec("B", kind="build"), *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
+def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False) -> dict[str, Any]:
+    """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown);
+    `bound`: B's outputs are bound to the path they were built at (`bound_outputs`)."""
+    build = {**_spec("B", kind="build"), **({"bound_outputs": True} if bound else {})}
+    job = _job("j", [build, *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
                states={"B": "done"})
     job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": None,
                            "out_bytes": out_bytes}]
@@ -76,6 +78,22 @@ class TestFetchOrBuild(unittest.TestCase):
         self.assertEqual(res.packs, [("j", "B", COORDINATOR)])
         # Ready after the pack's and the fetch's first estimates, not the 600 s build.
         self.assertEqual(_ready(res), {round(PACK_S + FETCH_S, 1)})
+
+    def test_a_build_whose_outputs_are_bound_to_their_path_is_built_not_fetched(self) -> None:
+        # The same backlog as above, where a fetch is sooner: bound outputs are never fetched, so
+        # no pack is asked and the build runs on the host that needs them, at its own time.
+        res = _plan([_backlog(bound=True)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual(res.fetch, {})
+        self.assertEqual(res.packs, [])
+        self.assertEqual(_ready(res), {600.0})
+
+    def test_a_bound_build_packed_or_packing_elsewhere_is_still_built(self) -> None:
+        for packed_in in (0.0, 20.0):
+            res = _plan([_backlog(bound=True)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(packed_in))
+            self.assertEqual(res.fetch, {})
+            self.assertEqual(res.packs, [])
+            self.assertEqual(res.host_builds, [("j", "B", "mac2")])
 
     def test_two_hosts_asking_once_get_one_pack(self) -> None:
         res = _plan([_backlog(80)], _workers("mac2", "mac3"), build_s=600.0, fetch_from=_from_home(None))

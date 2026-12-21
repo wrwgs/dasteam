@@ -814,6 +814,15 @@ def validate_manifest(
                 raise UsageError(f"shard {sid}: 'long' must be a non-empty string")
             long_reason = long_reason.strip()
 
+        # Outputs bound to the path they were built at (a binary that reads its build tree at run
+        # time): they reach a machine only by building there (docs/scheduling.md, "Archive transfer").
+        bound_outputs = merged.get("bound_outputs", False)
+        if not isinstance(bound_outputs, bool):
+            raise UsageError(f"shard {sid}: 'bound_outputs' must be true or false")
+        if bound_outputs and kind != "build":
+            raise UsageError(f"shard {sid}: 'bound_outputs' is a property of a build's outputs; "
+                             f"shard {sid} is a {kind}")
+
         timeout_s = merged.get("timeout_s")
         if timeout_s is not None:
             timeout_s = float(timeout_s)
@@ -920,6 +929,8 @@ def validate_manifest(
             "key_family": key_family,
             **workload_fields,
         }
+        if bound_outputs:  # absent when false: other builds' manifests are as before
+            shards_by_id[sid]["bound_outputs"] = True
         if requires:
             shards_by_id[sid]["requires"] = requires
         ordered_ids.append(sid)
