@@ -1024,6 +1024,17 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     return [rooted(w, roots) or os.path.normpath(w) for w in spec.get("writes") or []]
 
 
+def output_checkouts(manifest: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """The checkouts a build's outputs lie in on a build server, by repository ("" the workspace's,
+    else a second repository's name): those of the repositories its writes lie in (`job_roots`),
+    the workspace's when none does. Its key is recorded on each of them, and a job that relies on
+    its outputs there leases each of them by the key (`checkouts`)."""
+    roots = job_roots(manifest)
+    got = {"" if label == "self" else label.removeprefix("repos/") for label, root in roots.items()
+           if any(rooted(w, {label: root}) is not None for w in spec.get("writes") or [])}
+    return sorted(got) or [""]
+
+
 def source_identity(manifest: dict[str, Any]) -> str | None:
     """The source identity of a job's checkouts (`gittree.joined_identity`): its commit's tree, then
     each second repository's; None for a job without a commit."""

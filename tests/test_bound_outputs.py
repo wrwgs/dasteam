@@ -1,8 +1,9 @@
 """A build whose outputs are bound to the path they were built at (`bound_outputs`, a binary that
-reads its build tree at run time): the manifest takes the property on a build only, keeps it, and
-leaves every other build's manifest as before; the property is part of the build key, so such
-outputs and portable outputs of the same command are never taken for each other; and the plan
-never counts a fetch for it (tests/test_archive_placement.py)."""
+reads its build tree at run time): the manifest, written or compiled from a `queue.toml` node,
+takes the property on a build only, keeps it, and leaves every other build's manifest as before;
+the property is part of the build key, so such outputs and portable outputs of the same command
+are never taken for each other; and the plan never counts a fetch for it
+(tests/test_archive_placement.py)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from dasteam.queue import archive
+from dasteam.queue.graph import QueueGraph
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import archive_key, outputs_travel
 from dasteam.util import UsageError
@@ -40,6 +42,24 @@ class TestManifest(unittest.TestCase):
             _validate(task)
         with self.assertRaisesRegex(UsageError, "must be true or false"):
             _validate({**BUILD, "bound_outputs": "yes"})
+
+
+class TestQueueToml(unittest.TestCase):
+    def test_a_node_carries_the_property_into_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "queue.toml"
+            path.write_text('[nodes.b]\nkind = "build"\ncmd = ["cargo", "build"]\noutputs = ["target"]\n'
+                            'bound_outputs = true\n'
+                            '[nodes.c]\nkind = "build"\ncmd = ["cargo", "test"]\noutputs = ["target"]\nafter = ["b"]\n'
+                            '[nodes.t]\nkind = "task"\ncmd = ["true"]\nafter = ["b"]\nbound_outputs = true\n'
+                            '[recipes.both]\nnodes = ["b", "c"]\n', encoding="utf-8")
+            graph = QueueGraph.load(path)
+            manifest, _ = graph.compile_target("both", check_paths=False)
+            shards = {s["id"]: s for s in manifest["shards"]}
+            self.assertIs(shards["b"]["bound_outputs"], True)
+            self.assertNotIn("bound_outputs", shards["c"])
+            with self.assertRaisesRegex(UsageError, "property of a build's outputs"):
+                graph.compile_target("t", check_paths=False)
 
 
 class TestKey(unittest.TestCase):

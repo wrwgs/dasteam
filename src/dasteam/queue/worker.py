@@ -424,7 +424,9 @@ class QueueWorker:
                     "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None,
                     # Shared with the other jobs of its source identity, and the build outputs it
                     # relies on there (`checkouts`).
-                    "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or [])}
+                    "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or []),
+                    "repository_need_keys": {str(n): list(ks) for n, ks
+                                             in (spec.get("repository_need_keys") or {}).items()}}
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -463,7 +465,9 @@ class QueueWorker:
             # the runner).
             **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_from", "output_paths") if k in spec},
             **({"archive_dir": str(self.archive_dir)} if spec.get("archive") == "pack" else {}),
-            **({"build_key": spec["build_key"]} if spec.get("build_key") else {}),
+            # A build's key and the checkouts its outputs lie in, recorded there once it made them.
+            **({"build_key": spec["build_key"], "build_key_checkouts": list(spec.get("build_key_checkouts") or [""])}
+               if spec.get("build_key") else {}),
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
             **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
                and isinstance(spec.get("writes_back"), dict) else {}),

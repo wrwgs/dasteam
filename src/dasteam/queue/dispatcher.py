@@ -60,6 +60,7 @@ from .scheduler import (
     result_writers,
     JobKeys,
     job_keys,
+    output_checkouts,
     instance_host,
     instance_id,
     pack_id,
@@ -792,14 +793,25 @@ class Dispatcher:
                 r["state"] == "done" and r["host"] == worker_name and r.get("via") != "key"
                 for r in job.get("build_hosts") or [])
             # The checkout of its source identity, shared with the other jobs of it there, and the
-            # outputs of builds of other jobs it relies on in it (`_shared_builds`).
+            # outputs of builds of other jobs it relies on there (`_shared_builds`), by the
+            # checkouts they lie in: the workspace's (`need_keys`) and each second repository's
+            # (`repository_need_keys`).
             keys = self._job_keys(job).builds
+            specs = {s["id"]: s for s in job["manifest"].get("shards") or []}
             run_spec["share_checkout"] = self._job_keys(job).shares
-            run_spec["need_keys"] = sorted({keys[r["build_id"]] for r in job.get("build_hosts") or []
-                                            if r["host"] == worker_name and r.get("via") == "key"
-                                            and r["state"] == "done" and r["build_id"] in keys})
+            need: dict[str, set[str]] = {}
+            for r in job.get("build_hosts") or []:
+                if (r["host"] == worker_name and r.get("via") == "key" and r["state"] == "done"
+                        and r["build_id"] in keys):
+                    for repo in output_checkouts(job["manifest"], specs[r["build_id"]]):
+                        need.setdefault(repo, set()).add(keys[r["build_id"]])
+            run_spec["need_keys"] = sorted(need.pop("", set()))
+            run_spec["repository_need_keys"] = {n: sorted(ks) for n, ks in sorted(need.items())}
             if run_spec["share_checkout"] and cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
-                run_spec["build_key"] = keys.get(str(cand.spec.get("instance_of") or cand.shard_id))
+                build = str(cand.spec.get("instance_of") or cand.shard_id)
+                run_spec["build_key"] = keys.get(build)
+                # Recorded on the checkouts its outputs lie in, once it has made them.
+                run_spec["build_key_checkouts"] = output_checkouts(job["manifest"], specs[build])
             run_spec["snapshot"] = snapshot
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
                                   if k in ("project", "commit", "tree", "root", "repositories")}

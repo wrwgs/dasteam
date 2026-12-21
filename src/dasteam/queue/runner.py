@@ -308,10 +308,12 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     repos = src.get("repositories") or {}
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     ident = gittree.joined_identity(src.get("tree"), {n: repos[n].get("tree") for n in repos})
-    # A job that returns no results shares the checkout of its source identity with the others of
-    # that identity here (`checkouts`): the workspace's by the joined identity, each second
-    # repository's by its own tree.
+    # A job that returns no results shares the checkouts of its source identity with the others of
+    # that identity here (`checkouts`): the workspace's and each second repository's, all by the
+    # joined identity, so that only jobs of one identity hold one at once and a checkout taken for
+    # another identity drops its keys; each the one that holds the outputs the job relies on in it.
     share = bool(tree.get("share"))
+    repo_need = tree.get("repository_need_keys") or {}
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")), tree=ident, share=share,
@@ -321,7 +323,8 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
             r = repos[name]
             rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
                                     sync=bool(tree.get("sync")), repository=str(name),
-                                    tree=r.get("tree"), share=share)
+                                    tree=ident, share=share,
+                                    need_keys=[str(k) for k in repo_need.get(name) or []])
             mapped = rewrite.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
     except checkouts.KeysGone:
         raise  # a miss, not an unusable checkout (`run_gate`)
@@ -410,7 +413,9 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
                             if s != me and float(st) < end and (en is None or float(en) > start))
             pool.note(cid, run=(me, start, end), undeclared=found)
             if spec.get("build_key") and receipt.get("exit_code") == 0:
-                pool.note(cid, key=str(spec["build_key"]))  # its outputs are in this checkout now
+                # Its outputs are in the checkouts of the repositories they lie in now.
+                pool.note_key(str(tree["job"]), [str(n) for n in spec.get("build_key_checkouts") or [""]],
+                              str(spec["build_key"]))
             if found:
                 receipt["undeclared"] = {"paths": found[:results.LIST_MAX], "n": len(found), "beside": beside}
                 note.append(f"dasteam results: {len(found)} undeclared writes in the checkout, not returned: "
