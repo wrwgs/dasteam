@@ -401,7 +401,7 @@ assert.equal(ended.prevented, false);
 assert.equal(jobMenu.id, null);  // and the open menu closed
 assert.equal(box.classList.on, false);
 // Escape dismisses machine details first, then the job menu on a second press.
-const card = {key: "machine:default:worker"}, hideCard = () => { card.key = null; };
+const card = {key: "machine:default:worker"}, hideCard = () => { card.key = null; }, dsheet = {hidden: true};
 const escape = eval(page.match(/document\.addEventListener\("keydown", (e => \{\s+if \(e\.key === "Escape"\).*?^\})\);/ms)[1]);
 openJobMenu(snap.jobs[0], 500, 120);
 escape({key: "Escape"});

@@ -589,6 +589,37 @@ assert.equal(cssColor("--term"), "#ccd4df");
         self.assertIn("hello", msg["headline"])
         self.assertNotIn("body", collect(self.store, self.cfg, HostSampler())["messages"][0])
 
+    def test_popup_data_task_messages_and_message_thread(self) -> None:
+        """The detail popup's data: a task carries its messages; a message its header, its task and its thread."""
+        task = self.store.add_task(topic="t1", title="fix it", owner="Priam", assigner="Priam", summary="s")
+        note = self.store.send_message(sender="Priam", topic="t1", to=["Priam"], kind="result", subject="done", body="## ok", task_id=task["id"])
+        reply = self.store.send_message(sender="Priam", topic="t1", to=["Priam"], kind="note", subject="re", body="more", reply_to=note["id"])
+        card = json.loads(self.get(f"/api/task/{task['id']}")[1])
+        self.assertEqual([(m["id"], m["kind"], m["body"]) for m in card["messages"]], [(note["id"], "result", "## ok")])
+        full = json.loads(self.get(f"/api/message/{note['id']}")[1])
+        self.assertEqual((full["subject"], full["kind"], full["task_id"], full["sender_disp"], full["to"]),
+                         ("done", "result", task["id"], "Priam", ["Priam"]))
+        self.assertEqual([m["id"] for m in full["thread"]], [reply["id"]])
+
+    def test_task_messages_limit_total_and_index(self) -> None:
+        task = self.store.add_task(topic="t1", title="busy", owner="Priam", assigner="Priam", summary="s")
+        ids = [self.store.send_message(sender="Priam", topic="t1", to=["Priam"], kind="note", subject=f"n{i}", body="b",
+                                       task_id=task["id"])["id"] for i in range(5)]
+        got = self.store.task_messages(task_id=task["id"], limit=3)
+        self.assertEqual(([m["id"] for m in got["messages"]], got["total"]), (ids[-3:], 5))  # the latest, oldest first
+        self.assertEqual(self.store.task_messages(task_id=task["id"], limit=0), {"messages": [], "total": 5})
+        self.assertEqual(self.store.task_messages(task_id=999), {"messages": [], "total": 0})
+        card = json.loads(self.get(f"/api/task/{task['id']}")[1])
+        self.assertEqual((len(card["messages"]), card["earlier_messages"]), (5, 0))
+        with mock.patch("dasteam.tui.web.TASK_MESSAGES", 2):
+            card = self.dash.task(task["id"])
+        self.assertEqual(([m["id"] for m in card["messages"]], card["earlier_messages"]), (ids[-2:], 3))
+        with self.store._tx(write=False) as conn:
+            for sql in ("SELECT COUNT(*) FROM messages WHERE task_id = ?", "SELECT id FROM messages WHERE task_id = ? ORDER BY id DESC LIMIT ?"):
+                plan = " ".join(r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, (task["id"], 3)[:sql.count("?")]).fetchall())
+                self.assertIn("idx_messages_task", plan)
+                self.assertNotIn("SCAN messages", plan)
+
     def test_page_snapshot_message_and_events(self) -> None:
         status, page = self.get("/")
         self.assertEqual(status, 200)

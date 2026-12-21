@@ -49,6 +49,10 @@ class TestAppearanceBrowser(unittest.TestCase):
 
     def test_queue_worker_metrics(self) -> None:
         subprocess.run(["node", "-e", WORKER_METRICS_BROWSER, str(PAGE)], check=True, env=os.environ)
+
+    def test_task_and_message_open_one_detail_popup(self) -> None:
+        subprocess.run(["node", "-e", DETAIL_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_identifier_tokens_never_split_in_narrow_cards(self) -> None:
         subprocess.run(["node", "-e", IDENTIFIER_BROWSER, str(PAGE), str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/static")], check=True, env=os.environ)
 
@@ -1828,4 +1832,129 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
     await new Promise(resolve => server.close(resolve));
   }
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+
+DETAIL_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const long = Array.from({ length: 60 }, (_, i) => "line " + i).join("\n\n");
+const msg = (id, extra) => ({ id, topic: "t", sender_disp: "Priam", kind: "note", priority: "normal", subject: "subject " + id,
+  reply_to: null, task_id: null, broadcast: false, created_at: 1900 + id, to: ["Hector"], cc: [], body: "body " + id, ...extra });
+const task = { id: 7, topic: "t", title: "Build the popup", owner_disp: "Hector", assigner_disp: "Priam", state: "in_progress",
+  priority: "high", kind: "task", level: 4, pr: "https://github.com/o/r/pull/12", created_at: 1000, updated_at: 1990, ack_due_at: null,
+  summary: "Half **done**", brief: { goal: "Make **one** popup\n\n- tasks\n- messages", done: "PR up", cap: "150m", tree: "~/x", checks: "run `tests`" },
+  events: [{ at: 1100, actor: "Hector", change: "state assigned -> in_progress" }], earlier: 0,
+  messages: [msg(21, { task_id: 7, kind: "result", subject: "First result", body: "## Result\n\n- one\n- two" })] };
+const message = msg(21, { task_id: 7, kind: "result", subject: "First result", body: long, thread: [msg(22, { reply_to: 21, subject: "re: First result" })], acks: [], artifacts: [] });
+const snapshot = {
+  t: 2000, clock: "12:30 PST", timezone: "America/Los_Angeles", token: "t", page: "t",
+  ui: { layout: { top: ["team", "tasks", "messages"] } },
+  host: { machine_name: "m", cpu_busy_pct: 1, cores_effective: 4, runq: 0, mem_used_gib: 1, mem_total_gib: 8, mem_headroom_gib: 6, disk_summary: "" },
+  queue: { name: "default", running: 0, ready: 0, workers: [], model: {} },
+  roster: [], jobs: [], prs: [], alerts: [], questions: [], mail: { as: "Viewer", messages: [] }, managed: [],
+  tasks: [{ id: 7, topic: "t", owner_disp: "Hector", state: "in_progress", priority: "high", updated_at: 1990, title: task.title, summary: "Half", kind: "task", pr: null }],
+  messages: [{ ...msg(21, { task_id: 7, kind: "result", subject: "First result" }), time: "12:00", body_cut: false },
+             { ...msg(22, { reply_to: 21, subject: "re: First result" }), time: "12:01", body_cut: false }],
+};
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  const send = o => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(o)); };
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/api/task/7") return send(task);
+  if (url.pathname === "/api/message/21") return send(message);
+  if (url.pathname === "/api/message/31") return send({ ...msg(31, { subject: "Mail for you", body: "mail body", to: ["Viewer"] }), thread: [], acks: [], artifacts: [] });
+  if (url.pathname === "/api/message/22") return send({ ...message, id: 22, subject: "re: First result", reply_to: 21, thread: [], body: "body 22" });
+  if (url.pathname === "/api/events") { res.writeHead(200, { "content-type": "text/event-stream" }); res.write("data: " + JSON.stringify(snapshot) + "\n\n"); return; }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => { console.error("Page error:", error); process.exitCode = 1; });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(s => accept(s), snapshot);
+    for (const [width, height] of [[1200, 800], [390, 700]]) {
+      await page.setViewportSize({ width, height });
+      if (width < 760) await page.click("#tasksbtn");
+      check(await page.locator("#dsheet").isHidden(), `${width}: no popup before a click`);
+      await page.locator("#tasks .task").first().click();
+      await page.locator("#dsheet .dbody .dchips").waitFor();
+      const body = page.locator("#dbody");
+      const text = (await body.innerText()).toLowerCase();
+      for (const want of ["in progress", "high priority", "level L4", "Hector", "Priam", "Goal", "Done when", "Time cap", "Tree", "Checks", "Summary", "Updates", "state assigned -> in_progress", "First result"])
+        check(text.includes(want.toLowerCase()), `${width}: task popup shows ${want}`);
+      check(await body.locator(".dsec .md ul li").count() === 2, `${width}: the goal's list is formatted`);
+      check(await body.locator(".dsec .md code").count() >= 1 && await body.locator(".dsec .md strong").count() >= 1, `${width}: code and emphasis are formatted`);
+      check(await body.locator(".dupd .upd .md ul li").count() === 2, `${width}: a message among the updates is formatted`);
+      check(text.indexOf("goal") < text.indexOf("updates") && text.indexOf("state assigned") < text.indexOf("first result"), `${width}: text, then updates in time order`);
+      check(await page.locator("#dsheet .dchip.green").count() === 1, `${width}: the state chip is coloured`);
+      if (process.env.DASTEAM_TEST_SCREENSHOT_DIR) { fs.mkdirSync(process.env.DASTEAM_TEST_SCREENSHOT_DIR, { recursive: true }); await page.screenshot({ path: path.join(process.env.DASTEAM_TEST_SCREENSHOT_DIR, `task-popup-${width}.png`) }); }
+      // The same frame opens a message from the task, and the task from the message.
+      await body.locator(".usubj").first().click();
+      await page.waitForFunction(() => document.getElementById("dbody").innerText.includes("line 59"));
+      check((await body.innerText()).toLowerCase().includes("thread"), `${width}: the message popup shows its thread as the updates`);
+      check(await page.locator("#dback").isVisible(), `${width}: back is offered after following a link`);
+      const scroll = await page.locator("#dbody").evaluate(n => ({ sh: n.scrollHeight, ch: n.clientHeight }));
+      check(scroll.sh > scroll.ch, `${width}: a long body scrolls inside the popup`);
+      const box = await page.locator("#dsheet .dbox").boundingBox();
+      check(box.y + box.height <= height + 1 && box.width <= width, `${width}: the popup fits the viewport`);
+      await body.locator(".dchip.link").click();
+      await page.waitForFunction(() => document.getElementById("dbody").innerText.toLowerCase().includes("goal"));
+      await page.click("#dback"); await page.click("#dback").catch(() => {});
+      await page.keyboard.press("Escape");
+      check(await page.locator("#dsheet").isHidden(), `${width}: Esc closes`);
+      // A message row opens the same popup.
+      if (width < 760) { await page.click("#sec-tasks .sheet-close"); await page.click("#msgsbtn"); }
+      await page.locator("#messages .msg").first().click();
+      await page.waitForFunction(() => document.getElementById("dbody").innerText.toLowerCase().includes("thread"));
+      check(await page.locator("#dsheet .dchip.link").count() === 1 && (await page.locator("#dtitle").innerText()).includes("First result"), `${width}: a message opens the same popup with subject and task link`);
+      await page.locator("#dclose").click();
+      check(await page.locator("#dsheet").isHidden(), `${width}: × closes`);
+      await page.locator("#messages .msg").first().click();
+      await page.locator("#dsheet").waitFor();
+      if (width >= 760) {
+        await page.mouse.click(2, 2);
+        check(await page.locator("#dsheet").isHidden(), `${width}: the backdrop closes`);
+      }
+    }
+    if (await page.locator("#dsheet").isVisible()) await page.locator("#dclose").click();
+    // The Mail entry and the task link of a question (also inside the questions modal) open the same popup.
+    await page.setViewportSize({ width: 1200, height: 800 });
+    const withMail = { ...snapshot, t: 2001,
+      mail: { as: "Viewer", messages: [{ ...msg(31, { subject: "Mail for you", body: "mail body", to: ["Viewer"] }), time: "12:02", body_cut: false }] },
+      questions: [{ id: 41, topic: "t", asker: "Priam", asker_key: "priam", subject: "Ship?", text: "Ship it?", options: ["yes", "no"],
+                    task_id: 7, created_at: 1950, state: "waiting_owner", thread: [] }] };
+    await page.evaluate(s => accept(s), withMail);
+    await page.locator("#qmodal").waitFor({ state: "visible" });
+    const chipBox = await page.evaluate(() => { const n = [...document.querySelectorAll("#qmodalbody .q span")].find(x => x.textContent === "task #7");
+      const r = n.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; });
+    await page.mouse.click(chipBox.x + chipBox.width / 2, chipBox.y + chipBox.height / 2);
+    await page.waitForFunction(() => document.getElementById("dbody").innerText.toLowerCase().includes("goal"));
+    const top = await page.evaluate(() => { const r = document.querySelector("#dsheet .dbox").getBoundingClientRect();
+      return !!document.elementFromPoint(r.x + r.width / 2, r.y + 20).closest("#dsheet"); });
+    check(top, "the popup opened from the questions modal is above the modal");
+    await page.keyboard.press("Escape");
+    check(await page.locator("#dsheet").isHidden() && await page.locator("#qmodal").isVisible(), "Esc closes the popup first, the modal stays");
+    await page.keyboard.press("Escape");
+    check(await page.locator("#qmodal").isHidden(), "the second Esc closes the modal");
+    await page.locator("#qbtn").click().catch(() => {});
+    await page.keyboard.press("Escape");
+    await page.locator("#mailbtn").click();
+    await page.locator("#maillist .m").first().click();
+    await page.waitForFunction(() => document.getElementById("dbody").innerText.includes("mail body"));
+    check((await page.locator("#dtitle").innerText()).includes("Mail for you"), "a Mail entry opens the message popup");
+    await page.keyboard.press("Escape");
+    check(await page.locator("#dsheet").isHidden() && await page.locator("#mail").isVisible(), "Esc closes the popup, the Mail panel stays");
+    console.log("detail popup checks: " + checks);
+  } finally { await browser.close(); server.close(); }
+})().catch(e => { console.error(e); process.exit(1); });
 """
