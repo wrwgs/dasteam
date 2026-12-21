@@ -1024,6 +1024,17 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     return [rooted(w, roots) or os.path.normpath(w) for w in spec.get("writes") or []]
 
 
+def output_checkouts(manifest: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """The checkouts a build's outputs lie in on a build server, by repository ("" the workspace's,
+    else a second repository's name): those of the repositories its writes lie in (`job_roots`),
+    the workspace's when none does. Its key is recorded on each of them, and a job that relies on
+    its outputs there leases each of them by the key (`checkouts`)."""
+    roots = job_roots(manifest)
+    got = {"" if label == "self" else label.removeprefix("repos/") for label, root in roots.items()
+           if any(rooted(w, {label: root}) is not None for w in spec.get("writes") or [])}
+    return sorted(got) or [""]
+
+
 def source_identity(manifest: dict[str, Any]) -> str | None:
     """The source identity of a job's checkouts (`gittree.joined_identity`): its commit's tree, then
     each second repository's; None for a job without a commit."""
@@ -1077,11 +1088,20 @@ def build_keys(job: dict[str, Any]) -> dict[str, str]:
     return {b: archive_key(specs, b, roots, ident) for b, sp in specs.items() if sp.get("kind") == "build"}
 
 
+def outputs_travel(spec: dict[str, Any]) -> bool:
+    """Whether a build's outputs may reach another machine as an archive (packed on the machine
+    that holds them, fetched by another): not when they are bound to the path they were built at
+    (`bound_outputs`), which differs between machines' checkouts. The one rule of it: such a build
+    is never a fetch, so never packed, and its outputs reach a machine only by building there."""
+    return not spec.get("bound_outputs")
+
+
 def archive_key(specs: dict[str, dict[str, Any]], build: str, roots: dict[str, str], source: str) -> str:
     """The archive key of build `build` made from sources of identity `source` (`archive.build_key`)."""
     sp = specs[build]
     return build_key(source, sp.get("cmd"), str(sp.get("cwd") or roots["self"]), sp.get("writes") or [],
-                     {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, roots)
+                     {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, roots,
+                     bound=not outputs_travel(sp))
 
 
 def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, roots: dict[str, str],
@@ -2977,7 +2997,7 @@ class _Placement:
         """The host build `b`'s outputs may be fetched from to `host`, when their archive is
         packed (0 packed, a running pack's remaining time, else the pack's estimate, `_archive_s`)
         and the fetch's estimate on `host`; None when none may."""
-        if self.plan.fetch_from is None:
+        if self.plan.fetch_from is None or not outputs_travel(self._facts(job_id)[0][b]):
             return None
         got = self.plan.fetch_from(job_id, b, host)
         if got is None:

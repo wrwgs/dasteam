@@ -21,6 +21,7 @@ from dasteam.queue import cli as queue_cli
 from dasteam.queue import gittree, source
 from dasteam.queue.checkouts import CheckoutPool
 from dasteam.queue.graph import QueueGraph
+from dasteam.queue.scheduler import build_keys
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
 from cluster import Cluster
@@ -191,6 +192,159 @@ class TestOnAWorker(_Case):
         paired = self.job(jid)["manifest"]["source"]["repositories"]["paired"]
         rows = CheckoutPool(checkouts, str(self.git_root), 4).rows()  # one checkout of each repository's
         self.assertEqual(sorted(r.get("project") for r in rows), sorted([paired["project"], self.job(jid)["manifest"]["source"]["project"]]))
+
+
+class TestOutputsInTheSecondRepository(_Case):
+    """A build whose outputs lie in the second repository (a Cargo build there): a job holds that
+    repository's checkout by its joined source identity, as its workspace's; the build's key is
+    recorded on the checkout its outputs lie in; a job of the same sources that shares the key relies
+    on them there and runs in that checkout, and when no checkout holds them its build runs."""
+
+    # The build: one line in the log of builds per run (outside the repositories), the checkout it
+    # ran in and whether the output was there before (a warm target), then the output.
+    BUILD = ("import os; d = os.path.join(os.environ['PAIRED_ROOT'], 'target', 'ci'); "
+             "warm = os.path.exists(os.path.join(d, 'move')); os.makedirs(d, exist_ok=True); "
+             "open(os.environ['BUILD_LOG'], 'a').write(os.environ['PAIRED_ROOT'] + (' warm' if warm else ' cold') + '\\n'); "
+             "open(os.path.join(d, 'move'), 'w').write('built from ' + open('lib.txt').read())")
+    # The task after it: what it read of the output and where, once `GO` exists (at once without).
+    USE = ("import json, os, sys, time; go = os.environ.get('GO')\n"
+           "while go and not os.path.exists(go): time.sleep(0.05)\n"
+           "p = os.path.join(os.environ['PAIRED_ROOT'], 'target', 'ci', 'move')\n"
+           "json.dump({'path': p, 'text': open(p).read()}, open(sys.argv[1], 'w'))")
+
+    def shards(self, name: str, go: Path | None = None) -> list[dict[str, Any]]:
+        env = {"BUILD_LOG": str(self.root / "builds.log")}
+        return [{"id": "B", "kind": "build", "after": [], "cores": 1, "expected_s": 5, "cwd": str(self.paired),
+                 "outputs": [str(self.paired / "target")], "env": env, "cmd": [sys.executable, "-c", self.BUILD]},
+                {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "expected_s": 5, "no_writes": True,
+                 "env": {"GO": str(go)} if go else {},
+                 "cmd": [sys.executable, "-c", self.USE, str(self.root / f"{name}.json")]}]
+
+    def builds(self) -> list[str]:
+        log = self.root / "builds.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def used(self, name: str) -> dict[str, str]:
+        return json.loads((self.root / f"{name}.json").read_text())
+
+    def paired_rows(self, w: Any, jid: str) -> list[dict[str, Any]]:
+        """The worker's checkouts of the second repository's project."""
+        project = self.job(jid)["manifest"]["source"]["repositories"]["paired"]["project"]
+        return [r for r in CheckoutPool(w.checkouts_dir, str(self.git_root), 4).rows() if r["project"] == project]
+
+    def key(self, jid: str) -> str:
+        return build_keys(self.job(jid))["B"]
+
+    def first_job(self, c: Cluster, w: Any) -> tuple[Path, dict[str, Any]]:
+        """Job j1 builds and runs to its end, its checkouts ready again; the table's path and the
+        second repository's checkout, which holds the build's key (the workspace's holds none)."""
+        jid, _ = self.submit(self.paired, self.shards("j1"))
+        c.run(jid)
+        self.assertEqual(self.job(jid)["state"], "done")
+        c.tick()
+        c.tick()
+        rows = CheckoutPool(w.checkouts_dir, str(self.git_root), 4).rows()
+        [held] = self.paired_rows(w, jid)
+        [ws] = [r for r in rows if r["id"] != held["id"]]
+        self.assertEqual((held["state"], ws["state"]), ("ready", "ready"))
+        self.assertEqual((held["keys"], ws["keys"]), ([self.key(jid)], []))
+        return w.checkouts_dir / ".checkouts.json", held
+
+    def test_jobs_of_two_identities_reading_one_repository_tree_do_not_hold_one_checkout_at_once(self) -> None:
+        go = self.root / "go"
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            def running(*jobs: str) -> bool:
+                return all(next(s for s in self.job(j)["shards"] if s["shard_id"] == "T")["state"] == "running"
+                           for j in jobs)
+
+            # j2 starts while j1 holds its prepared checkout of the second repository (one it could join).
+            j1, _ = self.submit(self.paired, self.shards("j1", go))
+            c.run(j1, until=lambda: running(j1))
+            (self.ws / "other.txt").write_text("another workspace tree, the same second repository's")
+            j2, _ = self.submit(self.paired, self.shards("j2", go))
+            self.assertEqual(self.job(j1)["manifest"]["source"]["repositories"]["paired"]["tree"],
+                             self.job(j2)["manifest"]["source"]["repositories"]["paired"]["tree"])
+            c.run([j1, j2], until=lambda: running(j1, j2))
+            rows = self.paired_rows(w, j1)
+            self.assertEqual(sorted(tuple(r["jobs"]) for r in rows), sorted([(j1,), (j2,)]), rows)
+            go.write_text("")
+            jobs = c.run([j1, j2])
+            self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
+            self.assertEqual(c.events("build_shared"), [])
+            self.assertNotEqual(Path(self.used("j1")["path"]).parents[2], Path(self.used("j2")["path"]).parents[2])
+
+    def test_a_job_of_another_identity_takes_the_released_checkout_without_its_keys_and_with_its_target(self) -> None:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            _, held = self.first_job(c, w)
+            (self.ws / "other.txt").write_text("another workspace tree, the same second repository's")
+            j2, _ = self.submit(self.paired, self.shards("j2"))
+            [job] = c.run(j2)
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+            self.assertEqual(c.events("build_shared"), [])
+            # The checkout of the fewest files differing (none), switched: the target is kept (an
+            # incremental build), the first identity's key is not.
+            self.assertEqual(self.builds(), [f"{held['path']} cold", f"{held['path']} warm"])
+            self.assertTrue(self.used("j2")["path"].startswith(held["path"] + "/"))
+            [row] = self.paired_rows(w, j2)
+            self.assertEqual((row["id"], row["keys"]), (held["id"], [self.key(j2)]))
+
+    def test_two_jobs_of_one_identity_share_its_checkout_and_the_build(self) -> None:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            j1, _ = self.submit(self.paired, self.shards("j1"))
+            j2, _ = self.submit(self.paired, self.shards("j2"))
+            jobs = c.run([j1, j2])
+            self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
+            self.assertEqual(len(self.builds()), 1, self.builds())
+            self.assertEqual(len(c.events("build_shared")), 1)
+            [row] = self.paired_rows(w, j1)
+            for name in ("j1", "j2"):
+                self.assertTrue(self.used(name)["path"].startswith(row["path"] + "/"), self.used(name))
+
+    def test_a_job_sharing_the_key_runs_in_the_checkout_of_the_two_that_holds_its_outputs(self) -> None:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            table, held = self.first_job(c, w)
+            # A second ready checkout of the same identity and commit, without the outputs and used
+            # last: the one the lease would take by identity, files differing and use.
+            mirror = w.checkouts_dir / ".checkouts" / f"{held['project']}.git"
+            other = {**held, "id": "0" * 16, "keys": [], "last_used": float(held["last_used"]) + 60.0,
+                     "path": str(Path(held["path"]).parent / ("0" * 16))}
+            _git(mirror, "worktree", "add", "--quiet", "--detach", other["path"], held["prepared"])
+            rows = json.loads(table.read_text())["checkouts"]
+            table.write_text(json.dumps({"checkouts": [*rows, other]}))
+            j2, _ = self.submit(self.paired, self.shards("j2"))
+            [job] = c.run(j2)
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+            self.assertEqual([e["job"] for e in c.events("build_shared")], [j2])
+            self.assertEqual(self.used("j2")["text"], "built from dirty")
+            self.assertTrue(self.used("j2")["path"].startswith(held["path"] + "/"), self.used("j2"))
+
+    def test_when_no_checkout_holds_the_outputs_the_build_runs(self) -> None:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            table, held = self.first_job(c, w)
+            # The second repository's checkout is switched to other sources since (here: forgets
+            # the key); the workspace's is not.
+            rows = json.loads(table.read_text())["checkouts"]
+            for row in rows:
+                if row["id"] == held["id"]:
+                    row["keys"] = []
+            table.write_text(json.dumps({"checkouts": rows}))
+            c.tick_workers()  # the server reports what it holds
+            j2, _ = self.submit(self.paired, self.shards("j2"))
+            [job] = c.run(j2)
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+            self.assertEqual(c.events("build_shared"), [])
+            self.assertEqual(len(self.builds()), 2, self.builds())
+            self.assertEqual(self.used("j2")["text"], "built from dirty")
 
 
 class TestSourceIdentity(unittest.TestCase):

@@ -265,6 +265,23 @@ class TestCheckoutPool(_Case):
         self.assertEqual(len(list(self.trees.glob(".trash-co-*"))), 1)
         self.assertEqual(len(self.pool.rows()), 2)
 
+    def test_a_key_recorded_on_two_checkouts_goes_from_both_when_one_loses_its_outputs(self) -> None:
+        # A build's outputs in the workspace's checkout and in a second repository's: its key is
+        # recorded on both, and when one of them is switched to other sources its outputs are no
+        # longer whole, so neither holds it any more.
+        snap = self.commit()
+        self.pool.prepare("j1", snap.project, snap.commit, sync=True, tree="A", share=True)
+        self.pool.prepare("j1", snap.project, snap.commit, sync=True, repository="lib", tree="L", share=True)
+        self.pool.note_key("j1", ["", "lib"], "K")
+        self.pool.release(set(), time.time())
+        self.assertEqual(self.pool.keys(), ["K"])
+        self.pool.prepare("j2", snap.project, snap.commit, sync=True, repository="lib", tree="L2", share=True)
+        self.assertEqual(self.pool.keys(), [])
+        self.assertEqual([r["keys"] for r in self.pool.rows()], [[], []])
+        # A job that does not hold each checkout the outputs lie in, shared, records the key on none.
+        self.pool.note_key("j2", ["", "lib"], "K2")
+        self.assertEqual(self.pool.keys(), [])
+
     def test_a_shard_without_sync_runs_only_in_its_jobs_prepared_checkout(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         with self.assertRaisesRegex(checkouts.CheckoutError, "holds no checkout"):

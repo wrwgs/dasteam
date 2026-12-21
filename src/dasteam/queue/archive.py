@@ -148,7 +148,8 @@ def output_bytes(paths: list[str]) -> int:
     return total
 
 
-def build_key(ident: str, cmd: Any, cwd: str, writes: Iterable[str], env: dict[str, str], roots: dict[str, str]) -> str:
+def build_key(ident: str, cmd: Any, cwd: str, writes: Iterable[str], env: dict[str, str], roots: dict[str, str],
+              bound: bool = False) -> str:
     """The archive key of a build: a hash of the source identity `ident`, its command, working
     directory, outputs and environment, the paths named by the job's repositories they lie in
     (`roots`, `rooted`: so a host's checkouts of them give the same key), and `LAYOUT`."""
@@ -165,6 +166,8 @@ def build_key(ident: str, cmd: Any, cwd: str, writes: Iterable[str], env: dict[s
         "writes": sorted(rooted(w, roots) or rel(os.path.normpath(w)) for w in writes),
         "env": {k: rel(v) for k, v in sorted(env.items()) if k not in _ATTEMPT_ENV},
     }
+    if bound:  # outputs bound to their path (`scheduler.outputs_travel`) are other outputs
+        body["bound"] = True
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:40]
 
 

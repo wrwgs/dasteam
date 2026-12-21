@@ -14,13 +14,19 @@ serialises its preparation.
   the objects the mirror lacks) and leases the ready checkout of the project that holds the
   outputs it relies on (`need_keys`: build keys done in that checkout since it was last switched,
   `keys`), else the one with the fewest files differing from the commit (ties: the most recently
-  used), else adds one; a lease that relies on outputs no checkout holds raises. A checkout is
+  used), else adds one; a lease that relies on outputs no checkout holds raises. A build's key is
+  recorded on each checkout its outputs lie in, the workspace's and its second repositories'
+  (`note_key`); when one of them loses it (switched to other sources, a lease that may change its
+  sources, evicted), the others lose it too, since its outputs are no longer whole. A checkout is
   switched only when no job holds it. Each prepared checkout's commit has a
   `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
   host actually holds even when the server has swept its own refs. The number of checkouts leased
   at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
   A job with second repositories (`source.py`) holds one lease more per repository, of that
-  repository's project, keyed by the job and the repository's name, and released with the job's.
+  repository's project, keyed by the job and the repository's name, and released with the job's;
+  each is had as the workspace's is: of the job's source identity (the joined one, `tree`: jobs
+  of other identities that read the same repository tree do not hold it at once, and one taken
+  for another identity drops its keys), by the outputs the job relies on in that repository.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -241,7 +247,7 @@ class CheckoutPool:
                 # none of these, and a lease that may change its sources (one whose writers return
                 # results, `share` false) holds none, at its lease and at its release.
                 if row.get("tree") != tree or not row["share"]:
-                    row["keys"] = []
+                    _forget(rows, row)
                 row["tree"] = tree
             elif _commit_of(row, job) != commit:
                 raise CheckoutError(f"{what} holds a checkout of {_commit_of(row, job)}, not {commit}")
@@ -303,13 +309,11 @@ class CheckoutPool:
             return {k: row.get(k) for k in ("applied", "runs", "undeclared", "declared")}
 
     def note(self, cid: str, *, applied: list[str] | None = None, run: tuple[str, float, float | None] | None = None,
-             undeclared: list[str] | None = None, key: str | None = None,
-             declared: tuple[str, list[str]] | None = None) -> None:
+             undeclared: list[str] | None = None, declared: tuple[str, list[str]] | None = None) -> None:
         """Record on checkout `cid`'s lease: results now applied to it, a shard's run (its start,
         and its end once it ended; `runner._run_name` names the shard with its job), undeclared writes
-        reported (once per lease, by the shard that found them), a build key whose outputs are now
-        in it (`key`, kept until the checkout is switched to other sources), and a job's declared
-        writes (`declared`: no undeclared write of any job holding it)."""
+        reported (once per lease, by the shard that found them), and a job's declared writes
+        (`declared`: no undeclared write of any job holding it)."""
         with self._locked() as rows:
             row = next((r for r in rows if r["id"] == cid), None)
             if row is None:
@@ -322,8 +326,23 @@ class CheckoutPool:
                 row["undeclared"] = [*(row.get("undeclared") or []), *undeclared]
             if declared is not None:
                 row["declared"] = {**(row.get("declared") or {}), declared[0]: list(declared[1])}
-            if key and row.get("share") and key not in (row.get("keys") or []):
-                row["keys"] = [*(row.get("keys") or []), key]
+
+    def note_key(self, job: str, repositories: list[str], key: str) -> None:
+        """Record build key `key`, whose outputs are now in the checkouts job `job` holds of
+        `repositories` ("" its workspace's, else a second repository's name), on each of them,
+        kept until one of them loses it (module docstring): on all or, when the job does not hold
+        each of them as a shared lease (one whose writers return results holds no keys), on none."""
+        with self._locked() as rows:
+            held = [r for repo in repositories for r in rows if _leased(r, job, repo) and r.get("share")]
+            if not repositories or len(held) != len(repositories):
+                return
+            ids = [str(r["id"]) for r in held]
+            for row in held:
+                if key not in (row.get("keys") or []):
+                    row["keys"] = [*(row.get("keys") or []), key]
+                others = [c for c in ids if c != row["id"]]
+                if others:  # where else its outputs lie: they lose it with this one (`_forget`)
+                    row["key_with"] = {**(row.get("key_with") or {}), key: others}
 
     def keys(self) -> list[str]:
         """The build keys whose outputs a job may use here: those of the ready checkouts and of the
@@ -345,17 +364,20 @@ class CheckoutPool:
                     row["commits"] = {j: c for j, c in (row.get("commits") or {}).items() if j in left}
                     continue
                 if not row.get("ready_for") or row.get("prepared") is None:
+                    _forget(rows, row)
                     rows.remove(row)
                     gone.append(row)
                 else:
                     row.pop("job", None)
                     if not row.get("share"):  # its sources may have changed: of no known tree, no keys
-                        row.update(tree=None, keys=[])
+                        _forget(rows, row)
+                        row["tree"] = None
                     row.update(state="ready", jobs=[], commits={}, share=False, repository=None, ready_for=None,
                                last_used=now)
             ready = sorted((r for r in rows if r.get("state") == "ready"), key=lambda r: float(r.get("last_used") or 0))
             while ready and len(ready) > self.limit:
                 row = ready.pop(0)
+                _forget(rows, row)
                 rows.remove(row)
                 gone.append(row)
         for row in gone:
@@ -392,6 +414,21 @@ class CheckoutPool:
         rows = self.rows()
         return {"url": self.url, "limit": self.limit, "checkouts": len(rows),
                 "ready": sum(1 for r in rows if r.get("state") == "ready")}
+
+
+def _forget(rows: list[dict[str, Any]], row: dict[str, Any]) -> None:
+    """Checkout `row` no longer holds the outputs its keys name: they go from it, and from the
+    other checkouts each was recorded on with it (`key_with`), whose outputs are no longer whole."""
+    gone = {str(k): [str(c) for c in (row.get("key_with") or {}).get(k) or []] for k in row.get("keys") or []}
+    row["keys"] = []
+    row.pop("key_with", None)
+    for key, others in gone.items():
+        for other in rows:
+            if other["id"] in others and key in (other.get("keys") or []):
+                other["keys"] = [k for k in other["keys"] if k != key]
+                other["key_with"] = {k: v for k, v in (other.get("key_with") or {}).items() if k != key}
+                if not other["key_with"]:
+                    other.pop("key_with")
 
 
 def _jobs(row: dict[str, Any]) -> list[str]:
