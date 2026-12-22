@@ -1702,15 +1702,85 @@ def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     return 0
 
 
+def _dispatcher_holder(store: Any, queue_name: str) -> dict[str, Any] | None:
+    """The dispatcher lock's holder as the store reports it; None when not running or unavailable."""
+    name = f"dispatcher-{queue_name}.lock"
+    try:
+        holders = store.lock_holders(names=[name])
+    except Exception:
+        return None
+    val = holders.get(name) if isinstance(holders, dict) else None
+    return val if isinstance(val, dict) else None
+
+
+def _remote_predictor_notice(config: DasteamConfig, store: Any, dispatcher_host: str | None,
+                             here: str) -> str | None:
+    """Why this host is not reading the dispatcher's weights and outcome log; None on the dispatcher's host."""
+    if config.url or not isinstance(store, LocalStore):
+        remote = config.url or "remote"
+        if dispatcher_host:
+            return (f"store is remote ({remote}) and dispatcher runs on {dispatcher_host}; "
+                    f"not reading its weights or outcome log on this host — "
+                    f"run `queue predictor` on {dispatcher_host}")
+        return (f"store is remote ({remote}); "
+                "not reading the dispatcher's weights or outcome log on this host — "
+                "run `queue predictor` on the dispatcher's host")
+    if dispatcher_host and dispatcher_host != here:
+        return (f"dispatcher runs on {dispatcher_host}, not {here}; "
+                f"not reading its weights or outcome log on this host — "
+                f"run `queue predictor` on {dispatcher_host}")
+    return None
+
+
+def _tick_model_line(model: Mapping[str, Any], dispatcher_host: str | None) -> str:
+    """One compact line for `last_tick["model"]` when `queue predictor` runs off the dispatcher host."""
+    who = f" on {dispatcher_host}" if dispatcher_host else ""
+    setting = model.get("setting")
+    if model.get("predictor") == "model":
+        steps = f" ({int(model['steps']):,} steps)" if "steps" in model else ""
+        return f"last tick{who}: model planning{steps}"
+    if setting == "model":
+        why = f" ({model['reason']})" if model.get("reason") else ""
+        return f"last tick{who}: model configured, default planning{why}"
+    if "steps" in model:
+        return f"last tick{who}: default planning (model shadowing, {int(model['steps']):,} steps)"
+    return f"last tick{who}: default planning (model off)"
+
+
 def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`predictor`."""
     now = now_ts()
+    holder = _dispatcher_holder(store, queue_name)
+    dispatcher_host = str(holder["host"]) if holder and holder.get("host") else None
+    notice = _remote_predictor_notice(config, store, dispatcher_host, host_name())
+    if notice is not None:
+        tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+        tick_model = tick.get("model") if isinstance(tick, dict) and isinstance(tick.get("model"), dict) else None
+        if args.json:
+            print(json.dumps({
+                "queue": queue_name,
+                "local": False,
+                "notice": notice,
+                "remote_store": config.url,
+                "dispatcher_host": dispatcher_host,
+                "predictor": f"unavailable ({notice})",
+                "model": tick_model,
+                "accuracy": {},
+                "training": None,
+                "panel": None,
+                "running": [],
+            }, indent=2))
+        else:
+            print(f"queue {queue_name}: {notice}")
+            if tick_model is not None:
+                print(f"  {_tick_model_line(tick_model, dispatcher_host)}")
+        return 0
     switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
                              Calibrator(source=outcome_log_path(config.logs_dir, queue_name)))
     try:
         status = switch.status(now)
         info = switch.info(now)
-        pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
+        pred, _ = switch.plan_predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
         rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
                               config.machine.name)
     finally:
@@ -1723,8 +1793,9 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
                if "steps" in info else info.get("reason", ""))
     if args.json:
-        print(json.dumps({"queue": queue_name, "predictor": status, "model": info, "accuracy": accuracy,
-                          "training": training, "panel": status_panel, "running": rows}, indent=2))
+        print(json.dumps({"queue": queue_name, "local": True, "predictor": status, "model": info,
+                          "accuracy": accuracy, "training": training, "panel": status_panel,
+                          "running": rows}, indent=2))
     else:
         print(f"queue {queue_name}: predictor {status}")
         if any(accuracy.values()) or "steps" in info or training:

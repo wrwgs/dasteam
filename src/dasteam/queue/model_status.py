@@ -182,6 +182,8 @@ def panel(info: Mapping[str, Any] | None, summary: Mapping[str, Any] | None, hou
     summary = summary or {}
     st = state(info)
     badge, sentence = STATES[st]
+    if st == "not-ready" and "steps" in info and info.get("reason"):
+        sentence = f"The model is set to decide, but the default estimator decides ({info['reason']})."
     born = (status or {}).get("born")
     since = live_since if live_since is not None else born
     windows: dict[str, Any] = {}
@@ -215,6 +217,8 @@ def panel(info: Mapping[str, Any] | None, summary: Mapping[str, Any] | None, hou
     if "steps" in info:
         details += [["weights steps", f"{int(info['steps']):,}"],
                     ["weights written", fmt_ago(now - float(info["written_at"]))]]
+        if info.get("reason"):
+            details.append(["not planning", str(info["reason"])])
     elif info.get("reason"):
         details.append(["weights", str(info["reason"])])
     if born is not None:

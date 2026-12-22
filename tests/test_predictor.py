@@ -6,11 +6,16 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from dasteam.config import QueueConfig, exclusion_text, load_config
 from dasteam.queue import cli as queue_cli
+from dasteam.queue.calibration import CAL_MIN_RUNS
+from dasteam.queue.eventlog import QueueOutcomeLog
+from dasteam.queue.model_weights import Dims, write_weights
 from dasteam.queue.predictor import DefaultPredictor, PredictorSwitch, ShardQuery, ShardNeed, weights_path
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, plan
+from dasteam.store.db import LocalStore
 from cluster import COMMIT, COORDINATOR, worker_view
 
 NOW = 1_000_000.0
@@ -190,6 +195,83 @@ class TestPredictorCommand(unittest.TestCase):
         self.assertEqual(asked[0][1][0].elapsed_s, 30.0)
         self.assertEqual([(r["job"], r["shard"], r["machine"]) for r in rows],
                          [("a", "s0", "mac1"), ("b", "s0", "mac1"), ("a", "s1", "moderato")])
+
+    def _write_outcomes(self, home: Path, queue: str, count: int) -> None:
+        log = QueueOutcomeLog(home / "logs", queue)
+        p = [1.0] * 8
+        for i in range(count):
+            log.line(NOW - 300.0 + i, job="j", shard=f"s{i}", attempt=1, machine="m", state="done", steps=100,
+                     actual=[0.5, 1.0, 1.0, 10.0], model=p, raw=p, default=p)
+
+    def test_queue_predictor_reports_uncalibrated_and_planning_states(self) -> None:
+        dims = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\npredictor = "model"\n')
+            write_weights(weights_path(home, "qm"), dims, [0.0] * dims.param_count, written_at=NOW - 5.0, steps=100)
+            self._write_outcomes(home, "qm", 12)
+
+            def run(*extra: str) -> str:
+                out = io.StringIO()
+                with mock.patch("dasteam.queue.cli.now_ts", return_value=NOW), redirect_stdout(out):
+                    self.assertEqual(queue_cli.run_cli(["--home", td, "--queue", "qm", "predictor", *extra]), 0)
+                return out.getvalue()
+
+            uncal_text = run()
+            self.assertIn(f"default applies (uncalibrated: 12 of {CAL_MIN_RUNS} runs)", uncal_text.splitlines()[0])
+            self.assertIn("Model: NOT READY.", uncal_text)
+            self.assertIn(f"uncalibrated: 12 of {CAL_MIN_RUNS} runs", uncal_text)
+            uncal_json = json.loads(run("--json"))
+            self.assertTrue(uncal_json["local"])
+            self.assertEqual(uncal_json["model"]["predictor"], "default")
+            self.assertEqual(uncal_json["model"]["reason"], f"uncalibrated: 12 of {CAL_MIN_RUNS} runs")
+            self.assertEqual(uncal_json["panel"]["state"], "not-ready")
+
+            # Once calibrated (CAL_MIN_RUNS scored runs in the window), the model plans.
+            self._write_outcomes(home, "qm", CAL_MIN_RUNS - 12)
+            cal_text = run()
+            self.assertTrue(cal_text.splitlines()[0].endswith("; planning"), cal_text.splitlines()[0])
+            self.assertNotIn("uncalibrated", cal_text)
+            self.assertIn("Model: ACTIVE. The model decides memory and time estimates.", cal_text)
+            cal_json = json.loads(run("--json"))
+            self.assertEqual(cal_json["model"]["predictor"], "model")
+            self.assertNotIn("reason", cal_json["model"])
+            self.assertEqual(cal_json["panel"]["state"], "active")
+
+    def test_queue_predictor_warns_when_dispatcher_runs_on_another_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            try:
+                store.set_queue_meta("qm", "last_tick", {
+                    "t": NOW,
+                    "model": {"setting": "model", "per_machine": False, "predictor": "default",
+                              "steps": 100, "written_at": NOW - 5.0,
+                              "reason": f"uncalibrated: 12 of {CAL_MIN_RUNS} runs"},
+                })
+            finally:
+                store.close()
+
+            def run(*extra: str) -> str:
+                out = io.StringIO()
+                with (mock.patch("dasteam.queue.cli.host_name", return_value="mac1"),
+                      mock.patch.object(LocalStore, "lock_holders",
+                                        return_value={"dispatcher-qm.lock": {"host": "dev2", "pid": 42}}),
+                      redirect_stdout(out)):
+                    self.assertEqual(queue_cli.run_cli(["--home", td, "--queue", "qm", "predictor", *extra]), 0)
+                return out.getvalue()
+
+            text = run()
+            self.assertNotIn("predictor default", text)
+            self.assertIn("dev2", text)
+            self.assertIn("not reading", text)
+            self.assertIn(f"last tick on dev2: model configured, default planning (uncalibrated: 12 of {CAL_MIN_RUNS} runs)", text)
+            got = json.loads(run("--json"))
+            self.assertFalse(got["local"])
+            self.assertEqual(got["dispatcher_host"], "dev2")
+            self.assertIn("dev2", got["notice"])
+            self.assertEqual(got["model"]["reason"], f"uncalibrated: 12 of {CAL_MIN_RUNS} runs")
 
 
 if __name__ == "__main__":

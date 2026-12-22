@@ -163,3 +163,30 @@ class TestQueueRemote(TempDirCase):
         result = self.store.get_job(jid)["shards"][0]["result"]
         self.assertEqual(result["apply"], {"state": "error", "error": "apply control", "by": "queue apply"})
         self.assertIn("applied 1 files", self.q("apply", jid))
+
+    def test_predictor_reports_remote_store_and_dispatcher_host(self) -> None:
+        text = self.q("predictor")
+        self.assertNotIn("predictor default", text)
+        self.assertIn(self.url, text)
+        self.assertIn("not reading the dispatcher's weights or outcome log on this host", text)
+        got = json.loads(self.q("predictor", "--json"))
+        self.assertEqual(got["queue"], "default")
+        self.assertFalse(got["local"])
+        self.assertEqual(got["remote_store"], self.url)
+        self.assertIsNone(got["dispatcher_host"])
+        self.assertIn(self.url, got["notice"])
+
+        self.store.set_queue_meta("default", "last_tick", {
+            "t": 1_000_000.0,
+            "model": {"setting": "model", "per_machine": False, "predictor": "model",
+                      "steps": 5433, "written_at": 999_990.0},
+        })
+        with mock.patch("dasteam.platform.singleton.holder", return_value={"host": "dev2", "pid": 99}):
+            text2 = self.q("predictor")
+            got2 = json.loads(self.q("predictor", "--json"))
+        self.assertNotIn("predictor default", text2)
+        self.assertIn("dev2", text2)
+        self.assertIn(self.url, text2)
+        self.assertIn("last tick on dev2: model planning (5,433 steps)", text2)
+        self.assertEqual(got2["dispatcher_host"], "dev2")
+        self.assertEqual(got2["model"]["predictor"], "model")

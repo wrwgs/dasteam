@@ -109,6 +109,11 @@ class Calibrator:
         self._margins = tuple(sorted(r[1][i] for r in runs)[k - 1] for i in range(len(CAL_OUTPUTS)))
         return self._margins
 
+    def count(self, now: float) -> int:
+        """The number of scored runs in `(now - window_s, now]`."""
+        self.margins(now)
+        return self._key[2] if self._key is not None else 0
+
     def apply(self, raw: Sequence[float], now: float) -> tuple[float, ...]:
         """`raw` calibrated with the margins at `now`."""
         return calibrated(raw, self.margins(now))
