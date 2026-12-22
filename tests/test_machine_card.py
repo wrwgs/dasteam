@@ -406,6 +406,10 @@ assert.equal(lineYs(charts(rows[1])[1]).at(-1), "1.0", "no total: the series max
 assert.equal(lineYs(charts(rows[0])[1])[0], yAt(40, 64), "with a total, 0 to that total");
 const noBudget = machineCharts({ ...snap.queue.workers[1], cpu_budget: undefined });
 assert.equal(lineYs(noBudget[0]).at(-1), "1.0", "no budget: the series maximum is the top");
+// Measured cores may exceed the budget: the line stays on the top edge instead of leaving the chart.
+const over = machineCharts({ ...snap.queue.workers[1], cpu_budget: 1 });
+assert.equal(lineYs(over[0]).at(-1), "1.0", "1.5 cores over a budget of 1: drawn at the top edge");
+assert.equal(lineYs(over[0]).every(y => Number(y) >= 1 && Number(y) <= 15), true, "no point outside the chart");
 assert.equal(charts(off).length, 0, "an offline row has no charts");
 assert.deepEqual(cells(off).slice(2).map(text), ["", "", "", "", "fedcba9", ""], "an offline row keeps its dot, name and code; live cells are empty, not 0");
 snap.queue.workers.pop();
