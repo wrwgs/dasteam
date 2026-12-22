@@ -81,7 +81,8 @@ def environ(pid: int) -> dict[str, str] | None:
         return None
     try:
         return dict(psutil.Process(pid).environ())
-    except (psutil.Error, OSError):
+    # psutil on macOS can raise SystemError over a denied sysctl.
+    except (psutil.Error, OSError, SystemError):
         return None
 
 

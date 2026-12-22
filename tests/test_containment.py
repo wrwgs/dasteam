@@ -15,6 +15,7 @@ from dasteam.platform.containment import (
     PosixPgidBackend,
     backend_for_unit,
 )
+from dasteam.platform.process import environ
 from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
@@ -28,6 +29,21 @@ class TestContainment(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_an_environment_psutil_cannot_read_is_skipped(self) -> None:
+        # On macOS a denied sysctl reaches the caller of psutil as a SystemError.
+        denied = mock.Mock(pid=1)
+        denied.environ.side_effect = SystemError("returned a result with an exception set")
+        ours = mock.Mock(pid=2)
+        ours.environ.return_value = {"QUEUE_TOKEN": "tok"}
+        fake = mock.Mock(Error=type("Error", (Exception,), {}))
+        fake.process_iter.return_value = [denied, ours]
+        with mock.patch("dasteam.platform.containment.psutil", fake):
+            self.assertEqual(PosixPgidBackend()._unit_pids(None, None, "tok"), [2])
+        fake.Process.return_value = denied
+        with mock.patch("dasteam.platform.process.psutil", fake), \
+                mock.patch("dasteam.platform.process.sys.platform", "darwin"):
+            self.assertIsNone(environ(1))
 
     def test_detect_falls_back_unless_set_up(self) -> None:
         with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}), \
