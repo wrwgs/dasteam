@@ -104,6 +104,10 @@ class TestPanel(unittest.TestCase):
         st = lambda info: panel(info, {}, [], None, None, NOW, TZ)  # noqa: E731
         self.assertEqual(st({**SHADOWING, "setting": "model", "predictor": "model"})["badge"], "ACTIVE")
         self.assertEqual(st({**SHADOWING, "setting": "model", "reason": "weights absent"})["state"], "not-ready")
+        uncal = st({**SHADOWING, "setting": "model", "predictor": "default", "reason": "uncalibrated: 12 of 50 runs"})
+        self.assertEqual((uncal["state"], uncal["badge"]), ("not-ready", "NOT READY"))
+        self.assertIn("uncalibrated: 12 of 50 runs", uncal["sentence"])
+        self.assertIn(["not planning", "uncalibrated: 12 of 50 runs"], uncal["details"])
         self.assertEqual(st({k: v for k, v in SHADOWING.items() if k not in ("steps", "written_at")})["state"], "off")
         empty = st(SHADOWING)
         self.assertEqual((empty["chip"], empty["windows"], empty["training"], empty["since_text"]), (None, {}, None, None))

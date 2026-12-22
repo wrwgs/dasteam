@@ -206,6 +206,12 @@ class PredictorSwitch:
         self._note(None)
         return ModelPredictor(weights, history, self.calibrator, now)
 
+    def _cal_reason(self, now: float) -> str | None:
+        """Why the calibrator does not yet give margins at `now`; None once calibrated."""
+        if self.calibrator.margins(now) is not None:
+            return None
+        return f"uncalibrated: {self.calibrator.count(now)} of {self.calibrator.min_runs} runs"
+
     def plan_predictor(self, history: History, now: float) -> tuple[Predictor, str]:
         """The predictor a tick plans on and its source as the tick event records it (`est.src`):
         the model with valid weights and a calibrated high estimate (`model`); else the default,
@@ -215,8 +221,8 @@ class PredictorSwitch:
         pred = self.predictor(history, now)
         if not isinstance(pred, ModelPredictor):
             return pred, ("default" if self.cfg.predictor != "model" else f"default ({self._reason})")
-        if self.calibrator.margins(now) is None:
-            why = f"uncalibrated: {len(self.calibrator)} of {self.calibrator.min_runs} runs"
+        why = self._cal_reason(now)
+        if why is not None:
             if why != self._plan_reason:
                 self.log(f"queue {self.cfg.name}: predictor model: the scheduler plans on the default ({why})")
             self._plan_reason = why
@@ -243,27 +249,37 @@ class PredictorSwitch:
 
     def info(self, now: float) -> dict[str, Any]:
         """The predictor in force and its weights, as plain data (the dispatcher's last tick):
-        `predictor` (`default`, or `model` when valid weights apply), `setting`, `per_machine`,
-        and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`."""
+        `predictor` (`default`, or `model` when valid weights are calibrated and planning), `setting`,
+        `per_machine`, and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`
+        (also set when valid weights are not yet calibrated under `setting = model`)."""
         weights, reason = self._current(now)
+        cal_reason = self._cal_reason(now) if self.cfg.predictor == "model" and weights is not None else None
+        planning = self.cfg.predictor == "model" and weights is not None and cal_reason is None
         out: dict[str, Any] = {"setting": self.cfg.predictor, "per_machine": self.cfg.predictor_per_machine,
-                               "predictor": "model" if self.cfg.predictor == "model" and weights is not None else "default"}
+                               "predictor": "model" if planning else "default"}
         if weights is None:
             out["reason"] = reason
         else:
             out.update(steps=weights.steps, written_at=weights.written_at, weights_per_machine=weights.dims.per_machine)
+            if cal_reason is not None:
+                out["reason"] = cal_reason
         return out
 
     def status(self, now: float) -> str:
-        """One line: the predictor in force and, for `model`, its weights or why the default applies."""
+        """One line: the predictor in force and, for `model`, whether it plans now, its weights,
+        or why the default applies."""
         if self.cfg.predictor != "model":
             return "default"
         weights, reason = self._current(now)
         if weights is None:
             return f"model: default applies ({reason})"
         d = weights.dims
-        return (f"model: weights v{FORMAT_VERSION} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+        desc = (f"model: weights v{FORMAT_VERSION} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
                 f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
+        cal_reason = self._cal_reason(now)
+        if cal_reason is not None:
+            return f"{desc}; default applies ({cal_reason})"
+        return f"{desc}; planning"
 
     def close(self) -> None:
         self._stamp = None

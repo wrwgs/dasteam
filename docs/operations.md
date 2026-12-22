@@ -128,8 +128,13 @@ weights invalid, so the plan uses the default until new ones are trained and cal
 says so in each tick). With the steps above: back up the weights and the trainer's status files
 (`queue-<name>-weights.bin`, `queue-<name>-train-status.json`) beside the store and the config,
 since a rollback to the old code needs the old format; stop the trainer (`dasteam down trainer`)
-before moving the checkout; after the move run `queue train-init` once, which trains on the whole
-log, then start the dispatcher and the trainer. Files the new code no longer reads (a collection
+before moving the checkout; after the move, start the dispatcher and workers and resume the queue
+without waiting for retraining, and run `queue train-init` once concurrently. `queue train-init`
+reads the logs read-only, builds records in memory, holds only the trainer lock, and replaces the
+weights file atomically at its end; the dispatcher plans on the default (or existing valid
+weights) immediately and switches on the next tick after the new weights appear (`PredictorSwitch`
+compares inode, mtime and size). Only the trainer (`dasteam up trainer` / `train-serve`) must wait
+until `queue train-init` ends, because both take the trainer lock. Files the new code no longer reads (a collection
 permit in the state directory, `workload-v2-roll/` under the state and the logs, an old
 `queue-<name>-shadow.jsonl`) are inert; remove or archive them. The runs in flight at the restart
 get no line in the outcome log: their `start` events carry the old `shadow` field, which the new
