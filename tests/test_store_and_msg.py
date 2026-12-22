@@ -51,11 +51,11 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store = LocalStore(self.cfg)  # at the floor: opened as it is
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
-    def test_migrate_50_to_51_adds_approval_msg_id_without_touching_existing_rows(self) -> None:
+    def test_migrate_50_to_51_adds_approval_msg_id_and_lapses_ended_pending_rows(self) -> None:
         self.store.close()
         conn = sqlite3.connect(self.cfg.db_path)
         try:
-            # Simulate a schema v50 database (jobs table without approval_msg_id) holding an ended pending row.
+            # Simulate a schema v50 database (jobs table without approval_msg_id) with ended and active pending rows.
             conn.execute("PRAGMA foreign_keys = OFF")
             conn.execute("DROP TABLE jobs")
             conn.execute(
@@ -71,10 +71,20 @@ class TestStoreAndMsg(unittest.TestCase):
                 )
                 """
             )
-            conn.execute(
-                "INSERT INTO jobs(id, queue_name, who, team, prio, label, state, manifest, approval, created_at) "
-                "VALUES ('j-old', 'default', 'Hector', 't', 'high', 'old', 'done', '{\"shards\": []}', 'pending', 1.0)"
-            )
+            for jid, state, approval in (
+                ("j-old", "done", "pending"),
+                ("j-fail", "failed", "pending"),
+                ("j-cancel", "cancelled", "pending"),
+                ("j-queued", "queued", "pending"),
+                ("j-running", "running", "pending"),
+                ("j-approved", "done", "approved"),
+            ):
+                conn.execute(
+                    "INSERT INTO jobs(id, queue_name, who, team, prio, label, state, manifest, approval, created_at) "
+                    "VALUES (?, 'default', 'Hector', 't', 'high', ?, ?, '{\"shards\": []}', ?, 1.0)",
+                    (jid, jid, state, approval),
+                )
+            msg_count_before = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
             conn.execute("PRAGMA user_version = 50")
             conn.commit()
         finally:
@@ -82,11 +92,20 @@ class TestStoreAndMsg(unittest.TestCase):
 
         self.store = LocalStore(self.cfg)
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        job = self.store.get_job("j-old")
-        self.assertIsNotNone(job)
-        self.assertEqual(job["approval"], "pending")
-        rows = self.store.query_sql("SELECT approval_msg_id FROM jobs WHERE id = 'j-old'")
-        self.assertIsNone(rows[0]["approval_msg_id"])
+        for jid in ("j-old", "j-fail", "j-cancel"):
+            job = self.store.get_job(jid)
+            self.assertIsNotNone(job)
+            self.assertEqual(job["approval"], "lapsed")
+            rows = self.store.query_sql(f"SELECT approval_msg_id FROM jobs WHERE id = '{jid}'")
+            self.assertIsNone(rows[0]["approval_msg_id"])
+        for jid in ("j-queued", "j-running"):
+            job = self.store.get_job(jid)
+            self.assertIsNotNone(job)
+            self.assertEqual(job["approval"], "pending")
+            rows = self.store.query_sql(f"SELECT approval_msg_id FROM jobs WHERE id = '{jid}'")
+            self.assertIsNone(rows[0]["approval_msg_id"])
+        self.assertEqual(self.store.get_job("j-approved")["approval"], "approved")
+        self.assertEqual(self.store.query_sql("SELECT COUNT(*) AS n FROM messages")[0]["n"], msg_count_before)
 
     def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
         # A command given --home must use that store even where DASTEAM_URL points at a

@@ -682,6 +682,10 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
                 if "approval_msg_id" not in jcols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN approval_msg_id INTEGER REFERENCES messages(id)")
+                conn.execute(
+                    "UPDATE jobs SET approval = 'lapsed' "
+                    "WHERE approval = 'pending' AND state IN ('done','failed','cancelled')"
+                )
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

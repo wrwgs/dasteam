@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
@@ -481,11 +482,22 @@ class TestLapsedApproval(_CliCase):
 
     def test_historical_ended_pending_job_displays_and_refuses_as_lapsed(self) -> None:
         jid = self.submit("Hector", "--prio", "high", "--reason", "pre-fix job")[1].split()[0]
-        with self.store._tx(write=True) as conn:
+        req = self.mail("approval")[-1]
+        self.store.close()
+        conn = sqlite3.connect(self.cfg.db_path)
+        try:
             conn.execute(
                 "UPDATE jobs SET state = 'done', approval = 'pending', approval_msg_id = NULL WHERE id = ?",
                 (jid,),
             )
+            conn.execute("PRAGMA user_version = 50")
+            conn.commit()
+        finally:
+            conn.close()
+        self.store = LocalStore(self.cfg)
+
+        self.assertEqual(self.store.get_job(jid)["approval"], "lapsed")
+        self.assertEqual(len(self.store.get_thread(req["id"])), 1)
         show = self.q("show", jid)[1]
         self.assertNotIn("high?", show)
         self.assertNotIn("awaiting an architect's approval", show)
@@ -495,8 +507,6 @@ class TestLapsedApproval(_CliCase):
         rc, _, err = self.q("approve", jid, "--who", "Priam")
         self.assertEqual(rc, 64)
         self.assertIn(f"job {jid} is not awaiting approval (lapsed: job done)", err)
-        # Display-only for historical rows: the stored row is not rewritten on read.
-        self.assertEqual(self.store.get_job(jid)["approval"], "pending")
 
     def test_fast_job_ending_before_set_approval_message_still_posts_once(self) -> None:
         manifest = {

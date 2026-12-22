@@ -138,7 +138,7 @@ class QueueMixin:
             row = conn.execute("SELECT approval, state, busy_admission FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
-            if row["approval"] == "lapsed" or (row["approval"] == "pending" and row["state"] not in ("queued", "running")):
+            if row["approval"] == "lapsed":
                 raise UsageError(f"job {job_id} is not awaiting approval (lapsed: job {row['state']})")
             if row["approval"] != "pending" or row["state"] not in ("queued", "running"):
                 raise UsageError(f"job {job_id} is not awaiting approval")
