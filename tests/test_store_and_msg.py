@@ -51,6 +51,43 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store = LocalStore(self.cfg)  # at the floor: opened as it is
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
+    def test_migrate_50_to_51_adds_approval_msg_id_without_touching_existing_rows(self) -> None:
+        self.store.close()
+        conn = sqlite3.connect(self.cfg.db_path)
+        try:
+            # Simulate a schema v50 database (jobs table without approval_msg_id) holding an ended pending row.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TABLE jobs")
+            conn.execute(
+                """
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, queue_name TEXT NOT NULL, who TEXT NOT NULL,
+                    team TEXT NOT NULL DEFAULT 'default', prio TEXT NOT NULL, label TEXT NOT NULL,
+                    state TEXT NOT NULL, manifest TEXT NOT NULL, notify_to TEXT, notify_topic TEXT,
+                    notify_on TEXT NOT NULL DEFAULT 'terminal', cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    cancel_shards_json TEXT NOT NULL DEFAULT '[]', approval TEXT, approved_by TEXT,
+                    busy_admission TEXT, created_at REAL NOT NULL, started_at REAL, ended_at REAL,
+                    archived INTEGER NOT NULL DEFAULT 0, submitted TEXT, tree_unusable TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO jobs(id, queue_name, who, team, prio, label, state, manifest, approval, created_at) "
+                "VALUES ('j-old', 'default', 'Hector', 't', 'high', 'old', 'done', '{\"shards\": []}', 'pending', 1.0)"
+            )
+            conn.execute("PRAGMA user_version = 50")
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.store = LocalStore(self.cfg)
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        job = self.store.get_job("j-old")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["approval"], "pending")
+        rows = self.store.query_sql("SELECT approval_msg_id FROM jobs WHERE id = 'j-old'")
+        self.assertIsNone(rows[0]["approval_msg_id"])
+
     def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
         # A command given --home must use that store even where DASTEAM_URL points at a
         # daemon (a remote worker's environment); only an explicit url, or the home's own

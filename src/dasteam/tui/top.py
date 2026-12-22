@@ -166,7 +166,7 @@ class Style:
         if job.get("exclusive"):
             if not self.glyphs:
                 return "x"
-            if job.get("approval") in ("pending", "denied"):
+            if job.get("approval") in ("pending", "denied", "lapsed"):
                 return self.paint("◇", "red", "dim")
             return self.paint("◆", "red")
         prio = str(job["eff_prio"])

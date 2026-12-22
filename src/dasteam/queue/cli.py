@@ -239,14 +239,20 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
         deny_note = " (while the queue is busy, this refuses the job)"
     lines.append(f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\"{deny_note}")
     route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
-    store.send_message(
+    msg = store.send_message(
         topic=team,
         sender=f"queue.{queue_name}",
         to=route["to"],
         kind="approval",
         subject=f"[queue] {asker} asks for {_asked_words(job)}: job {job['id']}",
         body="\n".join(lines),
+        job_id=job["id"],
     )
+    if msg and msg.get("id") is not None:
+        try:
+            store.set_approval_message(job_id=job["id"], message_id=int(msg["id"]))
+        except UnknownMethod:
+            pass
 
 
 # A high job admitted while the queue is busy (`busy_admission = admitted`) waits for the decision.
@@ -595,21 +601,32 @@ def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
     return out
 
 
-# How the priority column marks a job's approval: awaiting an architect, or denied.
-_APPROVAL_MARKS = {"pending": "?", "denied": "✗"}
+# How the priority column marks a job's approval: awaiting an architect, denied, or lapsed.
+_APPROVAL_MARKS = {"pending": "?", "denied": "✗", "lapsed": "-"}
+_TERMINAL_STATES = ("done", "failed", "cancelled")
+
+
+def _approval_state(job: dict[str, Any]) -> str:
+    """The job's approval state as displayed: a historical ended job still recorded as `pending`
+    reads as `lapsed`."""
+    approval = str(job.get("approval") or "")
+    if approval == "pending" and job.get("state") in _TERMINAL_STATES:
+        return "lapsed"
+    return approval
 
 
 def _class_shown(job: dict[str, Any]) -> str:
     """The job's class as scheduled; `high?` while its high priority awaits approval."""
     eff = effective_prio(job)
-    return "high?" if job.get("prio") == "high" and job.get("approval") == "pending" else eff
+    return "high?" if job.get("prio") == "high" and _approval_state(job) == "pending" else eff
 
 
 def _prio_shown(job: dict[str, Any]) -> str:
     """The priority column: `excl` for a job with exclusive shards, which hold their host
-    above every class (`excl?` while awaiting approval, `excl✗` once denied); else its class."""
+    above every class (`excl?` while awaiting approval, `excl✗` once denied, `excl-` once lapsed);
+    else its class."""
     if _exclusive_shards(job["manifest"]):
-        return "excl" + _APPROVAL_MARKS.get(str(job.get("approval")), "")
+        return "excl" + _APPROVAL_MARKS.get(_approval_state(job), "")
     return _class_shown(job)
 
 
@@ -620,7 +637,8 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
         "pending": "awaiting an architect's approval",
         "approved": f"approved by {job.get('approved_by')}",
         "denied": f"denied by {job.get('approved_by')}",
-    }.get(str(job.get("approval")), "")
+        "lapsed": f"approval lapsed: job {job.get('state')}",
+    }.get(_approval_state(job), "")
     # An exclusive job's priority column says `excl`: its class is spelled out here.
     lines = [f"  class: {_class_shown(job)}"] if _exclusive_shards(job["manifest"]) else []
     for key in ("high", "exclusive"):

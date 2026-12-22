@@ -2170,7 +2170,7 @@ function renderJobs(s) {
     // The class it runs in; a high job awaiting an architect's approval runs as medium.
     const eff = j.eff_prio || j.prio, prio = PRIO[eff] || [eff, eff];
     const prioWords = j.prio === "high" && eff !== "high"
-      ? `${prio[1]} (high ${j.approval === "denied" ? "denied" : "awaiting an architect's approval"})` : prio[1];
+      ? `${prio[1]} (high ${j.approval === "denied" ? "denied" : j.approval === "lapsed" ? "lapsed" : "awaiting an architect's approval"})` : prio[1];
     const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
     const jcard = ["job:" + j.id, () => jobCard(j)];
     rows.push(el("tr", { class: "row click job", "data-job": j.id, onclick: toggle },
@@ -2212,10 +2212,12 @@ function renderJobs(s) {
 function exclBadge(j) {
   const words = j.approval === "denied"
     ? `exclusive, denied by ${j.approved_by || "an architect"} (submitted ${j.prio})`
+    : j.approval === "lapsed"
+    ? `exclusive, approval lapsed (submitted ${j.prio})`
     : j.approval === "pending"
     ? `exclusive, waiting for an architect's approval: will hold its host alone; other workers continue (submitted ${j.prio})`
     : `exclusive: holds its host, above every priority; other workers continue (${j.approved_by ? "approved by " + j.approved_by : "approved"}; submitted ${j.prio})`;
-  const open = j.approval === "pending" || j.approval === "denied";
+  const open = j.approval === "pending" || j.approval === "denied" || j.approval === "lapsed";
   return el("span", { class: "prio excl" + (open ? " pending" : ""), text: "◆",
                       card: ["excl:" + j.id, () => el("div", { text: words })] });
 }

@@ -21,7 +21,7 @@ from .alerts import AlertsMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 50
+SCHEMA_VERSION = 51
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_shards_json TEXT NOT NULL DEFAULT '[]',
     approval    TEXT,
     approved_by TEXT,
+    approval_msg_id INTEGER REFERENCES messages(id),
     busy_admission TEXT,
     created_at  REAL NOT NULL,
     started_at  REAL,
@@ -676,7 +677,12 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
             return
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            cur = conn.execute("PRAGMA user_version").fetchone()[0]
+            if cur < 51:
+                jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                if "approval_msg_id" not in jcols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN approval_msg_id INTEGER REFERENCES messages(id)")
+            if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
