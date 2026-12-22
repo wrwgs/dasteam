@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Launcher of `dasteam.workspace.docker`; see `create-docker-workspace --help`."""
+import sys
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    sys.exit("create-docker-workspace: needs Python 3.11 or later")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from dasteam.workspace.docker import main
+
+if __name__ == "__main__":
+    sys.exit(main())

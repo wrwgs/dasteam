@@ -250,32 +250,31 @@ def _upsert_subagent_hooks(cfg: dict[str, Any], cli: str, bin_cmd: str) -> list[
     ]
 
 
-def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
-    actions = _link_skills(home / ".claude" / "skills", src_skills, dry_run=dry_run)
-    settings_p = home / ".claude" / "settings.json"
-    cfg = _load_json(settings_p)
+def _install_hooks_json(
+    cli: str, hooks_p: Path, skills_dir: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False
+) -> list[str]:
+    """Link the skills into `skills_dir` and put the hooks of `cli` (Claude Code or Codex, which share
+    one format) into `hooks_p`."""
+    actions = _link_skills(skills_dir, src_skills, dry_run=dry_run)
+    cfg = _load_json(hooks_p)
     stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
-    status = _upsert_stop_hook(stop_list, cli="claude", hook_cmd=f"{bin_cmd} hook stop claude")
-    statuses = [status, *_upsert_subagent_hooks(cfg, "claude", bin_cmd)]
+    status = _upsert_stop_hook(stop_list, cli=cli, hook_cmd=f"{bin_cmd} hook stop {cli}")
+    statuses = [status, *_upsert_subagent_hooks(cfg, cli, bin_cmd)]
     if any(st != "unchanged" for st in statuses) and not dry_run:
-        _write_json_preserving_symlink(settings_p, cfg)
-    actions.append(f"claude Stop hook {status} in {settings_p}")
-    actions.append(f"claude SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {settings_p}")
+        _write_json_preserving_symlink(hooks_p, cfg)
+    actions.append(f"{cli} Stop hook {status} in {hooks_p}")
+    actions.append(f"{cli} SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {hooks_p}")
     return actions
+
+
+def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+    return _install_hooks_json("claude", home / ".claude" / "settings.json", home / ".claude" / "skills",
+                               bin_cmd, src_skills, dry_run=dry_run)
 
 
 def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
-    actions = _link_skills(home / ".codex" / "skills", src_skills, dry_run=dry_run)
-    hooks_p = home / ".codex" / "hooks.json"
-    cfg = _load_json(hooks_p)
-    stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
-    status = _upsert_stop_hook(stop_list, cli="codex", hook_cmd=f"{bin_cmd} hook stop codex")
-    statuses = [status, *_upsert_subagent_hooks(cfg, "codex", bin_cmd)]
-    if any(st != "unchanged" for st in statuses) and not dry_run:
-        _write_json_preserving_symlink(hooks_p, cfg)
-    actions.append(f"codex Stop hook {status} in {hooks_p}")
-    actions.append(f"codex SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {hooks_p}")
-    return actions
+    return _install_hooks_json("codex", home / ".codex" / "hooks.json", home / ".codex" / "skills",
+                               bin_cmd, src_skills, dry_run=dry_run)
 
 
 def _install_grok(grok_home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
@@ -320,8 +319,12 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
     # agy runs the hooks of its global customization root (`~/.gemini/config/`). It still lists
     # those of the older `~/.gemini/antigravity-cli/hooks.json` but never runs them, so the
     # entry is moved from there.
-    hooks_p = home / ".gemini" / "config" / "hooks.json"
     actions += _drop_agy_hook(home / ".gemini" / "antigravity-cli" / "hooks.json", dry_run=dry_run)
+    return actions + _upsert_agy_hook(home / ".gemini" / "config" / "hooks.json", bin_cmd, dry_run=dry_run)
+
+
+def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> list[str]:
+    """Insert or update dasteam's agy Stop hook in `hooks_p`."""
     cfg = _load_json(hooks_p)
     hook_cmd = f"{bin_cmd} hook stop agy"
     group = cfg.setdefault("mailbox-stop", {})
@@ -343,8 +346,21 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
         stop_list.append({"type": "command", "command": hook_cmd, "timeout": 10})
     if status != "unchanged" and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
-    actions.append(f"agy Stop hook {status} in {hooks_p}")
-    return actions
+    return [f"agy Stop hook {status} in {hooks_p}"]
+
+
+def install_project(project: Path, checkout: Path) -> list[str]:
+    """Wire the CLIs that read a project's own configuration (Claude Code, Codex, agy) to the
+    dasteam `checkout` inside `project`, leaving the user's home configuration alone. A session
+    started in `project` gets the hooks and skills. Codex and agy share `.agents/skills`."""
+    bin_cmd, skills = shlex.quote(str(checkout / "bin" / "dasteam")), checkout / "skills"
+    shared = project / ".agents" / "skills"
+    return [
+        *_install_hooks_json("claude", project / ".claude" / "settings.json", project / ".claude" / "skills",
+                             bin_cmd, skills),
+        *_install_hooks_json("codex", project / ".codex" / "hooks.json", shared, bin_cmd, skills),
+        *_upsert_agy_hook(project / ".agents" / "hooks.json", bin_cmd),
+    ]
 
 
 def _resolve_dasteam_bin(prefix: Path | None) -> str:

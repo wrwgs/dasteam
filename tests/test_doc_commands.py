@@ -1,5 +1,5 @@
 """The command lines the operating pages show parse: every `dasteam`, `queue` and `msg` line in a
-code block of docs/workers.md and docs/operations.md is accepted by its command's parser (its
+code block of the pages in `PAGES` is accepted by its command's parser (its
 subcommand and flags exist; values are not run)."""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from dasteam.msg.cli import build_parser as msg_parser
 from dasteam.queue.cli import build_parser as queue_parser
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGES = ("docs/workers.md", "docs/operations.md")
+PAGES = ("docs/workers.md", "docs/operations.md", "docs/workspace.md", "docs/docker-workspace.md")
 PARSERS = {"dasteam": dasteam_parser, "queue": queue_parser, "msg": msg_parser}
 
 

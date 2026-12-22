@@ -13,7 +13,33 @@ A team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordi
 
 ## Install
 
-Requires Python 3.11+ (no other dependencies; `psutil` optional).
+Pick one of three ways. The first two set up a workspace for one or more repositories, given as `OWNER/REPO`, a Git URL or a local path, with its own dasteam, state and CLI settings.
+
+### In a directory on your machine
+
+For most users. Everything goes into one directory, and your home configuration is not changed. You need macOS or Linux, Python 3.11+, `git`, `tmux` and at least one agent CLI.
+
+```bash
+git clone https://github.com/wrwgs/dasteam.git ~/my-team/dasteam
+~/my-team/dasteam/scripts/create-workspace ~/my-team OWNER/app OWNER/library
+```
+
+Then [start the daemons and the team](docs/workspace.md#start-the-daemons-and-the-team). All options, the layout and removal: [docs/workspace.md](docs/workspace.md).
+
+### In Docker
+
+The same workspace, with the agents, their jobs and your repositories inside one container. You need Docker Engine 28+, `git` and Python 3.11+.
+
+```bash
+git clone https://github.com/wrwgs/dasteam.git
+dasteam/scripts/create-docker-workspace my-team OWNER/app OWNER/library
+```
+
+Then [log in and start the team](docs/docker-workspace.md#log-in-and-start-the-team). All options, isolation and removal: [docs/docker-workspace.md](docs/docker-workspace.md).
+
+### For your whole account
+
+Makes dasteam available to every CLI session you start, in any directory. Requires Python 3.11+ (no other dependencies; `psutil` optional). The sections below continue from this install.
 
 ```bash
 git clone https://github.com/wrwgs/dasteam.git ~/dasteam
@@ -93,6 +119,8 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | Page | What it covers |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Goals, the problems that drove them, the architecture and the decisions with their reasons |
+| [docs/workspace.md](docs/workspace.md) | A self-contained workspace on one machine: the script, the layout, starting a team, removal |
+| [docs/docker-workspace.md](docs/docker-workspace.md) | The same workspace inside a Docker container |
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |
 | [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, GitHub pull request and workflow run watches, the `[monitor]` settings |
