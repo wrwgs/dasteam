@@ -39,6 +39,9 @@ Two names, used the same way on every page:
 | Several hosts | the coordinator owns `state.db` and runs `dasteam daemon` and the dispatcher; every host, the coordinator included, runs `queue worker` against its URL |
 | Native host with a remote store | a home of its own and `url` (with `daemon_token`) naming the store server; it runs `dasteam serve` and its worker, and no daemon that is one per store ([operations.md](operations.md#the-daemons)); `serve`'s dashboard role still runs there unless `[web] enabled = false` |
 
+For the first topology, [`scripts/create-workspace`](workspace.md) sets up a self-contained directory, and
+[`scripts/create-docker-workspace`](docker-workspace.md) the same inside one container.
+
 SQLite WAL must not cross kernels: where it would, use the store server ([store.md](store.md#opening-the-store)).
 
 ## The store server

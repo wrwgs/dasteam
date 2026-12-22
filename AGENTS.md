@@ -19,7 +19,8 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 - `src/dasteam/managed/` — managed tmux sessions, the bridge, and team orchestration.
 - `src/dasteam/scratch/` — scratch storage, usage accounting, and cleanup.
 - `src/dasteam/train/` — optional PyTorch predictor training and evaluation.
-- `scripts/` and `tests/` — development tools and the sharded unittest suite.
+- `src/dasteam/workspace/` — self-contained workspaces on one machine (`create.py`) and in a container (`docker.py`, with the image in `docker/`); launched by `scripts/create-workspace` and `scripts/create-docker-workspace`.
+- `scripts/` and `tests/` — the workspace launchers, development tools and the sharded unittest suite.
 - `skills/{team,queue}/` — lean generic agent skills (`SKILL.md` + on-demand `references/`).
 
 ## Design Invariants (Do Not Break)
