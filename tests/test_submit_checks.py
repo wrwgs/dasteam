@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue import checks
+from dasteam.queue import archive, checks, rewrite
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
@@ -465,6 +465,140 @@ class TestSubmitHints(_CliCase):
         self.assertEqual(rc, 64)
         self.assertIn("split into characters", err)
         self.assertEqual(self.submit("Hector", cmd=("make", "-j", "8", "a", "b", "c", "d", "e", "f"))[0], 0)
+
+
+class TestWritesSymlinks(_CliCase):
+    """#5988: `--writes` / `outputs` spelled through a symlink into the repository is accepted and
+    canonicalized; an escaping symlink (pointing outside the job's repositories) is refused."""
+
+    def test_writes_spelled_through_symlinked_repo_and_parent_are_accepted(self) -> None:
+        base = self.ws.parent
+        repo_link = base / "repo-link"
+        os.symlink(self.ws, repo_link)
+        parent_link = base / "parent-link"
+        os.symlink(base, parent_link)
+        (self.ws / "sub").mkdir()
+        sub_link = base / "sub-link"
+        os.symlink(self.ws / "sub", sub_link)
+        os.symlink(self.ws / "sub", self.ws / "alias")
+
+        cases = [
+            ("symlinked repo cwd and writes", repo_link, repo_link / "out", "out"),
+            ("real cwd with symlinked repo writes", self.ws, repo_link / "nested" / "out", "nested/out"),
+            ("symlinked parent cwd and writes", parent_link / "ws", parent_link / "ws" / "out", "out"),
+            ("external symlink into repo subdir", self.ws, sub_link / "file.txt", "sub/file.txt"),
+            ("internal symlink inside repo", self.ws, self.ws / "alias" / "file.txt", "sub/file.txt"),
+        ]
+        for name, cwd, write_path, expected_rel in cases:
+            with self.subTest(name=name):
+                rc, out, err = self.q("submit", "--who", "Hector", "--cwd", str(cwd),
+                                      "--writes", str(write_path), "--", "true")
+                self.assertEqual(rc, 0, err)
+                job = self.store.get_job(out.split()[0])
+                assert job is not None
+                spec = job["manifest"]["shards"][0]
+                src = job["manifest"]["source"]
+                expected_abs = str(self.ws / expected_rel)
+                self.assertEqual(spec["writes"], [expected_abs])
+                self.assertEqual(src["writes"]["main"], [expected_rel])
+                self.assertEqual(archive.rooted(spec["writes"][0], {"self": src["root"]}), f"self/{expected_rel}")
+                mapped = rewrite.rewrite_run_spec(
+                    {"cwd": spec["cwd"], "cmd": spec["cmd"], "output_paths": spec["writes"]},
+                    src["root"], "/checkouts/co-1",
+                )
+                self.assertEqual(mapped["output_paths"], [f"/checkouts/co-1/{expected_rel}"])
+
+        # Manifest submission with symlinked write paths (both task and build shards).
+        mf = base / "symlink-writes.json"
+        mf.write_text(json.dumps({
+            "version": 1,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "b", "kind": "build", "cmd": ["true"], "outputs": [str(parent_link / "ws" / "out")]},
+                {"id": "t", "kind": "task", "after": ["b"], "cmd": ["true"], "outputs": [str(repo_link / "res")]},
+            ],
+        }))
+        rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+        self.assertEqual(rc, 0, err)
+        job = self.store.get_job(out.split()[0])
+        assert job is not None
+        by_id = {s["id"]: s for s in job["manifest"]["shards"]}
+        self.assertEqual(by_id["b"]["writes"], [str(self.ws / "out")])
+        self.assertEqual(by_id["t"]["writes"], [str(self.ws / "res")])
+        self.assertEqual(job["manifest"]["source"]["writes"], {"b": ["out"], "t": ["res"]})
+
+        # Concurrent shards spelling the same write via symlink vs real path still conflict.
+        mf_overlap = base / "symlink-overlap.json"
+        mf_overlap.write_text(json.dumps({
+            "version": 1,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "a", "kind": "build", "cmd": ["true"], "outputs": [str(repo_link / "out")]},
+                {"id": "b", "kind": "build", "cmd": ["true"], "outputs": [str(self.ws / "out")]},
+            ],
+        }))
+        rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf_overlap))
+        self.assertEqual(rc, 64, err)
+        self.assertIn("overlapping writes", err)
+
+    def test_writes_through_escaping_symlink_are_refused(self) -> None:
+        base = self.ws.parent
+        outside = base / "outside"
+        (outside / "sub").mkdir(parents=True)
+        os.symlink(outside, self.ws / "escape")
+        os.symlink(outside / "missing", self.ws / "dangling-escape")
+        os.symlink(outside / "sub", self.ws / "escape-sub")
+        outside_link = base / "outside-link"
+        os.symlink(outside, outside_link)
+        repo_link = base / "repo-link"
+        os.symlink(self.ws, repo_link)
+
+        cases = [
+            ("abs write under escaping symlink", self.ws, str(self.ws / "escape" / "file.txt")),
+            ("rel write under escaping symlink", self.ws, "escape/file.txt"),
+            ("escaping symlink itself", self.ws, str(self.ws / "escape")),
+            ("dangling escaping symlink", self.ws, str(self.ws / "dangling-escape")),
+            ("symlinked repo plus escaping symlink", repo_link, str(repo_link / "escape" / "file.txt")),
+            ("escaping symlink with dotdot", self.ws, str(self.ws / "escape-sub" / "..")),
+            ("external symlink pointing outside", self.ws, str(outside_link / "file.txt")),
+        ]
+        for name, cwd, write_arg in cases:
+            with self.subTest(name=name):
+                rc, _, err = self.q("submit", "--who", "Hector", "--cwd", str(cwd),
+                                    "--writes", write_arg, "--", "true")
+                self.assertEqual(rc, 64, err)
+                self.assertIn("lies outside the job's repositories", err)
+                self.assertIn("the job is not queued", err)
+
+        # Manifest submission with escaping symlink (both build and task shards).
+        for kind in ("build", "task"):
+            with self.subTest(manifest_kind=kind):
+                mf = base / f"escape-{kind}.json"
+                mf.write_text(json.dumps({
+                    "version": 1,
+                    "workspace": str(self.ws),
+                    "shards": [
+                        {"id": "s", "kind": kind, "after": [], "cmd": ["true"],
+                         "outputs": [str(self.ws / "escape" / "file.txt")]},
+                    ],
+                }))
+                rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+                self.assertEqual(rc, 64, err)
+                self.assertIn("lies outside the job's repositories", err)
+
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
+
+        # Direct call to outside_repositories with un-canonicalized escaping symlinks in writes and cwd.
+        raw_manifest = {
+            "workspace": str(self.ws),
+            "source": {"root": str(self.ws)},
+            "shards": [
+                {"id": "w", "cwd": str(self.ws), "writes": [str(self.ws / "escape" / "file.txt")]},
+                {"id": "c", "cwd": str(self.ws / "escape"), "writes": []},
+            ],
+        }
+        outside_hits = checks.outside_repositories(raw_manifest)
+        self.assertEqual(set(outside_hits), {"w", "c"})
 
 
 class TestJobIds(_CliCase):
