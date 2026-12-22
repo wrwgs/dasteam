@@ -187,12 +187,12 @@ class TestOutcomeLog(unittest.TestCase):
                                      ("job-outcomes", 1, COORDINATOR, "done", 11))
                     self.assertEqual(len(x["actual"]), 4)
                     self.assertGreater(x["actual"][3], 1.0)  # wall seconds
-                    toks = normalize_cmd_tokens(specs[x["shard"]]["cmd"])
+                    toks = shard_tokens(specs[x["shard"]], normalize_cmd_tokens(specs[x["shard"]]["cmd"]))
                     # alone, or beside the other when it started while the other ran; the default's
                     # estimate as input, as its start event records it for training
                     d_in = default_estimate(History([]), specs[x["shard"]])
                     self.assertEqual(starts[x["shard"]], d_in)
-                    nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
+                    nbs = [shard_tokens(specs[o], normalize_cmd_tokens(specs[o]["cmd"])) for o in specs if o != x["shard"]]
                     rolls = [[round(v, 4) for v in w.roll(toks, None, n, COORDINATOR, d_in, None)] for n in ([], nbs)]
                     self.assertIn(x["model"], rolls)
                     d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
@@ -242,7 +242,7 @@ class TestOutcomeLog(unittest.TestCase):
             self.assertEqual(stored, sorted(starts.values()))
             w = ModelWeights(weights_path(home, "testq"))
             try:
-                toks = normalize_cmd_tokens(sleep)
+                toks = shard_tokens(spec, normalize_cmd_tokens(sleep))
                 for x in lines:
                     rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, COORDINATOR, starts[x["shard"]],
                                                           None)]

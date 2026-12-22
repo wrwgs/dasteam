@@ -25,7 +25,7 @@ HEX = "0123456789abcdef"
 class TestLakeCachePlan(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
-        self.base = Path(self._td.name)
+        self.base = Path(os.path.realpath(self._td.name))  # the plan follows no link; macOS: /var
         self.cache = self.base / "lake-cache"
         (self.cache / "artifacts").mkdir(parents=True)
         (self.cache / "outputs" / "pkg").mkdir(parents=True)

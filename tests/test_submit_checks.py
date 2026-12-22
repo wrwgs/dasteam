@@ -93,8 +93,9 @@ message = "lean reads build outputs: name its producer in the same job"
 class _CliCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name) / "home"
-        self.ws = git_workspace(Path(self.tmp.name) / "ws")  # discovery stops here
+        base = Path(os.path.realpath(self.tmp.name))  # macOS: TMPDIR lies behind the /var link
+        self.home = base / "home"
+        self.ws = git_workspace(base / "ws")  # discovery stops here
         self.home.mkdir()
         (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)

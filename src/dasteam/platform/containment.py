@@ -550,7 +550,8 @@ class PosixPgidBackend(ContainmentBackend):
                     try:
                         if p.environ().get("QUEUE_TOKEN") == token:
                             found.add(p.pid)
-                    except (psutil.Error, OSError):
+                    # psutil on macOS can raise SystemError over a denied sysctl.
+                    except (psutil.Error, OSError, SystemError):
                         continue
             return sorted(found)
 
