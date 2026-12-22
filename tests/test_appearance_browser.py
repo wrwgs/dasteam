@@ -544,12 +544,14 @@ const requests = [], files = new Map([
   ["/workspace/documents/note.txt", "/workspace/documents/note.txt"],
   ["/workspace/documents/guide.md", "/workspace/documents/guide.md"],
   ["/workspace/documents/large.txt", "/workspace/documents/large.txt"],
+  ["/workspace/documents/outside.md", "/outside/outside.md"],
 ]);
 let note = { text: "alpha\nbeta\ngamma\n", version: "first" };
 const listings = new Map([
   ["", { path: "/workspace", entries: [{ name: "documents", dir: true }, { name: "README.txt", dir: false, size: 12 }] }],
   ["/workspace/documents", { path: "/workspace/documents", entries: [
-    { name: "note.txt", dir: false, size: 17 }, { name: "guide.md", dir: false, size: 9 }, { name: "large.txt", dir: false, size: 2 ** 21 },
+    { name: "note.txt", dir: false, size: 17 }, { name: "guide.md", dir: false, size: 9 },
+    { name: "large.txt", dir: false, size: 2 ** 21 }, { name: "outside.md", dir: false, size: 11 },
   ] }],
 ]);
 const file = (path, data, truncated = false) => ({ path, ...data, size: truncated ? 2 ** 21 : Buffer.byteLength(data.text), truncated });
@@ -594,6 +596,9 @@ const server = http.createServer((req, res) => {
     if (!files.has(requested)) { res.writeHead(404); res.end(JSON.stringify({ error: "no such file" })); }
     else if (requested.endsWith("guide.md")) res.end(JSON.stringify(file(requested, { text: "# Guide\r\n", version: "guide" })));
     else if (requested.endsWith("large.txt")) res.end(JSON.stringify(file(requested, { text: "file preview", edit_error: "File is too large to edit" }, true)));
+    else if (requested.endsWith("outside.md")) res.end(JSON.stringify(file("/outside/outside.md", {
+      text: "# Outside\n", edit_error: "/outside/outside.md is outside the member's working directory or scratch folder"
+    })));
     else res.end(JSON.stringify(file(files.get(requested), note)));
     return;
   }
@@ -635,7 +640,7 @@ const server = http.createServer((req, res) => {
           "Files requests the member's working directory with the page token");
     await page.locator("#filebody .fent").filter({ hasText: "documents" }).click();
     await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/documents");
-    check(await page.locator("#fileinfo").textContent() === "3 entries" && await page.locator("#fileback").isVisible(),
+    check(await page.locator("#fileinfo").textContent() === "4 entries" && await page.locator("#fileback").isVisible(),
           "a directory entry navigates in place and creates Back history");
     check((await page.locator("#filebody .fname").allTextContents()).includes("note.txt"), "the nested directory renders its served entries");
     await page.locator("#filebody .fent").filter({ hasText: "note.txt" }).click();
@@ -783,12 +788,40 @@ const server = http.createServer((req, res) => {
     await page.click("#filefiles");
     await openEntry("large.txt");
     await page.getByText("file preview", { exact: true }).waitFor();
-    check(await page.locator("#fileedit").isHidden() && (await page.locator("#fileinfo").textContent()).includes("File is too large to edit"),
-          "truncated files have no Edit button and explain why");
+    const reason = page.locator("#fileeditreason");
+    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
+          && (await reason.textContent()).includes("File is too large to edit")
+          && !(await page.locator("#fileinfo").textContent()).includes("File is too large to edit"),
+          "truncated files hide Edit and show the reason where Edit would be");
+    const largeBoxes = await page.evaluate(() => {
+      const elById = id => document.getElementById(id);
+      const box = id => elById(id).getBoundingClientRect();
+      return {
+        adjacent: elById("fileedit").nextElementSibling === elById("fileeditreason")
+          && elById("fileeditreason").parentElement === elById("fileedit").parentElement,
+        files: box("filefiles"), reason: box("fileeditreason"), close: box("fileclose"),
+        header: document.querySelector("#sec-file > h2").getBoundingClientRect(),
+      };
+    });
+    const visuallyAfter = (a, b) => b.top >= a.bottom - 1 || b.left >= a.right - 1;
+    check(largeBoxes.adjacent && largeBoxes.reason.width > 0 && largeBoxes.reason.height > 0
+          && visuallyAfter(largeBoxes.files, largeBoxes.reason) && visuallyAfter(largeBoxes.reason, largeBoxes.close)
+          && largeBoxes.reason.right <= largeBoxes.header.right + 1,
+          "the non-editable reason sits in the Edit button slot between Files and Close inside the header");
+    await page.click("#filefiles");
+    await openEntry("outside.md");
+    await page.getByRole("heading", { name: "Outside", exact: true }).waitFor();
+    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
+          && (await reason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
+          "outside Markdown files show the non-editable reason where Edit would be in rendered view");
+    await page.click("#filemode");
+    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
+          && (await reason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
+          "outside Markdown files keep the non-editable reason visible in source view");
     await page.click("#filefiles");
     await openEntry("guide.md");
     await page.getByRole("heading", { name: "Guide", exact: true }).waitFor();
-    check(await page.locator("#fileedit").isHidden(), "rendered Markdown has no Edit button");
+    check(await page.locator("#fileedit").isHidden() && await reason.isHidden(), "rendered Markdown has no Edit button and no false reason");
     await page.click("#filemode");
     await startEdit();
     check(await page.locator("#filesave").isDisabled(), "opening CRLF source does not mark it edited");

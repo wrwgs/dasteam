@@ -894,6 +894,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #sec-file .fbtn:hover:not(:disabled) { border-color: var(--accent); }
 #sec-file .fbtn:disabled { color: var(--muted); cursor: default; }
 #sec-file #fileinfo { margin-right: auto; font-weight: 400; }
+#fileeditreason { font-size: 12px; font-weight: 500; color: var(--muted); border: 1px dashed var(--line);
+  border-radius: 6px; padding: 2px 8px; overflow-wrap: anywhere; max-width: 100%; box-sizing: border-box; }
 #fileactions:not([hidden]) { display: inline-flex; gap: 6px; }
 #filedirty { color: var(--text); font-weight: 500; }
 #sec-file.editing #filebody { display: flex; flex-direction: column; }
@@ -1076,6 +1078,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <button type="button" class="fbtn" id="filemode" hidden></button>
   <button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button>
   <button type="button" class="fbtn" id="fileedit" hidden>Edit</button>
+  <span id="fileeditreason" hidden></span>
   <span id="fileactions" hidden><button type="button" class="fbtn" id="filesave" aria-keyshortcuts="Control+S Meta+S">Save</button><button type="button" class="fbtn" id="filediscard">Discard</button></span>
   <button type="button" class="x" id="fileclose" title="close (Esc)">×</button>
 </h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -4001,6 +4004,7 @@ function renderDir() {
   });
   replace("filepath", crumbs);
   setText("fileinfo", `${v.res.entries.length} entries` + (v.res.truncated ? " (more not shown)" : ""));
+  fileEditControls();
   document.getElementById("fileback").hidden = !v.history.length;
   document.getElementById("filemode").hidden = true;
   document.getElementById("filefiles").hidden = true;
@@ -4023,7 +4027,7 @@ async function renderFile(anchor) {
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   setText("filepath", v.path);
   setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
-                      + (v.at ? ` · line ${v.at}` : "") + (v.res.edit_error ? ` · ${v.res.edit_error}` : ""));
+                      + (v.at ? ` · line ${v.at}` : ""));
   document.getElementById("fileback").hidden = !v.history.length;
   const modeBtn = document.getElementById("filemode");
   modeBtn.hidden = !md; modeBtn.textContent = v.mode === "rendered" ? "Source" : "Rendered";
@@ -4070,10 +4074,23 @@ window.addEventListener("beforeunload", e => {
   e.preventDefault();
   e.returnValue = true;
 });
+function fileEditReason(v) {
+  if (v.kind !== "file" || v.edit || !v.res) return "";
+  const raw = v.res.edit_error || (v.res.truncated ? "File is too large to edit" : "");
+  if (!raw) return "";
+  return v.path && raw.startsWith(v.path + " ")
+    ? "Read-only: " + raw.slice(v.path.length + 1).replace(/^is /, "")
+    : raw;
+}
 function fileEditControls() {
   const v = fileView, edit = v.edit, changed = fileChanged();
+  const reason = fileEditReason(v);
   document.getElementById("sec-file").classList.toggle("editing", Boolean(edit));
   document.getElementById("fileedit").hidden = Boolean(edit) || v.kind !== "file" || v.mode !== "source" || !v.res?.version || v.res.truncated;
+  const reasonEl = document.getElementById("fileeditreason");
+  reasonEl.textContent = reason;
+  reasonEl.title = v.res?.edit_error || reason;
+  reasonEl.hidden = !reason;
   document.getElementById("fileactions").hidden = !edit;
   document.getElementById("filedirty").hidden = !changed;
   document.getElementById("filesave").disabled = !changed || Boolean(edit?.busy || edit?.conflict);

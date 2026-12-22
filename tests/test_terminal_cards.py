@@ -886,6 +886,107 @@ assert.equal(fileResolve("/etc/hosts"), "/etc/hosts");
 assert.equal(fileResolve("~/notes.md"), "~/notes.md");
 """, str(PAGE)], check=True)
 
+    def test_file_edit_reason_shown_where_edit_would_be(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+
+// The reason sits in the file header right beside Edit, not inside #fileinfo.
+const header = pick(/<section id="sec-file"[^>]*><h2>.*?<\/h2>/ms);
+const filesIdx = header.indexOf('id="filefiles"');
+const editIdx = header.indexOf('id="fileedit"');
+const reasonIdx = header.indexOf('id="fileeditreason"');
+const actionsIdx = header.indexOf('id="fileactions"');
+const closeIdx = header.indexOf('id="fileclose"');
+assert.ok(filesIdx > 0 && editIdx > filesIdx && reasonIdx > editIdx && actionsIdx > reasonIdx && closeIdx > actionsIdx,
+          "fileeditreason must sit in the Edit button slot of #sec-file > h2");
+
+const nodes = {};
+const makeNode = id => ({
+  id, hidden: false, disabled: false, textContent: "", title: "", scrollTop: 0, children: [],
+  classes: new Set(),
+  classList: { toggle(k, on) { on ? this.classes.add(k) : this.classes.delete(k); } },
+});
+const getNode = id => {
+  if (!nodes[id]) {
+    const n = makeNode(id);
+    n.classList.classes = n.classes;
+    nodes[id] = n;
+  }
+  return nodes[id];
+};
+const document = { getElementById: getNode };
+const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
+const replace = () => {};
+const el = (tag, attrs, ...kids) => ({ tag, attrs, kids: kids.flat(), children: kids.flat(), scrollIntoView() {} });
+const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => ({});
+let fileView = { open: true, card: null, seq: 1, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [], edit: null };
+eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
+     + fn("fileEditReason") + "\n" + fn("fileEditControls") + "\n" + fn("renderFile")
+     + "\nglobalThis.F = { fileEditReason, fileEditControls, renderFile, setView: v => Object.assign(fileView, v) };");
+
+(async () => {
+  // 1. Editable source file: Edit is shown, reason is hidden.
+  F.setView({ kind: "file", path: "/w/note.txt", text: "a\nb\n", mode: "source", edit: null, at: null,
+              res: { path: "/w/note.txt", text: "a\nb\n", size: 4, truncated: false, version: "v1" } });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, false);
+  assert.equal(getNode("fileeditreason").hidden, true);
+  assert.equal(getNode("fileeditreason").textContent, "");
+
+  // 2. Uneditable file outside cwd and scratch: Edit hidden, reason visible where Edit would be, not in #fileinfo.
+  const err = "/etc/hosts is outside the member's working directory or scratch folder";
+  F.setView({ kind: "file", path: "/etc/hosts", text: "127.0.0.1 localhost\n", mode: "source", edit: null, at: 1,
+              res: { path: "/etc/hosts", text: "127.0.0.1 localhost\n", size: 20, truncated: false, edit_error: err } });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("fileeditreason").hidden, false);
+  assert.equal(getNode("fileeditreason").textContent, "Read-only: outside the member's working directory or scratch folder");
+  assert.equal(getNode("fileeditreason").title, err);
+  assert.equal(texts.fileinfo, "1 line · line 1");
+  assert.ok(!texts.fileinfo.includes("outside"), "edit_error must not be buried/duplicated in #fileinfo");
+
+  // 3. Uneditable Markdown file shows the reason in rendered mode too, and still in source mode.
+  const mdErr = "/other/plan.md is outside the member's working directory or scratch folder";
+  F.setView({ kind: "file", path: "/other/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
+              res: { path: "/other/plan.md", text: "# Plan\n", size: 7, truncated: false, edit_error: mdErr } });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("fileeditreason").hidden, false);
+  assert.equal(getNode("fileeditreason").textContent, "Read-only: outside the member's working directory or scratch folder");
+  F.setView({ mode: "source" });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("fileeditreason").hidden, false);
+
+  // 4. Editable Markdown file: no false reason in rendered mode, Edit visible in source mode.
+  F.setView({ kind: "file", path: "/scratch/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
+              res: { path: "/scratch/plan.md", text: "# Plan\n", size: 7, truncated: false, version: "v2" } });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("fileeditreason").hidden, true);
+  F.setView({ mode: "source" });
+  await F.renderFile();
+  assert.equal(getNode("fileedit").hidden, false);
+  assert.equal(getNode("fileeditreason").hidden, true);
+
+  // 5. Non-path reason ([web] as unset) stays verbatim.
+  F.setView({ kind: "file", path: "/w/note.txt", text: "hi\n", mode: "source", edit: null, at: null,
+              res: { path: "/w/note.txt", text: "hi\n", size: 3, truncated: false, edit_error: "Set [web] as to edit files" } });
+  await F.renderFile();
+  assert.equal(getNode("fileeditreason").hidden, false);
+  assert.equal(getNode("fileeditreason").textContent, "Set [web] as to edit files");
+
+  // 6. Directory view hides both Edit and reason.
+  F.setView({ kind: "dir", res: { path: "/w", entries: [] } });
+  F.fileEditControls();
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("fileeditreason").hidden, true);
+})().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
