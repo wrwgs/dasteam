@@ -234,9 +234,10 @@ class Bridge:
             return None
 
     def reload_config(self) -> None:
-        """Read `[managed]` again when config.toml changed, so that an add checks its execution
-        host against the SSH hosts configured now, as the dashboard offers them. A file that does
-        not load (half written) keeps the configuration in use."""
+        """Read `[managed]` and `[scratch]` again when config.toml changed, so that an add checks
+        its execution host against the SSH hosts configured now and file editing follows the
+        configured scratch root. A file that does not load (half written) keeps the configuration
+        in use."""
         mtime = self._config_mtime()
         if mtime == self.config_mtime:
             return
@@ -247,6 +248,7 @@ class Bridge:
             return
         self.config_mtime = mtime
         self.config.managed = current.managed
+        self.config.scratch_root = current.scratch_root
 
     def code_state(self) -> dict[str, Any]:
         """Whether the code this bridge runs is still its checkout's: `current` is false once a
@@ -423,15 +425,35 @@ class Bridge:
             return {**result, "edit_error": f"cannot resolve {p}: {e.strerror}"}
         return {**result, "version": hashlib.sha256(data).hexdigest()}
 
-    @staticmethod
-    def _editable_path(path: Path, cwd: Path) -> Path:
+    def _editable_roots(self, cwd: Path) -> tuple[list[Path], bool]:
+        """Resolved roots whose files may be edited: the member's working directory and, when
+        configured and present on this host, `[scratch] root`."""
         try:
-            root, target = cwd.resolve(strict=True), path.resolve(strict=True)
+            roots = [cwd.resolve(strict=True)]
+        except RuntimeError as e:  # Python 3.11 and 3.12 report symlink loops this way
+            raise UsageError(f"cannot resolve {cwd}: {e}") from e
+        has_scratch = False
+        if self.config.scratch_root is not None and self.config.scratch_root.is_absolute():
+            try:
+                scratch = self.config.scratch_root.resolve(strict=True)
+            except (OSError, RuntimeError):
+                scratch = None
+            if scratch is not None and scratch.is_dir():
+                has_scratch = True
+                if scratch not in roots:
+                    roots.append(scratch)
+        return roots, has_scratch
+
+    def _editable_path(self, path: Path, cwd: Path) -> Path:
+        try:
+            target = path.resolve(strict=True)
         except RuntimeError as e:  # Python 3.11 and 3.12 report symlink loops this way
             raise UsageError(f"cannot resolve {path}: {e}") from e
-        if not target.is_relative_to(root):
-            raise UsageError(f"{path} is outside the member's working directory")
-        if target == root:
+        roots, has_scratch = self._editable_roots(cwd)
+        if not any(target.is_relative_to(root) for root in roots):
+            where = "working directory or scratch folder" if has_scratch else "working directory"
+            raise UsageError(f"{path} is outside the member's {where}")
+        if any(target == root for root in roots):
             raise UsageError(f"{path} is not a file")
         return target
 

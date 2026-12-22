@@ -1308,6 +1308,189 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"agent edit during save\n")
         self.assertEqual(list(self.h.work.glob(".dasteam-save-*")), [])
 
+    def test_file_save_under_configured_scratch_root(self) -> None:
+        work = self.h.work
+        scratch = work.parent / "scratch"
+        plan = scratch / "Nestor-plan" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_bytes(b"draft\n")
+        plan.chmod(0o640)
+        route = "/file/Hermes"
+        v0 = hashlib.sha256(b"draft\n").hexdigest()
+
+        # Without [scratch] root configured, a directory named "scratch" is never editable.
+        self.h.config.scratch_root = None
+        code, preview = http_json(self.url, "GET", route + "?" + urllib.parse.urlencode({"path": str(plan)}),
+                                  token=self.token)
+        self.assertEqual(code, 200)
+        self.assertNotIn("version", preview)
+        self.assertIn("outside", preview["edit_error"])
+        code, res = http_json(self.url, "POST", route, {"path": str(plan), "text": "no", "version": v0, "as": "Owner"},
+                              token=self.token)
+        self.assertEqual(code, 400, res)
+        self.assertIn("outside", res["error"])
+        self.assertEqual(plan.read_bytes(), b"draft\n")
+
+        # Configuring [scratch] root enables editing under it (and reloads from config.toml).
+        cfg_file = self.h.home / "config.toml"
+        cfg_file.write_text(f'[scratch]\nroot = "{scratch}"\n', encoding="utf-8")
+        os.utime(cfg_file, (time.time() + 5, time.time() + 5))
+        self.bridge.reload_config()
+        self.assertEqual(self.bridge.config.scratch_root, scratch)
+
+        code, preview = http_json(self.url, "GET", route + "?" + urllib.parse.urlencode({"path": str(plan)}),
+                                  token=self.token)
+        self.assertEqual((code, preview.get("version")), (200, v0))
+        self.assertNotIn("edit_error", preview)
+
+        log = io.StringIO()
+        with plan.open("rb") as old, redirect_stderr(log):
+            owner = os.fstat(old.fileno())
+            code, saved = http_json(self.url, "POST", route,
+                                    {"path": str(plan), "text": "revised plan\n", "version": v0, "as": "Owner"},
+                                    token=self.token)
+            self.assertEqual(code, 200, saved)
+            self.assertEqual(old.read(), b"draft\n")
+        self.assertEqual(plan.read_bytes(), b"revised plan\n")
+        self.assertEqual(stat.S_IMODE(plan.stat().st_mode), 0o640)
+        self.assertEqual((plan.stat().st_uid, plan.stat().st_gid), (owner.st_uid, owner.st_gid))
+        audit = json.loads(log.getvalue().strip().removeprefix("dasteam managed serve: file save "))
+        self.assertEqual(audit["path"], str(plan.resolve()))
+
+        # Stale version in scratch gets 409 and leaves the file untouched.
+        code, res = http_json(self.url, "POST", route,
+                              {"path": str(plan), "text": "stale", "version": v0, "as": "Owner"}, token=self.token)
+        self.assertEqual(code, 409, res)
+        self.assertEqual(plan.read_bytes(), b"revised plan\n")
+
+        # Symlinks staying within scratch or cwd remain editable, including through a symlinked scratch root.
+        in_scratch_link = scratch / "Nestor-plan" / "alias.md"
+        in_scratch_link.symlink_to(plan)
+        cwd_file = work / "in-cwd.txt"
+        cwd_file.write_bytes(b"cwd\n")
+        scratch_to_cwd = scratch / "to-cwd.txt"
+        scratch_to_cwd.symlink_to(cwd_file)
+        cwd_to_scratch = work / "to-scratch.md"
+        cwd_to_scratch.symlink_to(plan)
+        scratch_link = work.parent / "scratch-symlink"
+        scratch_link.symlink_to(scratch)
+        self.h.config.scratch_root = scratch_link
+        for target_path, file_path, new_text in (
+            (str(in_scratch_link), plan, "via scratch alias\n"),
+            (str(scratch_to_cwd), cwd_file, "via scratch->cwd\n"),
+            ("to-scratch.md", plan, "via cwd->scratch\n"),
+            (str(scratch_link / "Nestor-plan" / "plan.md"), plan, "via symlinked root\n"),
+        ):
+            with self.subTest(path=target_path), redirect_stderr(io.StringIO()):
+                code, cur = http_json(self.url, "GET", route + "?" + urllib.parse.urlencode({"path": target_path}),
+                                      token=self.token)
+                self.assertEqual(code, 200, cur)
+                self.assertIn("version", cur)
+                code, res = http_json(self.url, "POST", route,
+                                      {"path": target_path, "text": new_text, "version": cur["version"], "as": "Owner"},
+                                      token=self.token)
+                self.assertEqual(code, 200, res)
+                self.assertEqual(file_path.read_bytes(), new_text.encode())
+        self.assertTrue(in_scratch_link.is_symlink())
+
+        # A nonexistent configured scratch root must not break editing inside cwd.
+        self.h.config.scratch_root = work.parent / "missing-scratch"
+        code, cur = http_json(self.url, "GET", route + "?path=in-cwd.txt", token=self.token)
+        self.assertEqual(code, 200, cur)
+        self.assertIn("version", cur)
+        with redirect_stderr(io.StringIO()):
+            code, res = http_json(self.url, "POST", route,
+                                  {"path": "in-cwd.txt", "text": "still editable\n", "version": cur["version"], "as": "Owner"},
+                                  token=self.token)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(cwd_file.read_bytes(), b"still editable\n")
+
+    def test_file_save_refuses_scratch_symlink_escape_and_boundaries(self) -> None:
+        work = self.h.work
+        scratch = work.parent / "scratch"
+        (scratch / "tree").mkdir(parents=True)
+        outside = work.parent / "secret.txt"
+        outside.write_bytes(b"keep secret\n")
+        outside_dir = work.parent / "outside-dir"
+        outside_dir.mkdir()
+        outside_nested = outside_dir / "nested.txt"
+        outside_nested.write_bytes(b"keep nested\n")
+        sibling_prefix = work.parent / "scratch-other"
+        sibling_prefix.mkdir()
+        sibling_file = sibling_prefix / "other.txt"
+        sibling_file.write_bytes(b"keep sibling\n")
+
+        escape_link = scratch / "tree" / "escape.txt"
+        escape_link.symlink_to(outside)
+        escape_dir_link = scratch / "tree" / "escape-dir"
+        escape_dir_link.symlink_to(outside_dir)
+        self.h.config.scratch_root = scratch
+
+        route = "/file/Hermes"
+        for bad_path, file_path in (
+            (str(escape_link), outside),
+            (str(escape_dir_link / "nested.txt"), outside_nested),
+            (str(scratch / ".." / "secret.txt"), outside),
+            (str(sibling_file), sibling_file),
+        ):
+            with self.subTest(bad_path=bad_path):
+                code, preview = http_json(self.url, "GET", route + "?" + urllib.parse.urlencode({"path": bad_path}),
+                                          token=self.token)
+                self.assertEqual(code, 200, preview)
+                self.assertNotIn("version", preview)
+                self.assertIn("outside", preview["edit_error"])
+                self.assertIn("scratch", preview["edit_error"])
+                version = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                code, res = http_json(self.url, "POST", route,
+                                      {"path": bad_path, "text": "pwned", "version": version, "as": "Owner"},
+                                      token=self.token)
+                self.assertEqual(code, 400, res)
+                self.assertIn("outside", res["error"])
+
+        # Scratch root itself and a member's cwd nested inside scratch are directories, not editable files.
+        dummy_v = hashlib.sha256(b"x").hexdigest()
+        code, res = http_json(self.url, "POST", route,
+                              {"path": str(scratch), "text": "x", "version": dummy_v, "as": "Owner"}, token=self.token)
+        self.assertEqual(code, 400, res)
+        self.assertIn("not a file", res["error"])
+
+        nested_cwd = scratch / "member-cwd"
+        nested_cwd.mkdir()
+        self.h.store.add_managed_member(topic="alpha", name="Nested", cli="claude", role="developer", cwd=str(nested_cwd))
+        code, res = http_json(self.url, "POST", "/file/Nested",
+                              {"path": ".", "text": "x", "version": dummy_v, "as": "Owner"}, token=self.token)
+        self.assertEqual(code, 400, res)
+        self.assertIn("not a file", res["error"])
+
+        # A symlink in scratch swapped mid-save to escape outside both roots is refused cleanly.
+        legit = scratch / "tree" / "legit.txt"
+        legit.write_bytes(b"ok\n")
+        swap = scratch / "tree" / "swap.txt"
+        swap.symlink_to(legit)
+        version = hashlib.sha256(b"ok\n").hexdigest()
+        editable_path = self.bridge._editable_path
+        checks = 0
+
+        def swap_on_recheck(p: Path, cwd: Path) -> Path:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                swap.unlink()
+                swap.symlink_to(outside)
+            return editable_path(p, cwd)
+
+        with mock.patch.object(self.bridge, "_editable_path", side_effect=swap_on_recheck):
+            code, res = http_json(self.url, "POST", route,
+                                  {"path": str(swap), "text": "escaped", "version": version, "as": "Owner"},
+                                  token=self.token)
+        self.assertEqual(code, 400, res)
+        self.assertIn("outside", res["error"])
+        self.assertEqual(legit.read_bytes(), b"ok\n")
+        self.assertEqual(outside.read_bytes(), b"keep secret\n")
+        self.assertEqual(outside_nested.read_bytes(), b"keep nested\n")
+        self.assertEqual(sibling_file.read_bytes(), b"keep sibling\n")
+        self.assertEqual(list((scratch / "tree").glob(".dasteam-save-*")), [])
+
     def shell_ws(self, number: int) -> websocket.WebSocket:
         return websocket.connect(self.url, f"/shells/{number}?cols=100&rows=30", headers={"Authorization": f"Bearer {self.token}"})
 
