@@ -11,6 +11,7 @@ import re
 import socket
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import unittest
@@ -25,13 +26,24 @@ from dasteam.adapters.codex import WS_MAGIC, wake_codex_thread
 from dasteam.adapters.install import install_cli_integrations
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.cli import run_cli as run_meta_cli
-from dasteam.config import load_config
+from dasteam.config import QueueConfig, load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli as run_msg_cli
-from dasteam.platform.metrics import DiskSpace, HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
+from dasteam.platform import metrics as metrics_mod
+from dasteam.platform.metrics import (
+    DiskSpace,
+    HostMetrics,
+    HostSampler,
+    darwin_memory,
+    linux_memory,
+    recommend_concurrency,
+    ru_maxrss_gib,
+)
 from dasteam.store.db import LocalStore
-from dasteam.queue.manifest import single_shard_manifest
+from dasteam.queue.manifest import single_shard_manifest, validate_manifest
+from dasteam.queue.scheduler import Accounts, History, plan
+from cluster import worker_view
 from dasteam.tui.top import SECTION_WEIGHTS, Style, _pr_watch_lines, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
 from dasteam.util import UsageError, fmt_age_short, now_ts
 
@@ -219,6 +231,153 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertEqual(recommend_concurrency("low", replace(m, mem_headroom_gib=15.0))["status"], "backoff")
         bare = HostMetrics(16, 16.0, 0.0, 100.0, 0, 64.0, 40.0, 24.0, 0.0, 0.0, 0.0, "normal", "b1", False)
         self.assertEqual((bare.mem_headroom_gib, bare.mem_summary()), (40.0, "40.0/64.0G avail"))
+
+    def test_darwin_memory_counts_active_file_backed_and_admits_second_shard(self) -> None:
+        # Fixed 16 KiB page counts on a 96 GiB Mac with large active file-backed cache and small inactive.
+        page_sz = 16384
+        ppg = (1024 ** 3) // page_sz  # 65536 pages per GiB
+        total_bytes = 96 * (1024 ** 3)
+        free_nospec = int(0.5 * ppg)
+        speculative = int(0.5 * ppg)
+        free_count = free_nospec + speculative  # Mach free_count includes speculative
+        active_file = 20 * ppg
+        inactive_file = 2 * ppg
+        external = active_file + inactive_file + speculative  # external_page_count includes speculative
+        inactive_anon = 12 * ppg
+        inactive_count = inactive_file + inactive_anon  # 14 GiB total inactive
+
+        # Old psutil formula (free_nospec + inactive) = 14.5 GiB -> room 2.5 GiB at 12 GiB reserve:
+        # admits only the first 4 GiB shard (w_count == 0 exception) and blocks the second on 'mem'.
+        old_avail_gib = (free_nospec + inactive_count) * page_sz / (1024 ** 3)
+        self.assertAlmostEqual(old_avail_gib, 14.5, places=6)
+
+        # New formula: free_nospec (0.5) + external (22.5) + inactive_anon (12.0) = 35.0 GiB.
+        # Speculative (0.5 GiB) is counted once (inside external), never twice.
+        mem = darwin_memory(
+            total_bytes=total_bytes,
+            page_size=page_sz,
+            free_count=free_count,
+            speculative_count=speculative,
+            inactive_count=inactive_count,
+            external_page_count=external,
+            inactive_internal_count=inactive_anon,
+        )
+        self.assertAlmostEqual(mem["total"], 96.0, places=6)
+        self.assertAlmostEqual(mem["free"], 0.5, places=6)
+        self.assertAlmostEqual(mem["cache"], 22.5, places=6)
+        self.assertAlmostEqual(mem["avail"], 35.0, places=6)
+        self.assertAlmostEqual(mem["headroom"], 35.0, places=6)
+        self.assertAlmostEqual(mem["used"], 61.0, places=6)
+        self.assertIsNone(mem["slab"])
+
+        # Pre-REV6 fallback (no inactive_internal_count): zero-double-count lower bound
+        # max(free_nospec + external, free_count + inactive_count) = 23.0 GiB.
+        mem_fallback = darwin_memory(
+            total_bytes=total_bytes,
+            page_size=page_sz,
+            free_count=free_count,
+            speculative_count=speculative,
+            inactive_count=inactive_count,
+            external_page_count=external,
+            inactive_internal_count=None,
+        )
+        self.assertAlmostEqual(mem_fallback["avail"], 23.0, places=6)
+        self.assertAlmostEqual(mem_fallback["headroom"], 23.0, places=6)
+
+        # Scheduler admission with reserve=12 GiB and two 4 GiB shards:
+        # old formula starves the second shard on 'mem'; new formula (and fallback) admits both.
+        qcfg = QueueConfig(name="default", target_cpu=1.0, mem_reserve_gib=12.0)
+        m, _ = validate_manifest(
+            {
+                "version": 1,
+                "workspace": str(self.home),
+                "shards": [
+                    {"id": "s0", "kind": "task", "cmd": ["true"], "cores": 1, "mem_gib": 4.0, "after": []},
+                    {"id": "s1", "kind": "task", "cmd": ["true"], "cores": 1, "mem_gib": 4.0, "after": []},
+                ],
+            },
+            queue_cfg=qcfg,
+        )
+        m["source"] = {"commit": "a" * 40}
+        self.store.submit_job(job_id="j-darwin-mem", queue_name="default", who="Alice", team="t", prio="medium", label="mem", manifest=m)
+        jobs = self.store.list_jobs(queue_name="default", active_only=True)
+
+        def _plan_starts(headroom_gib: float):
+            wv = worker_view(qcfg, "mac", cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=headroom_gib, running=[])
+            return plan(jobs=jobs, running=[], accounts=Accounts(), history=History([]), cfg=qcfg, now=now_ts(), workers=[wv])
+
+        pr_old = _plan_starts(old_avail_gib)
+        self.assertEqual([s.shard_id for s in pr_old.starts], ["s0"])
+        self.assertEqual(pr_old.blocked_reasons.get(("j-darwin-mem", "s1")), "mem")
+
+        pr_new = _plan_starts(float(mem["headroom"]))
+        self.assertEqual([s.shard_id for s in pr_new.starts], ["s0", "s1"])
+
+        pr_fb = _plan_starts(float(mem_fallback["headroom"]))
+        self.assertEqual([s.shard_id for s in pr_fb.starts], ["s0", "s1"])
+
+    def test_darwin_vm_stat_ignores_psutil_and_uses_one_stdlib_measure(self) -> None:
+        page_sz = 16384
+        ppg = (1024 ** 3) // page_sz
+        sample = {
+            "total_bytes": 64 * (1024 ** 3),
+            "page_size": page_sz,
+            "free_count": 2 * ppg,
+            "speculative_count": 1 * ppg,
+            "inactive_count": 10 * ppg,
+            "external_page_count": 18 * ppg,
+            "inactive_internal_count": 6 * ppg,
+        }
+        fake_psutil = SimpleNamespace(
+            virtual_memory=mock.Mock(return_value=SimpleNamespace(total=64 * (1024 ** 3), available=5 * (1024 ** 3)))
+        )
+        with mock.patch.object(metrics_mod, "_darwin_host_vm_info64", return_value=sample):
+            with mock.patch.object(metrics_mod, "psutil", None):
+                without_psutil = metrics_mod._darwin_vm_stat()
+            with mock.patch.object(metrics_mod, "psutil", fake_psutil):
+                with_psutil = metrics_mod._darwin_vm_stat()
+        self.assertEqual(without_psutil, with_psutil)
+        fake_psutil.virtual_memory.assert_not_called()
+        # 1 (free_nospec) + 18 (external) + 6 (inactive_anon) = 25 GiB
+        self.assertAlmostEqual(without_psutil["avail"], 25.0, places=6)
+
+        # Also verify the vm_stat fallback path when _darwin_host_vm_info64() is unavailable.
+        vm_stat_text = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                                    32768.\n"
+            "Pages active:                                1500000.\n"
+            "Pages inactive:                               917504.\n"
+            "Pages speculative:                             32768.\n"
+            "File-backed pages:                           1474560.\n"
+        )
+        with mock.patch.object(metrics_mod, "_darwin_host_vm_info64", return_value=None), \
+                mock.patch.object(metrics_mod, "psutil", fake_psutil), \
+                mock.patch.object(
+                    metrics_mod.subprocess,
+                    "check_output",
+                    side_effect=[str(96 * (1024 ** 3)) + "\n", vm_stat_text],
+                ):
+            fb = metrics_mod._darwin_vm_stat()
+        fake_psutil.virtual_memory.assert_not_called()
+        # free_nospec=0.5G, spec=0.5G, inactive=14.0G, file-backed=22.5G -> 0.5 + 22.5 = 23.0G
+        self.assertAlmostEqual(fb["avail"], 23.0, places=6)
+        self.assertAlmostEqual(fb["free"], 0.5, places=6)
+        self.assertAlmostEqual(fb["cache"], 22.5, places=6)
+
+    def test_darwin_host_vm_info64_platform_contract(self) -> None:
+        info = metrics_mod._darwin_host_vm_info64()
+        if sys.platform != "darwin":
+            self.assertIsNone(info)
+            return
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertGreater(info["total_bytes"], 0)
+        self.assertGreater(info["page_size"], 0)
+        mem = darwin_memory(**info)
+        self.assertGreater(mem["avail"], 0.0)
+        self.assertLessEqual(mem["avail"], mem["total"])
+        self.assertEqual(mem["headroom"], mem["avail"])
+        self.assertIsNone(mem["slab"])
 
     def test_stop_hook_across_claude_codex_agy(self) -> None:
         # Register 3 sessions (claude, codex, agy) + 1 subagent
