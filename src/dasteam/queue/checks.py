@@ -5,6 +5,7 @@ what a finished job's shards used against what they declared."""
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -278,14 +279,14 @@ def profile_hint(manifest: dict[str, Any], history: Any) -> str | None:
 def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
     """The shards whose working directory or a declared write lies in none of the job's
     repositories (`job_roots`, and the workspace as given), by id, each with the first such path
-    named: no host's checkouts hold it."""
-    roots = [*job_roots(manifest).values(), str(manifest.get("workspace") or "")]
-    roots = [r for r in roots if r]
+    named: no host's checkouts hold it. Symlinks are resolved so a path spelled through a symlink
+    into a repository is accepted while an escaping symlink is refused."""
+    roots = [os.path.realpath(r) for r in (*job_roots(manifest).values(), str(manifest.get("workspace") or "")) if r]
     got: dict[str, str] = {}
     for s in manifest.get("shards") or []:
         for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
                            *(("a write", str(w)) for w in s.get("writes") or [])]:
-            if not any(paths_inside(path, r) for r in roots):
+            if not path or not any(paths_inside(os.path.realpath(path), r) for r in roots):
                 got[s["id"]] = f"{what} {path}"
                 break
     return got

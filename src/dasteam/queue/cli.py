@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -238,14 +239,20 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
         deny_note = " (while the queue is busy, this refuses the job)"
     lines.append(f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\"{deny_note}")
     route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
-    store.send_message(
+    msg = store.send_message(
         topic=team,
         sender=f"queue.{queue_name}",
         to=route["to"],
         kind="approval",
         subject=f"[queue] {asker} asks for {_asked_words(job)}: job {job['id']}",
         body="\n".join(lines),
+        job_id=job["id"],
     )
+    if msg and msg.get("id") is not None:
+        try:
+            store.set_approval_message(job_id=job["id"], message_id=int(msg["id"]))
+        except UnknownMethod:
+            pass
 
 
 # A high job admitted while the queue is busy (`busy_admission = admitted`) waits for the decision.
@@ -594,8 +601,8 @@ def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
     return out
 
 
-# How the priority column marks a job's approval: awaiting an architect, or denied.
-_APPROVAL_MARKS = {"pending": "?", "denied": "✗"}
+# How the priority column marks a job's approval: awaiting an architect, denied, or lapsed.
+_APPROVAL_MARKS = {"pending": "?", "denied": "✗", "lapsed": "-"}
 
 
 def _class_shown(job: dict[str, Any]) -> str:
@@ -606,7 +613,8 @@ def _class_shown(job: dict[str, Any]) -> str:
 
 def _prio_shown(job: dict[str, Any]) -> str:
     """The priority column: `excl` for a job with exclusive shards, which hold their host
-    above every class (`excl?` while awaiting approval, `excl✗` once denied); else its class."""
+    above every class (`excl?` while awaiting approval, `excl✗` once denied, `excl-` once lapsed);
+    else its class."""
     if _exclusive_shards(job["manifest"]):
         return "excl" + _APPROVAL_MARKS.get(str(job.get("approval")), "")
     return _class_shown(job)
@@ -619,6 +627,7 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
         "pending": "awaiting an architect's approval",
         "approved": f"approved by {job.get('approved_by')}",
         "denied": f"denied by {job.get('approved_by')}",
+        "lapsed": f"approval lapsed: job {job.get('state')}",
     }.get(str(job.get("approval")), "")
     # An exclusive job's priority column says `excl`: its class is spelled out here.
     lines = [f"  class: {_class_shown(job)}"] if _exclusive_shards(job["manifest"]) else []
@@ -1663,10 +1672,41 @@ def cmd_resume(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     return 0
 
 
+def _queue_tick_if_reachable(
+    config: DasteamConfig | None,
+    args: argparse.Namespace,
+    queue_name: str,
+    store: Any = None,
+) -> dict[str, Any] | None:
+    """Read the queue's last_tick when the store is reachable; None when a sandbox or offline store blocks it."""
+    opened = False
+    try:
+        if store is None:
+            cfg = config if config is not None else load_config(home=args.home, url=args.url, token=args.token)
+            store = open_store(cfg)
+            opened = True
+        return store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    except (OSError, sqlite3.Error, RuntimeError):
+        return None
+    finally:
+        if opened and isinstance(store, LocalStore):
+            store.close()
+
+
 def cmd_load(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`load`."""
     m = HostSampler().sample(0.25)
-    tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    if not queue_name:
+        if bg is None:
+            if args.queue_file:
+                bg = _load_graph_if_any(args)
+            else:
+                try:
+                    bg = _load_graph_if_any(args)
+                except OSError:
+                    bg = None
+        queue_name = bg.queue_name if bg else "default"
+    tick = _queue_tick_if_reachable(config, args, queue_name, store)
     if args.json:
         print(json.dumps({"host": m.to_dict(), "tick": tick}, indent=2))
     else:
@@ -1805,6 +1845,8 @@ def run_cli(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.cmd == "load":
+        return cmd_load(args=args, bg=None, config=None, qcfg=None, queue_name=args.queue, store=None) or 0
     config = load_config(home=args.home, url=args.url, token=args.token)
     store = open_store(config)
     bg = _load_graph_if_any(args)

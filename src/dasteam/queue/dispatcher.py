@@ -2361,6 +2361,8 @@ class Dispatcher:
         if term:
             jr.job["state"] = term
             jr.job["ended_at"] = st.now
+            if jr.job.get("approval") == "pending":
+                jr.job["approval"] = "lapsed"
             self.store.update_job_state(
                 job_id=jr.job["id"], state=term, ended_at=st.now, shards=jr.shard_updates, build_hosts=jr.build_updates,
                 tree_unusable=jr.tree_unusable,

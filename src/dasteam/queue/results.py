@@ -60,16 +60,15 @@ class ResultError(Exception):
 # -- paths ---------------------------------------------------------------------------------------
 
 def rel_path(path: str, workspace: str, root: str) -> str | None:
-    """`path` (absolute, normalised, as the manifest keeps writes) relative to the repository root
-    `root` (a real path), or None when it lies outside it. The workspace may be named through a
-    symbolic link; its real path replaces it."""
-    ws = os.path.normpath(workspace)
-    p = os.path.normpath(path)
-    if p == ws or p.startswith(ws.rstrip(os.sep) + os.sep):
-        p = os.path.realpath(ws) + p[len(ws):]
-    else:
-        p = os.path.realpath(p)
-    rel = os.path.relpath(p, root)
+    """`path` (absolute, as the manifest keeps writes) relative to the repository root `root`
+    (a real path), or None when it lies outside it. Symlinks along `path` are resolved so a path
+    spelled through a symlink into the repository is accepted while an escaping symlink is
+    refused."""
+    if not path or not root:
+        return None
+    p = os.path.realpath(path)
+    r = os.path.realpath(root)
+    rel = os.path.relpath(p, r)
     if rel == os.curdir:
         return "."
     if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):

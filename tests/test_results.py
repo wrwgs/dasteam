@@ -416,6 +416,19 @@ with mock.patch.object(results.os, "rename", kill_after_rename):
         self.assertEqual(manifest["source"]["writes"], {"W": ["res"], "I": ["out/log"], "B": ["out"]})
         self.assertEqual(unreturned, {"O": "writes-outside", "I": "writes-ignored"})
 
+    def test_rel_path_accepts_symlinked_repo_and_refuses_escaping_symlink(self) -> None:
+        repo_link = self.tmp / "ws-link"
+        os.symlink(self.ws, repo_link)
+        outside = self.tmp / "outside"
+        (outside / "sub").mkdir(parents=True)
+        os.symlink(outside, self.ws / "escape")
+        os.symlink(outside / "sub", self.ws / "escape-sub")
+        self.assertEqual(results.rel_path(str(repo_link / "res" / "new.txt"), str(self.ws), self.snap.root),
+                         "res/new.txt")
+        self.assertIsNone(results.rel_path(str(self.ws / "escape" / "x"), str(self.ws), self.snap.root))
+        self.assertIsNone(results.rel_path(str(self.ws / "escape"), str(self.ws), self.snap.root))
+        self.assertIsNone(results.rel_path(str(self.ws / "escape-sub" / ".."), str(self.ws), self.snap.root))
+
 
 # -- placement -----------------------------------------------------------------------------------
 

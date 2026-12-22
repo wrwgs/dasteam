@@ -62,9 +62,9 @@ PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
 def effective_prio(job: dict[str, Any]) -> str:
     """The class a job is scheduled in. `high` needs an architect's approval: while it is pending,
-    or after a denial, the job runs as `medium`. A job without a recorded approval keeps its class."""
+    after a denial, or once it lapsed, the job runs as `medium`. A job without a recorded approval keeps its class."""
     prio = str(job.get("prio") or "medium")
-    if prio == "high" and job.get("approval") in ("pending", "denied"):
+    if prio == "high" and job.get("approval") in ("pending", "denied", "lapsed"):
         return "medium"
     return prio
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})

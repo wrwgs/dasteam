@@ -32,18 +32,18 @@ from dasteam.tui.snapshot import collect
 from dasteam.queue import source
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
-from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
+from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery, default_estimate, weights_path
 from dasteam.queue.estimator import Estimator
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
-from dasteam.queue.workload_model import shard_tokens
+from dasteam.queue.workload_model import LEGACY_PREFIX, shard_tokens
 from dasteam.store.db import LocalStore
 from cluster import COORDINATOR, Cluster
 from test_git_source import commit_workspace
 
-TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
+TINY = Dims(buckets=16, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
 D = (1.5, 3.0, 2.0, 40.0)  # a default's estimate: typical and high peak GiB, cores, expected s
 
 
@@ -157,6 +157,17 @@ class TestOutcomeLog(unittest.TestCase):
         if shards is None:
             shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
                        "cores": 1, "expected_s": 2.0, "after": []} for i in range(2)]
+        if weights:
+            # Fail loudly in setup if TINY.buckets ever collides raw vs legacy:-prefixed tokens as a
+            # multiset for the command under test (which would make roll assertions blind to the prefix).
+            for s in shards:
+                raw_toks = normalize_cmd_tokens(s["cmd"])
+                pref_toks = [LEGACY_PREFIX + t for t in raw_toks]
+                self.assertNotEqual(
+                    sorted(bucket(t, TINY.buckets) for t in raw_toks),
+                    sorted(bucket(t, TINY.buckets) for t in pref_toks),
+                    f"bucket multiset collision for {raw_toks!r} vs {pref_toks!r} at buckets={TINY.buckets}",
+                )
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
         size_inputs(m)  # as `queue submit` does
         snap = commit_workspace(ws, git_root, m)
@@ -200,6 +211,38 @@ class TestOutcomeLog(unittest.TestCase):
                                                                           d.remaining_s, d.remaining_hi_s, d.peak_gib,
                                                                           d.peak_hi_gib)])
                     self.assertEqual(len(x["model"]), 8)
+            finally:
+                w.close()
+
+    def test_roll_assertions_reject_wrong_and_unprefixed_tokens(self) -> None:
+        # Negative control: replacing shard_tokens with either raw unprefixed tokens or unrelated
+        # wrong tokens must fail the roll match regardless of the interpreter's basename.
+        with tempfile.TemporaryDirectory() as td:
+            home, lines, m, _ = self.run_two(td, weights=True)
+            self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
+            specs = {s["id"]: s for s in m["shards"]}
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                for x in lines:
+                    spec = specs[x["shard"]]
+                    raw = normalize_cmd_tokens(spec["cmd"])
+                    d_in = default_estimate(History([]), spec)
+
+                    def rolls_for(tok_fn) -> list[list[float]]:
+                        toks = tok_fn(spec, raw)
+                        nbs = [
+                            tok_fn(specs[o], normalize_cmd_tokens(specs[o]["cmd"]))
+                            for o in specs
+                            if o != x["shard"]
+                        ]
+                        return [
+                            [round(v, 4) for v in w.roll(toks, None, n, COORDINATOR, d_in, None)]
+                            for n in ([], nbs)
+                        ]
+
+                    self.assertIn(x["model"], rolls_for(shard_tokens))
+                    self.assertNotIn(x["model"], rolls_for(lambda _s, toks: list(toks)))
+                    self.assertNotIn(x["model"], rolls_for(lambda _s, _toks: ["wrong", "tokens"]))
             finally:
                 w.close()
 

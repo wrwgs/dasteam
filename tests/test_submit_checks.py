@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
@@ -15,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue import checks
+from dasteam.queue import archive, checks, rewrite
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
@@ -365,6 +366,231 @@ class TestHighPriorityApproval(_CliCase):
         self.assertNotEqual(why, "approval")
 
 
+class TestLapsedApproval(_CliCase):
+    def _approval_msg_id(self, job_id: str) -> int | None:
+        rows = self.store.query_sql(f"SELECT approval_msg_id FROM jobs WHERE id = '{job_id}'")
+        return rows[0]["approval_msg_id"] if rows else None
+
+    def test_ended_pending_job_lapses_display_refusal_and_one_passive_followup(self) -> None:
+        rc, out, _ = self.submit("Hector", "--prio", "high", "--reason", "release blocker")
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        req = self.mail("approval")[-1]
+        self.assertEqual(req["job_id"], jid)
+        self.assertEqual(self._approval_msg_id(jid), req["id"])
+
+        self.store.update_job_state(job_id=jid, state="done", ended_at=now_ts())
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], effective_prio(job)), ("lapsed", "medium"))
+
+        for argv in (("show", jid), ("show", jid, "--full"), ("list", "--all"), ("status", jid)):
+            rc, txt, _ = self.q(*argv)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("high?", txt, argv)
+            self.assertNotIn("awaiting an architect's approval", txt, argv)
+            self.assertIn("medium", txt, argv)
+        self.assertIn("high: release blocker (approval lapsed: job done)", self.q("show", jid)[1])
+        self.assertIn("high: release blocker (approval lapsed: job done)", self.q("show", jid, "--full")[1])
+
+        for argv in (("approve", jid, "--who", "Priam"), ("deny", jid, "too late", "--who", "Priam")):
+            rc, _, err = self.q(*argv)
+            self.assertEqual(rc, 64)
+            self.assertIn(f"job {jid} is not awaiting approval (lapsed: job done)", err)
+
+        thread = self.store.get_thread(req["id"])
+        self.assertEqual(len(thread), 2)
+        lapse = thread[1]
+        self.assertEqual(lapse["priority"], "fyi")
+        self.assertEqual(lapse["kind"], "approval")
+        self.assertEqual(lapse["reply_to"], req["id"])
+        self.assertEqual(lapse["to"], ["Priam"])
+        self.assertEqual(lapse["job_id"], jid)
+        self.assertEqual(lapse["body"], f"lapsed: job {jid} ended (done); no action needed")
+
+        # Repeated terminal update_job_state does not append a second follow-up.
+        self.store.update_job_state(job_id=jid, state="done", ended_at=now_ts())
+        self.assertEqual(len(self.store.get_thread(req["id"])), 2)
+
+        # Late reader: request is actionable, follow-up is passive (fyi); reading with fyi gets both in order.
+        probe = self.store.unread(agent="Priam", topics=["t"])
+        self.assertEqual((probe["actionable_count"], probe["passive_count"]), (1, 1))
+        batch = self.store.check_inbox(agent="Priam", topics=["t"], include_fyi=True)
+        self.assertEqual([m["id"] for m in batch["messages"]], [req["id"], lapse["id"]])
+
+    def test_no_lapsed_followup_for_approved_denied_lowered_or_never_asked_jobs(self) -> None:
+        # Approved job ends: stays approved, no lapse follow-up.
+        jid_ok = self.submit("Hector", "--prio", "high", "--reason", "blocker")[1].split()[0]
+        req_ok = self.mail("approval")[-1]
+        self.assertEqual(self.q("approve", jid_ok, "--who", "Priam")[0], 0)
+        self.store.update_job_state(job_id=jid_ok, state="done", ended_at=now_ts())
+        self.assertEqual(self.store.get_job(jid_ok)["approval"], "approved")
+        self.assertEqual(len(self.store.get_thread(req_ok["id"])), 1)
+
+        # Denied job ends: stays denied, no lapse follow-up.
+        jid_no = self.submit("Hector", "--prio", "high", "--reason", "routine")[1].split()[0]
+        req_no = self.mail("approval")[-1]
+        self.assertEqual(self.q("deny", jid_no, "not urgent", "--who", "Priam")[0], 0)
+        self.store.update_job_state(job_id=jid_no, state="done", ended_at=now_ts())
+        self.assertEqual(self.store.get_job(jid_no)["approval"], "denied")
+        self.assertEqual(len(self.store.get_thread(req_no["id"])), 1)
+
+        # Lowered high -> medium job ends: no approval pending, no lapse follow-up.
+        jid_lo = self.submit("Hector", "--prio", "high", "--reason", "nevermind")[1].split()[0]
+        req_lo = self.mail("approval")[-1]
+        self.assertEqual(self.q("prio", jid_lo, "medium", "--who", "Hector")[0], 0)
+        self.store.update_job_state(job_id=jid_lo, state="done", ended_at=now_ts())
+        self.assertIsNone(self.store.get_job(jid_lo)["approval"])
+        self.assertIsNone(self._approval_msg_id(jid_lo))
+        self.assertEqual(len(self.store.get_thread(req_lo["id"])), 1)
+
+        # Never-asked medium job ends: no approval mail at all.
+        before = len(self.mail("approval"))
+        jid_plain = self.submit("Hector")[1].split()[0]
+        self.store.update_job_state(job_id=jid_plain, state="done", ended_at=now_ts())
+        self.assertIsNone(self.store.get_job(jid_plain)["approval"])
+        self.assertEqual(len(self.mail("approval")), before)
+
+    def test_raised_prio_and_exclusive_jobs_lapse_when_ended_pending(self) -> None:
+        # Raised to high via `queue prio`, then fails before approval.
+        jid = self.submit("Hector")[1].split()[0]
+        self.assertEqual(self.q("prio", jid, "high", "--reason", "urgent", "--who", "Hector")[0], 0)
+        req = self.mail("approval")[-1]
+        self.assertEqual(self._approval_msg_id(jid), req["id"])
+        self.store.update_job_state(job_id=jid, state="failed", ended_at=now_ts())
+        self.assertEqual(self.store.get_job(jid)["approval"], "lapsed")
+        show = self.q("show", jid)[1]
+        self.assertNotIn("high?", show)
+        self.assertIn("high: urgent (approval lapsed: job failed)", show)
+        thread = self.store.get_thread(req["id"])
+        self.assertEqual(len(thread), 2)
+        self.assertEqual(thread[1]["priority"], "fyi")
+        self.assertEqual(thread[1]["body"], f"lapsed: job {jid} ended (failed); no action needed")
+
+        # Exclusive job cancelled while awaiting approval.
+        jid_ex = self.submit("Hector", "--exclusive", "quiet bench")[1].split()[0]
+        req_ex = self.mail("approval")[-1]
+        self.store.update_job_state(job_id=jid_ex, state="cancelled", ended_at=now_ts())
+        self.assertEqual(self.store.get_job(jid_ex)["approval"], "lapsed")
+        show_ex = self.q("show", jid_ex)[1]
+        self.assertNotIn("excl?", show_ex)
+        self.assertIn("excl-", show_ex)
+        self.assertIn("exclusive: quiet bench (approval lapsed: job cancelled)", show_ex)
+        thread_ex = self.store.get_thread(req_ex["id"])
+        self.assertEqual(len(thread_ex), 2)
+        self.assertEqual(thread_ex[1]["priority"], "fyi")
+        self.assertEqual(thread_ex[1]["body"], f"lapsed: job {jid_ex} ended (cancelled); no action needed")
+
+    def test_historical_ended_pending_job_displays_and_refuses_as_lapsed(self) -> None:
+        jid = self.submit("Hector", "--prio", "high", "--reason", "pre-fix job")[1].split()[0]
+        req = self.mail("approval")[-1]
+        self.store.close()
+        conn = sqlite3.connect(self.cfg.db_path)
+        try:
+            conn.execute(
+                "UPDATE jobs SET state = 'done', approval = 'pending', approval_msg_id = NULL WHERE id = ?",
+                (jid,),
+            )
+            conn.execute("PRAGMA user_version = 50")
+            conn.commit()
+        finally:
+            conn.close()
+        self.store = LocalStore(self.cfg)
+
+        self.assertEqual(self.store.get_job(jid)["approval"], "lapsed")
+        self.assertEqual(len(self.store.get_thread(req["id"])), 1)
+        show = self.q("show", jid)[1]
+        self.assertNotIn("high?", show)
+        self.assertNotIn("awaiting an architect's approval", show)
+        self.assertIn("medium", show)
+        self.assertIn("high: pre-fix job (approval lapsed: job done)", show)
+        self.assertNotIn("high?", self.q("list", "--all")[1])
+        rc, _, err = self.q("approve", jid, "--who", "Priam")
+        self.assertEqual(rc, 64)
+        self.assertIn(f"job {jid} is not awaiting approval (lapsed: job done)", err)
+
+    def test_fast_job_ending_before_set_approval_message_still_posts_once(self) -> None:
+        manifest = {
+            "version": 1,
+            "workspace": str(self.ws),
+            "reasons": {"high": "fast"},
+            "shards": [{"id": "s1", "kind": "task", "cmd": ["true"], "after": [], "cores": 1, "expected_s": 1.0}],
+        }
+        job = self.store.submit_job(
+            queue_name="default", who="Hector", team="t", prio="high", label="fast",
+            manifest=manifest, approval="pending",
+        )
+        jid = job["id"]
+        self.store.update_job_state(job_id=jid, state="done", ended_at=now_ts())
+        self.assertEqual(self.store.get_job(jid)["approval"], "lapsed")
+        self.assertIsNone(self._approval_msg_id(jid))
+
+        req = self.store.send_message(
+            topic="t", sender="queue.default", to=["Priam"], kind="approval",
+            subject=f"[queue] Hector asks for high priority: job {jid}",
+            body=f"Approve: queue approve {jid}", job_id=jid,
+        )
+        res1 = self.store.set_approval_message(job_id=jid, message_id=req["id"])
+        self.assertTrue(res1["lapsed"])
+        thread = self.store.get_thread(req["id"])
+        self.assertEqual(len(thread), 2)
+        self.assertEqual(thread[1]["priority"], "fyi")
+        self.assertEqual(thread[1]["body"], f"lapsed: job {jid} ended (done); no action needed")
+
+        # Idempotent on repeated set_approval_message and repeated update_job_state.
+        res2 = self.store.set_approval_message(job_id=jid, message_id=req["id"])
+        self.assertFalse(res2["lapsed"])
+        self.store.update_job_state(job_id=jid, state="done", ended_at=now_ts())
+        self.assertEqual(len(self.store.get_thread(req["id"])), 2)
+
+    def test_set_approval_message_over_remote_store_rpc(self) -> None:
+        import threading
+        from dasteam.daemon.server import start_daemon
+        from dasteam.store.client import RemoteStore
+        from dasteam.util import UnknownMethod
+
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            remote = RemoteStore(self.cfg, url)
+            manifest = {
+                "version": 1,
+                "workspace": str(self.ws),
+                "reasons": {"high": "rpc"},
+                "shards": [{"id": "s1", "kind": "task", "cmd": ["true"], "after": [], "cores": 1, "expected_s": 1.0}],
+            }
+            job = remote.submit_job(
+                queue_name="default", who="Hector", team="t", prio="high", label="rpc",
+                manifest=manifest, approval="pending",
+            )
+            jid = job["id"]
+            req = remote.send_message(
+                topic="t", sender="queue.default", to=["Priam"], kind="approval",
+                subject=f"[queue] Hector asks for high priority: job {jid}",
+                body=f"Approve: queue approve {jid}", job_id=jid,
+            )
+            res = remote.set_approval_message(job_id=jid, message_id=req["id"])
+            self.assertEqual(res["approval_msg_id"], req["id"])
+            remote.update_job_state(job_id=jid, state="done", ended_at=now_ts())
+            thread = remote.get_thread(message_id=req["id"])
+            self.assertEqual(len(thread), 2)
+            self.assertEqual(thread[1]["priority"], "fyi")
+            self.assertEqual(thread[1]["body"], f"lapsed: job {jid} ended (done); no action needed")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
+        # Older daemon without set_approval_message: _request_approval degrades cleanly.
+        with mock.patch.object(LocalStore, "set_approval_message", side_effect=UnknownMethod("method not allowed: set_approval_message"), create=True):
+            rc, out, err = self.submit("Hector", "--prio", "high", "--reason", "older daemon")
+            self.assertEqual(rc, 0, err)
+            jid2 = out.split()[0]
+            self.assertEqual(self.store.get_job(jid2)["approval"], "pending")
+            self.assertIsNone(self._approval_msg_id(jid2))
+
+
 class TestSubmitHints(_CliCase):
     def test_long_dropped_when_history_says_short(self) -> None:
         cmd = ("python3", "-c", "pass")
@@ -465,6 +691,140 @@ class TestSubmitHints(_CliCase):
         self.assertEqual(rc, 64)
         self.assertIn("split into characters", err)
         self.assertEqual(self.submit("Hector", cmd=("make", "-j", "8", "a", "b", "c", "d", "e", "f"))[0], 0)
+
+
+class TestWritesSymlinks(_CliCase):
+    """#5988: `--writes` / `outputs` spelled through a symlink into the repository is accepted and
+    canonicalized; an escaping symlink (pointing outside the job's repositories) is refused."""
+
+    def test_writes_spelled_through_symlinked_repo_and_parent_are_accepted(self) -> None:
+        base = self.ws.parent
+        repo_link = base / "repo-link"
+        os.symlink(self.ws, repo_link)
+        parent_link = base / "parent-link"
+        os.symlink(base, parent_link)
+        (self.ws / "sub").mkdir()
+        sub_link = base / "sub-link"
+        os.symlink(self.ws / "sub", sub_link)
+        os.symlink(self.ws / "sub", self.ws / "alias")
+
+        cases = [
+            ("symlinked repo cwd and writes", repo_link, repo_link / "out", "out"),
+            ("real cwd with symlinked repo writes", self.ws, repo_link / "nested" / "out", "nested/out"),
+            ("symlinked parent cwd and writes", parent_link / "ws", parent_link / "ws" / "out", "out"),
+            ("external symlink into repo subdir", self.ws, sub_link / "file.txt", "sub/file.txt"),
+            ("internal symlink inside repo", self.ws, self.ws / "alias" / "file.txt", "sub/file.txt"),
+        ]
+        for name, cwd, write_path, expected_rel in cases:
+            with self.subTest(name=name):
+                rc, out, err = self.q("submit", "--who", "Hector", "--cwd", str(cwd),
+                                      "--writes", str(write_path), "--", "true")
+                self.assertEqual(rc, 0, err)
+                job = self.store.get_job(out.split()[0])
+                assert job is not None
+                spec = job["manifest"]["shards"][0]
+                src = job["manifest"]["source"]
+                expected_abs = str(self.ws / expected_rel)
+                self.assertEqual(spec["writes"], [expected_abs])
+                self.assertEqual(src["writes"]["main"], [expected_rel])
+                self.assertEqual(archive.rooted(spec["writes"][0], {"self": src["root"]}), f"self/{expected_rel}")
+                mapped = rewrite.rewrite_run_spec(
+                    {"cwd": spec["cwd"], "cmd": spec["cmd"], "output_paths": spec["writes"]},
+                    src["root"], "/checkouts/co-1",
+                )
+                self.assertEqual(mapped["output_paths"], [f"/checkouts/co-1/{expected_rel}"])
+
+        # Manifest submission with symlinked write paths (both task and build shards).
+        mf = base / "symlink-writes.json"
+        mf.write_text(json.dumps({
+            "version": 1,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "b", "kind": "build", "cmd": ["true"], "outputs": [str(parent_link / "ws" / "out")]},
+                {"id": "t", "kind": "task", "after": ["b"], "cmd": ["true"], "outputs": [str(repo_link / "res")]},
+            ],
+        }))
+        rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+        self.assertEqual(rc, 0, err)
+        job = self.store.get_job(out.split()[0])
+        assert job is not None
+        by_id = {s["id"]: s for s in job["manifest"]["shards"]}
+        self.assertEqual(by_id["b"]["writes"], [str(self.ws / "out")])
+        self.assertEqual(by_id["t"]["writes"], [str(self.ws / "res")])
+        self.assertEqual(job["manifest"]["source"]["writes"], {"b": ["out"], "t": ["res"]})
+
+        # Concurrent shards spelling the same write via symlink vs real path still conflict.
+        mf_overlap = base / "symlink-overlap.json"
+        mf_overlap.write_text(json.dumps({
+            "version": 1,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "a", "kind": "build", "cmd": ["true"], "outputs": [str(repo_link / "out")]},
+                {"id": "b", "kind": "build", "cmd": ["true"], "outputs": [str(self.ws / "out")]},
+            ],
+        }))
+        rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf_overlap))
+        self.assertEqual(rc, 64, err)
+        self.assertIn("overlapping writes", err)
+
+    def test_writes_through_escaping_symlink_are_refused(self) -> None:
+        base = self.ws.parent
+        outside = base / "outside"
+        (outside / "sub").mkdir(parents=True)
+        os.symlink(outside, self.ws / "escape")
+        os.symlink(outside / "missing", self.ws / "dangling-escape")
+        os.symlink(outside / "sub", self.ws / "escape-sub")
+        outside_link = base / "outside-link"
+        os.symlink(outside, outside_link)
+        repo_link = base / "repo-link"
+        os.symlink(self.ws, repo_link)
+
+        cases = [
+            ("abs write under escaping symlink", self.ws, str(self.ws / "escape" / "file.txt")),
+            ("rel write under escaping symlink", self.ws, "escape/file.txt"),
+            ("escaping symlink itself", self.ws, str(self.ws / "escape")),
+            ("dangling escaping symlink", self.ws, str(self.ws / "dangling-escape")),
+            ("symlinked repo plus escaping symlink", repo_link, str(repo_link / "escape" / "file.txt")),
+            ("escaping symlink with dotdot", self.ws, str(self.ws / "escape-sub" / "..")),
+            ("external symlink pointing outside", self.ws, str(outside_link / "file.txt")),
+        ]
+        for name, cwd, write_arg in cases:
+            with self.subTest(name=name):
+                rc, _, err = self.q("submit", "--who", "Hector", "--cwd", str(cwd),
+                                    "--writes", write_arg, "--", "true")
+                self.assertEqual(rc, 64, err)
+                self.assertIn("lies outside the job's repositories", err)
+                self.assertIn("the job is not queued", err)
+
+        # Manifest submission with escaping symlink (both build and task shards).
+        for kind in ("build", "task"):
+            with self.subTest(manifest_kind=kind):
+                mf = base / f"escape-{kind}.json"
+                mf.write_text(json.dumps({
+                    "version": 1,
+                    "workspace": str(self.ws),
+                    "shards": [
+                        {"id": "s", "kind": kind, "after": [], "cmd": ["true"],
+                         "outputs": [str(self.ws / "escape" / "file.txt")]},
+                    ],
+                }))
+                rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+                self.assertEqual(rc, 64, err)
+                self.assertIn("lies outside the job's repositories", err)
+
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
+
+        # Direct call to outside_repositories with un-canonicalized escaping symlinks in writes and cwd.
+        raw_manifest = {
+            "workspace": str(self.ws),
+            "source": {"root": str(self.ws)},
+            "shards": [
+                {"id": "w", "cwd": str(self.ws), "writes": [str(self.ws / "escape" / "file.txt")]},
+                {"id": "c", "cwd": str(self.ws / "escape"), "writes": []},
+            ],
+        }
+        outside_hits = checks.outside_repositories(raw_manifest)
+        self.assertEqual(set(outside_hits), {"w", "c"})
 
 
 class TestJobIds(_CliCase):

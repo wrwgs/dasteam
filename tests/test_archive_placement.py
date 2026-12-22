@@ -50,13 +50,13 @@ def _workers(*names: str) -> list[WorkerView]:
             *[_view(n, 16.0) for n in names]]
 
 
-def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False) -> dict[str, Any]:
+def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False, via: str | None = None) -> dict[str, Any]:
     """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown);
     `bound`: B's outputs are bound to the path they were built at (`bound_outputs`)."""
     build = {**_spec("B", kind="build"), **({"bound_outputs": True} if bound else {})}
     job = _job("j", [build, *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
                states={"B": "done"})
-    job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": None,
+    job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": via,
                            "out_bytes": out_bytes}]
     return job
 
@@ -83,6 +83,15 @@ class TestFetchOrBuild(unittest.TestCase):
         # The same backlog as above, where a fetch is sooner: bound outputs are never fetched, so
         # no pack is asked and the build runs on the host that needs them, at its own time.
         res = _plan([_backlog(bound=True)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual(res.fetch, {})
+        self.assertEqual(res.packs, [])
+        self.assertEqual(_ready(res), {600.0})
+
+    def test_a_bound_build_held_via_key_is_built_not_fetched(self) -> None:
+        # Same bound build when the source row holds outputs via a key match (via='key'):
+        # a consumer on another host still builds there, with no pack and no fetch.
+        res = _plan([_backlog(bound=True, via="key")], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.fetch, {})
         self.assertEqual(res.packs, [])

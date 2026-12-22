@@ -246,7 +246,7 @@ The page sends `POST /api/jobs/prio` `{"id", "prio"}` and `POST /api/jobs/cancel
 | `◔` `▤` | machine details | backpressure: CPU throttled, memory reclaim |
 | `offline` | Machines | no heartbeat for 30 s (the row stays an hour) |
 | `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |
-| `high?`, `excl?`, `excl✗` | `queue list` | approval pending; denied |
+| `high?`, `excl?`, `excl✗`, `excl-` | `queue list` | approval pending; denied; lapsed |
 | bold / grey `ᵈ`, `✓ ✗ …`, `↓` | PRs | ready / draft; required checks passed, failed, pending; stacked on another PR |
 
 ## `dasteam top`

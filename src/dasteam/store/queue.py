@@ -138,6 +138,8 @@ class QueueMixin:
             row = conn.execute("SELECT approval, state, busy_admission FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
+            if row["approval"] == "lapsed":
+                raise UsageError(f"job {job_id} is not awaiting approval (lapsed: job {row['state']})")
             if row["approval"] != "pending" or row["state"] not in ("queued", "running"):
                 raise UsageError(f"job {job_id} is not awaiting approval")
             if refuse_busy and row["busy_admission"] != "admitted":
@@ -148,6 +150,77 @@ class QueueMixin:
                  "refused" if refuse_busy else row["busy_admission"], job_id),
             )
         return self.get_job(job_id) or {}
+
+    @staticmethod
+    def _post_approval_lapsed(
+        conn: sqlite3.Connection, *, job_id: str, final_state: str, request_msg_id: int, ts: float,
+    ) -> int | None:
+        """Append one passive (fyi) follow-up to `request_msg_id`'s thread and recipients inside
+        the write transaction that transitioned `job_id`'s approval from `pending` to `lapsed`."""
+        req = conn.execute(
+            "SELECT id, topic, thread_id, sender, sender_disp FROM messages WHERE id = ?",
+            (int(request_msg_id),),
+        ).fetchone()
+        if not req:
+            return None
+        recips = conn.execute(
+            "SELECT recipient, recipient_disp FROM message_recipients WHERE message_id = ? AND delivery = 'to'",
+            (int(request_msg_id),),
+        ).fetchall()
+        if not recips:
+            return None
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE topic = ?", (req["topic"],)
+        ).fetchone()[0]
+        text = f"lapsed: job {job_id} ended ({final_state}); no action needed"
+        subject = f"[queue] job {job_id} approval lapsed ({final_state})"
+        cur = conn.execute(
+            "INSERT INTO messages(topic, seq, sender, sender_disp, kind, priority, subject, body, reply_to, "
+            "thread_id, task_id, job_id, broadcast, created_at, origin_topic) "
+            "VALUES (?, ?, ?, ?, 'approval', 'fyi', ?, ?, ?, ?, NULL, ?, 0, ?, NULL)",
+            (req["topic"], seq, req["sender"], req["sender_disp"], subject, text,
+             int(req["id"]), int(req["thread_id"]), job_id, ts),
+        )
+        msg_id = int(cur.lastrowid)
+        for r in recips:
+            conn.execute(
+                "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'to')",
+                (msg_id, r["recipient"], r["recipient_disp"]),
+            )
+        return msg_id
+
+    def set_approval_message(self, *, job_id: str, message_id: int) -> dict[str, Any]:
+        """Record the approval request message id with `job_id`'s approval state (`_request_approval`).
+        If the job already ended while its approval was pending (before the message id was recorded),
+        ensure `approval = 'lapsed'` and append the one passive follow-up now."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT state, approval, approval_msg_id FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                raise UsageError(f"job {job_id!r} not found")
+            if row["approval_msg_id"] is not None:
+                return {"job_id": job_id, "approval_msg_id": int(row["approval_msg_id"]), "lapsed": False}
+            if row["approval"] == "pending" and row["state"] in ("queued", "running"):
+                conn.execute("UPDATE jobs SET approval_msg_id = ? WHERE id = ?", (int(message_id), job_id))
+                return {"job_id": job_id, "approval_msg_id": int(message_id), "lapsed": False}
+            if row["approval"] in ("pending", "lapsed") and row["state"] in ("done", "failed", "cancelled"):
+                conn.execute(
+                    "UPDATE jobs SET approval = 'lapsed', approval_msg_id = ? WHERE id = ?",
+                    (int(message_id), job_id),
+                )
+                lapsed_msg_id = self._post_approval_lapsed(
+                    conn, job_id=job_id, final_state=row["state"], request_msg_id=int(message_id), ts=ts,
+                )
+                return {
+                    "job_id": job_id,
+                    "approval_msg_id": int(message_id),
+                    "lapsed": True,
+                    "lapsed_msg_id": lapsed_msg_id,
+                }
+            return {"job_id": job_id, "approval_msg_id": None, "lapsed": False}
 
     def team_architects(self, *, topic: str) -> list[str]:
         """The architects of team `topic` who have not left or retired (display names)."""
@@ -210,6 +283,7 @@ class QueueMixin:
                 return None
             d = dict(row)
             d.pop("submitted", None)  # for audit only
+            d.pop("approval_msg_id", None)  # store-internal: links pending approval to its request mail
             d["manifest"] = json.loads(d["manifest"])
             d["tree_unusable"] = json.loads(d["tree_unusable"] or "[]")
             d["cancel_shards"] = json.loads(d.pop("cancel_shards_json", "[]"))
@@ -384,8 +458,10 @@ class QueueMixin:
         by_key, by_disp = validate_agent(by)
         ts = now_ts()
         with self._tx(write=True) as conn:
-            row = conn.execute("SELECT queue_name, who, team, prio, state, manifest FROM jobs WHERE id = ?",
-                               (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT queue_name, who, team, prio, state, approval, approval_msg_id, manifest FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
             if not row:
                 raise NotFound(f"job {job_id!r} not found")
             if row["state"] not in ("queued", "running"):
@@ -406,8 +482,11 @@ class QueueMixin:
                 manifest.pop("reasons", None)
             manifest.setdefault("prio_changes", []).append(
                 {"t": round(ts, 3), "by": by_disp, "old": old, "new": prio, "approval": approval})
-            conn.execute("UPDATE jobs SET prio = ?, approval = ?, approved_by = ?, manifest = ? WHERE id = ?",
-                         (prio, approval, approved_by, json.dumps(manifest), job_id))
+            approval_msg_id = None if prio == "high" or approval != row["approval"] else row["approval_msg_id"]
+            conn.execute(
+                "UPDATE jobs SET prio = ?, approval = ?, approved_by = ?, approval_msg_id = ?, manifest = ? WHERE id = ?",
+                (prio, approval, approved_by, approval_msg_id, json.dumps(manifest), job_id),
+            )
         QueueEventLog(self.config.logs_dir, row["queue_name"]).event(
             "prio", ts, job=job_id, who=row["who"], by=by_disp, old=old, new=prio, approval=approval)
         return self.get_job(job_id) or {}
@@ -457,6 +536,7 @@ class QueueMixin:
                         (job_id, b["build_id"], b["host"], b["state"], b["run"], b.get("tree"),
                          b.get("started_at"), b.get("ended_at"), b.get("via"),
                          json.dumps(b["source"], sort_keys=True) if b.get("source") else None, b.get("out_bytes")))
+            lapse_msg_id: int | None = None
             sets: list[str] = []
             params: list[Any] = []
             if tree_unusable is not None:
@@ -465,6 +545,14 @@ class QueueMixin:
             if state is not None:
                 sets.append("state = ?")
                 params.append(state)
+                if state in ("done", "failed", "cancelled"):
+                    jrow = conn.execute(
+                        "SELECT approval, approval_msg_id FROM jobs WHERE id = ?", (job_id,)
+                    ).fetchone()
+                    if jrow and jrow["approval"] == "pending":
+                        sets.append("approval = 'lapsed'")
+                        if jrow["approval_msg_id"] is not None:
+                            lapse_msg_id = int(jrow["approval_msg_id"])
             if started_at is not None:
                 sets.append("started_at = COALESCE(started_at, ?)")
                 params.append(started_at)
@@ -477,6 +565,10 @@ class QueueMixin:
             if sets:
                 params.append(job_id)
                 conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", params)
+            if lapse_msg_id is not None and state is not None:
+                self._post_approval_lapsed(
+                    conn, job_id=job_id, final_state=state, request_msg_id=lapse_msg_id, ts=now_ts(),
+                )
 
             for sh in shards or []:
                 sh_sets: list[str] = []

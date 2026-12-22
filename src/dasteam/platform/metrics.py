@@ -145,8 +145,11 @@ def machine_metric_fields(metrics: HostMetrics, disk: DiskSpace | None) -> dict[
 def is_container() -> bool:
     if sys.platform != "linux":
         return False
-    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
-        return True
+    try:
+        if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+            return True
+    except OSError:
+        pass
     try:
         cg = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="replace")
         return any(tok in cg for tok in ("docker", "containerd", "kubepods", "lxc", "podman"))
@@ -177,7 +180,10 @@ def boot_id() -> str:
         except Exception:
             pass
     if psutil is not None:
-        return f"boot-{int(psutil.boot_time())}"
+        try:
+            return f"boot-{int(psutil.boot_time())}"
+        except Exception:
+            pass
     return "unknown"
 
 
@@ -326,24 +332,237 @@ def _linux_psi_level() -> str:
     return "normal"
 
 
-def _darwin_vm_stat() -> dict[str, float | None]:
-    """Return macOS memory fields (GiB) via sysctl + vm_stat (psutil for `avail` when present).
+# Mach host_statistics64(HOST_VM_INFO64) layout from <mach/vm_statistics.h> (up through REV6).
+_HOST_VM_INFO64 = 4
+_VM_STAT64_REV1_COUNT = 38  # integer_t count through external/internal/compressor fields
+_VM_STAT64_INACTIVE_SPLIT_COUNT = 86  # integer_t count through active/inactive internal/external split
 
-    `free` is free + speculative pages and `cache` is file-backed pages; macOS has no
-    reclaimable-slab counter, so `slab` is None and `headroom` equals `avail`.
+
+class _VMStatistics64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+        ("swapped_count", ctypes.c_uint64),
+        ("total_tag_storage_pages", ctypes.c_uint64),
+        ("nontag_pageable_tag_storage_pages", ctypes.c_uint64),
+        ("nontag_wired_tag_storage_pages", ctypes.c_uint64),
+        ("free_tag_storage_pages", ctypes.c_uint64),
+        ("tag_storing_tag_storage_pages", ctypes.c_uint64),
+        ("total_tagged_pages", ctypes.c_uint64),
+        ("resident_tagged_pages", ctypes.c_uint64),
+        ("compressed_tagged_pages", ctypes.c_uint64),
+        ("tagged_compressions", ctypes.c_uint64),
+        ("tagged_decompressions", ctypes.c_uint64),
+        ("compressed_tag_storage_bytes", ctypes.c_uint64),
+        ("speculative_pages_created", ctypes.c_uint64),
+        ("speculative_pages_activated", ctypes.c_uint64),
+        ("swap_count", ctypes.c_uint64),
+        ("empty_tag_storing_tag_storage_pages", ctypes.c_uint64),
+        ("executable_count", ctypes.c_uint64),
+        ("shared_region_count", ctypes.c_uint64),
+        ("boot_stolen_count", ctypes.c_uint64),
+        ("secluded_count", ctypes.c_uint64),
+        ("active_internal_count", ctypes.c_uint64),
+        ("inactive_internal_count", ctypes.c_uint64),
+        ("active_external_count", ctypes.c_uint64),
+        ("inactive_external_count", ctypes.c_uint64),
+        ("purgeable_pageable_count", ctypes.c_uint64),
+        ("purgeable_wired_count", ctypes.c_uint64),
+        ("background_internal_count", ctypes.c_uint64),
+        ("background_external_count", ctypes.c_uint64),
+        ("donated_count", ctypes.c_uint64),
+        ("realtime_count", ctypes.c_uint64),
+        ("max_mem_count", ctypes.c_uint64),
+        ("phantom_ghosts_found", ctypes.c_uint64),
+        ("phantom_ghosts_added", ctypes.c_uint64),
+    ]
+
+
+_VM_STAT64_COUNT = ctypes.sizeof(_VMStatistics64) // 4
+_LIBSYSTEM: Any = None
+
+
+def _darwin_libsystem() -> Any:
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.proc_pid_rusage.restype = ctypes.c_int
+        lib.mach_host_self.argtypes = []
+        lib.mach_host_self.restype = ctypes.c_uint32
+        lib.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
+        lib.host_page_size.restype = ctypes.c_int
+        lib.host_statistics64.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.host_statistics64.restype = ctypes.c_int
+        lib.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        lib.mach_port_deallocate.restype = ctypes.c_int
+        lib.sysctlbyname.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.sysctlbyname.restype = ctypes.c_int
+        _LIBSYSTEM = lib
+    return _LIBSYSTEM
+
+
+def darwin_memory(
+    *,
+    total_bytes: int,
+    page_size: int,
+    free_count: int,
+    speculative_count: int,
+    inactive_count: int,
+    external_page_count: int,
+    inactive_internal_count: int | None = None,
+) -> dict[str, float | None]:
+    """Compute macOS HostMetrics memory fields (GiB) from Mach VM page counters.
+
+    Available memory is what the kernel can hand out without taking active application pages:
+    truly free pages (`free_count - speculative_count`), all file-backed pages
+    (`external_page_count`, which already holds speculative, active file-backed, and inactive
+    file-backed pages), and inactive anonymous pages (`inactive_internal_count`). No page is
+    counted twice: `free_count` and `external_page_count` both include `speculative_count`, so
+    `free_count - speculative_count` removes the overlap; purgeable pages are omitted because
+    XNU does not split purgeable pageable pages between active and inactive, so adding them
+    would double-count inactive purgeable pages.
+
+    On macOS kernels before `HOST_VM_INFO64_REV6` (or the `vm_stat` fallback) where
+    `inactive_internal_count` is unavailable, inactive anonymous is bounded below by
+    `max(0, inactive_count - max(0, external_page_count - speculative_count))`, which preserves
+    zero double-counting and equals `max(free_nospec + external, free_count + inactive_count)`.
+    macOS has no reclaimable-slab counter, so `slab` is None and `headroom` equals `avail`.
     """
+    total_gib = total_bytes / GIB if total_bytes > 0 else 0.0
+    if page_size <= 0:
+        return {
+            "total": total_gib,
+            "avail": 0.0,
+            "used": total_gib,
+            "free": None,
+            "cache": None,
+            "slab": None,
+            "headroom": 0.0,
+        }
+    free_nospec = max(0, free_count - speculative_count)
+    ext = max(0, external_page_count)
+    if inactive_internal_count is not None:
+        inactive_anon = max(0, inactive_internal_count)
+    else:
+        ext_non_spec = max(0, ext - max(0, speculative_count))
+        inactive_anon = max(0, inactive_count - ext_non_spec)
+    avail_pages = free_nospec + ext + inactive_anon
+    avail_gib = avail_pages * page_size / GIB
+    if total_gib > 0.0:
+        avail_gib = min(avail_gib, total_gib)
+    return {
+        "total": total_gib,
+        "avail": avail_gib,
+        "used": max(0.0, total_gib - avail_gib),
+        "free": free_nospec * page_size / GIB,
+        "cache": ext * page_size / GIB,
+        "slab": None,
+        "headroom": avail_gib,
+    }
+
+
+def _darwin_host_vm_info64() -> dict[str, int | None] | None:
+    """Read macOS Mach `vm_statistics64` and `hw.memsize` directly through stdlib `ctypes`."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = _darwin_libsystem()
+        memsize = ctypes.c_uint64(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(memsize))
+        total_b = (
+            int(memsize.value)
+            if lib.sysctlbyname(b"hw.memsize", ctypes.byref(memsize), ctypes.byref(sz), None, 0) == 0
+            else 0
+        )
+        task_self = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
+        host = lib.mach_host_self()
+        try:
+            page_sz = ctypes.c_size_t(0)
+            if lib.host_page_size(host, ctypes.byref(page_sz)) != 0 or page_sz.value <= 0:
+                return None
+            st = _VMStatistics64()
+            count = ctypes.c_uint32(_VM_STAT64_COUNT)
+            if lib.host_statistics64(host, _HOST_VM_INFO64, ctypes.byref(st), ctypes.byref(count)) != 0:
+                return None
+        finally:
+            lib.mach_port_deallocate(task_self, host)
+        if count.value < _VM_STAT64_REV1_COUNT:
+            return None
+        page_size = int(page_sz.value)
+        if total_b <= 0 and count.value >= _VM_STAT64_COUNT and st.max_mem_count > 0:
+            total_b = int(st.max_mem_count) * page_size
+        inactive_internal = (
+            int(st.inactive_internal_count) if count.value >= _VM_STAT64_INACTIVE_SPLIT_COUNT else None
+        )
+        return {
+            "total_bytes": total_b,
+            "page_size": page_size,
+            "free_count": int(st.free_count),
+            "speculative_count": int(st.speculative_count),
+            "inactive_count": int(st.inactive_count),
+            "external_page_count": int(st.external_page_count),
+            "inactive_internal_count": inactive_internal,
+        }
+    except Exception:
+        return None
+
+
+def _darwin_vm_stat() -> dict[str, float | None]:
+    """Return macOS memory fields (GiB) from kernel VM counters via stdlib (independent of psutil).
+
+    Reads Mach `host_statistics64(HOST_VM_INFO64)` directly via `ctypes`, falling back to
+    `sysctl` + `vm_stat` if the Mach call is unavailable; both feed `darwin_memory()`.
+    """
+    info = _darwin_host_vm_info64()
+    if info is not None:
+        return darwin_memory(**info)
     total_b = 0
     try:
         total_b = int(
-            subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+            subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
         )
     except Exception:
         pass
-    total_gib = total_b / GIB if total_b else 0.0
     pages: dict[str, int] = {}
     page_sz = 16384
     try:
-        out = subprocess.check_output(["vm_stat"], text=True)
+        out = subprocess.check_output(["vm_stat"], text=True, stderr=subprocess.DEVNULL)
         m_ps = re.search(r"page size of (\d+) bytes", out)
         page_sz = int(m_ps.group(1)) if m_ps else page_sz
         for line in out.splitlines():
@@ -355,28 +574,28 @@ def _darwin_vm_stat() -> dict[str, float | None]:
                 pages["file-backed"] = int(m.group(1))
     except Exception:
         pass
-
-    def _gib(*keys: str) -> float:
-        return sum(pages.get(k, 0) for k in keys) * page_sz / GIB
-
-    free = _gib("free", "speculative") if pages else None
-    cache = _gib("file-backed") if "file-backed" in pages else None
-    if psutil is not None:
-        vm = psutil.virtual_memory()
-        total_gib, avail_gib = vm.total / GIB, vm.available / GIB
-    elif pages:
-        avail_gib = _gib("free", "inactive", "speculative", "purgeable")
-    else:
-        avail_gib = 0.0
-    return {
-        "total": total_gib,
-        "avail": avail_gib,
-        "used": max(0.0, total_gib - avail_gib),
-        "free": free,
-        "cache": cache,
-        "slab": None,
-        "headroom": avail_gib,
-    }
+    if not pages:
+        total_gib = total_b / GIB if total_b > 0 else 0.0
+        return {
+            "total": total_gib,
+            "avail": 0.0,
+            "used": total_gib,
+            "free": None,
+            "cache": None,
+            "slab": None,
+            "headroom": 0.0,
+        }
+    spec = pages.get("speculative", 0)
+    # `vm_stat`'s "Pages free" is already `free_count - speculative_count`; reconstruct Mach `free_count`.
+    return darwin_memory(
+        total_bytes=total_b,
+        page_size=page_sz,
+        free_count=pages.get("free", 0) + spec,
+        speculative_count=spec,
+        inactive_count=pages.get("inactive", 0),
+        external_page_count=pages.get("file-backed", 0),
+        inactive_internal_count=None,
+    )
 
 
 def _darwin_pressure_level() -> str:
@@ -396,6 +615,15 @@ def _darwin_pressure_level() -> str:
         return "normal"
 
 
+def _loadavg_runq() -> int:
+    if not hasattr(os, "getloadavg"):
+        return 0
+    try:
+        return int(round(os.getloadavg()[0]))
+    except (OSError, SystemError):
+        return 0
+
+
 class HostSampler:
     """Stateful sampler computing accurate CPU busy % and swap-out MiB/s across ticks."""
 
@@ -412,13 +640,15 @@ class HostSampler:
             b, t, rq = _linux_proc_stat()
             if t > 0:
                 return float(b), float(t), rq
+        rq = _loadavg_runq()
         if psutil is not None:
-            ct = psutil.cpu_times()
-            idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
-            tot = sum(float(v) for v in ct)
-            rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
-            return max(0.0, tot - idle), tot, rq
-        rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
+            try:
+                ct = psutil.cpu_times()
+                idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
+                tot = sum(float(v) for v in ct)
+                return max(0.0, tot - idle), tot, rq
+            except Exception:
+                pass
         return 0.0, 0.0, rq
 
     def _read_sout_bytes(self) -> float:
@@ -449,7 +679,10 @@ class HostSampler:
         if d_tot > 0:
             busy_pct = max(0.0, min(100.0, 100.0 * d_busy / d_tot))
         elif psutil is not None:
-            busy_pct = float(psutil.cpu_percent(interval=None))
+            try:
+                busy_pct = float(psutil.cpu_percent(interval=None))
+            except Exception:
+                busy_pct = 0.0
         else:
             busy_pct = 0.0
         idle_pct = max(0.0, 100.0 - busy_pct)
@@ -470,21 +703,28 @@ class HostSampler:
             pressure = _linux_psi_level()
         elif sys.platform == "darwin":
             mem = _darwin_vm_stat()
+            swap_tot, swap_used = 0.0, 0.0
             if psutil is not None:
-                sm = psutil.swap_memory()
-                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
-            else:
-                swap_tot, swap_used = 0.0, 0.0
+                try:
+                    sm = psutil.swap_memory()
+                    swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+                except Exception:
+                    pass
             pressure = _darwin_pressure_level()
         else:
+            mem.update(total=0.0, avail=0.0, used=0.0)
+            swap_tot = swap_used = 0.0
             if psutil is not None:
-                vm = psutil.virtual_memory()
-                sm = psutil.swap_memory()
-                mem.update(total=vm.total / GIB, avail=vm.available / GIB, used=(vm.total - vm.available) / GIB)
-                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
-            else:
-                mem.update(total=0.0, avail=0.0, used=0.0)
-                swap_tot = swap_used = 0.0
+                try:
+                    vm = psutil.virtual_memory()
+                    mem.update(total=vm.total / GIB, avail=vm.available / GIB, used=(vm.total - vm.available) / GIB)
+                except Exception:
+                    pass
+                try:
+                    sm = psutil.swap_memory()
+                    swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+                except Exception:
+                    pass
             pressure = "normal"
 
         if sout_mib_s >= 16.0 and pressure == "normal":
@@ -558,20 +798,13 @@ class _RusageInfoV4(ctypes.Structure):
     ]
 
 
-_LIBPROC: Any = None
-
-
 def _darwin_phys_footprint_gib(pid: int) -> float | None:
-    global _LIBPROC
     if sys.platform != "darwin":
         return None
     try:
-        if _LIBPROC is None:
-            _LIBPROC = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            _LIBPROC.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-            _LIBPROC.proc_pid_rusage.restype = ctypes.c_int
+        lib = _darwin_libsystem()
         info = _RusageInfoV4()
-        rc = _LIBPROC.proc_pid_rusage(int(pid), 4, ctypes.byref(info))
+        rc = lib.proc_pid_rusage(int(pid), 4, ctypes.byref(info))
         if rc == 0:
             return float(info.ri_phys_footprint) / GIB
     except Exception:

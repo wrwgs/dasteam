@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import re
 import socket
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import unittest
@@ -25,13 +27,27 @@ from dasteam.adapters.codex import WS_MAGIC, wake_codex_thread
 from dasteam.adapters.install import install_cli_integrations
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.cli import run_cli as run_meta_cli
-from dasteam.config import load_config
+from dasteam.config import QueueConfig, load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli as run_msg_cli
-from dasteam.platform.metrics import DiskSpace, HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
+from dasteam.platform import metrics as metrics_mod
+from dasteam.platform.metrics import (
+    DiskSpace,
+    HostMetrics,
+    HostSampler,
+    boot_id,
+    darwin_memory,
+    is_container,
+    linux_memory,
+    recommend_concurrency,
+    ru_maxrss_gib,
+)
+from dasteam.queue.cli import run_cli as run_queue_cli
 from dasteam.store.db import LocalStore
-from dasteam.queue.manifest import single_shard_manifest
+from dasteam.queue.manifest import single_shard_manifest, validate_manifest
+from dasteam.queue.scheduler import Accounts, History, plan
+from cluster import worker_view
 from dasteam.tui.top import SECTION_WEIGHTS, Style, _pr_watch_lines, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
 from dasteam.util import UsageError, fmt_age_short, now_ts
 
@@ -219,6 +235,153 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertEqual(recommend_concurrency("low", replace(m, mem_headroom_gib=15.0))["status"], "backoff")
         bare = HostMetrics(16, 16.0, 0.0, 100.0, 0, 64.0, 40.0, 24.0, 0.0, 0.0, 0.0, "normal", "b1", False)
         self.assertEqual((bare.mem_headroom_gib, bare.mem_summary()), (40.0, "40.0/64.0G avail"))
+
+    def test_darwin_memory_counts_active_file_backed_and_admits_second_shard(self) -> None:
+        # Fixed 16 KiB page counts on a 96 GiB Mac with large active file-backed cache and small inactive.
+        page_sz = 16384
+        ppg = (1024 ** 3) // page_sz  # 65536 pages per GiB
+        total_bytes = 96 * (1024 ** 3)
+        free_nospec = int(0.5 * ppg)
+        speculative = int(0.5 * ppg)
+        free_count = free_nospec + speculative  # Mach free_count includes speculative
+        active_file = 20 * ppg
+        inactive_file = 2 * ppg
+        external = active_file + inactive_file + speculative  # external_page_count includes speculative
+        inactive_anon = 12 * ppg
+        inactive_count = inactive_file + inactive_anon  # 14 GiB total inactive
+
+        # Old psutil formula (free_nospec + inactive) = 14.5 GiB -> room 2.5 GiB at 12 GiB reserve:
+        # admits only the first 4 GiB shard (w_count == 0 exception) and blocks the second on 'mem'.
+        old_avail_gib = (free_nospec + inactive_count) * page_sz / (1024 ** 3)
+        self.assertAlmostEqual(old_avail_gib, 14.5, places=6)
+
+        # New formula: free_nospec (0.5) + external (22.5) + inactive_anon (12.0) = 35.0 GiB.
+        # Speculative (0.5 GiB) is counted once (inside external), never twice.
+        mem = darwin_memory(
+            total_bytes=total_bytes,
+            page_size=page_sz,
+            free_count=free_count,
+            speculative_count=speculative,
+            inactive_count=inactive_count,
+            external_page_count=external,
+            inactive_internal_count=inactive_anon,
+        )
+        self.assertAlmostEqual(mem["total"], 96.0, places=6)
+        self.assertAlmostEqual(mem["free"], 0.5, places=6)
+        self.assertAlmostEqual(mem["cache"], 22.5, places=6)
+        self.assertAlmostEqual(mem["avail"], 35.0, places=6)
+        self.assertAlmostEqual(mem["headroom"], 35.0, places=6)
+        self.assertAlmostEqual(mem["used"], 61.0, places=6)
+        self.assertIsNone(mem["slab"])
+
+        # Pre-REV6 fallback (no inactive_internal_count): zero-double-count lower bound
+        # max(free_nospec + external, free_count + inactive_count) = 23.0 GiB.
+        mem_fallback = darwin_memory(
+            total_bytes=total_bytes,
+            page_size=page_sz,
+            free_count=free_count,
+            speculative_count=speculative,
+            inactive_count=inactive_count,
+            external_page_count=external,
+            inactive_internal_count=None,
+        )
+        self.assertAlmostEqual(mem_fallback["avail"], 23.0, places=6)
+        self.assertAlmostEqual(mem_fallback["headroom"], 23.0, places=6)
+
+        # Scheduler admission with reserve=12 GiB and two 4 GiB shards:
+        # old formula starves the second shard on 'mem'; new formula (and fallback) admits both.
+        qcfg = QueueConfig(name="default", target_cpu=1.0, mem_reserve_gib=12.0)
+        m, _ = validate_manifest(
+            {
+                "version": 1,
+                "workspace": str(self.home),
+                "shards": [
+                    {"id": "s0", "kind": "task", "cmd": ["true"], "cores": 1, "mem_gib": 4.0, "after": []},
+                    {"id": "s1", "kind": "task", "cmd": ["true"], "cores": 1, "mem_gib": 4.0, "after": []},
+                ],
+            },
+            queue_cfg=qcfg,
+        )
+        m["source"] = {"commit": "a" * 40}
+        self.store.submit_job(job_id="j-darwin-mem", queue_name="default", who="Alice", team="t", prio="medium", label="mem", manifest=m)
+        jobs = self.store.list_jobs(queue_name="default", active_only=True)
+
+        def _plan_starts(headroom_gib: float):
+            wv = worker_view(qcfg, "mac", cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=headroom_gib, running=[])
+            return plan(jobs=jobs, running=[], accounts=Accounts(), history=History([]), cfg=qcfg, now=now_ts(), workers=[wv])
+
+        pr_old = _plan_starts(old_avail_gib)
+        self.assertEqual([s.shard_id for s in pr_old.starts], ["s0"])
+        self.assertEqual(pr_old.blocked_reasons.get(("j-darwin-mem", "s1")), "mem")
+
+        pr_new = _plan_starts(float(mem["headroom"]))
+        self.assertEqual([s.shard_id for s in pr_new.starts], ["s0", "s1"])
+
+        pr_fb = _plan_starts(float(mem_fallback["headroom"]))
+        self.assertEqual([s.shard_id for s in pr_fb.starts], ["s0", "s1"])
+
+    def test_darwin_vm_stat_ignores_psutil_and_uses_one_stdlib_measure(self) -> None:
+        page_sz = 16384
+        ppg = (1024 ** 3) // page_sz
+        sample = {
+            "total_bytes": 64 * (1024 ** 3),
+            "page_size": page_sz,
+            "free_count": 2 * ppg,
+            "speculative_count": 1 * ppg,
+            "inactive_count": 10 * ppg,
+            "external_page_count": 18 * ppg,
+            "inactive_internal_count": 6 * ppg,
+        }
+        fake_psutil = SimpleNamespace(
+            virtual_memory=mock.Mock(return_value=SimpleNamespace(total=64 * (1024 ** 3), available=5 * (1024 ** 3)))
+        )
+        with mock.patch.object(metrics_mod, "_darwin_host_vm_info64", return_value=sample):
+            with mock.patch.object(metrics_mod, "psutil", None):
+                without_psutil = metrics_mod._darwin_vm_stat()
+            with mock.patch.object(metrics_mod, "psutil", fake_psutil):
+                with_psutil = metrics_mod._darwin_vm_stat()
+        self.assertEqual(without_psutil, with_psutil)
+        fake_psutil.virtual_memory.assert_not_called()
+        # 1 (free_nospec) + 18 (external) + 6 (inactive_anon) = 25 GiB
+        self.assertAlmostEqual(without_psutil["avail"], 25.0, places=6)
+
+        # Also verify the vm_stat fallback path when _darwin_host_vm_info64() is unavailable.
+        vm_stat_text = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                                    32768.\n"
+            "Pages active:                                1500000.\n"
+            "Pages inactive:                               917504.\n"
+            "Pages speculative:                             32768.\n"
+            "File-backed pages:                           1474560.\n"
+        )
+        with mock.patch.object(metrics_mod, "_darwin_host_vm_info64", return_value=None), \
+                mock.patch.object(metrics_mod, "psutil", fake_psutil), \
+                mock.patch.object(
+                    metrics_mod.subprocess,
+                    "check_output",
+                    side_effect=[str(96 * (1024 ** 3)) + "\n", vm_stat_text],
+                ):
+            fb = metrics_mod._darwin_vm_stat()
+        fake_psutil.virtual_memory.assert_not_called()
+        # free_nospec=0.5G, spec=0.5G, inactive=14.0G, file-backed=22.5G -> 0.5 + 22.5 = 23.0G
+        self.assertAlmostEqual(fb["avail"], 23.0, places=6)
+        self.assertAlmostEqual(fb["free"], 0.5, places=6)
+        self.assertAlmostEqual(fb["cache"], 22.5, places=6)
+
+    def test_darwin_host_vm_info64_platform_contract(self) -> None:
+        info = metrics_mod._darwin_host_vm_info64()
+        if sys.platform != "darwin":
+            self.assertIsNone(info)
+            return
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertGreater(info["total_bytes"], 0)
+        self.assertGreater(info["page_size"], 0)
+        mem = darwin_memory(**info)
+        self.assertGreater(mem["avail"], 0.0)
+        self.assertLessEqual(mem["avail"], mem["total"])
+        self.assertEqual(mem["headroom"], mem["avail"])
+        self.assertIsNone(mem["slab"])
 
     def test_stop_hook_across_claude_codex_agy(self) -> None:
         # Register 3 sessions (claude, codex, agy) + 1 subagent
@@ -772,6 +935,135 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertTrue(stop_hooks[1]["hooks"][0]["command"].endswith(" hook stop grok"))
         for name in ("team", "queue"):
             self.assertTrue((grok_home / "skills" / name / "SKILL.md").is_file())
+
+    def test_host_sampler_survives_sandbox_denied_syscalls(self) -> None:
+        """HostSampler and boot_id degrade cleanly when sandbox denies Mach/ctypes, sysctl, psutil, or getloadavg."""
+        for exc_cls in (PermissionError, SystemError):
+            denied = mock.Mock(side_effect=exc_cls("Operation not permitted"))
+            fake_psutil = SimpleNamespace(
+                boot_time=denied,
+                cpu_times=denied,
+                cpu_percent=denied,
+                virtual_memory=denied,
+                swap_memory=denied,
+            )
+            with (
+                mock.patch.object(metrics_mod, "psutil", fake_psutil),
+                mock.patch.object(metrics_mod, "_darwin_libsystem", side_effect=exc_cls("libSystem denied")),
+                mock.patch("subprocess.check_output", side_effect=PermissionError("sysctl denied")),
+                mock.patch("os.getloadavg", side_effect=PermissionError("loadavg denied")),
+            ):
+                for plat in ("darwin", "linux", "freebsd"):
+                    with mock.patch("sys.platform", plat):
+                        if plat == "linux":
+                            with mock.patch.object(Path, "read_text", side_effect=PermissionError("proc denied")), \
+                                 mock.patch.object(Path, "exists", side_effect=PermissionError("stat denied")):
+                                self.assertFalse(is_container())
+                                self.assertEqual(boot_id(), "unknown")
+                                sample = HostSampler().sample(0.0)
+                        else:
+                            self.assertEqual(boot_id(), "unknown")
+                            sample = HostSampler().sample(0.0)
+                        self.assertEqual(sample.boot_id, "unknown")
+                        self.assertEqual(sample.runq, 0)
+                        self.assertGreaterEqual(sample.mem_total_gib, 0.0)
+                        self.assertGreaterEqual(sample.mem_avail_gib, 0.0)
+                        self.assertEqual(sample.swap_total_gib, 0.0)
+                        self.assertEqual(sample.swap_used_gib, 0.0)
+
+        # On macOS, denied Mach host_statistics64 falls back to vm_stat via darwin_memory() without touching psutil.
+        vm_stat_out = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                                1024.\n"
+            "Pages inactive:                            2048.\n"
+            "Pages speculative:                          512.\n"
+            "Pages purgeable:                            512.\n"
+            "File-backed pages:                         4096.\n"
+        )
+
+        def fake_check_output(cmd, **kwargs):
+            if cmd == ["sysctl", "-n", "hw.memsize"]:
+                return str(16 * 1024 ** 3) + "\n"
+            if cmd == ["vm_stat"]:
+                return vm_stat_out
+            raise PermissionError("denied")
+
+        fake_psutil = SimpleNamespace(virtual_memory=mock.Mock(side_effect=PermissionError("denied")))
+        with (
+            mock.patch.object(metrics_mod, "_darwin_libsystem", side_effect=PermissionError("mach denied")),
+            mock.patch.object(metrics_mod, "psutil", fake_psutil),
+            mock.patch("subprocess.check_output", side_effect=fake_check_output),
+        ):
+            mem = metrics_mod._darwin_vm_stat()
+            self.assertAlmostEqual(mem["total"], 16.0, places=5)
+            # darwin_memory fallback: free_nospec (1024) + external (4096) + max(0, 2048 - (4096 - 512)) = 5120 pages
+            expected_avail = (1024 + 4096) * 16384 / (1024.0 ** 3)
+            self.assertAlmostEqual(mem["avail"], expected_avail, places=5)
+            fake_psutil.virtual_memory.assert_not_called()
+
+    def test_queue_load_and_dasteam_load_survive_sandbox_denials(self) -> None:
+        """`queue load` and `dasteam load` print host load even when store/config/psutil are sandbox-denied."""
+        denied = mock.Mock(side_effect=PermissionError("Operation not permitted"))
+        fake_psutil = SimpleNamespace(
+            boot_time=denied,
+            cpu_times=denied,
+            cpu_percent=denied,
+            virtual_memory=denied,
+            swap_memory=denied,
+        )
+
+        def run_q(*argv: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = run_queue_cli(list(argv))
+            return rc, out.getvalue(), err.getvalue()
+
+        with (
+            mock.patch.object(metrics_mod, "psutil", fake_psutil),
+            mock.patch("os.getloadavg", side_effect=PermissionError("denied")),
+        ):
+            # 1) Local store blocked by sandbox (e.g. Seatbelt FileExistsError on mkdir / PermissionError on db).
+            with mock.patch("dasteam.queue.cli.open_store", side_effect=FileExistsError(17, "File exists", "/denied")):
+                rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load", "--json")
+                self.assertEqual(rc, 0, err)
+                data = json.loads(out)
+                self.assertIn("host", data)
+                self.assertIsNone(data["tick"])
+
+            # 2) Remote store socket connect blocked by sandbox (PermissionError on get_queue_meta).
+            blocked_store = SimpleNamespace(get_queue_meta=mock.Mock(side_effect=PermissionError("Operation not permitted")))
+            with mock.patch("dasteam.queue.cli.open_store", return_value=blocked_store):
+                rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load")
+                self.assertEqual(rc, 0, err)
+                self.assertIn("cpu busy=", out)
+                self.assertNotIn("| queue=", out)
+
+            # 3) Config file unreadable in sandbox.
+            with mock.patch("dasteam.queue.cli.load_config", side_effect=PermissionError("config denied")):
+                rc, out, err = run_q("--queue", "default", "load", "--json")
+                self.assertEqual(rc, 0, err)
+                self.assertIsNone(json.loads(out)["tick"])
+
+            # 4) `dasteam load` also succeeds when config.toml is unreadable and psutil is denied.
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch("dasteam.cli.load_config", side_effect=PermissionError("config denied")),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = run_meta_cli(["--json", "load", "--sample", "0"])
+            self.assertEqual(rc, 0, err_buf.getvalue())
+            self.assertIn("status", json.loads(out_buf.getvalue()))
+
+        # 5) Reachable store still reports last_tick cleanly (and closes its connection without ResourceWarning).
+        tick = {"busy": {"waiting_core_h": 1.5, "busy": False, "updated_at": now_ts()}}
+        self.store.set_queue_meta("default", "last_tick", tick)
+        rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["tick"], tick)
+        rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("| queue=default 1.5 core-h waiting", out)
 
 
 if __name__ == "__main__":

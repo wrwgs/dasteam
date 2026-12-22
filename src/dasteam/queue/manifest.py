@@ -132,6 +132,13 @@ def _norm_path(raw: str, base: Path) -> str:
     return os.path.normpath(str(p))
 
 
+def _real_path(raw: str, base: Path) -> str:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = base / p
+    return os.path.realpath(str(p))
+
+
 def paths_overlap(a: str, b: str) -> bool:
     na = os.path.normpath(a)
     nb = os.path.normpath(b)
@@ -577,7 +584,7 @@ def single_shard_manifest(
         outputs: list[str] | None = []
     elif writes:
         kind = "build"
-        outputs = [str(w) for w in writes]
+        outputs = [_real_path(str(w), cwd_p) for w in writes]
     else:
         kind = "build"
         outputs = [str(detect_build_root(cwd_p))]
@@ -780,15 +787,17 @@ def validate_manifest(
         if kind != "build" and merged.get("after") is None:
             raise UsageError(after_missing(sid, label or str(raw.get("label") or "")))
 
+        norm_write = _real_path if check_paths else _norm_path
         if raw_outputs is None:
             if kind == "build":
-                writes = list(packages) if packages else [str(workspace)]
+                writes = ([norm_write(str(p), workspace) for p in packages] if packages
+                          else [norm_write(str(workspace), workspace)])
             else:
                 writes = []
         elif isinstance(raw_outputs, list):
             if kind == "build" and len(raw_outputs) == 0 and has_outputs_key:
                 raise UsageError(f"shard {sid}: kind='build' forbids empty outputs=[] (use kind='task')")
-            writes = [_norm_path(str(o), workspace) for o in raw_outputs]
+            writes = [norm_write(str(o), workspace) for o in raw_outputs]
         else:
             raise UsageError(f"shard {sid}: 'outputs' must be list[str] or null")
 
@@ -990,7 +999,7 @@ def validate_manifest(
         for sid in topo:
             anc_writes = [w for a in ancestors[sid] for w in shards_by_id[a]["writes"]]
             for inp in shards_by_id[sid]["inputs"]:
-                if not Path(inp).exists() and not any(paths_overlap(inp, w) for w in anc_writes):
+                if not Path(inp).exists() and not any(paths_overlap(os.path.realpath(inp), w) for w in anc_writes):
                     raise UsageError(
                         f"shard {sid}: input {inp} does not exist and is not produced by any prerequisite shard"
                     )
