@@ -22,6 +22,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
 from cluster import Cluster, git_server_toml, git_workspace
+from native_python import native_python
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -52,7 +53,7 @@ class _Machine(unittest.TestCase):
         self.home = Path(os.path.realpath(self.tmp.name))
         self.name = unique_name()
         self.server = self.home / self.name
-        self.server.symlink_to(sys.executable)
+        self.server.symlink_to(native_python())
         service = f'[queues.default.services.fake]\ncmd = ["{self.server}", "-c", {DAEMON!r}]\n'.replace("'", '"')
         (self.home / "config.toml").write_text(git_server_toml(self.home / "git") + service)
         self.ws = git_workspace(self.home / "ws")

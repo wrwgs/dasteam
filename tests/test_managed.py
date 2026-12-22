@@ -46,6 +46,7 @@ from dasteam.store.db import LocalStore
 from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
+from native_python import native_python
 
 # A Codex client connects to the shared server: given a model or an effort it would start one of its own,
 # and its thread would not be on the control socket that watchers and recovery reach.
@@ -915,7 +916,8 @@ class TestCliProcess(unittest.TestCase):
             self.assertFalse(claude.is_shared_server(1))  # a CLI without a shared server
 
     def test_cmdline_reads_a_running_process_and_none_for_a_gone_one(self) -> None:
-        proc = subprocess.Popen(["bash", "-c", 'exec -a codex python3 -c "import time; time.sleep(60)" app-server'])
+        proc = subprocess.Popen(["bash", "-c", 'exec -a codex "$0" -c "import time; time.sleep(60)" app-server',
+                                 native_python()])
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         deadline = time.monotonic() + 5.0

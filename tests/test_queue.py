@@ -1032,8 +1032,10 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertIsNotNone(run["started_at"])
             series = run["series"]
             self.assertEqual(series["interval_s"], 1.0)
-            self.assertEqual(len(series["mem_gib"]), 2)  # one full slot and a partial one
-            self.assertEqual(len(series["cpu_cores"]), 2)
+            # one full slot and a partial one, and more only as far as a loaded host stretches the run
+            self.assertGreaterEqual(len(series["mem_gib"]), 2)
+            self.assertLessEqual(len(series["mem_gib"]), int(run["wall_s"]) + 1)
+            self.assertEqual(len(series["cpu_cores"]), len(series["mem_gib"]))
             [end] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"end"' in ln]
             self.assertNotIn("series", end)
             [row] = store.load_shard_history(queue_name="testq")

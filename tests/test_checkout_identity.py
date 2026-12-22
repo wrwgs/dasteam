@@ -1,4 +1,5 @@
 """The shared working-checkout identity handles nested Git layouts."""
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ from dasteam.queue.checkout import checkout_root
 class CheckoutIdentityTests(unittest.TestCase):
     def test_plain_worktree_submodule_and_outside(self):
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(os.path.realpath(tmp))  # identities are real paths; macOS: /var links
             main = base / 'main'
             (main / '.git').mkdir(parents=True)
             plain = main / 'src'
@@ -36,7 +37,7 @@ class CheckoutIdentityTests(unittest.TestCase):
 
     def test_submodule_of_linked_worktree_outside_main(self):
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(os.path.realpath(tmp))  # identities are real paths; macOS: /var links
             main_git = base / 'main' / '.git'
             worktree_git = main_git / 'worktrees' / 'dev'
             worktree_git.mkdir(parents=True)
@@ -53,7 +54,7 @@ class CheckoutIdentityTests(unittest.TestCase):
 
     def test_linked_worktree_of_submodule_is_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:
-            main = Path(tmp) / 'main'
+            main = Path(os.path.realpath(tmp)) / 'main'
             sub_git = main / '.git' / 'modules' / 'lib'
             worktree_git = sub_git / 'worktrees' / 'other'
             worktree_git.mkdir(parents=True)

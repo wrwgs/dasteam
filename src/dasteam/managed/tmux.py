@@ -88,7 +88,8 @@ class Tmux:
     def socket_path(self) -> Path:
         """Where the server's socket is: `$TMUX_TMPDIR/tmux-<uid>/<socket>`, as tmux places it."""
         base = self.env.get("TMUX_TMPDIR") or "/tmp"
-        return Path(base) / f"tmux-{os.getuid()}" / self.socket
+        # tmux resolves links in the directory (macOS: /tmp), and `$TMUX` names the resolved path.
+        return Path(os.path.realpath(base)) / f"tmux-{os.getuid()}" / self.socket
 
     def running(self) -> bool:
         if not self.socket_path().exists():

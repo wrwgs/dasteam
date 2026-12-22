@@ -20,6 +20,7 @@ from dasteam.tui.top import _mem_breakdown
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError, now_ts
+from native_python import native_python
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -268,7 +269,7 @@ class TestServiceMemory(unittest.TestCase):
         name, token = unique_name(), f"tok-{uuid.uuid4().hex}"
         with tempfile.TemporaryDirectory() as d:
             server = Path(d) / name
-            server.symlink_to(sys.executable)
+            server.symlink_to(native_python())
             env = {**os.environ, "QUEUE_TOKEN": token}
             # Like an auto-started compile server: its own session, the shard's environment.
             proc = subprocess.Popen([str(server), "-c", "import time; time.sleep(30)"], env=env, start_new_session=True)

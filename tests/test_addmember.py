@@ -176,7 +176,7 @@ class TestAddMemberPage(unittest.TestCase):
 class TestDirectoryBridge(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(os.path.realpath(self.tmp.name))  # /dirs refuses links; macOS: /var
         bridge = Bridge.__new__(Bridge)
         bridge.team = {"bridge_token": "bridge-secret"}
         bridge.mg = mock.Mock(host="teamhost")
