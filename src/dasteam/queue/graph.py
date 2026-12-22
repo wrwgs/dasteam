@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -182,15 +182,17 @@ class QueueGraph:
         check_paths: bool = True,
         history_lookup: Any = None,
         label: str | None = None,
+        capabilities: Collection[str] | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Compile a recipe, generator, or static node name into a validated Job Manifest."""
         return validate_manifest(
-            self.compile_raw(target, params=params, env_overrides=env_overrides),
+            self.compile_raw(target, params=params, env_overrides=env_overrides, capabilities=capabilities),
             base_dir=self.path.parent,
             queue_cfg=queue_cfg,
             check_paths=check_paths,
             history_lookup=history_lookup,
             label=label,
+            capabilities=capabilities,
         )
 
     def compile_raw(
@@ -199,6 +201,7 @@ class QueueGraph:
         *,
         params: dict[str, str] | None = None,
         env_overrides: dict[str, str] | None = None,
+        capabilities: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Compile a recipe, generator, or static node name into the Job Manifest it submits
         (not validated: `compile_target` validates it)."""
@@ -260,6 +263,8 @@ class QueueGraph:
                 raise UsageError(f"generator {gen_name!r} has empty cmd")
             allowed_params = set(str(x) for x in (gen.get("params") or []))
             gen_env = dict(full_env)
+            if capabilities is not None:
+                gen_env["QUEUE_CAPABILITIES"] = ",".join(sorted(capabilities))
             for pk, pv in (params or {}).items():
                 if allowed_params and pk not in allowed_params:
                     raise UsageError(
