@@ -1715,21 +1715,23 @@ def _dispatcher_holder(store: Any, queue_name: str) -> dict[str, Any] | None:
 
 def _remote_predictor_notice(config: DasteamConfig, store: Any, dispatcher_host: str | None,
                              here: str) -> str | None:
-    """Why this host is not reading the dispatcher's weights and outcome log; None on the dispatcher's host."""
-    if config.url or not isinstance(store, LocalStore):
-        remote = config.url or "remote"
-        if dispatcher_host:
-            return (f"store is remote ({remote}) and dispatcher runs on {dispatcher_host}; "
-                    f"not reading its weights or outcome log on this host — "
-                    f"run `queue predictor` on {dispatcher_host}")
-        return (f"store is remote ({remote}); "
-                "not reading the dispatcher's weights or outcome log on this host — "
-                "run `queue predictor` on the dispatcher's host")
-    if dispatcher_host and dispatcher_host != here:
-        return (f"dispatcher runs on {dispatcher_host}, not {here}; "
-                f"not reading its weights or outcome log on this host — "
+    """Why this host is not reading the dispatcher's weights and outcome log; None when reading locally.
+
+    Reads locally iff the dispatcher's lock holder is this host, or no holder is known and the store
+    is local.
+    """
+    is_remote = bool(config.url) or not isinstance(store, LocalStore)
+    if (dispatcher_host and dispatcher_host == here) or (not dispatcher_host and not is_remote):
+        return None
+    if dispatcher_host:
+        prefix = (f"store is remote ({config.url or 'remote'}) and dispatcher runs on {dispatcher_host}"
+                  if is_remote else f"dispatcher runs on {dispatcher_host}, not {here}")
+        return (f"{prefix}; not reading its weights or outcome log on this host — "
                 f"run `queue predictor` on {dispatcher_host}")
-    return None
+    remote = config.url or "remote"
+    return (f"store is remote ({remote}); "
+            "not reading the dispatcher's weights or outcome log on this host — "
+            "run `queue predictor` on the dispatcher's host")
 
 
 def _tick_model_line(model: Mapping[str, Any], dispatcher_host: str | None) -> str:

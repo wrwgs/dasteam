@@ -273,6 +273,18 @@ class TestPredictorCommand(unittest.TestCase):
             self.assertIn("dev2", got["notice"])
             self.assertEqual(got["model"]["reason"], f"uncalibrated: 12 of {CAL_MIN_RUNS} runs")
 
+            # When the lock holder is this host, local files are read with no notice.
+            out = io.StringIO()
+            with (mock.patch("dasteam.queue.cli.host_name", return_value="mac1"),
+                  mock.patch.object(LocalStore, "lock_holders",
+                                    return_value={"dispatcher-qm.lock": {"host": "mac1", "pid": 42}}),
+                  redirect_stdout(out)):
+                self.assertEqual(queue_cli.run_cli(["--home", td, "--queue", "qm", "predictor", "--json"]), 0)
+            local_got = json.loads(out.getvalue())
+            self.assertTrue(local_got["local"])
+            self.assertNotIn("notice", local_got)
+            self.assertEqual(local_got["predictor"], "default")
+
 
 if __name__ == "__main__":
     unittest.main()

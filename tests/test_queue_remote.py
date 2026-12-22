@@ -17,6 +17,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue import results, source
 from dasteam.queue.cli import COMMANDS, run_cli
 from dasteam.store.db import LocalStore
+from dasteam.util import host_name
 
 from cluster import git_server_toml, git_workspace
 from test_archive_transfer import _git
@@ -190,3 +191,14 @@ class TestQueueRemote(TempDirCase):
         self.assertIn("last tick on dev2: model planning (5,433 steps)", text2)
         self.assertEqual(got2["dispatcher_host"], "dev2")
         self.assertEqual(got2["model"]["predictor"], "model")
+
+    def test_predictor_reads_locally_when_remote_store_dispatcher_runs_here(self) -> None:
+        with mock.patch("dasteam.platform.singleton.holder", return_value={"host": host_name(), "pid": os.getpid()}):
+            text = self.q("predictor")
+            got = json.loads(self.q("predictor", "--json"))
+        self.assertIn("queue default: predictor default", text)
+        self.assertNotIn("not reading", text)
+        self.assertEqual(got["queue"], "default")
+        self.assertTrue(got["local"])
+        self.assertNotIn("notice", got)
+        self.assertEqual(got["predictor"], "default")
