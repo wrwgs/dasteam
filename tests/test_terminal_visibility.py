@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
 
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestTerminalPageActivity(unittest.TestCase):
     def test_unfocused_page_is_suppressed_and_focus_restores_one_fit(self) -> None:
         script = r"""
@@ -41,8 +43,10 @@ assert.equal(termFit(c), false);
 
 
 class TestHeadlessTerminalActivity(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("DASTEAM_TEST_PLAYWRIGHT") and os.environ.get("DASTEAM_TEST_CHROMIUM"),
-                         "requires headless Chromium via the test opt-in paths")
+    @unittest.skipUnless(
+        shutil.which("node") and os.environ.get("DASTEAM_TEST_PLAYWRIGHT") and os.environ.get("DASTEAM_TEST_CHROMIUM"),
+        "requires Node, Playwright and Chromium paths",
+    )
     def test_unfocused_visible_page_never_fits_or_resends_resize_until_focus(self) -> None:
         browser = os.environ["DASTEAM_TEST_CHROMIUM"]
         probe = subprocess.run([browser, "--version"], text=True, capture_output=True, timeout=20)

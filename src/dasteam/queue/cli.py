@@ -1244,11 +1244,13 @@ def cmd_graph(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                 print(f"  env req:    {', '.join(s['required_env'])}")
         return 0
     hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    defined = _defined_capabilities(store, queue_name)
     manifest, warns = bg.compile_target(
         args.target,
         params=_parse_kv_params(args.param),
         queue_cfg=qcfg,
         history_lookup=hist,
+        capabilities=defined,
     )
     if args.json or args.print_manifest:
         print(json.dumps(manifest, indent=2))
@@ -1291,10 +1293,11 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if not bg:
         raise UsageError("no queue.toml found (pass --file PATH)")
     hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
-    raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
+    defined = _defined_capabilities(store, queue_name)
+    raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param), capabilities=defined)
     manifest, warns = validate_manifest(
         raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
-        capabilities=_defined_capabilities(store, queue_name),
+        capabilities=defined,
     )
     return _submit_manifest(
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,

@@ -27,7 +27,7 @@ from dasteam.queue.scheduler import Accounts, History, PlanEstimate, WorkerView,
 from dasteam.queue.worker import QueueWorker, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
-from cluster import git_server_toml, git_workspace
+from cluster import GIT_ENV, git_server_toml, git_workspace
 from test_git_source import worker_config
 from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, FakeTreeWorker, _Case, commit_of
 
@@ -258,6 +258,47 @@ class TestSubmit(_SubmitCase):
             validate_manifest({"workspace": str(self.ws), "shards": [{"id": "t", "cmd": "x", "after": [],
                                                                        "requires": "torch"}]},
                               base_dir=self.ws, check_paths=False)
+
+    def test_generator_receives_defined_capabilities_in_queue_run_and_graph(self) -> None:
+        (self.ws / "gen.py").write_text(
+            "import json, os\n"
+            "caps = [c for c in os.environ.get('QUEUE_CAPABILITIES', '').split(',') if c]\n"
+            "print(json.dumps({'shards': [{'id': 's', 'kind': 'task', 'after': [], 'cmd': ['true'], "
+            "'requires': [c for c in ('node', 'torch') if c in caps], "
+            "'env': {'SAW_CAPS': os.environ.get('QUEUE_CAPABILITIES', '<unset>')}}]}))\n",
+            encoding="utf-8",
+        )
+        (self.ws / "queue.toml").write_text(
+            'version = 1\nproject = "demo"\nqueue = "default"\n'
+            '[generators.g]\ncmd = ["python3", "${QUEUE_TOML_DIR}/gen.py"]\n'
+            '[recipes.r]\ngenerator = "g"\n',
+            encoding="utf-8",
+        )
+        import subprocess
+        git_env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV}
+        subprocess.run(["git", "-C", str(self.ws), "add", "gen.py", "queue.toml"], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.ws), "commit", "-m", "add recipe"], env=git_env, check=True, capture_output=True)
+
+        # With no capabilities defined: QUEUE_CAPABILITIES="" and queue run succeeds.
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = queue_cli(["--home", str(self.home), "--file", str(self.ws / "queue.toml"),
+                            "graph", "r", "--print"])
+        self.assertEqual(rc, 0, err.getvalue())
+        m0 = json.loads(out.getvalue())
+        self.assertEqual(m0["shards"][0].get("requires", []), [])
+        self.assertEqual(m0["shards"][0]["env"]["SAW_CAPS"], "")
+
+        # With torch and node defined: QUEUE_CAPABILITIES="node,torch" (sorted).
+        self.dispatcher_defines({"torch": "exit 0", "node": "exit 0"})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = queue_cli(["--home", str(self.home), "--file", str(self.ws / "queue.toml"),
+                            "run", "r", "--who", "Hector", "--no-notify"])
+        self.assertEqual(rc, 0, err.getvalue())
+        sh = self.stored_shards()[0]
+        self.assertEqual(sh["requires"], ["node", "torch"])
+        self.assertEqual(sh["env"]["SAW_CAPS"], "node,torch")
 
 
 class TestProbes(_SubmitCase):
