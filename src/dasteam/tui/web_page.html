@@ -2061,7 +2061,9 @@ function sparkNode(values, slots, top, color, width = 160, height = 22) {
   svg.setAttribute("class", width === 160 && height === 22 ? "mspark" : "wspark");
   svg.setAttribute("width", width); svg.setAttribute("height", height);
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`); svg.setAttribute("preserveAspectRatio", "none");
-  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * width, y = v => height - 1 - (v / Math.max(top, 1e-9)) * (height - 2);
+  // A value above the top (queue cores over the worker's budget) is drawn on the top edge: outside the
+  // box the line would be clipped away.
+  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * width, y = v => height - 1 - (Math.min(v, top) / Math.max(top, 1e-9)) * (height - 2);
   let run = [];
   const flush = () => {
     if (!run.length) return;
