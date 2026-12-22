@@ -390,20 +390,18 @@ const off = machineRow(machineRows(snap)[2]);
 assert.equal(dot(off).className, "mdot off");
 assert.equal(dot(off).attrs["aria-label"], "offline");
 assert.equal(text(cells(rows[1])[6]), "0123456", "the code follows the charts");
-// Last hour: two stacked labelled charts on fixed scales for an online row, none for an offline row.
+// Last hour: one labelled CPU chart on a fixed scale for an online row (no memory curve), none for an offline row.
 const charts = r => cells(r)[5].children.filter(c => (c.className || "").startsWith("mchart"));
-assert.equal(charts(rows[1]).length, 2);
-assert.deepEqual(charts(rows[1]).map(c => c.attrs["aria-label"]), ["worker: queue CPU, last hour, 30 s steps", "worker: free memory, last hour, 30 s steps"]);
+assert.equal(charts(rows[1]).length, 1);
+assert.deepEqual(charts(rows[1]).map(c => c.attrs["aria-label"]), ["worker: queue CPU, last hour, 30 s steps"]);
 assert.deepEqual(charts(rows[1]).map(c => c.attrs.title), charts(rows[1]).map(c => c.attrs["aria-label"]));
 assert.equal(charts(rows[1]).every(c => c.attrs.role === "img" && c.all().some(n => n.tag === "svg")), true);
-assert.equal(charts(rows[1])[0].className.includes("mcpu") && charts(rows[1])[1].className.includes("mmem"), true, "queue CPU on top, free memory under it");
+assert.equal(charts(rows[1])[0].className.includes("mcpu"), true);
 const lineYs = c => c.all().find(n => n.tag === "svg").all().find(n => n.tag === "polyline").attrs.points.split(" ").map(p => p.split(",")[1]);
 const yAt = (v, top) => (15 - (v / top) * 14).toFixed(1);
-// Fixed scales: queue CPU 0..the worker's CPU budget, memory 0..the machine's total, else the series' maximum.
+// Fixed scale: queue CPU 0..the worker's CPU budget, else the series' maximum.
 assert.equal(lineYs(charts(rows[1])[0]).at(-1), yAt(1.5, 20), "budget 20: 1.5 cores near the bottom");
 assert.equal(lineYs(charts(rows[0])[0])[0], yAt(0.3, 4), "the dashboard's budget is 4");
-assert.equal(lineYs(charts(rows[1])[1]).at(-1), "1.0", "no total: the series maximum is the top");
-assert.equal(lineYs(charts(rows[0])[1])[0], yAt(40, 64), "with a total, 0 to that total");
 const noBudget = machineCharts({ ...snap.queue.workers[1], cpu_budget: undefined });
 assert.equal(lineYs(noBudget[0]).at(-1), "1.0", "no budget: the series maximum is the top");
 // Measured cores may exceed the budget: the line stays on the top edge instead of leaving the chart.

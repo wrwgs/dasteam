@@ -1032,14 +1032,14 @@ const server = http.createServer((req, res) => {
       return cells.filter(c => c.textContent.trim()).map(right);
     }));
     check(edges.every(col => col.length > 1 && col.every(x => Math.abs(x - col[0]) <= 1)), "numeric columns align with their headers: " + JSON.stringify(edges));
-    // Last hour: queue CPU over free memory, labelled, in every online row.
+    // Last hour: one labelled queue CPU chart in every online row, so a row stays one line high.
     const rowCharts = page.locator("#machinebody tr.mrow").nth(1).locator(".mchart");
-    check(await rowCharts.count() === 2 && await rowCharts.nth(0).getAttribute("aria-label") === "worker-b: queue CPU, last hour, 30 s steps"
-          && await rowCharts.nth(1).getAttribute("aria-label") === "worker-b: free memory, last hour, 30 s steps"
-          && await rowCharts.nth(0).locator("svg").count() === 1 && await rowCharts.nth(1).locator("svg").count() === 1,
-          "two labelled charts, queue CPU above free memory");
+    check(await rowCharts.count() === 1 && await rowCharts.nth(0).getAttribute("aria-label") === "worker-b: queue CPU, last hour, 30 s steps"
+          && await rowCharts.nth(0).locator("svg").count() === 1, "one labelled chart: queue CPU");
     const chartBoxes = await rowCharts.evaluateAll(n => n.map(c => c.getBoundingClientRect().toJSON()));
-    check(chartBoxes[0].bottom <= chartBoxes[1].top + 1 && Math.round(chartBoxes[0].width) === 120, "stacked, each 120 px wide");
+    check(Math.round(chartBoxes[0].width) === 120, "120 px wide");
+    const rowHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
+    check(rowHeights.every(h => h <= 32), "rows are one line high: " + rowHeights);
     check(await page.locator("#machinebody tr.mrow").first().locator("td.mrun [aria-label]").count() === 0,
           "healthy row has no marks");
     const heights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
@@ -1109,8 +1109,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#machinebody tr.mrow").count() === 3, "all three machines on phone");
     check(await page.locator("#machinebody th.mcode").isHidden() && await page.locator("#machinebody th", { hasText: "CPU" }).isVisible()
           && await page.locator("#machinebody th", { hasText: "Free disk" }).isVisible(), "Code hides first on the phone; CPU, memory and free disk stay");
-    check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isVisible()
-          && await page.locator("#machinebody tr.mrow").nth(1).locator(".mmem").isHidden(), "the phone shows the CPU chart only");
+    check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isVisible(), "the phone keeps the CPU chart");
     const phoneHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
     check(phoneHeights.every(h => Math.abs(h - phoneHeights[0]) <= 1), "equal row heights on the phone: " + phoneHeights);
     check(await page.locator("#machinebody").evaluate(n => n.scrollWidth <= n.clientWidth + 1), "no sideways scrolling at 390 px");
