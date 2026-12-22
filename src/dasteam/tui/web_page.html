@@ -282,14 +282,12 @@ table.mtable :is(th, td):nth-child(2) { text-align: left; white-space: normal; }
 table.mtable :is(th, td):nth-child(8) { padding-right: 12px; }
 @container (max-width: 340px) { table.mtable :is(th, td):nth-child(6) { padding-right: 12px; } }
 /* The last hour: two stacked charts per row (queue CPU, free memory); every row is as tall as one with both. */
-table.mtable tr.mrow { height: 46px; }
+table.mtable tr.mrow { height: 30px; }
 table.mtable tr.mrow td { vertical-align: middle; }
 table.mtable td.mlast { line-height: 0; font-size: 0; padding-top: 3px; padding-bottom: 3px; }
 .mchart { display: block; height: 16px; line-height: 0; }
-.mchart + .mchart { margin-top: 2px; }
 .mchart .wspark { width: 120px; height: 16px; vertical-align: top; }
 @container (max-width: 520px) { .mchart .wspark { width: 72px; } }
-@container (max-width: 420px) { table.mtable tr.mrow { height: 30px; } .mchart.mmem { display: none; } }
 table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 .mdot.off { background: var(--red); }
@@ -1973,23 +1971,17 @@ function machineCpuCell(w) {
   return [budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`, title];
 }
 
-// One of the two charts of a row's "Last hour" cell, on a fixed scale so rows compare: `top` is the value
-// at the chart's top. A gap in the series stays a gap; a machine with less than an hour draws right-aligned.
-function machineChart(w, kind, color, top, label, cls) {
-  const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
-  const values = sr && sr[kind] ? sr[kind] : [];
-  const text = `${w.name}: ${label}, last hour, 30 s steps`;
-  return el("span", { class: "mchart " + cls, title: text, "aria-label": text, role: "img" },
-            values.some(v => v != null) ? sparkNode(values, ms.slots, top, color, 120, 16) : null);
-}
-// Queue CPU (the cores the queue's shards use) from 0 to the worker's CPU budget, free memory from 0 to
-// the machine's total; where that is unknown, to the series' maximum.
+// The chart of a row's "Last hour" cell: the cores the queue's shards use, from 0 to the worker's CPU
+// budget (else the series' maximum), so rows compare. A gap in the series stays a gap; a machine with
+// less than an hour draws right-aligned. An offline machine has none.
 function machineCharts(w) {
   if (w.online === false) return [];
-  const sr = snap.machine_series && (snap.machine_series.machines[w.queue] || {})[w.name];
-  const top = kind => Math.max(0, ...((sr && sr[kind]) || []).filter(v => v != null));
-  return [machineChart(w, "cpu", "--accent", w.cpu_budget > 0 ? w.cpu_budget : top("cpu"), "queue CPU", "mcpu"),
-          machineChart(w, "mem", "--cyan", w.mem_total_gib > 0 ? w.mem_total_gib : top("mem"), "free memory", "mmem")];
+  const ms = snap.machine_series, sr = ms && (ms.machines[w.queue] || {})[w.name];
+  const values = sr && sr.cpu ? sr.cpu : [];
+  const top = w.cpu_budget > 0 ? w.cpu_budget : Math.max(0, ...values.filter(v => v != null));
+  const text = `${w.name}: queue CPU, last hour, 30 s steps`;
+  return [el("span", { class: "mchart mcpu", title: text, "aria-label": text, role: "img" },
+             values.some(v => v != null) ? sparkNode(values, ms.slots, top, "--accent", 120, 16) : null)];
 }
 
 // One row of the Machines table: state dot, Machine (its chip opens the details), CPU, Free mem, Free
