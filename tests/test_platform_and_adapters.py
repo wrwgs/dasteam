@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -35,11 +36,14 @@ from dasteam.platform.metrics import (
     DiskSpace,
     HostMetrics,
     HostSampler,
+    boot_id,
     darwin_memory,
+    is_container,
     linux_memory,
     recommend_concurrency,
     ru_maxrss_gib,
 )
+from dasteam.queue.cli import run_cli as run_queue_cli
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.scheduler import Accounts, History, plan
@@ -931,6 +935,135 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertTrue(stop_hooks[1]["hooks"][0]["command"].endswith(" hook stop grok"))
         for name in ("team", "queue"):
             self.assertTrue((grok_home / "skills" / name / "SKILL.md").is_file())
+
+    def test_host_sampler_survives_sandbox_denied_syscalls(self) -> None:
+        """HostSampler and boot_id degrade cleanly when sandbox denies Mach/ctypes, sysctl, psutil, or getloadavg."""
+        for exc_cls in (PermissionError, SystemError):
+            denied = mock.Mock(side_effect=exc_cls("Operation not permitted"))
+            fake_psutil = SimpleNamespace(
+                boot_time=denied,
+                cpu_times=denied,
+                cpu_percent=denied,
+                virtual_memory=denied,
+                swap_memory=denied,
+            )
+            with (
+                mock.patch.object(metrics_mod, "psutil", fake_psutil),
+                mock.patch.object(metrics_mod, "_darwin_libsystem", side_effect=exc_cls("libSystem denied")),
+                mock.patch("subprocess.check_output", side_effect=PermissionError("sysctl denied")),
+                mock.patch("os.getloadavg", side_effect=PermissionError("loadavg denied")),
+            ):
+                for plat in ("darwin", "linux", "freebsd"):
+                    with mock.patch("sys.platform", plat):
+                        if plat == "linux":
+                            with mock.patch.object(Path, "read_text", side_effect=PermissionError("proc denied")), \
+                                 mock.patch.object(Path, "exists", side_effect=PermissionError("stat denied")):
+                                self.assertFalse(is_container())
+                                self.assertEqual(boot_id(), "unknown")
+                                sample = HostSampler().sample(0.0)
+                        else:
+                            self.assertEqual(boot_id(), "unknown")
+                            sample = HostSampler().sample(0.0)
+                        self.assertEqual(sample.boot_id, "unknown")
+                        self.assertEqual(sample.runq, 0)
+                        self.assertGreaterEqual(sample.mem_total_gib, 0.0)
+                        self.assertGreaterEqual(sample.mem_avail_gib, 0.0)
+                        self.assertEqual(sample.swap_total_gib, 0.0)
+                        self.assertEqual(sample.swap_used_gib, 0.0)
+
+        # On macOS, denied Mach host_statistics64 falls back to vm_stat via darwin_memory() without touching psutil.
+        vm_stat_out = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                                1024.\n"
+            "Pages inactive:                            2048.\n"
+            "Pages speculative:                          512.\n"
+            "Pages purgeable:                            512.\n"
+            "File-backed pages:                         4096.\n"
+        )
+
+        def fake_check_output(cmd, **kwargs):
+            if cmd == ["sysctl", "-n", "hw.memsize"]:
+                return str(16 * 1024 ** 3) + "\n"
+            if cmd == ["vm_stat"]:
+                return vm_stat_out
+            raise PermissionError("denied")
+
+        fake_psutil = SimpleNamespace(virtual_memory=mock.Mock(side_effect=PermissionError("denied")))
+        with (
+            mock.patch.object(metrics_mod, "_darwin_libsystem", side_effect=PermissionError("mach denied")),
+            mock.patch.object(metrics_mod, "psutil", fake_psutil),
+            mock.patch("subprocess.check_output", side_effect=fake_check_output),
+        ):
+            mem = metrics_mod._darwin_vm_stat()
+            self.assertAlmostEqual(mem["total"], 16.0, places=5)
+            # darwin_memory fallback: free_nospec (1024) + external (4096) + max(0, 2048 - (4096 - 512)) = 5120 pages
+            expected_avail = (1024 + 4096) * 16384 / (1024.0 ** 3)
+            self.assertAlmostEqual(mem["avail"], expected_avail, places=5)
+            fake_psutil.virtual_memory.assert_not_called()
+
+    def test_queue_load_and_dasteam_load_survive_sandbox_denials(self) -> None:
+        """`queue load` and `dasteam load` print host load even when store/config/psutil are sandbox-denied."""
+        denied = mock.Mock(side_effect=PermissionError("Operation not permitted"))
+        fake_psutil = SimpleNamespace(
+            boot_time=denied,
+            cpu_times=denied,
+            cpu_percent=denied,
+            virtual_memory=denied,
+            swap_memory=denied,
+        )
+
+        def run_q(*argv: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = run_queue_cli(list(argv))
+            return rc, out.getvalue(), err.getvalue()
+
+        with (
+            mock.patch.object(metrics_mod, "psutil", fake_psutil),
+            mock.patch("os.getloadavg", side_effect=PermissionError("denied")),
+        ):
+            # 1) Local store blocked by sandbox (e.g. Seatbelt FileExistsError on mkdir / PermissionError on db).
+            with mock.patch("dasteam.queue.cli.open_store", side_effect=FileExistsError(17, "File exists", "/denied")):
+                rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load", "--json")
+                self.assertEqual(rc, 0, err)
+                data = json.loads(out)
+                self.assertIn("host", data)
+                self.assertIsNone(data["tick"])
+
+            # 2) Remote store socket connect blocked by sandbox (PermissionError on get_queue_meta).
+            blocked_store = SimpleNamespace(get_queue_meta=mock.Mock(side_effect=PermissionError("Operation not permitted")))
+            with mock.patch("dasteam.queue.cli.open_store", return_value=blocked_store):
+                rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load")
+                self.assertEqual(rc, 0, err)
+                self.assertIn("cpu busy=", out)
+                self.assertNotIn("| queue=", out)
+
+            # 3) Config file unreadable in sandbox.
+            with mock.patch("dasteam.queue.cli.load_config", side_effect=PermissionError("config denied")):
+                rc, out, err = run_q("--queue", "default", "load", "--json")
+                self.assertEqual(rc, 0, err)
+                self.assertIsNone(json.loads(out)["tick"])
+
+            # 4) `dasteam load` also succeeds when config.toml is unreadable and psutil is denied.
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch("dasteam.cli.load_config", side_effect=PermissionError("config denied")),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = run_meta_cli(["--json", "load", "--sample", "0"])
+            self.assertEqual(rc, 0, err_buf.getvalue())
+            self.assertIn("status", json.loads(out_buf.getvalue()))
+
+        # 5) Reachable store still reports last_tick cleanly (and closes its connection without ResourceWarning).
+        tick = {"busy": {"waiting_core_h": 1.5, "busy": False, "updated_at": now_ts()}}
+        self.store.set_queue_meta("default", "last_tick", tick)
+        rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["tick"], tick)
+        rc, out, err = run_q("--home", str(self.home), "--queue", "default", "load")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("| queue=default 1.5 core-h waiting", out)
 
 
 if __name__ == "__main__":

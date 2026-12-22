@@ -205,22 +205,6 @@ def run_cli(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    config = load_config(home=args.home, url=args.url)
-
-    if args.cmd in roles.ACTIONS:
-        return roles.run(config, args.cmd, args.roles, args.queue)
-
-    if args.cmd == "daemon":
-        try:  # one store server per store
-            lock = singleton.acquire(roles.Control(config, "default").lock_path("daemon"))  # held until exit
-        except singleton.AlreadyRunning as e:
-            print(f"dasteam daemon: {e}", file=sys.stderr)
-            return 1
-        try:
-            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
-        finally:
-            singleton.release(lock)
-
     if args.cmd == "load":
         m = HostSampler().sample(args.sample)
         rec = recommend_concurrency(args.tier, m, mem_per_job_gib=args.mem_per_job)
@@ -237,6 +221,22 @@ def _run(args: argparse.Namespace) -> int:
                 f"reason={'; '.join(rec['reasons'])}"
             )
         return 0
+
+    config = load_config(home=args.home, url=args.url)
+
+    if args.cmd in roles.ACTIONS:
+        return roles.run(config, args.cmd, args.roles, args.queue)
+
+    if args.cmd == "daemon":
+        try:  # one store server per store
+            lock = singleton.acquire(roles.Control(config, "default").lock_path("daemon"))  # held until exit
+        except singleton.AlreadyRunning as e:
+            print(f"dasteam daemon: {e}", file=sys.stderr)
+            return 1
+        try:
+            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
+        finally:
+            singleton.release(lock)
 
     if args.cmd == "wake-codex":
         res = wake_codex_thread(

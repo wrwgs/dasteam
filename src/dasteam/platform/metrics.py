@@ -145,8 +145,11 @@ def machine_metric_fields(metrics: HostMetrics, disk: DiskSpace | None) -> dict[
 def is_container() -> bool:
     if sys.platform != "linux":
         return False
-    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
-        return True
+    try:
+        if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+            return True
+    except OSError:
+        pass
     try:
         cg = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="replace")
         return any(tok in cg for tok in ("docker", "containerd", "kubepods", "lxc", "podman"))
@@ -177,7 +180,10 @@ def boot_id() -> str:
         except Exception:
             pass
     if psutil is not None:
-        return f"boot-{int(psutil.boot_time())}"
+        try:
+            return f"boot-{int(psutil.boot_time())}"
+        except Exception:
+            pass
     return "unknown"
 
 
@@ -547,14 +553,16 @@ def _darwin_vm_stat() -> dict[str, float | None]:
     total_b = 0
     try:
         total_b = int(
-            subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+            subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
         )
     except Exception:
         pass
     pages: dict[str, int] = {}
     page_sz = 16384
     try:
-        out = subprocess.check_output(["vm_stat"], text=True)
+        out = subprocess.check_output(["vm_stat"], text=True, stderr=subprocess.DEVNULL)
         m_ps = re.search(r"page size of (\d+) bytes", out)
         page_sz = int(m_ps.group(1)) if m_ps else page_sz
         for line in out.splitlines():
@@ -607,6 +615,15 @@ def _darwin_pressure_level() -> str:
         return "normal"
 
 
+def _loadavg_runq() -> int:
+    if not hasattr(os, "getloadavg"):
+        return 0
+    try:
+        return int(round(os.getloadavg()[0]))
+    except (OSError, SystemError):
+        return 0
+
+
 class HostSampler:
     """Stateful sampler computing accurate CPU busy % and swap-out MiB/s across ticks."""
 
@@ -623,13 +640,15 @@ class HostSampler:
             b, t, rq = _linux_proc_stat()
             if t > 0:
                 return float(b), float(t), rq
+        rq = _loadavg_runq()
         if psutil is not None:
-            ct = psutil.cpu_times()
-            idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
-            tot = sum(float(v) for v in ct)
-            rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
-            return max(0.0, tot - idle), tot, rq
-        rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
+            try:
+                ct = psutil.cpu_times()
+                idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
+                tot = sum(float(v) for v in ct)
+                return max(0.0, tot - idle), tot, rq
+            except Exception:
+                pass
         return 0.0, 0.0, rq
 
     def _read_sout_bytes(self) -> float:
@@ -660,7 +679,10 @@ class HostSampler:
         if d_tot > 0:
             busy_pct = max(0.0, min(100.0, 100.0 * d_busy / d_tot))
         elif psutil is not None:
-            busy_pct = float(psutil.cpu_percent(interval=None))
+            try:
+                busy_pct = float(psutil.cpu_percent(interval=None))
+            except Exception:
+                busy_pct = 0.0
         else:
             busy_pct = 0.0
         idle_pct = max(0.0, 100.0 - busy_pct)
@@ -681,21 +703,28 @@ class HostSampler:
             pressure = _linux_psi_level()
         elif sys.platform == "darwin":
             mem = _darwin_vm_stat()
+            swap_tot, swap_used = 0.0, 0.0
             if psutil is not None:
-                sm = psutil.swap_memory()
-                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
-            else:
-                swap_tot, swap_used = 0.0, 0.0
+                try:
+                    sm = psutil.swap_memory()
+                    swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+                except Exception:
+                    pass
             pressure = _darwin_pressure_level()
         else:
+            mem.update(total=0.0, avail=0.0, used=0.0)
+            swap_tot = swap_used = 0.0
             if psutil is not None:
-                vm = psutil.virtual_memory()
-                sm = psutil.swap_memory()
-                mem.update(total=vm.total / GIB, avail=vm.available / GIB, used=(vm.total - vm.available) / GIB)
-                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
-            else:
-                mem.update(total=0.0, avail=0.0, used=0.0)
-                swap_tot = swap_used = 0.0
+                try:
+                    vm = psutil.virtual_memory()
+                    mem.update(total=vm.total / GIB, avail=vm.available / GIB, used=(vm.total - vm.available) / GIB)
+                except Exception:
+                    pass
+                try:
+                    sm = psutil.swap_memory()
+                    swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+                except Exception:
+                    pass
             pressure = "normal"
 
         if sout_mib_s >= 16.0 and pressure == "normal":

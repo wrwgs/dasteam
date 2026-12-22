@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -1663,10 +1664,41 @@ def cmd_resume(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     return 0
 
 
+def _queue_tick_if_reachable(
+    config: DasteamConfig | None,
+    args: argparse.Namespace,
+    queue_name: str,
+    store: Any = None,
+) -> dict[str, Any] | None:
+    """Read the queue's last_tick when the store is reachable; None when a sandbox or offline store blocks it."""
+    opened = False
+    try:
+        if store is None:
+            cfg = config if config is not None else load_config(home=args.home, url=args.url, token=args.token)
+            store = open_store(cfg)
+            opened = True
+        return store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    except (OSError, sqlite3.Error, RuntimeError):
+        return None
+    finally:
+        if opened and isinstance(store, LocalStore):
+            store.close()
+
+
 def cmd_load(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`load`."""
     m = HostSampler().sample(0.25)
-    tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+    if not queue_name:
+        if bg is None:
+            if args.queue_file:
+                bg = _load_graph_if_any(args)
+            else:
+                try:
+                    bg = _load_graph_if_any(args)
+                except OSError:
+                    bg = None
+        queue_name = bg.queue_name if bg else "default"
+    tick = _queue_tick_if_reachable(config, args, queue_name, store)
     if args.json:
         print(json.dumps({"host": m.to_dict(), "tick": tick}, indent=2))
     else:
@@ -1805,6 +1837,8 @@ def run_cli(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.cmd == "load":
+        return cmd_load(args=args, bg=None, config=None, qcfg=None, queue_name=args.queue, store=None) or 0
     config = load_config(home=args.home, url=args.url, token=args.token)
     store = open_store(config)
     bg = _load_graph_if_any(args)
