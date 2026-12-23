@@ -33,6 +33,7 @@ from dasteam.queue.scheduler import (
     committed_mem_gib,
     extract_error_lines,
     host_capacity,
+    host_cpu_used,
     pick_memory_victim,
     plan,
     shard_mem_cap_gib,
@@ -609,6 +610,18 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(cores(), 4.0)  # declared
         self.assertEqual(cores(*[row(2.0, 9.0, key="k|x")] * 2), 4.0)  # a family needs 3 runs
         self.assertEqual(cores(*[row(2.0, 9.0, key="k|x")] * 3), 2.0)
+
+    def test_the_admitted_cores_of_a_machine_are_bounded(self) -> None:
+        def view(counted: float, admitted: float | None) -> RunningShardView:
+            return RunningShardView(job_id="r", shard_id="s", who="b", team="default", prio="medium", writes=[], pools={},
+                                    bound_gib=1.0, mem_gib=1.0, counted_cores=counted, started_at=0.0, expected_s=60.0,
+                                    worker="w1", admitted_cores=admitted)
+
+        self.assertEqual(host_cpu_used([view(2.0, 1.0), view(3.0, 3.0)]), 5.0)  # what they use
+        # Twelve shards of two cores each that wait: 24 admitted cores take 16 of the budget, not 1.2.
+        self.assertAlmostEqual(host_cpu_used([view(0.1, 2.0)] * 12), 16.0)
+        self.assertEqual(host_cpu_used([view(1.0, None)]), 1.0)
+        self.assertEqual(host_cpu_used([]), 0)
 
     def test_what_the_managed_services_use_is_off_the_cpu_budget(self) -> None:
         def budget(outside: float, services: float) -> float:

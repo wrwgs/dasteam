@@ -458,7 +458,9 @@ class QueueWorker:
             self._done_tokens.add(token)
             return
 
-        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=float(spec.get("cores", 1)))
+        # Its CPU share on a full machine: what it was admitted with, and at least one core's.
+        share = max(1.0, float(spec.get("admitted_cores") or spec.get("cores", 1)))
+        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=share)
         shard_env = self.shard_env(spec, out_dir)
 
         token_payload = {

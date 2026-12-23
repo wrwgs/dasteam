@@ -726,6 +726,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -885,6 +889,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -1201,6 +1209,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -1707,6 +1719,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -1866,6 +1882,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -2167,6 +2187,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -2999,6 +3023,10 @@
             1.0
            ],
            [
+            "cpu_admitted",
+            2.0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -3159,6 +3187,10 @@
          [
           "cpu_used",
           1.0
+         ],
+         [
+          "cpu_admitted",
+          2.0
          ],
          [
           "cpu_budget",
@@ -3475,6 +3507,10 @@
          [
           "cpu_used",
           1.0
+         ],
+         [
+          "cpu_admitted",
+          2.0
          ],
          [
           "cpu_budget",
@@ -3946,6 +3982,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -4105,6 +4145,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -4406,6 +4450,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -5049,6 +5097,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -5208,6 +5260,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -5481,6 +5537,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -5916,6 +5976,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -6075,6 +6139,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -6348,6 +6416,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -7114,6 +7186,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -7273,6 +7349,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -7574,6 +7654,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -8023,6 +8107,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -8182,6 +8270,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -8483,6 +8575,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -11210,6 +11306,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -11313,6 +11413,10 @@
            ],
            [
             "cpu_used",
+            0
+           ],
+           [
+            "cpu_admitted",
             0
            ],
            [
@@ -11483,6 +11587,10 @@
           0
          ],
          [
+          "cpu_admitted",
+          0
+         ],
+         [
           "cpu_budget",
           8.0
          ],
@@ -11586,6 +11694,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -11862,6 +11974,10 @@
           0
          ],
          [
+          "cpu_admitted",
+          0
+         ],
+         [
           "cpu_budget",
           8.0
          ],
@@ -11965,6 +12081,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -12429,6 +12549,10 @@
             0
            ],
            [
+            "cpu_admitted",
+            0
+           ],
+           [
             "cpu_budget",
             8.0
            ],
@@ -12532,6 +12656,10 @@
            ],
            [
             "cpu_used",
+            0
+           ],
+           [
+            "cpu_admitted",
             0
            ],
            [
@@ -12702,6 +12830,10 @@
           0
          ],
          [
+          "cpu_admitted",
+          0
+         ],
+         [
           "cpu_budget",
           8.0
          ],
@@ -12805,6 +12937,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [
@@ -13081,6 +13217,10 @@
           0
          ],
          [
+          "cpu_admitted",
+          0
+         ],
+         [
           "cpu_budget",
           8.0
          ],
@@ -13184,6 +13324,10 @@
          ],
          [
           "cpu_used",
+          0
+         ],
+         [
+          "cpu_admitted",
           0
          ],
          [

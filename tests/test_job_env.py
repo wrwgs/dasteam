@@ -130,6 +130,27 @@ class TestSubmitterReachesTheToken(unittest.TestCase):
             store.close()
 
 
+class TestShareOfTheCpu(unittest.TestCase):
+    def test_a_shard_is_weighted_by_its_admitted_cores_and_at_least_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            backend = PosixPgidBackend()
+            worker = QueueWorker(store, worker_config(cfg), name="w", containment=backend, work_home=root / "w", checkouts_dir=root / "w" / "checkouts")
+            shares = []
+            for i, cores in enumerate(({"cores": 12, "admitted_cores": 1.4}, {"cores": 4, "admitted_cores": 4.9},
+                                       {"cores": 1, "admitted_cores": 0.3}, {"cores": 4})):  # the last: an older dispatcher
+                spec = {"token": f"tok-{i}", "job_id": "j1", "shard_id": "s", "cmd": ["true"], "cwd": str(root), "env": {},
+                        "tree": "host", "source": {"project": "p", "commit": "0" * 40, "tree": "1" * 40, "root": str(root)}, **cores}
+                with mock.patch("dasteam.queue.worker.subprocess.Popen"), \
+                        mock.patch.object(backend, "create_unit", wraps=backend.create_unit) as unit:
+                    worker._spawn_attempt(spec, time.time())
+                shares.append(unit.call_args.kwargs["cores"])
+            self.assertEqual(shares, [1.4, 4.9, 1.0, 4.0])
+            store.close()
+
+
 class TestProjectEnvIsTheSubmitters(unittest.TestCase):
     """The project's variables (`queue.toml` `[env]` required and optional) reach a shard as its
     submitter had them at submit, or not at all: never the value of the host that runs it, on the
