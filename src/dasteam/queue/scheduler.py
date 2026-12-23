@@ -198,6 +198,12 @@ def _last(rows: Sequence[dict[str, Any]], keep: Callable[[dict[str, Any]], bool]
     return out
 
 
+def typical_wall_s(command: Sequence[float], family: Sequence[float]) -> float | None:
+    """The median of the command's wall times, else of its family's (3 or more); None without them."""
+    walls = command if command else family if len(family) >= 3 else None
+    return None if walls is None else max(1.0, float(statistics.median(walls)))
+
+
 class History:
     """Learns memory bounds, mean cores, and median wall durations from measured runs.
 
@@ -808,13 +814,8 @@ class History:
         def walls(rows: list[dict[str, Any]]) -> tuple[float, ...]:
             return tuple(float(r["wall_s"]) for r in rows[-20:] if int(r["exit_code"]) == 0)
 
-        exact_ok = self._of_runs(False, key_exact, "walls", walls)
-        if exact_ok:
-            return max(1.0, float(statistics.median(exact_ok)))
-        fam_ok = self._of_runs(True, key_family, "walls", walls)
-        if len(fam_ok) >= 3:
-            return max(1.0, float(statistics.median(fam_ok)))
-        return None
+        return typical_wall_s(self._of_runs(False, key_exact, "walls", walls),
+                              self._of_runs(True, key_family, "walls", walls))
 
     def _standard_rows(self, key_exact: str, key_family: str) -> list[dict[str, Any]]:
         """The last successful runs of this command, else of its family, when there are 3 or

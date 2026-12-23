@@ -30,6 +30,9 @@ from ..util import (
 )
 from .common import SHARD_HISTORY_WINDOW_S, _job_id_candidates, _job_id_stamp
 
+# The runs a command's or family's typical wall time is taken from (`scheduler.typical_wall_s`).
+DIGEST_RUNS = 20
+
 
 # The ended jobs that have attempt files, for `sweep_attempt_files`. A job's row holds its whole
 # manifest, so the jobs with files come first (`CROSS JOIN` keeps SQLite to that order) and no other
@@ -666,6 +669,29 @@ class QueueMixin:
                 (queue_name, cutoff),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def shard_history_digest(
+        self, *, queue_name: str, commands: list[str], families: list[str], window_s: float = SHARD_HISTORY_WINDOW_S
+    ) -> dict[str, Any]:
+        """What a submission asks of the runs of the last `window_s` seconds, without reading them
+        all: for each command (`key_exact`) and family, `runs`, how many, and `walls`, the wall
+        times of the successful ones among the last `DIGEST_RUNS`; for a family also `commands`, how
+        many distinct ones. One index range per key."""
+        cutoff = now_ts() - window_s
+        out: dict[str, dict[str, Any]] = {"commands": {}, "families": {}}
+        with self._tx(write=False) as conn:
+            for kind, col, keys, count in (
+                    ("commands", "key_exact", commands, "COUNT(*)"),
+                    ("families", "key_family", families, "COUNT(*), COUNT(DISTINCT key_exact)")):
+                where = f"FROM shard_history WHERE queue_name = ? AND {col} = ? AND recorded_at >= ?"
+                for key in dict.fromkeys(keys):
+                    n = conn.execute(f"SELECT {count} {where}", (queue_name, key, cutoff)).fetchone()
+                    last = conn.execute(f"SELECT wall_s, exit_code {where} ORDER BY recorded_at DESC, id DESC LIMIT ?",
+                                        (queue_name, key, cutoff, DIGEST_RUNS)).fetchall()
+                    out[kind][key] = {"runs": int(n[0]), "walls": [float(r[0]) for r in last if int(r[1]) == 0]}
+                    if kind == "families":
+                        out[kind][key]["commands"] = int(n[1])
+        return out
 
     def shard_history_after(
         self, *, queue_name: str, cutoff: float, after_id: int | None = None, rewrites: int | None = None
