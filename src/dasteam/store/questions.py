@@ -32,8 +32,14 @@ class QuestionsMixin:
     @staticmethod
     def _question_options(options: list[str] | None) -> list[str]:
         """The options of a question: yes and no unless given; 1 to OWNER_QUESTION_MAX_OPTIONS of
-        them, each one line of 1 to OWNER_QUESTION_OPTION_LEN characters, distinct (case aside)."""
-        opts = ["yes", "no"] if options is None else [" ".join(str(o).split()) for o in options]
+        them, each one line of 1 to OWNER_QUESTION_OPTION_LEN characters, distinct (case aside),
+        or an explicit empty list `[]` for terminal-only monitor notices (never answered on the
+        dashboard)."""
+        if options is None:
+            return ["yes", "no"]
+        if len(options) == 0:
+            return []
+        opts = [" ".join(str(o).split()) for o in options]
         if not 0 < len(opts) <= OWNER_QUESTION_MAX_OPTIONS:
             raise UsageError(f"a question has 1 to {OWNER_QUESTION_MAX_OPTIONS} options")
         if any(not 0 < len(o) <= OWNER_QUESTION_OPTION_LEN for o in opts):
@@ -51,12 +57,15 @@ class QuestionsMixin:
         options: list[str] | None = None,
         task_id: int | None = None,
         session_id: str | None = None,
+        subject: str = "",
     ) -> dict[str, Any]:
         """Ask the owner (the name in `[web] as`) a question in team `topic`: a message of kind
         `owner_question` to the owner, open until the owner answers it (`answer_owner_question`)
         or its asker withdraws it (`withdraw_owner_question`). `options` default to yes and no;
-        an answer may also be free text. The text is what the owner reads on the dashboard: at
-        most `inline_body_limit` bytes, never cut. Returns the question (`owner_questions`)."""
+        an explicit empty list `[]` records a terminal-only notice with no dashboard answer
+        controls. `subject`, when given, overrides the default first-line subject. The text is what
+        the owner reads on the dashboard: at most `inline_body_limit` bytes, never cut. Returns the
+        question (`owner_questions`)."""
         named = self.config.web.get("as") if isinstance(self.config.web, dict) else None
         if not named:
             raise UsageError('no owner to ask: name one with [web] as = "<name>" in config.toml')
@@ -71,7 +80,7 @@ class QuestionsMixin:
                              f"on the dashboard; put the details in a file and name it")
         msg = self._send(
             topic=topic, sender=sender, to_list=[owner], cc_list=[], broadcast=False, kind="owner_question",
-            subject="", body=body, priority="normal", reply_to=None, task_id=task_id, job_id=None, status=None,
+            subject=subject, body=body, priority="normal", reply_to=None, task_id=task_id, job_id=None, status=None,
             session_id=session_id, attachments=None, create_topic=False, joined_only=True,
             question_options=self._question_options(options),
         )
@@ -86,6 +95,8 @@ class QuestionsMixin:
         when it is no longer open. Returns the question."""
         q = self._owner_question(question_id)
         by_disp = self._check_owner(q, by, "answers")
+        if not q["options"]:
+            raise UsageError(f"question #{question_id} has no options; handle it in the terminal")
         match = [o for o in q["options"] if o.lower() == " ".join((choice or "").split()).lower()]
         if not (choice or "").strip():
             raise UsageError(f"answer with an option ({', '.join(q['options'])}); text alone is a follow-up")
@@ -108,6 +119,8 @@ class QuestionsMixin:
         Conflict when it is no longer open. Returns the question."""
         q = self._owner_question(question_id)
         by_disp = self._check_owner(q, by, "asks back on")
+        if not q["options"]:
+            raise UsageError(f"question #{question_id} has no options; handle it in the terminal")
         note = (text or "").strip()
         if not note:
             raise UsageError("a follow-up needs its text")
@@ -127,6 +140,8 @@ class QuestionsMixin:
         """
         q = self._owner_question(question_id)
         by_disp = self._check_owner(q, by, "discusses")
+        if not q["options"]:
+            raise UsageError(f"question #{question_id} has no options; handle it in the terminal")
         note = (text or "").strip()
         self._send(
             topic=q["topic"], sender=by_disp, to_list=self._discussion_route(q), cc_list=[],

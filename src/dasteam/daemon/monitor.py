@@ -12,6 +12,7 @@ from collections import deque
 from typing import Any
 
 from .. import github_usage, scratch
+from ..adapters.screen import RESET_MAX, sanitize_line
 from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
@@ -43,6 +44,18 @@ WAITING_STATUS_RE = re.compile(r"\s*(?:waiting|blocked on|standing by)\b", re.IG
 # Task states that alert (`task_stuck`) when a task stays in them without change for task_stuck_s,
 # with what its owner should do.
 STUCK_TASK_STATES = ("in_progress", "blocked", "acked")
+
+# Managed pane watcher (`_managed_panes`, docs/managed.md, "Pane watching"): consecutive looks
+# required before telling (2 looks at 120 s each so a prompt answered within two minutes raises
+# nothing), alert kinds, and the states that also raise an optionless owner question.
+PANE_MIN_LOOKS = 2
+PANE_ALERT_KINDS = frozenset({
+    "managed_pane_permission",
+    "managed_pane_limit",
+    "managed_pane_login",
+    "managed_pane_unresponsive",
+})
+PANE_QUESTION_STATES = frozenset({"permission", "limit", "login"})
 
 # Alerts reporting an event rather than a condition: nothing clears them, so they are resolved
 # once this old (minutes). `[monitor.alert_ttl_minutes]` in config.toml overrides or adds kinds.
@@ -231,6 +244,7 @@ class TeamMonitor:
         owner: str | None = None,
         managers: bool = False,
         items: list[str] | None = None,
+        mail_subject: str | None = None,
     ) -> dict[str, Any]:
         """Record an alert; `create_alert` gives a new one its documented immediate route."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
@@ -246,13 +260,16 @@ class TeamMonitor:
             managers=managers,
             fallback_manager=self.manager,
             fallback_topic=self.topic,
+            mail_subject=mail_subject,
         )
 
     def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
-                managers: bool = False, agent: str | None = None, subject_kind: str | None = None) -> None:
+                managers: bool = False, agent: str | None = None, subject_kind: str | None = None,
+                subject: str | None = None) -> None:
         """Escalations use the same recipient router as immediate delivery."""
         AlertRouter(self.store, manager=self.manager, topic=self.topic).notify(
             kind, detail, teams, owner=owner, managers=managers, agent=agent, subject_kind=subject_kind,
+            subject=subject,
         )
 
     def _escalate(self, ts: float) -> None:
@@ -270,12 +287,17 @@ class TeamMonitor:
                 continue
             if not self.store.claim_alert_escalation(alert_id=a["id"], escalations=n):
                 continue
+            age = fmt_age(ts - float(a["created_at"]))
             detail = (
-                f"still unresolved after {fmt_age(ts - float(a['created_at']))} (reminder {n + 1}): {a['detail']} "
+                f"still unresolved after {age} (reminder {n + 1}): {a['detail']} "
                 f"-- dismiss it on the dashboard or with `dasteam alerts --resolve {a['id']}` once handled"
             )
+            safe_subject: str | None = None
+            if a["kind"] in PANE_ALERT_KINDS:
+                trusted_head = str(a["detail"]).split("Terminal text (untrusted):", 1)[0].strip()
+                safe_subject = f"still unresolved after {age} (reminder {n + 1}): {trusted_head}"
             self._notify(a["kind"], detail, [a["topic"]] if a.get("topic") else [],
-                         agent=a.get("agent"), subject_kind=f"{a['kind']} escalated")
+                         agent=a.get("agent"), subject_kind=f"{a['kind']} escalated", subject=safe_subject)
 
     def _active_teams(self) -> list[str]:
         """Teams with a member who has not left or retired (a finished team has none)."""
@@ -654,6 +676,7 @@ class TeamMonitor:
             ))
 
         exited_keys, unknown_teams = self._managed_exits(fired)
+        pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
 
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
@@ -680,6 +703,9 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif (akind == "managed_session_exited" and open_a.get("dedup_key") not in exited_keys
                   and open_a.get("topic") not in unknown_teams):
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif (akind in PANE_ALERT_KINDS and open_a.get("dedup_key") not in pane_keys
+                  and open_a.get("topic") not in unknown_pane_teams):
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
@@ -782,6 +808,156 @@ class TeamMonitor:
                             f"(status {pane.get('exit_status')}) while {m['name']} has not retired: Start on its card, "
                             f"or `dasteam managed start {m['name']}` on {team['host']}, resumes it"),
                 ))
+        return keys, unknown
+
+    def _managed_panes(
+        self, fired: list[dict[str, Any]], everyone: list[dict[str, Any]]
+    ) -> tuple[set[str], set[str]]:
+        """Managed teams: act on pane states published by each host's bridge (`screens` in
+        `managed:<host>:state`, docs/managed.md, "Pane watching").
+
+        Each state must hold for at least `PANE_MIN_LOOKS` (2) consecutive looks so a prompt
+        answered within two minutes raises nothing. `permission`, `limit` and `login` alert the
+        team's managers and raise an optionless owner question on the dashboard (withdrawn once
+        cleared; answered only in the terminal). `unresponsive` alerts the team's managers only.
+        Untrusted terminal text is quoted and labelled in bodies only, never in subjects.
+        """
+        keys: set[str] = set()
+        unknown: set[str] = set()
+        active_in_topic: set[tuple[str, str]] = set()
+        ended_in_topic: set[tuple[str, str]] = set()
+        for r in everyone:
+            if r.get("parent"):
+                continue
+            target = ended_in_topic if r["state"] in ("done", "retired") else active_in_topic
+            for topic in r.get("topics") or []:
+                target.add((str(topic), str(r["agent_key"])))
+        retired_in_topic = ended_in_topic - active_in_topic
+
+        open_by_key: dict[tuple[str, str], dict[str, Any]] = {
+            (str(q["topic"]), str(q["subject"])): q
+            for q in self.store.owner_questions(state="open")
+            if q.get("asker_key") == "dasteam.monitor" and not q.get("options")
+        }
+        active_q_keys: set[tuple[str, str]] = set()
+
+        for team in self.store.list_managed_teams():
+            topic = str(team["topic"])
+            host = str(team["host"])
+            name = managed_state_name(host)
+            state = next((r for r in self.store.current_services(prefix=name) if r.get("name") == name), None)
+            if state is None or not isinstance(state.get("screens"), dict):
+                unknown.add(topic)
+                continue
+            sessions = {str(k).lower(): v for k, v in (state.get("sessions") or {}).items()}
+            screens = {str(k).lower(): v for k, v in state["screens"].items() if isinstance(v, dict)}
+            for m in self.store.list_managed_members(topic=topic):
+                mname = str(m["name"])
+                mkey = mname.lower()
+                if (topic, mkey) in retired_in_topic:
+                    continue
+                pane = sessions.get(mkey)
+                if not pane or not pane.get("running"):
+                    continue
+                entry = screens.get(mkey)
+                if not entry:
+                    continue
+                pstate = str(entry.get("state") or "")
+                if pstate not in ("permission", "limit", "login", "unresponsive"):
+                    continue
+                looks = int(entry.get("looks") or 0)
+                if looks < PANE_MIN_LOOKS:
+                    continue
+                since = float(entry.get("since") or 0.0)
+                since_hm = fmt_ts(since, self.config.timezone, include_date=False)
+                cli = str(m["cli"])
+                line = sanitize_line(str(entry.get("line") or ""))
+                reset_at = sanitize_line(str(entry.get("reset_at") or ""), max_len=RESET_MAX)
+                quoted = f'Terminal text (untrusted): "{line}"' if line else ""
+                reset_note = f" (resets {reset_at})" if reset_at else ""
+
+                q_text: str | None = None
+                if pstate == "permission":
+                    safe_subj = f"{mname} ({cli}, host {host}) waiting at a permission prompt since {since_hm}"
+                    detail = (
+                        f"{mname} ({cli}, host {host}) has waited at a permission prompt since {since_hm}. "
+                        f"The owner answers it in its terminal (`dasteam managed attach {mname}`)."
+                        + (f" {quoted}" if quoted else "")
+                    )
+                    q_text = (
+                        f"{mname} ({cli}, host {host}) has waited at a permission prompt since {since_hm}. "
+                        f"Answer it in its terminal: `dasteam managed attach {mname}`"
+                        + (f"\n\n{quoted}" if quoted else "")
+                    )
+                elif pstate == "limit":
+                    safe_subj = f"{mname} ({cli}, host {host}) at a usage limit since {since_hm}"
+                    detail = (
+                        f"{mname} ({cli}, host {host}) hit a usage limit since {since_hm}{reset_note}. "
+                        f"Inspect it in its terminal (`dasteam managed attach {mname}`)."
+                        + (f" {quoted}" if quoted else "")
+                    )
+                    q_text = (
+                        f"{mname} ({cli}, host {host}) hit a usage limit since {since_hm}{reset_note}. "
+                        f"Inspect or continue it in its terminal: `dasteam managed attach {mname}`"
+                        + (f"\n\n{quoted}" if quoted else "")
+                    )
+                elif pstate == "login":
+                    safe_subj = f"{mname} ({cli}, host {host}) signed out since {since_hm}"
+                    detail = (
+                        f"{mname} ({cli}, host {host}) is signed out since {since_hm}. "
+                        f"The owner signs in in its terminal (`dasteam managed attach {mname}`)."
+                        + (f" {quoted}" if quoted else "")
+                    )
+                    q_text = (
+                        f"{mname} ({cli}, host {host}) is signed out since {since_hm}. "
+                        f"Sign in in its terminal: `dasteam managed attach {mname}`"
+                        + (f"\n\n{quoted}" if quoted else "")
+                    )
+                else:
+                    safe_subj = f"{mname} ({cli}, host {host}) unresponsive at an unrecognised screen since {since_hm}"
+                    detail = (
+                        f"{mname} ({cli}, host {host}) has been unresponsive at an unrecognised screen since "
+                        f"{since_hm} (screen unchanged across {looks} consecutive looks with no live listener). "
+                        f"Inspect it in its terminal (`dasteam managed attach {mname}`)."
+                    )
+
+                dedup = f"managed_pane:{pstate}:{topic}:{mkey}:{int(since)}"
+                keys.add(dedup)
+                fired.append(self._emit_alert(
+                    kind=f"managed_pane_{pstate}",
+                    dedup_key=dedup,
+                    teams=[topic],
+                    agent=mkey,
+                    detail=detail,
+                    mail_subject=safe_subj,
+                ))
+                if pstate in PANE_QUESTION_STATES and q_text is not None:
+                    qkey = (topic, safe_subj)
+                    active_q_keys.add(qkey)
+                    if qkey not in open_by_key:
+                        try:
+                            open_by_key[qkey] = self.store.ask_owner(
+                                topic=topic,
+                                sender="dasteam.monitor",
+                                text=q_text,
+                                options=[],
+                                subject=safe_subj,
+                            )
+                        except UsageError:
+                            pass  # no [web] as owner configured: manager alert still fired
+
+        for qkey, q in list(open_by_key.items()):
+            if qkey[0] in unknown or qkey in active_q_keys:
+                continue
+            try:
+                self.store.withdraw_owner_question(
+                    question_id=int(q["id"]),
+                    by="dasteam.monitor",
+                    reason="pane prompt cleared",
+                )
+            except Exception as e:
+                print(f"dasteam monitor: could not withdraw question #{q['id']}: {e}", file=sys.stderr, flush=True)
+
         return keys, unknown
 
     def _prune_caches(self) -> list[dict[str, Any]]:

@@ -1,0 +1,12 @@
+  Would you like to run the following command?
+  $ echo old-command
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+  Press enter to confirm or esc to cancel
+
+• Command finished with exit code 0.
+• Also checked text containing "Hooks need review" and "Choose how you want to use Codex."
+  in ordinary test output.
+
+› Waiting for next task.
+  ? for shortcuts · context left 92%

@@ -1,0 +1,12 @@
+
+⏺ All checks passed and the change is merged.
+
+  - Evidence: unit tests passed with zero warnings.
+  - The listener is armed.
+
+✻ Worked for 10s · done 2:11 PM · 1 shell still running
+                                                    ✔ Update installed · /restart to apply
+────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 1 shell · ↓ to manage

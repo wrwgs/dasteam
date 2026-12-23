@@ -198,6 +198,7 @@ The dashboard and the bridge read `[managed]` (and the bridge `[scratch]`) again
 - **Images.** `GET /raw/<NAME>?path=...` returns an image a Markdown file shows (PNG, JPEG, GIF, WebP, SVG by extension, at most 10 MiB), with a content security policy that lets one opened by itself do nothing.
 - **Attaches.** A connection to `/attach/<NAME>` runs `tmux -L dasteam attach -t <NAME>` in a new pseudo-terminal. It relays bytes both ways and applies resize messages to the pseudo-terminal (`TIOCSWINSZ`). Closing the connection ends only that tmux client.
 - **Publishes** the host's state (above).
+- **Pane watching.** Every 120 s the bridge reads each live member pane strictly read-only (`tmux capture-pane -p`, visible screen only, no scrollback history; it never calls `send-keys`) and classifies the bottom lines on its host (`src/dasteam/adapters/screen.py`): `permission` (waiting on yes/no/allow or trust), `limit` (usage limit, with reset time when shown), or `login` (signed out). An unrecognised screen returns nothing by itself; if its screen hash is unchanged across 3 consecutive looks (6 min) while the member has no live listener and no recognised state, the bridge reports `unresponsive` (a member idle at its prompt with a live listener is normal and never counts). Only the state, timestamp, consecutive look count, optional reset time, and one sanitized dialog line (ANSI/control characters removed, whitespace normalized, cut to 120 characters) leave the host in `managed:<host>:state`.
 - **Restarts freely.** It holds only tmux clients, so restarting it detaches viewers and nothing else.
 
 The protocol is WebSocket: binary frames carry terminal bytes, and text frames carry JSON control messages (`{"resize": [cols, rows]}`). The bridge and the dashboard implement the small subset of WebSocket they need with the standard library, as the dashboard does Server-Sent Events.
@@ -256,7 +257,19 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 | Bridge down | The Team card shows the host offline after 30 s; tmux attach by hand still works | `dasteam up serve` |
 | Bridge older than its checkout (not restarted after an update) | It answers as the old code: a route it lacks is "not found", an add is checked by the old rules. The Add member popup says so | `dasteam restart serve` on the team's host |
 
-The monitor gains one alert: `managed_session_exited`, sent to the team's managers when a member's pane has exited while the member is not retired.
+The monitor raises `managed_session_exited`, sent to the team's managers when a member's pane has exited while the member is not retired.
+
+### Pane watching
+
+For live managed panes, the monitor reads the states published by each host's bridge and acts only after 2 consecutive looks (so a prompt answered within two minutes raises nothing). Each alert deduplicates per member and episode and auto-resolves when the published state clears:
+
+- **`managed_pane_permission`**: alerts the team's managers and raises an optionless owner question on the dashboard telling the owner to answer it in the terminal (`dasteam managed attach NAME`); the monitor withdraws the question automatically when the prompt is gone. Nobody (not the monitor, a manager, or an architect) answers a CLI permission prompt on the owner's behalf.
+- **`managed_pane_limit`**, **`managed_pane_login`**: alerts the team's managers and raises an optionless owner question (including the reset time when present), auto-resolved and withdrawn when cleared.
+- **`managed_pane_unresponsive`**: alerts the team's managers only (no owner question) when an unrecognised screen stays unchanged across 3 consecutive looks (6 min) with no live listener.
+
+The one published terminal line is treated as untrusted data: it is shown quoted and labelled as terminal text only on the dashboard and in alert bodies, never in message subjects, member statuses, or Stop-hook reasons.
+
+Unmanaged sessions in plain terminals have no tmux pane for the bridge to read and are not covered yet (a separate follow-up will wire Claude Code's `Notification` hook to report waiting permission prompts without text matching).
 
 ## Out of scope
 

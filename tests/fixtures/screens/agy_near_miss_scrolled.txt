@@ -1,0 +1,21 @@
+  Requesting permission for:
+     echo old-finished-command
+  Run this command?
+  > 1. Yes, run command
+    4. No, cancel
+    ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+
+● Ran (echo old-finished-command) (ctrl+o to expand)
+
+  Finished checking the prompt output. The string "Do you trust the contents of
+  this project?" and "Select login method:" appeared in the test logs above.
+  Re-armed background listener.
+
+○ Running (msg wait --status "Done with test check...) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [14:15:00] msg wait --status "Done with test check" --free L6=1 running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts   auto · Gemini Neon · high · 1 task(s) · /tasks

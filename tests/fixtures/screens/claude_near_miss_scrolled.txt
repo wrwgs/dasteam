@@ -1,0 +1,15 @@
+  Do you want to proceed?
+  ❯ 1. Yes
+    2. No
+  tab to amend · esc to cancel
+
+  Ran 1 shell command
+
+⏺ The earlier prompt was answered and finished. Note that "Trust this folder?" and
+  "Select login method:" also appear in the test report above.
+
+✻ Worked for 6s · done 2:15 PM · 1 shell still running
+────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 1 shell · ↓ to manage

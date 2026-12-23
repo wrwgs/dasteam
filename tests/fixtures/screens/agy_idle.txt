@@ -1,0 +1,13 @@
+  • Re-armed background msg wait (--free L6=1).
+
+○ Running (msg wait --status "Waiting on review...) (ctrl+o to expand)
+
+  Status updated and background listener re-armed.
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [14:13:44] msg wait --status "Waiting on review..." --free L6=1... running
+  ↓ 1 more
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts   auto · Gemini Neon · high · 1 task(s) · /tasks
