@@ -32,6 +32,7 @@ from ..platform.keepawake import KeepAwake
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from ..platform.metrics import (DiskSpace, HostSampler, boot_id, cpu_seconds_readable, machine_metric_fields,
                                 mapped_file_sample, platform_id, process_table)
+from ..platform.process import started as process_started
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
@@ -102,6 +103,13 @@ def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
         return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def runner_runs(pid: Any, started: Any) -> bool:
+    """Whether the runner a claim names (`runner_pid`, `runner_started`) still runs: its pid is a
+    live process that started when the runner did, not a later one the pid was given to. A claim
+    without them (being written, or from an older runner) names none."""
+    return isinstance(pid, int) and pid > 0 and isinstance(started, str) and process_started(pid) == started
 
 
 def note_time(rec: dict[str, Any], key: str, t: float) -> None:
@@ -588,6 +596,15 @@ class QueueWorker:
         be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=grace_s if grace_s is not None else float(entry.get("reap_grace_s", 5.0)))
         be.cleanup_unit(unit)
 
+    def _runner_runs(self, token: str, entry: dict[str, Any]) -> bool:
+        """Whether the runner of unit `token` still runs: the one this worker started, else (a unit
+        it took over on a restart) the process its claim names, while that is still the process
+        that wrote the claim (`runner_runs`)."""
+        proc = self._runner_of.get(token)
+        if proc is not None:
+            return proc.poll() is None
+        return runner_runs(entry.get("runner_pid"), entry.get("runner_started"))
+
     def _rehydrate_existing(self) -> None:
         """Reload any in-flight attempts on restart so running shards survive worker restarts."""
         if not self.attempts_dir.is_dir():
@@ -630,17 +647,19 @@ class QueueWorker:
                     continue
                 continue
 
-            pid = pgid = None
+            pid = pgid = runner_pid = runner_started = None
             if claim_p.is_file():
                 try:
                     cd = json.loads(claim_p.read_text(encoding="utf-8"))
                     pid = cd.get("child_pid")
                     pgid = cd.get("pgid")
+                    runner_pid = cd.get("runner_pid")
+                    runner_started = cd.get("runner_started")
                 except Exception:
                     pass
             st = backend_for_unit(unit, self.containment).unit_stats(unit, pid=pid, pgid=pgid)
             recent_claim = claim_p.is_file() and (time.time() - claim_p.stat().st_mtime) < 60.0
-            if st.alive or recent_claim:
+            if st.alive or recent_claim or runner_runs(runner_pid, runner_started):
                 self._units[token] = {
                     "token": token,
                     "job_id": str(data.get("job_id") or ""),
@@ -658,6 +677,8 @@ class QueueWorker:
                     "started_at": started_at,
                     "pid": pid,
                     "pgid": pgid,
+                    "runner_pid": runner_pid,
+                    "runner_started": runner_started,
                     "tree_path": (data.get("tree") or {}).get("path"),
                     "checkout": bool((data.get("tree") or {}).get("checkout")),
                 }
@@ -771,6 +792,8 @@ class QueueWorker:
                     cd = json.loads(claim_p.read_text(encoding="utf-8"))
                     entry["pid"] = cd.get("child_pid")
                     entry["pgid"] = cd.get("pgid")
+                    entry["runner_pid"] = cd.get("runner_pid")
+                    entry["runner_started"] = cd.get("runner_started")
                 except Exception:
                     pass
 
@@ -814,8 +837,7 @@ class QueueWorker:
             # Its runner outlives the unit's processes: after the command it reaps the unit,
             # returns the shard's result (under its checkout's lock, behind the job's other shards)
             # and only then writes the receipt. Until then the attempt runs.
-            runner = self._runner_of.get(tok)
-            alive = st.alive or (runner is not None and runner.poll() is None)
+            alive = st.alive or self._runner_runs(tok, entry)
             if not alive:
                 dead_t = self._dead_since.setdefault(tok, now)
                 if (now - dead_t) >= 15.0:
