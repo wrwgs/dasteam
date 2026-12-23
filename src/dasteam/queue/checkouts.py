@@ -7,10 +7,11 @@ machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR
 that prepares a checkout and by the worker that releases one; per checkout a second lock
 serialises its preparation.
 
-- Lease: a checkout is of one source identity, and every job of that identity on the host that
-  returns no results runs in it (`share`): such a job's first shard joins the leased checkout of
-  its identity when there is one. A job whose writers return results changes its tree, so its
-  checkout is its own. Otherwise the job's first shard on the host (`sync`) fetches the commit (only
+- Lease: a checkout is of one source identity and build recipe (`tree`, as the dispatcher names it:
+  `scheduler.checkout_key`), and every job of both on the host that returns no results runs in it
+  (`share`): such a job's first shard joins the leased checkout of that name when there is one. A
+  job keeps the checkout it holds until it ends, by whatever name it was leased. A job whose
+  writers return results changes its tree, so its checkout is its own. Otherwise the job's first shard on the host (`sync`) fetches the commit (only
   the objects the mirror lacks) and leases the ready checkout of the project that holds the
   outputs it relies on (`need_keys`: build keys done in that checkout since it was last switched,
   `keys`), else the one with the fewest files differing from the commit (ties: the most recently
@@ -24,9 +25,9 @@ serialises its preparation.
   at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
   A job with second repositories (`source.py`) holds one lease more per repository, of that
   repository's project, keyed by the job and the repository's name, and released with the job's;
-  each is had as the workspace's is: of the job's source identity (the joined one, `tree`: jobs
-  of other identities that read the same repository tree do not hold it at once, and one taken
-  for another identity drops its keys), by the outputs the job relies on in that repository.
+  each is had as the workspace's is: by the same name (`tree`: other jobs that read the same
+  repository tree do not hold it at once, and one taken for another name drops its keys), by the
+  outputs the job relies on in that repository.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -199,9 +200,9 @@ class CheckoutPool:
     # -- lease, prepare, release -------------------------------------------------------------
     def prepare(self, job: str, project: str, commit: str, *, sync: bool, repository: str = "",
                 tree: str | None = None, share: bool = False, need_keys: Iterable[str] = ()) -> tuple[Path, str]:
-        """The checkout job `job` runs in, at `commit` (of source identity `tree`), and how it was
-        had: `reused` (prepared by an earlier shard of the job), `shared` (the leased checkout of
-        its identity, prepared for another job; `share`: the job returns no results),
+        """The checkout job `job` runs in, at `commit` (`tree`: its source identity and build recipe),
+        and how it was had: `reused` (prepared by an earlier shard of the job), `shared` (the leased
+        checkout of that `tree`, prepared for another job; `share`: the job returns no results),
         `switched` (a ready checkout moved to the commit) or `added` (module docstring). A job holds
         one checkout of its workspace's commit (`repository` "") and one of each of its second
         repositories' (`repository` its name), each its own lease, left with the job's.
@@ -225,8 +226,10 @@ class CheckoutPool:
                     joined["commits"] = {**(joined.get("commits") or {}), job: commit}
                     joined["last_used"] = time.time()
                     return Path(joined["path"]), "shared"
+                # Outputs relied on are those of a checkout of this `tree`: in another one a build of
+                # another recipe may have replaced them since, and the lease drops its keys.
                 ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project
-                         and need <= set(r.get("keys") or [])]
+                         and (not need or r.get("tree") == tree) and need <= set(r.get("keys") or [])]
                 if need and not ready:
                     raise KeysGone(f"no checkout on this host holds the outputs {what} relies on")
                 ready.sort(key=lambda r: (r.get("tree") != tree, self._differing(mirror, r.get("prepared"), commit),
@@ -350,6 +353,20 @@ class CheckoutPool:
         return sorted({k for r in self.rows() if r.get("state") == "ready" or (r.get("state") == "leased" and r.get("share"))
                        for k in r.get("keys") or []})
 
+    def keys_by_checkout(self) -> dict[str, list[str]]:
+        """`keys`, by what their checkout is of (`tree`): a job uses those of its own only."""
+        got: dict[str, set[str]] = {}
+        for r in self.rows():
+            if r.get("tree") and (r.get("state") == "ready" or (r.get("state") == "leased" and r.get("share"))):
+                got.setdefault(str(r["tree"]), set()).update(str(k) for k in r.get("keys") or [])
+        return {t: sorted(ks) for t, ks in sorted(got.items()) if ks}
+
+    def leases(self) -> dict[str, str]:
+        """What the checkout of its workspace each sharing job holds here is of (`tree`), by job,
+        from its lease on, prepared or not."""
+        return {j: str(r["tree"]) for r in self.rows() if r.get("state") == "leased" and r.get("share")
+                and r.get("tree") and not r.get("repository") for j in _jobs(r)}
+
     def release(self, keep_jobs: set[str], now: float) -> None:
         """Return the checkouts of jobs not in `keep_jobs` to `ready` (one never prepared for its
         job is evicted), and evict the least recently used ready ones over the limit."""
@@ -359,7 +376,7 @@ class CheckoutPool:
                 left = [j for j in _jobs(row) if j in keep_jobs]
                 if left == _jobs(row):
                     continue
-                if left:  # the others of its identity still hold it
+                if left:  # the others it is shared with still hold it
                     row["jobs"] = left
                     row["commits"] = {j: c for j, c in (row.get("commits") or {}).items() if j in left}
                     continue
@@ -450,8 +467,8 @@ def _leased(row: dict[str, Any], job: Any, repository: str) -> bool:
 
 
 def _shares(row: dict[str, Any], project: str, repository: str, tree: str) -> bool:
-    """Whether a job of source identity `tree` that returns no results may join leased checkout
-    `row`: it is of that identity, prepared, and held only by such jobs."""
+    """Whether a job of `tree` (source identity and build recipe) that returns no results may join
+    leased checkout `row`: it is of the same, prepared, and held only by such jobs."""
     return (row.get("state") == "leased" and bool(row.get("share")) and row.get("tree") == tree
             and row.get("project") == project and str(row.get("repository") or "") == repository
             and row.get("prepared") is not None and bool(row.get("ready_for")))

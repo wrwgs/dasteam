@@ -32,14 +32,14 @@ def _instance_job(jid: str, builds: list[str], host: str, *, prio: str = "medium
     return job
 
 
-def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False, tree: str = "2" * 40) -> RunningShardView:
-    """A writer of `OUT` on `worker`, of job `job_id` of source identity `tree` (by default
-    another than the jobs' here), in that job's checkout there (`checkout_key`)."""
+def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False, of: dict[str, Any] | None = None) -> RunningShardView:
+    """A writer of `OUT` on `worker`, of job `of` (by default a job `job_id` of another source
+    identity than the jobs' here), in that job's checkout there (`checkout_key`)."""
     run = _running(worker, 1, ends_in_s=500.0)[0]
-    run.job_id = job_id
+    job = of or {"id": job_id, "manifest": {"workspace": WS, "source": {**COMMIT, "tree": "2" * 40}, "shards": []}}
+    run.job_id = job["id"]
     run.writes = [OUT]
-    run.checkout_key = checkout_key({"id": job_id, "manifest": {"source": {**COMMIT, "tree": tree}, "shards": []}})
-    job = {"id": job_id, "manifest": {"workspace": WS, "source": {**COMMIT, "tree": tree}, "shards": []}}
+    run.checkout_key = checkout_key(job)
     run.writes = execution_writes(job, {"id": "r", "kind": "task", "writes": run.writes})
     if host_tree:
         run.tree = "host"
@@ -117,7 +117,7 @@ class TestWriteScope(unittest.TestCase):
 
     def test_a_writer_of_the_same_job_on_its_host_conflicts(self) -> None:
         job = _instance_job("same", ["B"], COORDINATOR)
-        res = _plan([job], _workers([_writer(COORDINATOR, job_id="same", tree=COMMIT["tree"])]))
+        res = _plan([job], _workers([_writer(COORDINATOR, of=job)]))
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("same", f"B@{COORDINATOR}")], "writes")
 
@@ -135,7 +135,7 @@ class TestWriteScope(unittest.TestCase):
         held["created_at"] = 0.0
         held["shards"][-1]["ready_at"] = 0.0
         remote = _instance_job("remote", ["B"], "m2")
-        res = _plan([held, remote], _workers([_writer(COORDINATOR, job_id="held", tree=COMMIT["tree"])]))
+        res = _plan([held, remote], _workers([_writer(COORDINATOR, of=held)]))
         self.assertEqual(res.aged_hold_for, ("held", f"B@{COORDINATOR}"))
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("remote", "m2")])
         self.assertNotIn(("remote", "B@m2"), res.blocked_reasons)
