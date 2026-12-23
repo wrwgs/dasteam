@@ -17,6 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from typing import Any
 
 from dasteam.config import QueueConfig, load_config, _merge_queue_cfg
@@ -79,6 +80,16 @@ class FactorTests(unittest.TestCase):
                          323.0)
         # An attempt placed before the scaling (no record): its declared timeout, as before.
         self.assertEqual(speed.planning_timeout_s({"attempt_timeout": None}, {"timeout_s": 900.0}), 900.0)
+
+    def test_measure_takes_the_fastest_run(self) -> None:
+        # Load only adds to a run: the machine's speed is the minimum, not the median.
+        totals = iter([0.30, 0.22, 0.27, 0.25, 0.29])
+        with mock.patch.object(speed, "run_parts", lambda inputs=None: {"all": next(totals)}), \
+                mock.patch.object(speed, "_inputs", lambda: {}):
+            self.assertEqual(speed.measure(), 0.22)
+        got = speed.run_parts()
+        self.assertEqual(list(got), list(speed.PARTS))  # each part timed apart, for the control
+        self.assertTrue(all(t > 0 for t in got.values()))
 
     def test_measure_is_cpu_seconds_and_short(self) -> None:
         t0 = time.monotonic()
