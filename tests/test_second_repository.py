@@ -24,7 +24,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.scheduler import build_keys, job_keys, repository_keys
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
-from cluster import Cluster
+from cluster import Cluster, shard_log
 from test_git_source import _git, _repo
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -366,13 +366,12 @@ class TestOutputsInTheSecondRepository(_Case):
         shards[0]["env"]["WS"] = str(self.ws)
         shards[0]["cmd"] = [sys.executable, "-c", f"{self.BUILD}; open(os.path.join(os.environ['WS'], 'queue.toml'))"]
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
-            w = c.add_worker("w2")
+            c.add_worker("w2")
             c.tick_workers()
             jid, _ = self.submit(self.paired, shards)
             [job] = c.run(jid)
             self.assertEqual(job["state"], "failed", json.dumps(job["shards"]))
-            [log] = (w.attempts_dir / jid).glob("B.*.log")
-            last = log.read_text().splitlines()[-1]
+            last = shard_log(self.store, job, "B").splitlines()[-1]
         self.assertIn("WS withheld from this build: its checkout is shared by the repository's tree", last)
 
     def test_when_no_checkout_holds_the_outputs_the_build_runs(self) -> None:
