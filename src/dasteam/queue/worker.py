@@ -208,6 +208,9 @@ class QueueWorker:
         self.sampler = HostSampler()
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
+        # token -> its runner, for a unit this worker started: the attempt runs while it does, since
+        # the runner exits only after writing the receipt (its unit's processes may end before that).
+        self._runner_of: dict[str, subprocess.Popen[Any]] = {}
         # token -> runtime metadata
         self._units: dict[str, dict[str, Any]] = {}
         # token -> unacknowledged receipt dict
@@ -516,6 +519,7 @@ class QueueWorker:
         finally:
             os.close(exit_w)
         self._runner_procs[proc] = exit_r
+        self._runner_of[token] = proc
         self._units[token] = {
             "token": token,
             "job_id": job_id,
@@ -806,7 +810,12 @@ class QueueWorker:
                 continue
 
             st = be.unit_stats(unit, pid=pid, pgid=pgid)
-            if not st.alive:
+            # Its runner outlives the unit's processes: after the command it reaps the unit,
+            # returns the shard's result (under its checkout's lock, behind the job's other shards)
+            # and only then writes the receipt. Until then the attempt runs.
+            runner = self._runner_of.get(tok)
+            alive = st.alive or (runner is not None and runner.poll() is None)
+            if not alive:
                 dead_t = self._dead_since.setdefault(tok, now)
                 if (now - dead_t) >= 15.0:
                     # Runner disappeared without ever flushing receipt_p; clean up unit to avoid leaking cgroups
@@ -897,7 +906,7 @@ class QueueWorker:
                 "job_id": entry["job_id"],
                 "shard_id": entry["shard_id"],
                 "attempt": entry["attempt"],
-                "alive": bool(st.alive),
+                "alive": alive,
                 "mem_gib": round(st.mem_gib, 4),
                 "mapped_v1_gib": None if mapped_gib is None else round(mapped_gib, 4),
                 "tree_v1": entry.get("tree_path"),
@@ -933,6 +942,10 @@ class QueueWorker:
                         "pid": e.get("pid"),
                         "pgid": e.get("pgid"),
                     }
+
+        # A runner is known only as long as its unit (ended, killed or given up above).
+        for tok in [t for t in self._runner_of if t not in self._units]:
+            del self._runner_of[tok]
 
         # 4. Compute worker host/cgroup capacity, backpressure, and memory pressure signal
         total_busy_cores = (metrics.cpu_busy_pct / 100.0) * metrics.cores_effective
