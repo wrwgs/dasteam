@@ -217,7 +217,9 @@ def planning_timeout_s(sh: Mapping[str, Any], spec: Mapping[str, Any]) -> float 
 
 
 if __name__ == "__main__":  # the benchmark alone, for a control: each run and the median
+    import platform
     import sys
 
     got = [run_once() for _ in range(BENCH_RUNS)]
-    print(" ".join(f"{t:.4f}" for t in got), f"median {statistics.median(got):.4f}", file=sys.stdout)
+    print(f"{platform.node()} {platform.machine()} python {platform.python_version()}:",
+          " ".join(f"{t:.4f}" for t in got), f"median {statistics.median(got):.4f}", file=sys.stdout)
