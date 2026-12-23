@@ -25,6 +25,7 @@ from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
 from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
 from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
+from .speed import AttemptTimeout
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
 # `shard_env`, the submitter here). They describe that shard alone: a shard never inherits them
@@ -435,6 +436,15 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
             pass
 
 
+def _log_line(log_path: Path, line: str) -> None:
+    """Append one line of the runner's own to the attempt's log (the command has ended)."""
+    try:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+    except OSError:
+        pass
+
+
 def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:
     """Read the versioned recipe outcome; absent or invalid is unknown (treated as work)."""
     try:
@@ -504,6 +514,8 @@ def run_attempt(token_path: str | Path) -> int:
     tree_preparation = None
     command_start_mono = None if spec.get("tree") else start_mono
     prep_limit = float(spec.get("tree_prepare_timeout_s", 600.0))
+    # How the dispatcher scaled both limits for this machine (`speed.py`); None from an older one.
+    scaled = AttemptTimeout.from_record(spec.get("timeout"))
 
     with log_path.open("wb") as logf:
         child = subprocess.Popen(
@@ -576,7 +588,9 @@ def run_attempt(token_path: str | Path) -> int:
             if spec.get("tree") and tree_preparation is None and (time.monotonic() - start_mono) >= prep_limit:
                 tree_preparation = {"duration_s": round(time.monotonic() - start_mono, 3),
                                     "file_count": None, "ok": False,
-                                    "reason": f"tree preparation exceeded {prep_limit:g}s limit"}
+                                    "reason": f"tree preparation exceeded {prep_limit:g}s limit"
+                                              + ("" if scaled is None else
+                                                 f" (tree_prepare_timeout_s x{scaled.factor:.2f} on {scaled.machine})")}
                 backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=5.0)
                 try:
                     child.wait(timeout=5.0)
@@ -587,6 +601,7 @@ def run_attempt(token_path: str | Path) -> int:
                 break
             if timeout_s is not None and command_start_mono is not None and (time.monotonic() - command_start_mono) >= float(timeout_s):
                 timed_out = True
+                ran_s = time.monotonic() - command_start_mono
                 backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=5.0)
                 try:
                     child.wait(timeout=5.0)
@@ -594,6 +609,8 @@ def run_attempt(token_path: str | Path) -> int:
                     child.kill()
                     child.wait()
                 exit_code = TIMEOUT_EXIT
+                _log_line(log_path, f"dasteam timeout: killed after {ran_s:.0f} s: "
+                          + (scaled.words() if scaled is not None else f"timeout {float(timeout_s):g} s"))
                 break
             time.sleep(0.25)
     finally:

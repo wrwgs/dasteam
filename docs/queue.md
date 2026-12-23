@@ -5,6 +5,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 ## Contents
 
 - [Jobs, shards and manifests](#jobs-shards-and-manifests)
+- [Timeouts per machine](#timeouts-per-machine)
 - [Build outcome](#build-outcome)
 - [Submit-time checks](#submit-time-checks)
 - [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
@@ -36,6 +37,17 @@ The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that i
 Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
 
 Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. A checkout's preparation on a worker precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, absolute `started_at` and `ended_at` on the worker's clock, regular-file count when known, and result. A preparation that exceeds either `tree_prepare_timeout_s` or `tree_max_files` (60,000 regular files by default) is reported as `tree_unusable` with the reason ([scheduling.md](scheduling.md#placement)).
+
+## Timeouts per machine
+
+Every timeout above (a shard's `timeout_s`, a recipe's, the ceiling `max_shard_s` and `tree_prepare_timeout_s`) is written in seconds of one machine, the queue's `timeout_reference`, and each machine scales it by its **factor**: its single-thread time against the reference's, never below 1 (a faster machine does not shorten a timeout). With no `timeout_reference`, or before the reference was ever measured, the factor is 1 everywhere.
+
+- **Measured, not configured.** A worker measures its machine once at each start: the median of 5 runs of a fixed stdlib workload (an interpreter loop, allocation and hashing of small objects, a sort, zlib compression), in CPU seconds of the measuring thread, about 1.5 s in all; `python3 -m dasteam.queue.speed` runs it alone. It publishes the result as `bench_s`, which `queue workers` shows with the factor (`bench=0.360s x1.44`); a new value replaces the old only at the next start. No speed is typed into any config.
+- **Kept in the store.** The dispatcher keeps each machine's latest `bench_s` with its time (the queue's `machine_speed` key), so the factor is defined while the reference's worker is offline. `dasteam rename-machine` carries a machine's entry to its new name (and refuses while the config's `timeout_reference` names the old one); `forget-machine` drops it.
+- **Fixed at placement.** When a shard is placed on a machine, its effective timeout there (the declared one under the ceiling, times the factor) and its checkout preparation's limit are fixed and recorded on the attempt (`attempt_timeout`); `queue show` prints `timeout 900 s x1.47 = 1323 s on adagio`, and a timeout's kill names both numbers, in the attempt's log (`dasteam timeout: killed after 1323 s: timeout 900 s x1.47 = 1323 s on adagio`), in `queue show` (`timed out: ...`) and in the `end` event (`timeout`). The scheduler's remaining-time arithmetic takes the effective timeout; the predictor is not changed.
+- **A change is news.** A measurement more than 15% off the stored one raises one `machine_speed_changed` alert, which resolves itself after 30 minutes ([monitor.md](monitor.md)).
+
+Not scaled: the wait in the queue (the monitor's SLA alerts), the capability probes and service checks, the monitor's alert for a shard that uses no CPU (an alert, not a limit), and the kill and lost-worker graces. Scaling for load is not part of the factor: contention is the scheduler's and the predictor's business.
 
 ## Build outcome
 
@@ -217,6 +229,7 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
 | `tree_prepare_timeout_s` | 600 | Separate ceiling in seconds of a run's checkout preparation on a worker |
+| `timeout_reference` | unset | The machine whose seconds the timeouts are written in; each machine scales them by its measured factor ([above](#timeouts-per-machine)); unset: factor 1 everywhere |
 | `git_root` | unset | Directory of the git server's bare repositories on the coordinator, where the store creates a project's repository and names a job's commit; each machine reaches it at its own `[machine] remote` ([deployment.md](deployment.md#git-server-and-checkouts)) |
 | `submit_untracked_max_mib` | 50 | Largest untracked file a job's commit takes; a larger one refuses the submit |
 | `submit_untracked_total_mib` | 500 | Most the untracked, not ignored files together may total in a job's commit; more refuses the submit |

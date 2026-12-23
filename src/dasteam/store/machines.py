@@ -15,6 +15,7 @@ from typing import Any
 
 from ..machine_names import MachineNames, Rename
 from ..queue.cache_prune import ALERT_KIND as CACHE_ALERT_KIND
+from ..queue.speed import META_KEY as SPEED_KEY
 from ..util import Conflict, UsageError, now_ts
 
 WORKER_KEY_PREFIX = "worker:"
@@ -54,6 +55,25 @@ def _cache_alerts(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
         "AND substr(dedup_key, 1, ?) = ? ORDER BY id",
         (CACHE_ALERT_KIND, len(prefix), prefix),
     ).fetchall()
+
+
+def _speed_rows(conn: sqlite3.Connection) -> list[tuple[str, dict[str, Any]]]:
+    """Each queue's speed table (`queue.speed.SpeedTable`, key `machine_speed`): (queue, record)."""
+    out = []
+    for r in conn.execute("SELECT queue_name, value_json FROM queue_meta WHERE key = ? ORDER BY queue_name",
+                          (SPEED_KEY,)).fetchall():
+        try:
+            rec = json.loads(r["value_json"])
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("machines"), dict):
+            out.append((str(r["queue_name"]), rec))
+    return out
+
+
+def _write_speed(conn: sqlite3.Connection, queue: str, rec: dict[str, Any]) -> None:
+    conn.execute("UPDATE queue_meta SET value_json = ?, updated_at = ? WHERE queue_name = ? AND key = ?",
+                 (json.dumps(rec), now_ts(), queue, SPEED_KEY))
 
 
 def _renamed_names(names: MachineNames) -> set[str]:
@@ -136,8 +156,9 @@ class MachinesMixin:
         worker publishes its state under NEW when it starts), resolves OLD's open cache-over-cap
         alerts (`lake_cache_over_cap:OLD:*`: no worker of OLD resolves them any more, and the
         worker under NEW raises its own at its next pruning if its cache is still over the cap),
-        renames OLD where it coordinates a queue and appends the rename `{from: OLD, to: NEW,
-        at}`. The jobs' rows are history and stay as written. Returns what it did."""
+        renames OLD where it coordinates a queue, moves OLD's measured speed to NEW in each queue's
+        speed table (`queue.speed`; refused when NEW has one) and appends the rename `{from: OLD,
+        to: NEW, at}`. The jobs' rows are history and stay as written. Returns what it did."""
         old, new = str(old).strip(), str(new).strip()
         if not old or not new or old == new:
             raise UsageError(f"rename-machine: two different names, not {old!r} and {new!r}")
@@ -162,6 +183,11 @@ class MachinesMixin:
             renamed = _renamed_names(names)
             if new in renamed:
                 raise Conflict(f"rename-machine: {new!r} is already the name of a renamed machine")
+            speeds = _speed_rows(conn)
+            for q, rec in speeds:
+                if new in rec["machines"]:
+                    raise Conflict(f"rename-machine: {new!r} has a measured speed (queue {q}, {SPEED_KEY}): "
+                                   f"`dasteam forget-machine {new}` first if that machine is gone")
             if not old_keys and not coordinated and old not in renamed:
                 raise UsageError(f"rename-machine: no worker, coordinator or renamed machine is called {old!r}")
             if at <= names.newest_at():
@@ -169,6 +195,15 @@ class MachinesMixin:
                                f"{names.newest_at()}")
             for r in old_keys:
                 conn.execute("DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (r["queue_name"], r["key"]))
+            # Its measured speed follows it (the timeout factor of the machine, and of every
+            # machine when it is the reference).
+            speed_moved = []
+            for q, rec in speeds:
+                if old in rec["machines"]:
+                    rec["machines"][new] = rec["machines"].pop(old)
+                    rec["machines"] = dict(sorted(rec["machines"].items()))
+                    _write_speed(conn, q, rec)
+                    speed_moved.append(q)
             alerts = _cache_alerts(conn, old)
             for a in alerts:
                 conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (now, a["id"]))
@@ -178,14 +213,14 @@ class MachinesMixin:
             return {"from": old, "to": new, "at": float(at),
                     "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in old_keys],
                     "alerts_resolved": [a["dedup_key"] for a in alerts],
-                    "coordinator_of": coordinated}
+                    "coordinator_of": coordinated, "speed_of": speed_moved}
 
     def forget_machine(self, name: str) -> dict[str, Any]:
         """The store's part of `dasteam forget-machine NAME`: refused while a worker of NAME runs,
         while a queued or running job names it (pin, source machine, unusable tree, attempt,
         build row) and while it coordinates a queue; then it deletes its worker keys
-        (`worker:NAME:*`: state, command and receipt, every queue). History stays. Returns what
-        it deleted."""
+        (`worker:NAME:*`: state, command and receipt, every queue) and its measured speed (each
+        queue's speed table, `queue.speed`). History stays. Returns what it deleted."""
         name = str(name).strip()
         if not name:
             raise UsageError("forget-machine: a machine name, not an empty one")
@@ -203,8 +238,13 @@ class MachinesMixin:
             coordinated = sorted(q for q, m in names.coordinators.items() if m == name)
             if coordinated:
                 raise Conflict(f"forget-machine: {name!r} coordinates queue {', '.join(coordinated)}")
-            if not keys:
-                raise UsageError(f"forget-machine: no worker keys of {name!r}")
+            speeds = [(q, rec) for q, rec in _speed_rows(conn) if name in rec["machines"]]
+            if not keys and not speeds:
+                raise UsageError(f"forget-machine: no worker keys and no measured speed of {name!r}")
             for r in keys:
                 conn.execute("DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (r["queue_name"], r["key"]))
-            return {"machine": name, "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in keys]}
+            for q, rec in speeds:
+                del rec["machines"][name]
+                _write_speed(conn, q, rec)
+            return {"machine": name, "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in keys],
+                    "speed_of": [q for q, _ in speeds]}
