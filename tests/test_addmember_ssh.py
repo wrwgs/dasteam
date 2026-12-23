@@ -560,7 +560,7 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
             words = shlex.split(argv[-1])
             self.assertEqual(words[:3], ["dasteam", "managed", "read"])
             res = io.StringIO()
-            with contextlib.redirect_stdout(res):
+            with redirect_stdout(res):
                 rc = run_cli(["--home", str(self.config.home), *words[1:]])
             return rc, res.getvalue().encode(), ""
 
