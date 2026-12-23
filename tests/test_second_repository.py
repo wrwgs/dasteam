@@ -343,7 +343,7 @@ class TestOutputsInTheSecondRepository(_Case):
 
     def test_the_build_runs_without_the_variables_that_name_the_workspace(self) -> None:
         # The task after it, which is not shared by key, has them.
-        env = {"WS": str(self.ws), "FLAGS": f"-I{self.ws}/include -O2", "SIBLING": f"{self.ws}-other", "PLAIN": "x"}
+        env = {"WS": str(self.ws), "FLAGS": f"-I {self.ws}/include -O2", "SIBLING": f"{self.ws}-other", "PLAIN": "x"}
         names = [*env, "PAIRED_ROOT", "QUEUE_SOURCE_TREE"]
         dump = f"import json, os, sys; json.dump({{k: os.environ.get(k) for k in {names!r}}}, open(sys.argv[1], 'w'))"
         shards = self.shards("j1")
