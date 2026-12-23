@@ -854,8 +854,8 @@ class FlagOffMatchesMain(unittest.TestCase):
             got = _check_admission(
                 self.cand, cpu_avail=100.0, avail_room_gib=room,
                 active_mem_items=self.items,
-                active_writes=[(r.write_scope(), r.writes) for r in self.running if r.writes],
-                cand_write_scope=self.cand.write_scope(),
+                active_uses=[r.tree_use() for r in self.running],
+                cand_use=self.cand.tree_use(),
                 running_pools={}, total_running_count=len(self.running), cfg=self.cfg,
                 mapped_parts=self.parts, cand_part=cand_part,
             )
@@ -885,7 +885,7 @@ class FlagOffMatchesMain(unittest.TestCase):
                 _shadow_time(
                     self.held, self.running, self.now, cpu_avail_raw=100.0,
                     avail_room_gib=room, cfg=self.cfg, held_part=held_part,
-                    held_write_scope=self.held.write_scope(COORDINATOR),
+                    held_use=self.held.tree_use(COORDINATOR),
                 ),
                 self._main_shadow(room, held_part),
             )

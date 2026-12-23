@@ -76,11 +76,25 @@ STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 WriteScope = tuple[str, str] | None
 
 
-def _write_sets_conflict(
-    scope_a: WriteScope, writes_a: list[str], scope_b: WriteScope, writes_b: list[str],
-) -> bool:
-    """Whether two declared write sets name files in the same landing tree."""
-    return scope_a is not None and scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
+@dataclass(frozen=True)
+class TreeUse:
+    """What a shard of job `job_id` uses of the tree `scope`: the paths it writes, and those it
+    reads there that a build made (`execution_reads`)."""
+    job_id: str
+    scope: WriteScope
+    writes: list[str]
+    reads: list[str]
+
+    def conflicts(self, other: TreeUse) -> bool:
+        """Whether the two may not run together: both write a path, or, of two jobs that share the
+        checkout, one writes what the other reads. Within one job `after` orders a build and its
+        readers."""
+        if self.scope is None or self.scope != other.scope:
+            return False
+        if write_sets_overlap(self.writes, other.writes):
+            return True
+        return self.job_id != other.job_id and (
+            write_sets_overlap(self.writes, other.reads) or write_sets_overlap(self.reads, other.writes))
 
 
 # A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name (a
@@ -1024,6 +1038,13 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     return [rooted(w, roots) or os.path.normpath(w) for w in spec.get("writes") or []]
 
 
+def execution_reads(job: dict[str, Any], specs: dict[str, dict[str, Any]], sid: str) -> list[str]:
+    """The build outputs shard `sid` reads in its checkout, named as `execution_writes`: what the
+    builds before it write (`builds_before`; `specs`: `shard_specs`)."""
+    made = {str(w) for b in builds_before(specs, sid) for w in specs[b].get("writes") or []}
+    return sorted(set(execution_writes(job, {"writes": sorted(made)}))) if made else []
+
+
 def output_checkouts(manifest: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     """The checkouts a build's outputs lie in on a build server, by repository ("" the workspace's,
     else a second repository's name): those of the repositories its writes lie in (`job_roots`),
@@ -1645,6 +1666,8 @@ class RunningShardView:
     combined_mean_gib: float | None = None
     # The checkout its job runs in on its worker (`checkout_key`), None: its job's own.
     checkout_key: str | None = None
+    # The build outputs it reads there (`execution_reads`), of a job that shares its checkout.
+    reads: list[str] = field(default_factory=list)
 
     @property
     def eff_typical_gib(self) -> float:
@@ -1668,6 +1691,8 @@ class RunningShardView:
         """The tree this running shard writes: its job's checkout on its worker (`checkout_key`)."""
         return (self.checkout_key or self.job_id, self.worker)
 
+    def tree_use(self) -> TreeUse:
+        return TreeUse(self.job_id, self.write_scope(), self.writes, self.reads)
 
 
 @dataclass
@@ -1702,6 +1727,8 @@ class CandidateShard:
     checkout_key: str | None = None
     # The execution-write paths in that checkout (`execution_writes`), the only form the exclusion sees.
     writes: list[str] = field(default_factory=list)
+    # The build outputs it reads there (`execution_reads`), of a job that shares its checkout.
+    reads: list[str] = field(default_factory=list)
     # Its build key, when it is a build of a job that shares its checkout (`build_keys`): of the
     # ready builds of one key in one checkout the plan starts one per tick, in its own order.
     build_key: str | None = None
@@ -1755,6 +1782,10 @@ class CandidateShard:
         job's checkout there (`checkout_key`)."""
         landing = self.target if host is None else host
         return None if landing is None else (self.checkout_key or self.job_id, landing)
+
+    def tree_use(self, host: str | None = None) -> TreeUse:
+        """What it uses of its tree on `host` (as `write_scope`)."""
+        return TreeUse(self.job_id, self.write_scope(host), self.writes, self.reads)
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -1923,11 +1954,11 @@ def _check_admission(
     cpu_avail: float,
     avail_room_gib: float,
     active_mem_items: list[tuple[float, ...]],
-    active_writes: list[tuple[WriteScope, list[str]]],
+    active_uses: list[TreeUse],
     running_pools: dict[str, int],
     total_running_count: int,
     cfg: QueueConfig,
-    cand_write_scope: WriteScope,
+    cand_use: TreeUse,
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
     worker: str | None = None,
@@ -1947,10 +1978,8 @@ def _check_admission(
     )
     if pool_why:
         return pool_why
-    if cand.writes:
-        for scope, ws in active_writes:
-            if _write_sets_conflict(cand_write_scope, cand.writes, scope, ws):
-                return "writes"
+    if any(cand_use.conflicts(use) for use in active_uses):
+        return "writes"
     parts = [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0)]
     new_committed = _committed_with_charge(
         [*active_mem_items, cand.item_on(worker)], parts, cfg.mem_pending_factor,
@@ -2024,7 +2053,7 @@ def _shadow_time(
     cfg: QueueConfig,
     worker: str | None = None,
     held_part: tuple[str | None, float | None, float] | None = None,
-    held_write_scope: WriteScope,
+    held_use: TreeUse,
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
@@ -2032,7 +2061,6 @@ def _shadow_time(
     if not running:
         return 30.0
     pending = sorted(running, key=lambda r: r.remaining_s(now))
-    held_writes = held.writes
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
@@ -2044,10 +2072,7 @@ def _shadow_time(
         if (
             held.est_on(worker).cores <= cpu
             and need_committed <= room
-            and not any(
-                held_writes and _write_sets_conflict(held_write_scope, held_writes, p.write_scope(), p.writes)
-                for p in pending[i:]
-            )
+            and not any(held_use.conflicts(p.tree_use()) for p in pending[i:])
         ):
             break
         t = r.remaining_s(now)
@@ -2177,7 +2202,7 @@ def _memory_s(
     checks instead of O(W); each check still aggregates at most W items. The end-time groups and
     their room are cached per host and work version, so the search does not scan to find them."""
     part = candidate_mapped(c, worker=w.name)
-    write_scope = c.write_scope(w.name)
+    tree_use = c.tree_use(w.name)
     low, high, first = 0, len(timeline) - 1, math.inf
     while low <= high:
         mid = (low + high) // 2
@@ -2188,8 +2213,8 @@ def _memory_s(
             cpu_avail=math.inf,
             avail_room_gib=room,
             active_mem_items=[o.mem_item for o in active],
-            active_writes=[],
-            cand_write_scope=write_scope,
+            active_uses=[],
+            cand_use=tree_use,
             running_pools={},
             total_running_count=len(active),
             worker_running_count=len(active),
@@ -2276,6 +2301,8 @@ class _Plan:
     # Each job's checkout and build keys, once per plan (`job_keys`): for the candidates and the
     # shards placement estimates.
     keys_of: dict[str, JobKeys] = field(default_factory=dict)
+    # The build outputs a shard reads, by job and prerequisites (`_reads`).
+    reads_of: dict[tuple[str, tuple[str, ...]], list[str]] = field(default_factory=dict)
     # The ready shards that may start, as `_candidates` found them: the host-waits summary counts
     # all of them.
     ready_cands: list[CandidateShard] = field(default_factory=list)
@@ -2291,10 +2318,12 @@ class _Plan:
     lead_builds: frozenset[str] = frozenset()
     # Each candidate's reason per host from its last admission check (`_pick_worker`), for the log.
     host_why: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
-    # What picking commits starts against, set up by `_admission` from what runs: the write sets
-    # held (by landing tree), the build keys started (by checkout, `CandidateShard.build_key`),
+    # What picking commits starts against, set up by `_admission` from what runs: the paths written
+    # and read (by landing tree), the build keys started (by checkout, `CandidateShard.build_key`),
     # the pool units, the jobs and the number of shards running.
-    active_writes: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
+    active_uses: list[TreeUse] = field(default_factory=list)
+    # Per host, what its running shards use and their predicted remaining time (`_writes_wait`).
+    running_uses: dict[str, list[tuple[TreeUse, float]]] | None = None
     keys_started: set[tuple[str | None, str]] = field(default_factory=set)
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
@@ -2357,6 +2386,17 @@ class _Plan:
             got = self.keys_of[job["id"]] = job_keys(job)
         return got
 
+    def _reads(self, job: dict[str, Any], specs: dict[str, dict[str, Any]], sid: str) -> list[str]:
+        """`execution_reads` of the job's shard `sid`, once per plan and set of prerequisites; none
+        for a job alone in its checkout, where no other job writes."""
+        if not self._keys(job).shares:
+            return []
+        key = (job["id"], tuple(specs[sid].get("after") or []))
+        got = self.reads_of.get(key)
+        if got is None:
+            got = self.reads_of[key] = execution_reads(job, specs, sid)
+        return got
+
     def _candidates(self) -> None:
         """The ready shards that may start (`candidates`): of the jobs queued or running and not
         cancelled, those not held (`hold`) and not waiting for an architect (`approval`), with
@@ -2412,6 +2452,7 @@ class _Plan:
                         tree_unusable=frozenset(job.get("tree_unusable") or ()),
                         checkout_key=self._keys(job).checkout,
                         writes=execution_writes(job, spec),
+                        reads=self._reads(job, spec_by_id, sid),
                         # A build of a job that shares its checkout (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
                                    if self._keys(job).shares and not spec.get("instance_of") else None),
@@ -2459,7 +2500,7 @@ class _Plan:
         self.res.blocked_reasons.update(stage1_blocked)
 
         # Track mutable global resources as we commit starts in this tick
-        self.active_writes = [(r.write_scope(), r.writes) for r in self.running if r.writes]
+        self.active_uses = [r.tree_use() for r in self.running if r.writes or r.reads]
         # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
         self.keys_started = set()
         self.running_pools = {}
@@ -2511,16 +2552,18 @@ class _Plan:
         )
 
     def _writes_wait(self, cand: CandidateShard, host: str | None) -> float:
-        """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
-        remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
-        in a host tree, do not delay it."""
-        writes = cand.writes
-        scope = cand.write_scope(host)
-        return max(
-            (r.remaining_s(self.now) for r in self.running
-             if writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes)),
-            default=0.0,
-        )
+        """How long the shards running in `cand`'s landing tree on `host` hold its start
+        (`TreeUse.conflicts`), by their predicted remaining time. Shards in another tree, or in the
+        shared workspace when `cand` writes in a host tree, do not delay it."""
+        if host is None or not (cand.writes or cand.reads):
+            return 0.0
+        if self.running_uses is None:
+            self.running_uses = {}
+            for r in self.running:
+                if r.writes or r.reads:
+                    self.running_uses.setdefault(r.worker, []).append((r.tree_use(), r.remaining_s(self.now)))
+        use = cand.tree_use(host)
+        return max((left_s for other, left_s in self.running_uses.get(host, ()) if use.conflicts(other)), default=0.0)
 
     def _pick_worker(
         self,
@@ -2553,11 +2596,10 @@ class _Plan:
         if cand.build_key is not None and (cand.checkout_key, cand.build_key) in self.keys_started:
             # Another job's build of the same key starts this tick: this one's outputs come of it.
             return None, "same-key-build"
-        if cand.writes:
-            cand_scope, cand_writes = cand.write_scope(), cand.writes
-            for scope, ws in self.active_writes:
-                if _write_sets_conflict(cand_scope, cand_writes, scope, ws):
-                    return None, "writes"
+        if cand.writes or cand.reads:
+            cand_use = cand.tree_use()
+            if any(cand_use.conflicts(use) for use in self.active_uses):
+                return None, "writes"
 
         def admission(w: _WorkerState) -> str | None:
             """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
@@ -2566,8 +2608,8 @@ class _Plan:
                 cpu_avail=w.cpu_avail,
                 avail_room_gib=w.avail_room_gib,
                 active_mem_items=w.active_mem_items,
-                active_writes=self.active_writes,
-                cand_write_scope=cand.write_scope(w.host),
+                active_uses=self.active_uses,
+                cand_use=cand.tree_use(w.host),
                 running_pools=self.running_pools,
                 total_running_count=self.running_count,
                 worker_running_count=w.running_count,
@@ -2659,8 +2701,8 @@ class _Plan:
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
-        if c.writes:
-            self.active_writes.append((c.write_scope(w.host), c.writes))
+        if c.writes or c.reads:
+            self.active_uses.append(c.tree_use(w.host))
         for pk, pv in (c.spec.get("pools") or {}).items():
             self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs.add(c.job_id)
@@ -2690,7 +2732,7 @@ class _Plan:
                     cfg=self.cfg,
                     worker=w.name,
                     held_part=candidate_mapped(holder, worker=w.name),
-                    held_write_scope=holder.write_scope(w.host),
+                    held_use=holder.tree_use(w.host),
                 ),
             )
             for w in elig
@@ -2749,16 +2791,14 @@ class _Plan:
                     self.res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                     self.host_why.pop((c.job_id, c.shard_id), None)
                     continue
-                # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
+                # A conflict with an aged hold (`TreeUse.conflicts`) blocks same-or-lower priority in
+                # that landing tree.
                 if (
                     held is not None
                     and (c.job_id, c.shard_id) != self.res.aged_hold_for
                     and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
                 ):
-                    held_writes = held.writes
-                    if held_writes and _write_sets_conflict(
-                        c.write_scope(), c.writes, held.write_scope(), held_writes,
-                    ):
+                    if c.tree_use().conflicts(held.tree_use()):
                         self.res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                         self.host_why.pop((c.job_id, c.shard_id), None)
                         continue
@@ -2795,7 +2835,8 @@ class _Placement:
     # the host with more free cores. Nothing of it is kept: an
     # unstarted shard is placed again next tick, a started one never moves.
     # Admission's own facts bound the start from below: a shard waits until no running shard writes
-    # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
+    # what it writes in the same landing tree, and none of another job writes what it reads or reads
+    # what it writes there (`_writes_wait`); a host under backpressure (CPU
     # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
     # running shards, never while nothing of the queue runs there (the pressure comes from
     # outside); one running an exclusive shard, nothing before its running shards have ended; one
@@ -2854,7 +2895,7 @@ class _Placement:
                 requires=frozenset(spec.get("requires") or ()),
                 pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
                 checkout_key=self.plan._keys(job).checkout,
-                writes=execution_writes(job, spec))
+                writes=execution_writes(job, spec), reads=[] if sid not in specs else self.plan._reads(job, specs, sid))
             if self.plan.estimate is not None:
                 got.estimator = functools.partial(self.plan.estimate, got)
         return got

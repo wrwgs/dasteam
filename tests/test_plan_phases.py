@@ -9,7 +9,7 @@ from unittest.mock import patch
 from typing import Any
 
 from dasteam.config import QueueConfig
-from dasteam.queue.scheduler import Accounts, CandidateShard, History, WorkerView, _Placement, _Plan
+from dasteam.queue.scheduler import Accounts, CandidateShard, History, TreeUse, WorkerView, _Placement, _Plan
 from cluster import COORDINATOR
 from test_host_waits import NOW, _job, _running, _spec, _view
 
@@ -79,7 +79,25 @@ class TestAdmission(unittest.TestCase):
         self.assertEqual(p.running_jobs, {"r"})
         self.assertEqual(p.running_count, 1)
         self.assertEqual(p.running_pools, {"db": 1})
-        self.assertEqual(p.active_writes, [(("r", COORDINATOR), ["w"])])
+        self.assertEqual(p.active_uses, [TreeUse("r", ("r", COORDINATOR), ["w"], [])])
+
+
+class TestTreeUse(unittest.TestCase):
+    def test_a_writer_and_a_reader_exclude_each_other_across_jobs_of_one_checkout(self) -> None:
+        tree = ("tree:1", COORDINATOR)
+        reader = TreeUse("a", tree, [], ["self/lib/.lake"])
+        self.assertTrue(reader.conflicts(TreeUse("b", tree, ["self/lib/.lake/build"], [])))
+        self.assertTrue(TreeUse("b", tree, ["self"], []).conflicts(reader))
+        self.assertFalse(reader.conflicts(TreeUse("b", tree, ["self/other/.lake"], [])))
+        self.assertFalse(reader.conflicts(TreeUse("b", tree, [], ["self/lib/.lake"])))  # two readers
+        self.assertFalse(reader.conflicts(TreeUse("b", ("tree:1", "mac2"), ["self/lib/.lake"], [])))
+        self.assertFalse(reader.conflicts(TreeUse("b", None, ["self/lib/.lake"], [])))  # not placed
+
+    def test_within_one_job_only_writes_exclude_each_other(self) -> None:
+        tree = ("tree:1", COORDINATOR)
+        a = TreeUse("a", tree, ["self/x"], ["self/lib"])
+        self.assertFalse(a.conflicts(TreeUse("a", tree, ["self/lib"], [])))
+        self.assertTrue(a.conflicts(TreeUse("a", tree, ["self/x/y"], [])))
 
 
 class TestPlacement(unittest.TestCase):

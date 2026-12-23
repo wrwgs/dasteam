@@ -50,6 +50,7 @@ from .scheduler import (
     default_plan_estimate,
     effective_prio,
     extract_error_lines,
+    execution_reads,
     execution_writes,
     PACK_MARK,
     APPLY_KEY,
@@ -1299,6 +1300,11 @@ class Dispatcher:
             got = self._keys_of[job["id"]] = job_keys(job)
         return got
 
+    def _reads(self, jr: _JobRec, sid: str) -> list[str]:
+        """The build outputs running shard `sid` reads in a checkout its job shares
+        (`scheduler.execution_reads`)."""
+        return execution_reads(jr.job, jr.spec_by_id, sid) if self._job_keys(jr.job).shares else []
+
     def _shared_builds(self, jobs: list[dict[str, Any]], online: dict[str, dict[str, Any]], now: float) -> set[tuple[str, str]]:
         """A build runs once per build key per build server (docs/scheduling.md, "Build outputs per
         machine"), across the jobs of one source identity, which share their checkout there
@@ -2147,6 +2153,7 @@ class Dispatcher:
                 team=jr.job.get("team", "default"),
                 prio=effective_prio(jr.job),
                 writes=execution_writes(jr.job, sr.spec),
+                reads=self._reads(jr, sr.sid),
                 pools=dict(sr.spec.get("pools") or {}),
                 bound_gib=sr.bound_gib,
                 typical_gib=sr.typical_gib,
@@ -2188,6 +2195,7 @@ class Dispatcher:
                 team=jr.job.get("team", "default"),
                 prio=effective_prio(jr.job),
                 writes=execution_writes(jr.job, sr.spec),
+                reads=self._reads(jr, sr.sid),
                 pools=dict(sr.spec.get("pools") or {}),
                 bound_gib=sr.bound_gib,
                 typical_gib=sr.typical_gib,
@@ -2254,6 +2262,7 @@ class Dispatcher:
                     team=jr.job.get("team", "default"),
                     prio=effective_prio(jr.job),
                     writes=execution_writes(jr.job, sr.spec),
+                    reads=self._reads(jr, sr.sid),
                     pools=dict(sr.spec.get("pools") or {}),
                     bound_gib=sr.bound_gib,
                     typical_gib=sr.typical_gib,

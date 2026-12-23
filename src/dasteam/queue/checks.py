@@ -320,7 +320,7 @@ def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str]) -> lis
 
 def writes_holder(job: dict[str, Any], shard_id: str) -> str | None:
     """For a shard waiting on `writes`: the running shard of its job it waits for, as words, else
-    None (writes exclude each other only within one job's tree on one host)."""
+    None: it waits for a shard of another job in their shared checkout (`scheduler.TreeUse`)."""
     specs = shard_specs(job)
     mine = list((specs.get(shard_id) or {}).get("writes") or [])
     for sh in job.get("shards", []):

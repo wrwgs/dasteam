@@ -192,7 +192,7 @@ def _linear_memory_s(
     """The original linear admission walk, independently retaining the first accepting end."""
     work = sorted(work, key=lambda end: end.at_s)
     part = scheduler.candidate_mapped(c, worker=w.name)
-    write_scope = c.write_scope(str(w.name))
+    tree_use = c.tree_use(str(w.name))
     room, i, t = w.avail_room_gib, 0, 0.0
     while True:
         active = work[i:]
@@ -201,8 +201,8 @@ def _linear_memory_s(
             cpu_avail=math.inf,
             avail_room_gib=room,
             active_mem_items=[end.mem_item for end in active],
-            active_writes=[],
-            cand_write_scope=write_scope,
+            active_uses=[],
+            cand_use=tree_use,
             running_pools={},
             total_running_count=len(active),
             worker_running_count=len(active),

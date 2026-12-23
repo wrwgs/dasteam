@@ -6,12 +6,13 @@ its tree, so its checkout is its own. Jobs here run on the coordinator's build s
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
@@ -205,6 +206,77 @@ class TestKeysGone(SharedCheckoutCase):
         self.assertEqual(len(self.builds()), 2, self.builds())  # built again there
         self.assertEqual([e["job"] for e in self.c.events("build_keys_lost")], ["j2"])
         self.assertEqual(self.c.events("tree_unusable"), [])
+
+
+class TestReadersAndWritersOfOneCheckout(SharedCheckoutCase):
+    """Two jobs of one identity whose builds have different keys (another command) and the same
+    outputs: neither job's build runs while a shard of the other reads those outputs."""
+
+    def submit_other_build(self, job_id: str, go: Path | None = None) -> None:
+        """A job of the same sources with a build of its own command that writes `out` too: it
+        takes `out/x` away and, once `go` exists, makes it again."""
+        env = {"BUILD_LOG": str(self.log), **({"GO": str(go)} if go else {})}
+        cmd = ("import os, pathlib, time\n"
+               "with open(os.environ['BUILD_LOG'], 'a') as f: f.write(os.getcwd() + '\\n')\n"
+               "pathlib.Path('out').mkdir(exist_ok=True)\n"
+               "pathlib.Path('out/x').unlink(missing_ok=True)\n"
+               "go = os.environ.get('GO')\n"
+               "while go and not os.path.exists(go): time.sleep(0.05)\n"
+               "pathlib.Path('out/x').write_text('built from ' + open('src.txt').read())\n")
+        self.submit_raw(job_id, [{"id": "C", "kind": "build", "cmd": [sys.executable, "-c", cmd], "outputs": ["out"],
+                                  "cores": 1, "mem_gib": 0.5, "expected_s": 5, "env": env}])
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[Path]:
+        """The file a shard given it waits for: there at the end, a failed check included, so that
+        no shard outlives the test."""
+        go = self.tmp / "go"
+        try:
+            yield go
+        finally:
+            go.write_text("")
+
+    def tick(self, n: int = 10) -> None:
+        for _ in range(n):
+            self.c.tick()
+            time.sleep(0.05)
+
+    def test_a_build_waits_for_another_jobs_readers_of_its_outputs(self) -> None:
+        with self.held() as go:
+            self.submit("reader", go=go)
+            self.c.run("reader", until=lambda: self.row("reader", "T")["state"] == "running")
+            self.submit_other_build("writer")
+            self.tick()
+            self.assertEqual(self.row("reader", "T")["state"], "running")
+            writer = self.row("writer", "C")
+            self.assertEqual((writer["state"], writer["blocked_why"]), ("ready", "writes"))
+        jobs = self.c.run(["reader", "writer"])
+        self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
+        self.assertEqual((self.seen / "reader").read_text(), "built from v1")
+        self.assertEqual(len(self.builds()), 2, self.builds())
+        self.assertEqual(len(set(self.builds())), 1, self.builds())  # both builds ran in one checkout
+
+    def test_a_reader_waits_for_another_jobs_build_of_what_it_reads(self) -> None:
+        self.submit("first")
+        self.c.run("first")
+        with self.held() as go:
+            self.submit_other_build("writer", go=go)
+            self.c.run("writer", until=lambda: self.row("writer", "C")["state"] == "running")
+            self.submit("reader")  # its build is done by the first job's key; its task reads `out`
+            self.tick()
+            self.assertEqual(self.row("writer", "C")["state"], "running")
+            build, task = self.row("reader", "B"), self.row("reader", "T")
+            self.assertEqual((build["state"], task["state"], task["blocked_why"]), ("done", "ready", "writes"))
+        jobs = self.c.run(["writer", "reader"])
+        self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
+        self.assertEqual((self.seen / "reader").read_text(), "built from v1")
+
+    def test_readers_of_two_jobs_run_together(self) -> None:
+        with self.held() as go:
+            self.submit("j1", go=go)
+            self.submit("j2", go=go)
+            self.c.run(["j1", "j2"], until=lambda: all(self.row(j, "T")["state"] == "running" for j in ("j1", "j2")))
+        self.assertEqual([j["state"] for j in self.c.run(["j1", "j2"])], ["done", "done"])
 
 
 class TestCancelOneSharer(SharedCheckoutCase):
