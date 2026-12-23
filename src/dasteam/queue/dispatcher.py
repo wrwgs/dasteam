@@ -1517,7 +1517,7 @@ class Dispatcher:
                     packed_in = 0.0
                 elif pack["state"] == "running":
                     packed_in = remaining.get((job_id, pack["shard_id"]))
-                elif pack["state"] in ("pending", "ready"):
+                elif pack["state"] in ("pending", "ready", "cancelled", "skipped"):
                     packed_in = None
                 else:
                     continue  # its pack failed: none from there

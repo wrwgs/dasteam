@@ -3137,6 +3137,8 @@ class _Placement:
     plan: _Plan
     # Where the jobs' build outputs are (`build_outputs`).
     host_builds: Callable[[str, str, str], tuple[str, float | None] | None] = field(init=False)
+    # Each job's `build_hosts` rows by `(job_id, build_id, host)`, once per plan.
+    build_rows: dict[tuple[str, str, str], dict[str, Any]] = field(init=False)
     # Per host: the core-seconds ahead (above).
     ahead: dict[str, float] = field(default_factory=dict)
     # Per host: the cores of the shards placed on it earlier in this pass, not started (`_cores_free`).
@@ -3157,6 +3159,7 @@ class _Placement:
     def __post_init__(self) -> None:
         plan = self.plan
         self.host_builds = build_outputs(plan.jobs, plan.running, plan.now)
+        self.build_rows = {(j["id"], r["build_id"], r["host"]): r for j in plan.jobs for r in j.get("build_hosts") or []}
         self.shard_cands = {(c.job_id, c.shard_id): c for c in plan.candidates}
 
     def _facts(self, job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
@@ -3293,6 +3296,10 @@ class _Placement:
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
                     missing[b] = (done_at[b], src)
+                elif got == "pending" and fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
+                    fetched = self._fetch_s(c.job_id, b, w.host)
+                    if fetched is not None:
+                        done_at[b] = max(before, fetched[1]) + fetched[2]
         return max(done_at.values(), default=0.0), missing
 
     def _archive_s(self, job_id: str, b: str, host: str, src: str) -> float | None:
@@ -3340,7 +3347,7 @@ class _Placement:
     def _ask(self, c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
         per (job, build, host) in this pass, which the placements after it see in flight; one
-        fetched from a host whose archive is neither packed, packing nor asked for (no row
+        fetched from a host whose archive is neither packed, packing nor asked for (no live row
         `B#pack@S`) asks that pack once."""
         for b, (done_at, src) in missing.items():
             self.in_flight[(c.job_id, b, host)] = done_at
@@ -3351,7 +3358,8 @@ class _Placement:
             pk = (c.job_id, b, src)
             if (pk not in self.packs_in_flight and self.plan.fetch_from is not None
                     and self.plan.fetch_from(c.job_id, b, host) == (src, None)
-                    and not any(sh["shard_id"] == pack_id(b, src) for sh in self.plan.jobs_by_id[c.job_id]["shards"])):
+                    and not any(sh["shard_id"] == pack_id(b, src) and sh["state"] not in ("cancelled", "skipped")
+                                for sh in self.plan.jobs_by_id[c.job_id]["shards"])):
                 pack_s = self._archive_s(c.job_id, b, src, src)
                 assert pack_s is not None  # `_fetch_s` chose this source with it
                 self.packs_in_flight[pk] = pack_s
