@@ -23,7 +23,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..config import QueueConfig
 from .calibration import Calibrator, calibrated
-from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid, input_size
+from .model_weights import ModelWeights, WeightsInvalid, input_size
 from .workload_model import model_profile
 from .scheduler import History, PlanEstimate, default_plan_estimate, expected_remaining_s, model_plan_estimate
 
@@ -274,7 +274,7 @@ class PredictorSwitch:
         if weights is None:
             return f"model: default applies ({reason})"
         d = weights.dims
-        desc = (f"model: weights v{FORMAT_VERSION} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+        desc = (f"model: weights v{weights.version} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
                 f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
         cal_reason = self._cal_reason(now)
         if cal_reason is not None:

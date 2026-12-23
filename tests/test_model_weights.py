@@ -32,7 +32,7 @@ def _params(dims: Dims, seed: int) -> list[float]:
 
 def _reference(dims: Dims, p: list[float],
                shards: list[tuple[list[str], str | None, float, tuple[float, ...], tuple[int, int] | None]],
-               machine: str) -> list[list[float]]:
+               machine: str, rows: dict[str, int] | None = None) -> list[list[float]]:
     """The model written out from its definition, on the flat parameter list."""
     blocks: dict[str, list[float]] = {}
     off = 0
@@ -49,8 +49,8 @@ def _reference(dims: Dims, p: list[float],
         return v
 
     sums = [tok_sum(t) for t, _, _, _, _ in shards]
-    mb = bucket(machine, dims.machines)
-    mvec = blocks["machines"][mb * dims.machine_dim:(mb + 1) * dims.machine_dim] if dims.per_machine else [0.0] * dims.machine_dim
+    mb = (rows or {}).get(machine) if dims.per_machine else None
+    mvec = [0.0] * dims.machine_dim if mb is None else blocks["machines"][mb * dims.machine_dim:(mb + 1) * dims.machine_dim]
     outs = []
     for i, (_, prof, elapsed, default, size) in enumerate(shards):
         shard = list(sums[i])
@@ -155,21 +155,40 @@ class TestWeightsFile(unittest.TestCase):
         shards = [(["cargo", "build"], None, 10.0, D, S), (["lake", "build"], None, 0.0, D, None)]
         for dims in (TINY, Dims(**{**TINY.__dict__, "per_machine": True})):
             p = _params(dims, 6)  # a machine table of non-zero rows in both
-            write_weights(self.path, dims, p, written_at=NOW, steps=1)
+            rows = {"allegro": 1, "largo": 0} if dims.per_machine else {}
+            write_weights(self.path, dims, p, written_at=NOW, steps=1, machine_rows=rows)
             w = ModelWeights(self.path)
             try:
-                self.assertEqual(w.dims, dims)
-                outs = {m: w.raw_outputs(shards, m) for m in ("allegro", "largo")}  # buckets 1 and 0
+                self.assertEqual((w.dims, w.machine_rows), (dims, rows))
+                outs = {m: w.raw_outputs(shards, m) for m in ("allegro", "largo", "new")}  # new: no row, zero
                 for m, got in outs.items():
-                    for g, r in zip(got, _reference(dims, p, shards, m)):
+                    for g, r in zip(got, _reference(dims, p, shards, m, rows)):
                         for a, b in zip(g, r):
                             self.assertAlmostEqual(a, b, places=12)
                 if dims.per_machine:
-                    self.assertNotEqual(outs["allegro"], outs["largo"])
+                    self.assertEqual(len({str(v) for v in outs.values()}), 3)
                 else:
                     self.assertEqual(outs["allegro"], outs["largo"])
             finally:
                 w.close()
+
+    def test_machine_names_are_checked_and_a_version_6_file_has_none(self) -> None:
+        dims = replace(TINY, per_machine=True)
+        p = _params(dims, 6)
+        for bad in ({"a": 0, "b": 0}, {"a": 2}, {"a": -1}, {"a": [0]}):  # a shared row; rows outside the table of 2; no row
+            with self.assertRaisesRegex(ValueError, "bad machine rows"):
+                write_weights(self.path, dims, p, written_at=NOW, steps=1, machine_rows=bad)
+        write_weights(self.path, dims, p, written_at=NOW, steps=1, machine_rows={"a": 0})
+        self._corrupt(self.path.stat().st_size - 2, b"1")  # {"a": 1}: the checksum covers the names
+        with self.assertRaisesRegex(WeightsInvalid, "bad checksum"):
+            ModelWeights(self.path)
+        # version 6: the same file without names, the header's last four bytes zero
+        write_weights(self.path, dims, p, written_at=NOW, steps=1)
+        self._corrupt(8, struct.pack("<I", 6))
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.machine_rows, w.params()), (6, {}, p))
+        self.assertEqual(w.machine_vector("a"), (0.0, 0.0))
 
     def test_the_default_estimate_is_an_input(self) -> None:
         # the same shard with another default's estimate gets another answer (the model learns its
@@ -272,7 +291,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual([tuple(vars(n).values()) for n in pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1")],
                          pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
         self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
-        self.assertIn("model: weights v6 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        self.assertIn("model: weights v7 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile (as its family names it), not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -341,7 +360,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v6 per machine", sw.status(NOW))
+            self.assertIn("v7 per machine", sw.status(NOW))
         finally:
             sw.close()
 

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import math
+import sys
+from dataclasses import replace
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -83,6 +85,7 @@ class ShardModel(nn.Module):
     def __init__(self, dims: Dims) -> None:
         super().__init__()
         self.dims = dims
+        self.machine_rows: dict[str, int] = {}  # machine name -> its row of `machines` (`Trainer.assign_row`)
         self.tokens = nn.Parameter(torch.randn(dims.buckets, dims.embed) * 0.05)
         self.profiles = nn.Parameter(torch.zeros(dims.profiles, dims.embed))
         self.machines = nn.Parameter(torch.zeros(dims.machines, dims.machine_dim))
@@ -116,9 +119,10 @@ class ShardModel(nn.Module):
         """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
         elapsed seconds and neighbour counts `[n]`, the default's estimate as inputs
         (`default_inputs`) `[n, 4]` and the input size as inputs (`size_scalars`) `[n, 3]`."""
-        if self.dims.per_machine:
-            mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
-        else:  # machine-generic: one shared vector, zero, for every machine
+        row = self.machine_rows.get(machine) if self.dims.per_machine else None
+        if row is not None:
+            mvec = self.machines[row].expand(shard.shape[0], -1)
+        else:  # machine-generic, or a machine without a row: zero
             mvec = torch.zeros(shard.shape[0], self.dims.machine_dim)
         x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], default, size,
                        mvec], 1)
@@ -230,11 +234,11 @@ class ShardModel(nn.Module):
                 off += n
 
 
-def read_params(path: Path) -> tuple[Dims, list[float], int]:
-    """(dimensions, parameters, steps) of a valid weights file, to resume training from it."""
+def read_params(path: Path) -> tuple[Dims, list[float], int, dict[str, int]]:
+    """(dimensions, parameters, steps, machine rows) of a valid weights file, to resume training from it."""
     w = ModelWeights(path)
     try:
-        return w.dims, w.params(), w.steps
+        return w.dims, w.params(), w.steps, dict(w.machine_rows)
     finally:
         w.close()
 
@@ -244,16 +248,22 @@ class Trainer:
     each step), the weights file written by `save`; the runs `exclude` names take none (a
     machine's runs started before its bound, all of them for a bound None: the queue's
     `train_exclude`). Without `dims` it resumes from a valid weights file at `weights_path`
-    (dimensions, parameters and step count) trained the same way (`per_machine`), else starts
-    afresh with the planned dimensions."""
+    (dimensions, parameters, step count and machine rows) trained the same way (`per_machine`), or
+    from machine-generic weights when `per_machine` is wanted (`switch_per_machine`; `switched`
+    then), else starts afresh with the planned dimensions. `say` is told once of each machine the
+    full machine table has no row for."""
 
     def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
                  exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
-                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
+                 max_grad_norm: float = 1.0, seed: int = 0,
+                 say: Callable[[str], None] = lambda line: print(line, file=sys.stderr, flush=True)) -> None:
         torch.manual_seed(seed)
         self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
         self.steps = 0
+        self.say = say
+        self.switched = False
+        self._rowless: set[str] = set()  # machines the full table has no row for
         resumed = None
         self.resume_note = "no weights"
         if dims is None and self.weights_path.exists():
@@ -262,17 +272,54 @@ class Trainer:
                 dims = resumed[0]
             except WeightsInvalid as e:  # replaced by the first save
                 self.resume_note = f"weights invalid ({e}): starting afresh"
-            if resumed is not None and resumed[0].per_machine != per_machine:
-                trained = "per machine" if resumed[0].per_machine else "machine-generic"
+            if resumed is not None and resumed[0].per_machine and not per_machine:
                 resumed = dims = None
-                self.resume_note = f"weights trained {trained}: starting afresh"
+                self.resume_note = "weights trained per machine: starting afresh"
         self.model = ShardModel(dims or Dims(per_machine=per_machine))
         if resumed is not None:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]
+            self.model.machine_rows = resumed[3]
             self.resume_note = f"resumed at step {self.steps}"
+            if per_machine and not self.model.dims.per_machine:
+                self.switch_per_machine()
+                self.resume_note += ", switched from machine-generic to per machine"
+            self._clear_free_rows()
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         self.max_grad_norm = max_grad_norm
+
+    def switch_per_machine(self) -> None:
+        """Turn a machine-generic model into a per-machine one with the same outputs: every weight
+        stays, no machine has a row yet, so each one's vector is zero as before. The first layer's
+        columns that read the vector kept their random start, so a row learns from its first step."""
+        self.model.dims = replace(self.model.dims, per_machine=True)
+        self.model.machine_rows = {}
+        self._clear_free_rows()
+        self.switched = True
+
+    def _clear_free_rows(self) -> None:
+        """Zero the machine table's rows no machine has (a version 6 file, which named none, may
+        hold rows of machines hashed to them), so that a new machine starts from zero."""
+        taken = set(self.model.machine_rows.values())
+        with torch.no_grad():
+            for row in range(self.model.dims.machines):
+                if row not in taken:
+                    self.model.machines[row] = 0.0
+
+    def assign_row(self, machine: str) -> None:
+        """Give a machine learned from its row of the machine table: the first free one, kept from
+        then on. With the table full it has none, its vector stays zero, and `say` is told once."""
+        rows, dims = self.model.machine_rows, self.model.dims
+        if not dims.per_machine or machine in rows or machine in self._rowless:
+            return
+        taken = set(rows.values())
+        free = next((row for row in range(dims.machines) if row not in taken), None)
+        if free is None:
+            self._rowless.add(machine)
+            self.say(f"trainer: machine {machine} gets no vector of its own: all {dims.machines} rows of the "
+                     "machine table are taken; it is predicted with the zero vector")
+            return
+        rows[machine] = free
 
     def trains_on(self, rec: RunRecord) -> bool:
         """Whether a run is learned from: a finished one (not cancelled), not excluded, with the
@@ -292,6 +339,7 @@ class Trainer:
         """One gradient step on a finished run; its loss before the step, None when skipped."""
         if not self.trains_on(rec):
             return None
+        self.assign_row(rec.machine)
         loss = self.model.run_loss(rec)
         if loss is None or not math.isfinite(float(loss.detach())):
             return None
@@ -312,6 +360,7 @@ class Trainer:
         for i, rec in enumerate(recs):
             if not self.trains_on(rec):
                 continue
+            self.assign_row(rec.machine)
             x = self.model.run_loss(rec)
             if x is not None and math.isfinite(float(x.detach())):
                 losses.append(x)
@@ -332,4 +381,5 @@ class Trainer:
         return sum(1 for rec in records if self.step(rec) is not None)
 
     def save(self, now: float) -> None:
-        write_weights(self.weights_path, self.model.dims, self.model.params(), written_at=now, steps=self.steps)
+        write_weights(self.weights_path, self.model.dims, self.model.params(), written_at=now, steps=self.steps,
+                      machine_rows=self.model.machine_rows)

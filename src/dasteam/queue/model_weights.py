@@ -18,21 +18,24 @@ Inputs, for each shard of a set running together on one machine:
   and the size of the shard's named inputs taken at its submit (`size_scalars`: `log1p` of how
   many it names and of their MiB, and an indicator that is 1 for a shard without a size, which
   names no inputs or was recorded before sizes were taken, with both logs 0);
-- machine vector: the learned vector of the machine (hashed into `machines`) for a model trained
-  per machine (header flag `FLAG_PER_MACHINE`); a machine-generic model, the default, gives
-  every machine the same vector, zero, as a job's memory and CPU do not differ between machines.
+- machine vector: the learned vector of the machine for a model trained per machine (header flag
+  `FLAG_PER_MACHINE`): the row of the machine table the file's name table assigns to it, zero for
+  a machine without a row; a machine-generic model, the default, gives every machine the same
+  vector, zero. So a machine-generic model read per machine gives the same outputs until a row
+  is trained.
 These (`2 * embed + scalars + machine_dim` values) pass one hidden layer (`hidden`, ReLU) to
 `outputs` = 8 values: `log1p` of (memory, CPU, remaining time, peak memory over the remaining
 run), each at quantile `q_lo` and `q_hi`. Quantiles commute with the monotone `log1p`, so the
 outputs are the quantiles.
 
 File (little-endian): a `HEADER_SIZE`-byte header (magic, format version, the dimensions,
-flags (`FLAG_PER_MACHINE`), quantile levels, when written, training steps, payload length,
-SHA-256 of the payload), then
+flags (`FLAG_PER_MACHINE`), quantile levels, when written, training steps, length of the
+parameters, SHA-256 of all after the header, length of the machine names), then
 the parameters as float32 in this order: token table `buckets x embed`, profile table
 `profiles x embed`, machine table `machines x machine_dim` (unused, zero, in a machine-generic
 model), `w1` (`hidden x inputs`, row per
-hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
+hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`; then the machine names, a JSON object
+`{name: row of the machine table}`, absent when no machine has a row. The dimensions are read from the header,
 so a resized model is a new file, not a code change. Format version 2 added the flags, version
 3 the peak output, version 4 the default's estimate as input, version 5 the input size as input
 (`SCALARS` 6 to 9), version 6 one vocabulary for every shard (`workload_model.shard_tokens`: a
@@ -40,13 +43,15 @@ tagged shard's workload tokens, a quantity's weighted by its value, else `legacy
 tokens) and retired the separate workload model's flag (`RETIRED_FLAG_WORKLOAD`); a file of
 another version, or with that flag, is refused with the reason before any dimension is read
 from it, so a version 5 file is never read with version 6 tokens, and the default applies
-until the trainer writes a new one. Readers map the file read-only; the
+until the trainer writes a new one. Version 7 added the machine names; a version 6 file, the same
+without them, is read as one in which no machine has a row. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import mmap
 import os
@@ -59,11 +64,13 @@ from typing import Any, Mapping, Sequence
 from .workload_model import token_terms
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7
+OLDEST_VERSION = 6  # the oldest version read: without the machine names
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
-# outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
-_HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
+# outputs, flags, q_lo, q_hi, written_at, steps, length of the parameters, SHA-256 of all after the
+# header, length of the machine names (0 in a version 6 file, whose header ended before it)
+_HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32sI")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
 # The flag of the separate workload model's weights (format version 5), retired with it: one
 # model and one vocabulary serve every shard. A file with it set is invalid.
@@ -133,7 +140,7 @@ class Dims:
 
 
 def bucket(name: str, n: int) -> int:
-    """The bucket of a token, profile or machine name among `n` (stable across processes)."""
+    """The bucket of a token or profile name among `n` (stable across processes)."""
     return zlib.crc32(name.encode("utf-8", "surrogatepass")) % n
 
 
@@ -167,21 +174,27 @@ def size_scalars(size: InputSize) -> list[float]:
     return [math.log1p(max(0, files)), math.log1p(max(0, nbytes) / MIB), 0.0]
 
 
-def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int) -> None:
-    """Replace the weights file at `path` whole: header and `params` (all blocks, in file order),
-    written to a temporary file beside it, synced, and renamed over it."""
+def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int,
+                  machine_rows: Mapping[str, int] | None = None) -> None:
+    """Replace the weights file at `path` whole: header, `params` (all blocks, in file order) and
+    `machine_rows` (machine name -> its row of the machine table), written to a temporary file
+    beside it, synced, and renamed over it."""
     if len(params) != dims.param_count:
         raise ValueError(f"{len(params)} parameters for dimensions needing {dims.param_count}")
+    names = json.dumps(dict(machine_rows), sort_keys=True).encode() if machine_rows else b""
+    if names and _machine_rows(names, dims.machines) is None:
+        raise ValueError(f"bad machine rows {machine_rows} for a table of {dims.machines}")
     payload = struct.pack(f"<{len(params)}f", *params)
     header = _HEADER.pack(MAGIC, FORMAT_VERSION, HEADER_SIZE, dims.buckets, dims.embed, dims.profiles,
                           dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs, dims.flags,
                           dims.q_lo, dims.q_hi, float(written_at), int(steps), len(payload),
-                          hashlib.sha256(payload).digest())
+                          hashlib.sha256(payload + names).digest(), len(names))
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with open(tmp, "wb") as f:
         f.write(header.ljust(HEADER_SIZE, b"\0"))
         f.write(payload)
+        f.write(names)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -190,6 +203,19 @@ def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def _machine_rows(raw: bytes, machines: int) -> dict[str, int] | None:
+    """The machine names of a weights file (`{name: row}`), None unless each has a row of its own
+    in a table of `machines`."""
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        return None
+    if (not isinstance(rows, dict) or not all(type(r) is int and 0 <= r < machines for r in rows.values())
+            or len(set(rows.values())) != len(rows)):
+        return None
+    return rows
 
 
 class ModelWeights:
@@ -211,13 +237,13 @@ class ModelWeights:
 
     def _parse(self, size: int) -> None:
         (magic, version, header_size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
-         outputs, flags, q_lo, q_hi, written_at, steps, payload_len, digest) = _HEADER.unpack_from(self._map, 0)
+         outputs, flags, q_lo, q_hi, written_at, steps, payload_len, digest, names_len) = _HEADER.unpack_from(self._map, 0)
         if magic != MAGIC:
             raise WeightsInvalid("not a weights file")
-        if version < FORMAT_VERSION:
-            raise WeightsInvalid(f"format version {version} is retired (version {FORMAT_VERSION}: one vocabulary "
+        if version < OLDEST_VERSION:
+            raise WeightsInvalid(f"format version {version} is retired (version {OLDEST_VERSION}: one vocabulary "
                                  "for every shard)")
-        if version != FORMAT_VERSION:
+        if version > FORMAT_VERSION:
             raise WeightsInvalid(f"unknown format version {version}")
         if flags & RETIRED_FLAG_WORKLOAD:
             raise WeightsInvalid(f"flag {RETIRED_FLAG_WORKLOAD:#x} of the separate workload model is retired "
@@ -230,11 +256,16 @@ class ModelWeights:
         if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
             raise WeightsInvalid(f"bad dimensions {dims}")
-        if payload_len != 4 * dims.param_count or size != HEADER_SIZE + payload_len:
+        if payload_len != 4 * dims.param_count or size != HEADER_SIZE + payload_len + names_len:
             raise WeightsInvalid(f"payload of {size - HEADER_SIZE} bytes does not fit dimensions {dims}")
         if hashlib.sha256(self._map[HEADER_SIZE:]).digest() != digest:
             raise WeightsInvalid("bad checksum")
+        rows = _machine_rows(self._map[HEADER_SIZE + payload_len:], machines) if names_len else {}
+        if rows is None:
+            raise WeightsInvalid("bad machine names")
         self.dims = dims
+        self.version = int(version)
+        self.machine_rows = rows  # machine name -> its row of the machine table
         self.written_at = float(written_at)
         self.steps = int(steps)
         offsets: dict[str, int] = {}
@@ -272,11 +303,13 @@ class ModelWeights:
         return acc
 
     def machine_vector(self, machine: str) -> tuple[float, ...]:
-        """The machine's input vector: its learned row per machine, zero in a machine-generic model."""
+        """The machine's input vector: its learned row per machine, zero for a machine without a row
+        and in a machine-generic model."""
         d = self.dims
-        if not d.per_machine:
+        row = self.machine_rows.get(machine) if d.per_machine else None
+        if row is None:
             return (0.0,) * d.machine_dim
-        return self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * bucket(machine, d.machines))
+        return self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * row)
 
     def raw_outputs(self, shards: Sequence[Shard], machine: str) -> list[list[float]]:
         """The network's outputs (log1p scale, unclamped) for each shard of a set running together

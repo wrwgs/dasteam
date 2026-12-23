@@ -125,12 +125,15 @@ def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,
              cutoff: float | None = None, holdout: float = HOLDOUT, epochs: int = EPOCHS, batch: int = BATCH,
              shuffle: int = SHUFFLE, seed: int = 0, interval_s: float = INTERVAL_S,
-             calibrator: Calibrator | None = None, say: Callable[[str], None] = lambda _l: None) -> list[Scored]:
+             calibrator: Calibrator | None = None, switch: bool = False,
+             say: Callable[[str], None] = lambda _l: None) -> list[Scored]:
     """Train `trainer` as train-init at the cutoff (`cutoff`, else the start of the most recent
     `holdout` fraction of the runs), follow the history as train-serve with `replay`, and score
     the runs started at or after the cutoff (see the module docstring). `runs` are the runs
     train-init would use; `workdir` is a temporary directory for the store and weights;
-    `calibrator` has the live one's settings (`calibration.Calibrator()`) unless given."""
+    `calibrator` has the live one's settings (`calibration.Calibrator()`) unless given; with
+    `switch` the trainer, machine-generic up to the cutoff, goes per machine there
+    (`Trainer.switch_per_machine`), as a live one restarted with the setting changed."""
     order = sorted(runs, key=lambda r: r.start)
     if cutoff is None:
         cutoff = order[min(len(order) - 1, int(len(order) * (1.0 - holdout)))].start
@@ -150,6 +153,8 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
     train_init(trainer, records, None, QueueTrainLog(workdir, "eval"), epochs=epochs, batch=batch, shuffle=shuffle,
                half_life_h=half_life_h, include_unmatched=True, seed=seed, say=say)
     say(f"train-init: {trainer.steps} steps")
+    if switch:
+        trainer.switch_per_machine()
 
     store = workdir / "runs.bin"
     pool = (ReplayPool(lambda r: trainer.trains_on(r) and bool(r.mem_gib) and bool(r.cpu_cores), half_life_h,
@@ -313,20 +318,23 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
 def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *, half_life_h: float,
                    replay: int, cutoff: float | None = None, holdout: float = HOLDOUT, epochs: int = EPOCHS,
                    batch: int = BATCH, shuffle: int = SHUFFLE, lr: float = 1e-3, seed: int = 0,
-                   include_unmatched: bool = False, as_json: bool = False) -> int:
-    """`queue train-eval`: the scores of a half-life and replay on the later hours of the queue's logs."""
+                   include_unmatched: bool = False, machine_vectors: str = "config", as_json: bool = False) -> int:
+    """`queue train-eval`: the scores of a half-life and replay on the later hours of the queue's logs.
+    `machine_vectors`: `off` (machine-generic), `on` (per machine from the start), `switch`
+    (machine-generic up to the cutoff, per machine from there), `config` (the queue's setting)."""
     if not 0.0 < holdout < 1.0 or half_life_h < 0.0 or replay < 0 or min(epochs, batch, shuffle) < 1:
         print("queue: train-eval: --holdout in (0, 1), --half-life >= 0, --replay >= 0, and --epochs, --batch, "
               "--shuffle at least 1", file=sys.stderr)
         return 64
     say = lambda line: print(f"queue {queue_name}: train-eval: {line}", file=sys.stderr, flush=True)  # noqa: E731
+    per_machine = qcfg.predictor_per_machine if machine_vectors == "config" else machine_vectors == "on"
     limit_resources(qcfg)
     archive = logs_dir / "archive"
     events = log_files(logs_dir / f"queue-{queue_name}.jsonl", archive)
     series = log_files(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
     with tempfile.TemporaryDirectory(prefix="dasteam-train-eval-") as td:
         work = Path(td)
-        trainer = Trainer(work / "weights.bin", Dims(per_machine=qcfg.predictor_per_machine),
+        trainer = Trainer(work / "weights.bin", Dims(per_machine=per_machine),
                           exclude=qcfg.train_exclude, lr=lr, seed=seed)
         runs = list(selected(records_from_logs(events, series, local_name), trainer, first_t(events),
                              include_unmatched, None))
@@ -335,7 +343,8 @@ def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: Queue
             say(f"{len(runs)} runs to learn from: none on one side of the cutoff")
             return 1
         rows = evaluate(runs, trainer, work, half_life_h=half_life_h, replay=replay, cutoff=cutoff, holdout=holdout,
-                        epochs=epochs, batch=batch, shuffle=shuffle, seed=seed, say=say)
+                        epochs=epochs, batch=batch, shuffle=shuffle, seed=seed,
+                        switch=machine_vectors == "switch", say=say)
     first = min(r.start for r in runs)
     t_cut = min(r.start for r in rows) if cutoff is None else cutoff
     last = max(r.start for r in rows)
@@ -343,7 +352,8 @@ def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: Queue
               "text": f"trains on runs started {_when(first)} .. {_when(t_cut)} (finished by then); scores runs "
                       f"started {_when(t_cut)} .. {_when(last)}"}
     result = {"half_life_h": half_life_h, "replay": replay, "holdout": None if cutoff is not None else holdout,
-              "epochs": epochs, "batch": batch, "seed": seed, "window": window, **summary(rows)}
+              "epochs": epochs, "batch": batch, "seed": seed, "machine_vectors": machine_vectors,
+              "window": window, **summary(rows)}
     result["switch"] = switch_rule(result["all"])
     if as_json:
         print(json.dumps(result, indent=2))
