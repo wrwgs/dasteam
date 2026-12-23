@@ -24,8 +24,9 @@ class TestBuildOutcomes(unittest.TestCase):
             self.assertEqual(_read_work_outcome(p),({},None))
             for value in ({'version':1,'work_done':False},{'version':1,'work_done':True}):
                 p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p),({'work_done': value['work_done']},None))
+            p.write_text(json.dumps({'version':1}));self.assertEqual(_read_work_outcome(p),({},None))
             for value in ({'version':True,'work_done':False},{'version':2,'work_done':False},
-                          {'version':1,'work_done':0},{'version':1}):
+                          {'version':1,'work_done':0}):
                 p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p)[0], {});self.assertIsNotNone(_read_work_outcome(p)[1])
             p.write_text('{broken');self.assertIsNotNone(_read_work_outcome(p)[1])
             p.write_text('x'*65537);self.assertIsNotNone(_read_work_outcome(p)[1])
@@ -41,7 +42,9 @@ class TestBuildOutcomes(unittest.TestCase):
             ):
                 with self.subTest(fields=fields):
                     path.write_text(json.dumps({"version": 1, **fields}))
-                    self.assertEqual(_read_work_outcome(path), (fields, None))
+                    expected = {k: v for k, v in fields.items() if k != "built_modules"}
+                    expected["work"] = {"modules_built": fields["built_modules"]}
+                    self.assertEqual(_read_work_outcome(path), (expected, None))
             for fields in (
                 {"work_done": False, "build_mode": "incremental"},
                 {"work_done": True, "build_mode": "guess"},
@@ -71,6 +74,8 @@ class TestBuildOutcomes(unittest.TestCase):
                 self.assertEqual(receipt['exit_code'],1 if n==1 else 0)
                 self.assertNotIn('build_mode', receipt)
                 self.assertNotIn('built_modules', receipt)
+                # The work done before a failure stays.
+                self.assertEqual(receipt.get('work'),{'modules_built':3} if n==1 else None)
                 if n==3:self.assertIn('invalid outcome.json',(root/f'log{n}').read_text())
 
     def test_store_and_history_exclude_only_successful_reported_noops(self):

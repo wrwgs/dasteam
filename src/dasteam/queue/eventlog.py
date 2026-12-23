@@ -63,9 +63,11 @@ and `workload` (the submitted schema version, ordered items and features). Attem
 also carry the legacy `key_exact`, `key_family`, and the submission's `inputs_size` when
 available. Pair records by job, shard and attempt. The series log retains the features for
 offline replay. Tagged build starts are marked with `kind: "build"`. Their completion
-events and series lines may carry producer-verified `build_mode` and `built_modules`,
-alongside `work_done` and `memory_v1` when available. Read these outcome fields only from
-terminal records and join them to the corresponding start by job, shard and attempt.
+events and series lines may carry producer-verified `build_mode`, alongside `work_done` and
+`memory_v1` when available. The `end` event and series line of any attempt, failed ones too,
+carry `work`, the quantities the command measured (`outcome.json`; older records have
+`built_modules` for `work.modules_built`). Read these outcome fields only from terminal records
+and join them to the corresponding start by job, shard and attempt.
 
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
 file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a
