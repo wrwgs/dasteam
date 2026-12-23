@@ -69,6 +69,7 @@ SSH_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ServerAliveInterva
 SSH_DIRS_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5")
 SSH_DIRS_TIMEOUT_S = 10.0
 SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
+SSH_READ_MAX_BYTES = 16 << 20  # a 10 MiB image in base64, or a 1 MiB file with every byte escaped
 DIR_LIST_MAX = 200  # directory names one listing returns
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
@@ -426,6 +427,37 @@ class Managed:
             lines = err.read(4096).decode("utf-8", "replace").splitlines()
         reason = next((ln.strip() for ln in lines if ln.strip()), "")
         return (None if over or killed else rc), out[:cap], reason
+
+    def remote_read(self, topic: str, host: str, kind: str, cwd: str, path: str) -> dict[str, Any]:
+        """A file (`kind` file, raw) or directory (list) of the execution host `host`: one bounded
+        `ssh HOST dasteam managed read`."""
+        host = self.remote_host(topic, host)
+        if "\0" in path:
+            raise UsageError("invalid path")
+        command = shlex.join(["dasteam", "managed", "read", kind, f"--cwd={cwd}", "--", path])
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        try:
+            rc, out, reason = self.run_bounded(["ssh", *options, host, command], SSH_DIRS_TIMEOUT_S,
+                                               SSH_READ_MAX_BYTES)
+        except OSError as e:
+            raise UsageError(f"{host} does not answer: cannot run ssh: {e}") from None
+        if rc is None:
+            raise UsageError(f"{host} does not answer: no complete reply within {SSH_DIRS_TIMEOUT_S:g} s")
+        if rc in (2, 64):
+            raise UsageError(f"{host} runs older dasteam code: it has no `managed read` (update it there)")
+        if rc != 0:
+            raise UsageError(f"{host} does not answer: {reason or f'exit {rc}'}")
+        try:
+            res = json.loads(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            res = None
+        if isinstance(res, dict) and isinstance(res.get("error"), str):
+            raise (NotFound if res.get("not_found") else UsageError)(f"{res['error']} (on {host})")
+        shape = {"list": {"path": str, "entries": list, "truncated": bool}, "raw": {"data": str},
+                 "file": {"path": str, "size": int, "truncated": bool, "text": str, "edit_error": str}}[kind]
+        if not isinstance(res, dict) or not all(isinstance(res.get(k), v) for k, v in shape.items()):
+            raise UsageError(f"{host} answered `managed read` with something else")
+        return {k: res[k] for k in shape}
 
     def remote_dirs(self, topic: str, host: str, path: str) -> dict[str, Any]:
         """The subdirectories of `path` (empty: the home directory) on the execution host `host`: one
