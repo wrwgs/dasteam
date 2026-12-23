@@ -266,7 +266,8 @@ class TestOutputsInTheSecondRepository(_Case):
             j2, _ = self.submit(self.paired, self.shards("j2", go))
             self.assertEqual(self.job(j1)["manifest"]["source"]["repositories"]["paired"]["tree"],
                              self.job(j2)["manifest"]["source"]["repositories"]["paired"]["tree"])
-            c.run([j1, j2], until=lambda: running(j1, j2))
+            # T is j2's first shard: its runner leases the checkouts after the dispatcher has it running.
+            c.run([j1, j2], until=lambda: running(j1, j2) and any(j2 in r["jobs"] for r in self.paired_rows(w, j1)))
             rows = self.paired_rows(w, j1)
             self.assertEqual([sorted(r["jobs"]) for r in rows], [sorted([j1, j2])], rows)
             workspaces = [r for r in CheckoutPool(w.checkouts_dir, str(self.git_root), 4).rows() if r["id"] != rows[0]["id"]]
