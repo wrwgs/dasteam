@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import weakref
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -10,6 +11,7 @@ from typing import Any, Iterator
 from ..config import DasteamConfig, assert_sqlite_safe_fs
 from ..platform import singleton
 from ..util import StoreBusy, UsageError, now_ts, validate_topic
+from . import slowlog
 from .artifacts import ArtifactStore
 
 from .common import _row_dict, _is_busy
@@ -622,16 +624,26 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
 
     @contextmanager
     def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        """One transaction on its own connection. One that takes `slowlog.SLOW_S` is logged with
+        its parts: `lock_s`, the wait for the write lock; `body_s`, the caller's statements;
+        `end_s`, the commit (with a checkpoint, when one is due) and the close."""
+        start, cpu = time.perf_counter(), time.thread_time()
+        began = ended = None
         try:
             conn = self._connect(readonly=not write)
         except sqlite3.OperationalError as e:
             if _is_busy(e):
                 raise StoreBusy(str(e)) from e
             raise
+        opened = time.perf_counter()
         try:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
-            yield conn
+            began = time.perf_counter()
+            try:
+                yield conn
+            finally:
+                ended = time.perf_counter()
             if write and conn.in_transaction:
                 conn.execute("COMMIT")
         except BaseException as e:
@@ -642,6 +654,14 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
             raise
         finally:
             conn.close()
+            now = time.perf_counter()
+            if now - start >= slowlog.SLOW_S:
+                got = began if began is not None else now  # never got the lock: all of it was the wait
+                done = ended if ended is not None else got
+                name, caller = slowlog.names()
+                slowlog.write(self.config.home, "store", name, caller, now - start, write=write,
+                              open_s=opened - start, lock_s=got - opened, body_s=done - got, end_s=now - done,
+                              cpu_s=time.thread_time() - cpu, busy=began is None)
 
     def _init_db(self) -> sqlite3.Connection:
         """Create the schema and return the store's anchor connection.

@@ -17,6 +17,7 @@ import socketserver
 import shutil
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig
+from ..store import slowlog
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
 from . import gitserve
@@ -393,8 +395,25 @@ def _make_handler(
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
+            start, cpu = time.perf_counter(), time.thread_time()
+            at: dict[str, Any] = {}
+            try:
+                self._rpc(at)
+            finally:
+                now = time.perf_counter()
+                if now - start >= slowlog.SLOW_S:
+                    read = at.get("read", now)
+                    called = at.get("called", now)
+                    client = self.client_address[0] if isinstance(self.client_address, tuple) else "unix"
+                    slowlog.write(store.config.home, "request", at.get("method", "?"), client, now - start,
+                                  read_s=read - start, call_s=called - read, send_s=now - called,
+                                  cpu_s=time.thread_time() - cpu)
+
+        def _rpc(self, at: dict[str, Any]) -> None:
+            """Answer one `/rpc` request; `at` takes its method and when its parts ended."""
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
+            at["read"] = time.perf_counter()
             try:
                 req = json.loads(raw.decode("utf-8"))
                 method = str(req.get("method", ""))
@@ -404,8 +423,12 @@ def _make_handler(
                     self._send_json(400, {"error": f"method not allowed: {method} (this daemon has no such method)",
                                           "error_type": "usage"})
                     return
+                at["method"] = method
                 fn = getattr(store, method)
-                result = fn(**params)
+                try:
+                    result = fn(**params)
+                finally:
+                    at["called"] = time.perf_counter()
                 if method in NOTIFY_METHODS:
                     ev: dict[str, Any] = {"method": method, "t": now_ts()}
                     if method == "set_queue_meta" and "key" in params:
