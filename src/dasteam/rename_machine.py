@@ -256,9 +256,11 @@ def _complete_staged(config: DasteamConfig, names: MachineNames) -> dict[str, An
     what = (f"the rename {rec['from']} -> {rec['to']} at {fmt_ts(float(rec['at']))}" if rec is not None
             else "no rename (no readable record)")
     store_newest = f"{newest.old} -> {newest.new} at {fmt_ts(newest.at)}" if newest else "none"
+    record = f"; record {rpath}" if rpath.exists() else ""
+    remove = " and ".join([*(["the staged files"] if found else []), *([f"the record {rpath}"] if rpath.exists() else [])])
     raise UsageError(f"rename-machine: files staged by a run that stopped, which the store did not commit "
-                     f"(staged for {what}; the store's newest rename: {store_newest}): {staged}; record {rpath}. "
-                     f"Nothing of them is in place: remove them and run the rename again")
+                     f"(staged for {what}; the store's newest rename: {store_newest}): {staged}{record}. "
+                     f"Nothing of them is in place: remove {remove} and run the rename again")
 
 
 def rename_machine(config: DasteamConfig, old: str, new: str, *, at: float | None = None) -> dict[str, Any]:

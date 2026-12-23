@@ -470,6 +470,28 @@ class TestCommand(unittest.TestCase):
         rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
         self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})
 
+    def test_staged_refusal_says_to_remove_the_files_and_the_record_it_names_only_when_there(self) -> None:
+        self.write_config(exclude="moderato", name="alo-dev2")
+        record = self.home / "rename-machine" / "staged.json"
+        stray = self.home / f".{status_path(self.home, 'default').name}.rename"
+        stray.write_text("{}")
+        with self.assertRaises(UsageError) as no_record:  # no record: it is not named, nor asked removed
+            rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertIn("remove the staged files and run", str(no_record.exception))
+        self.assertNotIn("staged.json", str(no_record.exception))
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text("{}")  # a record that is not readable
+        with self.assertRaises(UsageError) as with_record:
+            rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertIn(f"remove the staged files and the record {record} and run", str(with_record.exception))
+        stray.unlink()  # the files removed, the record left: the record is named alone
+        with self.assertRaises(UsageError) as only_record:
+            rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertIn(f"remove the record {record} and run", str(only_record.exception))
+        record.unlink()
+        rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})
+
     def test_refused_when_new_is_a_key_of_the_trainers_status(self) -> None:
         self.write_config(exclude="moderato", name="alo-dev2")
         with self.assertRaisesRegex(UsageError, "already names 'adagio'"):

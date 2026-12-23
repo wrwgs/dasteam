@@ -233,7 +233,9 @@ A rename stopped after the store's commit (killed before the staged weights and 
 `.<name>.rename` beside them, are in place) leaves the store renamed and those files under the
 old name. The next `dasteam rename-machine` completes it first when the store's newest rename is
 the one they were staged for (`<home>/rename-machine/staged.json`), and otherwise refuses,
-naming the staged files (the store did not commit them: nothing of them is in place).
+naming the staged files and the record (the store did not commit them: nothing of them is in place);
+remove the named files and the record `staged.json` (it is named only when it exists), then run the
+rename again.
 
 The machine names are read from the store server by the RPC `machine_names` (and
 `record_coordinator`), which a store daemon from before them refuses: deploy the store server
