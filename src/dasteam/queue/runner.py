@@ -386,19 +386,27 @@ def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, A
     src = tree.get("source") or {}
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     try:
-        with pool.job_lock(str(tree["job"])) as cid:
-            done = set(pool.lease_record(cid).get("applied") or [])
-            todo = [ov for ov in wb.get("overlays") or [] if str(ov.get("commit")) not in done]
+        job, paths = str(tree["job"]), [str(p) for p in wb.get("paths") or []]
+        todo = _not_applied(pool, job, wb.get("overlays") or [])
+        # With nothing to change it waits for no shard that reads the checkout.
+        with pool.job_lock(job, shared=not todo and not paths) as cid:
+            todo = _not_applied(pool, job, todo)  # another shard may have applied them meanwhile
             for ov in todo:
                 pool.fetch(str(src.get("project")), str(ov["commit"]))
             results.apply_overlays(path, todo)
             pool.note(cid, applied=[str(ov["commit"]) for ov in todo],
                       run=(_run_name(spec), now_ts(), None),
                       declared=(str(spec.get("job_id")), [str(p) for p in wb.get("job_paths") or []]))
-            results.reset_paths(path, [str(p) for p in wb.get("paths") or []])
+            results.reset_paths(path, paths)
     except (checkouts.CheckoutError, gittree.GitError, OSError) as e:
         return str(e)
     return None
+
+
+def _not_applied(pool: checkouts.CheckoutPool, job: str, overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Those of `overlays` not yet applied to job `job`'s checkout."""
+    done = pool.applied(job) if overlays else set()
+    return [ov for ov in overlays if str(ov.get("commit")) not in done]
 
 
 def _run_name(spec: dict[str, Any]) -> str:
@@ -431,7 +439,7 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     try:
         if not top:
             raise results.ResultError("the tree it ran in is unknown")
-        with pool.job_lock(str(tree["job"])) as cid:
+        with pool.job_lock(str(tree["job"]), shared=True) as cid:  # it reads the checkout only
             if paths:
                 receipt["result"] = results.make_result(
                     top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
@@ -444,17 +452,16 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
                                 "declared writes, not returned: " + ", ".join(receipt["result"]["ignored"][:20]))
             end = now_ts()
             rec = pool.lease_record(cid)
-            seen = set(rec.get("undeclared") or [])
             # What any job holding the checkout declared is no undeclared write (`checkouts`: the
             # jobs of one source identity share it).
             declared = {str(p) for paths in (rec.get("declared") or {}).values() for p in paths}
             declared |= {str(p) for p in wb.get("job_paths") or []}
-            found = [p for p in results.undeclared(top, sorted(declared)) if p not in seen]
+            found = results.undeclared(top, sorted(declared))
             me = _run_name(spec)
             start = float(((rec.get("runs") or {}).get(me) or [end])[0])
             beside = sorted(_shard_of(s, spec) for s, (st, en) in (rec.get("runs") or {}).items()
                             if s != me and float(st) < end and (en is None or float(en) > start))
-            pool.note(cid, run=(me, start, end), undeclared=found)
+            found = pool.note(cid, run=(me, start, end), undeclared=found)
             if spec.get("build_key") and receipt.get("exit_code") == 0:
                 # Its outputs are in the checkouts of the repositories they lie in now.
                 pool.note_key(str(tree["job"]), [str(n) for n in spec.get("build_key_checkouts") or [""]],
@@ -676,10 +683,13 @@ def run_attempt(token_path: str | Path) -> int:
                     child.wait()
                 exit_code = TIMEOUT_EXIT
                 break
-            time.sleep(0.25)
+            try:
+                child.wait(timeout=0.25)  # its exit ends the wait at once
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         wall_s = max(0.01, time.monotonic() - start_mono)
-        # When the command's exit was seen (by the poll above, every 0.25 s, or after a kill): the
+        # When the command's exit was seen (by the wait above, or after a kill): the
         # final reap starts here too (only `getrusage` and the unit's CPU counters lie between), so it
         # has no time of its own.
         exit_at = now_ts()
