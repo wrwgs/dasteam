@@ -476,8 +476,54 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
             pass
 
 
+def _work_name(name: object) -> bool:
+    return (isinstance(name, str) and name.isprintable() and name == name.strip()
+            and 0 < len(name.encode("utf-8")) <= 64)
+
+
+def _read_build_outcome(data: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """`work_done`, `build_mode` and the old `built_modules`: valid together or not at all."""
+    outcome: dict[str, Any] = {}
+    work_done = data.get("work_done")
+    if "work_done" in data:
+        if type(work_done) is not bool:
+            return {}, "work_done must be a boolean"
+        outcome["work_done"] = work_done
+    if "build_mode" in data:
+        mode = data["build_mode"]
+        if mode not in ("full", "incremental", "unknown") or (mode != "unknown" and not work_done):
+            return {}, "build_mode must be full, incremental or unknown, and known mode requires work_done"
+        outcome["build_mode"] = mode
+    if "built_modules" in data:
+        count = data["built_modules"]
+        if type(count) is not int or count < 0 or (count and not work_done):
+            return {}, "built_modules must be a nonnegative integer, zero for no work"
+        outcome["built_modules"] = count
+    return outcome, None
+
+
+def _read_quantities(data: dict[str, Any], built_modules: int | None) -> tuple[dict[str, Any], str | None]:
+    """The measured `quantities`, the old `built_modules` read as `modules_built`. The shape alone
+    is checked; no name is read."""
+    quantities = data.get("quantities", {})
+    if not isinstance(quantities, dict):
+        return {}, "quantities must be an object"
+    work = dict(quantities)
+    if built_modules is not None:
+        if "modules_built" in work:
+            return {}, "quantities: modules_built given twice (as quantities.modules_built and built_modules)"
+        work["modules_built"] = built_modules
+    if len(work) > 32 or not all(map(_work_name, work)):
+        return {}, "quantities must have at most 32 printable names of 1 to 64 bytes"
+    if not all(type(v) in (int, float) and 0 <= v <= sys.float_info.max for v in work.values()):
+        return {}, "quantities values must be finite nonnegative numbers"
+    return work, None
+
+
 def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:
-    """Read the versioned recipe outcome; absent or invalid is unknown (treated as work)."""
+    """Read the versioned recipe outcome; absent or invalid is unknown (treated as work). The
+    build fields and the measured quantities (`work`) are dropped apart when invalid; their
+    errors share one line."""
     try:
         if path.stat().st_size > 65536:
             return {}, "outcome.json exceeds 64 KiB"
@@ -488,21 +534,12 @@ def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:
         return {}, f"invalid outcome.json: {exc}"
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
         return {}, "invalid outcome.json: unknown or missing version"
-    if type(data.get("work_done")) is not bool:
-        return {}, "invalid outcome.json: work_done must be a boolean"
-    work_done = data["work_done"]
-    outcome = {"work_done": work_done}
-    if "build_mode" in data:
-        mode = data["build_mode"]
-        if mode not in ("full", "incremental", "unknown") or (mode != "unknown" and not work_done):
-            return {}, "invalid outcome.json: build_mode must be full, incremental or unknown, and known mode requires work_done"
-        outcome["build_mode"] = mode
-    if "built_modules" in data:
-        count = data["built_modules"]
-        if type(count) is not int or count < 0 or (count and not work_done):
-            return {}, "invalid outcome.json: built_modules must be a nonnegative integer, zero for no work"
-        outcome["built_modules"] = count
-    return outcome, None
+    outcome, build_error = _read_build_outcome(data)
+    work, work_error = _read_quantities(data, outcome.pop("built_modules", None))
+    if work:
+        outcome["work"] = work
+    errors = [e for e in (build_error, work_error) if e]
+    return outcome, ("invalid outcome.json: " + "; ".join(errors)) if errors else None
 
 
 def run_attempt(token_path: str | Path) -> int:
@@ -676,7 +713,8 @@ def run_attempt(token_path: str | Path) -> int:
         if outcome_path is not None:
             outcome, outcome_error = _read_work_outcome(outcome_path)
         if exit_code != 0 or timed_out or unit_oom or oom_killed:
-            outcome.clear()
+            # The work done before the end stays; the no-op and the build mode are a success's.
+            outcome = {k: v for k, v in outcome.items() if k == "work"}
         if outcome_error:
             try:
                 with log_path.open("a", encoding="utf-8") as log:

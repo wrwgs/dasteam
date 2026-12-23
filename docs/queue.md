@@ -48,14 +48,23 @@ outcome before each attempt. Missing, malformed, or unknown-version files and un
 memory-killed runs count as work; invalid files are noted in the shard log. This report never
 changes the exit code or dependencies.
 
-A tagged build can add `build_mode` and `built_modules` to the same version-1 report.
+A tagged build can add `build_mode` to the same version-1 report.
 Report `full` only with evidence the build started without reusable target artifacts. Report
 `incremental` only when the build reused prior artifacts and did work. Both require
 `work_done: true`. Use `unknown` or omit the mode when the evidence is unavailable.
-Compilation time and cache hits alone do not establish the mode. Record `built_modules`
-only when the producer has a count. It must be a nonnegative integer, and it must be
-zero if `work_done` is false. A successful link or cache restore can do work and compile
-zero modules. An inconsistent report is treated as unknown.
+Compilation time and cache hits alone do not establish the mode. An inconsistent report is
+treated as unknown.
+
+Any shard can add `quantities`, the work it measured: an object of at most 32 printable names
+of 1 to 64 bytes (the project's, such as `modules_built` or `cases_run`) with finite nonnegative
+numbers. The receipt and the attempt's `end` event (and its series line) carry it as `work`, for
+every attempt that left it, failed and timed-out ones too; the core checks its shape and reads no
+name. A count only the producer has belongs there: a successful link or cache restore can do work
+and build zero modules. For a timeout to show the work done before it, write the file as the work
+goes (to a temporary file, then rename). No file, no `quantities` or an invalid object give no
+`work` key, never zero; an invalid object is dropped, noted in the shard log, and the rest of the
+report stays. `work_done` is optional (absent means unknown). The older `built_modules` is still
+read, as `quantities.modules_built`, with its rule that it be zero when `work_done` is false.
 
 A successful reported no-op enters no memory history or spread; it still counts toward CPU and
 duration history. `memory_predictor = "history"` takes memory estimates from that history alone,
