@@ -14,6 +14,7 @@ nothing else. Every request carries the team's bridge token (`Authorization: Bea
 
 from __future__ import annotations
 
+import base64
 import errno
 import fcntl
 import hashlib
@@ -491,13 +492,18 @@ class Bridge:
         return self._member_path(Path(self._local_member(name)["cwd"]), path)
 
     def _local_member(self, name: str) -> dict[str, Any]:
-        """Member `name`, whose files this host serves. A member with an execution host has its working
-        directory, and so its files, on that host: the bridge reads none of them, and says so."""
+        """Member `name`, whose files this host may write. A member with an execution host has its
+        files on that host: the bridge reads them there (`_remote_read`) and writes none."""
         member = self.mg.member(name)
         if member.get("host"):
-            raise UsageError(f"{name} runs on {member['host']}: its working directory {member['cwd']} is on that "
-                             f"host, and the dashboard does not read files there")
+            raise UsageError(f"{name} runs on {member['host']}: the dashboard shows its files but does not "
+                             f"edit them there")
         return member
+
+    def _remote_read(self, member: dict[str, Any], kind: str, path: str) -> dict[str, Any]:
+        """`path` as the member's execution host sees it: the same absolute path on this host may be
+        another machine's file, or none."""
+        return self.mg.remote_read(member["topic"], member["host"], kind, member["cwd"], path)
 
     @staticmethod
     def _member_path(cwd: Path, path: str) -> Path:
@@ -507,7 +513,14 @@ class Bridge:
 
     def listing(self, name: str, path: str) -> dict[str, Any]:
         """A directory's entries, directories first, each with its size if a file."""
-        d = self.resolve(name, path)
+        member = self.mg.member(name)
+        if member.get("host"):
+            return self._remote_read(member, "list", path)
+        return self.list_entries(self._member_path(Path(member["cwd"]), path))
+
+    @staticmethod
+    def list_entries(d: Path) -> dict[str, Any]:
+        """What `listing` answers for directory `d` of this host."""
         try:
             found = list(os.scandir(d))
         except NotADirectoryError as e:
@@ -543,7 +556,14 @@ class Bridge:
         """A text preview and its ETag; payload is None when `if_none_match` matches."""
         if not path:
             raise UsageError("a file path is required")
-        cwd = Path(self._local_member(name)["cwd"])
+        member = self.mg.member(name)
+        if member.get("host"):
+            result = self._remote_read(member, "file", path)
+            text = result["text"].encode("utf-8", "replace")
+            etag = _file_etag(Path(result["path"]), result["size"], result["truncated"],
+                              hashlib.sha256(text).hexdigest(), result["edit_error"])
+            return etag, None if _etag_matches(if_none_match, etag) else result
+        cwd = Path(member["cwd"])
         p = self._member_path(cwd, path)
         size, data = self._read_preview(p, FILE_MAX)
         if b"\0" in data[:8192]:
@@ -699,11 +719,17 @@ class Bridge:
         ctype = RAW_TYPES.get(Path(path).suffix.lower())
         if ctype is None:
             raise UsageError(f"{path} is not an image ({', '.join(sorted(RAW_TYPES))})")
-        p = self.resolve(name, path)
-        size, data = self._read_preview(p, RAW_MAX)
+        member = self.mg.member(name)
+        if member.get("host"):
+            return ctype, base64.b64decode(self._remote_read(member, "raw", path)["data"])
+        return ctype, self.read_raw(self._member_path(Path(member["cwd"]), path))
+
+    @classmethod
+    def read_raw(cls, p: Path) -> bytes:
+        size, data = cls._read_preview(p, RAW_MAX)
         if size > RAW_MAX or len(data) > RAW_MAX:
             raise UsageError(f"{p} is larger than {RAW_MAX >> 20} MiB")
-        return ctype, data
+        return data
 
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
@@ -770,6 +796,21 @@ class Bridge:
                 proc.wait()
             reader.join(5)
             os.close(master)
+
+
+def read_for_bridge(kind: str, cwd: str, path: str) -> dict[str, Any]:
+    """`dasteam managed read`: what another host's bridge shows of a file here (`Bridge._remote_read`)."""
+    p = Bridge._member_path(Path(cwd), path)
+    if kind == "list":
+        return Bridge.list_entries(p)
+    if kind == "raw":
+        return {"data": base64.b64encode(Bridge.read_raw(p)).decode("ascii")}
+    size, data = Bridge._read_preview(p, FILE_MAX)
+    if b"\0" in data[:8192]:
+        raise UsageError(f"{p} is not a text file")
+    return {"path": str(p), "size": size, "truncated": len(data) > FILE_MAX,
+            "text": data[:FILE_MAX].decode("utf-8", "replace"),
+            "edit_error": "files of a member on another host are shown read-only"}
 
 
 def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:

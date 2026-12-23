@@ -544,17 +544,40 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
         self.assertEqual({c.args[0]: c.args[1] for c in tmux.respawn.call_args_list},
                          {"Remote": home, "Local": self.tmp.name})
 
-    def test_files_of_a_member_on_a_host_are_not_served_from_here(self) -> None:
+    def test_files_of_a_member_on_a_host_are_read_there(self) -> None:
         bridge = Bridge.__new__(Bridge)
         bridge.mg = self.mg
-        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd=self.ABSENT,
+        there = Path(self.tmp.name) / "there"  # stands for the host's disk
+        there.mkdir()
+        (there / "plan it's.md").write_text("# plan\n")
+        (there / "p.png").write_bytes(b"\x89PNG")
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd=str(there),
                                       host="box", start_token="t")
-        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd=self.tmp.name)
-        for call in (lambda: bridge.file("Remote", "a.txt"), lambda: bridge.listing("Remote", ""),
-                     lambda: bridge.resolve("Remote", "")):
-            with self.assertRaisesRegex(UsageError, f"Remote runs on box: its working directory {self.ABSENT} is on that host"):
-                call()
-        self.assertEqual(bridge.resolve("Local", "x"), Path(self.tmp.name) / "x")
+        ran = []
+
+        def ssh(argv: list, timeout_s: float, cap: int) -> tuple:
+            ran.append(argv)
+            words = shlex.split(argv[-1])
+            self.assertEqual(words[:3], ["dasteam", "managed", "read"])
+            res = io.StringIO()
+            with redirect_stdout(res):
+                rc = run_cli(["--home", str(self.config.home), *words[1:]])
+            return rc, res.getvalue().encode(), ""
+
+        with mock.patch.object(Managed, "run_bounded", side_effect=ssh):
+            shown = bridge.file("Remote", "plan it's.md")
+            self.assertEqual((shown["text"], shown["path"]), ("# plan\n", str(there / "plan it's.md")))
+            self.assertIn("read-only", shown["edit_error"])
+            self.assertEqual([e["name"] for e in bridge.listing("Remote", "")["entries"]], ["p.png", "plan it's.md"])
+            self.assertEqual(bridge.raw("Remote", "p.png"), ("image/png", b"\x89PNG"))
+            with self.assertRaisesRegex(NotFound, "on box"):
+                bridge.file("Remote", "absent.md")
+        self.assertEqual(ran[0][-2], "box")
+        self.assertIn("BatchMode=yes", ran[0])
+        bridge._file_save_lock = threading.Lock()
+        with self.assertRaisesRegex(UsageError, "does not edit them there"):
+            bridge.save_file("Remote", {"path": "plan it's.md", "text": "x", "version": "0" * 64, "as": "owner"})
+        self.assertEqual((there / "plan it's.md").read_text(), "# plan\n")
 
 
 class TestListingOnTheExecutionHost(SSHMemberCase):
