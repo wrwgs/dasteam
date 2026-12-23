@@ -20,7 +20,7 @@ import time
 import unittest
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -131,7 +131,12 @@ class Home:
         raise AssertionError(f"{path.name} did not appear; panes: {self.tmux.panes()}")
 
     def close(self) -> None:
+        # Ending the server only hangs its panes up: a CLI that ignores that would outlive the test.
+        running = [p.pid for p in self.tmux.panes().values() if not p.dead and p.pid]
         self.tmux.kill_server()
+        for pid in running:  # a pane's process leads its own process group
+            with suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
         self.store.close()
         self.tmp.cleanup()
 
@@ -280,6 +285,21 @@ class TestPromptAndLaunch(unittest.TestCase):
             claude.launch_argv("hi", None, proxy="dev")
         with self.assertRaisesRegex(ValueError, "no managed-team adapter"):
             adapter("script")
+
+
+class TestUnreapedPane(unittest.TestCase):
+    def test_a_dead_pane_without_status_or_signal_makes_the_server_reap(self) -> None:
+        # session, dead, status, pane pid, activity, attached, signal, server pid
+        rows = [("lost", "1", "", "11", "1", "0", "", "901"), ("exited", "1", "0", "12", "1", "0", "", "902"),
+                ("killed", "1", "", "13", "1", "0", "15", "903"), ("live", "0", "", "14", "1", "0", "", "904")]
+        listed = subprocess.CompletedProcess([], 0, "".join("\t".join(r) + "\n" for r in rows), "")
+        tmux = Tmux(env={})
+        with mock.patch.object(Tmux, "socket_path", return_value=Path(__file__)), \
+                mock.patch.object(Tmux, "run", return_value=listed), mock.patch.object(os, "kill") as kill:
+            panes = tmux.panes()
+        kill.assert_called_once_with(901, signal.SIGCHLD)
+        self.assertEqual({n: (p.dead, p.status) for n, p in panes.items()},
+                         {"lost": (True, None), "exited": (True, 0), "killed": (True, None), "live": (False, None)})
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
@@ -582,6 +602,18 @@ class TestLifecycle(unittest.TestCase):
         self.assertFalse(pid_alive(pid))
         self.assertIn("Rejoin alpha as Hermes", self.next_argv()[0])
 
+    def test_closing_the_home_ends_a_cli_that_ignores_its_hangup(self) -> None:
+        (self.h.bin / "claude").write_text(FAKE_CLI.replace("trap 'echo bye; exit 0' HUP", "trap '' HUP"))
+        self.add()
+        self.next_argv()
+        pid = int(self.h.wait_file(self.h.out / "claude-Hermes.pid"))
+        self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.h.close()
+        deadline = time.monotonic() + 10
+        while pid_alive(pid) and time.monotonic() < deadline:  # its new parent reaps it
+            time.sleep(0.05)
+        self.assertFalse(pid_alive(pid))
+
     def test_stop_ends_the_cli_a_launcher_runs_as_its_child(self) -> None:
         # As dev-config's `agent-dispatch` runs agy: a child, then its own step after the CLI exits.
         launcher = self.h.bin / "agy"
@@ -741,12 +773,13 @@ class TestLifecycle(unittest.TestCase):
                           side_effect=lambda pid: list(self.SERVER_ARGV) if pid in pids else real(pid))
 
     def record_kills(self) -> list[tuple[int, int]]:
-        """Every signal sent (not an existence check) from here on, as (pid, signal); sent for real."""
+        """Every signal sent (not an existence check, nor `panes()` asking its tmux server to reap)
+        from here on, as (pid, signal); sent for real."""
         kills: list[tuple[int, int]] = []
         real = os.kill
 
         def kill(pid: int, sig: int) -> None:
-            if sig != 0:
+            if sig not in (0, signal.SIGCHLD):
                 kills.append((pid, sig))
             real(pid, sig)
 
