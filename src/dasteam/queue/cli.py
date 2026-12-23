@@ -836,7 +836,8 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
             rc_s = f" rc={sh['exit_code']}" if sh.get("exit_code") is not None else ""
             mem_s = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
             wall_s = f" {sh['wall_s']:.0f}s" if sh.get("wall_s") else ""
-            lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]")
+            why = f": {blocked.describe(sh['blocked_why'])[1]}" if st == "failed" and sh.get("blocked_why") else ""
+            lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]{why}")
             if st == "failed" and store is not None:
                 for err in extract_error_lines(attempt_files.log_text(store, job["id"], sh), max_lines=tail_lines):
                     lines.append(f"    | {err}")

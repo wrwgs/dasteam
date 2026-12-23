@@ -141,6 +141,8 @@ BUSY_STALE_S = 60.0
 # worker or a store under load reports late, and a run given up too soon is done twice.
 LOST_STALE_S = 5.0
 LOST_UNSEEN_S = 60.0
+# After this many losses by online workers a shard fails, with its own reason (`lost:<n>`, `blocked`).
+LOST_UNSEEN_MAX = 5
 
 
 # Each worker's host CPU in the tick event (its `workers` entry): the tick event's names, from the
@@ -2283,12 +2285,15 @@ class Dispatcher:
     def _shard_lost(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
         """Its unit is gone without a receipt (`LOST_UNSEEN_S`), or its worker is stale
         (`LOST_STALE_S`): after that grace it is lost (run again or failed); within it, it runs on.
-        A run an online worker lost sight of did not fail: it uses up no attempt."""
+        A run an online worker lost sight of did not fail: it uses up no attempt, but the shard
+        fails at its `LOST_UNSEEN_MAX`th such loss, without an exit code."""
         lost_t = self._lost_since.setdefault(sr.key, st.now)
         if st.now - lost_t >= (LOST_UNSEEN_S if sr.w_online else LOST_STALE_S):
             unseen = self._unseen_losses.get(sr.key, 0) + (1 if sr.w_online else 0)
             self._unseen_losses[sr.key] = unseen
-            retry = bool(sr.spec.get("idempotent") and (sr.w_online or sr.att_n - unseen < self.qcfg.max_attempts))
+            again = bool(sr.spec.get("idempotent"))
+            why = f"lost:{unseen}" if again and sr.w_online and unseen >= LOST_UNSEEN_MAX else None
+            retry = again and why is None and (sr.w_online or sr.att_n - unseen < self.qcfg.max_attempts)
             self.events.event(
                 "lost", st.now, worker=sr.wname, reason="worker_stale" if not sr.w_online else "unit_gone",
                 job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
@@ -2311,10 +2316,11 @@ class Dispatcher:
                 if sr.w_online and sr.tok:
                     self._pending_remote_kills[sr.key] = (sr.wname, sr.tok)
             else:
-                sr.sh["state"] = "failed"
-                sr.sh["exit_code"] = 137
-                sr.sh["ended_at"] = st.now
-                jr.shard_updates.append({"shard_id": sr.sid, "state": "failed", "exit_code": 137, "ended_at": st.now})
+                ended = {"state": "failed", "exit_code": 137, "ended_at": st.now}
+                if why is not None:
+                    ended.update(exit_code=None, blocked_why=why)
+                sr.sh.update(ended)
+                jr.shard_updates.append({"shard_id": sr.sid, **ended})
                 self._preemptions.pop(sr.key, None)
                 self._unseen_losses.pop(sr.key, None)
             self._live_units.pop(sr.key, None)
