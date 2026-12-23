@@ -127,6 +127,25 @@ then runs each shard in a cgroup of its own at its memory cap
 ([scheduling.md](scheduling.md#containment)), and sets the queue's cgroup limits only with
 `--host-cgroups` or `[local] host_cgroups = true` in its home's own `config.toml`.
 
+A worker that runs as a systemd service (systemd 254 or newer) needs no setup and no sudo. Its unit
+delegates its cgroup and names a subgroup to start in:
+
+```
+[Service]
+User=worker
+ExecStart=/path/to/queue worker --host-cgroups
+Restart=always
+KillMode=process
+Delegate=yes
+DelegateSubgroup=main
+```
+
+The worker moves itself into `<unit>/dasteam/ctl`, enables the controllers in the unit's cgroup and
+runs the shards under `<unit>/dasteam/work`; it writes nothing outside the unit. Any subgroup name
+but `dasteam` will do. Without `DelegateSubgroup=` the worker says so and uses process groups:
+systemd could not start the unit again while a shard of the stopped worker still runs
+(`219/CGROUP`).
+
 ## Capabilities
 
 Each worker runs the coordinator's capability probes and publishes what it has; a shard that

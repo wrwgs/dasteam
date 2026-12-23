@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import os
+import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +24,135 @@ from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from test_git_source import worker_config
+
+
+class FakeCgroups:
+    """The kernel's rules for a cgroup tree, on plain directories: a new cgroup gets the
+    controllers its parent hands down, a pid written to `cgroup.procs` moves there, and a cgroup
+    other than the root with processes of its own cannot hand controllers down (EBUSY)."""
+
+    def __init__(self, mount: Path, own: str) -> None:
+        self.mount, self.own = mount, mount / own
+        self.written: list[Path] = []  # every cgroup whose files were written
+        self._mkdir, self._write = Path.mkdir, Path.write_text
+        self._populate(mount, "cpu memory pids")
+        path = mount
+        for name in Path(own).parts:
+            path /= name
+            self._mkdir(path)
+            self._populate(path, "cpu memory pids")
+        self.enter(os.getpid(), self.own)
+
+    def _populate(self, cg: Path, controllers: str) -> None:
+        files = {"cgroup.controllers": controllers, "cgroup.subtree_control": "", "cgroup.procs": ""}
+        if "memory" in controllers:
+            files |= {"cpu.weight": "100", "memory.max": "max"}
+        for name, text in files.items():
+            if name == "cgroup.controllers" or not (cg / name).exists():
+                self._write(cg / name, text)
+
+    def pids(self, cg: Path) -> list[int]:
+        return [int(p) for p in (cg / "cgroup.procs").read_text().split()]
+
+    def enter(self, pid: int, cg: Path) -> None:
+        for procs in self.mount.rglob("cgroup.procs"):
+            self._write(procs, "".join(f"{p}\n" for p in self.pids(procs.parent) if p != pid))
+        self._write(cg / "cgroup.procs", "".join(f"{p}\n" for p in [*self.pids(cg), pid]))
+        if pid == os.getpid():
+            self.own = cg
+
+    def _fake_mkdir(self, path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if parents and not path.parent.is_dir():
+            self._fake_mkdir(path.parent, parents=True, exist_ok=True)
+        new = not path.exists()
+        self._mkdir(path, exist_ok=exist_ok)
+        if new:
+            self._populate(path, (path.parent / "cgroup.subtree_control").read_text())
+
+    def _fake_write(self, path: Path, text: str, encoding: str | None = None) -> int:
+        self.written.append(path.parent)
+        if path.name == "cgroup.procs":
+            self.enter(int(text), path.parent)
+            return len(text)
+        if path.name == "cgroup.subtree_control":
+            if path.parent != self.mount and self.pids(path.parent):
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            text = text.replace("+", "")
+            for child in path.parent.iterdir():
+                if child.is_dir():
+                    self._populate(child, text)
+        return self._write(path, text)
+
+    def detect(self, *, delegated: str | None) -> CgroupV2Backend | None:
+        unit = self.mount / delegated if delegated is not None else None
+        c = "dasteam.platform.containment."
+        with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}), mock.patch(c + "sys.platform", "linux"), \
+                mock.patch(c + "_own_cgroup", lambda mount: self.own), \
+                mock.patch(c + "_is_delegated", lambda cg: cg == unit, create=True), \
+                mock.patch.object(Path, "mkdir", lambda p, *a, **k: self._fake_mkdir(p, *a, **k)), \
+                mock.patch.object(Path, "rmdir", lambda p: shutil.rmtree(p)), \
+                mock.patch.object(Path, "write_text", lambda p, *a, **k: self._fake_write(p, *a, **k)):
+            return CgroupV2Backend.detect(self.mount, queue="q", mem_limit_gib=4.0)
+
+
+class TestDelegatedUnit(unittest.TestCase):
+    """A worker in a systemd service with `Delegate=yes` and a `DelegateSubgroup=`."""
+
+    UNIT = "system.slice/worker.service"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mount = Path(tmp.name)
+        self.unit = self.mount / self.UNIT
+
+    def test_the_worker_sets_up_its_units_cgroup(self) -> None:
+        fake = FakeCgroups(self.mount, f"{self.UNIT}/main")
+        fake.enter(4242, self.unit)  # a shard an earlier worker started without cgroups
+        backend = fake.detect(delegated=self.UNIT)
+        self.assertIsNotNone(backend)
+        self.assertEqual(backend.root, self.unit / "dasteam" / "work" / "q")
+        self.assertEqual(backend.top, self.unit / "dasteam")
+        self.assertEqual((backend.root / "memory.max").read_text(), str(int(4 * GIB)))
+        self.assertEqual(sorted(fake.pids(self.unit / "dasteam" / "ctl")), sorted([4242, os.getpid()]))
+        self.assertEqual(fake.pids(self.unit), [])
+        for cg in fake.written:  # nothing above the unit, the root cgroup least of all
+            self.assertTrue(cg.is_relative_to(self.unit), cg)
+        # Already set up: found again from `ctl`, and by a restarted worker from the subgroup.
+        self.assertEqual(fake.detect(delegated=self.UNIT).root, backend.root)
+        fake.enter(os.getpid(), self.unit / "main")
+        self.assertEqual(fake.detect(delegated=self.UNIT).root, backend.root)
+        self.assertEqual(fake.own, self.unit / "dasteam" / "ctl")
+
+    def test_a_unit_without_a_subgroup_is_refused(self) -> None:
+        # systemd could not start it again while a shard runs (219/CGROUP).
+        fake = FakeCgroups(self.mount, self.UNIT)
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(fake.detect(delegated=self.UNIT))
+        self.assertIn("no DelegateSubgroup=", err.getvalue())
+        self.assertEqual((fake.written, fake.own), ([], self.unit))
+
+    def test_other_cgroups_are_left_alone(self) -> None:
+        for own, delegated in (
+            ("", ""),  # a container: its own cgroup is the root
+            ("init", ""),
+            (f"{self.UNIT}/main", None),  # not delegated
+            ("user.slice/user@1000.service/app.slice/shell.scope", "user.slice/user@1000.service"),
+        ):
+            with self.subTest(own=own), tempfile.TemporaryDirectory() as tmp:
+                fake = FakeCgroups(Path(tmp), own)
+                self.assertIsNone(fake.detect(delegated=delegated))
+                self.assertEqual(fake.written, [])
+
+    def test_the_hosts_own_setup_comes_first(self) -> None:
+        # `dasteam-cgroup-setup` made `<mount>/dasteam`: used as before, also from within a unit.
+        fake = FakeCgroups(self.mount, f"{self.UNIT}/main")
+        (self.mount / "cgroup.subtree_control").write_text("cpu memory pids")
+        fake._fake_mkdir(self.mount / "dasteam")
+        (self.mount / "dasteam" / "cgroup.subtree_control").write_text("cpu memory pids")
+        backend = fake.detect(delegated=self.UNIT)
+        self.assertEqual(backend.root, self.mount / "dasteam" / "work" / "q")
+        self.assertFalse((self.unit / "dasteam").exists())
 
 
 class TestContainment(unittest.TestCase):

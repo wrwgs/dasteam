@@ -125,6 +125,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 
 - The dispatcher moves itself into `dasteam/ctl` and runs each shard attempt in its own cgroup with `memory.max` at its cap, no swap, and `memory.oom.group`, so the kernel enforces the cap and kills the whole shard.
 - `[queues.<q>] mem_limit_gib` caps the queue's shards together (`memory.max`, with a soft `memory.high` below it), and `cpu_limit_cores` caps their CPU (`cpu.max`).
+- A worker run by systemd needs no `dasteam-cgroup-setup`: with `Delegate=yes` and `DelegateSubgroup=` it sets up the same layout in its unit's cgroup ([workers.md](workers.md#containment)). Where `/sys/fs/cgroup/dasteam` exists, that is used.
 - Agents (`init`) are weighted 4:1 above the queue (`dasteam`), so the queue fills the CPU agents leave idle and gives it back when they need it.
 - A process outside the queue can rewrite these limits; the dispatcher and each worker read them every tick and write back any that differ, with a `limits_restored` event.
 - Only the home whose own `config.toml` says `[local] host_cgroups = true` (or a worker started with `--host-cgroups`) touches the host's queue cgroups. Any other home (a test's temporary one) uses process groups, so it can never rewrite a live queue's limits.
