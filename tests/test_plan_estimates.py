@@ -612,6 +612,45 @@ class TestRollsOnce(unittest.TestCase):
             finally:
                 h.close()
 
+    def test_4_d_new_weights_roll_a_bounded_number_a_tick_the_oldest_first(self) -> None:
+        """New weights roll at most `REFRESH_ROLLS` of the waiting shards again in a tick (all of
+        them, once), a shard new to the plan at once; with new weights in every tick each shard
+        still gets its turn."""
+        n, most = 7, 3
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch("dasteam.queue.estimator.REFRESH_ROLLS", most, create=True):
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
+            path = weights_path(h.cfg.home, QUEUE)
+
+            def tick(peak_gib: float | None = None) -> dict[str, Any]:
+                if peak_gib is not None:
+                    marker_weights({BIG: {7: peak_gib}})(path)
+                h.tick()
+                return tick_events(h)[-1]["est"]
+
+            def peaks() -> list[int]:
+                """The peak each waiting shard of j-a was last rolled with."""
+                kept = {k[1]: v.raw[7] for k, v in h.disp.estimator._memo.items() if k[0] == "j-a" and k[3] == "w1"}
+                return [round(kept[f"A{i}"]) for i in range(n)]
+
+            try:
+                filled(h)
+                shards = [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                           "expected_s": 30} for i in range(n)]
+                h.submit("j-a", shards)
+                self.assertEqual(tick()["rolls"], n)
+                self.assertEqual(tick()["rolls"], 0)
+                self.assertEqual([tick(40.0)["rolls"], tick()["rolls"], tick()["rolls"], tick()["rolls"]], [3, 3, 1, 0])
+                self.assertEqual(peaks(), [40] * n)
+                h.submit("j-e", [{**shards[0], "id": "N", "cmd": cmd("n", BIG)}])
+                self.assertEqual(tick(50.0)["rolls"], most + 1)
+                for gib in (51.0, 52.0, 53.0):
+                    self.assertEqual(tick(gib)["rolls"], most)
+                self.assertGreaterEqual(min(peaks()), 51)
+                self.assertEqual({s["state"] for s in h.store.get_job("j-a")["shards"]}, {"ready"})
+            finally:
+                h.close()
+
 
 class TestNoPrediction(unittest.TestCase):
     def run_a(self, **kw: Any) -> Harness:

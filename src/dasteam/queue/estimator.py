@@ -13,9 +13,10 @@ event's estimate fields and the predictions logged with the outcome) and `on_end
 from __future__ import annotations
 
 import dataclasses
+import heapq
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..config import DasteamConfig, QueueConfig
 from ..machine_names import MachineNames
@@ -27,6 +28,26 @@ from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estim
 from .rundata import NeighbourTracker
 from .scheduler import CandidateShard, History, PlanEstimate, default_plan_estimate
 from .outcomes import OutcomeRecorder
+
+
+# The most kept rolls one tick makes again (`Estimator._plan_estimator`): about 40 ms of them.
+REFRESH_ROLLS = 100
+
+
+class _Kept(NamedTuple):
+    """A waiting shard's model estimate on a machine, as the memo keeps it: the roll `raw` with what
+    it was made from (the weights' `stamp` and the default's estimate `default`) and its place in
+    the order of all rolls (`made`); `est` is that roll read against the history of `version` with
+    `margins`. `stale`: the default's estimate has moved since the roll."""
+
+    stamp: Any
+    default: Any
+    made: int
+    raw: Any
+    version: Any
+    margins: Any
+    est: PlanEstimate
+    stale: bool
 
 
 def model_tokens(spec: dict[str, Any]) -> list[str]:
@@ -50,11 +71,11 @@ class Estimator:
                                       lambda line: print(line, file=sys.stderr, flush=True),
                                       Calibrator(source=outcome_log.path))
         self.outcomes = OutcomeRecorder(self.switch, outcome_log)
-        # The plan's estimates of waiting shards by (weights version, job, shard, attempt, machine or
-        # the default's source): kept from tick to tick while the shard waits in that attempt, each
-        # with the version of the history it was made from (`_plan_estimator`), one per key; the
-        # model's with its raw roll, the default's estimate rolled from and the margins applied.
+        # The plan's estimates of waiting shards by (job, shard, attempt, machine or the default's
+        # source): kept from tick to tick while the shard waits in that attempt, one per key; the
+        # default's with the version of the history it was made from, the model's as `_Kept`.
         self._memo: dict[tuple[Any, ...], Any] = {}
+        self._rolled = 0  # rolls made so far: `_Kept.made`
         self._roll_failed: str | None = None
         self._plan: Any = None  # this tick's estimator (`prepare`)
 
@@ -113,27 +134,38 @@ class Estimator:
                         stats: dict[str, Any]) -> Any:
         """The estimate of a shard not started yet on a worker for `plan()` this tick, from `pred`
         (source `src`), made once per shard and worker while the shard waits (`_memo`): kept
-        under the shard, its attempt, the machine and the weights' version, and made again when
-        the version of the history it is made from changes (`History.shard_inputs_version`), so
-        that a tick estimates only the shards new to it (or in a new attempt, or whose command or
-        family has new runs) and all after new weights. New runs roll the model again only when
-        they change its input, the default's estimate; else the kept roll is read against the
-        new history. The default is the same on every worker. The model rolls beside
+        under the shard, its attempt and the machine, and read against the history again when the
+        version of what it is made from changes (`History.shard_inputs_version`).
+
+        A shard new to the plan (or in a new attempt) is rolled at once. A kept roll is made again
+        when the weights are new or runs have moved its input, the default's estimate, but at most
+        `REFRESH_ROLLS` a tick, the oldest first: the trainer replaces the weights every few seconds
+        and a run ends as often, and each would else roll every waiting shard again in one tick.
+        Until its turn a shard plans on its last roll, of weights at most waiting rolls /
+        `REFRESH_ROLLS` ticks old. What bounds its memory does not wait: the floors, spreads and
+        private sizes of the history are read anew with every new run (`Predictor.from_roll`).
+
+        The default is the same on every worker. The model rolls beside
         the shards running on the worker in the tick of the roll; the calibrator's margins are
         applied after the memo (a change of them recalibrates the kept roll, without a new
         roll). A roll that raises gives that shard the default's estimate (`default (error)`),
         said once. `stats` counts the rolls, the memo's hits and the milliseconds the rolls took.
         Running shards are not estimated: their remaining time is the one their start estimate
         gives (`RunningShardView.remaining_s`). Work per (shard, worker) asked: one history
-        version and one dictionary lookup; a roll only on a miss."""
+        version and one dictionary lookup; a roll only for a new shard or a refresh. Per tick also
+        one pass over the kept estimates."""
         neighbours: dict[str, list[tuple[str, ...]]] = {}
         stamp = self.switch.weights_stamp
-        # Keep the estimates of the shards that still wait, in their attempt, under these weights.
+        by_model = isinstance(pred, ModelPredictor)
+        # Keep the estimates of the shards that still wait, in their attempt; no roll outlives a
+        # tick planned on the default.
         memo = self._memo = {k: v for k, v in self._memo.items()
-                             if k[0] == stamp and attempts.get((k[1], k[2])) == k[3]}
+                             if attempts.get((k[0], k[1])) == k[2] and (by_model or not isinstance(v, _Kept))}
+        old = [(v.made, k) for k, v in memo.items() if isinstance(v, _Kept) and (v.stale or v.stamp != stamp)]
+        refresh = {k for _, k in heapq.nsmallest(REFRESH_ROLLS, old, key=lambda x: x[0])}
 
         def default_of(cand: CandidateShard, why: str) -> PlanEstimate:
-            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), ("default", why))
+            key = (cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), ("default", why))
             version = history.shard_inputs_version(cand.spec)
             got = memo.get(key)
             if got is None or got[0] != version:
@@ -150,28 +182,35 @@ class Estimator:
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             machine = str(worker)
             spec = cand.spec
-            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine)
+            key = (cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine)
             try:
                 version = history.shard_inputs_version(spec)
                 got = memo.get(key)
-                if got is not None and got[0] == version and got[1] == margins:
+                again = got is None or key in refresh
+                if got is not None and not again and got.version == version and got.margins == margins:
                     stats["memo_hits"] += 1
-                    return got[4]
-                d = got[2] if got is not None and got[0] == version else default_estimate(history, spec)
-                if got is not None and got[2] == d:
-                    stats["memo_hits"] += 1
-                    raw = got[3]
+                    return got.est
+                if got is not None and got.version == version and not got.stale:
+                    d = got.default
                 else:
-                    if machine not in neighbours:
-                        neighbours[machine] = self.neighbours.running(machine, ("", ""))
-                    t0 = time.perf_counter()
-                    try:
-                        raw = pred.roll(spec, model_tokens(spec), machine, neighbours[machine], d)
-                    finally:
-                        stats["rolls"] += 1
-                        stats["ms"] += (time.perf_counter() - t0) * 1000.0
+                    d = default_estimate(history, spec)
+                if got is not None and not again:
+                    stats["memo_hits"] += 1
+                    memo[key] = got = got._replace(version=version, margins=margins, est=pred.from_roll(got.raw, spec),
+                                                   stale=got.default != d)
+                    return got.est
+                if machine not in neighbours:
+                    neighbours[machine] = self.neighbours.running(machine, ("", ""))
+                t0 = time.perf_counter()
+                try:
+                    raw = pred.roll(spec, model_tokens(spec), machine, neighbours[machine], d)
+                finally:
+                    stats["rolls"] += 1
+                    stats["ms"] += (time.perf_counter() - t0) * 1000.0
+                refresh.discard(key)
+                self._rolled += 1
                 est = pred.from_roll(raw, spec)
-                memo[key] = (version, margins, d, raw, est)
+                memo[key] = _Kept(stamp, d, self._rolled, raw, version, margins, est, False)
                 return est
             except Exception as e:  # never fail a tick over a prediction
                 if str(e) != self._roll_failed:

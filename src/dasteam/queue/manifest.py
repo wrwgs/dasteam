@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -139,9 +140,13 @@ def _real_path(raw: str, base: Path) -> str:
     return os.path.realpath(str(p))
 
 
+# A plan compares the same few hundred declared paths with each other many times in a tick.
+_normpath = functools.lru_cache(maxsize=1 << 14)(os.path.normpath)
+
+
 def paths_overlap(a: str, b: str) -> bool:
-    na = os.path.normpath(a)
-    nb = os.path.normpath(b)
+    na = _normpath(a)
+    nb = _normpath(b)
     if na == nb:
         return True
     sep = os.sep
