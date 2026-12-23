@@ -681,6 +681,29 @@ def size_inputs(manifest: dict[str, Any]) -> None:
             sh["inputs_size"] = size
 
 
+def _check_durations(shards: Collection[dict[str, Any]], qcfg: QueueConfig, history_lookup: Any) -> None:
+    """Refuse a shard whose duration, declared or learned from its runs (`history_lookup`, asked for
+    all shards at once where it can be), is over `long_step_s` without `long`, or over the ceiling
+    `max_shard_s`, which holds whatever the shard declares: only the queue's configuration lifts it."""
+    load = getattr(history_lookup, "load", None)
+    if load is not None:
+        load([(sh["key_exact"], sh["key_family"]) for sh in shards])
+    for sh in shards:
+        expected = sh["expected_s"]
+        if history_lookup is not None:
+            expected = max(expected, history_lookup.expected_s(sh["key_exact"], sh["key_family"], expected))
+        if expected > qcfg.long_step_s and not sh["long"]:
+            raise UsageError(
+                f"shard {sh['id']}: expected duration {expected:.0f}s exceeds {qcfg.long_step_s:.0f}s; "
+                "split into shorter shards (30-90s) or declare 'long': '<reason>'"
+            )
+        if expected > qcfg.max_shard_s:
+            raise UsageError(
+                f"shard {sh['id']}: expected duration {expected:.0f}s exceeds the queue's ceiling of "
+                f"{qcfg.max_shard_s:.0f}s per shard; split it into shorter shards ('long' does not lift it)"
+            )
+
+
 def validate_manifest(
     raw: dict[str, Any],
     *,
@@ -912,23 +935,6 @@ def validate_manifest(
 
         key_exact, key_family = normalize_cmd_keys(cmd, cwd_abs, profile=profile)
 
-        # Enforce long_step_s (>300s) rule against declared AND learned median wall time
-        eff_expected = expected_s
-        if history_lookup is not None:
-            learned = history_lookup.expected_s(key_exact, key_family, expected_s)
-            eff_expected = max(eff_expected, learned)
-        if eff_expected > qcfg.long_step_s and not long_reason:
-            raise UsageError(
-                f"shard {sid}: expected duration {eff_expected:.0f}s exceeds {qcfg.long_step_s:.0f}s; "
-                "split into shorter shards (30-90s) or declare 'long': '<reason>'"
-            )
-
-        # The ceiling holds whatever the shard declares; only the queue's configuration lifts it
-        if eff_expected > qcfg.max_shard_s:
-            raise UsageError(
-                f"shard {sid}: expected duration {eff_expected:.0f}s exceeds the queue's ceiling of "
-                f"{qcfg.max_shard_s:.0f}s per shard; split it into shorter shards ('long' does not lift it)"
-            )
         if timeout_s is not None and timeout_s > qcfg.max_shard_s:
             warnings.append(f"shard {sid}: timeout_s={timeout_s:g} clamped to the ceiling {qcfg.max_shard_s:g}s")
 
@@ -970,6 +976,8 @@ def validate_manifest(
         if requires:
             shards_by_id[sid]["requires"] = requires
         ordered_ids.append(sid)
+
+    _check_durations(shards_by_id.values(), qcfg, history_lookup)
 
     # DAG check via Kahn's topological sort
     for sid, sh in shards_by_id.items():

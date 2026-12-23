@@ -59,6 +59,7 @@ from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
+from .submit_history import SubmitHistory
 from .workload_model import shard_tokens
 from .worker import WORKER_STALE_S, QueueWorker
 
@@ -481,7 +482,7 @@ def _submit_manifest(
     manifest: dict[str, Any],
     token: str | None = None,
     label: str | None,
-    hist: History,
+    hist: SubmitHistory,
     rules_graph: QueueGraph | None,
     remote_ignored: bool,
     submitted: dict[str, Any],
@@ -1297,7 +1298,7 @@ def cmd_graph(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             if s["required_env"]:
                 print(f"  env req:    {', '.join(s['required_env'])}")
         return 0
-    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    hist = SubmitHistory(store, queue_name, qcfg)
     defined = _defined_capabilities(store, queue_name)
     manifest, warns = bg.compile_target(
         args.target,
@@ -1321,7 +1322,7 @@ def cmd_graph(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 def cmd_validate(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`validate`."""
     raw, base = load_manifest_data(args.file)
-    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    hist = SubmitHistory(store, queue_name, qcfg)
     norm, warns = validate_manifest(
         raw,
         base_dir=base,
@@ -1346,7 +1347,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`run`."""
     if not bg:
         raise UsageError("no queue.toml found (pass --file PATH)")
-    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    hist = SubmitHistory(store, queue_name, qcfg)
     defined = _defined_capabilities(store, queue_name)
     raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param), capabilities=defined)
     manifest, warns = validate_manifest(
@@ -1363,7 +1364,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`submit`."""
-    hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
+    hist = SubmitHistory(store, queue_name, qcfg)
     if args.manifest:
         raw, base = load_manifest_data(args.manifest)
     else:
