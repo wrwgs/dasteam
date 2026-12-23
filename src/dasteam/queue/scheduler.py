@@ -1091,11 +1091,14 @@ def build_keys(job: dict[str, Any]) -> dict[str, str]:
 def outputs_travel(spec: dict[str, Any], roots: dict[str, str]) -> bool:
     """Whether a build's outputs may reach another machine as an archive (packed on the machine
     that holds them, fetched by another): not when they are bound to the path they were built at
-    (`bound_outputs`), which differs between machines' checkouts, nor when one of them is or holds
+    (`bound_outputs`), which differs between machines' checkouts, nor when the build declared none
+    (`outputs_defaulted`; a manifest stored by older code has no such mark), nor when one is or holds
     the root of one of the job's repositories `roots` (`job_roots`): that is a checkout, not what
     the build produced (`archive.whole_root`). The one rule of it: such a build is never a fetch, so
     never packed, and its outputs reach a machine only by building there."""
-    return not spec.get("bound_outputs") and not any(whole_root(str(w), roots) for w in spec.get("writes") or [])
+    if spec.get("bound_outputs") or spec.get("outputs_defaulted"):
+        return False
+    return not any(whole_root(str(w), roots) for w in spec.get("writes") or [])
 
 
 def archive_key(specs: dict[str, dict[str, Any]], build: str, roots: dict[str, str], source: str) -> str:

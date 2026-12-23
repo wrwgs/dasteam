@@ -942,6 +942,10 @@ def validate_manifest(
         }
         if bound_outputs:  # absent when false: other builds' manifests are as before
             shards_by_id[sid]["bound_outputs"] = True
+        if kind == "build" and raw_outputs is None:
+            # `writes` is the default (the workspace or its packages), not what the build produces:
+            # it locks writers as before, and the outputs do not travel (`scheduler.outputs_travel`).
+            shards_by_id[sid]["outputs_defaulted"] = True
         if requires:
             shards_by_id[sid]["requires"] = requires
         ordered_ids.append(sid)
