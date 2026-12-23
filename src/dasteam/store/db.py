@@ -24,7 +24,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 52
+SCHEMA_VERSION = 53
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -190,7 +190,8 @@ CREATE TABLE IF NOT EXISTS shard_history (
     work_done INTEGER,
     private_peak_v1_gib REAL,
     mapped_peak_v1_gib REAL,
-    private_source_v1 TEXT
+    private_source_v1 TEXT,
+    cpu_contended INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
@@ -726,6 +727,10 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     "WHERE approval = 'pending' AND state IN ('done','failed','cancelled')"
                 )
             # 52: the table `machine_names`, created by the schema script.
+            if cur < 53:
+                hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
+                if "cpu_contended" not in hcols:
+                    conn.execute("ALTER TABLE shard_history ADD COLUMN cpu_contended INTEGER")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

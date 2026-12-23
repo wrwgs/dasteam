@@ -33,7 +33,8 @@ Shell wrappers are unwrapped: `sh`/`bash -c` setup is skipped, and a wrapper scr
 Every finished shard is recorded in `shard_history`: its keys, private memory peak (with swap), memory averaged over its time, mean cores, wall seconds, exit, and the typical peak admission planned it with. Estimates come from the last 7 days.
 
 - **Typical peak**: the median peak of the command's last 20 runs not ended by a memory path; else of its family's; else the median of the queue's last 200 runs (once there are 20); else 2 GiB.
-- **Expected seconds and cores**: the median wall time of the command's (else its family's) last 20 successful runs, and the mean of their cores.
+- **Expected seconds**: the median wall time of the command's (else its family's) last 20 successful runs.
+- **Cores**: the CPU seconds of the command's (else its family's) last 20 runs over their wall seconds, so a real build counts for the time it runs and one with nothing to do for its second. A run whose machine's CPU was full or throttled for at least half of it (`cpu_contended`) used what it was given: such runs (and older ones, of which that is not known) are averaged apart and only raise the figure. A command with no other runs, nor three in its family, counts for at least one core, or its declared cores if fewer: commands that are always starved would else count for ever less. The model's cores are at least this figure.
 - **Mean memory**: the median of the recent runs' time-averaged memory, once 3 runs have it.
 
 The dispatcher keeps the history from tick to tick: each tick it reads only the runs recorded since the last one (by primary key) and drops those that left the window. It rebuilds from the whole window only when a row was deleted or changed (counted by triggers in `shard_history_rewrites`), the last id went back, a run was recorded out of order, or the window's start went back. Cost per tick: O(new runs + runs leaving the window), instead of O(window).
@@ -205,7 +206,7 @@ its private peaks, and the queue charges mapped files once per checkout:
   the shard's mapped files), and the quadrature of the private reservations plus one charge per
   key. One helper computes both wherever a charge enters, so the private side never commits more
   than the combined one.
-- **With the model**, cores and expected seconds stay the model's; its memory figures, fitted to
+- **With the model**, cores (at least what the history measured) and expected seconds stay the model's; its memory figures, fitted to
   combined peaks, are replaced for a qualifying shard with a charge key, capped by the model's
   combined bound.
 - **The per-shard kill cap** stays on the combined peak (`mem_peak_gib` over `anon_gib`).

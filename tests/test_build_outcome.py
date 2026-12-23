@@ -105,7 +105,10 @@ class TestBuildOutcomes(unittest.TestCase):
         raw=(0.2,0.4,1.7,2.0,42,50,1,3)
         result=model_plan_estimate(raw,raw,spec,h)
         self.assertEqual((result.typical_gib,result.bound_gib),h.shard_mem_profile_gib(spec)[:2])
-        self.assertEqual((result.cores,result.expected_s),(1.7,42))
+        # The duration is the model's, and so are the cores where they are not below the runs' (2).
+        self.assertEqual((result.cores,result.expected_s),(2.0,42))
+        more=(0.2,0.4,2.6,3.0,42,50,1,3)
+        self.assertEqual(model_plan_estimate(more,more,spec,h).cores,2.6)
         with self.assertRaises(ValueError):_merge_queue_cfg('default',{'memory_predictor':'bad'})
 
     def test_exclude_noop_build_memory_is_accepted_and_noted(self):

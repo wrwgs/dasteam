@@ -587,6 +587,29 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(host_capacity(QueueConfig(target_cpu=0.85, cpu_limit_cores=20.0), cores_effective=30.0,
                                        outside_busy_cores=0.0, mem_headroom_gib=60.0, queue_mem_room_gib=None)[0], 20.0)
 
+    def test_learned_cores_are_those_of_real_runs_not_starved(self) -> None:
+        def row(cores: float, wall: float, contended: int | None = 0, key: str = "k|b") -> dict[str, Any]:
+            return {"key_exact": key, "key_family": "k|f", "anon_gib": 1.0, "mean_cores": cores, "wall_s": wall,
+                    "exit_code": 0, "cpu_contended": contended}
+
+        def cores(*rows: dict[str, Any]) -> float:
+            return History(list(rows)).mean_cores("k|b", "k|f", 4.0)
+
+        # Eight builds with nothing to do beside two real ones: what runs is a real one.
+        self.assertAlmostEqual(cores(*[row(1.0, 2.0)] * 8, *[row(5.0, 400.0)] * 2), 4.92, places=2)
+        # Starved runs, however many, do not lower it; one that got more raises it.
+        self.assertAlmostEqual(cores(*[row(0.9, 40.0)] * 3, *[row(0.3, 200.0, 1)] * 30), 0.9)
+        self.assertAlmostEqual(cores(row(0.9, 40.0, 0), row(2.0, 40.0, 1)), 2.0)
+        # Only starved runs, or runs of which that is not known: at least one core, and what they got.
+        self.assertEqual(cores(*[row(0.3, 200.0, 1)] * 5), 1.0)
+        self.assertEqual(cores(row(0.3, 200.0, None)), 1.0)
+        self.assertEqual(cores(row(3.0, 200.0, 1)), 3.0)
+        # The family's free runs say what it needs, if there are 3.
+        self.assertAlmostEqual(cores(row(0.3, 200.0, 1), *[row(0.6, 9.0, key="k|x")] * 3), 0.6)
+        self.assertEqual(cores(), 4.0)  # declared
+        self.assertEqual(cores(*[row(2.0, 9.0, key="k|x")] * 2), 4.0)  # a family needs 3 runs
+        self.assertEqual(cores(*[row(2.0, 9.0, key="k|x")] * 3), 2.0)
+
     def test_what_the_managed_services_use_is_off_the_cpu_budget(self) -> None:
         def budget(outside: float, services: float) -> float:
             return host_capacity(QueueConfig(target_cpu=0.9, cpu_limit_cores=22.5), cores_effective=24.0,
