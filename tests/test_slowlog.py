@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +18,7 @@ from unittest import mock
 
 from dasteam.config import DasteamConfig
 from dasteam.daemon.server import start_daemon
+from dasteam.platform.metrics import thread_core_wait_s
 from dasteam.store import slowlog
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
@@ -100,6 +104,37 @@ class TestSlowLog(unittest.TestCase):
         self.assertGreater(got["request"]["call_s"], HOLD_S / 2)
         for secret in ("tok-secret", "private-name"):
             self.assertNotIn(secret, self.log.read_text())
+
+    @unittest.skipIf(thread_core_wait_s() is None, "only Linux tells a thread's wait for a core")
+    def test_a_wait_for_a_core_is_told_from_a_blocked_thread(self) -> None:
+        def spin(until: float) -> None:
+            while time.monotonic() < until:
+                pass
+
+        with self.store._tx(write=False):
+            time.sleep(HOLD_S)
+        self.assertLess(self.lines()[0]["core_wait_s"], HOLD_S / 2)
+        core = min(os.sched_getaffinity(0))
+        end = time.monotonic() + 30
+        rivals = [subprocess.Popen([sys.executable, "-c", "while True: pass"],
+                                   preexec_fn=lambda: os.sched_setaffinity(0, {core})) for _ in range(2)]
+
+        def contend() -> None:
+            os.sched_setaffinity(0, {core})  # this thread alone, and the rivals, on one core
+            with self.store._tx(write=False):
+                spin(time.monotonic() + 4 * HOLD_S)
+
+        try:
+            t = threading.Thread(target=contend)
+            t.start()
+            t.join(end - time.monotonic())
+        finally:
+            for p in rivals:
+                p.kill()
+                p.wait()
+        got = self.lines()[1]
+        self.assertGreater(got["core_wait_s"], HOLD_S / 2, got)
+        self.assertLess(got["cpu_s"] + got["core_wait_s"], got["total_s"] + 0.1, got)
 
     def test_the_log_is_bounded_and_never_fails_a_call(self) -> None:
         with mock.patch.object(slowlog, "SLOW_S", 0.0), mock.patch.object(slowlog, "MAX_BYTES", 2000):

@@ -13,11 +13,25 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..platform.metrics import thread_core_wait_s
+
 SLOW_S = 0.5
 # Above this the file becomes `.1`, replacing the one before.
 MAX_BYTES = 4 << 20
 
 _HERE = os.path.dirname(os.path.abspath(__file__)) + os.sep
+
+
+class ThreadTimes:
+    """The calling thread's CPU time and its wait for a core since this was made."""
+
+    def __init__(self) -> None:
+        self._cpu, self._wait = time.thread_time(), thread_core_wait_s()
+
+    def fields(self) -> dict[str, float | None]:
+        wait = thread_core_wait_s()
+        return {"cpu_s": time.thread_time() - self._cpu,
+                "core_wait_s": None if wait is None or self._wait is None else wait - self._wait}
 
 
 def names() -> tuple[str, str]:

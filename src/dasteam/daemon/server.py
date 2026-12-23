@@ -395,7 +395,7 @@ def _make_handler(
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            start, cpu = time.perf_counter(), time.thread_time()
+            start, thread = time.perf_counter(), slowlog.ThreadTimes()
             at: dict[str, Any] = {}
             try:
                 self._rpc(at)
@@ -407,7 +407,7 @@ def _make_handler(
                     client = self.client_address[0] if isinstance(self.client_address, tuple) else "unix"
                     slowlog.write(store.config.home, "request", at.get("method", "?"), client, now - start,
                                   read_s=read - start, call_s=called - read, send_s=now - called,
-                                  cpu_s=time.thread_time() - cpu)
+                                  **thread.fields())
 
         def _rpc(self, at: dict[str, Any]) -> None:
             """Answer one `/rpc` request; `at` takes its method and when its parts ended."""

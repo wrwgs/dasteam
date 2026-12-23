@@ -615,6 +615,22 @@ def _darwin_pressure_level() -> str:
         return "normal"
 
 
+def thread_core_wait_s() -> float | None:
+    """How long the calling thread has been ready to run but waited for a core, in total; None where
+    the system does not say (only Linux does). A VM does not see the waits of its own cores for the
+    host's."""
+    if sys.platform != "linux":
+        return None
+    try:
+        fd = os.open("/proc/thread-self/schedstat", os.O_RDONLY)
+        try:
+            return int(os.read(fd, 128).split()[1]) / 1e9
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _loadavg_runq() -> int:
     if not hasattr(os, "getloadavg"):
         return 0

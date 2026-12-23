@@ -106,9 +106,10 @@ are in the same directory ([queue.md](queue.md#logs-and-run-data)).
 `store-slow.jsonl` there has a line for each store transaction and each daemon request (`/rpc`) of
 0.5 s or more, from every process that opens the store: its method, its caller, the process, and
 where the time went. For a transaction, `lock_s` is the wait for the write lock, `body_s` its
-statements and `end_s` the commit; `cpu_s` far below `total_s` means it waited. The process that
-held the lock meanwhile is another line with a long `body_s` or `end_s`. Above 4 MiB the file
-becomes `store-slow.jsonl.1`.
+statements and `end_s` the commit. Of `total_s`, the thread ran for `cpu_s` and was ready but
+waited for a core for `core_wait_s` (Linux only); in the rest it was blocked: on the lock, on the
+disk, or in a daemon on another thread of its own. The process that held the lock meanwhile is
+another line with a long `body_s` or `end_s`. Above 4 MiB the file becomes `store-slow.jsonl.1`.
 
 ## Deploying a change
 

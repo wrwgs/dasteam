@@ -627,7 +627,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         """One transaction on its own connection. One that takes `slowlog.SLOW_S` is logged with
         its parts: `lock_s`, the wait for the write lock; `body_s`, the caller's statements;
         `end_s`, the commit (with a checkpoint, when one is due) and the close."""
-        start, cpu = time.perf_counter(), time.thread_time()
+        start, thread = time.perf_counter(), slowlog.ThreadTimes()
         began = ended = None
         try:
             conn = self._connect(readonly=not write)
@@ -661,7 +661,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 name, caller = slowlog.names()
                 slowlog.write(self.config.home, "store", name, caller, now - start, write=write,
                               open_s=opened - start, lock_s=got - opened, body_s=done - got, end_s=now - done,
-                              cpu_s=time.thread_time() - cpu, busy=began is None)
+                              busy=began is None, **thread.fields())
 
     def _init_db(self) -> sqlite3.Connection:
         """Create the schema and return the store's anchor connection.
