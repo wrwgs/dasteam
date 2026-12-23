@@ -820,9 +820,9 @@ class Dispatcher:
                         need.setdefault(repo, set()).add(keys[r["build_id"]])
             run_spec["need_keys"] = sorted(need.pop("", set()))
             run_spec["repository_need_keys"] = {n: sorted(ks) for n, ks in sorted(need.items())}
-            if run_spec["share_checkout"] and cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
-                build = str(cand.spec.get("instance_of") or cand.shard_id)
-                run_spec["build_key"] = keys.get(build)
+            build = str(cand.spec.get("instance_of") or cand.shard_id)
+            if build in keys and cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
+                run_spec["build_key"] = keys[build]
                 # Recorded on the checkouts its outputs lie in, once it has made them.
                 run_spec["build_key_checkouts"] = output_checkouts(job["manifest"], specs[build])
             run_spec["snapshot"] = snapshot
@@ -830,6 +830,8 @@ class Dispatcher:
                                   if k in ("project", "commit", "tree", "root", "repositories")}
             if run_spec["share_checkout"]:  # which checkout: its lease is of this (`checkouts`)
                 run_spec["source"]["lease"] = self._job_keys(job).lease
+            # The second repositories leased by their own tree and builds, shared whatever the job does.
+            run_spec["source"]["repository_leases"] = dict(self._job_keys(job).repositories.leases)
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
         elif cand.spec.get("apply"):
             # An apply row runs in the submitter's workspace on its machine, which fetches the
@@ -1338,6 +1340,17 @@ class Dispatcher:
             # Of its identity only, which every lease of a sharing job is; the identity alone sorts first.
             got = {x for x in held.get(job["id"], ()) if x == ident or x.startswith(f"{ident} recipe:")}
             job["held_checkout"] = ident if job["id"] in old else min(got, default=None)
+        # The names its second repositories' checkouts are held by (`repository_keys`).
+        held_repos: dict[str, dict[str, str]] = {}
+        for wstate in worker_states.values():
+            for j, names in (wstate.get("repository_leases") or {}).items():
+                for name, lease in names.items():
+                    # Two servers' differ: a name no rule gives, so the job keeps its own key.
+                    if held_repos.setdefault(str(j), {}).setdefault(str(name), str(lease)) != str(lease):
+                        held_repos[str(j)][str(name)] = ""
+        for job in jobs:
+            if job["id"] in held_repos:
+                job["held_repositories"] = held_repos[job["id"]]
 
     def _shared_builds(self, jobs: list[dict[str, Any]], online: dict[str, dict[str, Any]], now: float) -> set[tuple[str, str]]:
         """A build runs once per build key per checkout (docs/scheduling.md, "Build outputs per
@@ -1353,7 +1366,7 @@ class Dispatcher:
         by_checkout = {w: st.get("checkout_keys") for w, st in online.items()}
         any_checkout = {w: set(st.get("build_keys") or []) for w, st in online.items()}
         trees_on = {w: set((st.get("trees") or {}).keys()) for w, st in online.items()}
-        keyed = {j["id"]: self._job_keys(j).builds for j in jobs if self._job_keys(j).shares}
+        keyed = {j["id"]: self._job_keys(j).builds for j in jobs}
         # The builds of one key running in one checkout: a ready build of that key waits for one
         # of them (of the ready ones, the plan starts one per tick in its own order,
         # `CandidateShard.build_key`).
@@ -1362,26 +1375,28 @@ class Dispatcher:
             keys = keyed.get(job["id"])
             for r in job.get("build_hosts") or [] if keys else []:
                 if r["state"] == "running" and r.get("via") != "key" and keys.get(r["build_id"]):
-                    building[(self._job_keys(job).checkout, keys[r["build_id"]], r["host"])] = job["id"]
+                    building[(self._job_keys(job).lease_of(r["build_id"]), keys[r["build_id"]], r["host"])] = job["id"]
         held: set[tuple[str, str]] = set()
         for job in jobs:
             keys = keyed.get(job["id"])
             if not keys:
                 continue
-            ck = self._job_keys(job).checkout
+            jk = self._job_keys(job)
             ident = source_identity(job["manifest"])
-            lease = self._job_keys(job).lease
-            keys_on = {w: any_checkout[w] if by is None else set(by.get(lease) or []) for w, by in by_checkout.items()}
+            # By build: the servers that hold its key in the checkout its outputs lie in.
+            on = {b: {w for w, by in by_checkout.items()
+                      if key in (any_checkout[w] if by is None else by.get(jk.lease_of(b)) or [])}
+                  for b, key in keys.items()}
             builds: list[dict[str, Any]] = []
             shards: list[dict[str, Any]] = []
             rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
             for (b, host), r in rows.items():
-                if (r.get("via") == "key" and host in online and keys.get(b) not in keys_on[host]
+                if (r.get("via") == "key" and host in online and host not in on.get(b, ())
                         and job["id"] not in trees_on[host]):
                     builds.append({"build_id": b, "host": host, "state": None})
                     job["build_hosts"] = [x for x in job["build_hosts"] if (x["build_id"], x["host"]) != (b, host)]
-            for b, key in sorted(keys.items()):
-                for host in sorted(h for h, ks in keys_on.items() if key in ks):
+            for b in sorted(keys):
+                for host in sorted(on[b]):
                     if (rows.get((b, host)) or {}).get("state") not in ("done", "running"):
                         row = self._build_row(job, b, "done", host, now, "host", via="key", source=ident)
                         if row is not None:
@@ -1400,7 +1415,7 @@ class Dispatcher:
                     self.events.event("build_shared", now, job=job["id"], who=job["who"], shard=sid, host=host,
                                       key=keys[sid])
                     continue
-                other = next((j for (c, k, _h), j in sorted(building.items()) if c == ck and k == keys[sid]
+                other = next((j for (c, k, _h), j in sorted(building.items()) if c == jk.lease_of(sid) and k == keys[sid]
                               and j != job["id"]), None)
                 if other is not None:
                     held.add((job["id"], sid))
@@ -2191,7 +2206,7 @@ class Dispatcher:
                 job_id=jr.job["id"],
                 shard_id=sr.sid,
                 who=jr.job["who"],
-                checkout_key=self._job_keys(jr.job).checkout,
+                checkout_key=self._job_keys(jr.job).scope(sr.spec),
                 team=jr.job.get("team", "default"),
                 prio=effective_prio(jr.job),
                 writes=execution_writes(jr.job, sr.spec),
@@ -2232,7 +2247,7 @@ class Dispatcher:
                 job_id=jr.job["id"],
                 shard_id=sr.sid,
                 who=jr.job["who"],
-                checkout_key=self._job_keys(jr.job).checkout,
+                checkout_key=self._job_keys(jr.job).scope(sr.spec),
                 team=jr.job.get("team", "default"),
                 prio=effective_prio(jr.job),
                 writes=execution_writes(jr.job, sr.spec),
@@ -2298,7 +2313,7 @@ class Dispatcher:
                     job_id=jr.job["id"],
                     shard_id=sr.sid,
                     who=jr.job["who"],
-                    checkout_key=self._job_keys(jr.job).checkout,
+                    checkout_key=self._job_keys(jr.job).scope(sr.spec),
                     team=jr.job.get("team", "default"),
                     prio=effective_prio(jr.job),
                     writes=execution_writes(jr.job, sr.spec),

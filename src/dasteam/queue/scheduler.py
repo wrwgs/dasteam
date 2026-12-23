@@ -1148,37 +1148,113 @@ def shares_checkout(job: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
+class RepositoryKeys:
+    """What a job's second repositories are leased by where that is not the job's own checkout key
+    (`repository_keys`): `leases`, by repository; `rooted`, the repository each of their builds is
+    rooted in; `builds`, those builds' keys."""
+    leases: dict[str, str]
+    rooted: dict[str, str]
+    builds: dict[str, str]
+
+
+def repository_keys(job: dict[str, Any]) -> RepositoryKeys:
+    """A second repository's checkout is of that repository alone: its tree and the recipe of the
+    builds rooted in it, whatever commit the job's workspace is at and whether the job returns
+    results (they go into the workspace only). A build is rooted in the repository that holds its
+    working directory and all its declared writes, when its command names no other repository of
+    the job; its key is of that repository's tree. A repository that anything else writes or works
+    in is leased by the job's own key, as is one the job already holds by another name
+    (`held_repositories`, as the build servers publish it), until the job ends."""
+    manifest = job["manifest"]
+    src = manifest.get("source")
+    repos = (src.get("repositories") or {}) if isinstance(src, dict) and source_identity(manifest) else {}
+    if not repos:
+        return RepositoryKeys({}, {}, {})
+    roots = job_roots(manifest)
+    specs = {s["id"]: s for s in manifest.get("shards") or []}
+    leases: dict[str, str] = {}
+    rooted_in: dict[str, str] = {}
+    keys: dict[str, str] = {}
+    for name in sorted(repos):
+        label = f"repos/{name}"
+        here = {label: roots[label]}
+        others = [os.path.normpath(r) for other, r in roots.items() if other != label and r]
+        mine: dict[str, str] = {}
+        own = True
+        ident = f"{name}:{repos[name].get('tree')}"
+        for sid, sp in specs.items():
+            writes = [str(w) for w in sp.get("writes") or []]
+            inside = [rooted(w, here) is not None for w in writes]
+            works = rooted(str(sp.get("cwd") or roots["self"]), here) is not None
+            if not works and not any(inside):
+                continue
+            cmd = sp.get("cmd")
+            text = " ".join(str(c) for c in cmd) if isinstance(cmd, list) else str(cmd)
+            if not (sp.get("kind") == "build" and works and writes and all(inside)
+                    and not any(r in text for r in others)):
+                own = False
+                break
+            mine[sid] = archive_key(specs, sid, roots, ident)
+        if not own:
+            continue
+        made = sorted((rooted(str(w), here), key) for sid, key in mine.items() for w in specs[sid]["writes"])
+        lease = f"{ident} recipe:{hashlib.sha256(json.dumps(made).encode()).hexdigest()[:16]}" if made else ident
+        if (job.get("held_repositories") or {}).get(name, lease) != lease:
+            continue
+        leases[name] = lease
+        rooted_in.update({sid: name for sid in mine})
+        keys.update(mine)
+    return RepositoryKeys(leases, rooted_in, keys)
+
+
+@dataclass(frozen=True)
 class JobKeys:
-    """A job's checkout (`checkout_key`), whether it shares it (`shares_checkout`) and its builds'
-    keys (`build_keys`, for a sharing job only): each walks its manifest, so a tick takes them
-    once per job (`job_keys`)."""
+    """A job's checkout (`checkout_key`), whether it shares it (`shares_checkout`), the keys of the
+    builds whose outputs it shares (`build_keys`; of a job that does not share its checkout, those
+    rooted in a second repository) and its second repositories' own leases (`repository_keys`):
+    each walks its manifest, so a tick takes them once per job (`job_keys`)."""
     checkout: str
     shares: bool
     builds: dict[str, str]
+    repositories: RepositoryKeys = field(default_factory=lambda: RepositoryKeys({}, {}, {}))
 
     @property
     def lease(self) -> str:
         """The checkout as the build servers record it on its lease (`CheckoutPool.prepare`, `tree`)."""
         return self.checkout.removeprefix("tree:")
 
+    def lease_of(self, build: str) -> str:
+        """The lease of the checkout that holds build `build`'s outputs."""
+        name = self.repositories.rooted.get(build)
+        return self.lease if name is None else self.repositories.leases[name]
+
+    def scope(self, spec: dict[str, Any]) -> str:
+        """The checkout shard `spec` (or the build it is an instance of) writes in: writes exclude
+        each other, and builds of one key wait for each other, per scope and machine."""
+        build = str(spec.get("instance_of") or spec.get("id"))
+        return f"tree:{self.lease_of(build)}" if build in self.repositories.rooted else self.checkout
+
 
 def job_keys(job: dict[str, Any]) -> JobKeys:
     """`JobKeys` of job `job`."""
-    builds = build_keys(job)
+    repos = repository_keys(job)
+    builds = build_keys(job, repos)
     ck = checkout_key(job, builds)
     shares = ck != str(job["id"])
-    return JobKeys(ck, shares, builds if shares else {})
+    return JobKeys(ck, shares, builds if shares else repos.builds, repos)
 
 
-def build_keys(job: dict[str, Any]) -> dict[str, str]:
+def build_keys(job: dict[str, Any], repos: RepositoryKeys | None = None) -> dict[str, str]:
     """The build key of each build of a job with a commit (`archive.build_key`, of its source
-    identity): a build runs once per key per checkout, across the jobs that share it."""
+    identity, or of the one repository it is rooted in, `repository_keys`): a build runs once per
+    key per checkout, across the jobs that share it."""
     ident = source_identity(job["manifest"])
     if ident is None:
         return {}
     specs = {s["id"]: s for s in job["manifest"].get("shards") or []}
     roots = job_roots(job["manifest"])
-    return {b: archive_key(specs, b, roots, ident) for b, sp in specs.items() if sp.get("kind") == "build"}
+    own = (repository_keys(job) if repos is None else repos).builds
+    return {b: own.get(b) or archive_key(specs, b, roots, ident) for b, sp in specs.items() if sp.get("kind") == "build"}
 
 
 def outputs_travel(spec: dict[str, Any], roots: dict[str, str]) -> bool:
@@ -2640,11 +2716,11 @@ class _Plan:
                         requires=frozenset(spec.get("requires") or ()),
                         pin=self._pin(job),
                         tree_unusable=frozenset(job.get("tree_unusable") or ()),
-                        checkout_key=self._keys(job).checkout,
+                        checkout_key=self._keys(job).scope(spec),
                         writes=execution_writes(job, spec),
-                        # A build of a job that shares its checkout (`same-key-build` below).
+                        # A build whose checkout other jobs share (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
-                                   if self._keys(job).shares and not spec.get("instance_of") else None),
+                                   if not spec.get("instance_of") else None),
                     )
                 )
 
@@ -3105,7 +3181,7 @@ class _Placement:
                 has_commit=isinstance(job["manifest"].get("source"), dict),
                 requires=frozenset(spec.get("requires") or ()),
                 pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
-                checkout_key=self.plan._keys(job).checkout,
+                checkout_key=self.plan._keys(job).scope(spec),
                 writes=execution_writes(job, spec))
             if self.plan.estimate is not None:
                 got.estimator = functools.partial(self.plan.estimate, got)

@@ -330,10 +330,13 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     # and build recipe (`scheduler.checkout_key`, sent as `lease`; from an older dispatcher, of the
     # identity): the workspace's and each second repository's, all by the same name, so that only
     # those jobs hold one at once and a checkout taken for others drops its keys; each the one
-    # that holds the outputs the job relies on in it.
+    # that holds the outputs the job relies on in it. A second repository named in
+    # `repository_leases` is leased by its own tree and builds instead (`scheduler.repository_keys`)
+    # and shared by every job of both, one that returns results included.
     lease = str(src.get("lease") or "") or ident
     share = bool(tree.get("share"))
     repo_need = tree.get("repository_need_keys") or {}
+    repo_leases = src.get("repository_leases") or {}
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")), tree=lease, share=share,
@@ -343,7 +346,7 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
             r = repos[name]
             rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
                                     sync=bool(tree.get("sync")), repository=str(name),
-                                    tree=lease, share=share,
+                                    tree=str(repo_leases.get(name) or lease), share=share or name in repo_leases,
                                     need_keys=[str(k) for k in repo_need.get(name) or []])
             mapped = rewrite.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
     except checkouts.KeysGone:

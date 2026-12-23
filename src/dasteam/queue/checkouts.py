@@ -22,12 +22,13 @@ serialises its preparation.
   switched only when no job holds it. Each prepared checkout's commit has a
   `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
   host actually holds even when the server has swept its own refs. The number of checkouts leased
-  at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
+  at once is the number of jobs of the project the host runs at once; `limit` bounds the ready ones of each project.
   A job with second repositories (`source.py`) holds one lease more per repository, of that
   repository's project, keyed by the job and the repository's name, and released with the job's;
-  each is had as the workspace's is: by the same name (`tree`: other jobs that read the same
-  repository tree do not hold it at once, and one taken for another name drops its keys), by the
-  outputs the job relies on in that repository.
+  each is had as the workspace's is, by a name of its own (`scheduler.repository_keys`: the
+  repository's tree and the builds rooted in it), so jobs at different commits of the workspace
+  share it, and one that starts while it is still being prepared waits for it; a repository that
+  other shards work in goes by the workspace's name. One taken for another name drops its keys.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -40,7 +41,8 @@ serialises its preparation.
 - Release: when the job is no longer listed by the dispatcher and runs nothing here, it leaves
   its checkout, which goes back to `ready` once no job holds it; one whose preparation did not
   finish is evicted, as are the
-  least recently used ready ones over `limit`. Eviction renames the tree to `DIR/.trash-co-*`,
+  ready ones over `limit` per project: first one whose name another checkout has too, then the
+  least recently used. Eviction renames the tree to `DIR/.trash-co-*`,
   which the worker removes off its heartbeat, and prunes the mirror's worktree records.
 - The mirror's worktree records change one at a time (`worktree add`, `worktree prune`, under
   `_worktrees_locked`): checkouts of one mirror are added at once by the shards that start
@@ -221,11 +223,18 @@ class CheckoutPool:
                     raise CheckoutError(f"{what} holds no checkout on this host")
                 joined = next((r for r in rows if share and tree and _shares(r, project, repository, tree)
                                and need <= set(r.get("keys") or [])), None)
-                if joined is not None:
+                if joined is not None and not joined.get("ready_for"):
+                    # Of a second repository, and still being prepared for another job: this one waits
+                    # for that under the checkout's lock below, and prepares it if that failed.
+                    joined["jobs"] = [*_jobs(joined), job]
+                    joined["commits"] = {**(joined.get("commits") or {}), job: commit}
+                    row = joined
+                elif joined is not None:
                     joined["jobs"] = [*_jobs(joined), job]
                     joined["commits"] = {**(joined.get("commits") or {}), job: commit}
                     joined["last_used"] = time.time()
                     return Path(joined["path"]), "shared"
+            if row is None:
                 # Outputs relied on are those of a checkout of this `tree`: in another one a build of
                 # another recipe may have replaced them since, and the lease drops its keys.
                 ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project
@@ -367,9 +376,20 @@ class CheckoutPool:
         return {j: str(r["tree"]) for r in self.rows() if r.get("state") == "leased" and r.get("share")
                 and r.get("tree") and not r.get("repository") for j in _jobs(r)}
 
+    def repository_leases(self) -> dict[str, dict[str, str]]:
+        """What the checkout of each second repository a job holds here was leased as (`tree`), by job
+        and the repository's name, shared or not."""
+        got: dict[str, dict[str, str]] = {}
+        for r in self.rows():
+            if r.get("state") == "leased" and r.get("repository"):
+                for j in _jobs(r):
+                    got.setdefault(j, {})[str(r["repository"])] = str(r.get("tree") or "")
+        return got
+
     def release(self, keep_jobs: set[str], now: float) -> None:
         """Return the checkouts of jobs not in `keep_jobs` to `ready` (one never prepared for its
-        job is evicted), and evict the least recently used ready ones over the limit."""
+        job is evicted), and evict ready ones over the limit, which is per project: those whose
+        `tree` another checkout of the project has too, then the least recently used."""
         gone: list[dict[str, Any]] = []
         with self._locked() as rows:
             for row in [r for r in rows if r.get("state") == "leased"]:
@@ -392,11 +412,17 @@ class CheckoutPool:
                     row.update(state="ready", jobs=[], commits={}, share=False, repository=None, ready_for=None,
                                last_used=now)
             ready = sorted((r for r in rows if r.get("state") == "ready"), key=lambda r: float(r.get("last_used") or 0))
-            while ready and len(ready) > self.limit:
-                row = ready.pop(0)
-                _forget(rows, row)
-                rows.remove(row)
-                gone.append(row)
+            for project in {r.get("project") for r in ready}:
+                mine = [r for r in ready if r.get("project") == project]
+                while len(mine) > self.limit:
+                    trees = [r.get("tree") for r in rows if r.get("project") == project and r.get("tree")]
+                    # Of two of one `tree`, first the one that holds no build outputs.
+                    row = next((r for r in sorted(mine, key=lambda r: bool(r.get("keys")))
+                                if trees.count(r.get("tree")) > 1), mine[0])
+                    mine.remove(row)
+                    _forget(rows, row)
+                    rows.remove(row)
+                    gone.append(row)
         for row in gone:
             try:
                 os.rename(row["path"], self.root / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
@@ -471,4 +497,4 @@ def _shares(row: dict[str, Any], project: str, repository: str, tree: str) -> bo
     leased checkout `row`: it is of the same, prepared, and held only by such jobs."""
     return (row.get("state") == "leased" and bool(row.get("share")) and row.get("tree") == tree
             and row.get("project") == project and str(row.get("repository") or "") == repository
-            and row.get("prepared") is not None and bool(row.get("ready_for")))
+            and (bool(repository) or (row.get("prepared") is not None and bool(row.get("ready_for")))))
