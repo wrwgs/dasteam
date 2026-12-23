@@ -48,10 +48,12 @@ class TestTmuxScreen(unittest.TestCase):
         with mock.patch("dasteam.managed.tmux.subprocess.run", side_effect=fake_run):
             out = tmux.screen("Saturn")
         self.assertEqual(out, "hello\n")
-        self.assertEqual(seen, [["tmux", "-L", "dasteam", "capture-pane", "-p", "-t", "=Saturn:"]])
-        self.assertNotIn("-S", seen[0])
-        self.assertNotIn("-E", seen[0])
-        self.assertNotIn("send-keys", seen[0])
+        server = ["tmux", "-S", str(tmux.socket_path())]  # tmux's own `-S`, the server's socket
+        self.assertEqual(seen, [[*server, "capture-pane", "-p", "-t", "=Saturn:"]])
+        command = seen[0][len(server):]
+        self.assertNotIn("-S", command)
+        self.assertNotIn("-E", command)
+        self.assertNotIn("send-keys", command)
 
     def test_screen_returns_none_on_error(self) -> None:
         tmux = Tmux(socket="dasteam", env={})
