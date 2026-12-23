@@ -124,6 +124,23 @@ class TestReconcile(_Phases):
         self.assertEqual(jr.shard_updates, [{"shard_id": "a", "state": "cancelled", "ended_at": self.now}])
         self.assertEqual(len(self.events("cancel")), 1)
 
+    def test_on_a_full_machine_a_starved_shard_counts_at_its_prediction(self) -> None:
+        job = self.submit(_spec("a"))
+
+        def counted(ema: float, elapsed: float = 60.0, **wstate: float) -> float:
+            jr, sr = self.running(job, u={"alive": True, "ema_cores": ema}, elapsed=elapsed, wstate=wstate)
+            st = self.state()
+            self.disp._shard_live(st, jr, sr)
+            return st.running_views[0].counted_cores
+
+        full = {"busy_cores": 23.9, "cores_effective": 24.0}
+        self.assertEqual(counted(0.05, **full), EST.cores)  # it gets little, and needs more
+        self.assertEqual(counted(5.0, **full), 5.0)  # what it uses above its prediction counts
+        self.assertEqual(counted(0.05, busy_cores=21.6, cores_effective=24.0), 0.05)  # room: it needs no more
+        self.assertEqual(counted(0.05, throttled_cores=0.5), EST.cores)
+        self.assertEqual(counted(0.05), 0.05)  # a worker that does not report its cores
+        self.assertEqual(counted(5.0, elapsed=5.0, **full), EST.cores)  # its ramp
+
     def test_a_live_unit_runs_on_with_its_telemetry(self) -> None:
         job = self.submit(_spec("a"))
         unit = {"alive": True, "pid": 7, "pgid": 7, "mem_gib": 1.5, "cpu_s": 9.0, "ema_cores": 1.0, "meas_cores": 0.8}
