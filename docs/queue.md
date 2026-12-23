@@ -225,7 +225,7 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `checkout_limit` | 4 | Ready checkouts a worker with a git server keeps, unless started with `--checkout-limit` |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
-| `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |
+| `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when its worker goes stale |
 | `aging_s`, `aging_every`, `ramp_s` | 180, 10, 30 | Aging and CPU ramp |
 | `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
