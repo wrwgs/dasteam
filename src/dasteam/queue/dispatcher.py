@@ -137,6 +137,11 @@ MIN_REST_S = 0.5
 # dispatcher down, a stale flag must not refuse every submission.
 BUSY_STALE_S = 60.0
 
+# How long a run is held that a stale worker had, and one that an online worker does not show: a
+# worker or a store under load reports late, and a run given up too soon is done twice.
+LOST_STALE_S = 5.0
+LOST_UNSEEN_S = 60.0
+
 
 # Each worker's host CPU in the tick event (its `workers` entry): the tick event's names, from the
 # worker state's keys.
@@ -361,6 +366,8 @@ class Dispatcher:
         self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
+        # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
+        self._unseen_losses: dict[tuple[str, str], int] = {}
         self._last_worker_pressure_t: dict[str, float] = {}
         self._pending_remote_kills: dict[tuple[str, str], tuple[str, str]] = {}
         # The last `host_waits` logged, and the ticks since.
@@ -1998,6 +2005,7 @@ class Dispatcher:
             self._live_units.pop(sr.key, None)
             self._lost_since.pop(sr.key, None)
             self._preemptions.pop(sr.key, None)
+            self._unseen_losses.pop(sr.key, None)
             return
 
         if (rc == KEYS_GONE_EXIT and sr.sh.get("tree") == "host"
@@ -2145,6 +2153,7 @@ class Dispatcher:
         self._live_units.pop(sr.key, None)
         self._lost_since.pop(sr.key, None)
         self._preemptions.pop(sr.key, None)
+        self._unseen_losses.pop(sr.key, None)
 
     def _shard_cancel(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
         """1b. Cancelled while it runs: its unit is killed."""
@@ -2160,6 +2169,7 @@ class Dispatcher:
         self._live_units.pop(sr.key, None)
         self._lost_since.pop(sr.key, None)
         self._preemptions.pop(sr.key, None)
+        self._unseen_losses.pop(sr.key, None)
 
     def _shard_live(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
         """1c. Its unit is alive: its telemetry, credit and debit; it runs on."""
@@ -2271,11 +2281,14 @@ class Dispatcher:
         )
 
     def _shard_lost(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
-        """Its unit is gone without a receipt, or its worker is stale: after the grace it is lost
-        (run again or failed); within it, it runs on."""
+        """Its unit is gone without a receipt (`LOST_UNSEEN_S`), or its worker is stale
+        (`LOST_STALE_S`): after that grace it is lost (run again or failed); within it, it runs on.
+        A run an online worker lost sight of did not fail: it uses up no attempt."""
         lost_t = self._lost_since.setdefault(sr.key, st.now)
-        if (not sr.w_online and (st.now - lost_t) >= 5.0) or (sr.w_online and sr.elapsed > 5.0 and (st.now - lost_t) >= 5.0):
-            retry = bool(sr.spec.get("idempotent") and sr.att_n < self.qcfg.max_attempts)
+        if st.now - lost_t >= (LOST_UNSEEN_S if sr.w_online else LOST_STALE_S):
+            unseen = self._unseen_losses.get(sr.key, 0) + (1 if sr.w_online else 0)
+            self._unseen_losses[sr.key] = unseen
+            retry = bool(sr.spec.get("idempotent") and (sr.w_online or sr.att_n - unseen < self.qcfg.max_attempts))
             self.events.event(
                 "lost", st.now, worker=sr.wname, reason="worker_stale" if not sr.w_online else "unit_gone",
                 job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
@@ -2303,10 +2316,11 @@ class Dispatcher:
                 sr.sh["ended_at"] = st.now
                 jr.shard_updates.append({"shard_id": sr.sid, "state": "failed", "exit_code": 137, "ended_at": st.now})
                 self._preemptions.pop(sr.key, None)
+                self._unseen_losses.pop(sr.key, None)
             self._live_units.pop(sr.key, None)
             self._lost_since.pop(sr.key, None)
         else:
-            # Keep write/pool locks held during the 5s lost grace window
+            # Keep write/pool locks held during the grace
             if sr.prev_run_spec and sr.w_online:
                 st.next_runs.setdefault(sr.wname, {})[sr.tok] = sr.prev_run_spec
             # A fresh pressure signal may still preempt this attempt during grace.
@@ -2557,6 +2571,7 @@ class Dispatcher:
                     }],
                 )
                 self._preemptions.pop(vkey, None)
+                self._unseen_losses.pop(vkey, None)
                 st.running_views = [r for r in st.running_views if (r.job_id, r.shard_id) != vkey]
             self._live_units.pop(vkey, None)
             self._lost_since.pop(vkey, None)

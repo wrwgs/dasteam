@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue.dispatcher import Dispatcher, TickState, _JobRec, _ShardRec
+from dasteam.queue.dispatcher import LOST_STALE_S, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec, _ShardRec
 from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, RunningShardView, shard_specs
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
@@ -152,13 +152,35 @@ class TestReconcile(_Phases):
         self.disp._shard_lost(st, jr, sr)  # just lost: within the grace
         self.assertEqual(len(st.running_views), 1)
         self.assertEqual(self.events("lost"), [])
-        self.disp._lost_since[sr.key] = self.now - 10.0
+        self.disp._lost_since[sr.key] = self.now - LOST_UNSEEN_S + 1.0  # its worker is online: late, not lost
+        st = self.state()
+        self.disp._shard_lost(st, jr, sr)
+        self.assertEqual((len(st.running_views), st.next_kills, self.events("lost")), (1, {}, []))
+        self.disp._lost_since[sr.key] = self.now - LOST_UNSEEN_S
         st = self.state()
         self.disp._shard_lost(st, jr, sr)
         self.assertEqual(st.next_kills, {"w1": {"tok1"}})
         self.assertEqual(sr.sh["state"], "ready")
         self.assertEqual([e["retry"] for e in self.events("lost")], [True])
         self.assertEqual(self.disp._pending_remote_kills, {sr.key: ("w1", "tok1")})
+
+    def test_a_run_an_online_worker_lost_sight_of_uses_up_no_attempt(self) -> None:
+        """Losses on an online worker run the shard again however many there were; those of a stale
+        worker, given up after 5 s, still count to `max_attempts`."""
+        job = self.submit(_spec("a"))
+        most = self.disp.qcfg.max_attempts
+
+        def lose(att_n: int, *, online: bool) -> str:
+            jr, sr = self.running(job, idempotent=True, att_n=att_n, w_online=online)
+            self.disp._lost_since[sr.key] = self.now - (LOST_UNSEEN_S if online else LOST_STALE_S)
+            self.disp._shard_lost(self.state(), jr, sr)
+            return str(sr.sh["state"])
+
+        n = most + 2
+        self.assertEqual([lose(i, online=True) for i in range(1, n + 1)], ["ready"] * n)
+        got = [lose(n + i, online=False) for i in range(1, most + 1)]
+        self.assertEqual(got, ["ready"] * (most - 1) + ["failed"])
+        self.assertEqual(self.disp._unseen_losses, {})
 
 
 class TestMemoryPressure(_Phases):
