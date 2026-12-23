@@ -7,6 +7,7 @@ import dataclasses
 import io
 import json
 import os
+import select
 import sys
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue.bell import Bell, ring
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
@@ -83,6 +85,69 @@ class TestEventHandoff(unittest.TestCase):
             self.assertNotIn("suppressed failure", errors.getvalue())
             self.assertEqual(errors.getvalue().count("failure after reconnect"), 1)
             self.assertEqual(errors.getvalue().count(endpoint), 2)
+
+    def test_a_bell_wakes_its_listener_and_ringing_for_nobody_is_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "b.bell"
+            ring(path)  # nobody listens
+            self.assertFalse(path.exists())
+            Bell(path)._sock.close()  # a listener that died leaves its socket
+            ring(path)
+            bell = Bell(path)
+            for _ in range(2000):  # more rings than wait there: none blocks
+                ring(path)
+            self.assertTrue(select.select([bell.fileno()], [], [], 1.0)[0])
+            bell.silence()
+            self.assertFalse(select.select([bell.fileno()], [], [], 0)[0])
+            bell.close()
+            self.assertFalse(path.exists())
+            none = Bell(Path(td) / ("x" * 200))  # too long a path for a socket: the heartbeats remain
+            self.assertIsNone(none.fileno())
+            none.silence()
+            none.close()
+
+    def test_a_local_workers_start_and_receipt_do_not_wait_for_heartbeats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            ws = root / "ws"
+            ws.mkdir()
+            cfg = load_config(home=root / "h", allow_unsafe_fs=True)
+            qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
+            cfg.queues["default"] = qcfg
+            store = LocalStore(cfg)
+            worker = QueueWorker(store, worker_config(cfg, root / "git"), name="w", queue_name="default",
+                                 qcfg_override=qcfg, containment=PosixPgidBackend(), work_home=root / "worker",
+                                 checkouts_dir=root / "worker" / "checkouts")
+            disp = Dispatcher(store, cfg, queue_name="default")
+            threads = [threading.Thread(target=p.serve, kwargs={"interval_s": 30.0}, daemon=True) for p in (worker, disp)]
+            try:
+                with mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
+                    threads[0].start()
+                    deadline = time.monotonic() + 5.0
+                    while not store.get_queue_meta("default", worker_state_key("w")):
+                        self.assertLess(time.monotonic(), deadline, "worker published no state")
+                        time.sleep(0.01)
+                    manifest, _ = validate_manifest(
+                        single_shard_manifest(cmd=[sys.executable, "-c", "pass"], cwd=str(ws), cores=1,
+                                              mem_gib=0.5, no_writes=True, after=[]),
+                        base_dir=ws, queue_cfg=qcfg)
+                    submit_commit(store, root / "git", manifest, job_id="event", queue_name="default", who="alice",
+                                  team="default", prio="medium", label="event")
+                    threads[1].start()
+                    deadline = time.monotonic() + 10.0  # a heartbeat would take 30 s
+                    while (store.get_job("event") or {}).get("state") != "done":
+                        self.assertLess(time.monotonic(), deadline, "local handoffs waited for a heartbeat")
+                        time.sleep(0.01)
+            finally:
+                for process in (disp, worker):
+                    process._stop = True
+                    process._wake_serve()
+                for thread in threads:
+                    if thread.ident is not None:
+                        thread.join(timeout=10.0)
+                        self.assertFalse(thread.is_alive(), "service did not stop")
+                store.close()
+            self.assertEqual(list((root / "h").glob("*.bell")), [])
 
     def test_remote_start_and_receipt_do_not_wait_for_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory() as td:

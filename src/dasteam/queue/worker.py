@@ -37,6 +37,7 @@ from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
 from . import archive, attempt_files, cache_prune, checkouts, gittree, source
+from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .runner import secret_env
@@ -261,6 +262,7 @@ class QueueWorker:
         # process lifetime: the daemon SSE thread can outlive one `serve` call during shutdown.
         self._wake_read: int | None = None
         self._wake_write: int | None = None
+        self._bell: Bell | None = None  # rung by the dispatcher of this host (`bell`)
         self._sse_thread: threading.Thread | None = None
         self._events_ready = threading.Event()
         # Capabilities (`capabilities.py`): the dispatcher's probes, from its command (never this
@@ -274,8 +276,13 @@ class QueueWorker:
             self._lock_fh = singleton.acquire(lock_p)
         except singleton.AlreadyRunning as e:
             raise RuntimeError(f"worker {self.name!r} for queue {self.queue_name!r} is already running: {e}") from e
+        if not isinstance(self.store, RemoteStore):  # else the store server's events wake it
+            self._bell = Bell(worker_bell(self.config.home, self.queue_name, self.name))
 
     def _release_lock(self) -> None:
+        if self._bell is not None:
+            self._bell.close()
+            self._bell = None
         for p, exit_fd in self._runner_procs.items():
             if p.poll() is None:
                 try:
@@ -321,11 +328,16 @@ class QueueWorker:
         wake_read = self._wake_read
         with selectors.DefaultSelector() as sel:
             sel.register(wake_read, selectors.EVENT_READ)
+            if self._bell is not None and (bell_fd := self._bell.fileno()) is not None:
+                sel.register(bell_fd, selectors.EVENT_READ, self._bell)
             for proc, exit_fd in self._runner_procs.items():
                 if exit_fd is not None:
                     sel.register(exit_fd, selectors.EVENT_READ, proc)
             ended = sel.select(max(0.25, interval_s))
         for key, _ in ended:
+            if isinstance(key.data, Bell):
+                key.data.silence()
+                continue
             if key.data is None:
                 try:
                     while os.read(wake_read, 4096):
@@ -1142,6 +1154,8 @@ class QueueWorker:
             # receipt payloads and idempotent acknowledgement stay in the ordinary worker state.
             self.store.set_queue_meta(queue_name=self.queue_name, key=worker_receipt_key(self.name),
                                       value={"t": publish_at, "tokens": sorted(notify)})
+            if not isinstance(self.store, RemoteStore):  # no store server announces that write
+                ring(dispatcher_bell(self.config.home, self.queue_name))
             self._receipts_notified.update(notify)
         return state
 

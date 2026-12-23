@@ -24,6 +24,7 @@ from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, log_files, record_from_series, run_events
 from . import capabilities as caps
 from . import source
+from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
 from ..platform.containment import CPU_CONTENTION_KEYS
@@ -389,6 +390,7 @@ class Dispatcher:
         self._wake = threading.Event()
         self._wake_read: int | None = None
         self._wake_write: int | None = None
+        self._bell: Bell | None = None  # rung by the worker of this host (`bell`)
         self._credit = ShardCredit()
         self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
@@ -477,6 +479,7 @@ class Dispatcher:
             self._lock_fh = singleton.acquire(self.config.home / f"dispatcher-{self.queue_name}.lock")
         except singleton.AlreadyRunning as e:
             raise RuntimeError(f"another dispatcher is already running for queue {self.queue_name!r}: {e}") from e
+        self._bell = Bell(dispatcher_bell(self.config.home, self.queue_name))
         self._write_lease()
         self._open_run_store()
 
@@ -645,7 +648,8 @@ class Dispatcher:
         self._worker_event_stores = current
 
     def _set_worker_cmd(self, wname: str, cmd: dict[str, Any]) -> None:
-        """Persist and announce a command through its worker's daemon when one is advertised."""
+        """Persist and announce a command: through its worker's daemon when one is advertised, else
+        by the bell a worker of this host listens to."""
         event_store = self._worker_event_stores.get(wname)
         if event_store is not None:
             try:
@@ -657,6 +661,7 @@ class Dispatcher:
                 # if the daemon wrote it but its response was lost.
                 pass
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(wname), value=cmd)
+        ring(worker_bell(self.config.home, self.queue_name, wname))
 
     def _rest(self, interval_s: float) -> None:
         """Wait for a worker's receipt event or the tick fallback."""
@@ -670,7 +675,11 @@ class Dispatcher:
         wake_read = self._wake_read
         with selectors.DefaultSelector() as sel:
             sel.register(wake_read, selectors.EVENT_READ)
+            if self._bell is not None and (bell_fd := self._bell.fileno()) is not None:
+                sel.register(bell_fd, selectors.EVENT_READ)
             woken = sel.select(max(MIN_REST_S, interval_s))
+        if self._bell is not None:
+            self._bell.silence()
         if woken:
             try:
                 while os.read(wake_read, 4096):
@@ -681,6 +690,9 @@ class Dispatcher:
 
     def _release_lock(self) -> None:
         """Release this dispatcher's resources after its source writer has stopped."""
+        if self._bell is not None:
+            self._bell.close()
+            self._bell = None
         if self._source_sweep_thread is not None:
             self._source_sweep_thread.join()
             self._source_sweep_thread = None
