@@ -238,13 +238,16 @@ dasteam rename-machine allegro alo-dev2
 queue run-data rebuild              # the trainer refuses the file made before the rename
 ```
 
-It refuses before changing anything while NEW is a worker's, a coordinator's, a weights row's or a
-trainer status key's name, and while this host's config still names OLD where it must name NEW (its
-`[machine] name`, a queue's `train_exclude` key, keeping the bound): it prints the line to change,
+It refuses before changing anything while NEW is a worker's, a coordinator's, a weights row's, a
+trainer status key's or a measured speed's name, and while this host's config still names OLD where
+it must name NEW (its `[machine] name`, a queue's `train_exclude` key, keeping the bound, a queue's
+`timeout_reference`): it prints the line to change,
 and runs once the config reads back right. It copies the store, the weights and the trainer's
 status to `<home>/rename-machine/<time>-OLD-NEW/`, deletes OLD's worker keys, renames OLD where it
 coordinates a queue, gives OLD's row of each weights file to NEW (the row follows the machine),
-renames OLD's keys in the trainer's status, appends the dated rename, and removes OLD's stale
+renames OLD's keys in the trainer's status, gives OLD's measured speed to NEW (the timeout
+factor follows the machine, [queue.md](queue.md#timeouts-per-machine)), appends the dated rename,
+and removes OLD's stale
 worker lock, attempts directory (moved into the copy) and cgroup on this host. It prints what is
 owed: the run-data rebuild, and on OLD's own host the config's `[machine] name` and the stale
 paths there. A rename is undone by renaming back, the later renames first.
@@ -270,8 +273,9 @@ a deploy does not fail. A dispatcher whose run-data file was made before the new
 rename does not write it (its runs go to the logs) and says that `queue run-data rebuild` is
 owed, as the trainer does.
 
-`dasteam forget-machine NAME` deletes the keys of a worker that is gone (state, command, receipt);
-it refuses while the worker runs, while a queued or running job names it, and while it
+`dasteam forget-machine NAME` deletes the keys of a worker that is gone (state, command, receipt)
+and its measured speed (when NAME was the `timeout_reference`, the factor is 1 everywhere until
+the reference is measured again); it refuses while the worker runs, while a queued or running job names it, and while it
 coordinates a queue.
 
 ## Operating tips

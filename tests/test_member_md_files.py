@@ -203,7 +203,7 @@ class TestMemberMdFilesStoreAndRPC(unittest.TestCase):
         reopened = LocalStore(cfg)
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 56)
+        self.assertEqual(SCHEMA_VERSION, 57)
         rec = reopened.record_member_md_file(
             agent="Saturn", machine="box-m", path="/repo/migrated.md", op="create", at=42.0
         )
