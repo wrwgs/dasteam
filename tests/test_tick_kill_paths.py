@@ -155,7 +155,7 @@ def _scenario_worker_stale(store: LocalStore) -> None:
 def _scenario_machine_only(store: LocalStore) -> None:
     """Not a kill path: the plan's `[machine] only` (ported onto the split's `_pick_worker`): a
     ready shard that requires nothing finds no memory on w0, and w1, which has room, takes only
-    torch shards: its wait names w1."""
+    torch shards: its wait is w0's memory, the block of the host that may take it (#6298)."""
     source = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS, "writes": {"a": []}}
     store.submit_job(queue_name="q", who="alice", team="default", prio="medium", job_id=JOB,
                      manifest={"workspace": WS, "source": source, "shards": [_spec("a")]})
@@ -249,7 +249,7 @@ class TestTickKillPaths(unittest.TestCase):
         self.assertIn(("kill", "cap"), events("cap_kill"))
         self.assertIn(("lost", "worker_stale"), events("worker_stale"))
         waits = [dict(e[3]).get("new") for tick in golden["machine_only"] for e in tick if e[:2] == ["event", "wait"]]
-        self.assertIn("only:w1:torch", waits)
+        self.assertIn("mem", waits)
 
 
 if __name__ == "__main__":

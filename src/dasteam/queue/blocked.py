@@ -30,7 +30,8 @@ POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
 # needs:<names> (no online host has them), needs-all:<names> (no online host has them all):
 # the job requires capabilities (`queue.capabilities.needs_reason`); pinned:<host>[:<reason>] (its
 # job's pinned host is offline, or may not run it: `queue.scheduler.plan`); only:<host>:<names>
-# (the host with room for it takes only shards that require one of the names: `[machine] only`).
+# (no other host may take it, and the host with room for it takes only shards that require one of
+# the names: `[machine] only`).
 NEEDS = "⚙"
 
 

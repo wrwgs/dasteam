@@ -1,7 +1,7 @@
 """`[machine] only = [<capability>...]`: the machine's worker publishes it, and the plan places on
 that machine only the shards that require one of those capabilities, and the builds such a shard
-needs there. A shard that requires none of them never goes there; when that machine is the only
-one with room for it, its wait reason says so."""
+needs there. A shard that requires none of them never goes there; when no other host may take it
+and that machine has room for it, its wait reason says so."""
 
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.blocked import describe
 from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.scheduler import Accounts, History, PlanEstimate, WorkerView, plan
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
 from test_git_source import worker_config
-from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, _Blocked
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, _Blocked, commit_of
 from test_requires import FakeCapWorker, _CapCase
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -70,19 +71,14 @@ class TestOnlyMachine(_OnlyCase):
         self.assertEqual((self.on_mac2(rows["B"]), self.on_mac2(rows["T1"]), self.on_mac2(rows["T2"])),
                          (False, False, True))
 
-    def test_the_wait_reason_names_the_only_machine_with_room(self) -> None:
+    def test_the_wait_reason_is_the_block_of_the_host_that_may_take_it(self) -> None:
+        """mac2 has room, but the shard waits for the coordinator's CPU (`TestWaitReason`)."""
         self.blocker(cores=1, expected_s=600)  # the coordinator's one core is busy
         self.submit("j", NO_BUILD_JOB[:1])
         self.rounds(2)
         row = self.rows(self.store.get_job("j"))["t1"]
-        self.assertEqual((row["state"], row["blocked_why"]), ("ready", "only:mac2:mac"))
+        self.assertEqual((row["state"], row["blocked_why"]), ("ready", "cpu"))
         self.assertEqual(describe("only:mac2:mac")[1], "mac2, which has room, takes only shards that require mac")
-        self.worker.script["F"] = [(10**6, {})]  # mac2 full too: the wait is the coordinator's CPU
-        self.submit("f", [{"id": "F", "cmd": PASS, "cores": 8, "expected_s": 30, "after": [], "requires": ["mac"]}],
-                    cores_budget=16)
-        self.until(lambda: self.rows(self.store.get_job("f"))["F"]["state"] == "running")
-        self.rounds(1)
-        self.assertEqual(self.rows(self.store.get_job("j"))["t1"]["blocked_why"], "cpu")
         self.release()
         job = self.ticks("j")
         self.assertEqual((job["state"], self.on_mac2(self.rows(job)["t1"])), ("done", False))
@@ -93,6 +89,27 @@ class TestOnlyMachine(_OnlyCase):
             self.assertEqual(queue_cli(["--home", str(self.root / "home"), "workers"]), 0)
         line = next(ln for ln in out.getvalue().splitlines() if ln.startswith("mac2"))
         self.assertIn(" only=mac", line)
+
+
+class TestWaitReason(unittest.TestCase):
+    def test_the_block_of_a_host_that_may_take_it(self) -> None:
+        """`plan()` alone (#6298): a shard that requires nothing finds no memory on the coordinator,
+        and mac2, which has room, takes only shards requiring `mac`: it waits for the coordinator's
+        memory, not for mac2."""
+        spec = {"id": "a", "kind": "task", "cmd": ["run", "a"], "cwd": "/w", "cores": 1, "expected_s": 60.0,
+                "writes": [], "pools": {}, "after": [], "key_exact": "c:a", "key_family": "f:a"}
+        job = {"id": "J", "state": "queued", "prio": "medium", "who": "alice", "team": "default",
+               "created_at": 100.0, "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": [spec]},
+               "shards": [{"shard_id": "a", "state": "ready", "ready_at": 100.0}]}
+
+        def est(cand: Any, worker: str | None) -> PlanEstimate:
+            return PlanEstimate(typical_gib=4.0, bound_gib=4.0, mean_gib=None, cores=1.0, expected_s=60.0)
+        workers = [WorkerView(name="coordinator", checkouts=True, cpu_budget=8.0, avail_room_gib=0.5),
+                   WorkerView(name="mac2", checkouts=True, cpu_budget=8.0, avail_room_gib=40.0,
+                              capabilities=frozenset({"mac"}), only=frozenset({"mac"}))]
+        res = plan(jobs=[job], running=[], accounts=Accounts(), history=History(), cfg=QueueConfig(), now=200.0,
+                   workers=workers, estimate=est)
+        self.assertEqual((res.starts, res.blocked_reasons), ([], {("J", "a"): "mem"}))
 
 
 class TestWorker(unittest.TestCase):

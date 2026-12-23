@@ -2807,9 +2807,9 @@ class _Plan:
             )
 
         def only_why() -> str | None:
-            """When `cand` waits: a machine with room for it that takes only shards requiring one
-            of its `only` capabilities (`ineligible_reason`, as if not weighed onto a host) is the
-            reason it names."""
+            """When no host may take `cand`: a machine with room for it that takes only shards
+            requiring one of its `only` capabilities (`ineligible_reason`, as if not weighed onto a
+            host) is the reason it names. While a host may take it, that host's block is the reason."""
             target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
             return next((why for w in self.worker_states
                          if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
@@ -2866,8 +2866,6 @@ class _Plan:
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
             return best, None
-        if (why := only_why()) is not None:
-            return None, why
         for pref in ("aged-hold", "mem", "cpu", "pace"):
             if pref in reasons:
                 return None, pref
