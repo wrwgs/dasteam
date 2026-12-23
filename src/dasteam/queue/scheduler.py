@@ -39,8 +39,10 @@ Core invariants:
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -49,7 +51,8 @@ import statistics
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig
 from .archive import build_key, first_estimate_s, rooted, whole_root
@@ -57,7 +60,7 @@ from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import write_sets_overlap
-from .mem_spread import W_ALL, Fit, MemSpread, run_id
+from .mem_spread import W_ALL, Fit, MemSpread, rows_version, run_id
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -133,6 +136,10 @@ def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -
     return (min(typical, decl) if measured else decl), decl, "declared"
 
 
+# A shard's part of `mapped_tree_charge`: (checkout, expected GiB, resident GiB).
+MappedPart = tuple[str | None, float | None, float]
+
+
 def mapped_tree_charge(parts: Any) -> float:
     """Mapped files still to load, in GiB, added linearly beside `committed_mem_gib`.
 
@@ -179,8 +186,25 @@ def running_charge(
     return (f"{job_id}:{est.checkout}", float(est.mapped_gib), max(0.0, float(resident)))
 
 
+def _last(rows: Sequence[dict[str, Any]], keep: Callable[[dict[str, Any]], bool], n: int) -> list[dict[str, Any]]:
+    """The last `n` of `rows` that `keep` takes, in their order; reads from the end until it has them."""
+    out: list[dict[str, Any]] = []
+    for r in reversed(rows):
+        if keep(r):
+            out.append(r)
+            if len(out) >= n:
+                break
+    out.reverse()
+    return out
+
+
 class History:
     """Learns memory bounds, mean cores, and median wall durations from measured runs.
+
+    Cost of a lookup: a tick estimates every waiting shard on every machine, so no lookup may read
+    all runs of a command or family each time. What is derived from such a list (its last typical
+    runs, its largest mapped size, its kill floor) is kept under the list's version (`_derived`),
+    so it is read once per change of the list, however many shards ask.
 
     A run ended by a memory path (`censored`) gives a lower bound of its peak: it widens its
     command's spread (`mem_spread.py`) and stays out of the typical values (the median peak, the
@@ -199,12 +223,28 @@ class History:
         self._has_adjusted: bool | None = None
         self._global_sample_cache: dict[bool, list[dict[str, Any]]] = {}
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
+        # (family?, key) -> what -> (version of its runs, what was derived from them) (`_of_runs`)
+        self._derived: dict[tuple[bool, str], dict[str, tuple[tuple[Any, ...], Any]]] = {}
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
         for r in self.rows:
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+
+    def _of_runs(self, family: bool, key: str, what: str, derive: Callable[[list[dict[str, Any]]], Any]) -> Any:
+        """`derive` of the runs of command `key` (or of family `key`), kept as `what` until a run of
+        it is recorded or leaves the window: O(1) while none did. `derive` reads those runs alone,
+        and the callers do not change what it returns."""
+        rows = (self._by_family if family else self._by_exact).get(key)
+        if not rows:
+            return derive([])
+        version = rows_version(rows)
+        kept = self._derived.setdefault((family, key), {})
+        got = kept.get(what)
+        if got is None or got[0] != version:
+            got = kept[what] = (version, derive(rows))
+        return got[1]
 
     def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
         workload = row.get("key_workload") if self.cfg.workload_identity else None
@@ -261,6 +301,9 @@ class History:
             self._has_adjusted = None
             for k in gone_keys:
                 self._peaks.pop(k, None)
+                self._derived.pop((False, k), None)
+            for k in dropped_families:
+                self._derived.pop((True, k), None)
         appended: list[dict[str, Any]] = []
         for r in new_rows:
             if r["recorded_at"] < cutoff:
@@ -302,21 +345,24 @@ class History:
     def censored_floor_gib(self, spec: dict[str, Any]) -> float:
         """The largest size a run of this command reached when a memory path ended it: a lower
         bound of its peak, which floors the combined reservation."""
-        rows = self._by_exact.get(self.memory_key(spec), [])
-        return max((float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0)
+        return self._of_runs(False, self.memory_key(spec), "censored_floor", lambda rows: max(
+            (float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0))
 
     def censored_private_floor_gib(self, spec: dict[str, Any]) -> float:
         """The private floor from this command's runs ended by a memory path: the largest of
         their private peaks, where a run has a private/mapped split, and of their total sizes,
         where it has none (the total it reached is an upper bound on its private size)."""
-        floor = 0.0
-        for row in self._by_exact.get(self.memory_key(spec), []):
-            if not self._censored(row):
-                continue
-            private = self._private_peak(row)
-            split = private is not None and self._adjusted_mapped(row) is not None
-            floor = max(floor, float(private) if split else float(row.get("anon_gib") or 0.0))  # type: ignore[arg-type]
-        return floor
+        def derive(rows: list[dict[str, Any]]) -> float:
+            floor = 0.0
+            for row in rows:
+                if not self._censored(row):
+                    continue
+                private = self._private_peak(row)
+                split = private is not None and self._adjusted_mapped(row) is not None
+                floor = max(floor, float(private) if split else float(row.get("anon_gib") or 0.0))  # type: ignore[arg-type]
+            return floor
+
+        return self._of_runs(False, self.memory_key(spec), "censored_private_floor", derive)
 
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
         return self.spread.global_fit(self.rows, self._valid_memory_sample)
@@ -393,19 +439,34 @@ class History:
         got = self._global_sample_cache.get(typical)
         if got is None:
             keep = self._typical_row if typical else self._valid_memory_sample
-            got = self._global_sample_cache[typical] = [r for r in self.rows if keep(r)][-200:]
+            got = self._global_sample_cache[typical] = _last(self.rows, keep, 200)
         return got
+
+    def _last_peaks(self, family: bool, key: str, typical: bool) -> list[float]:
+        """The sorted peaks of the last 20 valid memory samples of command (or family) `key`; with
+        `typical`, of its last 20 typical runs."""
+        keep = self._typical_row if typical else self._valid_memory_sample
+        return self._of_runs(family, key, "typical_peaks" if typical else "peaks",
+                             lambda rows: sorted(float(r["anon_gib"]) for r in _last(rows, keep, 20)))
+
+    def _last_means(self, family: bool, key: str) -> tuple[int, list[float]]:
+        """Of the last 20 typical runs of command (or family) `key`: how many there are, and the
+        time-averaged memory of those that measured it."""
+        def derive(rows: list[dict[str, Any]]) -> tuple[int, list[float]]:
+            last = _last(rows, self._typical_row, 20)
+            return len(last), [float(r["mean_gib"]) for r in last if r.get("mean_gib") is not None]
+
+        return self._of_runs(family, key, "means", derive)
 
     def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[list[float], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more); with
         `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
-        keep = self._typical_row if typical else self._valid_memory_sample
-        exact = [r for r in self._by_exact.get(key_exact, []) if keep(r)][-20:]
+        exact = self._last_peaks(False, key_exact, typical)
         if exact:
-            return sorted(float(r["anon_gib"]) for r in exact), f"exact({len(exact)})"
-        fam = [r for r in self._by_family.get(key_family, []) if keep(r)][-20:]
+            return exact, f"exact({len(exact)})"
+        fam = self._last_peaks(True, key_family, typical)
         if len(fam) >= 3:
-            return sorted(float(r["anon_gib"]) for r in fam), f"family({len(fam)})"
+            return fam, f"family({len(fam)})"
         return [], ""
 
     def mem_peak_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
@@ -467,10 +528,9 @@ class History:
         """The memory a run of this command holds averaged over its time (median of the recent
         runs that measured it, 3 or more), or None. A command at its peak only briefly has a
         mean far below it; a steady one has a mean close to it."""
-        rows = [r for r in self._by_exact.get(key_exact, []) if self._typical_row(r)][-20:]
-        if not rows:
-            rows = [r for r in self._by_family.get(key_family, []) if self._typical_row(r)][-20:]
-        means = [float(r["mean_gib"]) for r in rows if r.get("mean_gib") is not None]
+        n, means = self._last_means(False, key_exact)
+        if not n:
+            _, means = self._last_means(True, key_family)
         if len(means) < 3:
             return None
         return max(0.05, round(float(statistics.median(means)), 3))
@@ -653,14 +713,14 @@ class History:
     def _level_private(self, rows: list[dict[str, Any]]) -> tuple[list[float], float] | None:
         """The last 20 non-censored private peaks of one level and that level's largest adjusted
         mapped size, or None when the level has no adjusted mapped figure or no such peak."""
-        valid = [r for r in rows if self._valid_memory_sample(r)]
-        mapped = [m for r in valid if (m := self._adjusted_mapped(r)) is not None]
-        if not mapped:
+        mapped = max((m for r in rows if (m := self._adjusted_mapped(r)) is not None and self._valid_memory_sample(r)),
+                     default=None)
+        if mapped is None:
             return None
-        peaks = [p for r in valid if not self._censored(r) and (p := self._private_peak(r)) is not None]
+        peaks = _last(rows, lambda r: self._private_peak(r) is not None and self._typical_row(r), 20)
         if not peaks:
             return None
-        return peaks[-20:], max(mapped)
+        return [float(self._private_peak(r)) for r in peaks], mapped  # type: ignore[arg-type]
 
     def _global_private_level(self) -> tuple[float, int, float] | None:
         """The global private level `(typical, n, mapped)`: of the last `W_ALL` non-censored
@@ -723,8 +783,8 @@ class History:
         command's censored private floor (`censored_private_floor_gib`), whichever level
         qualifies."""
         key = self.memory_key(spec)
-        exact = self._level_private(self._by_exact.get(key, []))
-        family = None if exact is not None else self._level_private(self._by_family.get(spec["key_family"], []))
+        exact = self._of_runs(False, key, "level_private", self._level_private)
+        family = None if exact is not None else self._of_runs(True, spec["key_family"], "level_private", self._level_private)
         if exact is not None or (family is not None and len(family[0]) >= 3):
             peaks, mapped = exact if exact is not None else family  # type: ignore[misc]
             typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
@@ -745,10 +805,13 @@ class History:
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family
         (3 or more); None without such history."""
-        exact_ok = [float(r["wall_s"]) for r in self._by_exact.get(key_exact, [])[-20:] if int(r["exit_code"]) == 0]
+        def walls(rows: list[dict[str, Any]]) -> list[float]:
+            return [float(r["wall_s"]) for r in rows[-20:] if int(r["exit_code"]) == 0]
+
+        exact_ok = self._of_runs(False, key_exact, "walls", walls)
         if exact_ok:
             return max(1.0, float(statistics.median(exact_ok)))
-        fam_ok = [float(r["wall_s"]) for r in self._by_family.get(key_family, [])[-20:] if int(r["exit_code"]) == 0]
+        fam_ok = self._of_runs(True, key_family, "walls", walls)
         if len(fam_ok) >= 3:
             return max(1.0, float(statistics.median(fam_ok)))
         return None
@@ -756,9 +819,10 @@ class History:
     def _standard_rows(self, key_exact: str, key_family: str) -> list[dict[str, Any]]:
         """The last successful runs of this command, else of its family, when there are 3 or
         more of them; the runs its standards are measured on."""
-        rows = [r for r in self._by_exact.get(key_exact, []) if int(r["exit_code"]) == 0][-20:]
-        if not rows:
-            rows = [r for r in self._by_family.get(key_family, []) if int(r["exit_code"]) == 0][-20:]
+        def ok(r: dict[str, Any]) -> bool:
+            return int(r["exit_code"]) == 0
+
+        rows = _last(self._by_exact.get(key_exact, []), ok, 20) or _last(self._by_family.get(key_family, []), ok, 20)
         return rows if len(rows) >= 3 else []
 
     def standard_s(self, key_exact: str, key_family: str) -> float | None:
@@ -783,12 +847,16 @@ class History:
         return learned if learned is not None else max(1.0, float(declared_s))
 
     def mean_cores(self, key_exact: str, key_family: str, declared_cores: float) -> float:
-        exact = [float(r["mean_cores"]) for r in self._by_exact.get(key_exact, [])[-20:] if float(r["mean_cores"]) > 0]
-        if exact:
-            return max(0.25, float(statistics.mean(exact)))
-        fam = [float(r["mean_cores"]) for r in self._by_family.get(key_family, [])[-20:] if float(r["mean_cores"]) > 0]
-        if len(fam) >= 3:
-            return max(0.25, float(statistics.mean(fam)))
+        def mean(rows: list[dict[str, Any]]) -> tuple[int, float]:
+            cores = [c for r in rows[-20:] if (c := float(r["mean_cores"])) > 0]
+            return len(cores), max(0.25, float(statistics.mean(cores))) if cores else 0.0
+
+        n, cores = self._of_runs(False, key_exact, "mean_cores", mean)
+        if n:
+            return cores
+        n, cores = self._of_runs(True, key_family, "mean_cores", mean)
+        if n >= 3:
+            return cores
         return max(0.25, float(declared_cores))
 
     def shard_estimate(self, spec: dict[str, Any]) -> tuple[float, float]:
@@ -1690,6 +1758,11 @@ class RunningShardView:
             self.combined_typical_gib, self.combined_bound_gib, self.combined_mean_gib,
         )
 
+    @property
+    def mapped_part(self) -> MappedPart:
+        """This shard's part of `mapped_tree_charge`."""
+        return (self.checkout, self.mapped_gib, self.mapped_resident_gib)
+
     def remaining_s(self, now: float) -> float:
         """The time it is expected to run still (`expected_remaining_s`)."""
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
@@ -1746,6 +1819,7 @@ class CandidateShard:
     # None, the one `est` for every worker.
     estimator: Callable[[str | None], PlanEstimate] | None = field(default=None, repr=False, compare=False)
     _on: dict[str | None, PlanEstimate] = field(default_factory=dict, repr=False, compare=False)
+    _loads: dict[str | None, _MemLoad] = field(default_factory=dict, repr=False, compare=False)  # `load_on`
 
     @property
     def mem_item(self) -> tuple[float, ...]:
@@ -1947,12 +2021,67 @@ def _committed_with_charge(
     return host_commitment(items, parts, pending_factor)[0]
 
 
+class _MemLoad(NamedTuple):
+    """The memory a set of shards commits on a host, as sums a shard is added to in O(1): what
+    `host_commitment` computes from the whole list, for the checks a tick makes per waiting shard.
+    `linear`, `typical` and `tail_sq` are `_mem_terms` summed over the reservations admission
+    holds, `today_*` over the combined ones (`_item_sides`); `mapped` is each checkout's largest
+    expected and resident size (`mapped_tree_charge`), shared between loads and never changed."""
+
+    linear: float = 0.0
+    typical: float = 0.0
+    tail_sq: float = 0.0
+    today_linear: float = 0.0
+    today_typical: float = 0.0
+    today_tail_sq: float = 0.0
+    split: bool = False
+    mapped: Mapping[str, tuple[float, float]] = MappingProxyType({})
+
+    @classmethod
+    def of(cls, items: Iterable[tuple[float, ...]], parts: Iterable[MappedPart], pending_factor: float) -> _MemLoad:
+        """The load of shards given as their memory items and mapped parts, in one order."""
+        load = cls()
+        for item, part in zip(items, parts, strict=True):
+            load = load.plus(cls.one(item, part, pending_factor))
+        return load
+
+    @classmethod
+    def one(cls, item: tuple[float, ...], part: MappedPart, pending_factor: float) -> _MemLoad:
+        """One shard's load."""
+        pf = max(0.0, pending_factor)
+        held, today, split = _item_sides(item)
+        terms = _mem_terms(held, pf)
+        checkout, expected, resident = part
+        mapped = {checkout: (float(expected), float(resident or 0.0))} if checkout and expected is not None else {}
+        return cls(*terms, *(_mem_terms(today, pf) if split else terms), split, mapped)
+
+    def plus(self, other: _MemLoad) -> _MemLoad:
+        """Both loads on one host. O(1), and O(checkouts) when `other` raises a checkout's sizes."""
+        mapped = self.mapped
+        for checkout, (expected, resident) in other.mapped.items():
+            have = mapped.get(checkout)
+            if have is None or expected > have[0] or resident > have[1]:
+                mapped = {**mapped, checkout: (expected, resident) if have is None
+                          else (max(expected, have[0]), max(resident, have[1]))}
+        return _MemLoad(self.linear + other.linear, self.typical + other.typical, self.tail_sq + other.tail_sq,
+                        self.today_linear + other.today_linear, self.today_typical + other.today_typical,
+                        self.today_tail_sq + other.today_tail_sq, self.split or other.split, mapped)
+
+    @property
+    def committed_gib(self) -> float:
+        """The memory the host commits for it (`host_commitment`). O(checkouts)."""
+        held = _mem_total(self.linear, self.typical, self.tail_sq)
+        held += sum(max(0.0, expected - resident) for expected, resident in self.mapped.values())
+        return _smaller_commitment(_mem_total(self.today_linear, self.today_typical, self.today_tail_sq), held,
+                                   split=self.split)
+
+
 def _check_admission(
     cand: CandidateShard,
     *,
     cpu_avail: float,
     avail_room_gib: float,
-    active_mem_items: list[tuple[float, ...]],
+    load: _MemLoad,
     active_writes: list[tuple[WriteScope, list[str]]],
     running_pools: dict[str, int],
     total_running_count: int,
@@ -1961,12 +2090,10 @@ def _check_admission(
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
     worker: str | None = None,
-    mapped_parts: list[tuple[str | None, float | None, float]] | None = None,
-    cand_part: tuple[str | None, float | None, float] | None = None,
+    cand_load: _MemLoad | None = None,
 ) -> str | None:
-    """Why `cand` may not start on `worker` (its estimate there), None when it may.
-    The mapped charge of `mapped_parts` plus `cand_part` is added to the committed memory,
-    linearly, and is not scaled by the pending factor."""
+    """Why `cand` may not start on `worker` (its estimate there) beside the shards of `load`, None
+    when it may. `cand_load` is its own load there (`load_on`), made here when not given."""
     w_count = total_running_count if worker_running_count is None else worker_running_count
     pool_why = _pool_conflict(
         cand.spec.get("pools") or {},
@@ -1981,17 +2108,10 @@ def _check_admission(
         for scope, ws in active_writes:
             if _write_sets_conflict(cand_write_scope, cand.writes, scope, ws):
                 return "writes"
-    parts = [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0)]
-    new_committed = _committed_with_charge(
-        [*active_mem_items, cand.item_on(worker)], parts, cfg.mem_pending_factor,
-    )
-    if new_committed > avail_room_gib:
-        if w_count > 0:
-            return "mem"
-        cur_committed = _committed_with_charge(
-            active_mem_items, mapped_parts or [], cfg.mem_pending_factor,
-        )
-        if (avail_room_gib - cur_committed) < 1.0:
+    if cand_load is None:
+        cand_load = load_on(cand, worker, cfg)
+    if load.plus(cand_load).committed_gib > avail_room_gib:
+        if w_count > 0 or avail_room_gib - load.committed_gib < 1.0:
             return "mem"
     if cand.est_on(worker).cores > cpu_avail and w_count > 0:
         return "cpu"
@@ -2004,15 +2124,12 @@ def _fits_beside(
     *,
     cpu_avail: float,
     avail_room_gib: float,
-    active_mem_items: list[tuple[float, ...]],
+    load: _MemLoad,
     running_pools: dict[str, int],
     worker_running_count: int,
     worker_exclusive: int,
     cfg: QueueConfig,
     worker: str | None = None,
-    mapped_parts: list[tuple[str | None, float | None, float]] | None = None,
-    cand_part: tuple[str | None, float | None, float] | None = None,
-    held_part: tuple[str | None, float | None, float] | None = None,
 ) -> bool:
     """Whether `held` would still find its CPU, memory and pools on this worker (`worker`, by which
     both are estimated) with `cand` running there (`worker_running_count` / `worker_exclusive`: the
@@ -2020,19 +2137,10 @@ def _fits_beside(
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
-    both_committed = _committed_with_charge(
-        [
-            *active_mem_items,
-            cand.item_on(worker),
-            held.item_on(worker),
-        ],
-        [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0),
-         held_part if held_part is not None else (None, None, 0.0)],
-        cfg.mem_pending_factor,
-    )
+    both = load.plus(load_on(cand, worker, cfg)).plus(load_on(held, worker, cfg))
     return (
         cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail
-        and both_committed <= avail_room_gib
+        and both.committed_gib <= avail_room_gib
         and _pool_conflict(
             held.spec.get("pools") or {},
             pools_after,
@@ -2114,6 +2222,16 @@ def _stage1_jobcap_filter(
     return admissible, blocked
 
 
+def load_on(cand: CandidateShard, worker: str | None, cfg: QueueConfig) -> _MemLoad:
+    """`cand`'s own memory load when it starts on `worker`, from its estimate there; kept with the
+    estimates for the plan."""
+    got = cand._loads.get(worker)
+    if got is None:
+        got = cand._loads[worker] = _MemLoad.one(cand.item_on(worker), candidate_mapped(cand, worker=worker),
+                                                 cfg.mem_pending_factor)
+    return got
+
+
 @dataclass
 class _WorkerState:
     name: str
@@ -2122,12 +2240,11 @@ class _WorkerState:
     cpu_avail_raw: float
     cpu_avail: float
     avail_room_gib: float
-    active_mem_items: list[tuple[float, ...]]
+    load: _MemLoad  # of the shards running here, incl. starts this tick
     running: list[RunningShardView]
     running_count: int
     backpressure: str | None
     max_starts: int
-    mapped_parts: list[tuple[str | None, float | None, float]] = field(default_factory=list)
     exclusive_running: int = 0  # exclusive pool units running here, incl. starts this tick
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
@@ -2191,45 +2308,127 @@ class _WorkEnd:
             raise ValueError("freed_gib must be nonnegative")
 
 
-def _memory_s(
-    w: _WorkerState | WorkerView,
-    c: CandidateShard,
-    *,
-    work: list[_WorkEnd],
-    timeline: list[tuple[int, float, float]],
-    cfg: QueueConfig,
-) -> float:
+@dataclass
+class _WalkChunk:
+    """Up to `_MemWalk.CHUNK` consecutive ends of a memory walk: `left[j]` is the load of its ends from
+    `j` on, `freed[j]` the memory those before `j` free (one entry more than ends)."""
+    ends: list[_WorkEnd]
+    loads: list[_MemLoad]
+    left: list[_MemLoad] = field(default_factory=list)
+    freed: list[float] = field(default_factory=list)
+
+    def sums(self) -> _WalkChunk:
+        left = [_MemLoad()]
+        for load in reversed(self.loads):
+            left.append(left[-1].plus(load))
+        left.reverse()
+        self.left = left
+        self.freed = list(itertools.accumulate((e.freed_gib for e in self.ends), initial=0.0))
+        return self
+
+
+class _MemWalk:
+    """The memory of a host over the predicted ends of the work ahead on it, for `_memory_s`: the room
+    and the load left at each step, now and after each distinct end. Every candidate asks each host for it and
+    every placement adds an end, so neither may cost the whole work W: the ends are kept in chunks,
+    each with its own sums. An answer is a lookup of its chunk (O(log W)) and one addition; an end
+    added sums its chunk again and the totals over the chunks, O(CHUNK + W / CHUNK)."""
+
+    CHUNK = 64
+
+    def __init__(self, room_gib: float, work: Iterable[_WorkEnd], pending_factor: float) -> None:
+        self.room_gib = room_gib
+        self.pf = pending_factor
+        ends = sorted(work, key=lambda e: e.at_s)
+        loads = [_MemLoad.one(e.mem_item, e.part, pending_factor) for e in ends]
+        half = self.CHUNK // 2
+        self.chunks = [_WalkChunk(ends[i:i + half], loads[i:i + half]).sums() for i in range(0, len(ends), half)]
+        self.times = sorted({e.at_s for e in ends})
+        self._total()
+
+    def __len__(self) -> int:
+        """How many steps: now, and each distinct end."""
+        return len(self.times) + 1
+
+    def _total(self) -> None:
+        """The sums over the chunks: before each, the ends and the memory freed; after each, the load."""
+        self.starts = list(itertools.accumulate((len(c.ends) for c in self.chunks), initial=0))
+        self.freed = list(itertools.accumulate((c.freed[-1] for c in self.chunks), initial=0.0))
+        after = [_MemLoad()]
+        for c in reversed(self.chunks[1:]):
+            after.append(after[-1].plus(c.left[0]))
+        after.reverse()
+        self.after = after
+
+    def _chunk_at(self, at_s: float) -> int:
+        """The last chunk with an end at `at_s` or before, else the first."""
+        return max(0, bisect.bisect_right(self.chunks, at_s, key=lambda c: c.ends[0].at_s) - 1)
+
+    def add(self, end: _WorkEnd) -> None:
+        """Add one end, after those at the same time."""
+        load = _MemLoad.one(end.mem_item, end.part, self.pf)
+        t = bisect.bisect_left(self.times, end.at_s)
+        if t == len(self.times) or self.times[t] != end.at_s:
+            self.times.insert(t, end.at_s)
+        if not self.chunks:
+            self.chunks.append(_WalkChunk([end], [load]).sums())
+            self._total()
+            return
+        i = self._chunk_at(end.at_s)
+        chunk = self.chunks[i]
+        at = bisect.bisect_right(chunk.ends, end.at_s, key=lambda e: e.at_s)
+        chunk.ends.insert(at, end)
+        chunk.loads.insert(at, load)
+        if len(chunk.ends) > self.CHUNK:
+            half = len(chunk.ends) // 2
+            self.chunks.insert(i + 1, _WalkChunk(chunk.ends[half:], chunk.loads[half:]).sums())
+            del chunk.ends[half:], chunk.loads[half:]
+        chunk.sums()
+        self._total()
+
+    def step(self, n: int) -> tuple[float, float, int, _MemLoad]:
+        """Step `n` (0: now, else after the `n`-th distinct end): when it is, the room, how many
+        shards are left and their load."""
+        if not self.chunks:
+            return 0.0, self.room_gib, 0, _MemLoad()
+        at_s = self.times[n - 1] if n else 0.0
+        i = self._chunk_at(at_s) if n else 0
+        chunk = self.chunks[i]
+        j = bisect.bisect_right(chunk.ends, at_s, key=lambda e: e.at_s) if n else 0
+        return (at_s, self.room_gib + self.freed[i] + chunk.freed[j], self.starts[-1] - self.starts[i] - j,
+                chunk.left[j].plus(self.after[i]))
+
+
+def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk, cfg: QueueConfig) -> float:
     """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
     now. Core drain supplies the CPU term separately; the memory check is admission's own.
 
-    Removing ended work cannot increase either commitment side or its mapped charge, and frees
-    room, so admission is monotone over the timeline. Binary search makes O(log W) admission
-    checks instead of O(W); each check still aggregates at most W items. The end-time groups and
-    their room are cached per host and work version, so the search does not scan to find them."""
-    part = candidate_mapped(c, worker=w.name)
+    Ended work frees room and commits nothing, so the search takes admission as monotone over the
+    steps. (Not strictly: a checkout's resident size, which lowers the charge of the others mapping
+    it, ends with the shard that holds it.) Binary search makes O(log W) admission checks instead
+    of O(W), each over sums (`_MemWalk`), not over the work left."""
+    own = load_on(c, w.name, cfg)
     write_scope = c.write_scope(w.name)
-    low, high, first = 0, len(timeline) - 1, math.inf
+    low, high, first = 0, len(walk) - 1, math.inf
     while low <= high:
         mid = (low + high) // 2
-        i, t, room = timeline[mid]
-        active = work[i:]
+        at_s, room, left, load = walk.step(mid)
         why = _check_admission(
             c,
             cpu_avail=math.inf,
             avail_room_gib=room,
-            active_mem_items=[o.mem_item for o in active],
+            load=load,
             active_writes=[],
             cand_write_scope=write_scope,
             running_pools={},
-            total_running_count=len(active),
-            worker_running_count=len(active),
+            total_running_count=left,
+            worker_running_count=left,
             cfg=cfg,
             worker=w.name,
-            mapped_parts=[o.part for o in active],
-            cand_part=part,
+            cand_load=own,
         )
         if why is None:
-            first, high = t, mid - 1
+            first, high = at_s, mid - 1
         else:
             low = mid + 1
     return first
@@ -2248,13 +2447,7 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
     cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
-    part = candidate_mapped(cand, worker=ws.name)
-    new_comm = _committed_with_charge(
-        [*ws.active_mem_items, cand.item_on(ws.name)],
-        [*ws.mapped_parts, part],
-        cfg.mem_pending_factor,
-    )
-    mem_after = max(0.0, ws.avail_room_gib - new_comm)
+    mem_after = max(0.0, ws.avail_room_gib - ws.load.plus(load_on(cand, ws.name, cfg)).committed_gib)
     mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
     return (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6))
 
@@ -2358,8 +2551,8 @@ class _Plan:
                 cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
                 cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
                 avail_room_gib=float(w.avail_room_gib),
-                active_mem_items=[r.mem_item for r in w.running],
-                mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
+                load=_MemLoad.of((r.mem_item for r in w.running), (r.mapped_part for r in w.running),
+                                 cfg.mem_pending_factor),
                 running=list(w.running),
                 running_count=len(w.running),
                 backpressure=w.backpressure,
@@ -2595,7 +2788,7 @@ class _Plan:
                 cand,
                 cpu_avail=w.cpu_avail,
                 avail_room_gib=w.avail_room_gib,
-                active_mem_items=w.active_mem_items,
+                load=w.load,
                 active_writes=self.active_writes,
                 cand_write_scope=cand.write_scope(w.host),
                 running_pools=self.running_pools,
@@ -2604,8 +2797,6 @@ class _Plan:
                 worker_exclusive=w.exclusive_running,
                 cfg=self.cfg,
                 worker=w.name,
-                mapped_parts=w.mapped_parts,
-                cand_part=candidate_mapped(cand, worker=w.name),
             )
 
         def only_why() -> str | None:
@@ -2649,15 +2840,12 @@ class _Plan:
                     held_cand,
                     cpu_avail=w.cpu_avail,
                     avail_room_gib=w.avail_room_gib,
-                    active_mem_items=w.active_mem_items,
+                    load=w.load,
                     running_pools=self.running_pools,
                     worker_running_count=w.running_count,
                     worker_exclusive=w.exclusive_running,
                     cfg=self.cfg,
                     worker=w.name,
-                    mapped_parts=w.mapped_parts,
-                    cand_part=candidate_mapped(cand, worker=w.name),
-                    held_part=candidate_mapped(held_cand, worker=w.name),
                 )
             ):
                 refuse(w, "aged-hold")
@@ -2684,8 +2872,7 @@ class _Plan:
         c.tree = "home" if c.spec.get("apply") else "host"
         self.res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
-        w.active_mem_items.append(c.mem_item)
-        w.mapped_parts.append(candidate_mapped(c, worker=w.name))
+        w.load = w.load.plus(load_on(c, w.name, self.cfg))
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
@@ -2769,43 +2956,64 @@ class _Plan:
     def _fair_share(self, held: CandidateShard | None, shadow_time: float) -> None:
         """Stages 3 and 4 (below), under the hold `_aged_hold` set (`held`, `shadow_time`)."""
         # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
-        remaining = list(self.pool_cands)
-        while remaining:
-            # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
-            remaining.sort(key=self._fair_order)
-            picked: tuple[CandidateShard, _WorkerState] | None = None
-            for c in remaining:
-                if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
-                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
-                    self.host_why.pop((c.job_id, c.shard_id), None)
-                    continue
-                # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
-                if (
-                    held is not None
-                    and (c.job_id, c.shard_id) != self.res.aged_hold_for
-                    and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
-                ):
-                    held_writes = held.writes
-                    if held_writes and _write_sets_conflict(
-                        c.write_scope(), c.writes, held.write_scope(), held_writes,
-                    ):
-                        self.res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
-                        self.host_why.pop((c.job_id, c.shard_id), None)
-                        continue
-                chosen, why = self._pick_worker(c, held_cand=held, held_shadow=shadow_time)
-                if chosen is not None:
-                    self.res.blocked_reasons.pop((c.job_id, c.shard_id), None)
-                    picked = (c, chosen)
-                    break
-                if why == "pace":
-                    self.res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
-                else:
-                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = why or "no-worker"
-
-            if picked is None:
+        # A start only takes room (cores, memory, pools, pace, write sets, build keys), so a shard
+        # refused once this tick stays refused: it is not checked again after each start, only once
+        # more at the end, for the reason the last start left it with (and, should that check admit
+        # it after all, to start it). So a tick makes O(waiting) checks, not O(starts * waiting).
+        waiting = list(self.pool_cands)
+        refused: list[CandidateShard] = []  # those checked before the last start
+        while True:
+            got = self._first_admitted(waiting, held, shadow_time)
+            if got is not None:
+                i, w = got
+                self._commit(waiting[i], w)
+                refused += waiting[:i]
+                waiting = waiting[i + 1:]
+            elif refused:
+                waiting, refused = refused + waiting, []
+            else:
                 break
-            self._commit(picked[0], picked[1])
-            remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
+
+    def _first_admitted(self, waiting: list[CandidateShard], held: CandidateShard | None,
+                        shadow_time: float) -> tuple[int, _WorkerState] | None:
+        """Rank `waiting` in place by fair-share deficit (lower usage/weight ratio first, then
+        priority, then ready_at), and the index of the first that may start now with its worker; None
+        when none may. Records why each one before it may not."""
+        fair: dict[tuple[str, str, str], Any] = {}  # a member's key is the same for all its shards of a class
+
+        def order(c: CandidateShard) -> tuple[Any, ...]:
+            member = (c.team, c.prio, c.who)
+            if member not in fair:
+                fair[member] = self._fair_order(c)[0]
+            return (fair[member], PRIO_RANK[c.prio], c.ready_at)
+
+        waiting.sort(key=order)
+        for i, c in enumerate(waiting):
+            key = (c.job_id, c.shard_id)
+            if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
+                self.res.blocked_reasons[key] = "jobcap"
+                self.host_why.pop(key, None)
+                continue
+            # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
+            if (
+                held is not None
+                and key != self.res.aged_hold_for
+                and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
+                and held.writes
+                and _write_sets_conflict(c.write_scope(), c.writes, held.write_scope(), held.writes)
+            ):
+                self.res.blocked_reasons[key] = "aged-hold-writes"
+                self.host_why.pop(key, None)
+                continue
+            chosen, why = self._pick_worker(c, held_cand=held, held_shadow=shadow_time)
+            if chosen is not None:
+                self.res.blocked_reasons.pop(key, None)
+                return i, chosen
+            if why == "pace":
+                self.res.blocked_reasons.setdefault(key, "pace")
+            else:
+                self.res.blocked_reasons[key] = why or "no-worker"
+        return None
 
 
 @dataclass
@@ -2838,10 +3046,8 @@ class _Placement:
     ahead: dict[str, float] = field(default_factory=dict)
     # Per host: the cores of the shards placed on it earlier in this pass, not started (`_cores_free`).
     placed_cores: dict[str, float] = field(default_factory=dict)
-    # Per host: its running shards and earlier placements, by predicted end (`_memory_work`).
-    memory_ends: dict[str, list[_WorkEnd]] = field(default_factory=dict)
-    # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
-    memory_timelines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
+    # Per host: the memory over the ends of its running shards and the earlier placements (`_memory_walk`).
+    memory_walks: dict[str, _MemWalk] = field(default_factory=dict)
     # The placement of each candidate placed.
     targets: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     # Each shard as a candidate for its estimates: the plan's candidates, and others as asked (`_shard_cand`).
@@ -2889,52 +3095,25 @@ class _Placement:
                 got.estimator = functools.partial(self.plan.estimate, got)
         return got
 
-    def _memory_work(self, w: _WorkerState) -> list[_WorkEnd]:
-        """The work ahead on `w` for placement's memory walk, initialized from what runs there and
-        extended by each placement on it earlier in this pass."""
-        got = self.memory_ends.get(w.host)
+    def _memory_walk(self, w: _WorkerState) -> _MemWalk:
+        """The memory of `w` over the work ahead on it: what runs there, extended by each placement
+        on it earlier in this pass (`_record_end`)."""
+        got = self.memory_walks.get(w.host)
         if got is None:
-            got = self.memory_ends[w.host] = sorted(
-                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item,
-                          (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
-                 for r in w.running),
-                key=lambda e: e.at_s,
-            )
-        return got
-
-    def _memory_timeline(self, w: _WorkerState) -> list[tuple[int, float, float]]:
-        """The distinct ends of this work version and the room at each, computed once per host."""
-        got = self.memory_timelines.get(w.host)
-        if got is not None:
-            return got
-        work = self._memory_work(w)
-        got = []
-        room, i, at = w.avail_room_gib, 0, 0.0
-        while i < len(work):
-            got.append((i, at, room))
-            at = work[i].at_s
-            while i < len(work) and work[i].at_s == at:
-                room += work[i].freed_gib
-                i += 1
-        got.append((len(work), at, room))
-        self.memory_timelines[w.host] = got
+            got = self.memory_walks[w.host] = _MemWalk(
+                w.avail_room_gib,
+                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item, r.mapped_part, r.mem_gib) for r in w.running),
+                self.plan.cfg.mem_pending_factor)
         return got
 
     def _memory_wait(self, w: _WorkerState, c: CandidateShard) -> float:
-        return _memory_s(w, c, work=self._memory_work(w), timeline=self._memory_timeline(w), cfg=self.plan.cfg)
+        return _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg)
 
     def _record_end(self, w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
         """Record one chosen placement once, for the candidates placed after it."""
         end_s = start_s + run_s
-        if math.isinf(end_s):
-            return
-        work = self._memory_work(w)
-        work.append(_WorkEnd(
-            end_s, c.item_on(w.name),
-            candidate_mapped(c, worker=w.name),
-        ))
-        work.sort(key=lambda e: e.at_s)
-        self.memory_timelines.pop(w.host, None)
+        if not math.isinf(end_s):
+            self._memory_walk(w).add(_WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name)))
 
     def _ahead(self, w: _WorkerState) -> float:
         got = self.ahead.get(w.host)

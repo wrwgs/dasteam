@@ -577,6 +577,42 @@ class TestRollsOnce(unittest.TestCase):
                 h.close()
 
 
+    def test_4_c_a_new_run_rolls_again_only_what_it_changes(self) -> None:
+        """A run of the waiting shards' family that leaves the default's estimate as it was rolls
+        nothing; one that moves it rolls each once per host. The memo holds one entry per waiting
+        shard and host whatever the number of runs recorded while they wait."""
+        with tempfile.TemporaryDirectory() as td:
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
+            try:
+                filled(h)
+                n = 3
+                h.submit("j-a", [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                                  "expected_s": 30} for i in range(n)])
+                family = h.store.get_job("j-a")["manifest"]["shards"][0]["key_family"]
+
+                def run(gib: float) -> dict[str, Any]:
+                    h.store.record_shard_history(
+                        queue_name=QUEUE, key_exact="another command", key_family=family, anon_gib=gib,
+                        mean_cores=1.0, wall_s=30.0, exit_code=0, recorded_at=time.time(), mean_gib=gib)
+                    h.tick(workers=False)
+                    return tick_events(h)[-1]["est"]
+
+                for _ in range(4):
+                    run(1.0)
+                kept = len(h.disp.estimator._memo)
+                for _ in range(5):
+                    est = run(1.0)
+                    self.assertEqual((est["rolls"], est["memo_hits"]), (0, n))
+                    self.assertEqual(len(h.disp.estimator._memo), kept)
+                for _ in range(12):  # more than half of the family's last 20 runs: its median moves
+                    est = run(3.0)
+                self.assertEqual(est["rolls"] + est["memo_hits"], n)
+                self.assertIn(n, [e["est"]["rolls"] for e in tick_events(h)[-12:]])
+                self.assertEqual(len(h.disp.estimator._memo), kept)
+            finally:
+                h.close()
+
+
 class TestNoPrediction(unittest.TestCase):
     def run_a(self, **kw: Any) -> Harness:
         td = tempfile.TemporaryDirectory()

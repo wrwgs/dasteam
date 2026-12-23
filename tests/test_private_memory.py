@@ -22,6 +22,7 @@ from dasteam.queue.scheduler import (
     PlanEstimate,
     RunningShardView,
     _WorkerState,
+    _MemLoad,
     _check_admission,
     _committed_with_charge,
     _fits_beside,
@@ -853,11 +854,10 @@ class FlagOffMatchesMain(unittest.TestCase):
         for room in (with_cand - 0.05, with_cand + 0.05):
             got = _check_admission(
                 self.cand, cpu_avail=100.0, avail_room_gib=room,
-                active_mem_items=self.items,
+                load=_MemLoad.of(self.items, self.parts, self.pf),
                 active_writes=[(r.write_scope(), r.writes) for r in self.running if r.writes],
                 cand_write_scope=self.cand.write_scope(),
                 running_pools={}, total_running_count=len(self.running), cfg=self.cfg,
-                mapped_parts=self.parts, cand_part=cand_part,
             )
             expect = "mem" if with_cand > room else None
             self.assertEqual(got, expect)
@@ -873,9 +873,8 @@ class FlagOffMatchesMain(unittest.TestCase):
             self.assertEqual(
                 _fits_beside(
                     self.cand, self.held, cpu_avail=100.0, avail_room_gib=room,
-                    active_mem_items=self.items, running_pools={},
+                    load=_MemLoad.of(self.items, self.parts, self.pf), running_pools={},
                     worker_running_count=len(self.running), worker_exclusive=0, cfg=self.cfg,
-                    mapped_parts=self.parts, cand_part=cand_part, held_part=held_part,
                 ),
                 fits,
             )
@@ -900,15 +899,14 @@ class FlagOffMatchesMain(unittest.TestCase):
         def empty_host(room: float) -> _WorkerState:
             return _WorkerState(
                 name=None, allow_exclusive=True, cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
-                active_mem_items=[], running=[], running_count=0, backpressure=None, max_starts=4)
+                load=_MemLoad(), running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertFalse(empty_host((bare + full) / 2.0).admits_when_empty(tiny, self.cfg))
         self.assertTrue(empty_host(full + 0.01).admits_when_empty(tiny, self.cfg))
 
         ws = _WorkerState(
             name=None, allow_exclusive=True, cpu_budget=8.0, cpu_avail_raw=6.0, cpu_avail=6.0, avail_room_gib=40.0,
-            active_mem_items=list(self.items), running=list(self.running),
+            load=_MemLoad.of(self.items, self.parts, self.pf), running=list(self.running),
             running_count=len(self.running), backpressure=None, max_starts=4,
-            mapped_parts=list(self.parts),
         )
         score = _worker_headroom_score(ws, self.cand, self.cfg)
         placed = _main_commitment(

@@ -51,8 +51,9 @@ class Estimator:
                                       Calibrator(source=outcome_log.path))
         self.outcomes = OutcomeRecorder(self.switch, outcome_log)
         # The plan's estimates of waiting shards by (weights version, job, shard, attempt, machine or
-        # the default's source, history version): kept from tick to tick while the shard waits in
-        # that attempt (`_plan_estimator`); the model's with its raw roll and the margins applied.
+        # the default's source): kept from tick to tick while the shard waits in that attempt, each
+        # with the version of the history it was made from (`_plan_estimator`), one per key; the
+        # model's with its raw roll, the default's estimate rolled from and the margins applied.
         self._memo: dict[tuple[Any, ...], Any] = {}
         self._roll_failed: str | None = None
         self._plan: Any = None  # this tick's estimator (`prepare`)
@@ -112,10 +113,12 @@ class Estimator:
                         stats: dict[str, Any]) -> Any:
         """The estimate of a shard not started yet on a worker for `plan()` this tick, from `pred`
         (source `src`), made once per shard and worker while the shard waits (`_memo`): kept
-        under the shard, its attempt, the machine, the weights' version and the version of the
-        history it is made from (`History.shard_inputs_version`), so that a tick estimates only
-        the shards new to it (or in a new attempt, or whose command or family has new runs) and
-        all after new weights. The default is the same on every worker. The model rolls beside
+        under the shard, its attempt, the machine and the weights' version, and made again when
+        the version of the history it is made from changes (`History.shard_inputs_version`), so
+        that a tick estimates only the shards new to it (or in a new attempt, or whose command or
+        family has new runs) and all after new weights. New runs roll the model again only when
+        they change its input, the default's estimate; else the kept roll is read against the
+        new history. The default is the same on every worker. The model rolls beside
         the shards running on the worker in the tick of the roll; the calibrator's margins are
         applied after the memo (a change of them recalibrates the kept roll, without a new
         roll). A roll that raises gives that shard the default's estimate (`default (error)`),
@@ -130,15 +133,15 @@ class Estimator:
                              if k[0] == stamp and attempts.get((k[1], k[2])) == k[3]}
 
         def default_of(cand: CandidateShard, why: str) -> PlanEstimate:
-            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), why,
-                   history.shard_inputs_version(cand.spec))
+            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), ("default", why))
+            version = history.shard_inputs_version(cand.spec)
             got = memo.get(key)
-            if got is None:
-                got = default_plan_estimate(history, cand.spec)
+            if got is None or got[0] != version:
+                est = default_plan_estimate(history, cand.spec)
                 if why != "default":
-                    got = dataclasses.replace(got, src=why)
-                memo[key] = got
-            return got
+                    est = dataclasses.replace(est, src=why)
+                got = memo[key] = (version, est)
+            return got[1]
 
         if not isinstance(pred, ModelPredictor):
             return lambda cand, worker: default_of(cand, src)
@@ -147,28 +150,28 @@ class Estimator:
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             machine = str(worker)
             spec = cand.spec
-            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine,
-                   history.shard_inputs_version(spec))
+            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine)
             try:
+                version = history.shard_inputs_version(spec)
                 got = memo.get(key)
-                if got is not None:
+                if got is not None and got[0] == version and got[1] == margins:
                     stats["memo_hits"] += 1
-                    raw, at_margins, est = got
-                    if at_margins != margins:
-                        est = pred.from_roll(raw, spec)
-                        memo[key] = (raw, margins, est)
-                    return est
-                if machine not in neighbours:
-                    neighbours[machine] = self.neighbours.running(machine, ("", ""))
-                d = default_estimate(history, spec)
-                t0 = time.perf_counter()
-                try:
-                    raw = pred.roll(spec, model_tokens(spec), machine, neighbours[machine], d)
-                finally:
-                    stats["rolls"] += 1
-                    stats["ms"] += (time.perf_counter() - t0) * 1000.0
+                    return got[4]
+                d = got[2] if got is not None and got[0] == version else default_estimate(history, spec)
+                if got is not None and got[2] == d:
+                    stats["memo_hits"] += 1
+                    raw = got[3]
+                else:
+                    if machine not in neighbours:
+                        neighbours[machine] = self.neighbours.running(machine, ("", ""))
+                    t0 = time.perf_counter()
+                    try:
+                        raw = pred.roll(spec, model_tokens(spec), machine, neighbours[machine], d)
+                    finally:
+                        stats["rolls"] += 1
+                        stats["ms"] += (time.perf_counter() - t0) * 1000.0
                 est = pred.from_roll(raw, spec)
-                memo[key] = (raw, margins, est)
+                memo[key] = (version, margins, d, raw, est)
                 return est
             except Exception as e:  # never fail a tick over a prediction
                 if str(e) != self._roll_failed:

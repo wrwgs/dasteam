@@ -1449,12 +1449,15 @@ class Dispatcher:
             return None
         by_id = {j["id"]: j for j in jobs}
         sources = {name for name, st in online.items() if (st or {}).get("archive")}
+        rows_of: dict[str, dict[str, dict[str, Any]]] = {}  # job id -> its rows by shard id, once per plan
 
         def fetch_from(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
             job = by_id.get(job_id)
             if job is None:
                 return None
-            rows = {s["shard_id"]: s for s in job["shards"]}
+            rows = rows_of.get(job_id)
+            if rows is None:
+                rows = rows_of[job_id] = {s["shard_id"]: s for s in job["shards"]}
             best: tuple[float, str, float | None] | None = None
             like = (online.get(host) or {}).get("platform")
             for r in job.get("build_hosts") or []:
