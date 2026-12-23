@@ -2863,14 +2863,15 @@ class Dispatcher:
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
         started_keys = set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}
-        for j in st.active_jobs:
-            for sh in j["shards"]:
-                key = (j["id"], sh["shard_id"])
-                new_why = st.plan_res.blocked_reasons.get(key)
-                if (sh["state"] == "ready" and new_why is not None and new_why != sh.get("blocked_why")
-                        and key not in st.preempted_keys and key not in started_keys):
-                    self.events.event("wait", st.now, job=j["id"], shard=sh["shard_id"], old=sh.get("blocked_why"),
-                                      new=new_why)
+        with self.events.batch():
+            for j in st.active_jobs:
+                for sh in j["shards"]:
+                    key = (j["id"], sh["shard_id"])
+                    new_why = st.plan_res.blocked_reasons.get(key)
+                    if (sh["state"] == "ready" and new_why is not None and new_why != sh.get("blocked_why")
+                            and key not in st.preempted_keys and key not in started_keys):
+                        self.events.event("wait", st.now, job=j["id"], shard=sh["shard_id"],
+                                          old=sh.get("blocked_why"), new=new_why)
 
         # Persist blocked_why annotations for `queue list` (keep `"preempted"` on freshly preempted shards)
         blocked_by_job: dict[str, list[dict[str, Any]]] = {}

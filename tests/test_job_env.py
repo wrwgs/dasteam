@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -24,8 +26,9 @@ from dasteam.adapters.base import (
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cli as queue_cli
-from dasteam.queue import runner
+from dasteam.queue import runner, scheduler
 from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.eventlog import QueueEventLog
 from dasteam.queue.worker import QueueWorker, worker_cmd_key
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
@@ -169,6 +172,53 @@ class TestJobWrites(unittest.TestCase):
             self.assertEqual(got, {s: f["writes_back"] for s, f in whole.items()})
             self.assertTrue(state["job_writes"])
             store.close()
+
+
+class TestKeptManifest(unittest.TestCase):
+    """An active job's manifest is parsed once while its text stays the same, with what follows from it."""
+
+    def test_kept_until_its_text_changes_or_its_job_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = LocalStore(load_config(home=Path(td) / "home", allow_unsafe_fs=True))
+            text = json.dumps({"workspace": "/w", "shards": [{"id": "a", "writes": ["/w/out"]}]})
+            m = store._manifest("j", text, "queued")
+            self.assertIs(store._manifest("j", text + "", "running"), m)
+            job = {"id": "j", "manifest": m}
+            with mock.patch.object(scheduler, "job_roots", wraps=scheduler.job_roots) as roots:
+                first = scheduler.execution_writes(job, m["shards"][0])
+                first.append("a caller's own")
+                self.assertEqual(len(scheduler.execution_writes(job, m["shards"][0])), 1)
+                self.assertEqual(roots.call_count, 1)
+            plain = scheduler.job_keys(job)
+            self.assertIs(scheduler.job_keys(job), plain)
+            self.assertIsNot(scheduler.job_keys({**job, "held_checkout": "t"}), plain)
+            changed = store._manifest("j", json.dumps({**m, "reasons": {}}), "running")
+            self.assertIn("reasons", changed)
+            self.assertEqual(changed.derived, {})
+            self.assertIs(type(copy.deepcopy(m)), dict)  # a copy may be changed: it keeps nothing
+            self.assertIs(type(store._manifest("j", text, "done")), dict)
+            self.assertEqual(store._manifests, {})
+            store.close()
+
+    def test_a_batch_of_events_is_one_write_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            seen: list[dict] = []
+            log = QueueEventLog(Path(td), "q", observer=seen.append)
+            with mock.patch.object(log, "_write", wraps=log._write) as write:
+                log.event("tick", 1.0)
+                with log.batch():
+                    log.event("wait", 1.0, shard="a")
+                    log.event("wait", 1.0, shard="b")
+                    self.assertEqual(len(seen), 3)
+                    other = threading.Thread(target=log.event, args=("sweep", 1.0))
+                    other.start()
+                    other.join()
+                with log.batch():
+                    pass
+                self.assertEqual(write.call_count, 3)
+            got = [json.loads(x) for x in log.path.read_text().splitlines()]
+            self.assertEqual([(e["ev"], e.get("shard")) for e in got],
+                             [("tick", None), ("sweep", None), ("wait", "a"), ("wait", "b")])
 
 
 class TestShareOfTheCpu(unittest.TestCase):

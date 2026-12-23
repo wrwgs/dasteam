@@ -12,7 +12,7 @@ from typing import Any
 
 from ..queue import source
 from ..queue.eventlog import QueueEventLog
-from ..queue.manifest import pin_refused_team
+from ..queue.manifest import KeptManifest, pin_refused_team
 from ..util import (
     atomic_write_bytes,
     Conflict,
@@ -32,6 +32,8 @@ from .common import SHARD_HISTORY_WINDOW_S, _job_id_candidates, _job_id_stamp
 
 # The runs a command's or family's typical wall time is taken from (`scheduler.typical_wall_s`).
 DIGEST_RUNS = 20
+# The active jobs' manifests a store keeps parsed (`_manifest`): as many as a dispatcher's tick lists.
+MANIFESTS_KEPT = 200
 
 
 # The ended jobs that have attempt files, for `sweep_attempt_files`. A job's row holds its whole
@@ -287,6 +289,21 @@ class QueueMixin:
             return str(e)
         return None
 
+    def _manifest(self, job_id: str, text: str, state: str) -> dict[str, Any]:
+        """Job `job_id`'s manifest `text`, parsed. That of an active job is kept while its text
+        stays the same (`queue prio` changes it): a dispatcher reads its active jobs twice a tick."""
+        if state not in ("queued", "running"):
+            self._manifests.pop(job_id, None)
+            return json.loads(text)
+        kept = self._manifests.get(job_id)
+        if kept is not None and kept[0] == text:
+            return kept[1]
+        manifest = KeptManifest(json.loads(text))
+        self._manifests[job_id] = (text, manifest)
+        for old in list(self._manifests)[:-MANIFESTS_KEPT]:
+            self._manifests.pop(old, None)
+        return manifest
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._tx(write=False) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -295,7 +312,7 @@ class QueueMixin:
             d = dict(row)
             d.pop("submitted", None)  # for audit only
             d.pop("approval_msg_id", None)  # store-internal: links pending approval to its request mail
-            d["manifest"] = json.loads(d["manifest"])
+            d["manifest"] = self._manifest(job_id, d["manifest"], d["state"])
             d["tree_unusable"] = json.loads(d["tree_unusable"] or "[]")
             d["cancel_shards"] = json.loads(d.pop("cancel_shards_json", "[]"))
             d["cancel_requested"] = bool(d["cancel_requested"])
