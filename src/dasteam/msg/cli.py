@@ -255,8 +255,8 @@ SHELL_RULE = ("One purpose per shell call. `rm` alone in its call, with absolute
               "A script goes in a file that you run, not inline.")
 
 # A sub-agent starts with a fresh context: the rules are in the skills, not in its brief.
-LOAD_FIRST = ("**Before anything else, load the `team` skill, and the skill of the repository you work in when it has one "
-              "(`verex` in a verex tree)**: with the Skill tool, or by reading its SKILL.md. The rules are there; "
+LOAD_FIRST = ("**Before anything else, load the `team` skill, and the skill of the repository you work in "
+              "when it has one**: with the Skill tool, or by reading its SKILL.md. The rules are there; "
               "this brief holds your task.")
 
 
