@@ -11,7 +11,7 @@ from typing import Any, Iterator
 from ..config import DasteamConfig, assert_sqlite_safe_fs
 from ..platform import singleton
 from ..util import StoreBusy, UsageError, now_ts, validate_topic
-from . import slowlog
+from . import checkpoint, slowlog
 from .artifacts import ArtifactStore
 
 from .common import _row_dict, _is_busy
@@ -597,6 +597,10 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         """Release the anchor connection (see `_init_db`)."""
         self._close_anchor()
 
+    def wal_bytes(self) -> int:
+        """The size of the WAL file (`dasteam status`)."""
+        return checkpoint.wal_bytes(self.db_path)
+
     def lock_holders(self, names: list[str]) -> dict[str, dict[str, Any] | None]:
         """The holder of each named daemon lock in this store's home (`platform.singleton.holder`):
         how a host whose store is remote sees the daemons that are one per store (`daemon.roles`).
@@ -620,6 +624,8 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         conn.execute("PRAGMA foreign_keys = ON")
         if not readonly:
             conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute(f"PRAGMA wal_autocheckpoint = {checkpoint.limit_pages(self.config.home)}")
+            conn.execute(f"PRAGMA journal_size_limit = {checkpoint.WAL_LIMIT_BYTES}")
         return conn
 
     @contextmanager
@@ -671,7 +677,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         exclusive lock, which stalls every other reader and writer, and the next
         open must rebuild the WAL index. With per-operation connections that
         happened whenever the database was momentarily idle; an open anchor in
-        any process prevents it, and checkpoints run as passive autocheckpoints
+        any process prevents it, and checkpoints are passive (`checkpoint`)
         instead. WAL mode is persistent in the file, so it is set only here.
         """
         conn = sqlite3.connect(

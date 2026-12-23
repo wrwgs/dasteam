@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig
-from ..store import slowlog
+from ..store import checkpoint, slowlog
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
 from . import gitserve
@@ -38,6 +38,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "record_coordinator",
     "list_attempt_files",
     "lock_holders",
+    "wal_bytes",
     "create_topic",
     "get_topic",
     "list_topics",
@@ -500,9 +501,15 @@ def serve_daemon(
     except ValueError:
         pass
 
+    stop, store = threading.Event(), LocalStore(config)
+    checkpoints = threading.Thread(target=checkpoint.run, args=(store, stop), name="checkpoints", daemon=True)
+    checkpoints.start()
     try:
         srv.serve_forever(poll_interval=0.5)
     finally:
+        stop.set()
+        checkpoints.join(timeout=5.0)
+        store.close()
         srv.server_close()
         if unix_socket and Path(unix_socket).exists():
             try:
