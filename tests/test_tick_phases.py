@@ -14,7 +14,9 @@ from typing import Any
 from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue.dispatcher import LOST_STALE_S, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec, _ShardRec
+from dasteam.queue.cli import _format_job_brief
+from dasteam.queue.dispatcher import (LOST_STALE_S, LOST_UNSEEN_MAX, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec,
+                                      _ShardRec)
 from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, RunningShardView, shard_specs
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
@@ -165,22 +167,35 @@ class TestReconcile(_Phases):
         self.assertEqual(self.disp._pending_remote_kills, {sr.key: ("w1", "tok1")})
 
     def test_a_run_an_online_worker_lost_sight_of_uses_up_no_attempt(self) -> None:
-        """Losses on an online worker run the shard again however many there were; those of a stale
-        worker, given up after 5 s, still count to `max_attempts`."""
+        """Losses on an online worker run the shard again, beyond `max_attempts`, until the fifth,
+        which fails it with a reason of its own; those of a stale worker, given up after 5 s, still
+        count to `max_attempts`."""
         job = self.submit(_spec("a"))
         most = self.disp.qcfg.max_attempts
 
-        def lose(att_n: int, *, online: bool) -> str:
-            jr, sr = self.running(job, idempotent=True, att_n=att_n, w_online=online)
+        def lose(att_n: int, *, online: bool, idempotent: bool = True) -> str:
+            jr, sr = self.running(job, idempotent=idempotent, att_n=att_n, w_online=online)
             self.disp._lost_since[sr.key] = self.now - (LOST_UNSEEN_S if online else LOST_STALE_S)
             self.disp._shard_lost(self.state(), jr, sr)
+            if sr.sh["state"] == "failed":
+                self.store.update_job_state(job_id=job["id"], state="failed", shards=jr.shard_updates)
             return str(sr.sh["state"])
 
-        n = most + 2
+        def brief() -> str:
+            return _format_job_brief(self.store.get_job(job["id"]), long_step_s=600.0, names={})
+
+        n = LOST_UNSEEN_MAX - 1
+        self.assertGreater(n, most)
         self.assertEqual([lose(i, online=True) for i in range(1, n + 1)], ["ready"] * n)
         got = [lose(n + i, online=False) for i in range(1, most + 1)]
         self.assertEqual(got, ["ready"] * (most - 1) + ["failed"])
         self.assertEqual(self.disp._unseen_losses, {})
+        self.assertIn("a [failed rc=137]", brief())
+
+        self.assertEqual([lose(i, online=True) for i in range(1, n + 2)], ["ready"] * n + ["failed"])
+        self.assertIn("a [failed]: lost 5 times on online workers", brief())
+        self.assertEqual(lose(1, online=True, idempotent=False), "failed")
+        self.assertIn("a [failed rc=137]", brief())
 
 
 class TestMemoryPressure(_Phases):
