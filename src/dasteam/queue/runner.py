@@ -24,6 +24,7 @@ from ..platform.containment import (
     disable_transparent_hugepages,
 )
 from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
+from ..platform.process import started as process_started
 from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
 from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
@@ -560,6 +561,9 @@ def run_attempt(token_path: str | Path) -> int:
     claim_data = {
         "token": spec["token"],
         "runner_pid": os.getpid(),
+        # What tells this runner from a later process with its pid: a worker restarted while it
+        # runs knows from it whether the attempt still runs (`QueueWorker._runner_runs`).
+        "runner_started": process_started(os.getpid()),
         "child_pid": child.pid,
         "pgid": pgid,
         "host": host_name(),
