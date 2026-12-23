@@ -45,15 +45,16 @@ file it writes (unlinks it first), so an output that is a hard link into a share
 written through. It copies archived hard links and makes fetched regular files owner-writable.
 Both need the `zstd` binary (`ZSTD`); without it they fail, and the queue builds.
 
-An archive holds what a build produced, never a checkout. So an output that is or holds the root of
-one of the job's repositories (`whole_root`; what a build that declares no outputs has) does not
-travel: with the products it holds the checkout's `.git` and the ignored files any other run left
-there, and what the build made cannot be told from them (a checkout keeps its ignored files from job
-to job, so an incremental build leaves good outputs untouched: its changes are not its outputs).
-The plan asks for no pack of such a build (`scheduler.outputs_travel`), and pack refuses it. Pack
-also refuses an output that holds a `.git` at any depth, file or directory: it belongs to one
-host's checkout, and the output without it is not what was built (git run in a clone that lost its
-`.git` acts on the repository around it).
+An archive holds what a build declared it produces, never a checkout. So the outputs of a build that
+declared none (`outputs_defaulted` in the manifest: its writes are the workspace or its packages) do
+not travel, nor does an output that is or holds the root of one of the job's repositories
+(`whole_root`): with the products such a tree holds the checkout's `.git` and the ignored files any
+other run left there, and what the build made cannot be told from them (a checkout keeps its ignored
+files from job to job, so an incremental build leaves good outputs untouched: its changes are not
+its outputs). The plan asks for no pack of either build (`scheduler.outputs_travel`), and pack
+refuses a whole root. Pack also refuses an output that holds a `.git` at any depth, file or
+directory: it belongs to one host's checkout, and the output without it is not what was built (git
+run in a clone that lost its `.git` acts on the repository around it).
 Fetch trusts no archive to keep this (older code packed them): it refuses one of a whole root, and
 stops at the first member that is no plain path, lies under none of the outputs the archive's
 record declares, has a `.git` in its path, or would be written through a symbolic link out of its

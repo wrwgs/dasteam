@@ -51,11 +51,12 @@ def _workers(*names: str) -> list[WorkerView]:
 
 
 def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False, via: str | None = None,
-             output: str = f"{WS}/out") -> dict[str, Any]:
+             output: str = f"{WS}/out", defaulted: bool = False) -> dict[str, Any]:
     """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown);
     `bound`: B's outputs are bound to the path they were built at (`bound_outputs`);
-    `output`: what B declares it writes."""
-    build = {**_spec("B", kind="build", writes=[output]), **({"bound_outputs": True} if bound else {})}
+    `output`: what B writes; `defaulted`: B declared no outputs, `output` is the default."""
+    build = {**_spec("B", kind="build", writes=[output]), **({"bound_outputs": True} if bound else {}),
+             **({"outputs_defaulted": True} if defaulted else {})}
     job = _job("j", [build, *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
                states={"B": "done"})
     job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": via,
@@ -91,8 +92,15 @@ class TestFetchOrBuild(unittest.TestCase):
         self.assertEqual(_ready(res), {600.0})
 
     def test_a_build_whose_output_is_the_whole_repository_is_built_not_fetched(self) -> None:
-        # What a build that declares no outputs has: its checkout, not what it produced.
+        # Its checkout, not what it produced.
         res = _plan([_backlog(output=WS)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual((res.fetch, res.packs), ({}, []))
+        self.assertEqual(_ready(res), {600.0})
+
+    def test_a_build_that_declared_no_outputs_is_built_not_fetched(self) -> None:
+        # Its default output below the repository's root (a workspace that is a subdirectory).
+        res = _plan([_backlog(defaulted=True)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual((res.fetch, res.packs), ({}, []))
         self.assertEqual(_ready(res), {600.0})

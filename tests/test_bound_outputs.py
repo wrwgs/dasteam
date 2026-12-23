@@ -44,6 +44,40 @@ class TestManifest(unittest.TestCase):
             _validate({**BUILD, "bound_outputs": "yes"})
 
 
+class TestDefaultedOutputs(unittest.TestCase):
+    """A build that declares no outputs: the manifest says so, and nothing it wrote travels."""
+
+    def _shards(self, shard: dict, **top: object) -> tuple[dict, dict[str, str]]:
+        """The validated `shard` of a job whose workspace is a subdirectory of its repository, and the roots."""
+        with tempfile.TemporaryDirectory() as repo:
+            raw = {"workspace": f"{repo}/sub", "shards": [shard], **top}
+            manifest, _ = validate_manifest(raw, base_dir=Path(repo), cores_budget=4, check_paths=False)
+            return manifest["shards"][0], {"self": repo}
+
+    def test_a_build_without_outputs_is_marked_and_does_not_travel(self) -> None:
+        bare = {"id": "b", "kind": "build", "cmd": ["cargo", "build"]}
+        for shard, top in ((bare, {}), ({**bare, "outputs": None}, {}), (bare, {"packages": ["pkg"]})):
+            spec, roots = self._shards(shard, **top)
+            self.assertIs(spec.get("outputs_defaulted"), True, (shard, top))
+            self.assertFalse(any(archive.whole_root(w, roots) for w in spec["writes"]))
+            self.assertFalse(outputs_travel(spec, roots), (shard, top))
+
+    def test_declared_outputs_and_tasks_are_not_marked(self) -> None:
+        for shard in (BUILD, {**BUILD, "outputs": ["."]}):
+            spec, roots = self._shards(shard)
+            self.assertNotIn("outputs_defaulted", spec)
+            self.assertTrue(outputs_travel(spec, roots), shard)
+        task, _ = self._shards({"id": "t", "kind": "task", "cmd": ["true"], "after": []})
+        self.assertNotIn("outputs_defaulted", task)
+
+    def test_a_stored_manifest_without_the_mark_keeps_the_whole_root_rule_and_the_key(self) -> None:
+        spec, roots = self._shards({"id": "b", "kind": "build", "cmd": ["cargo", "build"]})
+        old = {k: v for k, v in spec.items() if k != "outputs_defaulted"}
+        self.assertTrue(outputs_travel(old, roots))
+        self.assertFalse(outputs_travel(old, {"self": old["writes"][0]}))
+        self.assertEqual(archive_key({"b": spec}, "b", roots, "tree"), archive_key({"b": old}, "b", roots, "tree"))
+
+
 class TestQueueToml(unittest.TestCase):
     def test_a_node_carries_the_property_into_the_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as d:
