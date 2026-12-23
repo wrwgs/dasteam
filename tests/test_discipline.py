@@ -488,33 +488,18 @@ class TestDiscipline(unittest.TestCase):
                      "| The done-criterion is met | Finish (below) at once |"):
             self.assertIn(text, out)
         self.assertNotIn("{", out)  # every placeholder filled
+        # The brief tells a sub-agent to load the skills first, and no longer claims to be all it needs.
+        self.assertIn("**Before anything else, load the `team` skill, and the skill of the repository you work in "
+                      "when it has one (`verex` in a verex tree)**", out)
+        self.assertLess(out.index("load the `team` skill"), out.index("- Goal:"))
+        self.assertNotIn("all you need", out)
         # A member's task prints as a brief without the sub-agent card.
         self.msg("task", "add", "--to", "Hector", "--title", "Review", "--goal", "g", "--done", "d", "--cap", "1h",
                  "--result-to", "Priam", session="p-sid")
         out = self.msg("brief", "2")[1]
         self.assertIn("- Result to: Priam", out)
         self.assertNotIn("## Start", out)
-
-    def test_a_brief_prints_the_waiting_rules_the_team_skill_gives(self) -> None:
-        # Every brief, a sub-agent's or a member's, carries the waiting rules, from one file; the
-        # team skill, the other place the rules are written, names each command the file names.
-        for to in ("Hector.scout", "Hector"):
-            self.msg("--topic", "team-t", "task", "add", "--to", to, "--title", "Wait", "--goal", "g",
-                     "--done", "d", "--cap", "1h", "--result-to", "Priam", session="p-sid")
-        for task in ("1", "2"):
-            out = self.msg("brief", task)[1]
-            self.assertIn("## Waiting rules\n- Never poll GitHub", out)
-            for phrase in ("`msg pr watch <PR URL>`", "`msg run watch <run URL>`", "wait for the mail",
-                           "`queue wait <id>`", "Never `queue show` or `list` on a running job, `sleep`",
-                           "One purpose per shell call", "stop and report"):
-                self.assertIn(phrase, out)
-        rules = (Path(msg_cli.__code__.co_filename).parent / "waiting_rules.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(rules.splitlines()), 6)
-        skill = (Path(__file__).parent.parent / "skills" / "team" / "SKILL.md").read_text(encoding="utf-8")
-        for command in ("msg pr watch", "msg run watch", "queue wait", "queue show", "gh pr checks", "gh run watch",
-                        "sleep"):
-            self.assertIn(command, rules)
-            self.assertIn(command, skill)
+        self.assertNotIn("load the `team` skill", out)  # a member has loaded it
 
     def test_a_task_text_over_its_limit_is_refused_not_cut(self) -> None:
         # At its limit a field is stored whole; one character over, the task is refused with the
