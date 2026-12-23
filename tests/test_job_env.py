@@ -229,6 +229,78 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
 
 
 
+class TestWorkerSecretsStayWithTheWorker(unittest.TestCase):
+    """A shard's command starts without the secrets of its worker's environment (`[machine]`
+    `drop_env`, `pass_env`); a variable its manifest sets passes, whatever its name."""
+
+    HOST = {"DASTEAM_TOKEN": "s1", "GH_TOKEN": "s2", "SOME_API_KEY": "s3", "db_password": "s4", "JOB_TOKEN": "s5",
+            "KEPT_TOKEN": "kept", "TOKENIZERS_DIR": "/t", "MONKEY": "m", "PATHS": "p"}
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+
+    def load(self, machine: str):
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        git_root = self.root / "git"
+        (home / "config.toml").write_text(f'[machine]\nremote = "{git_root}"\n{machine}\n'
+                                          f'[queues.default]\ngit_root = "{git_root}"\n', encoding="utf-8")
+        return load_config(home=home, allow_unsafe_fs=True)
+
+    def run_shard(self, machine: str) -> tuple[dict[str, str], str]:
+        """The `HOST` variables a shard of a worker with the config `machine` got, its manifest
+        setting `JOB_TOKEN` (values are this test's own), and what `queue workers` prints."""
+        cfg = self.load(machine)
+        ws = _repo(self.root / "ws", {"a.txt": "a"})
+        dump = self.root / "env.json"
+        manifest = {"version": 2, "workspace": str(ws), "shards": [
+            {"id": "s", "kind": "task", "after": [], "cores": 1, "expected_s": 5, "mem_gib": 0.5,
+             "cmd": [sys.executable, "-c", DUMP, str(dump)], "env": {"JOB_TOKEN": "the job's"}}]}
+        (self.root / "m.json").write_text(json.dumps(manifest))
+        store = LocalStore(cfg)
+        self.addCleanup(store.close)
+        out = io.StringIO()
+        home = ["--home", str(self.root / "home")]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = queue_cli.run_cli([*home, "submit", "--who", "Alice", "--no-notify", "--manifest", str(self.root / "m.json")])
+        self.assertEqual(rc, 0, out.getvalue())
+        shown = io.StringIO()
+        with mock.patch.dict(os.environ, self.HOST), Cluster(store, cfg, self.root) as c:
+            [job] = c.run([j["id"] for j in store.list_jobs(queue_name="default", active_only=False)])
+            with contextlib.redirect_stdout(shown):
+                self.assertEqual(queue_cli.run_cli([*home, "workers"]), 0)
+        self.assertEqual(job["state"], "done")
+        return {k: v for k, v in json.loads(dump.read_text()).items() if k in self.HOST}, shown.getvalue()
+
+    def test_a_shard_gets_no_secret_of_its_worker_but_what_its_manifest_sets(self) -> None:
+        env, workers = self.run_shard('pass_env = ["KEPT_TOKEN"]')
+        self.assertEqual(env, {"JOB_TOKEN": "the job's", "KEPT_TOKEN": "kept", "TOKENIZERS_DIR": "/t",
+                               "MONKEY": "m", "PATHS": "p"})
+        # DASTEAM_TOKEN, GH_TOKEN, SOME_API_KEY, db_password and the worker's own JOB_TOKEN, by number only.
+        self.assertRegex(workers, r"secret-env=\d+")
+        self.assertFalse([k for k in self.HOST if k in workers], workers)
+
+    def test_drop_env_replaces_the_default_words_and_never_frees_dasteams_token(self) -> None:
+        env, _ = self.run_shard('drop_env = ["MONKEY"]\npass_env = ["DASTEAM_TOKEN"]')
+        self.assertNotIn("DASTEAM_TOKEN", env)
+        self.assertNotIn("MONKEY", env)
+        self.assertEqual(env["GH_TOKEN"], "s2")
+
+    def test_the_rule_by_name(self) -> None:
+        names = {*self.HOST, "GITHUB_PAT", "PATH", "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK"}
+        secret = {"DASTEAM_TOKEN", "GH_TOKEN", "SOME_API_KEY", "db_password", "JOB_TOKEN", "KEPT_TOKEN", "GITHUB_PAT",
+                  "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY"}
+        self.assertEqual(runner.secret_env(names, self.load("").machine.drop_env, []), secret)
+        self.assertEqual(runner.secret_env(names, [], []), {"DASTEAM_TOKEN", "DASTEAM_GIT_TOKEN"})
+
+    def test_the_settings_are_lists_of_names(self) -> None:
+        for bad in ('drop_env = "TOKEN"', 'pass_env = ["A B"]', "drop_env = [1]", 'pass_env = [""]'):
+            with self.assertRaisesRegex(ValueError, "must be a list of variable names"):
+                self.load(bad)
+
+
 class TestDaemonLaunchEnv(unittest.TestCase):
     def test_services_are_launched_without_the_agent_session(self) -> None:
         with tempfile.TemporaryDirectory() as td:

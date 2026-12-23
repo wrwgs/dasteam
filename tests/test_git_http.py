@@ -38,7 +38,8 @@ from test_results import WRITER, _metrics, _workspace_files
 
 TOKEN = "tok-" + os.urandom(12).hex()
 # The writer, also saying whether its command was given the token the runner fetches with.
-WRITER_ENV = WRITER + f"print('git token in env:', {gittree.GIT_TOKEN_ENV!r} in os.environ)\n"
+WRITER_ENV = WRITER + (f"print('git token in env:', {gittree.GIT_TOKEN_ENV!r} in os.environ)\n"
+                       "print('store token in env:', 'DASTEAM_TOKEN' in os.environ)\n")
 GIT_WRAPPER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexec "{git}" "$@"\n'
 
 
@@ -277,12 +278,15 @@ class TestHttpRemoteEndToEnd(_ServedCase):
             self.c.tick()
             self.c.tick()
             self.submit("j1")
-            job = self.c.run("j1")[0]
+            with mock.patch.dict(os.environ, {"DASTEAM_TOKEN": TOKEN}):  # the worker's, as its host sets it
+                job = self.c.run("j1")[0]
             self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
             w = next(s for s in job["shards"] if s["shard_id"] == "W")
             self.assertTrue(str(w["attempt_host"]).startswith(REMOTE_HOST_PREFIX), w["attempt_host"])
             self.assertIn("/.checkouts/", shard_log(self.store, job, "W"))
+            # The runner fetched and pushed with the token (`argv` below); its command has it in no variable.
             self.assertIn("git token in env: False", shard_log(self.store, job, "W"))
+            self.assertIn("store token in env: False", shard_log(self.store, job, "W"))
             self.assertIn("kept: no worker of machine laptop is online", "\n".join(results.summaries(job)))
             self.assertFalse((self.ws / "res" / "new.txt").exists())
             home_config = self.tmp / "home1" / "config.toml"

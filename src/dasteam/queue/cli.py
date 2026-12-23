@@ -1651,6 +1651,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "pressure_reason": val.get("pressure_reason"),
             "capabilities": val.get("capabilities"),
             "only": val.get("only") or [],  # it takes only shards that require one of these
+            "secret_env": val.get("secret_env"),  # how many variables it keeps from its shards as secrets
         })
         if val.get("cache_prune"):
             items[-1]["cache_prune"] = val["cache_prune"]
@@ -1674,11 +1675,12 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         code = f" code={str(it['commit'])[:12]}" if it.get("commit") else ""
         only = f" only={','.join(it['only'])}" if it["only"] else ""
         plat = f" {it['platform']}" if it.get("platform") else ""
+        sec = f" secret-env={it['secret_env']}" if it.get("secret_env") is not None else ""  # None: an older worker
         print(
             f"{it['name']:<14} {st:<12}{code}{plat} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-            f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{cos}"
+            f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{sec}{cos}"
         )
         for result in it.get("cache_prune", []):
             age = fmt_age(max(0.0, now - result["at"]))

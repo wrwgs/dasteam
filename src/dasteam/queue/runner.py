@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 from ..adapters.base import without_agent_identity
+from ..config import CREDENTIAL_ENV, SECRET_WORDS
 from ..platform.containment import (
     ContainmentBackend,
     apply_process_nice,
@@ -36,13 +38,26 @@ SHARD_ENV = (
 )
 
 
+def secret_env(names: Iterable[str], drop: Iterable[str], keep: Iterable[str]) -> set[str]:
+    """Which of the variables `names` hold the host's secrets, by name alone: dasteam's own
+    credentials, always, and those with a word of `drop` (`[machine] drop_env`) among the
+    `_`-separated words of the name, in either case, but not those named in `keep` (`pass_env`)."""
+    words = "|".join(re.escape(w) for w in drop)
+    secret = re.compile(rf"(?:^|_)(?:{words})(?:_|$)", re.IGNORECASE) if words else None
+    kept, own = set(keep), {*CREDENTIAL_ENV, gittree.GIT_TOKEN_ENV}
+    return {n for n in names if n in own or (secret is not None and n not in kept and secret.search(n))}
+
+
 def inherited_env(host_env: Mapping[str, str], spec: dict[str, Any]) -> dict[str, str]:
-    """What a shard's command keeps of the environment of the host that runs it (a dispatcher or a
-    worker, the same rule on both): not the agent session that started it, not the queue's
-    per-shard variables (`SHARD_ENV`), and none of the project's variables its submitter did not
-    have (the spec's `unset_env`, from `QueueGraph.carry_project_env`): a host's own value of one of
-    those never reaches the job. The spec's `env` is applied on top of this."""
-    unset = {str(k) for k in spec.get("unset_env") or []} | {gittree.GIT_TOKEN_ENV}  # the runner's own
+    """What a shard's command, a pack and a fetch keep of the environment of the worker that runs
+    them: not the agent session that started it, not the queue's per-shard variables
+    (`SHARD_ENV`), not the worker's secrets (`secret_env`, by the spec's `drop_env` and
+    `pass_env`), and none of the project's variables its submitter did not have (the spec's
+    `unset_env`, from `QueueGraph.carry_project_env`): a host's own value of one of those never
+    reaches the job. The spec's `env` is applied on top of this, whatever its names."""
+    drop = spec.get("drop_env")
+    unset = {str(k) for k in spec.get("unset_env") or []}
+    unset |= secret_env(host_env, SECRET_WORDS if drop is None else drop, spec.get("pass_env") or [])
     return {k: v for k, v in without_agent_identity(host_env).items() if k not in SHARD_ENV and k not in unset}
 
 
@@ -244,6 +259,9 @@ def run_gate(argv: list[str]) -> int:
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
     if spec.get("archive"):  # a pack or fetch of build outputs, run here (`archive`)
+        kept = inherited_env(os.environ, spec)  # as a shard's command: what it starts gets no secret
+        os.environ.clear()
+        os.environ.update(kept)
         if ident is not None:
             os.environ[archive.IDENT_ENV] = ident
         else:
