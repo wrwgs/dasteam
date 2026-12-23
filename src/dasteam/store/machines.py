@@ -199,9 +199,12 @@ class MachinesMixin:
             # machine when it is the reference).
             speed_moved = []
             for q, rec in speeds:
-                if old in rec["machines"]:
-                    rec["machines"][new] = rec["machines"].pop(old)
-                    rec["machines"] = dict(sorted(rec["machines"].items()))
+                if old in rec["machines"] or rec.get("reference") == old:
+                    if old in rec["machines"]:
+                        rec["machines"][new] = rec["machines"].pop(old)
+                        rec["machines"] = dict(sorted(rec["machines"].items()))
+                    if rec.get("reference") == old:  # the config names NEW already (`config_owed`)
+                        rec["reference"] = new
                     _write_speed(conn, q, rec)
                     speed_moved.append(q)
             alerts = _cache_alerts(conn, old)

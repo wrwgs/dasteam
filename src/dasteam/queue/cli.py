@@ -1693,10 +1693,10 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     now = now_ts()
     probes = _defined_capabilities(store, queue_name)
     rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
-    # The factor as the dispatcher fixes it at placement: the stored speeds against this
-    # config's reference (the coordinator's).
+    # The factor as the dispatcher fixes it at placement: the stored speeds against the reference
+    # the dispatcher last recorded with them.
     speeds = SpeedTable.from_record(store.get_queue_meta(queue_name=queue_name, key=SPEED_KEY))
-    reference = qcfg.timeout_reference
+    reference = speeds.reference
     items: list[dict[str, Any]] = []
     for row in rows:
         k = str(row.get("key") or "")
