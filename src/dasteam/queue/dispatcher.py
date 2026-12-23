@@ -399,8 +399,9 @@ class Dispatcher:
         only when it was measured later. A speed that moved by more than `speed.ALERT_CHANGE`
         against the stored one raises one alert (`speed.ALERT_KIND`, per machine)."""
         table = speed.SpeedTable.from_record(self.store.get_queue_meta(self.queue_name, speed.META_KEY))
-        changed = False
         ref = self.qcfg.timeout_reference
+        changed = table.reference != ref  # the record names the reference this dispatcher scales by
+        table = dataclasses.replace(table, reference=ref)
         for wname, st in sorted(worker_states.items()):
             try:
                 bench, at = float(st["bench_s"]), float(st["bench_at"])
