@@ -952,6 +952,9 @@ class QueueWorker:
                     continue
                 if not isinstance(spec, dict):
                     continue
+                shared = (cmd.get("job_writes") or {}).get(str(spec.get("job_id")))
+                if shared and isinstance(spec.get("writes_back"), dict):
+                    spec = {**spec, "writes_back": {**shared, **spec["writes_back"]}}
                 self._spawn_attempt({**spec, "worker_received_at": worker_received_at}, now)
                 if tok in self._units:
                     e = self._units[tok]
@@ -1072,6 +1075,7 @@ class QueueWorker:
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
+            "job_writes": True,  # its command may name a job's writes once (`dispatcher.job_writes`)
             "only": self.config.machine.only,  # it takes only shards that require one of these (`[machine]`)
             "machine": self.config.machine.name,  # the jobs submitted here are applied here
             # How many variables of its environment its shards do not get as secrets; never which.

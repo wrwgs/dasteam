@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dasteam.daemon import roles
@@ -24,7 +25,8 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import runner
-from dasteam.queue.worker import QueueWorker
+from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.worker import QueueWorker, worker_cmd_key
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 from cluster import Cluster
@@ -127,6 +129,45 @@ class TestSubmitterReachesTheToken(unittest.TestCase):
                     worker._spawn_attempt(spec, time.time())
                 [tok] = [json.loads(p.read_text()) for p in (root / "w").rglob("*.token.json") if f"tok-{who}"[-12:] in p.name]
                 self.assertEqual(tok.get("who"), who)
+            store.close()
+
+
+class TestJobWrites(unittest.TestCase):
+    """A job's declared writes go to a worker once per job, not in each of its runs."""
+
+    def test_a_run_gets_its_jobs_writes_from_the_command(self) -> None:
+        src = {"project": "0" * 16, "commit": "0" * 40, "tree": "1" * 40, "root": "/w",
+               "writes": {"b": ["out"], "s1": ["r1"], "s2": ["r2"]}}
+        shards = [{"id": "b", "kind": "build", "writes": ["/w/out"]}] + [
+            {"id": s, "kind": "task", "writes": [f"/w/r{s[1]}"], "after": ["b"]} for s in ("s1", "s2")]
+        job = {"id": "j1", "manifest": {"source": src, "shards": shards}, "shards": []}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default")
+            disp.qcfg.git_root = str(root / "git")
+            whole = {s: disp._writes_back_fields(job, shards[i], 1) for i, s in ((1, "s1"), (2, "s2"))}
+            self.assertEqual(whole["s1"]["writes_back"]["job_paths"], ["out", "r1", "r2"])
+            self.assertEqual(whole["s1"]["writes_back"]["build_paths"], ["out"])
+            runs = {f"tok-{s}": {"token": f"tok-{s}", "job_id": "j1", "shard_id": s,
+                                 **disp._writes_back_fields(job, shards[i], 1, once_per_job=True)}
+                    for i, s in ((1, "s1"), (2, "s2"))}
+            self.assertNotIn("job_paths", runs["tok-s1"]["writes_back"])
+            by_job = disp._job_writes(SimpleNamespace(active_jobs=[job]), runs, {})
+            self.assertEqual(by_job, {"j1": {"job_paths": ["out", "r1", "r2"], "build_paths": ["out"]}})
+            # Kept from the last command; none for runs that carry their own (a worker of before).
+            self.assertIs(disp._job_writes(SimpleNamespace(active_jobs=[]), runs, by_job)["j1"], by_job["j1"])
+            self.assertEqual(disp._job_writes(SimpleNamespace(active_jobs=[job]), {"t": {"job_id": "j1", **whole["s1"]}}, {}), {})
+
+            worker = QueueWorker(store, worker_config(cfg), name="w", containment=PosixPgidBackend(), work_home=root / "w",
+                                 checkouts_dir=root / "w" / "checkouts")
+            store.set_queue_meta("default", worker_cmd_key("w"), {"t": time.time(), "run": runs, "job_writes": by_job})
+            got = {}
+            with mock.patch.object(worker, "_spawn_attempt", lambda spec, now: got.update({spec["shard_id"]: spec["writes_back"]})):
+                state = worker.tick()
+            self.assertEqual(got, {s: f["writes_back"] for s, f in whole.items()})
+            self.assertTrue(state["job_writes"])
             store.close()
 
 

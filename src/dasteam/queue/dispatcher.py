@@ -171,6 +171,17 @@ def cpu_contended(wstate: dict[str, Any]) -> bool:
     return cores > 0 and float(wstate.get("busy_cores") or 0.0) >= CPU_FULL * cores
 
 
+def job_writes(job: dict[str, Any]) -> dict[str, list[str]]:
+    """What every run of a job with a commit is told of the whole job's writes (`writes_back`):
+    its declared ones (`job_paths`) and those of its builds (`build_paths`). They follow from the
+    manifest alone. A job of 700 writers has 280 KB of them, so a worker that takes them so
+    (its state's `job_writes`) gets them once per job in its command, not in each run."""
+    writes = job["manifest"]["source"].get("writes") or {}
+    builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
+    return {"job_paths": sorted({p for ps in writes.values() for p in ps}),
+            "build_paths": sorted({p for b, ps in writes.items() if b in builds for p in ps})}
+
+
 def _receipt_times(rec: dict[str, Any]) -> dict[str, float]:
     """The attempt's times its receipt carries (the runner's, and a worker's), with `dispatcher_at`:
     when this tick took the receipt; logged as `times` by the event that consumes the receipt
@@ -867,7 +878,8 @@ class Dispatcher:
             if cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
                 # The repository a build is rooted in: it runs without the others (`runner.run_gate`).
                 run_spec["source"]["rooted_in"] = self._job_keys(job).repositories.rooted.get(build)
-            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
+            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n,
+                                                     once_per_job=bool(worker_state.get("job_writes"))))
         elif cand.spec.get("apply"):
             # An apply row runs in the submitter's workspace on its machine, which fetches the
             # result from its own git server (`results`, `QueueWorker`).
@@ -1190,7 +1202,8 @@ class Dispatcher:
         pstate = next((x["state"] for x in job["shards"] if x["shard_id"] == pid), None)
         return f"the pack on {src} {'failed' if pstate == 'failed' else 'did not run'}"
 
-    def _writes_back_fields(self, job: dict[str, Any], spec: dict[str, Any], attempt: int) -> dict[str, Any]:
+    def _writes_back_fields(self, job: dict[str, Any], spec: dict[str, Any], attempt: int,
+                            *, once_per_job: bool = False) -> dict[str, Any]:
         """What a run of a job with a commit carries for its writes (`results`, docs/queue.md
         "Writes and results back"). A writer whose writes come back (`result_writers`): its
         declared paths, the ref of its result, the job's commit and the results of the writers it
@@ -1198,7 +1211,8 @@ class Dispatcher:
         starts; a worker pushes to its own `[machine] remote`, a submitter's `queue apply` fetches
         from its own). A shard that writes nothing it declared: the overlays and the job's
         declared writes (`job_paths`: what is no undeclared write). An apply row: the result it
-        applies. Nothing for a job without results."""
+        applies. Nothing for a job without results. `once_per_job`: without the job's own part
+        (`job_writes`), which the worker's command then holds."""
         src = job["manifest"].get("source")
         if not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or not self.qcfg.git_root:
             return {}
@@ -1227,11 +1241,10 @@ class Dispatcher:
             "max_file_bytes": int(self.qcfg.submit_untracked_max_mib * 2**20),
             "max_total_bytes": int(self.qcfg.submit_untracked_total_mib * 2**20),
         }
-        wb["job_paths"] = sorted({p for ps in (src.get("writes") or {}).values() for p in ps})
-        # The builds' outputs: ignored files under a declared path that are none of them are
+        # Of the builds' outputs: ignored files under a declared path that are none of them are
         # reported as not returned (`results.make_result`).
-        builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
-        wb["build_paths"] = sorted({p for b, ps in (src.get("writes") or {}).items() if b in builds for p in ps})
+        if not once_per_job:
+            wb.update(job_writes(job))
         return {"writes_back": wb}
 
     def _take_result(self, job: dict[str, Any], sh: dict[str, Any], spec: dict[str, Any], rec: dict[str, Any],
@@ -2756,7 +2769,19 @@ class Dispatcher:
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
+                if by_job := self._job_writes(st, new_run, pcmd.get("job_writes") or {}):
+                    new_cmd["job_writes"] = by_job
                 self._set_worker_cmd(wname, new_cmd)
+
+    @staticmethod
+    def _job_writes(st: TickState, runs: dict[str, dict[str, Any]],
+                    before: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, list[str]]]:
+        """`job_writes` of each job with a run in `runs` that goes without them, by job id: as the
+        last command had them (`before`), else from the job."""
+        ids = {str(r["job_id"]) for r in runs.values()
+               if isinstance(r.get("writes_back"), dict) and "job_paths" not in r["writes_back"]}
+        jobs = {j["id"]: j for j in st.active_jobs if j["id"] in ids and j["id"] not in before}
+        return {i: before[i] if i in before else job_writes(jobs[i]) for i in sorted(ids) if i in before or i in jobs}
 
     def _summaries(self, st: TickState, started_ns: int, ends: dict[str, int]) -> dict[str, Any]:
         """Admission control, the tick's event and summary, the waits, the accounts."""
