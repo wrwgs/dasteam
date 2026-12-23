@@ -330,6 +330,8 @@ class QueueMixin:
         active_only: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        """The newest `limit` jobs, newest first: by `rowid`, the order they were submitted in, since
+        `created_at` lies behind the manifest and sorting by it reads every job's manifest."""
         clauses: list[str] = []
         params: list[Any] = []
         if queue_name:
@@ -347,7 +349,7 @@ class QueueMixin:
         params.append(int(limit))
         with self._tx(write=False) as conn:
             jrows = conn.execute(
-                f"SELECT id FROM jobs {where} ORDER BY created_at DESC LIMIT ?", params
+                f"SELECT id FROM jobs {where} ORDER BY rowid DESC LIMIT ?", params
             ).fetchall()
             out: list[dict[str, Any]] = []
             for jr in jrows:
