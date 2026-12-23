@@ -488,12 +488,19 @@ class TestDiscipline(unittest.TestCase):
                      "| The done-criterion is met | Finish (below) at once |"):
             self.assertIn(text, out)
         self.assertNotIn("{", out)  # every placeholder filled
+        # The brief tells a sub-agent to load the skills first, and no longer claims to be all it needs.
+        self.assertIn("**Before anything else, load the `team` skill, and the skill of the repository you work in "
+                      "when it has one**", out)
+        self.assertNotIn("verex", out.split("- Goal:")[0])  # the core names no project
+        self.assertLess(out.index("load the `team` skill"), out.index("- Goal:"))
+        self.assertNotIn("all you need", out)
         # A member's task prints as a brief without the sub-agent card.
         self.msg("task", "add", "--to", "Hector", "--title", "Review", "--goal", "g", "--done", "d", "--cap", "1h",
                  "--result-to", "Priam", session="p-sid")
         out = self.msg("brief", "2")[1]
         self.assertIn("- Result to: Priam", out)
         self.assertNotIn("## Start", out)
+        self.assertNotIn("load the `team` skill", out)  # a member has loaded it
 
     def test_a_task_text_over_its_limit_is_refused_not_cut(self) -> None:
         # At its limit a field is stored whole; one character over, the task is refused with the

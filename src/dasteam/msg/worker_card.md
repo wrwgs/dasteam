@@ -3,7 +3,7 @@
 2. Take the task: `msg task update {task} --state in_progress --as {name}`.
 3. Name yourself on every queue command that acts (`run`, `submit`, `cancel`, `hold`, `resume`, `wait`, `prio`, `approve`, `deny`): pass `--who {name}`, or prefix that one command with `QUEUE_WHO={name}`. Shell state does not persist between tool calls, so an `export` does not reach the next command.
 
-Pass `--as {name}` on every `msg` command. This card is all you need of the team rules; read a project file only when a line below names it.
+Pass `--as {name}` on every `msg` command. The table and the steps below are the order of work; the rules are in the skills.
 
 ## While you work
 | When | Do | Never |

@@ -113,7 +113,7 @@ Details: [docs/team.md](docs/team.md), [docs/store.md](docs/store.md).
 
 **4.6 Status that stays true without timers.** Every re-arm of a root member's listener sets its status (`msg wait --status`), so status costs no extra call. A status is stale only after the member has worked 10 minutes past it; a member idling in a wait never goes stale. A stale status is named in notices given for other reasons and never forces a turn on its own.
 
-**4.7 Tasks are structured, and a task is a brief.** Ownership, ACK deadlines, states, backlog and linked PRs are rows, not mail threads. A task's brief fields (goal, done-criterion, cap) make `msg brief` print everything a sub-agent needs, with a worker card, so a sub-agent starts with a fresh context and loads no skill: inheriting the parent's context cost 2 to 2.4 times the tokens when measured over a week.
+**4.7 Tasks are structured, and a task is a brief.** Ownership, ACK deadlines, states, backlog and linked PRs are rows, not mail threads. A task's brief fields (goal, done-criterion, cap) make `msg brief` print everything a sub-agent needs, with a worker card, so a sub-agent starts with a fresh context and loads only the skills its brief names (the team skill, and the repository's own): inheriting the parent's context cost 2 to 2.4 times the tokens when measured over a week.
 
 **4.8 Sub-agents wait in slices.** A sub-agent cannot end its turn to wait, and CLIs cut long foreground commands, after which sub-agents were seen polling. So a sub-agent's waits return after 170 s with exit status 75, meaning "run the same command again": one cheap call per slice instead of an improvised loop.
 
@@ -254,7 +254,7 @@ Details: [docs/deployment.md](docs/deployment.md), [docs/workers.md](docs/worker
 
 Generic skills live in dasteam and are linked into each CLI by `dasteam install`; project-specific skills and `queue.toml` files stay in their repositories.
 
-- **[skills/team/SKILL.md](skills/team/SKILL.md)** for members: the every-turn loop, joining and the listener per CLI, one do/never table, delegating to a sub-agent. On demand: [manager.md](skills/team/references/manager.md), [architect.md](skills/team/references/architect.md), [trains.md](skills/team/references/trains.md), [restart.md](skills/team/references/restart.md). Sub-agents read none of it: `msg brief` prints their card.
+- **[skills/team/SKILL.md](skills/team/SKILL.md)** for members: the every-turn loop, joining and the listener per CLI, one do/never table, delegating to a sub-agent. On demand: [manager.md](skills/team/references/manager.md), [architect.md](skills/team/references/architect.md), [trains.md](skills/team/references/trains.md), [restart.md](skills/team/references/restart.md). A sub-agent loads it first: `msg brief` tells it to, and prints its card.
 - **[skills/queue/SKILL.md](skills/queue/SKILL.md)**: the queue first, one-call `queue run`, the job manifest, the exclusive pool, and sizing work outside the queue with `dasteam load`. On demand: [queue-toml.md](skills/queue/references/queue-toml.md).
 
 **How the skills are written**, from a week of measured behaviour: a rule is one table row (when, the exact command, what never to do); a rule the tool enforces is stated as the tool's behaviour; each rule is stated once, where its reader looks; general principles without a command were not followed.

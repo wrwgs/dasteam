@@ -5,7 +5,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 
 # Team Mailbox (`msg`)
 
-For members. A sub-agent does not read this: it runs `msg brief <task-id>` and follows what that prints.
+For members and sub-agents. A sub-agent runs `msg brief <task-id>`, which tells it to load this skill first, and follows both.
 
 ## Every turn
 1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail, and report with the re-arm in one command: `msg wait --status "waiting on Y" --free L6=1` (manager: add `--manager`; architect: no `--free`). `--status` is required on every `msg wait`. A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
@@ -68,7 +68,7 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 
 | When | Do | Never |
 |---|---|---|
-| Writing the launch prompt | The one line above | Join, wait or retire instructions of your own; "load the skills" |
+| Writing the launch prompt | The one line above | Join, wait or retire instructions of your own; "load the skills" (the brief tells it to, and which) |
 | It registered | Nothing | A go-ahead or confirmation mail |
 | It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
 | It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |
