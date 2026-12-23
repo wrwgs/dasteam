@@ -1131,6 +1131,9 @@ def build_parser() -> StrictQueueParser:
                           "train on the earlier ones")
     pte.add_argument("--logs", default=None,
                      help="read the event and series logs from this directory (a frozen copy) instead of the queue's")
+    pte.add_argument("--machine-vectors", choices=("config", "off", "on", "switch"), default="config",
+                     help="off: machine-generic; on: a vector per machine; switch: machine-generic up to the cutoff, "
+                          "per machine from there (default: the queue's predictor_per_machine)")
     pte.add_argument("--epochs", type=int, default=3, help="train-init passes (default: 3)")
     pte.add_argument("--batch", type=int, default=32, help="train-init runs per step (default: 32)")
     pte.add_argument("--shuffle", type=int, default=4096, help="train-init shuffle buffer (default: 4096)")
@@ -1877,7 +1880,7 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             replay=qcfg.train_replay if args.replay is None else args.replay,
             cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
             epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
-            as_json=bool(args.json))
+            machine_vectors=args.machine_vectors, as_json=bool(args.json))
     return run_train_init(config.home, config.logs_dir, queue_name, config.machine.name, qcfg,
                           epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                           include_unmatched=args.include_unmatched)

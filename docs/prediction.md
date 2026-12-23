@@ -77,13 +77,22 @@ A running shard is planned with the estimate made at its start (typical and rese
 A predictor answers what a set of shards will need on a machine over the next minutes: memory and CPU at a typical and a high level, remaining time, and the peak memory over the rest of the run. `[queues.<q>] predictor` picks it:
 
 - **`default`**: the history above.
-- **`model`**: a learned model, one for every shard. Its inputs are the shard's model tokens (hashed into 1,024 buckets of 16-dimensional vectors, plus its profile's): for a shard with a workload tag ([below](#tagged-workload-identity)) its workload tokens, else its command tokens, each prefixed `legacy:`; the mean vector of the other shards on the machine, elapsed time and neighbour count, the default's estimate at the shard's start (so the model learns a correction on top of it), the size of the shard's named `inputs`, and the machine's vector (one shared vector unless `predictor_per_machine`). One hidden layer of 48 gives quantiles 0.5 and 0.9 of memory, CPU and remaining time over the next interval and of the peak over the rest of the run. Its high estimates are moved by the calibrator's margins (below).
+- **`model`**: a learned model, one for every shard. Its inputs are the shard's model tokens (hashed into 1,024 buckets of 16-dimensional vectors, plus its profile's): for a shard with a workload tag ([below](#tagged-workload-identity)) its workload tokens, else its command tokens, each prefixed `legacy:`; the mean vector of the other shards on the machine, elapsed time and neighbour count, the default's estimate at the shard's start (so the model learns a correction on top of it), the size of the shard's named `inputs`, and the machine's vector (zero for every machine unless `predictor_per_machine`; [below](#per-machine-vectors)). One hidden layer of 48 gives quantiles 0.5 and 0.9 of memory, CPU and remaining time over the next interval and of the peak over the rest of the run. Its high estimates are moved by the calibrator's margins (below).
 
-The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256. A file of an older version (before the one vocabulary) or with the flag of the retired separate workload model is invalid and says why. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
+The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256, and the machine names with their rows follow the parameters. A file from before the one vocabulary (version 5 or older) or with the flag of the retired separate workload model is invalid and says why. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
 
 The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, machine) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
 
 `queue predictor` shows the predictor in force and its answer for the running shards.
+
+### Per-machine vectors
+
+Machines differ in how long a command runs and what it takes, not only in capacity: another chip, instruction set or operating system changes both. With `predictor_per_machine` the model has a vector of 4 values per machine, which moves its estimates for that machine; everything else it learns is shared.
+
+- **Rows by assignment.** The weights file holds a table from machine name to row (16 rows). A machine gets the first free row at the first run the trainer learns from it, and keeps it; no two machines share one. A machine without a row (not learned from yet, or the table full, which the trainer logs) has the zero vector.
+- **Switching on needs no retraining.** Every row starts at zero, which is what a machine-generic model uses for every machine. So the trainer, restarted with the setting on, resumes the machine-generic weights, writes them at once as per-machine ones with the same predictions, and the rows then learn from the runs that finish. Restart the trainer and the dispatcher together: each refuses the other mode's file.
+- **Switching off starts afresh**: the shared weights have by then adjusted to the vectors. Keep a copy of the weights file from before the switch to be able to return to it.
+- **The default's estimate is not per machine.** The history is kept per command over the runs of all machines, and this estimate is an input of the model: a slower machine's runs move it for the others, and the model corrects for that through the machine's vector.
 
 ## The trainer
 
@@ -135,7 +144,7 @@ stay. The model is unchanged.
 
 Settings are chosen by replaying the queue's own history, split in time and never at random:
 
-- **`queue train-eval [--half-life H] [--replay K] [--cutoff T] [--logs DIR]`** trains as `train-init` would up to the cutoff (default: the start of the most recent 20 % of runs), then follows the rest as `train-serve` does, and scores each later run at its start as the outcome log does: median error of the typical estimate and coverage of the high one, for peak, CPU and remaining time, for the calibrated model, the raw model and the default. It also reports how fast the model learns a command it had not seen. It is read-only; `--logs` reads a frozen copy.
+- **`queue train-eval [--half-life H] [--replay K] [--cutoff T] [--logs DIR] [--machine-vectors off|on|switch]`** trains as `train-init` would up to the cutoff (default: the start of the most recent 20 % of runs), then follows the rest as `train-serve` does, and scores each later run at its start as the outcome log does: median error of the typical estimate and coverage of the high one, for peak, CPU and remaining time, for the calibrated model, the raw model and the default. It also reports how fast the model learns a command it had not seen. It is read-only; `--logs` reads a frozen copy; `--machine-vectors switch` trains machine-generic up to the cutoff and per machine from there, as the live switch does, to compare with `off`.
 - **The switch rule** (`holdout.switch_rule`): the queue moves to the model only when, on each of peak, CPU and remaining time, the calibrated model's high estimate covers at least 90 % and its typical error is at most the default's. `train-eval` ends with this verdict.
 - The memory spread's constants (the t's degrees of freedom, the windows) were chosen the same way: by replaying recorded starts and counting the share of runs past their reservation at the target `alpha`.
 
@@ -258,7 +267,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `mem_pending_factor` | 1.0 | Weight of the running shards' growth to their typical peak |
 | `predictor` | `default` | `default` or `model` |
 | `predictor_max_age_s` | 86400 | Weights older than this are stale |
-| `predictor_per_machine` | false | A model vector per machine |
+| `predictor_per_machine` | false | A model vector per machine ([Per-machine vectors](#per-machine-vectors)) |
 | `workload_identity` | false | Key the memory history of tagged shards by their workload |
 | `workload_identity_profiles` | `[]` | Profiles whose tagged shards `workload_identity` applies to. An empty list allows every tagged profile |
 | `train_hosts` | `[]` | Hosts where `dasteam up` runs the trainer |

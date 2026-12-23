@@ -119,6 +119,16 @@ class TestTrainEval(unittest.TestCase):
         s = summary(rows)["all"]
         self.assertEqual((s["raw"]["n"], s["model"]["n"]), (40, 40))
 
+    def test_a_switch_at_the_cutoff_trains_generic_before_it_and_per_machine_after(self) -> None:
+        runs = [_run(A, 100.0 * i, 10.0, 1.0) for i in range(60)]
+        work = self.home / "w"
+        work.mkdir()
+        trainer = Trainer(work / "weights.bin", Dims(), seed=0)
+        evaluate(runs, trainer, work, half_life_h=0.0, replay=0, epochs=1, batch=8, shuffle=16, switch=True)
+        self.assertTrue(trainer.switched)
+        self.assertEqual(trainer.model.machine_rows, {runs[0].machine: 0})  # from the online steps only
+        self.assertGreater(float(trainer.model.machines.detach().abs().sum()), 0.0)
+
     def test_a_scored_run_is_rolled_with_its_input_size(self) -> None:
         work = self.home / "w"
         work.mkdir()

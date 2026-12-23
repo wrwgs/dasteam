@@ -317,6 +317,8 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
                   file=sys.stderr)
             spath = status_path(home, queue_name)
             status = resumed_status(trainer, spath, logs_dir, qcfg)
+            if trainer.switched:  # the predictor refuses the machine-generic file from now on
+                trainer.save(time.time())
             try:
                 serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping),
                       log=QueueTrainLog(logs_dir, queue_name),

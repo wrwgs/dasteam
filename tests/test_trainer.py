@@ -12,6 +12,7 @@ import unittest
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
@@ -30,6 +31,7 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
     from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, start_weights
+    from dasteam.train import serve as serve_module
     from dasteam.train.serve import (ReplayPool, StoreFollower, TrainerLock, TrainerRunning, lock_path, resumed_status,
                                      serve, weighted_sample)
 
@@ -111,7 +113,8 @@ class TestTrainer(unittest.TestCase):
             with torch.no_grad():
                 for p in (model.profiles, model.machines, model.tokens):
                     p.normal_(0.0, 0.3)
-            write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0)
+            model.machine_rows = {"moderato": 3} if per_machine else {}  # mac1 has no row: zero
+            write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0, machine_rows=model.machine_rows)
             w = ModelWeights(self.path)
             try:
                 sets = [
@@ -132,7 +135,7 @@ class TestTrainer(unittest.TestCase):
             finally:
                 w.close()
 
-    def test_machine_generic_by_default_and_resumed_only_the_same_way(self) -> None:
+    def test_machine_generic_by_default_and_per_machine_weights_are_not_resumed_generic(self) -> None:
         rng = random.Random(3)
         trainer = Trainer(self.path, seed=0)
         self.assertFalse(trainer.model.dims.per_machine)
@@ -145,10 +148,105 @@ class TestTrainer(unittest.TestCase):
                              trainer.model.forward_set([(BUILD, None, 3.0, DFLT, None)], "moderato").tolist())
         self.assertEqual(Trainer(self.path).steps, 10)
         other = Trainer(self.path, per_machine=True)
-        self.assertEqual((other.steps, other.model.dims.per_machine), (0, True))
-        self.assertEqual(other.resume_note, "weights trained machine-generic: starting afresh")
         other.consume(runs)
         self.assertGreater(float(other.model.machines.detach().abs().sum()), 0.0)
+        other.save(NOW)
+        back = Trainer(self.path)
+        self.assertEqual((back.steps, back.model.dims.per_machine), (0, False))
+        self.assertEqual(back.resume_note, "weights trained per machine: starting afresh")
+
+    SHARDS = [(BUILD, "rust", 0.0, DFLT, (12, 3 << 20)), (TEST, None, 40.0, (1.0, 2.0, 1.0, 30.0), None),
+              (("lake", "build"), "lean", 600.0, (12.0, 14.0, 1.0, 900.0), None)]
+
+    def _outputs(self, machine: str) -> tuple:
+        """Every output of the weights file for `SHARDS` (set and roll), as the dispatcher reads it."""
+        w = ModelWeights(self.path)
+        try:
+            return (w.raw_outputs(self.SHARDS, machine),
+                    [w.roll(t, prof, [TEST], machine, d, size) for t, prof, _, d, size in self.SHARDS])
+        finally:
+            w.close()
+
+    def _generic_weights(self, version: int = 7) -> list[RunRecord]:
+        rng = random.Random(3)
+        trainer = Trainer(self.path, seed=0)
+        runs = [replace(_run(kind, rng), machine=m) for m in ("allegro", "moderato") for kind in ("build", "test") * 5]
+        trainer.consume(runs)
+        trainer.save(NOW)
+        raw = bytearray(self.path.read_bytes())
+        raw[8:12] = version.to_bytes(4, "little")
+        self.path.write_bytes(bytes(raw))
+        return runs
+
+    def test_the_switch_to_per_machine_keeps_every_output_bit_for_bit(self) -> None:
+        for version in (6, 7):  # 6: as the trainer wrote it before the machine names
+            self._generic_weights(version)
+            machines = ("allegro", "moderato", "adagio")
+            before = {m: self._outputs(m) for m in machines}
+            trainer = Trainer(self.path, per_machine=True)
+            trainer.save(NOW)
+            self.assertEqual({m: self._outputs(m) for m in machines}, before)
+            self.assertEqual((trainer.steps, trainer.model.dims.per_machine, trainer.switched), (20, True, True))
+            self.assertEqual(trainer.resume_note, "resumed at step 20, switched from machine-generic to per machine")
+            sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path,
+                                 lambda _: None)
+            self.addCleanup(sw.close)
+            self.assertIsInstance(sw.predictor(History([]), NOW + 1), ModelPredictor)
+            again = Trainer(self.path, per_machine=True)
+            self.assertEqual((again.steps, again.switched), (20, False))
+
+    def test_after_the_switch_a_machine_changes_another_only_through_the_shared_weights(self) -> None:
+        runs = self._generic_weights()
+        trainer = Trainer(self.path, per_machine=True)
+        trainer.consume([r for r in runs if r.machine == "allegro"])
+        trainer.save(NOW)
+        self.assertEqual(trainer.model.machine_rows, {"allegro": 0})
+        table = trainer.model.machines.detach()
+        self.assertGreater(float(table[0].abs().sum()), 0.0)
+        self.assertEqual(float(table[1:].abs().sum()), 0.0)
+        allegro, moderato = self._outputs("allegro"), self._outputs("moderato")
+        self.assertNotEqual(allegro, moderato)
+        # moderato's outputs are those of the shared weights alone: the same file read machine-generic
+        write_weights(self.path, Dims(), trainer.model.params(), written_at=NOW, steps=1)
+        self.assertEqual(self._outputs("moderato"), moderato)
+
+    def test_machines_get_rows_in_the_order_learned_from_and_keep_them(self) -> None:
+        run = _run("test", random.Random(5))
+        said: list[str] = []
+        trainer = Trainer(self.path, Dims(machines=2, per_machine=True), exclude={"excluded": None}, say=said.append)
+        # moderato and adagio shared a row when names were hashed to 16 rows
+        trainer.consume([replace(run, machine=m) for m in ("excluded", "moderato", "adagio", "moderato")])
+        self.assertEqual((trainer.model.machine_rows, said), ({"moderato": 0, "adagio": 1}, []))
+        trainer.save(NOW)
+        again = Trainer(self.path, per_machine=True, say=said.append)
+        self.assertEqual(again.model.machine_rows, {"moderato": 0, "adagio": 1})
+        again.step_batch([replace(run, machine="third"), replace(run, machine="third")])
+        again.step(replace(run, machine="third"))
+        self.assertEqual(again.model.machine_rows, {"moderato": 0, "adagio": 1})
+        self.assertEqual(said, ["trainer: machine third gets no vector of its own: all 2 rows of the machine table "
+                                "are taken; it is predicted with the zero vector"])
+        again.save(NOW)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual(w.machine_vector("third"), (0.0,) * 4)
+
+    def test_rows_of_a_version_6_per_machine_file_are_cleared(self) -> None:
+        dims = Dims(per_machine=True)
+        write_weights(self.path, dims, [0.5] * dims.param_count, written_at=NOW, steps=4)
+        trainer = Trainer(self.path, per_machine=True)
+        self.assertEqual((trainer.steps, trainer.switched), (4, False))
+        self.assertEqual(float(trainer.model.machines.detach().abs().sum()), 0.0)
+
+    def test_train_serve_writes_the_switched_weights_at_once(self) -> None:
+        # the dispatcher refuses the machine-generic file as soon as the setting changes
+        self._generic_weights()
+        cfg = QueueConfig(name="qm", predictor="model", predictor_per_machine=True)
+        with (mock.patch.object(serve_module, "serve"), mock.patch.object(serve_module, "limit_resources"),
+              mock.patch.object(serve_module.signal, "signal"), mock.patch("sys.stderr")):
+            self.assertEqual(serve_module.run_train_serve(self.home, self.home / "logs", cfg), 0)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.steps, w.dims.per_machine), (20, True))
 
     def test_online_steps_learn_runs_and_the_core_reads_the_weights(self) -> None:
         rng = random.Random(7)
