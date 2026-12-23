@@ -78,6 +78,10 @@ class ContainmentBackend:
     def cleanup_unit(self, unit: dict[str, Any]) -> None:
         pass
 
+    def hold_services(self, pids: set[int]) -> None:
+        """Keep the managed shared services (`pids`: the servers and everything they run) to a
+        share of the CPU below the shards' when the machine is contended, where the backend can."""
+
     def protected_cpu_s(self) -> float | None:
         """CPU seconds used so far by the processes the kernel prefers to the queue's shards
         (cgroups weighted above the queue's), or None where nothing protects them: the queue
@@ -151,6 +155,10 @@ class CgroupV2Backend(ContainmentBackend):
 
     name = "cgroupv2"
 
+    # The `cpu.weight` of the managed services' cgroup, beside 100 for all the shards together:
+    # under contention a compile server gets at most a third of the queue's CPU.
+    SERVICES_WEIGHT = 50
+
     def __init__(self, root: Path) -> None:
         self.root = root  # <mount>/dasteam/work/<queue>: the shards' cgroups
         self.top = next((p for p in (root, *root.parents) if p.name == DELEGATED), root.parent)
@@ -185,6 +193,26 @@ class CgroupV2Backend(ContainmentBackend):
             except (OSError, ValueError):
                 continue
         return total if any_protected else None
+
+    def hold_services(self, pids: set[int]) -> None:
+        """Moves the managed services into `dasteam/services`, weighted `SERVICES_WEIGHT`, out of
+        `ctl`, whose worker and runners must not wait behind compilers. What a server starts later
+        is born there, so a tick normally only reads the list."""
+        if not pids:
+            return
+        cg = self.top / "services"
+        weight = str(self.SERVICES_WEIGHT)
+        try:
+            cg.mkdir(exist_ok=True)
+            if (cg / "cpu.weight").read_text(encoding="utf-8").strip() != weight:
+                (cg / "cpu.weight").write_text(weight, encoding="utf-8")
+        except OSError:
+            return
+        for p in sorted(pids - set(self._pids(cg))):
+            try:
+                (cg / "cgroup.procs").write_text(str(p), encoding="utf-8")
+            except OSError:
+                pass  # it ended
 
     @classmethod
     def detect(

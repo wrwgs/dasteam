@@ -362,6 +362,23 @@ class TestContainment(unittest.TestCase):
         self.assertIsNone(backend.protected_cpu_s())  # equal weights protect nobody
         self.assertIsNone(PosixPgidBackend().protected_cpu_s())
 
+    def test_managed_services_are_held_in_a_cgroup_weighted_below_the_shards(self) -> None:
+        services = self.mount / "dasteam" / "services"
+        services.mkdir(parents=True)
+        (services / "cpu.weight").write_text("100\n")
+        (services / "cgroup.procs").write_text("300\n")  # already there, as what the server forks is
+        backend = CgroupV2Backend(self.mount / "dasteam" / "work" / "q")
+        writes: list[tuple[str, str]] = []
+        with mock.patch.object(Path, "write_text", lambda path, text, *a, **k: writes.append((path.name, text))):
+            backend.hold_services({300, 301})
+            backend.hold_services(set())
+        self.assertEqual(writes, [("cpu.weight", "50"), ("cgroup.procs", "301")])
+        (services / "cpu.weight").write_text("50\n")
+        with mock.patch.object(Path, "write_text") as write:
+            backend.hold_services({300})  # nothing to change: only read
+        write.assert_not_called()
+        PosixPgidBackend().hold_services({300})  # no cgroups: nothing to hold them in
+
     def test_queue_memory_limit_without_swap(self) -> None:
         qdir = self.mount / "dasteam" / "work" / "default"
         qdir.mkdir(parents=True)

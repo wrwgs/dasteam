@@ -587,6 +587,18 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(host_capacity(QueueConfig(target_cpu=0.85, cpu_limit_cores=20.0), cores_effective=30.0,
                                        outside_busy_cores=0.0, mem_headroom_gib=60.0, queue_mem_room_gib=None)[0], 20.0)
 
+    def test_what_the_managed_services_use_is_off_the_cpu_budget(self) -> None:
+        def budget(outside: float, services: float) -> float:
+            return host_capacity(QueueConfig(target_cpu=0.9, cpu_limit_cores=22.5), cores_effective=24.0,
+                                 outside_busy_cores=outside, mem_headroom_gib=60.0, queue_mem_room_gib=None,
+                                 services_busy_cores=services)[0]
+        self.assertAlmostEqual(budget(2.0, 7.0), 12.6)  # 0.9 * 24 - 2 - 7
+        # The shards' limit is shared with the services: 22.5 - 7, though 0.9 * 30 cores would do.
+        self.assertAlmostEqual(host_capacity(QueueConfig(target_cpu=0.9, cpu_limit_cores=22.5), cores_effective=30.0,
+                                             outside_busy_cores=0.0, mem_headroom_gib=60.0, queue_mem_room_gib=None,
+                                             services_busy_cores=7.0)[0], 15.5)
+        self.assertEqual(budget(2.0, 30.0), 1.0)  # never below one core
+
     def test_statistical_admission_and_instant_crash_filtering(self) -> None:
         now = now_ts()
         # Instant non-OOM crashes (<2s, rc=1) do not dilute memory profile, while rc=3 mem kills do.

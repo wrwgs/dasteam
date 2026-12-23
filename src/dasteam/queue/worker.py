@@ -705,6 +705,7 @@ class QueueWorker:
         if self.services.managed:
             services_busy = self.services.busy_cores(
                 process_table(), {int(e["pgid"]) for e in self._units.values() if e.get("pgid")}, sample_t)
+            self.containment.hold_services(self.services.server_pids)
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
 
@@ -964,7 +965,7 @@ class QueueWorker:
             queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
         cpu_budget, avail_room = host_capacity(self.qcfg, cores_effective=metrics.cores_effective,
                                                outside_busy_cores=outside_busy, mem_headroom_gib=headroom,
-                                               queue_mem_room_gib=queue_mem_room)
+                                               queue_mem_room_gib=queue_mem_room, services_busy_cores=services_busy)
 
         mem_psi = self.containment.queue_mem_pressure()
         cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)
@@ -1054,6 +1055,7 @@ class QueueWorker:
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
+            "services_busy_cores": round(services_busy, 2),  # of the queue's: its managed servers'
             "throttled_cores": round(throttled_cores, 2),
             "mem_avail_gib": round(metrics.mem_avail_gib, 2),
             "mem_headroom_gib": round(headroom, 2),
