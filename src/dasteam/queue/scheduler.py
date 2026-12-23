@@ -40,6 +40,8 @@ Core invariants:
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
 import math
 import os
 import re
@@ -1045,18 +1047,35 @@ def source_identity(manifest: dict[str, Any]) -> str | None:
     return joined_identity(str(src["tree"]), {str(n): r.get("tree") for n, r in repos.items()})
 
 
-def checkout_key(job: dict[str, Any]) -> str:
+def checkout_key(job: dict[str, Any], builds: dict[str, str] | None = None) -> str:
     """The checkout job `job` runs in on a build server (docs/scheduling.md, "Build outputs per machine"):
-    one of its source identity, shared by every job of that identity there, unless the job's
-    writers return results, which change its tree: then its own (its id)."""
+    one of its source identity and build recipe (`build_recipe`, of its build keys `builds`), shared
+    by every job of both there; of the identity alone for a job without builds. A job whose writers
+    return results changes its tree: its checkout is its own (its id). A job that holds a checkout
+    keeps it until it ends: its key is that checkout's, as the build servers publish it
+    (`held_checkout`, `Dispatcher._note_held`), whatever rule it was leased by."""
     ident = source_identity(job["manifest"])
     if ident is None or result_writers(job):
         return str(job["id"])
-    return f"tree:{ident}"
+    if job.get("held_checkout"):
+        return f"tree:{job['held_checkout']}"
+    recipe = build_recipe(job, build_keys(job) if builds is None else builds)
+    return f"tree:{ident} recipe:{recipe}" if recipe else f"tree:{ident}"
+
+
+def build_recipe(job: dict[str, Any], builds: dict[str, str]) -> str | None:
+    """What the builds of job `job` (keys `builds`) leave in a checkout: a digest of the whole set
+    of (output path, build key) over all of them; None without builds. Two jobs of one source
+    identity and different recipes would replace each other's outputs, so they share no checkout.
+    The whole set, not path by path: declared outputs nest (one job's `.` holds another's `a/b`),
+    a job may write one path under several keys, and a build may write more than it declares."""
+    specs = {s["id"]: s for s in job["manifest"].get("shards") or []}
+    made = {(w, key) for b, key in builds.items() for w in execution_writes(job, specs[b]) or [""]}
+    return hashlib.sha256(json.dumps(sorted(made)).encode()).hexdigest()[:16] if made else None
 
 
 def shares_checkout(job: dict[str, Any]) -> bool:
-    """Whether job `job` runs in the checkout of its source identity, with the others of it."""
+    """Whether job `job` runs in a checkout it shares with the others of its key (`checkout_key`)."""
     return checkout_key(job) != str(job["id"])
 
 
@@ -1069,17 +1088,23 @@ class JobKeys:
     shares: bool
     builds: dict[str, str]
 
+    @property
+    def lease(self) -> str:
+        """The checkout as the build servers record it on its lease (`CheckoutPool.prepare`, `tree`)."""
+        return self.checkout.removeprefix("tree:")
+
 
 def job_keys(job: dict[str, Any]) -> JobKeys:
     """`JobKeys` of job `job`."""
-    ck = checkout_key(job)
+    builds = build_keys(job)
+    ck = checkout_key(job, builds)
     shares = ck != str(job["id"])
-    return JobKeys(ck, shares, build_keys(job) if shares else {})
+    return JobKeys(ck, shares, builds if shares else {})
 
 
 def build_keys(job: dict[str, Any]) -> dict[str, str]:
     """The build key of each build of a job with a commit (`archive.build_key`, of its source
-    identity): a build runs once per key per build server, across the jobs of that identity."""
+    identity): a build runs once per key per checkout, across the jobs that share it."""
     ident = source_identity(job["manifest"])
     if ident is None:
         return {}

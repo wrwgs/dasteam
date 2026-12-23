@@ -422,7 +422,7 @@ class QueueWorker:
             tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
                     "limit": self.checkouts.limit, "source": src, "job": job_id,
                     "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None,
-                    # Shared with the other jobs of its source identity, and the build outputs it
+                    # Shared with the other jobs of its key (`source`: `lease`), and the build outputs it
                     # relies on there (`checkouts`).
                     "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or []),
                     "repository_need_keys": {str(n): list(ks) for n, ks
@@ -1065,6 +1065,8 @@ class QueueWorker:
         # The build keys whose outputs a job may use here (`checkouts.CheckoutPool.keys`): a build
         # runs once per key per server.
         state["build_keys"] = self.checkouts.keys()
+        state["checkout_keys"] = self.checkouts.keys_by_checkout()
+        state["leases"] = self.checkouts.leases()  # by job: which checkout it holds (`Dispatcher._note_held`)
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:

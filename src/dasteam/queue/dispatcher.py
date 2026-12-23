@@ -60,6 +60,7 @@ from .scheduler import (
     result_writers,
     JobKeys,
     job_keys,
+    source_identity,
     output_checkouts,
     instance_host,
     instance_id,
@@ -792,7 +793,7 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r["host"] == worker_name and r.get("via") != "key"
                 for r in job.get("build_hosts") or [])
-            # The checkout of its source identity, shared with the other jobs of it there, and the
+            # The checkout of its key (`checkout_key`), shared with the other jobs of it there, and the
             # outputs of builds of other jobs it relies on there (`_shared_builds`), by the
             # checkouts they lie in: the workspace's (`need_keys`) and each second repository's
             # (`repository_need_keys`).
@@ -815,6 +816,8 @@ class Dispatcher:
             run_spec["snapshot"] = snapshot
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
                                   if k in ("project", "commit", "tree", "root", "repositories")}
+            if run_spec["share_checkout"]:  # which checkout: its lease is of this (`checkouts`)
+                run_spec["source"]["lease"] = self._job_keys(job).lease
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
         elif cand.spec.get("apply"):
             # An apply row runs in the submitter's workspace on its machine, which fetches the
@@ -1299,17 +1302,44 @@ class Dispatcher:
             got = self._keys_of[job["id"]] = job_keys(job)
         return got
 
+    @staticmethod
+    def _note_held(jobs: list[dict[str, Any]], worker_states: dict[str, dict[str, Any]]) -> None:
+        """Note on each job the checkout it holds on a build server (`held_checkout`, by which
+        `checkout_key` names its checkout), as the workers publish their leases (`leases`): a job
+        keeps its checkout until it ends, over a restart of the dispatcher and over a change of the
+        rule that names it. A lease of an identity alone comes from before build recipes; so does
+        every lease of a worker that publishes none (older code: `trees` alone). Where a job's
+        leases differ, that one goes first: the others in that checkout exclude its writes."""
+        held: dict[str, set[str]] = {}
+        old: set[str] = set()
+        for wstate in worker_states.values():
+            leases = wstate.get("leases")
+            if leases is None:
+                old.update(str(j) for j in wstate.get("trees") or {})
+            else:
+                for j, lease in leases.items():
+                    held.setdefault(str(j), set()).add(str(lease))
+        for job in jobs:
+            ident = source_identity(job["manifest"]) if job["id"] in held or job["id"] in old else None
+            if ident is None:
+                continue
+            # Of its identity only, which every lease of a sharing job is; the identity alone sorts first.
+            got = {x for x in held.get(job["id"], ()) if x == ident or x.startswith(f"{ident} recipe:")}
+            job["held_checkout"] = ident if job["id"] in old else min(got, default=None)
+
     def _shared_builds(self, jobs: list[dict[str, Any]], online: dict[str, dict[str, Any]], now: float) -> set[tuple[str, str]]:
-        """A build runs once per build key per build server (docs/scheduling.md, "Build outputs per
-        machine"), across the jobs of one source identity, which share their checkout there
+        """A build runs once per build key per checkout (docs/scheduling.md, "Build outputs per
+        machine"), across the jobs of one source identity and build recipe, which share one there
         (`checkout_key`). For each such job, before the plan: a build has outputs on every online
-        server that holds its key in a checkout the job may use (`build_keys` of its state; a row
+        server that holds its key in a checkout of the job's (`checkout_keys` of its state; a row
         `via` `key`), and such a row of a server that holds it no longer, where the job holds no
         checkout, goes; its own build shard, ready, is done without running when its outputs are
-        on a server, and waits (`same-key-build`) while another job of its identity builds that
+        on a server, and waits (`same-key-build`) while another job of its checkout builds that
         key on one. Updates `jobs` in place; returns the build shards that wait (left out of the
         plan)."""
-        keys_on = {w: set(st.get("build_keys") or []) for w, st in online.items()}
+        # By server: the keys per checkout; None from an older worker, whose `build_keys` name no checkout.
+        by_checkout = {w: st.get("checkout_keys") for w, st in online.items()}
+        any_checkout = {w: set(st.get("build_keys") or []) for w, st in online.items()}
         trees_on = {w: set((st.get("trees") or {}).keys()) for w, st in online.items()}
         keyed = {j["id"]: self._job_keys(j).builds for j in jobs if self._job_keys(j).shares}
         # The builds of one key running in one checkout: a ready build of that key waits for one
@@ -1327,7 +1357,9 @@ class Dispatcher:
             if not keys:
                 continue
             ck = self._job_keys(job).checkout
-            ident = ck.removeprefix("tree:")
+            ident = source_identity(job["manifest"])
+            lease = self._job_keys(job).lease
+            keys_on = {w: any_checkout[w] if by is None else set(by.get(lease) or []) for w, by in by_checkout.items()}
             builds: list[dict[str, Any]] = []
             shards: list[dict[str, Any]] = []
             rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
@@ -1718,6 +1750,7 @@ class Dispatcher:
         jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
         self._sweep_sources(now)
         worker_states, online_workers, prev_cmds = self._load_workers(now)
+        self._note_held(jobs, worker_states)
         next_runs: dict[str, dict[str, dict[str, Any]]] = {}
         next_kills: dict[str, set[str]] = {}
         next_acks: dict[str, set[str]] = {}
@@ -2523,6 +2556,7 @@ class Dispatcher:
             )
 
         st.active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        self._note_held(st.active_jobs, st.worker_states)
         same_key_held = self._shared_builds(st.active_jobs, st.online_workers, st.now)
         st.plan_jobs = st.active_jobs
         withheld = set(self._pending_remote_kills) | same_key_held
