@@ -159,12 +159,28 @@ def paths_inside(path: str, root: str) -> bool:
     return np_ == nr or np_.startswith(nr.rstrip(os.sep) + os.sep)
 
 
-def write_sets_overlap(ws_a: list[str], ws_b: list[str]) -> bool:
-    for a in ws_a:
-        for b in ws_b:
-            if paths_overlap(a, b):
-                return True
-    return False
+@functools.lru_cache(maxsize=1 << 12)
+def _write_set(paths: tuple[str, ...]) -> tuple[frozenset[str], frozenset[str]]:
+    """The normalized `paths`, and they with every directory above them."""
+    named = frozenset(map(_normpath, paths))
+    above: set[str] = set()
+    for p in named:
+        while p and p not in above:
+            above.add(p)
+            p = p[:p.rfind(os.sep)] if os.sep in p else ""
+    if any(p.startswith(os.sep) for p in named):
+        above.update((os.sep, os.sep * 2))  # `normpath` keeps two leading slashes
+    return named, frozenset(above)
+
+
+def write_sets_overlap(ws_a: Collection[str], ws_b: Collection[str]) -> bool:
+    """Whether a path of one set is, or lies below, a path of the other (`paths_overlap` for some
+    pair). A plan asks this for the waiting shards against the running ones, tens of thousands of
+    times a tick: O(|a| + |b|), not a comparison of each pair."""
+    if not ws_a or not ws_b:
+        return False
+    (a, above_a), (b, above_b) = _write_set(tuple(ws_a)), _write_set(tuple(ws_b))
+    return not (a.isdisjoint(above_b) and b.isdisjoint(above_a))
 
 
 def _strip_wrappers(tokens: list[str]) -> list[str]:
