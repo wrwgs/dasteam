@@ -115,15 +115,15 @@ class TestOutcomeQuantities(unittest.TestCase):
             qcfg = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
             shards = [
-                {"id": "done", "kind": "task", "cores": 1,
+                {"id": "done", "kind": "task", "after": [], "cores": 1,
                  "cmd": writer({"version": 1, "quantities": {"cases_run": 3}})},
-                {"id": "failed", "kind": "task", "cores": 1,
+                {"id": "failed", "kind": "task", "after": [], "cores": 1,
                  "cmd": writer({"version": 1, "quantities": {"cases_run": 2}}, exit_code=1)},
-                {"id": "timeout", "kind": "task", "cores": 1, "timeout_s": 0.6,
+                {"id": "timeout", "kind": "task", "after": [], "cores": 1, "timeout_s": 0.6,
                  "cmd": writer({"version": 1, "quantities": {"cases_run": 1}}, sleep_s=30)},
-                {"id": "build", "kind": "build", "cores": 1, "outputs": ["built"],
+                {"id": "build", "kind": "build", "after": [], "cores": 1, "outputs": ["built"],
                  "cmd": writer({"version": 1, "work_done": True, "built_modules": 5}, exit_code=1)},
-                {"id": "none", "kind": "task", "cores": 1, "cmd": [sys.executable, "-c", "pass"]},
+                {"id": "none", "kind": "task", "after": [], "cores": 1, "cmd": [sys.executable, "-c", "pass"]},
             ]
             manifest, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
             store = LocalStore(cfg)
