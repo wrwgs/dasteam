@@ -22,6 +22,7 @@ from dasteam.queue.cli import run_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
+from dasteam.store.queue import ENDED_JOBS_WITH_FILES_SQL
 from dasteam.util import UsageError
 
 from cluster import Cluster, shard_log
@@ -166,6 +167,12 @@ class TestKeptAsFiles(AttemptFilesCase):
         self.assertIsNone(self.store.attempt_file("j", "S", 1, "log"))
         self.assertFalse((self.cfg.resolved_artifacts_dir.with_name("attempts") / "j").exists())
         self.assertEqual(self.c.events("attempt_files_swept")[-1]["jobs"], 1)
+
+    def test_the_sweep_reads_only_the_jobs_that_have_files(self) -> None:
+        with self.store._tx(write=False) as conn:
+            plan = [r["detail"] for r in conn.execute(f"EXPLAIN QUERY PLAN {ENDED_JOBS_WITH_FILES_SQL}", (0.0,))]
+        self.assertTrue(any(p.startswith("SEARCH j USING") and "(id=?)" in p for p in plan), plan)
+        self.assertFalse([p for p in plan if p.startswith("SCAN j")], plan)
 
     def test_a_name_that_leaves_its_directory_is_refused(self) -> None:
         self.run_job("print('x')")

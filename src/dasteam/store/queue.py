@@ -31,6 +31,14 @@ from ..util import (
 from .common import SHARD_HISTORY_WINDOW_S, _job_id_candidates, _job_id_stamp
 
 
+# The ended jobs that have attempt files, for `sweep_attempt_files`. A job's row holds its whole
+# manifest, so the jobs with files come first (`CROSS JOIN` keeps SQLite to that order) and no other
+# job's row is read.
+ENDED_JOBS_WITH_FILES_SQL = (
+    "SELECT j.id FROM (SELECT DISTINCT job_id FROM attempt_files) f CROSS JOIN jobs j ON j.id = f.job_id "
+    "WHERE j.state IN ('done', 'failed', 'cancelled') AND j.ended_at < ?")
+
+
 class QueueMixin:
     # ------------------------------------------------------------------
     # Queue Tables
@@ -891,12 +899,10 @@ class QueueMixin:
 
     def sweep_attempt_files(self, ended_before: float) -> int:
         """Remove the attempt files (records and files) of the jobs that ended before
-        `ended_before` (docs/queue.md, "Logs and out files"); the count of jobs swept."""
+        `ended_before` (docs/queue.md, "Logs and out files"); the count of jobs swept. Reads the
+        rows of the jobs that have files, not every job's (`ENDED_JOBS_WITH_FILES_SQL`)."""
         with self._tx(write=False) as conn:
-            jobs = [r["id"] for r in conn.execute(
-                "SELECT DISTINCT j.id FROM jobs j JOIN attempt_files f ON f.job_id = j.id "
-                "WHERE j.state IN ('done', 'failed', 'cancelled') AND j.ended_at IS NOT NULL AND j.ended_at < ?",
-                (float(ended_before),)).fetchall()]
+            jobs = [r["id"] for r in conn.execute(ENDED_JOBS_WITH_FILES_SQL, (float(ended_before),)).fetchall()]
         for job_id in jobs:
             with self._tx(write=True) as conn:
                 conn.execute("DELETE FROM attempt_files WHERE job_id = ?", (job_id,))
