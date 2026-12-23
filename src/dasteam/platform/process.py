@@ -1,4 +1,4 @@
-"""A process's parent, name and command line, on Linux (`/proc`) and macOS (psutil, else `ps`)."""
+"""A process's parent, name, start and command line, on Linux (`/proc`) and macOS (psutil, else `ps`)."""
 
 from __future__ import annotations
 
@@ -42,6 +42,40 @@ def parent_and_name(pid: int) -> tuple[int, str] | None:
         return int(ppid), os.path.basename(comm.strip())
     except ValueError:
         return None
+
+
+def started(pid: int) -> str | None:
+    """When process `pid` started, as a mark that a later process given the same pid does not
+    share: this boot's id and the start in clock ticks since boot on Linux (`/proc`), the start
+    time elsewhere (psutil, else `ps`). Compared only with a mark from this function. None when the
+    process is gone, a zombie or unreadable."""
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        # `pid (comm) state ppid ... starttime` (field 22); comm may hold spaces and parentheses.
+        fields = stat.rpartition(")")[2].split()
+        if len(fields) < 20 or fields[0] in ("Z", "X"):
+            return None
+        return f"{boot}:{fields[19]}"
+    if psutil is not None:
+        try:
+            p = psutil.Process(pid)
+            if p.status() == psutil.STATUS_ZOMBIE:
+                return None
+            return repr(p.create_time())
+        # psutil on macOS can raise SystemError over a denied sysctl.
+        except (psutil.Error, OSError, SystemError):
+            return None
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state, _, start = out.partition(" ")
+    return None if not start or state.startswith("Z") else " ".join(start.split())
 
 
 def cmdline(pid: int) -> list[str] | None:
