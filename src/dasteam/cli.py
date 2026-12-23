@@ -12,6 +12,7 @@ from pathlib import Path
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import wake_codex_thread
 from .adapters.install import install_cli_integrations
+from .adapters.rm_guard import run_rm_guard_cli
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
@@ -121,6 +122,8 @@ def build_parser() -> StrictMetaParser:
     for ev in ("subagent-start", "subagent-stop"):
         phx = ph_sub.add_parser(ev, help=f"{ev} hook handler (sub-agent registration)")
         phx.add_argument("cli", choices=("claude", "codex"))
+    phr = ph_sub.add_parser("pre-tool-use", help="PreToolUse hook handler (refuses rm on a relative path after cd)")
+    phr.add_argument("cli", choices=("claude",))
 
     # load (portable 1-line non-queue sizing helper)
     pl = sub.add_parser("load", help="portable 1-line host load & non-queue concurrency recommendation")
@@ -194,6 +197,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0  # hooks also fail open when configuration cannot be loaded
         if args.hook_cmd == "stop":
             return run_stop_hook_cli(args.cli, config)
+        if args.hook_cmd == "pre-tool-use":
+            return run_rm_guard_cli(config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
         scratch_cli.note_alias("dasteam tree gc")

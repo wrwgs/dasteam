@@ -250,6 +250,11 @@ def _brief_args(args: argparse.Namespace) -> dict[str, str]:
     return {k: v for k in BRIEF_FIELDS if (v := getattr(args, "brief_" + k, None)) is not None}
 
 
+# Claude Code stops to ask the user about a shell command it cannot read; nobody may be there to answer.
+SHELL_RULE = ("One purpose per shell call. `rm` alone in its call, with absolute paths, never after `cd`. "
+              "A script goes in a file that you run, not inline.")
+
+
 def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     """The brief of a task, as the text its owner starts from: the task and its brief fields,
     for a sub-agent (`<Parent>.<name>`) the worker card, then the project's cards."""
@@ -277,7 +282,7 @@ def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     ]
     lines += [f"- Tree: {brief['tree']}"] if brief.get("tree") else []
     lines += [f"- Checks: {brief['checks']}"] if brief.get("checks") else []
-    lines += [f"- Result to: {result_to}"]
+    lines += [f"- Result to: {result_to}", f"- Shell: {SHELL_RULE}"]
     if sub:
         card = (Path(__file__).parent / "worker_card.md").read_text(encoding="utf-8")
         scratch_s = f" under `{config.scratch_root}`" if config.scratch_root else ""

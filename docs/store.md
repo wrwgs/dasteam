@@ -87,4 +87,4 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `[local]` | | `servers`, `cap_gib`, `idle_minutes`; `host_cgroups` (the home's own file only) |
 | `[monitor]`, `[web]`, `[queue]`, `[queues.<name>]`, `[capabilities]` | | [monitor.md](monitor.md#settings), [dashboard.md](dashboard.md#settings-web), [queue.md](queue.md#queue-settings) |
 
-Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_CGROUP=off`.
+Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_RM_GUARD=off`, `DASTEAM_CGROUP=off`.
