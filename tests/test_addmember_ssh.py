@@ -574,6 +574,7 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
                 bridge.file("Remote", "absent.md")
         self.assertEqual(ran[0][-2], "box")
         self.assertIn("BatchMode=yes", ran[0])
+        bridge._file_save_lock = threading.Lock()
         with self.assertRaisesRegex(UsageError, "does not edit them there"):
             bridge.save_file("Remote", {"path": "plan it's.md", "text": "x", "version": "0" * 64, "as": "owner"})
         self.assertEqual((there / "plan it's.md").read_text(), "# plan\n")
