@@ -55,7 +55,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig
-from .archive import build_key, first_estimate_s, rooted, whole_root
+from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
 from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
@@ -1162,7 +1162,8 @@ def repository_keys(job: dict[str, Any]) -> RepositoryKeys:
     builds rooted in it, whatever commit the job's workspace is at and whether the job returns
     results (they go into the workspace only). A build is rooted in the repository that holds its
     working directory and all its declared writes, when its command names no other repository of
-    the job; its key is of that repository's tree. A repository that anything else writes or works
+    the job; its key is of that repository's tree, and it runs without the variables that name
+    another (`runner.run_gate`), so it cannot take from them what its key does not cover. A repository that anything else writes or works
     in is leased by the job's own key, as is one the job already holds by another name
     (`held_repositories`, as the build servers publish it), until the job ends."""
     manifest = job["manifest"]
@@ -1178,7 +1179,7 @@ def repository_keys(job: dict[str, Any]) -> RepositoryKeys:
     for name in sorted(repos):
         label = f"repos/{name}"
         here = {label: roots[label]}
-        others = [os.path.normpath(r) for other, r in roots.items() if other != label and r]
+        others = [r for other, r in roots.items() if other != label and r]
         mine: dict[str, str] = {}
         own = True
         ident = f"{name}:{repos[name].get('tree')}"
@@ -1191,7 +1192,7 @@ def repository_keys(job: dict[str, Any]) -> RepositoryKeys:
             cmd = sp.get("cmd")
             text = " ".join(str(c) for c in cmd) if isinstance(cmd, list) else str(cmd)
             if not (sp.get("kind") == "build" and works and writes and all(inside)
-                    and not any(r in text for r in others)):
+                    and not any(names_tree(text, r) for r in others)):
                 own = False
                 break
             mine[sid] = archive_key(specs, sid, roots, ident)

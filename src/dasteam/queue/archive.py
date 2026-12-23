@@ -67,6 +67,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -123,6 +124,12 @@ def rooted(path: str, roots: dict[str, str]) -> str | None:
         if p.startswith(r.rstrip("/") + "/"):
             return f"{label}/{os.path.relpath(p, r)}"
     return None
+
+
+def names_tree(text: str, root: str) -> bool:
+    """Whether `text` names the tree `root` or a path in it, anywhere (a sibling whose name only
+    starts like it is none)."""
+    return re.search(re.escape(os.path.normpath(root)) + r"(?![\w-])", text) is not None
 
 
 def _unroot(name: str, roots: Mapping[str, str | Path]) -> tuple[Path, str] | None:

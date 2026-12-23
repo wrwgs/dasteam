@@ -832,6 +832,9 @@ class Dispatcher:
                 run_spec["source"]["lease"] = self._job_keys(job).lease
             # The second repositories leased by their own tree and builds, shared whatever the job does.
             run_spec["source"]["repository_leases"] = dict(self._job_keys(job).repositories.leases)
+            if cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
+                # The repository a build is rooted in: it runs without the others (`runner.run_gate`).
+                run_spec["source"]["rooted_in"] = self._job_keys(job).repositories.rooted.get(build)
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
         elif cand.spec.get("apply"):
             # An apply row runs in the submitter's workspace on its machine, which fetches the

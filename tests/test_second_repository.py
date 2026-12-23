@@ -341,6 +341,26 @@ class TestOutputsInTheSecondRepository(_Case):
             self.assertEqual(self.used("j2")["text"], "built from dirty")
             self.assertTrue(self.used("j2")["path"].startswith(held["path"] + "/"), self.used("j2"))
 
+    def test_the_build_runs_without_the_variables_that_name_the_workspace(self) -> None:
+        # The task after it, which is not shared by key, has them.
+        env = {"WS": str(self.ws), "FLAGS": f"-I{self.ws}/include -O2", "SIBLING": f"{self.ws}-other", "PLAIN": "x"}
+        names = [*env, "PAIRED_ROOT", "QUEUE_SOURCE_TREE"]
+        dump = f"import json, os, sys; json.dump({{k: os.environ.get(k) for k in {names!r}}}, open(sys.argv[1], 'w'))"
+        shards = self.shards("j1")
+        for sh in shards:
+            sh["env"] = {**sh["env"], **env}
+        shards[0]["cmd"] = [sys.executable, "-c", f"{self.BUILD}; {dump}", str(self.root / "build-env.json")]
+        shards[1]["cmd"] = [sys.executable, "-c", dump, str(self.root / "task-env.json")]
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            c.add_worker("w2")
+            c.tick_workers()
+            jid, _ = self.submit(self.paired, shards)
+            [job] = c.run(jid)
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        built, task = (json.loads((self.root / f"{n}-env.json").read_text()) for n in ("build", "task"))
+        self.assertEqual({k for k, v in built.items() if v is None}, {"WS", "FLAGS", "QUEUE_SOURCE_TREE"}, built)
+        self.assertEqual([k for k, v in task.items() if v is None], [], task)
+
     def test_when_no_checkout_holds_the_outputs_the_build_runs(self) -> None:
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")
