@@ -2806,6 +2806,8 @@ class _Placement:
     host_builds: Callable[[str, str, str], tuple[str, float | None] | None] = field(init=False)
     # Per host: the core-seconds ahead (above).
     ahead: dict[str, float] = field(default_factory=dict)
+    # Per host: the cores of the shards placed on it earlier in this pass, not started (`_cores_free`).
+    placed_cores: dict[str, float] = field(default_factory=dict)
     # Per host: its running shards and earlier placements, by predicted end (`_memory_work`).
     memory_ends: dict[str, list[_WorkEnd]] = field(default_factory=dict)
     # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
@@ -2914,6 +2916,20 @@ class _Placement:
     def _drain_s(self, w: _WorkerState) -> float:
         """The work ahead on `w` over its cores (`_ahead`)."""
         return self._ahead(w) / w.cpu_budget
+
+    def _add_ahead(self, w: _WorkerState, c: CandidateShard) -> None:
+        """Count `c`, placed on `w`, as work ahead of the candidates placed after it."""
+        e = c.est_on(w.name)
+        self.ahead[w.host] = self._ahead(w) + e.cores * e.expected_s
+        self.placed_cores[w.host] = self.placed_cores.get(w.host, 0.0) + e.cores
+
+    def _cores_free(self, w: _WorkerState, c: CandidateShard) -> bool:
+        """Whether `c` has its cores on `w` now, beside what runs there and the shards placed there
+        earlier in this pass: the work ahead then does not delay its start, however long it runs.
+        Never for an exclusive shard while anything runs there: it waits for an empty host."""
+        if w.running_count > 0 and (c.spec.get("pools") or {}).get("exclusive", 0) > 0:
+            return False
+        return c.est_on(w.name).cores <= w.cpu_avail - self.placed_cores.get(w.host, 0.0)
 
     def _floor_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
@@ -3049,8 +3065,7 @@ class _Placement:
                 # order, and it waits there for the builds it needs (an instance's builds before it).
                 bound = next((w for w in self.plan.worker_states if w.host == c.target), None)
                 if bound is not None and bound.ineligible_reason(c, c.target) is None:
-                    e = c.est_on(bound.name)
-                    self.ahead[bound.host] = self._ahead(bound) + e.cores * e.expected_s
+                    self._add_ahead(bound, c)
                     ready_s, missing = self._ready_s(c, bound)
                     self._ask(c, bound.host, missing)
                     if math.isinf(ready_s):
@@ -3065,28 +3080,29 @@ class _Placement:
             if not hosts:
                 unplaceable.add(key)
                 continue
-            options: dict[str, tuple[float, float, float, dict[str, float]]] = {}
+            # Per host: start, run, ready, the builds missing, and the start its floor and memory allow.
+            options: dict[str, tuple[float, float, float, dict[str, tuple[float, str | None]], float]] = {}
             for w in hosts:
                 run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, self.plan.cfg) else math.inf
                 ready_s, missing = self._ready_s(c, w)
-                options[w.host] = (
-                    max(self._drain_s(w), ready_s, self._floor_s(w, c), self._memory_wait(w, c)),
-                    run_s, ready_s, missing,
-                )
+                admit_s = max(self._floor_s(w, c), self._memory_wait(w, c))
+                options[w.host] = (max(self._drain_s(w), ready_s, admit_s), run_s, ready_s, missing, admit_s)
             if all(math.isinf(v[2]) for v in options.values()):
                 self.plan.res.build_failed.append(key)
                 self.plan.res.blocked_reasons[key] = "host-build-failed"
                 unplaceable.add(key)
                 continue
             best = self._best(hosts, {h: v[0] + v[1] for h, v in options.items()})
-            start_s, run_s, ready_s, missing = options[best.host]
-            e = c.est_on(best.name)
-            self.ahead[best.host] = self._ahead(best) + e.cores * e.expected_s
+            start_s, run_s, ready_s, missing, admit_s = options[best.host]
+            cores_free = self._cores_free(best, c)
+            self._add_ahead(best, c)
             self._record_end(best, c, start_s, run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
             # there for the work ahead, a core floor or memory longer, its placement may still change
             # (it is revised every tick), and a build asked for now would be one it does not need.
-            if ready_s >= start_s:
+            # The drain is an average over all the host's cores: while the shard has its cores free
+            # there, the work ahead does not delay it, and it waits for nothing but its outputs.
+            if ready_s >= (admit_s if cores_free else start_s):
                 self._ask(c, best.host, missing)
             c.target = best.host
             c.placed = self.targets[key] = {
