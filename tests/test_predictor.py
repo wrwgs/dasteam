@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig, exclusion_text, load_config
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.calibration import CAL_MIN_RUNS
@@ -189,7 +190,7 @@ class TestPredictorCommand(unittest.TestCase):
                     + [{"shard_id": "s9", "state": "ready"}]}
 
         rows = queue_cli._running_needs([job("a", [None, "worker:moderato"]), job("b", [None])], Recorder(), NOW,
-                                        "mac1")
+                                        MachineNames(coordinators={"q": "mac1"}), "q")
         self.assertEqual([(m, len(qs)) for m, qs in asked], [("mac1", 2), ("moderato", 1)])
         self.assertEqual(asked[0][1][0].tokens, ("legacy:cargo", "legacy:test", "legacy:-p", "legacy:a"))
         self.assertEqual(asked[0][1][0].elapsed_s, 30.0)

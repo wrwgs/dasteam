@@ -11,7 +11,11 @@ Layout (little-endian). Its dimensions live in the header, so a file of another 
 read as it is, and a resize is a new file (a rebuild), not a code change:
 
 - Header, `HEADER_BYTES`: magic, format version, `sets`, `ways`, `ring`, `slot_bytes`, CRC-32
-  of these; then the writer's counter of records dropped as too large (advisory).
+  of these; then the writer's counter of records dropped as too large (advisory); then
+  `names_at`, the time of the newest machine rename (`dasteam.machine_names`) when the file was
+  created, whose names its records carry (0: none, or a file from before the field), written
+  once at creation: a file older than the store's newest rename holds old names, and the trainer
+  refuses it until `queue run-data rebuild` (which goes through the renames) replaced it.
 - Shard table, `sets * ways` entries of `SHARD_BYTES`: `key_hash` (0: empty), `count` (records
   written under this key), `last_seq`, CRC-32 of the three. A shard is a `key_exact`; it lives
   in the set `key_hash % sets`, in a way holding its hash, else an empty way, else the way
@@ -62,6 +66,8 @@ _HEAD = struct.Struct("<8sIIIII")  # magic, version, sets, ways, ring, slot_byte
 _HEAD_CRC = struct.Struct("<I")
 _DROPPED = struct.Struct("<Q")
 _DROPPED_AT = _HEAD.size + _HEAD_CRC.size
+_NAMES_AT = struct.Struct("<d")
+_NAMES_AT_AT = _DROPPED_AT + _DROPPED.size
 _SHARD = struct.Struct("<QQQ")  # key_hash, count, last_seq
 _SHARD_CRC = struct.Struct("<I")
 _SLOT = struct.Struct("<IQQI")  # magic, seq, key_hash, payload length
@@ -76,6 +82,25 @@ class RunStoreError(Exception):
 def runs_path(home: Path, queue_name: str) -> Path:
     """The run-data file of a queue."""
     return home / f"queue-{queue_name}-runs.bin"
+
+
+def rebuild_owed(path: Path, newest_rename_at: float) -> str | None:
+    """Why the run-data file at `path` must be rebuilt before a trainer reads it: it was created
+    before the store's newest machine rename (`newest_rename_at`), so its records carry the
+    names from before it (module doc). None when it need not be (no rename, no file, or a file
+    created after the rename)."""
+    if newest_rename_at <= 0:
+        return None
+    try:
+        with RunStoreReader(path) as r:
+            made = r.names_at()
+    except FileNotFoundError:
+        return None
+    if made >= newest_rename_at:
+        return None
+    return (f"run-data file {path} was made before the newest machine rename "
+            f"(its names as of {made:.0f}, the rename at {newest_rename_at:.0f}): "
+            f"stop the dispatcher and run `queue run-data rebuild`")
 
 
 def key_hash(key_exact: str) -> int:
@@ -266,6 +291,9 @@ class _View:
     def dropped(self) -> int:
         return _DROPPED.unpack_from(self._buf, _DROPPED_AT)[0]
 
+    def names_at(self) -> float:
+        return _NAMES_AT.unpack_from(self._buf, _NAMES_AT_AT)[0]
+
 
 class RunStoreReader:
     """A read-only map of a run-data file."""
@@ -333,13 +361,18 @@ class RunStoreReader:
         """Records the writer did not store because they did not fit a slot."""
         return self._view.dropped()
 
+    def names_at(self) -> float:
+        """The time of the newest machine rename when the file was created (module doc), 0 for none."""
+        return self._view.names_at()
+
 
 class RunStoreWriter:
     """The one writer of a run-data file: creates it (sparse) when absent, refuses a network or
-    shared filesystem, and holds an exclusive lock on it while open."""
+    shared filesystem, and holds an exclusive lock on it while open. A file it creates carries
+    `names_at` (the newest machine rename's time; an existing file keeps its own)."""
 
     def __init__(self, path: Path, *, sets: int = SETS, ways: int = WAYS, ring: int = RING,
-                 slot_bytes: int = SLOT_BYTES) -> None:
+                 slot_bytes: int = SLOT_BYTES, names_at: float = 0.0) -> None:
         self.path = path
         fs = unsafe_fs(path)
         if fs is not None:
@@ -356,6 +389,7 @@ class RunStoreWriter:
                 geo = _Geometry(sets, ways, ring, slot_bytes)
                 os.ftruncate(fd, geo.size)
                 os.pwrite(fd, geo.header(), 0)
+                os.pwrite(fd, _NAMES_AT.pack(float(names_at)), _NAMES_AT_AT)
             self._mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
         except BaseException:
             os.close(fd)

@@ -13,6 +13,7 @@ defined in [deployment.md](deployment.md#machine-and-host); what a build server 
 - [Logs](#logs)
 - [Deploying a change](#deploying-a-change)
 - [Reboots and drains](#reboots-and-drains)
+- [Renaming a machine](#renaming-a-machine)
 - [Operating tips](#operating-tips)
 
 ## The daemons
@@ -191,6 +192,64 @@ While `dasteam serve` and `queue worker` run on macOS, each holds a sleep assert
 (shown in `dasteam status`; disable per machine with `[machine] keep_awake = false`,
 [deployment.md](deployment.md#machine)). The assertion ends with the process and returns on every
 restart or deploy.
+
+## Renaming a machine
+
+A machine's name ([deployment.md](deployment.md#machine-and-host)) is not an identity across
+time: a rename may give an old name to another machine. The logs, the jobs' rows and instance ids
+(`B@allegro`) stay as written; every reader that draws a conclusion from a logged machine name
+(the run records of the trainer, `queue train-init`, `queue train-eval` and `queue run-data
+rebuild`, the dispatcher's neighbours, the outcome log's scores, the trainer's log) and the worker
+label of a run (`queue list --shards`, `queue show --full`, the dashboard) read it through the
+store's dated renames, at the record's time, applied forward in time one rename at a time. A run
+logged without a worker (the dispatcher ran it itself, before workers) is the queue's
+coordinator's: the dispatcher records its machine as the queue's coordinator once, at its first
+start, and a rename renames it; it is never the reader's own machine.
+
+`dasteam rename-machine OLD NEW` renames the live state, on the store's host, with no job queued or
+running and every worker, dispatcher, trainer and the store daemon stopped:
+
+```bash
+dasteam down                        # on every host: workers, dispatchers, trainer, store daemon
+dasteam rename-machine allegro alo-dev2
+queue run-data rebuild              # the trainer refuses the file made before the rename
+```
+
+It refuses before changing anything while NEW is a worker's, a coordinator's, a weights row's or a
+trainer status key's name, and while this host's config still names OLD where it must name NEW (its
+`[machine] name`, a queue's `train_exclude` key, keeping the bound): it prints the line to change,
+and runs once the config reads back right. It copies the store, the weights and the trainer's
+status to `<home>/rename-machine/<time>-OLD-NEW/`, deletes OLD's worker keys, renames OLD where it
+coordinates a queue, gives OLD's row of each weights file to NEW (the row follows the machine),
+renames OLD's keys in the trainer's status, appends the dated rename, and removes OLD's stale
+worker lock, attempts directory (moved into the copy) and cgroup on this host. It prints what is
+owed: the run-data rebuild, and on OLD's own host the config's `[machine] name` and the stale
+paths there. A rename is undone by renaming back, the later renames first.
+It resolves OLD's open cache-over-cap alerts (`lake_cache_over_cap:OLD:*`, counted in its
+report): the worker under NEW raises its own at its next pruning while its cache is over the cap,
+and the rename back does not reopen them (resolved is resolved).
+
+A rename stopped after the store's commit (killed before the staged weights and status files,
+`.<name>.rename` beside them, are in place) leaves the store renamed and those files under the
+old name. The next `dasteam rename-machine` completes it first when the store's newest rename is
+the one they were staged for (`<home>/rename-machine/staged.json`), and otherwise refuses,
+naming the staged files and the record (the store did not commit them: nothing of them is in place);
+remove the named files and the record `staged.json` (it is named only when it exists), then run the
+rename again.
+
+The machine names are read from the store server by the RPC `machine_names` (and
+`record_coordinator`), which a store daemon from before them refuses: deploy the store server
+first. Until it is restarted, a `queue` command that draws a conclusion from a logged name
+(`predictor`, `run-data rebuild`, `train-*`) refuses with one line naming the restart; one that
+only displays a name (`wait`, `run --wait`, `submit --wait`, `list`, `show`) shows the names as
+stored, with one line on stderr naming the restart, as the dashboard does: a wait running across
+a deploy does not fail. A dispatcher whose run-data file was made before the newest
+rename does not write it (its runs go to the logs) and says that `queue run-data rebuild` is
+owed, as the trainer does.
+
+`dasteam forget-machine NAME` deletes the keys of a worker that is gone (state, command, receipt);
+it refuses while the worker runs, while a queued or running job names it, and while it
+coordinates a queue.
 
 ## Operating tips
 

@@ -32,6 +32,7 @@ from typing import IO, Any, Callable, Iterable
 import torch
 
 from ..config import QueueConfig, exclusion_text
+from ..machine_names import MachineNames
 from ..queue.eventlog import QueueTrainLog
 from ..platform import singleton
 from ..queue.predictor import train_lock_path, weights_path
@@ -141,10 +142,11 @@ def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval
         sleep(interval_s)
 
 
-def resumed_status(trainer: Trainer, path: Path, logs_dir: Path, qcfg: QueueConfig) -> TrainStatus:
+def resumed_status(trainer: Trainer, path: Path, logs_dir: Path, qcfg: QueueConfig, names: MachineNames) -> TrainStatus:
     """The status of the weights the trainer starts with: afresh, an empty one (born at its first
     save); resumed, the status file when its steps do not exceed the weights', else what the
-    trainer's log holds (`recover_from_train_log`), else an empty one of unknown birth; the
+    trainer's log holds (`recover_from_train_log`, through the machine names `names`), else an
+    empty one of unknown birth; the
     queue's `train_exclude` and `train_half_life_h` as now configured."""
     st: TrainStatus | None = None
     if trainer.steps > 0:
@@ -152,7 +154,7 @@ def resumed_status(trainer: Trainer, path: Path, logs_dir: Path, qcfg: QueueConf
         if d is not None and int(d.get("steps") or 0) <= trainer.steps:
             st = TrainStatus.from_dict(d)
         else:
-            st = recover_from_train_log(logs_dir, qcfg.name, trainer.steps)
+            st = recover_from_train_log(logs_dir, qcfg.name, trainer.steps, names)
         if st is None:
             st = TrainStatus(recovered="none: weights trained before the status file", steps=trainer.steps)
     st = st or TrainStatus()
@@ -289,7 +291,8 @@ class StoreFollower:
             self._reader = None
 
 
-def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s: float = 10.0) -> int:
+def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, names: MachineNames, *,
+                    interval_s: float = 10.0) -> int:
     """`queue train-serve`: under the queue's lock, train on the runs as they finish and write the
     weights file. A trainer starting afresh learns from every stored run first; one resuming
     from its weights follows the runs that finish from now on. Stops on SIGTERM or SIGINT."""
@@ -316,7 +319,7 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
             print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}{excluded}{replay}",
                   file=sys.stderr)
             spath = status_path(home, queue_name)
-            status = resumed_status(trainer, spath, logs_dir, qcfg)
+            status = resumed_status(trainer, spath, logs_dir, qcfg, names)
             if trainer.switched:  # the predictor refuses the machine-generic file from now on
                 trainer.save(time.time())
             try:

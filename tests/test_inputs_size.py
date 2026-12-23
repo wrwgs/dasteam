@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue import manifest as qm
@@ -106,17 +107,17 @@ def _series_line(t: float, **extra: object) -> dict:
 class TestInputsInTheRunRecord(unittest.TestCase):
     def test_a_series_line_gives_the_record_its_input_fields(self) -> None:
         rec = record_from_series(_series_line(10.0, inputs_size={"files": 3, "bytes": 4096, "unknown": 1}),
-                                 NeighbourTracker("here"))
+                                 NeighbourTracker(MachineNames(coordinators={"q": "here"}), "q"))
         assert rec is not None
         self.assertEqual((rec.input_files, rec.input_bytes, rec.input_unknown), (3, 4096, 1))
         self.assertEqual(decode(encode(rec)), rec)
 
     def test_lines_and_records_without_the_fields_stay_readable(self) -> None:
-        rec = record_from_series(_series_line(10.0), NeighbourTracker("here"))
+        rec = record_from_series(_series_line(10.0), NeighbourTracker(MachineNames(coordinators={"q": "here"}), "q"))
         assert rec is not None
         self.assertEqual((rec.input_files, rec.input_bytes, rec.input_unknown), (None, None, None))
         bad = record_from_series(_series_line(10.0, inputs_size={"files": "3", "bytes": -1, "unknown": True}),
-                                 NeighbourTracker("here"))
+                                 NeighbourTracker(MachineNames(coordinators={"q": "here"}), "q"))
         self.assertEqual(bad, rec)
         old = json.loads(zlib.decompress(encode(replace(rec, input_files=2, input_bytes=5, input_unknown=0))))
         for k in ("input_files", "input_bytes", "input_unknown"):
@@ -195,7 +196,8 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
         self.assertEqual((plain.input_files, plain.input_bytes, plain.input_unknown), (None, None, None))
         # a rebuild from the logs gives the same records
         rebuilt = {r.key_exact: r for r in records_from_logs([disp.events.path], [disp.series_log.path],
-                                                             self.cfg.machine.name)}
+                                                             MachineNames.from_record(disp.store.machine_names()),
+                                                             disp.queue_name)}
         self.assertEqual(rebuilt[use.key_exact], use)
 
 

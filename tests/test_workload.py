@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
@@ -168,7 +169,7 @@ class TestWorkload(unittest.TestCase):
             for event in events:
                 event_log.event(event["ev"], event["t"], **{k: v for k, v in event.items() if k not in ("ev", "t")})
             series_log.run(line["t"], **{k: v for k, v in line.items() if k != "t"})
-            [record] = records_from_logs([event_log.path], [series_log.path], "local")
+            [record] = records_from_logs([event_log.path], [series_log.path], MachineNames(), "q")
         self.assertEqual(record.tokens, tuple(rolled))
         self.assertEqual(record.tokens[0], tagged["key_workload"])
         self.assertEqual(record.key_exact, model_key(tagged))
@@ -177,7 +178,7 @@ class TestWorkload(unittest.TestCase):
                                                        -1.0),))
         self.assertEqual(record.vocabulary, VOCABULARY)
         # the dispatcher's own record of the run, from the tracker it rolls with, is the same
-        tracker = NeighbourTracker("local")
+        tracker = NeighbourTracker(MachineNames(), "q")
         for event in events[:2]:
             tracker.observe(event)
         self.assertEqual(tracker.running("w", ("job", "plain")), [tuple(rolled)])
@@ -207,7 +208,7 @@ class TestWorkload(unittest.TestCase):
                     line = dict(t=14, job="job", shard="case", worker="w", attempt=1, started_at=10, wall_s=4,
                                 exit=0, tokens=tokens, series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
                                 **fields)
-                    record = record_from_series(line, NeighbourTracker("local"))
+                    record = record_from_series(line, NeighbourTracker(MachineNames(), "q"))
                     self.assertEqual(rolled, [shard["profile"]])
                     self.assertEqual(record.profile, shard["profile"])
                     self.assertEqual(decode(encode(record)).profile, shard["profile"])

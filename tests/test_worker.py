@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import DasteamConfig, QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.platform.metrics import HostSampler
@@ -755,7 +756,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertEqual(trained.tokens[0], expected["key_workload"])
                         self.assertEqual(trained.machine, "mac2")
                         rebuilt = {r.key_exact: r for r in records_from_logs(
-                            [disp.events.path], [disp.series_log.path], cfg1.machine.name)}
+                            [disp.events.path], [disp.series_log.path],
+                            MachineNames.from_record(disp.store.machine_names()), disp.queue_name)}
                         self.assertEqual(rebuilt[model_key(expected)], trained)
 
                     # Smoke-test `queue workers` CLI over HTTP+token

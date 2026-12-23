@@ -19,7 +19,7 @@ from .config import load_config
 from .daemon import recovery, roles
 from .daemon.serve import serve
 from .scratch import cli as scratch_cli
-from . import github_usage
+from . import github_usage, rename_machine
 from .daemon.github import QUOTA_FLOOR
 from .daemon.monitor import configured_monitor
 from .platform import singleton
@@ -166,6 +166,14 @@ def build_parser() -> StrictMetaParser:
     # managed teams
     add_managed_parser(sub)
 
+    # machine names (docs/operations.md, "Renaming a machine")
+    prm = sub.add_parser("rename-machine", help="rename machine OLD to NEW in the store, the weights and the trainer's "
+                                                "status (queue drained, daemons stopped; on the store's host)")
+    prm.add_argument("old")
+    prm.add_argument("new")
+    pfm = sub.add_parser("forget-machine", help="delete a stopped worker's keys from the store (no live job may name it)")
+    pfm.add_argument("name")
+
     # install
     pin = sub.add_parser("install", help="install tools, skills, Stop hooks & login service (supports shared --prefix)")
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
@@ -289,6 +297,12 @@ def _run(args: argparse.Namespace) -> int:
             return 1
         for a in actions:
             print(a)
+        return 0
+
+    if args.cmd in ("rename-machine", "forget-machine"):  # open the store themselves, locally
+        res = (rename_machine.rename_machine(config, args.old, args.new) if args.cmd == "rename-machine"
+               else rename_machine.forget_machine(config, args.name))
+        print(json.dumps(res, indent=2) if args.json else "\n".join(rename_machine.report_lines(res)))
         return 0
 
     if args.cmd == "serve":  # each role opens its own store

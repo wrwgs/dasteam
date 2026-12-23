@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import QueueConfig
+from ..machine_names import MachineNames
 from ..queue.calibration import Calibrator
 from ..queue.eventlog import QueueTrainLog
 from ..queue.model_weights import Dims, ModelWeights
@@ -315,11 +316,12 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
     return out
 
 
-def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *, half_life_h: float,
+def run_train_eval(logs_dir: Path, queue_name: str, names: MachineNames, qcfg: QueueConfig, *, half_life_h: float,
                    replay: int, cutoff: float | None = None, holdout: float = HOLDOUT, epochs: int = EPOCHS,
                    batch: int = BATCH, shuffle: int = SHUFFLE, lr: float = 1e-3, seed: int = 0,
                    include_unmatched: bool = False, machine_vectors: str = "config", as_json: bool = False) -> int:
-    """`queue train-eval`: the scores of a half-life and replay on the later hours of the queue's logs.
+    """`queue train-eval`: the scores of a half-life and replay on the later hours of the queue's logs
+    (their machines read through the machine names `names`).
     `machine_vectors`: `off` (machine-generic), `on` (per machine from the start), `switch`
     (machine-generic up to the cutoff, per machine from there), `config` (the queue's setting)."""
     if not 0.0 < holdout < 1.0 or half_life_h < 0.0 or replay < 0 or min(epochs, batch, shuffle) < 1:
@@ -336,7 +338,7 @@ def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: Queue
         work = Path(td)
         trainer = Trainer(work / "weights.bin", Dims(per_machine=per_machine),
                           exclude=qcfg.train_exclude, lr=lr, seed=seed)
-        runs = list(selected(records_from_logs(events, series, local_name), trainer, first_t(events),
+        runs = list(selected(records_from_logs(events, series, names, queue_name), trainer, first_t(events),
                              include_unmatched, None))
         if len(runs) < 2 or cutoff is not None and (all(r.start >= cutoff for r in runs)
                                                     or all(r.start < cutoff for r in runs)):

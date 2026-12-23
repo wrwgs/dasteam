@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
+from ..machine_names import MachineNames, display_names, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -55,7 +56,7 @@ from .model_status import panel, text_lines
 from .outcomes import OutcomeScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
-from .runstore import RunStoreError, RunStoreReader, runs_path
+from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
 from .workload_model import shard_tokens
@@ -490,7 +491,9 @@ def _submit_manifest(
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
     (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
     results are applied (`source["machine"]`). `token`: the store server's, for an http(s) `remote`
-    (`gittree.remote_env`)."""
+    (`gittree.remote_env`). Waiting, it reads the machine names before it queues (`display_names`:
+    the brief names the pin's host by its current name)."""
+    names = display_names(store, "queue") if args.wait else None
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -596,8 +599,9 @@ def _submit_manifest(
         notes.append(_tell_managers_of_pin(store, queue_name, job))
     for note in notes:
         print(f"queue: {note}", file=sys.stderr)
-    if args.wait:
-        rc, final = _wait_for_job(store, jid, quiet=args.json, long_step_s=qcfg.long_step_s, slice_s=wait_slice_s(who))
+    if names is not None:
+        rc, final = _wait_for_job(store, jid, names=names, quiet=args.json, long_step_s=qcfg.long_step_s,
+                                  slice_s=wait_slice_s(who))
         if args.json:
             print(json.dumps(final, indent=2))
         return rc
@@ -653,13 +657,17 @@ def _pinned_to(host: str, who: str, reason: str) -> str:
     return f"pinned to {host} by {who}: {reason}"
 
 
-def _pin_words(job: dict[str, Any]) -> str | None:
-    """`pinned to <host> by <who>: <reason>` for a pinned job (`queue show`, `list`), else None."""
+def _pin_words(job: dict[str, Any], names: MachineNames) -> str | None:
+    """`pinned to <host> by <who>: <reason>` for a pinned job (`queue show`, `list`), else None.
+    The host is the machine by its current name (`machine_at` at the job's creation; the stored
+    pin stays as written): a rename needs a drained queue, so only an ended job's pin can differ."""
     pin = (job.get("manifest") or {}).get("pin")
-    return _pinned_to(pin["host"], job["who"], pin["reason"]) if pin else None
+    if not pin:
+        return None
+    return _pinned_to(names.machine_at(str(pin["host"]), float(job["created_at"])), job["who"], pin["reason"])
 
 
-def _reason_lines(job: dict[str, Any]) -> list[str]:
+def _reason_lines(job: dict[str, Any], names: MachineNames) -> list[str]:
     """Why the job asked for high priority, a whole host or past a submit rule, and the decision."""
     reasons = (job.get("manifest") or {}).get("reasons") or {}
     status = {
@@ -673,7 +681,7 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
-    pinned = _pin_words(job)
+    pinned = _pin_words(job, names)
     if pinned:  # its shards run only on that host
         lines.append(f"  {pinned}")
     if reasons.get("allow"):
@@ -810,12 +818,12 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
     return rc
 
 
-def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: int = 8,
+def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: MachineNames, tail_lines: int = 8,
                       waits: dict[str, str] | None = None, store: Any = None) -> str:
-    """The job's line, its reasons, running and failed shards (with error lines of their logs as
-    the coordinator keeps them, read from `store`), what shards waiting on writes wait for
-    (`waits`), and, once it ended, its result hints."""
-    lines = [_format_job_oneline(job), *_reason_lines(job)]
+    """The job's line, its reasons (its pin's host read through `names`), running and failed
+    shards (with error lines of their logs as the coordinator keeps them, read from `store`), what
+    shards waiting on writes wait for (`waits`), and, once it ended, its result hints."""
+    lines = [_format_job_oneline(job), *_reason_lines(job, names)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
     for sh in job["shards"]:  # waiting for a host with the capabilities it requires, or its pinned host
@@ -878,10 +886,11 @@ def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = False,
+def _wait_for_job(store: Any, job_id: str, *, names: MachineNames, long_step_s: float, quiet: bool = False,
                   poll_s: float = 1.0, slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
-    """Block until the job ends; print its brief and return its exit code. With `slice_s`, return
-    `EX_TEMPFAIL` after that long with one line of progress and the command to run again."""
+    """Block until the job ends; print its brief (its pin's host read through `names`, which the
+    caller reads before it waits) and return its exit code. With `slice_s`, return `EX_TEMPFAIL`
+    after that long with one line of progress and the command to run again."""
     start = time.monotonic()
     while True:
         job = store.get_job(job_id=job_id)
@@ -897,7 +906,7 @@ def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = 
             else:
                 rc = 1
             if not quiet:
-                print(_format_job_brief(job, long_step_s=long_step_s, store=store))
+                print(_format_job_brief(job, long_step_s=long_step_s, names=names, store=store))
             if rc == EX_BUSY:
                 print(f"queue busy: job {job_id} was denied high while the queue was busy and is refused; you get "
                       "one queue_room mail when the queue has room: then submit it once", file=sys.stderr)
@@ -1204,7 +1213,7 @@ def _time_arg(flag: str, text: str) -> float:
     return t.timestamp()
 
 
-def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) -> int:
+def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace, store: Any) -> int:
     """`queue run-data rebuild|show`."""
     path = runs_path(config.home, queue_name)
     archive = config.logs_dir / "archive"
@@ -1213,9 +1222,11 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) 
             out = args.out or path
             events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
             series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
-            stored, dropped = rebuild(out, events, series, config.machine.name)
+            names = read_names(store)
+            stored, dropped = rebuild(out, events, series, names, queue_name)
+            renamed = f", machine names as of the rename at {fmt_ts(names.newest_at())}" if names.renames else ""
             print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
-                  f"{len(series)} series log files")
+                  f"{len(series)} series log files{renamed}")
             return 0
         with RunStoreReader(path) as r:
             recs = [(0, x) for x in r.runs(args.key)] if args.key else r.records()
@@ -1238,7 +1249,7 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) 
 
 
 def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now: float,
-                  local_name: str) -> list[dict[str, Any]]:
+                  names: MachineNames, queue_name: str) -> list[dict[str, Any]]:
     """What `predictor` says each running shard of `jobs` needs, the shards on one machine asked
     together: one row per shard (`job`, `shard`, `machine`, `elapsed_s` and the `ShardNeed`)."""
     by_machine: dict[str, list[tuple[str, str, ShardQuery]]] = {}
@@ -1249,7 +1260,8 @@ def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now:
                 continue
             spec = specs[sh["shard_id"]]
             host = str(sh.get("attempt_host") or "")
-            machine = host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX) else local_name
+            machine = names.run_machine(queue_name, host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX)
+                                        else None, float(sh.get("started_at") or now))
             cmd = spec.get("cmd")
             tokens = tuple(shard_tokens(spec, normalize_cmd_tokens(cmd) if cmd else ()))
             elapsed = max(0.0, now - float(sh.get("started_at") or now))
@@ -1411,6 +1423,15 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     )
 
 
+def _attempt_machine(sh: Mapping[str, Any], names: MachineNames) -> str | None:
+    """The machine a shard's latest attempt ran on, by its current name (`machine_at` at the
+    attempt's start); None for an attempt without a worker. The shard id (`B@H`) stays as stored."""
+    host = str(sh.get("attempt_host") or "")
+    if not host.startswith(REMOTE_HOST_PREFIX):
+        return None
+    return names.machine_at(host[len(REMOTE_HOST_PREFIX):], float(sh.get("started_at") or 0.0))
+
+
 def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`list`."""
     jobs = store.list_jobs(
@@ -1447,17 +1468,18 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if not jobs:
         print("(queue idle)")
         return 0
+    names = display_names(store, "queue")
     for j in jobs:
         print(_format_job_oneline(j))
-        pinned = _pin_words(j)
+        pinned = _pin_words(j, names)
         if pinned:
             print(f"  {pinned}")
         if args.shards:
             for sh in j["shards"]:
                 why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
                 mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
-                ah = str(sh.get("attempt_host") or "")
-                loc = f" @{ah[len(REMOTE_HOST_PREFIX):]}" if ah.startswith(REMOTE_HOST_PREFIX) else ""
+                machine = _attempt_machine(sh, names)
+                loc = f" @{machine}" if machine else ""
                 print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
     return 0
 
@@ -1493,26 +1515,28 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     if args.full or sid:
         print(_format_job_oneline(job))
+        names = display_names(store, "queue")
         if not sid:
             ended = job["state"] in ("done", "failed", "cancelled")
             hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
-            for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
+            for ln in [*_reason_lines(job, names), *(f"  {h}" for h in hints),
                        *(f"  {r}" for r in results.summaries(job))]:
                 print(ln)
         for sh in job["shards"]:
             if sid and sh["shard_id"] != sid:
                 continue
+            machine = _attempt_machine(sh, names)
             print(
                 f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
                 f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
-                f"wall={sh.get('wall_s')}s"
+                f"wall={sh.get('wall_s')}s" + (f" on={machine}" if machine else "")
             )
             log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
             for ln in (log or "").splitlines()[-args.tail:]:
                 print(f"    | {ln}")
     else:
-        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
-                                waits=_writes_waits(job), store=store))
+        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=display_names(store, "queue"),
+                                tail_lines=args.tail, waits=_writes_waits(job), store=store))
         for ln in results.summaries(job):
             print(f"  {ln}")
     return 0
@@ -1534,8 +1558,8 @@ def cmd_status(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_wait(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`wait`."""
-    rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
-                              slice_s=_wait_slice(store, args))
+    rc, final = _wait_for_job(store, args.job_id, names=display_names(store, "queue"), quiet=args.quiet or args.json,
+                              long_step_s=qcfg.long_step_s, slice_s=_wait_slice(store, args))
     if args.json:
         print(json.dumps(final, indent=2))
     return rc
@@ -1694,7 +1718,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_run_data(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`run-data`."""
-    return _run_data(config, queue_name, args)
+    return _run_data(config, queue_name, args, store)
 
 
 def cmd_hold(*, args, bg, config, qcfg, queue_name, store) -> int | None:
@@ -1873,16 +1897,17 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
                              Calibrator(source=outcome_log_path(config.logs_dir, queue_name)))
+    names = read_names(store)
     try:
         status = switch.status(now)
         info = switch.info(now)
         pred, _ = switch.plan_predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
         rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
-                              config.machine.name)
+                              names, queue_name)
     finally:
         switch.close()
     training = read_status(status_path(config.home, queue_name))
-    score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name))
+    score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name), names)
     accuracy = score.summary(now, born=(training or {}).get("born"))
     status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
     mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
@@ -1911,7 +1936,14 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 
 def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
-    """`train-serve`, `train-init`, `train-eval`."""
+    """`train-serve`, `train-init`, `train-eval`. The logs' machine names are read through the
+    store's renames; train-serve refuses a run-data file made before the newest rename."""
+    names = read_names(store)
+    if args.cmd == "train-serve":
+        owed = rebuild_owed(runs_path(config.home, queue_name), names.newest_at())
+        if owed is not None:
+            print(f"queue: train-serve refused: {owed}", file=sys.stderr)
+            return 1
     try:  # imports PyTorch: only here
         from ..train.holdout import run_train_eval
         from ..train.init import run_train_init
@@ -1920,16 +1952,16 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
         return EX_UNAVAILABLE
     if args.cmd == "train-serve":
-        return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+        return run_train_serve(config.home, config.logs_dir, qcfg, names, interval_s=args.interval)
     if args.cmd == "train-eval":
         return run_train_eval(
-            Path(args.logs) if args.logs else config.logs_dir, queue_name, config.machine.name, qcfg,
+            Path(args.logs) if args.logs else config.logs_dir, queue_name, names, qcfg,
             half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
             replay=qcfg.train_replay if args.replay is None else args.replay,
             cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
             epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
             machine_vectors=args.machine_vectors, as_json=bool(args.json))
-    return run_train_init(config.home, config.logs_dir, queue_name, config.machine.name, qcfg,
+    return run_train_init(config.home, config.logs_dir, queue_name, names, qcfg,
                           epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                           include_unmatched=args.include_unmatched)
 

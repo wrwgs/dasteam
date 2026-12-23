@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
@@ -243,7 +244,7 @@ class TestTrainer(unittest.TestCase):
         cfg = QueueConfig(name="qm", predictor="model", predictor_per_machine=True)
         with (mock.patch.object(serve_module, "serve"), mock.patch.object(serve_module, "limit_resources"),
               mock.patch.object(serve_module.signal, "signal"), mock.patch("sys.stderr")):
-            self.assertEqual(serve_module.run_train_serve(self.home, self.home / "logs", cfg), 0)
+            self.assertEqual(serve_module.run_train_serve(self.home, self.home / "logs", cfg, MachineNames()), 0)
         w = ModelWeights(self.path)
         self.addCleanup(w.close)
         self.assertEqual((w.steps, w.dims.per_machine), (20, True))
@@ -463,7 +464,7 @@ class TestTrainer(unittest.TestCase):
         batches = [[_run("build", rng), early, later], [], [_run("test", rng, status="cancelled")]]
         trainer = Trainer(self.path, Dims(), exclude={"moderato": NOW}, seed=0)
         spath = status_path(self.home, "qm")
-        status = resumed_status(trainer, spath, self.home / "logs", QueueConfig(name="qm"))
+        status = resumed_status(trainer, spath, self.home / "logs", QueueConfig(name="qm"), MachineNames())
         serve(trainer, lambda: batches.pop(0), stop=lambda: not batches, clock=lambda: NOW + 60, sleep=lambda _: None,
               status=status, status_file=spath)
         d = read_status(spath)
@@ -474,20 +475,20 @@ class TestTrainer(unittest.TestCase):
                          (NOW, NOW + 50, 2, NOW + 60, NOW + 60))
         self.assertEqual(d["loss_hourly"][0][2], 2)
         # resumed from these weights: the file continues; a file ahead of the weights is not theirs
-        again = resumed_status(Trainer(self.path, exclude={"moderato": NOW}), spath, self.home / "logs", QueueConfig(name="qm"))
+        again = resumed_status(Trainer(self.path, exclude={"moderato": NOW}), spath, self.home / "logs", QueueConfig(name="qm"), MachineNames())
         self.assertEqual((again.runs, again.born), (2, NOW + 60))
         TrainStatus(runs=9, steps=99).write(spath, NOW)
-        none = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"))
+        none = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"), MachineNames())
         self.assertEqual((none.runs, none.born, none.recovered), (0, None, "none: weights trained before the status file"))
         log = QueueTrainLog(self.home / "logs", "qm")
         log.line(NOW, phase="init", event="start", covered_from=NOW - 500)
         log.line(NOW + 1, phase="init", event="end", steps=1, used={"mac1": 7}, excluded={})
-        rec = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"))
+        rec = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"), MachineNames())
         self.assertEqual((rec.runs, rec.born, rec.first_start, rec.recovered), (7, NOW + 1, NOW - 500, "trainer log"))
-        fresh = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs", QueueConfig(name="qm"))
+        fresh = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs", QueueConfig(name="qm"), MachineNames())
         self.assertEqual((fresh.runs, fresh.born), (0, None))  # afresh: born at its first save
         recency = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs",
-                                 QueueConfig(name="qm", train_half_life_h=12.0))
+                                 QueueConfig(name="qm", train_half_life_h=12.0), MachineNames())
         self.assertEqual((recency.half_life_h, fresh.half_life_h), (12.0, None))  # shown only when runs fade
 
     def test_follower_gives_each_stored_run_once(self) -> None:

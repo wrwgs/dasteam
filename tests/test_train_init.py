@@ -13,6 +13,7 @@ import unittest
 import warnings
 from pathlib import Path
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog, QueueTrainLog
 from dasteam.queue.model_weights import Dims, ModelWeights
@@ -22,6 +23,8 @@ from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
 from dasteam.queue.workload_model import model_tokens
 from dasteam.queue.train_status import read_status, status_path
+
+ALLEGRO = MachineNames(coordinators={"qm": "allegro"})  # the queue's runs without a worker ran on allegro
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 if HAVE_TORCH:
@@ -85,7 +88,7 @@ class TestTrainInit(unittest.TestCase):
     def init(self, **kw: object) -> tuple[int, str]:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rc = run_train_init(self.home, self.logs, "qm", "allegro", self.qcfg, epochs=4, batch=4, shuffle=8, lr=3e-3,
+            rc = run_train_init(self.home, self.logs, "qm", ALLEGRO, self.qcfg, epochs=4, batch=4, shuffle=8, lr=3e-3,
                                 **kw)  # type: ignore[arg-type]
         return rc, err.getvalue()
 
@@ -153,7 +156,7 @@ class TestTrainInit(unittest.TestCase):
         stats: dict[str, float] = {}
         [tagged] = [r for r in records_from_logs(log_files(self.logs / "queue-qm.jsonl", self.logs / "archive"),
                                                  log_files(self.logs / "queue-qm-series.jsonl", self.logs / "archive"),
-                                                 "allegro", stats) if r.start == 20000]
+                                                 ALLEGRO, "qm", stats) if r.start == 20000]
         self.assertEqual(tagged.tokens, tuple(model_tokens(spec)))
         self.assertEqual(tagged.profile, "example|route")
         rc, err = self.init()
@@ -166,7 +169,7 @@ class TestTrainInit(unittest.TestCase):
         stats: dict[str, float] = {}
         records = records_from_logs(log_files(self.logs / "queue-qm.jsonl", self.logs / "archive"),
                                     log_files(self.logs / "queue-qm-series.jsonl", self.logs / "archive"),
-                                    "allegro", stats)
+                                    ALLEGRO, "qm", stats)
         next(records)
         self.assertEqual(stats["newest_start"], BOUND + 450.0)  # the last moderato run's
 

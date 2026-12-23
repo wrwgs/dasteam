@@ -12,6 +12,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
+from ..machine_names import MachineNames, display_names
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..queue import blocked
@@ -33,9 +34,25 @@ REMOTE_HOST_PREFIX = "worker:"
 BODY_PREVIEW = 600
 
 
-def _shard_worker(sh: dict[str, Any]) -> str | None:
+_OLD_DAEMON_SAID: set[str] = set()  # the stores whose daemon has no machine names, said once each
+
+
+def _pin(job: dict[str, Any], names: MachineNames) -> dict[str, Any] | None:
+    """The job's pin (`{"host", "reason"}`) with the host by its current name (`machine_at` at
+    the job's creation, like the worker label; the stored pin stays as written); None without one."""
+    pin = (job.get("manifest") or {}).get("pin")
+    if not pin:
+        return None
+    return {**pin, "host": names.machine_at(str(pin["host"]), float(job["created_at"]))}
+
+
+def _shard_worker(sh: dict[str, Any], names: MachineNames) -> str | None:
+    """The machine of a shard's latest attempt by its current name (`machine_at` at the attempt's
+    start), None without a worker."""
     host = str(sh.get("attempt_host") or "")
-    return host[len(REMOTE_HOST_PREFIX) :] if host.startswith(REMOTE_HOST_PREFIX) else None
+    if not host.startswith(REMOTE_HOST_PREFIX):
+        return None
+    return names.machine_at(host[len(REMOTE_HOST_PREFIX) :], float(sh.get("started_at") or 0.0))
 
 
 # Roster order within a team: by role, then by name (a stable list, not by last activity).
@@ -94,15 +111,17 @@ _SCORES: dict[str, OutcomeScore] = {}
 _STATUS: dict[str, StatusReader] = {}
 
 
-def model_status(config: DasteamConfig, queue_name: str, model: dict[str, Any], now: float) -> dict[str, Any]:
+def model_status(config: DasteamConfig, queue_name: str, model: dict[str, Any], now: float,
+                 names: MachineNames) -> dict[str, Any]:
     """The predictor's info `model` (from the dispatcher's last tick) with the model's accuracy
     from the queue's outcome log (`accuracy`: `outcomes.summarize`, None while it has scored nothing
     in the last day; `hourly`: `outcomes.hourly`), the trainer's status file (`training`, None
-    without one) and the panel in plain words (`panel`: `model_status.panel`)."""
+    without one) and the panel in plain words (`panel`: `model_status.panel`); the log's machines
+    read through the machine names `names` (a change of them reads the log again)."""
     path = outcome_log_path(config.logs_dir, queue_name)
     score = _SCORES.get(str(path))
-    if score is None:
-        score = _SCORES[str(path)] = OutcomeScore(path)
+    if score is None or score.names != names:
+        score = _SCORES[str(path)] = OutcomeScore(path, names)
     spath = status_path(config.home, queue_name)
     reader = _STATUS.get(str(spath))
     if reader is None:
@@ -469,8 +488,9 @@ def collect(
     # This machine's services, as its worker measures them (`last_tick.workers`).
     services_gib = sum(sum(float(g) for g in (w.get("services_mem_gib") or {}).values())
                        for w in workers if w.get("online") and w.get("machine") == config.machine.name)
+    names = display_names(store, "dasteam top", _OLD_DAEMON_SAID)
     if model is not None:
-        model = model_status(config, queue_name or "default", model, now)
+        model = model_status(config, queue_name or "default", model, now, names)
     # Local servers as reported by every container's guards (listeners and the dispatcher).
     try:
         local_gib = sum(
@@ -489,13 +509,13 @@ def collect(
         mem = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
         j_workers: dict[str, int] = {}
         for s in run_s:
-            wn = _shard_worker(s)
+            wn = _shard_worker(s, names)
             if wn:
                 j_workers[wn] = j_workers.get(wn, 0) + 1
         kinds = {str(sp.get("id")): sp.get("kind") or "task" for sp in ((j.get("manifest") or {}).get("shards") or [])}
         ranked.append({
             **{k: v for k, v in j.items() if k != "manifest"},
-            "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
+            "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s, names),
                         "kind": kinds.get(str(s.get("instance_of") or s.get("shard_id")), "task")} for s in j["shards"]],
             "cpu_cores": cpu_cores, "cpu_by_host": cpu_by_host, "mem_gib": mem, "running": len(run_s),
             # The class it runs in (a high job awaiting approval runs as medium), and whether it
@@ -505,7 +525,7 @@ def collect(
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
             "workers": j_workers,
             # Its pin (`{"host", "reason"}`), None when it has none: the page marks it.
-            "pin": (j.get("manifest") or {}).get("pin"),
+            "pin": _pin(j, names),
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
             "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}

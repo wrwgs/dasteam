@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..machine_names import MachineNames
 from ..util import atomic_write_text
 
 STATUS_VERSION = 1
@@ -177,10 +178,20 @@ def _train_log_lines(logs_dir: Path, queue_name: str) -> list[dict[str, Any]]:
     return out
 
 
-def recover_from_train_log(logs_dir: Path, queue_name: str, steps: int) -> TrainStatus | None:
+def _counts_at(counts: Any, names: MachineNames, t: float) -> dict[str, int]:
+    """Counts by machine logged at `t`, by the machines' current names (`machine_at`)."""
+    out: dict[str, int] = {}
+    for k, v in (counts or {}).items():
+        m = names.machine_at(str(k), t)
+        out[m] = out.get(m, 0) + int(v)
+    return out
+
+
+def recover_from_train_log(logs_dir: Path, queue_name: str, steps: int, names: MachineNames) -> TrainStatus | None:
     """What the trainer's log holds of the weights at `steps` steps: the last first pass (`queue
     train-init`) that ended at or below `steps`, then the online lines after it. None when the log
-    holds no such first pass."""
+    holds no such first pass. The first pass's machines are read through the machine names
+    `names` at its end."""
     lines = _train_log_lines(logs_dir, queue_name)
     end = None
     for i, x in enumerate(lines):
@@ -190,9 +201,10 @@ def recover_from_train_log(logs_dir: Path, queue_name: str, steps: int) -> Train
         return None
     e = lines[end]
     start = next((x for x in reversed(lines[:end]) if x.get("phase") == "init" and x.get("event") == "start"), {})
-    used = {str(k): int(v) for k, v in (e.get("used") or {}).items()}
-    st = TrainStatus(born=float(e["t"]), runs=sum(used.values()), by_machine=used,
-                     excluded={str(k): int(v) for k, v in (e.get("excluded") or {}).items()},
+    at = float(e["t"])
+    used = _counts_at(e.get("used"), names, at)
+    st = TrainStatus(born=at, runs=sum(used.values()), by_machine=used,
+                     excluded=_counts_at(e.get("excluded"), names, at),
                      first_start=start.get("covered_from"), steps=int(e.get("steps") or 0), last_step_at=float(e["t"]),
                      recovered="trainer log")
     for x in lines[end + 1:]:
