@@ -2188,7 +2188,7 @@ function renderJobs(s) {
             el("span", { class: "run", style: `width:${pct(j.running)}` })),
           j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
         el("div", { class: "num sub", text: `${j.done}/${j.shards.length}` })),
-      el("td", { class: "who" }, nameToken(j.who), jobWorkerBadge(j))));
+      el("td", { class: "who" }, nameToken(j.who), pinBadge(j), jobWorkerBadge(j))));
     // Underneath: under CPU, what the job is doing (running, and what its waiting shards wait for);
     // from the memory column on, the label, small.
     rows.push(el("tr", { class: "click joblabel", "data-job": j.id, onclick: toggle }, jobState(j),
@@ -2224,6 +2224,15 @@ function exclBadge(j) {
   return el("span", { class: "prio excl" + (open ? " pending" : ""), text: "◆",
                       card: ["excl:" + j.id, () => el("div", { text: words })] });
 }
+// A pinned job (`queue submit --pin`) runs only on its host, past placement: 📌 and the host,
+// beside who pinned it; its card says by whom and why.
+function pinWords(j) {
+  return j.pin ? `pinned to ${j.pin.host} by ${j.who}: ${j.pin.reason}` : null;
+}
+function pinBadge(j) {
+  if (!j.pin) return null;
+  return el("span", { class: "wtag pin", text: "📌" + j.pin.host, card: ["pin:" + j.id, () => el("div", { text: pinWords(j) })] });
+}
 // The job's state glyphs: 🔨 while build shards run, 🏃 while other shards run, then one glyph per
 // reason its other shards wait; hovering (tapping, on a touch screen) spells them out.
 function jobState(j) {
@@ -2250,6 +2259,7 @@ function jobCard(j) {
   return [el("div", { class: "chead", text: j.label }),
     kv([["job", nameToken(j.id)], ["by", nameToken(j.who)], ["team", nameToken(j.team)], ["priority", j.prio], ["submitted", valueToken(when(j.created_at))],
         ["shards", valueToken(Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", "))],
+        ["pinned", j.pin ? `to ${j.pin.host} by ${j.who}: ${j.pin.reason}` : null],
         ["workers", wStr ? valueToken(wStr) : null],
         ["CPU", valueToken(cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : ""))], ["memory", valueToken(gib(j.mem_gib))]]),
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},

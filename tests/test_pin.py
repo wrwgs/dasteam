@@ -1,11 +1,12 @@
 """A job may be pinned to one host (`queue submit --pin HOST --pin-reason WHY`, or `pin` and
-`pin_reason` at the top of a manifest), for the queue's own tests only: its shards are placed only
+`pin_reason` at the top of a manifest), for a trial, a diagnosis or a manager's stopgap: its shards are placed only
 on that host, by the filter that places a shard only where its `requires` are
 (`ineligible_reason`), even where another host would finish sooner. The reason is required; a
 host that is neither the dispatcher's nor a registered worker is refused at submit; while the
 pinned host is offline the shards wait with the reason in `queue show`. Only a job whose team
-is in the queue's `pin_teams` may pin. The pin is kept in the job's manifest, shown by `queue
-show` and in each start event."""
+is in the queue's `pin_teams` may pin. The pin is kept in the job's manifest, shown with its
+submitter and reason by `queue show`, `queue list` and `queue load` (from the dispatcher's tick,
+`last_tick.pinned`), and in each start event; the managers of the job's team get one passive mail of it per job."""
 
 from __future__ import annotations
 
@@ -13,21 +14,48 @@ import contextlib
 import dataclasses
 import io
 import json
+import shutil
+import subprocess
 import threading
 import time
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
 
 from dasteam.config import QueueConfig, _merge_queue_cfg
 from dasteam.daemon.server import start_daemon
+from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.client import RemoteStore
+from dasteam.tui.snapshot import collect
 from dasteam.util import EX_USAGE, UsageError
 from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case, with_commit
 from test_requires import _CapCase, _SubmitCase
 
 WHY = "dasteam's own placement test"
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+
+
+class _CountingStore:
+    """A store that records the name of each method called on it."""
+
+    def __init__(self, store: Any) -> None:
+        self.store, self.calls = store, []
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self.store, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self.calls.append(name)
+            return attr(*args, **kwargs)
+        return call
 
 
 def pinning(qcfg: QueueConfig) -> QueueConfig:
@@ -86,7 +114,7 @@ class TestPinnedToTheWorkerWhereHereTies(_PinCase):
         self.assertEqual({s["blocked_why"] for s in job["shards"]}, {"pinned:mac3"})
         self.assertEqual(self.worker.started, [])
         shown = self.show("j")
-        self.assertIn(f"pinned to mac3: {WHY}", shown)
+        self.assertIn(f"pinned to mac3 by Hector: {WHY}", shown)
         self.assertIn("t1 pinned to mac3: it is not online", shown)
 
 
@@ -187,10 +215,123 @@ class TestSubmit(_SubmitCase):
         self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
         job = self.stored()
         self.assertEqual(job["manifest"]["pin"], {"host": "mac2", "reason": WHY})
+        self.assertIn(f"pinned to mac2 by Hector: {WHY}", self.output("show", job["id"]))
+
+    def test_list_shows_the_pin_with_who_and_why(self) -> None:
+        """`queue list` under the job; an unpinned job shows none."""
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        self.assertEqual(self.pinned()[0], 0)
+        listed = self.output("list").splitlines()
+        line = f"pinned to mac2 by Hector: {WHY}"
+        self.assertEqual(sum(line in ln for ln in listed), 1, listed)
+        self.assertEqual(listed[listed.index(f"  {line}") - 1].split()[0], self.pinned_job()["id"])
+
+    def test_the_tick_publishes_the_pinned_jobs_and_load_shows_them(self) -> None:
+        """The dispatcher's tick publishes each queued or running pinned job (`last_tick.pinned`);
+        `queue load` shows one line per entry, `--json` the tick with it. Before the dispatcher has
+        ticked since the submit, load shows no pin: it shows the pin one tick late."""
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        self.assertEqual(self.pinned()[0], 0)
+        self.assertEqual(self.output("load").splitlines()[1:], [])
+        self.tick()
+        job = self.pinned_job()
+        published = [{"job": job["id"], "who": "Hector", "host": "mac2", "reason": WHY}]
+        self.assertEqual(self.store.get_queue_meta(QUEUE, "last_tick")["pinned"], published)
+        self.assertEqual(self.output("load").splitlines()[1:], [f"{job['id']} pinned to mac2 by Hector: {WHY}"])
+        self.assertEqual(json.loads(self.output("--json", "load"))["tick"]["pinned"], published)
+
+    def test_no_pinned_job_shows_nothing_in_load(self) -> None:
+        self.assertEqual(self.pinned()[0], 0)
+        self.tick()
+        self.assertEqual(self.store.get_queue_meta(QUEUE, "last_tick")["pinned"], [])
+        self.assertEqual(len(self.output("load").splitlines()), 1)
+        self.assertEqual(json.loads(self.output("--json", "load"))["tick"]["pinned"], [])
+
+    def test_load_reads_the_store_once(self) -> None:
+        """`queue load`, the most frequently run command, reads only the last tick from the store,
+        with or without pinned jobs, in text and `--json`."""
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        self.tick()
+        for argv in (["load"], ["--json", "load"]):
+            counted = _CountingStore(self.store)
+            with mock.patch("dasteam.queue.cli.open_store", lambda cfg: counted):
+                out = self.output(*argv)
+            self.assertIn(self.pinned_job()["id"], out)
+            self.assertEqual(counted.calls, ["get_queue_meta"], argv)
+
+    def tick(self) -> None:
+        disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE)
+        try:
+            disp.tick()
+        finally:
+            disp._release_lock()
+
+    def pinned_job(self) -> dict:
+        [job] = [j for j in self.store.list_jobs(queue_name=QUEUE, active_only=True) if j["manifest"].get("pin")]
+        return job
+
+    def test_the_dashboard_snapshot_carries_the_pin(self) -> None:
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        self.assertEqual(self.pinned()[0], 0)
+        m = HostMetrics(8, 8.0, 0.0, 100.0, 0, 64.0, 48.0, 16.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        jobs = collect(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m), queue_name=QUEUE)["jobs"]
+        self.assertEqual(sorted(json.dumps(j["pin"]) for j in jobs),
+                         sorted([json.dumps({"host": "mac2", "reason": WHY}), "null"]))
+
+    def output(self, *argv: str) -> str:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(queue_cli(["--home", str(self.home), "show", job["id"]]), 0)
-        self.assertIn(f"pinned to mac2: {WHY}", out.getvalue())
+            self.assertEqual(queue_cli(["--home", str(self.home), "--queue", QUEUE, *argv]), 0)
+        return out.getvalue()
+
+    def pin_mails(self) -> list[dict]:
+        return [m for m in self.store.recent_messages(limit=100) if m["kind"] == "queue-pin"]
+
+    def in_team(self, team: str, *managers: str) -> None:
+        """Hector in `team`, with `managers`; the team may pin."""
+        self.store.create_topic(team)
+        self.store.join_session(session_id="h", agent="Hector", topics=[team], status="testing")
+        for i, name in enumerate(managers):
+            self.store.join_session(session_id=f"m{i}", agent=name, topics=[team], role="manager", status="managing")
+        self.write_pin_teams([team])
+
+    def test_the_teams_managers_get_one_fyi_per_job(self) -> None:
+        """A job of two shards: one passive mail from the queue to the team's managers, with who,
+        the job, the host and the reason; the submit says whom it told."""
+        self.in_team("placement", "Mira", "Mats")
+        path = self.root / "m.json"
+        path.write_text(json.dumps({"label": "m", "workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
+                                    "shards": [{"id": "t1", "cmd": ["true"], "after": []},
+                                               {"id": "t2", "cmd": ["true"], "after": []}]}))
+        rc, err = self.submit("--manifest", str(path))
+        self.assertEqual(rc, 0, err)
+        job = self.stored()
+        [mail] = self.pin_mails()
+        self.assertEqual((mail["topic"], mail["sender"], mail["priority"], sorted(mail["to"])),
+                         ("placement", f"queue.{QUEUE}", "fyi", ["Mats", "Mira"]))
+        self.assertEqual(mail["body"], f"Hector pinned job {job['id']} (m) to mac2: {WHY}")
+        self.assertIn("queue: pinned to mac2; told ", err)
+        self.assertIn("(managers of placement)", err)
+
+    def test_a_job_without_a_team_tells_no_manager_and_says_so(self) -> None:
+        rc, err = self.pinned("--pin", "mac2", "--pin-reason", WHY)  # Hector is in no team: `default`
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.pin_mails(), [])
+        self.assertIn("queue: pinned to mac2; no manager is told of the pin: the job has no team", err)
+
+    def test_a_team_without_a_manager_tells_none_and_says_so(self) -> None:
+        self.in_team("placement")
+        rc, err = self.pinned("--pin", "mac2", "--pin-reason", WHY)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.pin_mails(), [])
+        self.assertIn("queue: pinned to mac2; no manager is told of the pin: team placement has no manager", err)
+
+    def test_an_unpinned_job_tells_no_manager(self) -> None:
+        self.in_team("placement", "Mira")
+        rc, err = self.pinned()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.pin_mails(), [])
+        self.assertNotIn("pin", err)
 
     def test_a_manifest_pin_is_the_flags(self) -> None:
         path = self.root / "m.json"
@@ -226,8 +367,8 @@ class TestSubmit(_SubmitCase):
         self.write_pin_teams(["placement"])
         rc, err = self.pinned("--pin", "mac2", "--pin-reason", WHY)
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("pin refused: team 'verex' is not in this queue's pin_teams (a pin is for the queue's own tests; "
-                      "ordinary work never names a host)", err)
+        self.assertIn("pin refused: team 'verex' is not in this queue's pin_teams (a pin is for a trial, a diagnosis "
+                      "or a manager's stopgap, never to get a faster machine)", err)
         self.nothing_stored()
         path = self.root / "m.json"  # a manifest's pin alike
         path.write_text(json.dumps({"label": "m", "workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
@@ -249,6 +390,52 @@ class TestSubmit(_SubmitCase):
         with self.assertRaisesRegex(UsageError, "'pin' must be a host name"):
             validate_manifest({"workspace": str(self.ws), "pin": ["mac2"], "pin_reason": WHY,
                                "shards": [{"id": "t", "cmd": "x", "after": []}]}, base_dir=self.ws, check_paths=False)
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestPinOnThePage(unittest.TestCase):
+    """The job row marks a pinned job 📌<host> beside its submitter, with a card saying by whom and
+    why; the job's card has a `pinned` row. An unpinned job has neither."""
+
+    def test_the_badge_and_the_card(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const why = process.argv[2];
+class N { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.className = ""; this.dataset = {}; this._text = null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); } addEventListener() {}
+  append(...ks) { for (const k of ks) this.children.push(k); }
+  set textContent(t) { this._text = t; this.children = []; }
+  get textContent() { return this._text != null ? this._text : this.children.map(c => c.textContent).join(""); }
+  all() { return [this, ...this.children.filter(c => c.nodeType === 1).flatMap(c => c.all())]; } }
+const document = { createElement: t => new N(t), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+const snap = { t: 1000 };
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const line = re => page.match(re)[0];
+eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), fn("when"), fn("pinWords"), fn("pinBadge"), fn("jobCard"),
+      line(/^const kv = .*$/m), line(/^const gib = .*$/m), line(/^const cores = .*$/m), line(/^const cpuSplit = .*$/m),
+      "globalThis.api = { pinBadge, jobCard }"].join("\n"));
+const job = { id: "j1", label: "placement", who: "Hector", team: "placement", prio: "medium", created_at: 990,
+              shards: [], workers: {}, cpu_by_host: {}, cpu_cores: 0, mem_gib: 0, pin: { host: "mac2", reason: why } };
+const badge = api.pinBadge(job);
+assert.equal(badge.textContent, "📌mac2");
+assert.equal(badge.dataset.card, "pin:j1");
+assert.equal(badge._card().textContent, `pinned to mac2 by Hector: ${why}`);
+const rows = n => { const all = [n].flat(9).filter(Boolean).flatMap(x => x.all());
+  const dt = all.filter(x => x.tag === "dt").map(x => x.textContent), dd = all.filter(x => x.tag === "dd").map(x => x.textContent);
+  return Object.fromEntries(dt.map((k, i) => [k, dd[i]])); };
+assert.equal(rows(api.jobCard(job)).pinned, `to mac2 by Hector: ${why}`);
+const plain = { ...job, pin: null };
+assert.equal(api.pinBadge(plain), null);
+assert.ok(!("pinned" in rows(api.jobCard(plain))));
+"""
+        subprocess.run(["node", "-e", script, str(PAGE), WHY], check=True)
+
+
+class TestPinInTheJobRow(unittest.TestCase):
+    def test_the_job_row_shows_the_badge_beside_the_submitter(self) -> None:
+        self.assertIn('el("td", { class: "who" }, nameToken(j.who), pinBadge(j), jobWorkerBadge(j))',
+                      PAGE.read_text(encoding="utf-8"))
 
 
 class TestSubmitWithoutPinTeams(_SubmitCase):

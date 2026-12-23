@@ -2739,6 +2739,9 @@ class Dispatcher:
             "delivered": delivered,
             "busy": busy,
             "model": self.estimator.switch.info(st.now),
+            # The queued and running pinned jobs, with who pinned each where and why (`queue load`).
+            "pinned": [{"job": j["id"], "who": j["who"], "host": pin["host"], "reason": pin["reason"]}
+                       for j in st.active_jobs if (pin := (j.get("manifest") or {}).get("pin"))],
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary

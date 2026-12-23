@@ -704,6 +704,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -1176,6 +1180,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",
@@ -1677,6 +1685,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -2134,6 +2146,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",
@@ -2961,6 +2977,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -3435,6 +3455,10 @@
       ]
      ],
      [
+      "pinned",
+      []
+     ],
+     [
       "workers",
       [
        [
@@ -3900,6 +3924,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -4357,6 +4385,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",
@@ -4995,6 +5027,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -5426,6 +5462,10 @@
       ]
      ],
      [
+      "pinned",
+      []
+     ],
+     [
       "workers",
       [
        [
@@ -5852,6 +5892,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ],
        [
         "workers",
@@ -6283,6 +6327,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",
@@ -7044,6 +7092,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -7503,6 +7555,10 @@
       ]
      ],
      [
+      "pinned",
+      []
+     ],
+     [
       "workers",
       [
        [
@@ -7943,6 +7999,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ],
        [
         "workers",
@@ -8402,6 +8462,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",
@@ -8938,6 +9002,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ]
       ]
      ],
@@ -9147,6 +9215,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ]
     ]
    ]
@@ -9731,6 +9803,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ]
       ]
      ],
@@ -9945,6 +10021,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ]
     ]
    ]
@@ -10291,6 +10371,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ]
       ]
      ],
@@ -10505,6 +10589,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ]
     ]
    ]
@@ -11100,6 +11188,10 @@
         ]
        ],
        [
+        "pinned",
+        []
+       ],
+       [
         "workers",
         [
          [
@@ -11748,6 +11840,10 @@
       ]
      ],
      [
+      "pinned",
+      []
+     ],
+     [
       "workers",
       [
        [
@@ -12309,6 +12405,10 @@
           "weights absent: <root>/home/queue-q-weights.bin"
          ]
         ]
+       ],
+       [
+        "pinned",
+        []
        ],
        [
         "workers",
@@ -12957,6 +13057,10 @@
         "weights absent: <root>/home/queue-q-weights.bin"
        ]
       ]
+     ],
+     [
+      "pinned",
+      []
      ],
      [
       "workers",

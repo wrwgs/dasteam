@@ -255,6 +255,32 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
             pass
 
 
+def _tell_managers_of_pin(store: Any, queue_name: str, job: dict[str, Any]) -> str:
+    """Tell the managers of the pinned `job`'s team of its pin: one passive mail (fyi: it wakes no
+    one) from the queue for the job, naming who pinned it, the job, the host and the reason.
+    Returns the submit's note: to whom it went, or why to no one (the job has no team, its team
+    no manager, or the mail failed; the job is queued either way)."""
+    team, pin = job["team"], job["manifest"]["pin"]
+    try:
+        managers = store.route_recipients(topic=team, agents=[], managers=True)["to"]
+        if not managers:
+            why = "the job has no team" if team == "default" else f"team {team} has no manager"
+            return f"pinned to {pin['host']}; no manager is told of the pin: {why}"
+        store.send_message(
+            topic=team,
+            sender=f"queue.{queue_name}",
+            to=managers,
+            kind="queue-pin",
+            priority="fyi",
+            subject=f"[queue] {job['who']} pinned job {job['id']} to {pin['host']}",
+            body=f"{job['who']} pinned job {job['id']} ({job['label']}) to {pin['host']}: {pin['reason']}",
+            job_id=job["id"],
+        )
+    except Exception as e:  # the job is queued: a mail that failed does not undo it
+        return f"pinned to {pin['host']}; the managers of team {team} were not told of the pin: {e}"
+    return f"pinned to {pin['host']}; told {', '.join(managers)} (manager{'s' if len(managers) > 1 else ''} of {team})"
+
+
 # A high job admitted while the queue is busy (`busy_admission = admitted`) waits for the decision.
 _BUSY_PENDING = "the queue is busy: it starts nothing until approved, and a denial while it is busy refuses it"
 
@@ -566,6 +592,8 @@ def _submit_manifest(
             notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
+    if manifest.get("pin"):
+        notes.append(_tell_managers_of_pin(store, queue_name, job))
     for note in notes:
         print(f"queue: {note}", file=sys.stderr)
     if args.wait:
@@ -620,6 +648,17 @@ def _prio_shown(job: dict[str, Any]) -> str:
     return _class_shown(job)
 
 
+def _pinned_to(host: str, who: str, reason: str) -> str:
+    """How `queue show`, `list` and `load` show a pin."""
+    return f"pinned to {host} by {who}: {reason}"
+
+
+def _pin_words(job: dict[str, Any]) -> str | None:
+    """`pinned to <host> by <who>: <reason>` for a pinned job (`queue show`, `list`), else None."""
+    pin = (job.get("manifest") or {}).get("pin")
+    return _pinned_to(pin["host"], job["who"], pin["reason"]) if pin else None
+
+
 def _reason_lines(job: dict[str, Any]) -> list[str]:
     """Why the job asked for high priority, a whole host or past a submit rule, and the decision."""
     reasons = (job.get("manifest") or {}).get("reasons") or {}
@@ -634,9 +673,9 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
-    pin = (job.get("manifest") or {}).get("pin")
-    if pin:  # its shards run only on that host
-        lines.append(f"  pinned to {pin['host']}: {pin['reason']}")
+    pinned = _pin_words(job)
+    if pinned:  # its shards run only on that host
+        lines.append(f"  {pinned}")
     if reasons.get("allow"):
         lines.append(f"  allowed: {reasons['allow']}")
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
@@ -938,8 +977,8 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
     ps.add_argument("--pin", metavar="HOST",
-                    help="place the job's shards only on this host (the queue's own tests only: ordinary work "
-                         "never names a host); needs --pin-reason")
+                    help="place the job's shards only on this host (a trial, a diagnosis or a manager's "
+                         "stopgap, never to get a faster machine); needs --pin-reason, which says which")
     ps.add_argument("--pin-reason", metavar="WHY", help="why the job is pinned (required with --pin)")
     ps.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
@@ -1410,6 +1449,9 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     for j in jobs:
         print(_format_job_oneline(j))
+        pinned = _pin_words(j)
+        if pinned:
+            print(f"  {pinned}")
         if args.shards:
             for sh in j["shards"]:
                 why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
@@ -1722,6 +1764,10 @@ def cmd_load(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
             + (f" | queue={queue_name}{_waiting_words(tick)}" if tick else "")
         )
+        # A pin bypasses placement: each queued or running pinned job, as the dispatcher's last tick
+        # published it, is shown with who made it and why.
+        for p in (tick or {}).get("pinned") or []:
+            print(f"{p['job']} {_pinned_to(p['host'], p['who'], p['reason'])}")
     return 0
 
 

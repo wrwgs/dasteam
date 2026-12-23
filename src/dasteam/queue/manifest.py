@@ -517,6 +517,10 @@ def unknown_capabilities(sid: str, unknown: list[str], defined: Collection[str])
             f"(defined: {known})")
 
 
+# What a pin is for, in the refusals of one (docs/queue.md "pin"): the reason says which.
+PIN_PURPOSE = "a pin is for a trial, a diagnosis or a manager's stopgap, never to get a faster machine"
+
+
 def unknown_pin_host(host: str, known: Collection[str]) -> str:
     """The refusal of a pin to a host that is neither the dispatcher's nor a registered worker."""
     names = ", ".join(sorted(known)) if known else "none"
@@ -525,8 +529,7 @@ def unknown_pin_host(host: str, known: Collection[str]) -> str:
 
 def pin_refused_team(team: str) -> str:
     """The refusal of a pin from a job whose team is not in the queue's `pin_teams`."""
-    return (f"pin refused: team {team!r} is not in this queue's pin_teams "
-            "(a pin is for the queue's own tests; ordinary work never names a host)")
+    return f"pin refused: team {team!r} is not in this queue's pin_teams ({PIN_PURPOSE})"
 
 
 def job_pin(raw: dict[str, Any], hosts: Collection[str] | None, *, team: str | None = None,
@@ -544,8 +547,7 @@ def job_pin(raw: dict[str, Any], hosts: Collection[str] | None, *, team: str | N
     host = host.strip()
     reason = flatten_one_line(reason) if isinstance(reason, str) else ""
     if not reason:
-        raise UsageError(f"pin {host!r} needs a reason (--pin-reason, or 'pin_reason' in the manifest): "
-                         "a pin is for the queue's own tests; ordinary work never names a host")
+        raise UsageError(f"pin {host!r} needs a reason (--pin-reason, or 'pin_reason' in the manifest): {PIN_PURPOSE}")
     if team is not None and team not in pin_teams:
         raise UsageError(pin_refused_team(team))
     if hosts is not None and host not in hosts:

@@ -504,6 +504,8 @@ def collect(
             "exclusive": any((sp.get("pools") or {}).get("exclusive", 0) > 0
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
             "workers": j_workers,
+            # Its pin (`{"host", "reason"}`), None when it has none: the page marks it.
+            "pin": (j.get("manifest") or {}).get("pin"),
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
             "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}
