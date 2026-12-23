@@ -146,6 +146,10 @@ LOST_UNSEEN_S = 60.0
 LOST_UNSEEN_MAX = 5
 
 
+# A machine with at least this share of its cores busy is full (`cpu_contended`): above the default
+# `target_cpu`, and below what a machine reaches whose container may not use all of its cores.
+CPU_FULL = 0.92
+
 # Each worker's host CPU in the tick event (its `workers` entry): the tick event's names, from the
 # worker state's keys.
 WORKER_CPU_FIELDS = (
@@ -155,6 +159,15 @@ WORKER_CPU_FIELDS = (
     ("outside_busy", "outside_busy_cores"),
     ("cpu_throttled_cores", "throttled_cores"),
 )
+
+
+def cpu_contended(wstate: dict[str, Any]) -> bool:
+    """Whether the machine's CPU is full or the queue's throttled, by its worker's state: its
+    shards' measured CPU is then what they were given, not what they need."""
+    if float(wstate.get("throttled_cores") or 0.0) >= 0.1:
+        return True
+    cores = float(wstate.get("cores_effective") or 0.0)
+    return cores > 0 and float(wstate.get("busy_cores") or 0.0) >= CPU_FULL * cores
 
 
 def _receipt_times(rec: dict[str, Any]) -> dict[str, float]:
@@ -2193,10 +2206,9 @@ class Dispatcher:
             sr.key, worker=sr.wname, now=st.now, cpu_s=r_cpu_used, **self._standards(st.history, sr.spec),
         ))
         r_ema = float(sr.u.get("ema_cores") if sr.u.get("ema_cores") is not None else sr.est.cores)
-        w_throttled = float((sr.wstate or {}).get("throttled_cores") or 0.0)
         if sr.elapsed < self.qcfg.ramp_s:
             counted_cores = sr.est.cores
-        elif w_throttled >= 0.1:
+        elif cpu_contended(sr.wstate or {}):
             counted_cores = max(r_ema, sr.est.cores)
         else:
             counted_cores = r_ema
