@@ -380,16 +380,23 @@ class TestRankSize(unittest.TestCase):
             self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, typ), self._t_reservation(h, rows, typ),
                                    places=12)
 
-    def test_c_48_clean_runs_keep_the_t_path(self) -> None:
+    def test_c_48_clean_runs_reserve_about_their_largest_size_not_the_cap(self) -> None:
+        """One run short of the order-statistic bound, the t scaled the builds' ratio to the no-ops'
+        typical from the builds' typical and reserved the cap (24 GiB for runs of at most 7)."""
         rows = self._bimodal(48)
         h = self._hist(rows)
         f = h.mem_spread(self.KEY, self.FAM)
         assert f is not None and f.n == 48
         self.assertEqual(self._r(48), 49)  # r > n: undefined
         self.assertIsNone(f.rank_size_gib)
+        largest = max(r["anon_gib"] for r in rows)
+        few = largest * math.sqrt(1.0 / (49 * self.ALPHA))  # tail index 2: 1.01 times the largest
+        self.assertEqual(self._t_reservation(h, rows, 4.0), h.mem_cap_gib(self.KEY, self.FAM))
         for typ in (0.14, 1.0, 4.0):
-            self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, typ), self._t_reservation(h, rows, typ),
-                                   places=12)
+            self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, typ),
+                                   max(typ, min(few, self._t_reservation(h, rows, typ))), places=12)
+        self.assertLess(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), 7.1)
+        self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 9.0), 9.0)  # never below the typical
 
     def test_d_fifty_runs_reserve_the_largest_size_at_least_the_typical_at_most_the_cap(self) -> None:
         rows = self._bimodal(50, seed=9)
@@ -414,6 +421,33 @@ class TestRankSize(unittest.TestCase):
                 f = self._hist(rows).mem_spread(self.KEY, self.FAM)
                 assert f is not None
                 self.assertEqual(f.rank_size_gib, max(row["anon_gib"] for row in rows[-50:]))
+
+
+class TestFewRuns(unittest.TestCase):
+    """The bound of a command's 5 to 48 clean runs (`mem_spread.few_runs_bound`)."""
+
+    def test_the_margin_falls_to_one_where_the_order_statistic_begins(self) -> None:
+        bound = mem_spread.few_runs_bound
+        self.assertIsNone(bound([4.0] * 4, 0, 0.02))
+        margins = [bound([1.0] * n, 0, 0.02) for n in range(5, 60)]
+        self.assertEqual(margins, sorted(margins, reverse=True))  # type: ignore[type-var]
+        for n, margin in ((5, 2.887), (10, 2.132), (20, 1.543), (46, 1.031), (49, 1.0), (59, 1.0)):
+            self.assertAlmostEqual(bound([1.0] * n, 0, 0.02), margin, places=3)  # type: ignore[arg-type]
+        self.assertIsNone(mem_spread.rank_bound([1.0] * 48, 0, 0.02))
+        self.assertIsNotNone(mem_spread.rank_bound([1.0] * 49, 0, 0.02))
+
+    def test_a_kill_keeps_the_t(self) -> None:
+        self.assertIsNone(mem_spread.few_runs_bound([4.0] * 30, 1, 0.02))
+
+    def test_the_share_of_runs_past_it_is_the_target_for_a_tail_as_heavy_as_the_t(self) -> None:
+        rng = random.Random(3)
+        for n in (5, 12, 30):
+            passed = 0
+            for _ in range(20000):
+                # Pareto sizes of index 2, the tail the margin assumes
+                sizes = [rng.paretovariate(2.0) for _ in range(n + 1)]
+                passed += sizes[-1] > mem_spread.few_runs_bound(sizes[:-1], 0, 0.02)  # type: ignore[operator]
+            self.assertLess(passed / 20000, 0.025, n)
 
 
 class TestFallbackChain(unittest.TestCase):
