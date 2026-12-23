@@ -3177,14 +3177,14 @@ function questionCard(q, s, where) {
     (q.thread || []).map(e => el("div", { class: "qentry " + e.author },
       el("div", { class: "qwho" }, el("span", { text: e.who }), el("span", { class: "num faint", title: e.time, text: " " + age(s.t - e.created_at) })),
       el("div", { class: "md" }, md(e.text)))),
-    el("div", { class: "qacts" },
+    (q.options || []).length ? el("div", { class: "qacts" },
       q.options.map(o => el("button", { type: "button", class: "qopt", disabled: st.pending, title: "answer " + o + " (with the text, if any)",
         text: o, onclick: () => answerQuestion(q.id, o) })),
       el("button", { type: "button", class: "qopt", disabled: st.pending,
         title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: () => discussQuestion(q.id) }),
       text,
       el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
-        onclick: () => answerQuestion(q.id, "") })),
+        onclick: () => answerQuestion(q.id, "") })) : null,
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
 function questionList(qs, s, where) {

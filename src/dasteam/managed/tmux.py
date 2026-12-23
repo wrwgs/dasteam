@@ -188,3 +188,9 @@ class Tmux:
     def attach_argv(self, name: str) -> list[str]:
         """The command line of a client attached to session `name` (exactly that name)."""
         return self.argv("attach-session", "-t", f"={name}")
+
+    def screen(self, name: str) -> str | None:
+        """The visible screen of session `name`'s pane (no scrollback history), read-only;
+        None when the pane cannot be read. Never sends keys."""
+        p = self.run("capture-pane", "-p", "-t", f"={name}:", check=False)
+        return p.stdout if p.returncode == 0 else None

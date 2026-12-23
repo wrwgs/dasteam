@@ -1298,9 +1298,10 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
         else:
             for q in rows:
                 task_s = f" task #{q['task_id']}" if q.get("task_id") else ""
+                opts_s = f" [{'|'.join(q['options'])}]" if q["options"] else ""
                 waits = q["owner"] if q["state"] == "waiting_owner" else q["asker"]
-                print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']} "
-                      f"[{'|'.join(q['options'])}]{task_s} waiting on {waits}: {q['subject']}")
+                print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']}"
+                      f"{opts_s}{task_s} waiting on {waits}: {q['subject']}")
                 if q["state"] == "waiting_agent" and q["thread"]:
                     print(f"  {q['thread'][-1]['who']}: {q['thread'][-1]['text'].splitlines()[0]}")
         return 0
@@ -1328,9 +1329,12 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
         return 0
     if not text:
         raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>]')
+    opts = _split_csv([args.options]) if args.options is not None else None
+    if opts is not None and not opts:
+        raise UsageError("--options needs at least one option")
     res = store.ask_owner(
         topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=text,
-        options=_split_csv([args.options]) if args.options is not None else None, task_id=args.task,
+        options=opts, task_id=args.task,
         session_id=sid,
     )
     if args.json:

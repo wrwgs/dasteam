@@ -210,6 +210,7 @@ The question is a message of kind `owner_question` in the asker's team; its stat
 - **Answer** with one of its options (default yes and no) and optional text: the asker gets a `decision` mail (a sub-agent that is gone: its parent) and the question closes.
 - **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
 - **Discuss** closes the dashboard question and sends its original asker an actionable message to present the question and options in its CLI's interactive discussion. If that session is unavailable, the message remains in its mailbox until it returns.
+- **Monitor terminal notices** (`managed_pane_permission`, `managed_pane_limit`, `managed_pane_login`, [managed.md](managed.md#pane-watching)) are raised by `dasteam.monitor` with no options: the card shows the member, host, quoted untrusted terminal line and `dasteam managed attach NAME`, with no option, Discuss or follow-up controls, because the owner handles the prompt directly in the terminal. The monitor withdraws the notice automatically once the prompt clears. Unmanaged sessions in plain terminals are not covered yet (step 2: Claude Code's `Notification` hook).
 - The asker (or its parent) may withdraw it (`msg ask-owner --withdraw <id> "answered in chat"`). `msg ask-owner --list` shows the open ones.
 - The question text is at most `inline_body_limit` (4 KB) and never cut: details go in a file it names.
 

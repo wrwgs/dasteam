@@ -67,9 +67,11 @@ class AlertRouter:
         *,
         mail_kind: str = "alert",
         priority: str = "urgent",
+        subject: str | None = None,
     ) -> bool:
         if not to:
             return False
+        subj_body = (subject if subject is not None else detail)[:100]
         try:
             self.store.send_message(
                 topic=topic,
@@ -77,7 +79,7 @@ class AlertRouter:
                 to=to,
                 kind=mail_kind,
                 priority=priority,
-                subject=f"[monitor:{kind}] {detail[:100]}",
+                subject=f"[monitor:{kind}] {subj_body}",
                 body=detail,
             )
             return True
@@ -89,7 +91,9 @@ class AlertRouter:
             )
             return False
 
-    def _notify_about_manager(self, label: str, detail: str, teams: list[str], manager: str) -> None:
+    def _notify_about_manager(
+        self, label: str, detail: str, teams: list[str], manager: str, *, subject: str | None = None
+    ) -> None:
         """A manager without a listener cannot act on its own listener_dead alert."""
         try:
             owner = owner_name(self.config.web["as"]) if self.config.web.get("as") else None
@@ -101,8 +105,8 @@ class AlertRouter:
 
             above = others([owner] if owner else [])
             peers = others(self.store.route_recipients(topic=team, agents=[], managers=True)["to"])
-            sent = self._send_alert(team, above, label, detail, mail_kind="block")
-            sent |= self._send_alert(team, peers, label, detail)
+            sent = self._send_alert(team, above, label, detail, mail_kind="block", subject=subject)
+            sent |= self._send_alert(team, peers, label, detail, subject=subject)
             if not sent:
                 print(
                     f"dasteam monitor: manager {manager} of {team} has no listener, the team has no "
@@ -110,7 +114,7 @@ class AlertRouter:
                     file=sys.stderr,
                     flush=True,
                 )
-                self._send_alert(team, [manager], label, detail)
+                self._send_alert(team, [manager], label, detail, subject=subject)
 
     def _teams(self, kind: str, teams: list[str], agent: str | None) -> list[str]:
         teams = list(dict.fromkeys(team for team in teams if team))
@@ -135,6 +139,7 @@ class AlertRouter:
         agent: str | None = None,
         subject_kind: str | None = None,
         priority: str = "urgent",
+        subject: str | None = None,
     ) -> None:
         """Deliver an alert now; escalation uses this same route with a different subject kind."""
         if kind in UNDELIVERED_ALERTS:
@@ -146,12 +151,12 @@ class AlertRouter:
             topic = self.config.monitor.get("queue_memory_topic")
             recipients = self.config.monitor.get("queue_memory_to")
             if topic and isinstance(recipients, list) and recipients:
-                if self._send_alert(str(topic), recipients, label, detail, mail_kind="block", priority=priority):
+                if self._send_alert(str(topic), recipients, label, detail, mail_kind="block", priority=priority, subject=subject):
                     return
 
         manager = self._manager_name(agent) if kind == "listener_dead" and agent and teams else None
         if manager:
-            self._notify_about_manager(label, detail, teams, manager)
+            self._notify_about_manager(label, detail, teams, manager, subject=subject)
             return
         owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
         live = False
@@ -161,11 +166,11 @@ class AlertRouter:
                 agents=[owner] if owner else [],
                 managers=managers or not owner,
             )
-            if self._send_alert(team, route["to"], label, detail, priority=priority):
+            if self._send_alert(team, route["to"], label, detail, priority=priority, subject=subject):
                 live |= route["live"]
         if not live and self.manager and self.topic:
             route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
-            if self._send_alert(self.topic, route["to"], label, detail, priority=priority):
+            if self._send_alert(self.topic, route["to"], label, detail, priority=priority, subject=subject):
                 live = route["live"]
         if not live:
             print(
@@ -226,6 +231,7 @@ class AlertsMixin:
         fallback_topic: str | None = None,
         mail_priority: str = "urgent",
         mail_detail: str | None = None,
+        mail_subject: str | None = None,
     ) -> dict[str, Any]:
         """Record an alert unless one with `dedup_key` is open, and mail a new alert immediately.
 
@@ -272,6 +278,7 @@ class AlertsMixin:
                 managers=managers,
                 agent=agent,
                 priority=mail_priority,
+                subject=mail_subject,
             )
         return alert
 

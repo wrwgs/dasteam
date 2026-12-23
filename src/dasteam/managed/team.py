@@ -901,12 +901,21 @@ class Managed:
         reports = self.store.current_services(prefix=state_name(team["host"]))
         return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
 
-    def publish_state(self, code: dict[str, Any] | None = None) -> dict[str, Any]:
+    def publish_state(
+        self,
+        code: dict[str, Any] | None = None,
+        screens: Mapping[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Publish this host's state for `list` elsewhere, the monitor and the dashboard; `code`,
-        from the bridge, says whether the code it runs is still that of its checkout."""
+        from the bridge, says whether the code it runs is still that of its checkout; `screens`,
+        from the bridge's pane watcher, reports live member panes waiting on a dialog or
+        unresponsive (pruned to panes currently running)."""
         state = self.local_state()
         if code is not None:
             state["code"] = code
+        if screens is not None:
+            running = {k.lower() for k, v in state["sessions"].items() if v.get("running")}
+            state["screens"] = {k: dict(v) for k, v in screens.items() if k.lower() in running}
         self.store.report_service(name=state_name(self.host), data=state, fresh_s=STATE_FRESH_S)
         return state
 

@@ -1,0 +1,11 @@
+  Choose a sign-in method
+  ▶ Sign in with Cursor
+    Sign in with Grok
+  Select ↑/↓ | Continue Enter | Quit Ctrl+q
+
+  Session resumed cleanly after sign-in.
+  Running unit tests: 42 passed, 0 failed.
+  Ready for the next request.
+
+>
+  Grok Build · Ready

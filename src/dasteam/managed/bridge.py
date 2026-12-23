@@ -30,12 +30,14 @@ import termios
 import threading
 import pty
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
 from . import websocket
@@ -43,6 +45,10 @@ from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
+# How often the bridge reads each live managed member pane (read-only `capture-pane -p`), and
+# how many consecutive unchanged unrecognised looks without a live listener count as unresponsive.
+SCREEN_INTERVAL_S = 120.0
+UNRESPONSIVE_LOOKS = 3
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
 FILE_MAX = 1 << 20
@@ -231,13 +237,29 @@ def read_regular_file(path: Path, limit: int, *, parent_fd: int | None = None) -
         os.close(fd)
 
 
+@dataclass
+class _PaneTracker:
+    """Per-member pane-watch state kept by the bridge across 120 s looks."""
+
+    state: str | None = None
+    since: float = 0.0
+    looks: int = 0
+    line: str = ""
+    reset_at: str | None = None
+    last_hash: str | None = None
+    same_hash_looks: int = 0
+
+
 class Bridge:
     def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
-                 interval_s: float = STATE_INTERVAL_S) -> None:
+                 interval_s: float = STATE_INTERVAL_S, screen_interval_s: float = SCREEN_INTERVAL_S,
+                 classifier: Callable[[str, str], ScreenState | None] = classify_screen) -> None:
         self.store = store
         self.config = config
         self.mg = managed or Managed(store, config)
         self.interval_s = interval_s
+        self.screen_interval_s = float(screen_interval_s)
+        self._classifier = classifier
         self.team: dict[str, Any] | None = None
         self.url: str | None = None
         self.stop = threading.Event()
@@ -245,6 +267,9 @@ class Bridge:
         self._controls_lock = threading.Lock()
         self._shells_lock = threading.Lock()
         self._file_save_lock = threading.Lock()
+        self._screen_state: dict[str, _PaneTracker] = {}
+        self._screens: dict[str, dict[str, Any]] = {}
+        self._last_screen_look: float | None = None
         self.started = now_ts()
         self.code = code_files()  # the code this process runs, as it started
         self.config_mtime = self._config_mtime()
@@ -288,10 +313,96 @@ class Bridge:
             team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url)
         self.team = team
 
+    def look_screens(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:
+        """Read each live managed member pane read-only (`Tmux.screen`), classify the bottom lines
+        on this host, and track consecutive looks (and 3-look unchanged unrecognised screens when
+        the member has no live listener). Only state, timestamps, look count and one sanitized
+        120-char line leave the host."""
+        ts = now_ts() if now is None else float(now)
+        self._last_screen_look = ts
+        if self.team is None or not self.mg.tmux.running():
+            self._screen_state.clear()
+            self._screens = {}
+            return {}
+        topic = str(self.team["topic"])
+        panes_by_key = {name.lower(): (name, pane) for name, pane in self.mg.tmux.panes().items()}
+        members = self.store.list_managed_members(topic=topic)
+        roster = self.store.who(topic=topic, include_all=False)
+        listening = {str(r["agent_key"]): bool(r.get("listening")) for r in roster if not r.get("parent")}
+
+        seen: set[str] = set()
+        published: dict[str, dict[str, Any]] = {}
+        for m in members:
+            name = str(m["name"])
+            key = name.lower()
+            entry = panes_by_key.get(key)
+            if entry is None or entry[1].dead:
+                self._screen_state.pop(key, None)
+                continue
+            seen.add(key)
+            raw = self.mg.tmux.screen(entry[0])
+            if raw is None:
+                self._screen_state.pop(key, None)
+                continue
+            hit = self._classifier(str(m["cli"]), raw)
+            tr = self._screen_state.get(key) or _PaneTracker()
+            if hit is not None:
+                line = sanitize_line(hit.line)
+                reset_at = sanitize_line(hit.reset_at, max_len=RESET_MAX) if hit.reset_at else None
+                if tr.state == hit.state:
+                    tr.looks += 1
+                    tr.line = line
+                    tr.reset_at = reset_at
+                else:
+                    tr.state = hit.state
+                    tr.since = ts
+                    tr.looks = 1
+                    tr.line = line
+                    tr.reset_at = reset_at
+                tr.last_hash = None
+                tr.same_hash_looks = 0
+                self._screen_state[key] = tr
+                item: dict[str, Any] = {"state": tr.state, "since": tr.since, "looks": tr.looks, "line": tr.line}
+                if tr.reset_at:
+                    item["reset_at"] = tr.reset_at
+                published[name] = item
+                continue
+
+            if listening.get(key, False):
+                # Idle or working at an unrecognised screen with a live listener is normal.
+                self._screen_state.pop(key, None)
+                continue
+
+            digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+            if tr.state in (None, "unresponsive") and tr.last_hash == digest:
+                tr.same_hash_looks += 1
+            else:
+                tr.state = None
+                tr.since = ts
+                tr.looks = 0
+                tr.line = ""
+                tr.reset_at = None
+                tr.last_hash = digest
+                tr.same_hash_looks = 1
+            if tr.same_hash_looks >= UNRESPONSIVE_LOOKS:
+                tr.state = "unresponsive"
+                tr.looks = tr.same_hash_looks
+                published[name] = {"state": "unresponsive", "since": tr.since, "looks": tr.looks, "line": ""}
+            self._screen_state[key] = tr
+
+        for stale in list(self._screen_state):
+            if stale not in seen:
+                del self._screen_state[stale]
+        self._screens = published
+        return dict(published)
+
     def publish(self) -> None:
         self.refresh()
         if self.team is not None:
-            self.mg.publish_state(code=self.code_state())
+            ts = now_ts()
+            if self._last_screen_look is None or (ts - self._last_screen_look) >= self.screen_interval_s:
+                self.look_screens(now=ts)
+            self.mg.publish_state(code=self.code_state(), screens=self._screens)
 
     def run_publisher(self) -> None:
         while not self.stop.is_set():
@@ -838,4 +949,4 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
     return 0
 
 
-__all__ = ["Bridge", "DEFAULT_LISTEN", "configured_listen", "lock_name", "make_server", "serve_bridge"]
+__all__ = ["Bridge", "DEFAULT_LISTEN", "SCREEN_INTERVAL_S", "UNRESPONSIVE_LOOKS", "configured_listen", "lock_name", "make_server", "serve_bridge"]
