@@ -38,6 +38,7 @@ from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_n
 from . import archive, attempt_files, cache_prune, checkouts, gittree, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
+from .runner import secret_env
 from .services import MachineServices
 from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_admission_backpressure,
                         reclaim_thrashing)
@@ -478,6 +479,8 @@ class QueueWorker:
             "who": spec.get("who"),
             "env": shard_env,
             "unset_env": [str(k) for k in (spec.get("unset_env") or [])],
+            "drop_env": self.config.machine.drop_env,
+            "pass_env": self.config.machine.pass_env,
             "claim_path": str(claim_p),
             "receipt_path": str(receipt_p),
             "wreceipt_path": str(wreceipt_p),
@@ -1027,6 +1030,8 @@ class QueueWorker:
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
             "only": self.config.machine.only,  # it takes only shards that require one of these (`[machine]`)
             "machine": self.config.machine.name,  # the jobs submitted here are applied here
+            # How many variables of its environment its shards do not get as secrets; never which.
+            "secret_env": len(secret_env(os.environ, self.config.machine.drop_env, self.config.machine.pass_env)),
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),

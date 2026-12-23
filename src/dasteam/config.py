@@ -30,6 +30,12 @@ UNSAFE_SQLITE_FSTYPES = frozenset({
 })
 
 
+# The environment variables `load_config` reads a credential from: never a shard's (`runner.secret_env`).
+CREDENTIAL_ENV = ("DASTEAM_TOKEN",)
+# `[machine] drop_env` by default: the words of a variable's name, or their plurals, that say it
+# holds a secret. Not AUTH: `SSH_AUTH_SOCK` names a socket.
+SECRET_WORDS = ("TOKEN", "PAT", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "APIKEY")
+
 # A capability's name (`[capabilities]`, a shard's `requires`).
 CAPABILITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -264,6 +270,9 @@ class MachineConfig:
     dispatcher's host and on a worker alike): a per-machine directory such as a tool cache,
     which a job reaches through the variable and never declares as a write.
 
+    `drop_env`, `pass_env`: which variables of its worker's environment no shard run here gets,
+    by the words of their names, and the names exempt from that (`runner.secret_env`).
+
     `exclusive`: this machine's build server takes exclusive shards (`pools.exclusive`), each
     alone on it; a machine that does not say so takes none.
 
@@ -288,6 +297,8 @@ class MachineConfig:
 
     remote: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    drop_env: list[str] = field(default_factory=lambda: list(SECRET_WORDS))
+    pass_env: list[str] = field(default_factory=list)
     exclusive: bool = False
     only: list[str] = field(default_factory=list)
     ssh: str | None = None
@@ -341,6 +352,10 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
     env = raw.get("env") or {}
     if not isinstance(env, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()):
         raise ValueError(f"machine.env must be a table of variable names and strings, not {env!r}")
+    env_names = {"drop_env": raw.get("drop_env", list(SECRET_WORDS)), "pass_env": raw.get("pass_env", [])}
+    for key, names in env_names.items():
+        if not isinstance(names, list) or not all(isinstance(n, str) and re.fullmatch(r"\w+", n) for n in names):
+            raise ValueError(f"machine.{key} must be a list of variable names or words of them, not {names!r}")
     exclusive = raw.get("exclusive", False)
     if not isinstance(exclusive, bool):
         raise ValueError(f"machine.exclusive must be true or false, not {exclusive!r}")
@@ -354,7 +369,7 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
     if not isinstance(keep_awake, bool):
         raise ValueError(f"machine.keep_awake must be true or false, not {keep_awake!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
-                         env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive,
+                         env={k: os.path.expanduser(v) for k, v in env.items()}, **env_names, exclusive=exclusive,
                          only=sorted({n.strip() for n in only}),
                          ssh=ssh.strip() if ssh else None, name=(name or "").strip() or default_local_name(),
                          checkouts=os.path.expanduser(checkouts) if checkouts else None,
@@ -773,7 +788,7 @@ def load_config(
         resolved_url = url or home_raw.get("url")
     else:
         resolved_url = url or os.environ.get("DASTEAM_URL") or merged.get("url")
-    resolved_token = token or os.environ.get("DASTEAM_TOKEN") or merged.get("daemon_token")
+    resolved_token = token or os.environ.get(CREDENTIAL_ENV[0]) or merged.get("daemon_token")
     art_env = os.environ.get("DASTEAM_ARTIFACTS_DIR") or merged.get("artifacts_dir")
     art_dir = Path(str(art_env)).expanduser() if art_env else None
 

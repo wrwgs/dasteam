@@ -113,6 +113,7 @@ What a machine's own `config.toml` says of it, read once by every process on it:
 | `checkouts`, `cache_dirs`, `cache_cap` | Its worker's checkout directory, Lake caches and their cap in GiB ([workers.md](workers.md#the-checkouts-directory)) |
 | `ssh` | The address other machines fetch its build archives from ([workers.md](workers.md#archive-transfer-over-ssh)) |
 | `env` | Variables every shard run on this machine gets, over the shard's own (a per-machine tool cache) |
+| `drop_env`, `pass_env` | Which variables of the worker's environment no shard gets, by the words of their names, and the names exempt from that ([queue.md](queue.md#jobs-shards-and-manifests)) |
 | `exclusive` | Its worker takes exclusive shards (`pools.exclusive`), each alone on it |
 | `only` | Capabilities: its worker takes only shards that require one of them, and the builds such a shard needs there ([scheduling.md](scheduling.md#placement)) |
 | `keep_awake` | On macOS, `dasteam serve` and `queue worker` hold a sleep assertion (`/usr/bin/caffeinate -i -s -w <pid>`) while running (default `true`; no-op elsewhere) |

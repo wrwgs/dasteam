@@ -12,6 +12,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -182,6 +183,22 @@ class TestArchiveTransfer(TempDirCase):
         self.worker._archives_evicted_at = 0.0
         self.c.tick()
         self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
+
+    def test_pack_and_fetch_start_nothing_with_the_workers_secrets(self) -> None:
+        # `zstd` and `ssh` here first note the names of the variables they were started with.
+        seen, bin_dir = self.tmp / "seen", self.tmp / "noting"
+        bin_dir.mkdir()
+        for name in ("zstd", "ssh"):
+            (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} GH_TOKEN=${{GH_TOKEN+set}} DASTEAM_TOKEN=${{DASTEAM_TOKEN+set}}" '
+                                        f'>> "{seen}"\nexec "{shutil.which(name)}" "$@"\n')
+            (bin_dir / name).chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                                          "GH_TOKEN": "s1", "DASTEAM_TOKEN": "s2"}):
+            job = self.run_job()
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertEqual(self.row(job, f"B@{COORDINATOR}")["state"], "done")
+        self.assertEqual(set(seen.read_text().splitlines()),
+                         {f"{name} GH_TOKEN= DASTEAM_TOKEN=" for name in ("zstd", "ssh")})
 
     def test_a_server_whose_machine_names_no_address_is_fetched_from_by_none(self) -> None:
         # Without `[machine] ssh` no other server can reach mac2's archives: B is built again on
