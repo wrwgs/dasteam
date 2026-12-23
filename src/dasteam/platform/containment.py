@@ -22,6 +22,9 @@ CGROUP_MOUNT = Path("/sys/fs/cgroup")
 DELEGATED = "dasteam"  # <mount>/dasteam: `ctl` holds the dispatchers (and services), `work/<queue>` a cgroup per shard
 CONTROLLERS = ("cpu", "memory", "pids")
 PR_SET_THP_DISABLE = 41  # <linux/prctl.h>
+# The unit's CPU counters a receipt and its `end` event carry where the kernel has them
+# (`ContainmentBackend.unit_cpu_contention`).
+CPU_CONTENTION_KEYS = ("stall_us", "usage_us", "nr_throttled", "throttled_us")
 
 try:
     import psutil  # type: ignore
@@ -124,6 +127,13 @@ class ContainmentBackend:
         `unit_oom` is True if this unit's own `memory.max` fired (`oom > 0`); `oom_killed` is
         True if any process in the unit was OOM-killed (`oom_kill > 0` or `oom_group_kill > 0`)."""
         return (False, False)
+
+    def unit_cpu_contention(self, unit: dict[str, Any]) -> dict[str, int]:
+        """What the kernel recorded of the unit's CPU so far, read before its reap: `stall_us`, the
+        microseconds some of its tasks were runnable but not running (`cpu.pressure`, `some`
+        total), and from `cpu.stat` `usage_us`, `nr_throttled` and `throttled_us`. A key is absent
+        where its file or line is (no cgroup v2, no PSI)."""
+        return {}
 
     def cgroup_mem_breakdown(self) -> dict[str, float] | None:
         """Private memory (GiB) of `init`, `ctl`, and `work/<queue>` cgroups, or None."""
@@ -385,6 +395,36 @@ class CgroupV2Backend(ContainmentBackend):
             elif parts[0] in ("oom_kill", "oom_group_kill") and val > 0:
                 oom_killed = True
         return (unit_oom, oom_killed)
+
+    def unit_cpu_contention(self, unit: dict[str, Any]) -> dict[str, int]:
+        cg = unit.get("cgroup")
+        if not cg:
+            return {}
+        out: dict[str, int] = {}
+        try:
+            for ln in (Path(cg) / "cpu.pressure").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if parts and parts[0] == "some":
+                    for tok in parts[1:]:
+                        if tok.startswith("total="):
+                            try:
+                                out["stall_us"] = int(tok.split("=", 1)[1])
+                            except ValueError:
+                                pass
+        except OSError:
+            pass
+        names = {"usage_usec": "usage_us", "nr_throttled": "nr_throttled", "throttled_usec": "throttled_us"}
+        try:
+            for ln in (Path(cg) / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) == 2 and parts[0] in names:
+                    try:
+                        out[names[parts[0]]] = int(parts[1])
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
 
     def cgroup_mem_breakdown(self) -> dict[str, float] | None:
         out: dict[str, float] = {}

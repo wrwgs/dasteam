@@ -199,6 +199,17 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 
 A receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only the phase keys it reached. The `times` of an attempt come from different machines' clocks: compare only differences taken on one machine, or state the skew.
 
+### CPU counters in the end event
+
+The runner reads the unit's cgroup when the command has ended, before its reap, and its receipt and `end` event carry what the kernel recorded there, beside `cpu_s`. A key is absent where its file or line is (a POSIX unit, a kernel without PSI); nothing is printed.
+
+| Key | Meaning | Source |
+|---|---|---|
+| `stall_us` | Microseconds some of the unit's tasks were runnable but not running | `cpu.pressure`, `some` `total` |
+| `usage_us` | CPU microseconds the unit used | `cpu.stat` `usage_usec` |
+| `nr_throttled` | Periods in which `cpu.max` throttled the unit | `cpu.stat` `nr_throttled` |
+| `throttled_us` | Microseconds `cpu.max` throttled the unit | `cpu.stat` `throttled_usec` |
+
 ## Queue settings
 
 `config.toml`, per queue (`[queues.<name>]`; the defaults apply to `default` when there is no table):
