@@ -141,6 +141,25 @@ class TestReconcile(_Phases):
         self.assertEqual(counted(0.05), 0.05)  # a worker that does not report its cores
         self.assertEqual(counted(5.0, elapsed=5.0, **full), EST.cores)  # its ramp
 
+    def test_a_run_mostly_on_a_full_machine_is_recorded_as_contended(self) -> None:
+        full, room = ({"busy_cores": b, "cores_effective": 24.0} for b in (24.0, 12.0))
+
+        def recorded(seen: list[dict[str, float]], end: dict[str, float]) -> Any:
+            job = self.submit(_spec("a"))
+            for wstate in seen:
+                jr, sr = self.running(job, u={"alive": True, "ema_cores": 0.1}, wstate=wstate)
+                self.disp._shard_live(self.state(), jr, sr)
+            rec = {"exit_code": 0, "wall_s": 10.0, "peak_gib": 1.0, "cpu_s": 5.0}
+            jr, sr = self.running(job, w_receipts={"tok1": rec}, wstate=end)
+            self.disp._shard_receipt(self.state(), jr, sr)
+            return self.store.load_shard_history(queue_name="q")[-1]["cpu_contended"]
+
+        self.assertEqual(recorded([full, full, room], room), 1)
+        self.assertEqual(recorded([full, room, room], full), 0)
+        self.assertEqual(recorded([], full), 1)  # over before a tick saw it
+        self.disp._reconcile(self.state())
+        self.assertEqual(self.disp._cpu_ticks, {})  # nothing kept of shards that no longer run
+
     def test_a_live_unit_runs_on_with_its_telemetry(self) -> None:
         job = self.submit(_spec("a"))
         unit = {"alive": True, "pid": 7, "pgid": 7, "mem_gib": 1.5, "cpu_s": 9.0, "ema_cores": 1.0, "meas_cores": 0.8}

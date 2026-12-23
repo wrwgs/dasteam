@@ -85,6 +85,7 @@ class TestStoreAndMsg(unittest.TestCase):
                     (jid, jid, state, approval),
                 )
             msg_count_before = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            conn.execute("ALTER TABLE shard_history DROP COLUMN cpu_contended")
             conn.execute("PRAGMA user_version = 50")
             conn.commit()
         finally:
@@ -92,6 +93,7 @@ class TestStoreAndMsg(unittest.TestCase):
 
         self.store = LocalStore(self.cfg)
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertIn("cpu_contended", {r["name"] for r in self.store.query_sql("PRAGMA table_info(shard_history)")})
         for jid in ("j-old", "j-fail", "j-cancel"):
             job = self.store.get_job(jid)
             self.assertIsNotNone(job)

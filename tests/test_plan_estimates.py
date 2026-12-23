@@ -492,6 +492,10 @@ class TestDeclaredMemory(unittest.TestCase):
         self.assertEqual((m.typical_gib, m.bound_gib), (3.0, 4.0))  # measured: capped
         m = model_plan_estimate(BASE, BASE, {**spec, "mem_gib": None}, History())
         self.assertEqual((m.typical_gib, m.bound_gib, m.mean_gib, m.cores, m.expected_s), (1.0, 1.0, 0.3, 1.0, 30.0))
+        runs = History([{"key_exact": "p|tool x", "key_family": "p|tool", "anon_gib": 1.0, "mean_cores": c, "wall_s": w,
+                         "exit_code": 0} for c, w in ((1.0, 1.0), (1.0, 1.0), (5.0, 400.0))])
+        m = model_plan_estimate(BASE, BASE, {**spec, "mem_gib": None}, runs)
+        self.assertAlmostEqual(m.cores, 4.98, places=2)  # the model's median is not below its real runs
         tiny = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 0.1, 0.2)
         m = model_plan_estimate(tiny, tiny, {**spec, "mem_gib": None}, History())
         self.assertEqual((m.typical_gib, m.bound_gib), (0.25, 0.5))  # the floors

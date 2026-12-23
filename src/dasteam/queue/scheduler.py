@@ -847,18 +847,37 @@ class History:
         learned = self.typical_s(key_exact, key_family)
         return learned if learned is not None else max(1.0, float(declared_s))
 
-    def mean_cores(self, key_exact: str, key_family: str, declared_cores: float) -> float:
-        def mean(rows: list[dict[str, Any]]) -> tuple[int, float]:
-            cores = [c for r in rows[-20:] if (c := float(r["mean_cores"])) > 0]
-            return len(cores), max(0.25, float(statistics.mean(cores))) if cores else 0.0
+    def measured_cores(self, key_exact: str, key_family: str, declared_cores: float) -> float | None:
+        """The cores a run of this command uses while it runs, at least 0.25: its CPU seconds over
+        its wall seconds, summed over the last 20 runs, so that a build with nothing to do, over in
+        a second, does not halve what the real ones use for minutes; else its family's (3 or more
+        runs); None without them. A run on a contended machine (`cpu_contended`), or on one of which
+        that is not known, used what it was given: such runs only raise the figure. With no other
+        ones it is at least one core (or the declared ones, if fewer): commands that were always
+        starved would else count for ever less, and be starved by ever more of them."""
+        def over_time(last: list[dict[str, Any]]) -> float:
+            walls = [max(0.001, float(r["wall_s"])) for r in last]
+            return sum(float(r["mean_cores"]) * w for r, w in zip(last, walls)) / sum(walls) if last else 0.0
 
-        n, cores = self._of_runs(False, key_exact, "mean_cores", mean)
-        if n:
-            return cores
-        n, cores = self._of_runs(True, key_family, "mean_cores", mean)
-        if n >= 3:
-            return cores
-        return max(0.25, float(declared_cores))
+        def derive(rows: list[dict[str, Any]]) -> tuple[int, float, int, float]:
+            free = _last(rows, lambda r: float(r["mean_cores"]) > 0 and r.get("cpu_contended") == 0, 20)
+            held = _last(rows, lambda r: float(r["mean_cores"]) > 0 and r.get("cpu_contended") != 0, 20)
+            return len(free), over_time(free), len(held), over_time(held)
+
+        n_free, free, n_held, held = self._of_runs(False, key_exact, "mean_cores", derive)
+        if not n_free:
+            f_free, family_free, f_held, family_held = self._of_runs(True, key_family, "mean_cores", derive)
+            if not n_held:
+                if f_free + f_held < 3:
+                    return None
+                held = family_held
+            free = family_free if f_free >= 3 else min(1.0, float(declared_cores))
+        return max(0.25, free, held)
+
+    def mean_cores(self, key_exact: str, key_family: str, declared_cores: float) -> float:
+        """`measured_cores`, else the declared cores."""
+        cores = self.measured_cores(key_exact, key_family, declared_cores)
+        return cores if cores is not None else max(0.25, float(declared_cores))
 
     def shard_estimate(self, spec: dict[str, Any]) -> tuple[float, float]:
         """(expected seconds, cores) of a run of the shard `spec`: what its history says, with
@@ -1699,12 +1718,13 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     peak P[6] and as the reservation the command's spread on it (`History.shard_reservation_gib`;
     the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
-    a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4].
+    a measured estimate); the mean memory P[0], the cores P[2], at least what the command's runs
+    measured (`History.measured_cores`: P[2] is a median, which a command with many no-op runs
+    pulls far below its real ones), and the expected seconds P[4].
     Private admission, when the level qualifies and there is a charge key, replaces those
     memory numbers and caps that reservation by this combined bound: the model was fitted
     to combined peaks, and a private peak cannot exceed the overall peak. The charge key is
-    the git checkout, or the job workspace when `cwd` is outside one. Cores and expected
-    seconds stay the model's."""
+    the git checkout, or the job workspace when `cwd` is outside one."""
     if history.cfg.memory_predictor == "history":
         typical, bound, _ = history.shard_mem_profile_gib(spec)
         mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
@@ -1721,7 +1741,8 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     typical, bound, mean, src, mapped, charge = _apply_private_plan(
         history, spec, typical, bound, mean, src)
     split = src == "private"
-    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
+    cores = max(float(pred[2]), history.measured_cores(spec["key_exact"], spec["key_family"], spec["cores"]) or 0.0)
+    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
                         expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw),
                         mapped_gib=mapped, checkout=charge,
                         combined_typical_gib=combined_typical if split else None,

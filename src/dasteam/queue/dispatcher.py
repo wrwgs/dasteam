@@ -385,6 +385,8 @@ class Dispatcher:
         self._preemptions: dict[tuple[str, str], int] = {}
         # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
         self._unseen_losses: dict[tuple[str, str], int] = {}
+        # Of each running shard's attempt: its ticks, and those its machine's CPU was contended.
+        self._cpu_ticks: dict[tuple[str, str], tuple[int, int, int]] = {}
         self._last_worker_pressure_t: dict[str, float] = {}
         self._pending_remote_kills: dict[tuple[str, str], tuple[str, str]] = {}
         # The last `host_waits` logged, and the ticks since.
@@ -902,6 +904,12 @@ class Dispatcher:
             build_hosts=[r for r in [self._build_row(job, cand.shard_id, "running", worker_name, now, cand.tree)] if r],
         )
         return run_spec
+
+    def _was_contended(self, sr: _ShardRec) -> bool:
+        """Whether the CPU of the shard's machine was contended for at least half of the ticks its
+        attempt was seen running (now, for one that ended before it was seen)."""
+        att, ticks, held = self._cpu_ticks.get(sr.key, (sr.att_n, 0, 0))
+        return 2 * held >= ticks if att == sr.att_n and ticks else cpu_contended(sr.wstate or {})
 
     def _record_shard_history(self, spec: dict[str, Any], **result: Any) -> None:
         self.store.record_shard_history(
@@ -1842,6 +1850,8 @@ class Dispatcher:
         self.estimator.retain(running_keys)
         for k in [k for k in self._start_est if k not in running_keys]:
             del self._start_est[k]
+        for k in [k for k in self._cpu_ticks if k not in running_keys]:
+            del self._cpu_ticks[k]
         if self._restored is not None:  # the first tick after the read-back
             if running_seen:
                 print(f"queue {self.queue_name}: est_restored {self._est_found}/{running_seen}", file=sys.stderr, flush=True)
@@ -2095,6 +2105,7 @@ class Dispatcher:
                 exit_code=MEMORY_KILL_EXIT,
                 typ_gib=sr.typical_gib,
                 censored=True,
+                cpu_contended=self._was_contended(sr),
             )
             self.events.event(
                 "preempt", st.now, reason="cgroup_oom", worker=sr.wname, requeued=True, job=jr.job["id"], shard=sr.sid,
@@ -2126,6 +2137,7 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
+            cpu_contended=self._was_contended(sr),
         )
         final_sh_state = (
             "cancelled" if (jr.cancel_all or sr.sid in jr.cancel_shards) else ("done" if rc == 0 else "failed")
@@ -2206,9 +2218,14 @@ class Dispatcher:
             sr.key, worker=sr.wname, now=st.now, cpu_s=r_cpu_used, **self._standards(st.history, sr.spec),
         ))
         r_ema = float(sr.u.get("ema_cores") if sr.u.get("ema_cores") is not None else sr.est.cores)
+        contended = cpu_contended(sr.wstate or {})
+        att, ticks, held = self._cpu_ticks.get(sr.key, (sr.att_n, 0, 0))
+        if att != sr.att_n:
+            ticks = held = 0
+        self._cpu_ticks[sr.key] = (sr.att_n, ticks + 1, held + contended)
         if sr.elapsed < self.qcfg.ramp_s:
             counted_cores = sr.est.cores
-        elif cpu_contended(sr.wstate or {}):
+        elif contended:
             counted_cores = max(r_ema, sr.est.cores)
         else:
             counted_cores = r_ema

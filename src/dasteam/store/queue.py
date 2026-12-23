@@ -632,9 +632,11 @@ class QueueMixin:
         key_workload: str | None = None,
         work_done: bool | None = None,
         memory_v1: dict[str, Any] | None = None,
+        cpu_contended: bool | None = None,
     ) -> None:
         """One run of a shard: its peak (`anon_gib`; for a run ended by a memory path, `censored`,
         its size at the kill), the typical peak admission planned it with (`typ_gib`; None when
+        unknown), whether its machine's CPU was contended while it ran (`cpu_contended`; None when
         unknown) and its other measurements."""
         ts = recorded_at if recorded_at is not None else now_ts()
         with self._tx(write=True) as conn:
@@ -642,15 +644,16 @@ class QueueMixin:
                 """
                 INSERT INTO shard_history(
                     queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at,
-                    mean_gib, typ_gib, censored, key_workload, work_done, private_peak_v1_gib, mapped_peak_v1_gib, private_source_v1
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mean_gib, typ_gib, censored, key_workload, work_done, private_peak_v1_gib, mapped_peak_v1_gib, private_source_v1,
+                    cpu_contended
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
                  1 if censored else 0, key_workload,
                  int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
                  (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
-                 (memory_v1 or {}).get("source")),
+                 (memory_v1 or {}).get("source"), None if cpu_contended is None else int(cpu_contended)),
             )
 
     def load_shard_history(
