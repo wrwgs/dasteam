@@ -1082,11 +1082,14 @@ def cpu_seconds_readable() -> bool:
     return psutil is not None or (sys.platform == "linux" and Path("/proc/self/stat").exists())
 
 
-def proc_cpu_seconds(pid: int) -> float:
+def proc_cpu_seconds(pid: int, *, reaped: bool = False) -> float:
+    """CPU seconds process `pid` has used; with `reaped` also those of the children it waited for
+    (not on macOS, where they read 0)."""
     if psutil is not None:
         try:
             t = psutil.Process(pid).cpu_times()
-            return float(t.user + t.system)
+            children = getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0) if reaped else 0.0
+            return float(t.user + t.system + children)
         except Exception:
             return 0.0
     if sys.platform == "linux":
@@ -1097,7 +1100,8 @@ def proc_cpu_seconds(pid: int) -> float:
             utime = int(fields[11])
             stime = int(fields[12])
             ticks = os.sysconf("SC_CLK_TCK")
-            return (utime + stime) / float(ticks)
+            children = int(fields[13]) + int(fields[14]) if reaped else 0
+            return (utime + stime + children) / float(ticks)
         except Exception:
             return 0.0
     return 0.0

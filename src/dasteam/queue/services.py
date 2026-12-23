@@ -14,7 +14,7 @@ import uuid
 from typing import Any
 
 from ..config import QueueConfig
-from ..platform.metrics import named_tree_pids, named_tree_private_gib, session_of
+from ..platform.metrics import named_tree_pids, named_tree_private_gib, proc_cpu_seconds, session_of
 
 # A managed service found not running is started again at most this often.
 SERVICE_RESTART_S = 60.0
@@ -45,6 +45,8 @@ class MachineServices:
         # the worker's state reports it until the dispatcher, which raises the alert, acknowledges
         # it (`ack_services` of the worker's command).
         self.restarted: dict[str, dict[str, Any]] = {}
+        # Each managed server's tree's CPU seconds at the last `busy_cores`, by the server's pid.
+        self._cpu_prev: tuple[float, dict[int, float]] | None = None
         self._run = uuid.uuid4().hex[:8]
         self._n = 0
 
@@ -93,6 +95,24 @@ class MachineServices:
             self.restarted[f"{self._run}-{self._n}"] = {"service": sname, "t": now}
             again.append(sname)
         return again
+
+    def busy_cores(self, table: ProcessTable, shard_pgids: set[int], t: float) -> float:
+        """Cores the managed servers and everything they run used since the previous call, at
+        monotonic time `t`: the queue's own load (a compile server compiles for its shards). The
+        CPU of compilers that ended is in their parent's. A server first seen counts from now."""
+        names = {n for sname in self.managed for n in self.names.get(sname, ())}
+        pids = named_tree_pids(names, exclude_pgids=self._shard_sessions | shard_pgids, table=table, daemons=True)
+        parent = {pid: ppid for pid, ppid, _, _ in table}
+        trees: dict[int, float] = {}
+        for pid in pids:
+            top = pid
+            while parent.get(top) in pids:
+                top = parent[top]
+            trees[top] = trees.get(top, 0.0) + proc_cpu_seconds(pid, reaped=True)
+        prev, self._cpu_prev = self._cpu_prev, (t, trees)
+        if prev is None or t <= prev[0]:
+            return 0.0
+        return sum(max(0.0, used - prev[1][top]) for top, used in trees.items() if top in prev[1]) / (t - prev[0])
 
     def mem_gib(self, table: ProcessTable, shard_pgids: set[int]) -> dict[str, float]:
         """Current private memory of each service with everything it runs (a compile server's
