@@ -234,8 +234,8 @@ class History:
 
     def _of_runs(self, family: bool, key: str, what: str, derive: Callable[[list[dict[str, Any]]], Any]) -> Any:
         """`derive` of the runs of command `key` (or of family `key`), kept as `what` until a run of
-        it is recorded or leaves the window: O(1) while none did. `derive` reads those runs alone,
-        and the callers do not change what it returns."""
+        it is recorded or leaves the window: O(1) while none did. `derive` reads those runs alone and
+        returns nothing mutable: every caller gets the kept value itself."""
         rows = (self._by_family if family else self._by_exact).get(key)
         if not rows:
             return derive([])
@@ -442,23 +442,23 @@ class History:
             got = self._global_sample_cache[typical] = _last(self.rows, keep, 200)
         return got
 
-    def _last_peaks(self, family: bool, key: str, typical: bool) -> list[float]:
+    def _last_peaks(self, family: bool, key: str, typical: bool) -> tuple[float, ...]:
         """The sorted peaks of the last 20 valid memory samples of command (or family) `key`; with
         `typical`, of its last 20 typical runs."""
         keep = self._typical_row if typical else self._valid_memory_sample
         return self._of_runs(family, key, "typical_peaks" if typical else "peaks",
-                             lambda rows: sorted(float(r["anon_gib"]) for r in _last(rows, keep, 20)))
+                             lambda rows: tuple(sorted(float(r["anon_gib"]) for r in _last(rows, keep, 20))))
 
-    def _last_means(self, family: bool, key: str) -> tuple[int, list[float]]:
+    def _last_means(self, family: bool, key: str) -> tuple[int, tuple[float, ...]]:
         """Of the last 20 typical runs of command (or family) `key`: how many there are, and the
         time-averaged memory of those that measured it."""
-        def derive(rows: list[dict[str, Any]]) -> tuple[int, list[float]]:
+        def derive(rows: list[dict[str, Any]]) -> tuple[int, tuple[float, ...]]:
             last = _last(rows, self._typical_row, 20)
-            return len(last), [float(r["mean_gib"]) for r in last if r.get("mean_gib") is not None]
+            return len(last), tuple(float(r["mean_gib"]) for r in last if r.get("mean_gib") is not None)
 
         return self._of_runs(family, key, "means", derive)
 
-    def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[list[float], str]:
+    def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[tuple[float, ...], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more); with
         `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
         exact = self._last_peaks(False, key_exact, typical)
@@ -467,7 +467,7 @@ class History:
         fam = self._last_peaks(True, key_family, typical)
         if len(fam) >= 3:
             return fam, f"family({len(fam)})"
-        return [], ""
+        return (), ""
 
     def mem_peak_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
         """The largest recent peak (with a margin while there are few runs): what kill
@@ -710,7 +710,7 @@ class History:
         return self.private_spread.command_fit(
             key_exact, self._by_exact.get(key_exact), family, self._private_scored)
 
-    def _level_private(self, rows: list[dict[str, Any]]) -> tuple[list[float], float] | None:
+    def _level_private(self, rows: list[dict[str, Any]]) -> tuple[tuple[float, ...], float] | None:
         """The last 20 non-censored private peaks of one level and that level's largest adjusted
         mapped size, or None when the level has no adjusted mapped figure or no such peak."""
         mapped = max((m for r in rows if (m := self._adjusted_mapped(r)) is not None and self._valid_memory_sample(r)),
@@ -720,7 +720,7 @@ class History:
         peaks = _last(rows, lambda r: self._private_peak(r) is not None and self._typical_row(r), 20)
         if not peaks:
             return None
-        return [float(self._private_peak(r)) for r in peaks], mapped  # type: ignore[arg-type]
+        return tuple(float(self._private_peak(r)) for r in peaks), mapped  # type: ignore[arg-type]
 
     def _global_private_level(self) -> tuple[float, int, float] | None:
         """The global private level `(typical, n, mapped)`: of the last `W_ALL` non-censored
@@ -805,8 +805,8 @@ class History:
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family
         (3 or more); None without such history."""
-        def walls(rows: list[dict[str, Any]]) -> list[float]:
-            return [float(r["wall_s"]) for r in rows[-20:] if int(r["exit_code"]) == 0]
+        def walls(rows: list[dict[str, Any]]) -> tuple[float, ...]:
+            return tuple(float(r["wall_s"]) for r in rows[-20:] if int(r["exit_code"]) == 0)
 
         exact_ok = self._of_runs(False, key_exact, "walls", walls)
         if exact_ok:
@@ -2075,6 +2075,13 @@ class _MemLoad(NamedTuple):
         return _smaller_commitment(_mem_total(self.today_linear, self.today_typical, self.today_tail_sq), held,
                                    split=self.split)
 
+    def may_admit_more_than(self, before: _MemLoad) -> bool:
+        """Whether a shard `before` refused may fit beside this load, which is `before` and one more
+        shard: it commits less, or its first split reservation makes the smaller sum count from now
+        on (`_smaller_commitment`), which can lower what another shard adds even where this load
+        itself commits more."""
+        return self.committed_gib < before.committed_gib or (self.split and not before.split)
+
 
 def _check_admission(
     cand: CandidateShard,
@@ -2956,19 +2963,28 @@ class _Plan:
     def _fair_share(self, held: CandidateShard | None, shadow_time: float) -> None:
         """Stages 3 and 4 (below), under the hold `_aged_hold` set (`held`, `shadow_time`)."""
         # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
-        # A start only takes room (cores, memory, pools, pace, write sets, build keys), so a shard
-        # refused once this tick stays refused: it is not checked again after each start, only once
-        # more at the end, for the reason the last start left it with (and, should that check admit
-        # it after all, to start it). So a tick makes O(waiting) checks, not O(starts * waiting).
+        # A start takes room (cores, memory, pools, pace, write sets, build keys), so a shard refused
+        # stays refused, and is not checked again after each start: only once more at the end, for the
+        # reason the last start left it with. A start after which a host's memory may admit more than
+        # before (`_MemLoad.may_admit_more_than`) breaks that assumption: then the shards refused
+        # before are ranked and checked again at once. So a tick makes O(waiting) checks, and as many
+        # again per such start. The search of a host's work ahead (`_memory_s`) makes the same
+        # assumption; tests/test_shard_placement.py holds it against a linear walk, and
+        # tests/test_fair_share_order.py this loop against one that checks all after every start.
+        # That one starts the same shards; it may name another of a shard's reasons when pacing ends
+        # the tick, as it saw the reasons between.
         waiting = list(self.pool_cands)
         refused: list[CandidateShard] = []  # those checked before the last start
         while True:
             got = self._first_admitted(waiting, held, shadow_time)
             if got is not None:
                 i, w = got
+                before = w.load
                 self._commit(waiting[i], w)
                 refused += waiting[:i]
                 waiting = waiting[i + 1:]
+                if w.load.may_admit_more_than(before):
+                    waiting, refused = refused + waiting, []
             elif refused:
                 waiting, refused = refused + waiting, []
             else:
