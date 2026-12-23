@@ -24,7 +24,7 @@ from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, log_files, record_from_series, run_events
 from . import capabilities as caps
 from . import source
-from .runstore import RunStoreError, RunStoreWriter, runs_path
+from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
 from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
@@ -447,7 +447,8 @@ class Dispatcher:
         file) into the neighbour tracker, so runs that started before this dispatcher get their
         neighbours, and read back the estimate and predictions each start recorded of the
         runs without an end (`_restored`, taken by the first tick); without the file (network
-        filesystem, another writer) runs go to the logs only, said once. First it records this
+        filesystem, another writer, or a file made before the newest machine rename, which
+        `queue run-data rebuild` replaces: `rebuild_owed`) runs go to the logs only, said once. First it records this
         machine as the queue's coordinator when the queue has none (`record_coordinator`: the
         machine of the runs logged without a worker) and reads the machine names again."""
         names = MachineNames.from_record(
@@ -474,8 +475,13 @@ class Dispatcher:
         self._restored = restored
         if self.log_archive is not None:
             self.log_archive.kick()
+        path = runs_path(self.config.home, self.queue_name)
         try:
-            self.run_store = RunStoreWriter(runs_path(self.config.home, self.queue_name), names_at=names.newest_at())
+            owed = rebuild_owed(path, names.newest_at())
+            if owed is not None:  # its records carry the names from before the rename: not appended to
+                print(f"queue: run-data file not written: {owed}", file=sys.stderr, flush=True)
+                return
+            self.run_store = RunStoreWriter(path, names_at=names.newest_at())
         except (RunStoreError, OSError) as e:
             print(f"queue: run-data file not written: {e}", file=sys.stderr, flush=True)
 

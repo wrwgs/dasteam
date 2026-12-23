@@ -15,10 +15,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.daemon.server import ALLOWED_RPC_METHODS
-from dasteam.machine_names import LOCAL, MachineNames, Rename
+from dasteam.machine_names import LOCAL, MachineNames, Rename, read_names
 from dasteam.platform import singleton
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
@@ -33,8 +34,9 @@ from dasteam.queue.worker import WORKER_STALE_S
 from dasteam.rename_machine import forget_machine, rename_machine
 from dasteam.store import machines as store_machines
 from dasteam.store.db import LocalStore
+from dasteam.tui import snapshot
 from dasteam.tui.snapshot import _shard_worker
-from dasteam.util import Conflict, UsageError
+from dasteam.util import Conflict, UnknownMethod, UsageError
 
 T1, T2, T3 = 1_000_000.0, 1_000_100.0, 1_000_200.0  # the three renames of the swap, in order
 SWAP = MachineNames((Rename("allegro", "alo-dev2", T1), Rename("moderato", "mto-dev5", T2),
@@ -212,6 +214,25 @@ class TestDispatcher(unittest.TestCase):
         self.assertEqual(d2.store.machine_names()["coordinators"], {"default": "allegro"})
         self.assertEqual(d2.estimator.neighbours.machine(None, T1), "allegro")
 
+    def test_a_file_made_before_the_newest_rename_is_not_appended_to(self) -> None:
+        # the file holds the names from before the rename: the dispatcher says what the trainer
+        # says (`rebuild_owed`) and its runs go to the logs only, until `queue run-data rebuild`
+        self.home.mkdir()
+        path = runs_path(self.home, "default")
+        RunStoreWriter(path).close()  # stamp 0: made before the rename
+        store = LocalStore(load_config(home=self.home, allow_unsafe_fs=True))
+        store.record_coordinator(queue_name="default", machine="allegro")
+        store.rename_machine(old="allegro", new="alo-dev2", at=T1)
+        store.close()
+        before = path.read_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            d = self.dispatcher("alo-dev2")
+        self.assertIsNone(d.run_store)
+        self.assertIn(f"queue: run-data file not written: {rebuild_owed(path, T1)}", err.getvalue())
+        d._store_run(series_line(T1 + 10, "s", T1 + 5, "adagio"))
+        self.assertEqual(path.read_bytes(), before)
+
 
 class TestStore(unittest.TestCase):
     def setUp(self) -> None:
@@ -370,6 +391,52 @@ class TestCommand(unittest.TestCase):
             self.assertEqual(names.machine_at(name, t), name)
         self.assertEqual(names.coordinators, {"default": "allegro"})
 
+    def test_a_run_stopped_after_the_stores_commit_is_completed_by_the_next(self) -> None:
+        # fault injection between the store's commit and the staged files being put in place:
+        # the first staged file is in place, the second is not when the run stops
+        self.write_config(exclude="moderato", name="alo-dev2")
+        (self.home / "worker-default-allegro.lock").write_text("")
+        real_replace = Path.replace
+        put = []
+
+        def stop_at_the_second(src: Path, dst):
+            if Path(src).name.endswith(".rename"):
+                put.append(src)
+                if len(put) == 2:
+                    raise KeyboardInterrupt("killed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(Path, "replace", stop_at_the_second), self.assertRaises(KeyboardInterrupt):
+            rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertEqual(self.store_names().renames, (Rename("allegro", "alo-dev2", T1),))  # committed
+        self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})  # in place
+        self.assertIn("allegro", read_status(status_path(self.home, "default"))["by_machine"])  # staged only
+        res = rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1 + 50)  # the same command again
+        self.assertTrue(res["completed"])
+        self.assertEqual((res["from"], res["to"], res["at"]), ("allegro", "alo-dev2", T1))
+        st = read_status(status_path(self.home, "default"))
+        self.assertEqual(st["by_machine"], {"allegro-native": 2, "alo-dev2": 5, "moderato": 7})
+        self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})
+        self.assertEqual(self.store_names().renames, (Rename("allegro", "alo-dev2", T1),))
+        self.assertEqual(sorted(p.name for p in self.home.glob(".*.rename")), [])
+        self.assertFalse((self.home / "rename-machine" / "staged.json").exists())
+        self.assertFalse((self.home / "worker-default-allegro.lock").exists())
+        self.write_config(exclude="mto-dev5", name="alo-dev2")  # and the next rename runs as usual
+        rename_machine(self.cfg(), "moderato", "mto-dev5", at=T2)
+        self.assertEqual(self.rows(), {"alo-dev2": 0, "mto-dev5": 1, "allegro-native": 2})
+
+    def test_staged_files_the_store_did_not_commit_are_refused_by_name(self) -> None:
+        self.write_config(exclude="moderato", name="alo-dev2")
+        stray = self.home / f".{status_path(self.home, 'default').name}.rename"
+        stray.write_text("{}")
+        with self.assertRaisesRegex(UsageError, rf"(?s)did not commit.*{stray.name}"):
+            rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertEqual(self.store_names().renames, ())
+        self.assertEqual(self.rows(), {"allegro": 0, "moderato": 1, "allegro-native": 2})
+        stray.unlink()
+        rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
+        self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})
+
     def test_refused_when_new_is_a_key_of_the_trainers_status(self) -> None:
         self.write_config(exclude="moderato", name="alo-dev2")
         with self.assertRaisesRegex(UsageError, "already names 'adagio'"):
@@ -404,6 +471,82 @@ class TestCommand(unittest.TestCase):
             return MachineNames.from_record(store.machine_names())
         finally:
             store.close()
+
+
+class TestNoRename(unittest.TestCase):
+    """Inert at deploy: with no rename recorded every reader gives what it gave before the table
+    (the logged names; a worker-less run the coordinator's, which the dispatcher on the store's
+    host records as its own name, the name readers there used), and a run-data file of stamp 0 is
+    neither refused by the trainer nor left unwritten by the dispatcher."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text('[machine]\nname = "allegro"\n')
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_every_reader_gives_the_old_result(self) -> None:
+        path = runs_path(self.home, "default")
+        RunStoreWriter(path).close()  # stamp 0
+        d = Dispatcher(self.store, self.cfg, queue_name="default")
+        d._open_run_store()
+        self.assertIsNotNone(d.run_store)
+        d.run_store.close()
+        names = MachineNames.from_record(self.store.machine_names())
+        self.assertEqual((names.renames, names.coordinators), ((), {"default": "allegro"}))
+        self.assertIsNone(rebuild_owed(path, names.newest_at()))
+        logs = self.cfg.logs_dir
+        events, series = QueueEventLog(logs, "default"), QueueSeriesLog(logs, "default")
+        for shard, start, worker in (("w", T1, "moderato"), ("old", T1 + 10, None)):
+            fields = {"worker": worker} if worker else {}
+            events.event("start", start, job="j", shard=shard, attempt=1, tokens=["make", shard], **fields)
+            events.event("end", start + 5, job="j", shard=shard, attempt=1, **fields)
+            series.run(start + 5, **{k: v for k, v in series_line(start + 5, shard, start, worker).items() if k != "t"})
+        archive = logs / "archive"
+        recs = records_from_logs(log_files(logs / "queue-default.jsonl", archive),
+                                 log_files(logs / "queue-default-series.jsonl", archive), names, "default")
+        self.assertEqual({r.key_exact.split()[-1]: r.machine for r in recs}, {"w": "moderato", "old": "allegro"})
+        line = {"t": T1, "machine": "allegro", "state": "done", "actual": [0, 1.0, 1.0, 10.0],
+                "model": [0, 0, 1, 2, 10, 20, 1, 2], "default": [0, 0, 1, 2, 10, 20, 1, 2]}
+        self.assertEqual(score_line(line, names)[1], "allegro")
+        (logs / "queue-default-train.jsonl").write_text(
+            json.dumps({"t": T1, "phase": "init", "event": "start"}) + "\n"
+            + json.dumps({"t": T1 + 1, "phase": "init", "event": "end", "steps": 5,
+                          "used": {"allegro": 3, "moderato": 2}, "excluded": {"adagio": 4}}) + "\n")
+        st = recover_from_train_log(logs, "default", 5, names)
+        self.assertEqual((st.by_machine, st.excluded), ({"allegro": 3, "moderato": 2}, {"adagio": 4}))
+        sh = {"shard_id": "B@allegro", "attempt_host": "worker:allegro", "started_at": T1}
+        self.assertEqual((_shard_worker(sh, names), queue_cli._attempt_machine(sh, names)), ("allegro", "allegro"))
+
+
+class _OldDaemon:
+    """A RemoteStore of a store daemon from before the machine names: the RPC is refused."""
+
+    url = "http://old-daemon"
+
+    def machine_names(self):
+        raise UnknownMethod("method not allowed: machine_names (this daemon has no such method)")
+
+
+class TestOldDaemon(unittest.TestCase):
+    """Deploy order: the store server before its readers. A command reading the names through a
+    daemon from before them is refused with one line naming the restart; the dashboard shows the
+    names as stored, said once."""
+
+    def test_a_command_is_refused_and_the_dashboard_shows_the_names_as_stored(self) -> None:
+        with self.assertRaisesRegex(UsageError, "restart it on the current dasteam"):
+            read_names(_OldDaemon())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(snapshot._machine_names(_OldDaemon()), MachineNames())
+            self.assertEqual(snapshot._machine_names(_OldDaemon()), MachineNames())
+        self.assertEqual(err.getvalue().count("restart the store daemon"), 1)
 
 
 class TestDisplay(unittest.TestCase):

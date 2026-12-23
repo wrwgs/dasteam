@@ -226,6 +226,20 @@ worker lock, attempts directory (moved into the copy) and cgroup on this host. I
 owed: the run-data rebuild, and on OLD's own host the config's `[machine] name` and the stale
 paths there. A rename is undone by renaming back, the later renames first.
 
+A rename stopped after the store's commit (killed before the staged weights and status files,
+`.<name>.rename` beside them, are in place) leaves the store renamed and those files under the
+old name. The next `dasteam rename-machine` completes it first when the store's newest rename is
+the one they were staged for (`<home>/rename-machine/staged.json`), and otherwise refuses,
+naming the staged files (the store did not commit them: nothing of them is in place).
+
+The machine names are read from the store server by the RPC `machine_names` (and
+`record_coordinator`), which a store daemon from before them refuses: deploy the store server
+first. Until it is restarted, a `queue` command that reads the names (`list`, `show`,
+`predictor`, `run-data rebuild`, `train-*`) refuses with one line naming the restart, and the
+dashboard shows the names as stored. A dispatcher whose run-data file was made before the newest
+rename does not write it (its runs go to the logs) and says that `queue run-data rebuild` is
+owed, as the trainer does.
+
 `dasteam forget-machine NAME` deletes the keys of a worker that is gone (state, command, receipt);
 it refuses while the worker runs, while a queued or running job names it, and while it
 coordinates a queue.

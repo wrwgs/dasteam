@@ -10,9 +10,13 @@ store's host with every dispatcher, trainer and the store daemon stopped and no 
 running; it refuses before changing anything when NEW is the name of a worker, a coordinator, a
 weights row or a status key, and while this host's config still names OLD where it must name NEW
 (`[machine] name`, a queue's `train_exclude`), printing the line to change. It copies the store,
-the weights and the status files first, then writes the files beside their places, commits the
-store and puts the files in place, so a refusal leaves everything as it was. It is its own
-inverse: `rename-machine NEW OLD`, after the later renames' inverses.
+the weights and the status files first, then records the rename it stages (`staged.json` in
+`<home>/rename-machine/`), writes the files beside their places (`.<name>.rename`), commits the
+store and puts the files in place, so a refusal leaves everything as it was. A run stopped after
+the store's commit leaves the store renamed and staged files beside the old ones: the next run
+finds them first and completes them when the store's newest rename is the one they were staged
+for (`_complete_staged`), and refuses, naming them, when it is not. It is its own inverse:
+`rename-machine NEW OLD`, after the later renames' inverses.
 
 What it owes after: `queue run-data rebuild` of each queue (the trainer refuses the old file),
 and on OLD's own host when it is not this one the config line and the stale lock, attempts
@@ -31,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DasteamConfig, load_config
+from .machine_names import MachineNames
 from .platform import singleton
 from .platform.containment import CGROUP_MOUNT, DELEGATED
 from .queue.model_weights import WeightsInvalid, renamed_machine
@@ -53,6 +58,27 @@ class Plan:
 
 def _queues(config: DasteamConfig) -> list[str]:
     return sorted({"default", *config.queues})
+
+
+def _staged_path(path: Path) -> Path:
+    """Where a rename writes the new bytes of `path` before the store's commit."""
+    return path.with_name(f".{path.name}.rename")
+
+
+def _staged_record_path(config: DasteamConfig) -> Path:
+    """The rename whose files are staged: `{from, to, at, files: {path: staged}, stale, backup}`."""
+    return config.home / "rename-machine" / "staged.json"
+
+
+def _staged_found(config: DasteamConfig) -> list[Path]:
+    """The staged files on this host (of every file a rename writes: each queue's weights and
+    trainer's status)."""
+    found = []
+    for q in _queues(config):
+        for path in (weights_path(config.home, q), status_path(config.home, q)):
+            if _staged_path(path).exists():
+                found.append(_staged_path(path))
+    return found
 
 
 def _held_locks(config: DasteamConfig) -> list[str]:
@@ -186,13 +212,71 @@ def _remove_stale(paths: list[Path], backup: Path) -> tuple[list[str], list[str]
     return done, owed
 
 
+def _put_in_place(config: DasteamConfig, rec: dict[str, Any]) -> dict[str, Any]:
+    """After the store's commit of the rename `rec` (the staged record): put its staged files in
+    place (those a stopped run put there already are), remove OLD's stale paths, and drop the
+    record. Returns what it did and what is owed."""
+    old, new = rec["from"], rec["to"]
+    for path, tmp in rec["files"].items():
+        if Path(tmp).exists():
+            Path(tmp).replace(path)
+    removed, stale_owed = _remove_stale([Path(s) for s in rec["stale"]], Path(rec["backup"]))
+    _staged_record_path(config).unlink()
+    owed_after = [f"queue --queue {q} run-data rebuild (the trainer refuses the file made before this rename)"
+                  for q in _queues(config) if runs_path(config.home, q).exists()]
+    owed_after += stale_owed
+    owed_after.append(f"on {old}'s own host, if it is not this one: `[machine] name = \"{new}\"` in its config, and "
+                      f"remove its stale worker-<queue>-{old}.lock, worker-attempts/<queue>/{old} and cgroup <queue>-w-{old}")
+    return {"backup": rec["backup"], "files": sorted(rec["files"]), "removed": removed, "owed": owed_after}
+
+
+def _complete_staged(config: DasteamConfig, names: MachineNames) -> dict[str, Any] | None:
+    """The staged files a stopped run left (module doc): completed (`_put_in_place`) when the
+    store's newest rename (`names`) is the one they were staged for, else refused, naming them.
+    None when nothing is staged."""
+    rpath = _staged_record_path(config)
+    found = _staged_found(config)
+    rec: dict[str, Any] | None = None
+    if rpath.exists():
+        try:
+            rec = json.loads(rpath.read_text(encoding="utf-8"))
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or not {"from", "to", "at", "files", "stale", "backup"} <= rec.keys():
+            rec = None
+    if not found and not rpath.exists():
+        return None
+    newest = names.renames[-1] if names.renames else None
+    if (rec is not None and newest is not None and (newest.old, newest.new, newest.at) == (rec["from"], rec["to"], rec["at"])
+            and {str(f) for f in found} <= set(rec["files"].values())):
+        res = _put_in_place(config, rec)
+        return {"from": newest.old, "to": newest.new, "at": newest.at, "worker_keys_deleted": [], "coordinator_of": [],
+                "completed": True, **res}
+    staged = ", ".join(str(f) for f in found) or "none"
+    what = (f"the rename {rec['from']} -> {rec['to']} at {fmt_ts(float(rec['at']))}" if rec is not None
+            else "no rename (no readable record)")
+    store_newest = f"{newest.old} -> {newest.new} at {fmt_ts(newest.at)}" if newest else "none"
+    raise UsageError(f"rename-machine: files staged by a run that stopped, which the store did not commit "
+                     f"(staged for {what}; the store's newest rename: {store_newest}): {staged}; record {rpath}. "
+                     f"Nothing of them is in place: remove them and run the rename again")
+
+
 def rename_machine(config: DasteamConfig, old: str, new: str, *, at: float | None = None) -> dict[str, Any]:
-    """`dasteam rename-machine OLD NEW` (module doc). Returns what it did and what is owed."""
+    """`dasteam rename-machine OLD NEW` (module doc). Returns what it did and what is owed; a
+    rename a stopped run left staged is completed first (`_complete_staged`), and when it is
+    OLD -> NEW the run ends there."""
     if config.url:
         raise UsageError("rename-machine runs on the store's host, with the store opened locally (no url)")
     held = _held_locks(config)
     if held:
         raise UsageError(f"rename-machine: stop these first: {', '.join(held)}")
+    store = LocalStore(config)
+    try:
+        completed = _complete_staged(config, MachineNames.from_record(store.machine_names()))
+    finally:
+        store.close()
+    if completed is not None and (completed["from"], completed["to"]) == (old, new):
+        return completed
     statuses = {q: (read_status(status_path(config.home, q)) or {}).get("exclude") or {} for q in _queues(config)}
     owed = config_owed(load_config(home=config.home), old, new, statuses)  # read back from the files
     if owed:
@@ -203,27 +287,25 @@ def rename_machine(config: DasteamConfig, old: str, new: str, *, at: float | Non
     store = LocalStore(config)
     try:
         backup = _backup(config, store, p, old, new, now)
-        staged = {path: path.with_name(f".{path.name}.rename") for path in p.files}
-        for path, data in p.files.items():
-            atomic_write_bytes(staged[path], data)
+        staged = {str(path): str(_staged_path(path)) for path in p.files}
+        rec = {"from": old, "to": new, "at": now, "files": staged, "stale": [str(s) for s in p.stale],
+               "backup": str(backup)}
+        atomic_write_bytes(_staged_record_path(config), (json.dumps(rec, indent=1) + "\n").encode())
         try:
+            for path, data in p.files.items():
+                atomic_write_bytes(Path(staged[str(path)]), data)
             res = store.rename_machine(old=old, new=new, at=now)
         except BaseException:
             for t in staged.values():
-                t.unlink(missing_ok=True)
+                Path(t).unlink(missing_ok=True)
+            _staged_record_path(config).unlink(missing_ok=True)
             raise
     finally:
         store.close()
-    for path, tmp in staged.items():
-        tmp.replace(path)
-    removed, stale_owed = _remove_stale(p.stale, backup)
-    owed_after = [f"queue --queue {q} run-data rebuild (the trainer refuses the file made before this rename)"
-                  for q in _queues(config) if runs_path(config.home, q).exists()]
-    owed_after += stale_owed
-    owed_after.append(f"on {old}'s own host, if it is not this one: `[machine] name = \"{new}\"` in its config, and "
-                      f"remove its stale worker-<queue>-{old}.lock, worker-attempts/<queue>/{old} and cgroup <queue>-w-{old}")
-    return {**res, "backup": str(backup), "files": sorted(str(f) for f in p.files), "removed": removed,
-            "owed": owed_after}
+    out = {**res, **_put_in_place(config, rec)}
+    if completed is not None:
+        out["completed_first"] = f"{completed['from']} -> {completed['to']}"
+    return out
 
 
 def forget_machine(config: DasteamConfig, name: str) -> dict[str, Any]:
@@ -242,7 +324,10 @@ def report_lines(res: dict[str, Any]) -> list[str]:
     if "to" not in res:
         return [f"forgot machine {res['machine']}: deleted {len(res['worker_keys_deleted'])} worker keys "
                 f"({', '.join(res['worker_keys_deleted'])})"]
-    lines = [f"renamed machine {res['from']} -> {res['to']} at {fmt_ts(res['at'])}; backup {res['backup']}",
+    done = "completed the rename a stopped run left staged:" if res.get("completed") else "renamed machine"
+    lines = [*([f"completed first the rename a stopped run left staged: {res['completed_first']}"]
+               if res.get("completed_first") else []),
+             f"{done} {res['from']} -> {res['to']} at {fmt_ts(res['at'])}; backup {res['backup']}",
              f"  store: deleted {len(res['worker_keys_deleted'])} worker keys"
              + (f"; coordinator of {', '.join(res['coordinator_of'])}" if res["coordinator_of"] else ""),
              *(f"  rewrote {f}" for f in res["files"]), *(f"  removed {r}" for r in res["removed"])]

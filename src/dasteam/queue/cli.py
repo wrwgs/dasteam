@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
-from ..machine_names import MachineNames
+from ..machine_names import MachineNames, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -1214,7 +1214,7 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace, 
             out = args.out or path
             events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
             series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
-            names = MachineNames.from_record(store.machine_names())
+            names = read_names(store)
             stored, dropped = rebuild(out, events, series, names, queue_name)
             renamed = f", machine names as of the rename at {fmt_ts(names.newest_at())}" if names.renames else ""
             print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
@@ -1460,7 +1460,7 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if not jobs:
         print("(queue idle)")
         return 0
-    names = MachineNames.from_record(store.machine_names())
+    names = read_names(store)
     for j in jobs:
         print(_format_job_oneline(j))
         pinned = _pin_words(j)
@@ -1513,7 +1513,7 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
                        *(f"  {r}" for r in results.summaries(job))]:
                 print(ln)
-        names = MachineNames.from_record(store.machine_names())
+        names = read_names(store)
         for sh in job["shards"]:
             if sid and sh["shard_id"] != sid:
                 continue
@@ -1887,7 +1887,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
                              Calibrator(source=outcome_log_path(config.logs_dir, queue_name)))
-    names = MachineNames.from_record(store.machine_names())
+    names = read_names(store)
     try:
         status = switch.status(now)
         info = switch.info(now)
@@ -1928,7 +1928,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`train-serve`, `train-init`, `train-eval`. The logs' machine names are read through the
     store's renames; train-serve refuses a run-data file made before the newest rename."""
-    names = MachineNames.from_record(store.machine_names())
+    names = read_names(store)
     if args.cmd == "train-serve":
         owed = rebuild_owed(runs_path(config.home, queue_name), names.newest_at())
         if owed is not None:

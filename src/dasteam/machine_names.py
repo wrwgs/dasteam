@@ -18,7 +18,12 @@ dispatcher ran shards itself). The dispatcher records it at start when the queue
 (`record_coordinator`); without it such a run reads as `LOCAL`, never as the reader's own
 machine.
 
-Work: `machine_at` is O(r) for r renames (a handful); nothing here does I/O.
+A store daemon from before the table has no `machine_names` RPC: `read_names` refuses then with
+one line naming the restart (deploy the store server before its readers); the dashboard shows the
+names as stored instead (`tui.snapshot.collect`).
+
+Work: `machine_at` is O(r) for r renames (a handful); nothing here does I/O but `read_names`'s
+one call of the store it is given.
 """
 
 from __future__ import annotations
@@ -26,6 +31,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from .util import UnknownMethod, UsageError
 
 LOCAL = "local"  # the machine of a worker-less run of a queue without a recorded coordinator
 
@@ -80,3 +87,12 @@ class MachineNames:
         """The time of the newest rename, 0 without one."""
         return self.renames[-1].at if self.renames else 0.0
 
+
+def read_names(store: Any) -> MachineNames:
+    """The store's machine names (`machine_names`), refused with one line by a store daemon from
+    before them (module doc)."""
+    try:
+        return MachineNames.from_record(store.machine_names())
+    except UnknownMethod:
+        raise UsageError("the store daemon has no machine_names (machine names across renames): restart it on "
+                         "the current dasteam; the store server is deployed before its readers") from None
