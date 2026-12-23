@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +22,7 @@ CONF = Path(__file__).with_name("tmux.conf")
 # What `list-panes` reports per pane, tab-separated (a session has one window with one pane).
 _PANE_FORMAT = "\t".join((
     "#{session_name}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_pid}", "#{window_activity}",
-    "#{session_attached}",
+    "#{session_attached}", "#{pane_dead_signal}", "#{pid}",
 ))
 
 
@@ -110,7 +112,12 @@ class Tmux:
         self.run("kill-server", check=False)
 
     def panes(self) -> dict[str, Pane]:
-        """The pane of each session, by session name; empty when the server does not run."""
+        """The pane of each session, by session name; empty when the server does not run.
+
+        Makes the server reap a CLI it missed: a tmux built with libutempter can lose the
+        SIGCHLD of a pane's process that ends as its pane closes (tmux 3.4), which leaves the
+        pane dead with neither exit status nor signal and its process a zombie, so a stop would
+        find the CLI still there. A SIGCHLD to the server, harmless otherwise, ends that."""
         if not self.socket_path().exists():
             return {}
         p = self.run("list-panes", "-a", "-F", _PANE_FORMAT, check=False)
@@ -119,8 +126,11 @@ class Tmux:
         out: dict[str, Pane] = {}
         for line in p.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) != 6 or parts[0] in out:
+            if len(parts) != 8 or parts[0] in out:
                 continue
+            if parts[1] == "1" and not parts[2] and not parts[6] and (server := _int(parts[7])):
+                with suppress(OSError):
+                    os.kill(server, signal.SIGCHLD)
             act = _int(parts[4])
             out[parts[0]] = Pane(parts[0], parts[1] == "1", _int(parts[2]) if parts[1] == "1" else None,
                                  _int(parts[3]), float(act) if act else None, _int(parts[5]) or 0)
