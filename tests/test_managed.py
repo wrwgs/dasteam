@@ -1230,6 +1230,87 @@ class TestBridge(unittest.TestCase):
         self.assertIn("changed since", res["error"])
         self.assertEqual(target.read_bytes(), b"agent changed it\n")
 
+    def test_file_conditional_get_returns_etag_and_304(self) -> None:
+        note = self.h.work / "notes.md"
+        note.write_text("hello\n")
+        outside = self.h.work.parent / "outside-ro.txt"
+        outside.write_text("readonly-1\n")
+        large = self.h.work / "big.log"
+        large.write_bytes(b"x" * (FILE_MAX + 5))
+        host, port = self.url.removeprefix("http://").rsplit(":", 1)
+
+        def raw_req(method: str, path: str, *, headers: dict[str, str] | None = None,
+                    body: bytes | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
+            hdrs = {"Authorization": f"Bearer {self.token}", **(headers or {})}
+            conn = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, resp.headers, resp.read()
+            finally:
+                conn.close()
+
+        q = lambda p: "/file/Hermes?" + urllib.parse.urlencode({"path": p})
+
+        # Editable file: 200 with strong ETag, 304 with empty body when unchanged (exact, weak, list).
+        status, hdrs, raw = raw_req("GET", q("notes.md"))
+        self.assertEqual(status, 200)
+        etag1 = hdrs.get("ETag")
+        self.assertIsNotNone(etag1)
+        assert etag1 is not None
+        self.assertTrue(etag1.startswith('"') and etag1.endswith('"'), etag1)
+        data1 = json.loads(raw)
+        self.assertEqual(data1["text"], "hello\n")
+
+        for inm in (etag1, f"W/{etag1}", f'"other", {etag1}'):
+            status, hdrs, raw = raw_req("GET", q("notes.md"), headers={"If-None-Match": inm})
+            self.assertEqual((status, raw, hdrs.get("ETag")), (304, b"", etag1), inm)
+
+        # Same-byte-length edit on disk must invalidate the ETag (never miss same-tick/same-size edits).
+        note.write_text("world\n")
+        status, hdrs, raw = raw_req("GET", q("notes.md"), headers={"If-None-Match": etag1})
+        self.assertEqual(status, 200)
+        etag2 = hdrs.get("ETag")
+        self.assertNotEqual(etag2, etag1)
+        data2 = json.loads(raw)
+        self.assertEqual(data2["text"], "world\n")
+        self.assertNotEqual(data2["version"], data1["version"])
+
+        # POST save also returns the matching ETag so the next conditional GET is an immediate 304.
+        save_body = json.dumps({"path": "notes.md", "text": "saved\n", "version": data2["version"], "as": "Owner"}).encode()
+        with redirect_stderr(io.StringIO()):
+            status, hdrs, raw = raw_req("POST", "/file/Hermes", headers={"Content-Type": "application/json"}, body=save_body)
+        self.assertEqual(status, 200, raw)
+        etag3 = hdrs.get("ETag")
+        self.assertIsNotNone(etag3)
+        status, hdrs, raw = raw_req("GET", q("notes.md"), headers={"If-None-Match": etag3 or ""})
+        self.assertEqual((status, raw), (304, b""))
+
+        # Read-only outside file and truncated file also get ETags and 304 when unchanged.
+        status, hdrs, raw = raw_req("GET", q(str(outside)))
+        self.assertEqual(status, 200)
+        ro_etag = hdrs.get("ETag")
+        self.assertIsNotNone(ro_etag)
+        self.assertNotIn("version", json.loads(raw))
+        status, _, raw = raw_req("GET", q(str(outside)), headers={"If-None-Match": ro_etag or ""})
+        self.assertEqual((status, raw), (304, b""))
+        outside.write_text("readonly-2\n")
+        status, hdrs, raw = raw_req("GET", q(str(outside)), headers={"If-None-Match": ro_etag or ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["text"], "readonly-2\n")
+        self.assertNotEqual(hdrs.get("ETag"), ro_etag)
+
+        status, hdrs, raw = raw_req("GET", q("big.log"))
+        self.assertEqual(status, 200)
+        big_etag = hdrs.get("ETag")
+        self.assertIsNotNone(big_etag)
+        status, _, raw = raw_req("GET", q("big.log"), headers={"If-None-Match": big_etag or ""})
+        self.assertEqual((status, raw), (304, b""))
+        large.write_bytes(b"x" * (FILE_MAX + 20))
+        status, hdrs, raw = raw_req("GET", q("big.log"), headers={"If-None-Match": big_etag or ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["size"], FILE_MAX + 20)
+
     def test_file_save_refusals(self) -> None:
         work = self.h.work
         outside = work.parent / "elsewhere.txt"
@@ -1821,6 +1902,77 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = request("POST", route, body=small, token=token, origin=self.url)
         self.assertEqual(code, 409, res)
         self.assertIn("changed since", res["error"])
+
+    def test_file_conditional_get_proxied_through_dashboard(self) -> None:
+        note = self.h.work / "auto.md"
+        note.write_text("# v1\n")
+        host, port = self.url.removeprefix("http://").split(":")
+        route = "/term/alpha/Hermes/file?path=auto.md"
+
+        def raw_req(method: str, path: str, *, headers: dict[str, str] | None = None,
+                    body: bytes | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
+            hdrs = {"X-Dasteam-Token": self.dash.token, **(headers or {})}
+            conn = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, resp.headers, resp.read()
+            finally:
+                conn.close()
+
+        # With [web] as unset: gets read-only ETag, returns 304 with empty body when unchanged.
+        self.dash.ui["as"] = None
+        status, hdrs, raw = raw_req("GET", route)
+        self.assertEqual(status, 200)
+        ro_etag = hdrs.get("ETag")
+        self.assertIsNotNone(ro_etag)
+        ro_data = json.loads(raw)
+        self.assertNotIn("version", ro_data)
+        self.assertIn("[web] as", ro_data["edit_error"])
+        status, hdrs, raw = raw_req("GET", route, headers={"If-None-Match": ro_etag or ""})
+        self.assertEqual((status, raw, hdrs.get("ETag")), (304, b"", ro_etag))
+
+        # Enabling [web] as invalidates the read-only ETag so the viewer gets `version`.
+        self.dash.ui["as"] = "Owner"
+        status, hdrs, raw = raw_req("GET", route, headers={"If-None-Match": ro_etag or ""})
+        self.assertEqual(status, 200)
+        rw_etag = hdrs.get("ETag")
+        self.assertIsNotNone(rw_etag)
+        self.assertNotEqual(rw_etag, ro_etag)
+        rw_data = json.loads(raw)
+        self.assertIn("version", rw_data)
+        self.assertEqual(rw_data["text"], "# v1\n")
+
+        # Unchanged conditional GET returns 304 with zero bytes.
+        status, hdrs, raw = raw_req("GET", route, headers={"If-None-Match": rw_etag or ""})
+        self.assertEqual((status, raw, hdrs.get("ETag")), (304, b"", rw_etag))
+
+        # Disk change returns 200 with updated text and new ETag.
+        note.write_text("# v2\n")
+        status, hdrs, raw = raw_req("GET", route, headers={"If-None-Match": rw_etag or ""})
+        self.assertEqual(status, 200)
+        rw_etag2 = hdrs.get("ETag")
+        self.assertNotEqual(rw_etag2, rw_etag)
+        rw_data2 = json.loads(raw)
+        self.assertEqual(rw_data2["text"], "# v2\n")
+
+        # Saving through the dashboard returns the updated ETag for immediate 304 on next poll.
+        save_body = json.dumps({"path": "auto.md", "text": "# v3\n", "version": rw_data2["version"]}).encode()
+        with redirect_stderr(io.StringIO()):
+            status, hdrs, raw = raw_req("POST", "/term/alpha/Hermes/file",
+                                        headers={"Content-Type": "application/json", **self.origin}, body=save_body)
+        self.assertEqual(status, 200, raw)
+        saved_etag = hdrs.get("ETag")
+        self.assertIsNotNone(saved_etag)
+        status, _, raw = raw_req("GET", route, headers={"If-None-Match": saved_etag or ""})
+        self.assertEqual((status, raw), (304, b""))
+
+        # Unsetting [web] as invalidates the writable ETag.
+        self.dash.ui["as"] = None
+        status, hdrs, raw = raw_req("GET", route, headers={"If-None-Match": saved_etag or ""})
+        self.assertEqual(status, 200)
+        self.assertNotIn("version", json.loads(raw))
+        self.assertNotEqual(hdrs.get("ETag"), saved_etag)
 
     def test_static_snapshot_terminal_and_controls(self) -> None:
         host, port = self.url.removeprefix("http://").split(":")
