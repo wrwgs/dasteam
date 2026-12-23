@@ -590,6 +590,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         assert_sqlite_safe_fs(self.db_path, allow_unsafe=config.allow_unsafe_fs)
         self.artifacts = ArtifactStore(config)
+        self._manifests: dict[str, tuple[str, dict[str, Any]]] = {}  # `QueueMixin._manifest`
         self._anchor = self._init_db()
         # Closed on garbage collection or at interpreter exit, whichever comes first.
         self._close_anchor = weakref.finalize(self, self._anchor.close)

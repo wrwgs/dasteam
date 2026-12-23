@@ -79,13 +79,14 @@ skipped.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -196,12 +197,35 @@ class _JsonlLog:
         # The dispatcher's tick and its background threads (the git server sweep) append to the same
         # log: the rotation (size check, archive, replace) and the write are one step.
         self._append_lock = threading.Lock()
+        self._batch: list[str] | None = None  # the lines of `batch`, by the thread `_batch_of`
+        self._batch_of = 0
+
+    @contextlib.contextmanager
+    def batch(self) -> Iterator[None]:
+        """The lines this thread appends within it are written at its end, in one write: a tick may
+        log hundreds of `wait` events, and each write opens the file."""
+        self._batch, self._batch_of = [], threading.get_ident()
+        try:
+            yield
+        finally:
+            lines, self._batch = self._batch, None
+            if lines:
+                self._write("".join(lines))
 
     def _rotate_bytes(self) -> int:
         raise NotImplementedError
 
     def _append(self, record: dict[str, Any]) -> dict[str, Any]:
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
+        if self._batch is not None and self._batch_of == threading.get_ident():
+            self._batch.append(line)
+        else:
+            self._write(line)
+        if self.observer is not None:
+            self.observer(record)
+        return record
+
+    def _write(self, line: str) -> None:
         try:
             with self._append_lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,9 +241,6 @@ class _JsonlLog:
                     f.write(line)
         except OSError:
             pass
-        if self.observer is not None:
-            self.observer(record)
-        return record
 
 
 class QueueEventLog(_JsonlLog):

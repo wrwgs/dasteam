@@ -14,12 +14,38 @@ import sys
 import tempfile
 import tomllib
 from collections import deque
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
 from ..config import QueueConfig
 from ..util import SHARD_ID_RE, UsageError, flatten_one_line
+
+
+class KeptManifest(dict[str, Any]):
+    """A stored job's manifest that the store parses once and hands out again while its text stays
+    the same (`QueueMixin._manifest`), so nobody may change one. `derived` keeps what follows from
+    it alone (`derive`). A copy of it is a plain dict."""
+    __slots__ = ("derived",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.derived: dict[Any, Any] = {}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return dict, (dict(self),)
+
+
+def derive(manifest: dict[str, Any], key: Any, make: Callable[[], Any]) -> Any:
+    """`make()`, which follows from `manifest` and `key` alone: once per kept manifest
+    (`KeptManifest`), each time for any other. The caller must not change it."""
+    if not isinstance(manifest, KeptManifest):
+        return make()
+    kept = manifest.derived
+    if key not in kept:
+        kept[key] = make()
+    return kept[key]
+
 
 BUILD_MARKERS = (
     "lakefile.toml",

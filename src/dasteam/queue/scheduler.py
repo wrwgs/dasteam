@@ -59,7 +59,7 @@ from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
 from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
-from .manifest import write_sets_overlap
+from .manifest import derive, write_sets_overlap
 from .mem_spread import W_ALL, Fit, MemSpread, rows_version, run_id
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -1110,8 +1110,15 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
 
     Build output defaults are normalized into an execution set at submit. Paths outside the job's
     repositories keep their ordinary normalized names."""
-    roots = job_roots(job["manifest"])
-    return [rooted(w, roots) or os.path.normpath(w) for w in spec.get("writes") or []]
+    manifest, declared = job["manifest"], tuple(spec.get("writes") or ())
+    if not declared:
+        return []
+
+    def make() -> list[str]:
+        roots = job_roots(manifest)
+        return [rooted(w, roots) or os.path.normpath(w) for w in declared]
+
+    return list(derive(manifest, ("execution_writes", declared), make))
 
 
 def output_checkouts(manifest: dict[str, Any], spec: dict[str, Any]) -> list[str]:
@@ -1257,12 +1264,16 @@ class JobKeys:
 
 
 def job_keys(job: dict[str, Any]) -> JobKeys:
-    """`JobKeys` of job `job`."""
-    repos = repository_keys(job)
-    builds = build_keys(job, repos)
-    ck = checkout_key(job, builds)
-    shares = ck != str(job["id"])
-    return JobKeys(ck, shares, builds if shares else repos.builds, repos)
+    """`JobKeys` of job `job`: they follow from its manifest and the leases it holds."""
+    def make() -> JobKeys:
+        repos = repository_keys(job)
+        builds = build_keys(job, repos)
+        ck = checkout_key(job, builds)
+        shares = ck != str(job["id"])
+        return JobKeys(ck, shares, builds if shares else repos.builds, repos)
+
+    held = tuple(sorted((job.get("held_repositories") or {}).items()))
+    return derive(job["manifest"], ("job_keys", job["id"], job.get("held_checkout"), held), make)
 
 
 def build_keys(job: dict[str, Any], repos: RepositoryKeys | None = None) -> dict[str, str]:
