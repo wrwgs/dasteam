@@ -47,6 +47,8 @@ class MachineServices:
         self.restarted: dict[str, dict[str, Any]] = {}
         # Each managed server's tree's CPU seconds at the last `busy_cores`, by the server's pid.
         self._cpu_prev: tuple[float, dict[int, float]] | None = None
+        # The managed servers and everything they ran at the last `busy_cores`.
+        self.server_pids: set[int] = set()
         self._run = uuid.uuid4().hex[:8]
         self._n = 0
 
@@ -102,6 +104,7 @@ class MachineServices:
         CPU of compilers that ended is in their parent's. A server first seen counts from now."""
         names = {n for sname in self.managed for n in self.names.get(sname, ())}
         pids = named_tree_pids(names, exclude_pgids=self._shard_sessions | shard_pgids, table=table, daemons=True)
+        self.server_pids = set(pids)
         parent = {pid: ppid for pid, ppid, _, _ in table}
         trees: dict[int, float] = {}
         for pid in pids:

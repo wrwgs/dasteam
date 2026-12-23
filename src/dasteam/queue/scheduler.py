@@ -1514,14 +1514,17 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
 
 
 def host_capacity(cfg: QueueConfig, *, cores_effective: float, outside_busy_cores: float,
-                  mem_headroom_gib: float, queue_mem_room_gib: float | None) -> tuple[float, float]:
+                  mem_headroom_gib: float, queue_mem_room_gib: float | None,
+                  services_busy_cores: float = 0.0) -> tuple[float, float]:
     """A build server's CPU budget and the memory room of its shards (what its worker publishes,
     `cpu_budget` and `avail_room_gib`): `target_cpu` of its cores less what runs outside the queue,
-    at least one core and at most `cpu_limit_cores`; its headroom less `mem_reserve_gib`, within
+    at most `cpu_limit_cores`, less what its managed services use (no shard is counted for it), and
+    at least one core; its headroom less `mem_reserve_gib`, within
     the room under the queue's cgroup limit (`queue_mem_room_gib`) less `mem_cgroup_reserve_gib`."""
-    cpu_budget = max(1.0, cfg.target_cpu * cores_effective - outside_busy_cores)
+    cpu_budget = cfg.target_cpu * cores_effective - outside_busy_cores
     if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
         cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
+    cpu_budget = max(1.0, cpu_budget - services_busy_cores)
     room = mem_headroom_gib - cfg.mem_reserve_gib
     if queue_mem_room_gib is not None:
         room = min(room, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)

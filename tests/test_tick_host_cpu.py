@@ -71,12 +71,20 @@ class TestWorkerHostCpuInTick(unittest.TestCase):
                 mock.patch.object(worker.services, "ensure"), \
                 mock.patch("dasteam.queue.worker.process_table", return_value=table), \
                 mock.patch("dasteam.platform.metrics.session_of", side_effect=lambda pid, pgid: pgid if pid != 1 else 1), \
-                mock.patch("dasteam.queue.services.proc_cpu_seconds", side_effect=lambda pid, reaped: used["s"]):
+                mock.patch("dasteam.queue.services.proc_cpu_seconds", side_effect=lambda pid, reaped: used["s"]), \
+                mock.patch.object(worker.containment, "hold_services") as hold:
             worker.tick()
             used["s"] = 1e9
             state = worker.tick()
         self.assertEqual(state["outside_busy_cores"], 0.0)
         self.assertGreater(state["queue_busy_cores"], 5.0)
+        # No shard is counted for it, so it is off the budget the shards are admitted to.
+        self.assertGreater(state["services_busy_cores"], 5.0)
+        self.assertEqual(state["cpu_budget"], 1.0)
+        hold.assert_called_with({100, 101})
+        disp = Dispatcher(self.store, self.cfg, queue_name="q")
+        disp.tick()
+        self.assertEqual(_last_tick(disp)["workers"]["w1"]["services_busy"], state["services_busy_cores"])
 
     def test_a_worker_that_does_not_report_them_has_none(self) -> None:
         worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
