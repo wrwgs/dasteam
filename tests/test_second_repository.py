@@ -361,6 +361,20 @@ class TestOutputsInTheSecondRepository(_Case):
         self.assertEqual({k for k, v in built.items() if v is None}, {"WS", "FLAGS", "QUEUE_SOURCE_TREE"}, built)
         self.assertEqual([k for k, v in task.items() if v is None], [], task)
 
+    def test_a_build_that_needs_the_workspace_fails_and_its_log_says_what_was_withheld(self) -> None:
+        shards = self.shards("j1")[:1]
+        shards[0]["env"]["WS"] = str(self.ws)
+        shards[0]["cmd"] = [sys.executable, "-c", f"{self.BUILD}; open(os.path.join(os.environ['WS'], 'queue.toml'))"]
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            jid, _ = self.submit(self.paired, shards)
+            [job] = c.run(jid)
+            self.assertEqual(job["state"], "failed", json.dumps(job["shards"]))
+            [log] = (w.attempts_dir / jid).glob("B.*.log")
+            last = log.read_text().splitlines()[-1]
+        self.assertIn("WS withheld from this build: its checkout is shared by the repository's tree", last)
+
     def test_when_no_checkout_holds_the_outputs_the_build_runs(self) -> None:
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")

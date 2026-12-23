@@ -312,6 +312,8 @@ def run_gate(argv: list[str]) -> int:
             env.pop(k, None)
         if gone:
             print(f"dasteam tree: built from its own repository alone, without {', '.join(gone)}", flush=True)
+            if tree_prep_record is not None:  # said again after a failure (`run_attempt`)
+                tree_prep_record["withheld"] = gone
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
@@ -702,7 +704,16 @@ def run_attempt(token_path: str | Path) -> int:
                 except (OSError, ValueError):
                     tree_preparation = {"duration_s": round(wall_s, 3), "file_count": None,
                                         "ok": False, "reason": "tree preparation ended without a result"}
+            withheld = tree_preparation.pop("withheld", None)
             receipt["tree_preparation"] = tree_preparation
+            if withheld and exit_code != 0:
+                try:
+                    with log_path.open("a", encoding="utf-8") as log:
+                        log.write(f"dasteam tree: {', '.join(withheld)} withheld from this build: its checkout is shared "
+                                  "by the repository's tree, so it runs without the job's other repositories "
+                                  "(docs/scheduling.md, \"Build outputs per machine\")\n")
+                except OSError:
+                    pass
         if spec.get("source_identity"):
             try:
                 receipt["source_ident"] = json.loads(
