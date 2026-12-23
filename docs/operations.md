@@ -103,6 +103,13 @@ Each daemon `dasteam up` starts writes to `$DASTEAM_HOME/logs`: `serve-<host>.lo
 each start appends a line with the time and the host. The queue's event, series and outcome logs
 are in the same directory ([queue.md](queue.md#logs-and-run-data)).
 
+`store-slow.jsonl` there has a line for each store transaction and each daemon request (`/rpc`) of
+0.5 s or more, from every process that opens the store: its method, its caller, the process, and
+where the time went. For a transaction, `lock_s` is the wait for the write lock, `body_s` its
+statements and `end_s` the commit; `cpu_s` far below `total_s` means it waited. The process that
+held the lock meanwhile is another line with a long `body_s` or `end_s`. Above 4 MiB the file
+becomes `store-slow.jsonl.1`.
+
 ## Deploying a change
 
 The code is one checkout that every host runs (a shared volume or a shared install,
