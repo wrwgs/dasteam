@@ -13,7 +13,7 @@ All structured state is one SQLite database, `$DASTEAM_HOME/state.db`; large bod
 
 ## Opening the store
 
-SQLite in WAL mode with FTS5 (`busy_timeout` 5 s, `synchronous=NORMAL`, foreign keys on). Each store holds one idle anchor connection for its lifetime, so closing per-operation connections never triggers the exclusive checkpoint-and-delete of the WAL; checkpoints run as passive autocheckpoints. A lock that outlasts the busy timeout raises `StoreBusy` (HTTP 503 over the daemon), which long-running loops retry on their next cycle.
+SQLite in WAL mode with FTS5 (`busy_timeout` 5 s, `synchronous=NORMAL`, foreign keys on). Each store holds one idle anchor connection for its lifetime, so closing per-operation connections never triggers the exclusive checkpoint-and-delete of the WAL; checkpoints are passive. The store server runs one every second on a thread of its own, so that no commit waits for one; a program's own commit checkpoints only above 16000 WAL pages while the server does (it keeps the file `checkpoints` in the store's home fresh), else above SQLite's 1000. `dasteam status` shows the size of the WAL on the `daemon` line: it stays at 64 MiB or less unless checkpoints do not keep up. A lock that outlasts the busy timeout raises `StoreBusy` (HTTP 503 over the daemon), which long-running loops retry on their next cycle.
 
 There are two access modes behind one interface (`open_store()`):
 

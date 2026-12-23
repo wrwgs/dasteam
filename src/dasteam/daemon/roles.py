@@ -52,10 +52,11 @@ from ..managed.bridge import lock_name as bridge_lock_name
 from ..managed.team import managed_host
 from ..platform import keepawake, singleton
 from ..queue.predictor import train_lock_path
+from ..store import checkpoint
 from ..store.client import RemoteStore, open_store
 from ..store.db import LocalStore
 from ..tui.web import lock_name, page_url, parse_listen, serve_dashboard, terminal_link
-from ..util import StoreBusy, UsageError, host_name
+from ..util import StoreBusy, UnknownMethod, UsageError, host_name
 from .monitor import configured_monitor
 from .recovery import Recovery
 from .recovery import lock_path as recovery_lock
@@ -248,6 +249,15 @@ class Control:
             return True
         return self.wanted(role)
 
+    def wal_words(self) -> str:
+        """The size of the store's WAL, which grows while checkpoints do not keep up; empty where a
+        store server from before `wal_bytes` is asked."""
+        try:
+            size = open_store(self.config).wal_bytes() if self.config.url else checkpoint.wal_bytes(self.config.db_path)
+        except UnknownMethod:
+            return ""
+        return f", WAL {size / 2**20:.0f} MiB"
+
     def act(self, action: str, role: str) -> int:
         if action == "restart":
             rc = self.down(role)
@@ -257,7 +267,8 @@ class Control:
     def status(self, role: str) -> int:
         r = ROLES[role]
         h = self.holder(r)
-        print(self.describe(r, h) if h is not None else f"{self.name(r)}: not running")
+        print((self.describe(r, h) if h is not None else f"{self.name(r)}: not running")
+              + (self.wal_words() if role == "daemon" else ""))
         if r.shows_link and h is not None and self.listen() and h.get("host") in (None, self.host):
             self.print_url()
         rc = 0
