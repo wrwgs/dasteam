@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..machine_names import MachineNames
 from .workload_model import model_key, model_profile, shard_tokens
 from .runrecord import Neighbour, RunRecord, start_default
 from .runstore import RunStoreError, RunStoreWriter
@@ -57,15 +58,17 @@ class NeighbourTracker:
     Work: O(1) per event amortized; a `start` also drops the ended runs no running run
     overlaps any more. `neighbours` visits the machine's retained runs once."""
 
-    def __init__(self, local_name: str) -> None:
-        self.local_name = local_name
+    def __init__(self, names: MachineNames, queue: str) -> None:
+        self.names = names
+        self.queue = queue
         self._open: dict[str, dict[tuple[str, str], _Interval]] = {}  # by machine, in start order
         self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
         self._machine_of: dict[tuple[str, str], str] = {}
         self._defaults: dict[tuple[str, str], tuple[float, float, float, float]] = {}  # in start order
 
-    def machine(self, worker: Any) -> str:
-        return str(worker) if worker else self.local_name
+    def machine(self, worker: Any, t: float) -> str:
+        """The machine of a run of this queue logged at `t` with `worker` (`MachineNames.run_machine`)."""
+        return self.names.run_machine(self.queue, worker, t)
 
     def observe(self, rec: dict[str, Any]) -> None:
         ev = rec.get("ev")
@@ -77,7 +80,7 @@ class NeighbourTracker:
         key = (str(job), str(shard))
         if ev == START_EV:
             self._drop_open(key)
-            m = self.machine(rec.get("worker"))
+            m = self.machine(rec.get("worker"), float(t))
             opened = self._open.setdefault(m, {})
             opened[key] = _Interval(key, float(t), tuple(shard_tokens(rec, rec.get("tokens") or ())))
             self._machine_of[key] = m
@@ -165,7 +168,7 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         return None
     started = line.get("started_at")
     start = float(started) if isinstance(started, (int, float)) else end - wall_s
-    machine = tracker.machine(line.get("worker"))
+    machine = tracker.machine(line.get("worker"), start)
     tokens = tuple(shard_tokens(line, line.get("tokens") or key_tokens(key_exact)))
     default = tracker.take_default(key)
     neighbours = tracker.neighbours(key, machine, start, end)
@@ -281,9 +284,10 @@ def _line_start(line: dict[str, Any]) -> float | None:
     return float(line["t"]) - float(wall) if isinstance(wall, (int, float)) else None
 
 
-def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str,
+def records_from_logs(event_files: list[Path], series_files: list[Path], names: MachineNames, queue: str,
                       stats: dict[str, float] | None = None) -> Iterator[RunRecord]:
-    """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
+    """Every run record the logs of `queue` hold, in the order the dispatcher wrote them, each
+    run's machine read through the machine names `names` at its start. With `stats`, it
     counts under `key_tokens` the records whose series line has no full token list (written
     before lines carried `tokens`), which take the first eight tokens `key_exact` holds, and
     puts under `newest_start` the latest start of a run in the series log, before it yields
@@ -308,7 +312,7 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
         for ev in run_events(event_files):
             if ev.get("ev") == "end" and ev.get("peak_at_s") is not None:
                 peak_at[(str(ev.get("job")), str(ev.get("shard")), ev.get("attempt"))] = ev["peak_at_s"]
-    tracker = NeighbourTracker(local_name)
+    tracker = NeighbourTracker(names, queue)
     merged = heapq.merge(
         ((float(s["t"]), 0, i, s) for i, s in enumerate(series_lines(series_files))),
         ((float(e["t"]), 1, i, e) for i, e in enumerate(run_events(event_files))),
@@ -328,15 +332,17 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
             yield run
 
 
-def rebuild(path: Path, event_files: list[Path], series_files: list[Path], local_name: str) -> tuple[int, int]:
-    """Rebuild the run-data file at `path` from the logs: written beside it, then put in its
-    place under the writer's lock (refused while a dispatcher writes it). Returns
+def rebuild(path: Path, event_files: list[Path], series_files: list[Path], names: MachineNames,
+            queue: str) -> tuple[int, int]:
+    """Rebuild the run-data file at `path` from the logs of `queue`, through the machine names
+    `names`: written beside it, stamped with the newest rename (`RunStoreWriter.names_at`), then
+    put in its place under the writer's lock (refused while a dispatcher writes it). Returns
     `(stored, dropped)`."""
     tmp = path.with_name(path.name + ".rebuild")
     tmp.unlink(missing_ok=True)
     stored = dropped = 0
-    with RunStoreWriter(tmp) as w:
-        for rec in records_from_logs(event_files, series_files, local_name):
+    with RunStoreWriter(tmp, names_at=names.newest_at()) as w:
+        for rec in records_from_logs(event_files, series_files, names, queue):
             if w.append(rec):
                 stored += 1
             else:

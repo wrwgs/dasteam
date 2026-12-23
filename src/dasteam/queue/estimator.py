@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
+from ..machine_names import MachineNames
 from . import workload_model
 from .calibration import Calibrator
 from .eventlog import QueueOutcomeLog
@@ -34,13 +35,13 @@ def model_tokens(spec: dict[str, Any]) -> list[str]:
 
 
 class Estimator:
-    def __init__(self, config: DasteamConfig, qcfg: QueueConfig, queue_name: str) -> None:
+    def __init__(self, config: DasteamConfig, qcfg: QueueConfig, queue_name: str, names: MachineNames) -> None:
         self.config = config
         self.qcfg = qcfg
         self.queue_name = queue_name
         # The runs on each machine, from the event log as it is written, for the neighbours of
-        # each run record and roll.
-        self.neighbours = NeighbourTracker(config.machine.name)
+        # each run record and roll, each run's machine read through the store's machine names.
+        self.neighbours = NeighbourTracker(names, queue_name)
         # The model's and the default's predictions, logged with each outcome (`outcomes.py`).
         # One calibrator for the plan and the log: the log adds the runs it scores, both apply
         # its margins.

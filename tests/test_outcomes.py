@@ -20,6 +20,7 @@ from pathlib import Path
 
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
@@ -466,7 +467,7 @@ class TestOutcomeLog(unittest.TestCase):
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             qcfg = QueueConfig(name="testq")
             cfg.queues["testq"] = qcfg
-            estimator = Estimator(cfg, qcfg, "testq")
+            estimator = Estimator(cfg, qcfg, "testq", MachineNames())
             try:
                 self.assertEqual(len(estimator.switch.calibrator.margins(now)), 3)
                 self.assertEqual(len(estimator.switch.calibrator), CAL_MIN_RUNS + 10)
@@ -508,7 +509,7 @@ class TestAccuracy(unittest.TestCase):
         self._td.cleanup()
 
     def test_errors_and_coverage_per_window_and_machine(self) -> None:
-        acc = OutcomeScore(self.log.path).summary(NOW)
+        acc = OutcomeScore(self.log.path, MachineNames()).summary(NOW)
         self.assertEqual(list(acc["hour"]), ["all", "allegro"])
         self.assertEqual(list(acc["day"]), ["all", "allegro", "moderato"])
         hour = acc["hour"]["all"]
@@ -528,7 +529,7 @@ class TestAccuracy(unittest.TestCase):
         self.assertTrue(lines[2].startswith("moderato: day 1 runs: peak 2.00|1.00G"))
 
     def test_reads_only_what_was_appended_through_a_rotation(self) -> None:
-        score = OutcomeScore(self.log.path)
+        score = OutcomeScore(self.log.path, MachineNames())
         self.assertEqual(score.summary(NOW)["hour"]["all"]["n"], 3)
         m = [1.0] * 8
         outcome_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
@@ -538,12 +539,12 @@ class TestAccuracy(unittest.TestCase):
         os.replace(self.log.path, self.log.path.with_name(self.log.path.name + ".1"))  # as a rotation does
         outcome_line(self.log, NOW - 1, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
         self.assertEqual(score.summary(NOW + 2, max_age_s=0)["hour"]["all"]["n"], 6)
-        self.assertEqual(OutcomeScore(self.log.path).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
+        self.assertEqual(OutcomeScore(self.log.path, MachineNames()).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
         later = score.summary(NOW + 3661)  # the windows move on without new lines
         self.assertEqual((later["hour"], later["day"]["all"]["n"]), ({}, 7))
 
     def test_hourly_coverage_and_the_time_the_weights_went_live(self) -> None:
-        score = OutcomeScore(self.log.path)
+        score = OutcomeScore(self.log.path, MachineNames())
         score.summary(NOW, born=NOW - 7300)
         hours = score.hourly()
         self.assertEqual(len(hours), 24)

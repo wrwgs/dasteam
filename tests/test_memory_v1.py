@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.platform.metrics import proc_mapped_file_gib
 from dasteam.queue import runner
 
@@ -139,10 +140,10 @@ class VersionedMemoryPersistence(unittest.TestCase):
         from dasteam.queue.runstore import decode, encode
         line={'job':'j','shard':'s','attempt':1,'t':10,'wall_s':2,'exit':0,'key_exact':'p|x',
               'series':{'interval_s':1,'mem_gib':[0.2,0.7],'cpu_cores':[1,1]}}
-        legacy=record_from_series(line,NeighbourTracker('local'))
+        legacy=record_from_series(line,NeighbourTracker(MachineNames(),'q'))
         self.assertEqual(legacy.memory_v1,{'private_peak_gib':0.7,'mapped_peak_gib':None,'source':'sampled_only'})
         v={'private_peak_gib':1.5,'mapped_peak_gib':2.5,'source':'rss_adjusted'}
-        current=record_from_series({**line,'memory_v1':v},NeighbourTracker('local'))
+        current=record_from_series({**line,'memory_v1':v},NeighbourTracker(MachineNames(),'q'))
         self.assertEqual(decode(encode(current)).memory_v1,v)
         self.assertEqual(decode(encode(legacy)).memory_v1,legacy.memory_v1)
 

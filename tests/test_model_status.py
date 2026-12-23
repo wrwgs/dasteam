@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from dasteam.machine_names import MachineNames
 from dasteam.queue.eventlog import QueueTrainLog
 from dasteam.queue.model_status import panel, reading, text_lines, top_line, training, verdict
 from dasteam.queue.train_status import StatusReader, TrainStatus, read_status, recover_from_train_log, status_path
@@ -188,14 +189,14 @@ class TestTrainStatus(unittest.TestCase):
                  excluded={"moderato": 10})
         log.line(NOW - 2 * H, phase="online", runs=2, steps=122, loss=0.5)
         log.line(NOW - 1, phase="online", runs=1, steps=123, loss=0.2)
-        st = recover_from_train_log(logs, "qm", 123)
+        st = recover_from_train_log(logs, "qm", 123, MachineNames())
         assert st is not None
         self.assertEqual((st.born, st.runs, st.by_machine, st.first_start, st.steps, st.last_step_at, st.loss),
                          (NOW - 6 * H, 60, {"allegro": 45, "moderato": 12}, NOW - 19 * H, 123, NOW - 1, 0.2))
         self.assertEqual((st.recovered, st.excluded, len(st.loss_hourly)), ("trainer log", {"moderato": 10}, 2))
-        self.assertEqual(recover_from_train_log(logs, "qm", 110).born, NOW - 8 * H)  # weights of the first pass
-        self.assertIsNone(recover_from_train_log(logs, "qm", 50))
-        self.assertIsNone(recover_from_train_log(logs, "other", 123))
+        self.assertEqual(recover_from_train_log(logs, "qm", 110, MachineNames()).born, NOW - 8 * H)  # weights of the first pass
+        self.assertIsNone(recover_from_train_log(logs, "qm", 50, MachineNames()))
+        self.assertIsNone(recover_from_train_log(logs, "other", 123, MachineNames()))
         self.assertTrue(json.dumps(st.to_dict(NOW)))
 
 

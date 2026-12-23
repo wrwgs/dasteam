@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
@@ -1013,6 +1014,12 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual((run["state"], run["tokens"]), ("done", normalize_cmd_tokens(shard["cmd"])))
             [start] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"start"' in ln]
             self.assertEqual(start["tokens"], run["tokens"])
+            # every run record the dispatcher writes names its worker: none falls back to the
+            # queue's coordinator (`MachineNames.run_machine`)
+            run_events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()
+                          if '"ev":"start"' in ln or '"ev":"end"' in ln]
+            self.assertTrue(run["worker"])
+            self.assertEqual({e.get("worker") for e in run_events}, {run["worker"]})
             # the run's record in the run-data file, as a rebuild from the logs gives it
             self.assertIsNone(disp.run_store)  # closed with the dispatcher's lock
             with RunStoreReader(runs_path(cfg.home, "testq")) as rd:
@@ -1022,7 +1029,8 @@ class TestRunSeriesLog(unittest.TestCase):
                              (m["shards"][0]["key_exact"], "coordinator", "done",
                               ["legacy:" + t for t in run["tokens"]], ()))  # an untagged shard's model tokens
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
-            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.machine.name)),
+            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path],
+                                                   MachineNames.from_record(disp.store.machine_names()), disp.queue_name)),
                              [stored])
             spec = m["shards"][0]
             self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),

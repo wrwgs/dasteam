@@ -54,6 +54,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ..machine_names import MachineNames
 from .calibration import SCORED_STATES
 from .eventlog import QueueOutcomeLog
 from .model_weights import input_size
@@ -147,8 +148,9 @@ WINDOWS = (("hour", 3600.0), ("day", 86400.0))
 RECOMPUTE_S = 60.0
 
 
-def score_line(x: Mapping[str, Any]) -> tuple[float, str, tuple[float, ...], tuple[bool, ...]] | None:
-    """An outcome line's errors: (t, machine, absolute errors, coverage), errors and coverage as
+def score_line(x: Mapping[str, Any], names: MachineNames) -> tuple[float, str, tuple[float, ...], tuple[bool, ...]] | None:
+    """An outcome line's errors: (t, machine, absolute errors, coverage), the machine its logged
+    name read through the machine names `names` at the line's time, errors and coverage as
     (model peak, CPU, remaining; default peak, CPU, remaining), each error that of the median
     prediction and each coverage whether the outcome stayed at or below the high one: the peak
     memory's against the run's peak, CPU's against its mean cores, remaining time's against its
@@ -166,7 +168,9 @@ def score_line(x: Mapping[str, Any]) -> tuple[float, str, tuple[float, ...], tup
                 return None
             errs += [abs(p[6] - peak), abs(p[2] - cpu), abs(p[4] - wall)]
             covs += [peak <= p[7], cpu <= p[3], wall <= p[5]]
-        return float(x["t"]), str(x.get("machine") or ""), tuple(errs), tuple(covs)
+        t = float(x["t"])
+        machine = str(x.get("machine") or "")
+        return t, names.machine_at(machine, t) if machine else "", tuple(errs), tuple(covs)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -240,10 +244,11 @@ class OutcomeScore:
     recomputes the windows, the hourly coverage (`hourly`) and the time the current weights'
     first scored run was logged (`live_since`) at most every RECOMPUTE_S seconds (one pass over
     the held runs, sorting each window's errors). The first call reads the log whole (at most
-    OUTCOME_ROTATE_BYTES and one previous file)."""
+    OUTCOME_ROTATE_BYTES and one previous file). Machines are read through `names`."""
 
-    def __init__(self, path: Path, keep_s: float = WINDOWS[-1][1]) -> None:
+    def __init__(self, path: Path, names: MachineNames, keep_s: float = WINDOWS[-1][1]) -> None:
         self.path = Path(path)
+        self.names = names
         self.keep_s = keep_s
         self._entries: deque[tuple[float, str, tuple[float, ...], tuple[bool, ...]]] = deque()
         self._ino: int | None = None
@@ -268,7 +273,7 @@ class OutcomeScore:
                 x = json.loads(raw)
             except ValueError:
                 continue
-            got = score_line(x) if isinstance(x, dict) else None
+            got = score_line(x, self.names) if isinstance(x, dict) else None
             if got is not None:
                 self._entries.append(got)
         return off + end

@@ -17,6 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from dasteam.machine_names import MachineNames
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import rundata, runstore
 from dasteam.queue.eventlog import LogArchive, QueueEventLog, QueueSeriesLog
@@ -24,6 +25,8 @@ from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens
 from dasteam.queue.rundata import NeighbourTracker, log_files, record_from_series, records_from_logs, rebuild
 from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreError, RunStoreReader, RunStoreWriter, decode, encode
+
+HERE = MachineNames(coordinators={"q": "here"})  # the queue's runs without a worker ran "here"
 
 SMALL = {"sets": 2, "ways": 2, "ring": 3, "slot_bytes": 4096}
 
@@ -197,7 +200,7 @@ class TestNeighbours(unittest.TestCase):
         return r
 
     def test_overlapping_runs_on_the_same_machine(self) -> None:
-        tr = NeighbourTracker("here")
+        tr = NeighbourTracker(HERE, "q")
         for e in [
             self.ev("start", 0.0, "a", tokens=["a"]),
             self.ev("start", 1.0, "b", tokens=["b"]),
@@ -212,10 +215,10 @@ class TestNeighbours(unittest.TestCase):
         self.assertEqual(tr.neighbours(("j", "a"), "here", 0.0, 10.0),
                          (Neighbour(("legacy:b",), 1.0), Neighbour(("legacy:c",), 4.0)))
         self.assertEqual(tr.neighbours(("j", "r"), "w1", 2.0, 5.0), ())
-        self.assertEqual(tr.machine(None), "here")
+        self.assertEqual(tr.machine(None, 0.0), "here")
 
     def test_the_longest_overlaps_are_kept_at_the_cap(self) -> None:
-        tr = NeighbourTracker("here")
+        tr = NeighbourTracker(HERE, "q")
         tr.observe(self.ev("start", 0.0, "me", tokens=["me"]))
         for i in range(5):
             tr.observe(self.ev("start", float(i), f"n{i}", tokens=[f"n{i}"]))
@@ -225,7 +228,7 @@ class TestNeighbours(unittest.TestCase):
         self.assertEqual(got, (Neighbour(("legacy:n3",), 3.0), Neighbour(("legacy:n4",), 4.0)))
 
     def test_ended_runs_are_dropped_once_no_running_run_overlaps_them(self) -> None:
-        tr = NeighbourTracker("here")
+        tr = NeighbourTracker(HERE, "q")
         tr.observe(self.ev("start", 0.0, "a", tokens=["a"]))
         tr.observe(self.ev("end", 1.0, "a"))
         tr.observe(self.ev("start", 0.5, "b", tokens=["b"]))
@@ -262,7 +265,7 @@ class TestRecordsFromLogs(unittest.TestCase):
     def live(self, steps: list[tuple[str, dict]]) -> list[RunRecord]:
         """What the dispatcher stores: events through the observed event log, each series line
         through the series log and `record_from_series` (as `Dispatcher._log_series`)."""
-        tr = NeighbourTracker("here")
+        tr = NeighbourTracker(HERE, "q")
         events = QueueEventLog(self.logs, "q", observer=tr.observe)
         series = QueueSeriesLog(self.logs, "q")
         out: list[RunRecord] = []
@@ -279,7 +282,7 @@ class TestRecordsFromLogs(unittest.TestCase):
 
     def from_logs(self) -> list[RunRecord]:
         return list(records_from_logs(log_files(self.logs / "queue-q.jsonl", self.logs / "archive"),
-                                      log_files(self.logs / "queue-q-series.jsonl", self.logs / "archive"), "here"))
+                                      log_files(self.logs / "queue-q-series.jsonl", self.logs / "archive"), HERE, "q"))
 
     def scenario(self) -> list[tuple[str, dict]]:
         ev = TestNeighbours.ev
@@ -314,7 +317,7 @@ class TestRecordsFromLogs(unittest.TestCase):
         self.assertEqual(self.from_logs(), live)
         path = Path(self.tmp.name) / "queue-q-runs.bin"
         self.assertEqual(rebuild(path, log_files(self.logs / "queue-q.jsonl", self.logs / "archive"),
-                                 log_files(self.logs / "queue-q-series.jsonl", self.logs / "archive"), "here"), (3, 0))
+                                 log_files(self.logs / "queue-q-series.jsonl", self.logs / "archive"), HERE, "q"), (3, 0))
         with RunStoreReader(path) as rd:
             self.assertEqual(list(rd), live)
 
@@ -368,7 +371,7 @@ class TestRecordsFromLogs(unittest.TestCase):
                  log_files(self.logs / "queue-q-series.jsonl", self.logs / "archive"))
         with RunStoreWriter(path, **SMALL):
             with self.assertRaisesRegex(RunStoreError, "held by its writer"):
-                rebuild(path, *files, "here")
+                rebuild(path, *files, HERE, "q")
         self.assertFalse(path.with_name(path.name + ".rebuild").exists())
 
     def test_cli_rebuild_and_show(self) -> None:

@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import QueueConfig, exclusion_text
+from ..machine_names import MachineNames
 from ..queue.eventlog import QueueTrainLog
 from ..queue.model_weights import Dims
 from ..queue.predictor import weights_path
@@ -195,11 +196,12 @@ def status_of(counts: Counts, trainer: Trainer, now: float, half_life_h: float =
     return st
 
 
-def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *,
+def run_train_init(home: Path, logs_dir: Path, queue_name: str, names: MachineNames, qcfg: QueueConfig, *,
                    epochs: int = EPOCHS, batch: int = BATCH, shuffle: int = SHUFFLE, lr: float = 1e-3,
                    include_unmatched: bool = False, seed: int = 0) -> int:
     """`queue train-init`: under the queue's trainer lock (refused while `train-serve` runs),
-    train afresh on the logs and write the weights file."""
+    train afresh on the logs (their machines read through the machine names `names`) and write
+    the weights file."""
     if min(epochs, batch, shuffle) < 1:
         print("queue: train-init: --epochs, --batch and --shuffle must be at least 1", file=sys.stderr)
         return 64
@@ -220,7 +222,7 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
                 + (f"; half-life {qcfg.train_half_life_h:g} h" if qcfg.train_half_life_h > 0 else "; no fading"))
 
             def records(stats: dict[str, float]) -> Iterator[RunRecord]:
-                return records_from_logs(events, series, local_name, stats)
+                return records_from_logs(events, series, names, queue_name, stats)
 
             counts = train_init(trainer, records, covered_from, QueueTrainLog(logs_dir, queue_name), epochs=epochs,
                                 batch=batch, shuffle=shuffle, half_life_h=qcfg.train_half_life_h,

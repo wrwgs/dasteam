@@ -205,6 +205,30 @@ def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at
         os.close(dir_fd)
 
 
+def renamed_machine(path: Path, old: str, new: str) -> bytes | None:
+    """The bytes of the weights file at `path` with machine `old`'s row of the machine table given
+    to `new` (the row follows the machine; `dasteam rename-machine`), the network unchanged; None
+    when `old` has no row. Raises WeightsInvalid for a file that is not valid weights, and
+    ValueError when `new` already has a row."""
+    w = ModelWeights(path)
+    try:
+        rows = dict(w.machine_rows)
+    finally:
+        w.close()
+    if old not in rows:
+        return None
+    if new in rows:
+        raise ValueError(f"machine {new!r} already has row {rows[new]} of the weights' machine table")
+    rows[new] = rows.pop(old)
+    raw = Path(path).read_bytes()
+    fields = list(_HEADER.unpack_from(raw, 0))
+    payload = raw[HEADER_SIZE:HEADER_SIZE + fields[16]]
+    names = json.dumps(rows, sort_keys=True).encode()
+    fields[17] = hashlib.sha256(payload + names).digest()
+    fields[18] = len(names)
+    return _HEADER.pack(*fields).ljust(HEADER_SIZE, b"\0") + payload + names
+
+
 def _machine_rows(raw: bytes, machines: int) -> dict[str, int] | None:
     """The machine names of a weights file (`{name: row}`), None unless each has a row of its own
     in a table of `machines`."""

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
+from ..machine_names import MachineNames
 from .checks import result_hints
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
@@ -314,7 +315,7 @@ class Dispatcher:
         self.log_archive = LogArchive(config.logs_dir, queue_name, archive_bytes) if archive_bytes > 0 else None
         # The predictors, the outcome log and the neighbours their rolls and run records read
         # (`estimator.py`); the run-data file is opened with the dispatcher's lock.
-        self.estimator = Estimator(config, self.qcfg, queue_name)
+        self.estimator = Estimator(config, self.qcfg, queue_name, MachineNames.from_record(store.machine_names()))
         self.events = QueueEventLog(config.logs_dir, queue_name, self.log_archive, observer=self._observe_live_event)
         self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
         self.run_store: RunStoreWriter | None = None
@@ -446,7 +447,12 @@ class Dispatcher:
         file) into the neighbour tracker, so runs that started before this dispatcher get their
         neighbours, and read back the estimate and predictions each start recorded of the
         runs without an end (`_restored`, taken by the first tick); without the file (network
-        filesystem, another writer) runs go to the logs only, said once."""
+        filesystem, another writer) runs go to the logs only, said once. First it records this
+        machine as the queue's coordinator when the queue has none (`record_coordinator`: the
+        machine of the runs logged without a worker) and reads the machine names again."""
+        names = MachineNames.from_record(
+            self.store.record_coordinator(queue_name=self.queue_name, machine=self.config.machine.name))
+        self.estimator.neighbours.names = names
         restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] = {}
         for rec in run_events(log_files(self.events.path, self.config.logs_dir / "archive")[-2:]):
             self.estimator.observe(rec)
@@ -460,7 +466,7 @@ class Dispatcher:
                     attempt = int(rec.get("attempt") or 0)
                 except (TypeError, ValueError):
                     continue
-                restored[key] = (attempt, self.estimator.neighbours.machine(rec.get("worker")),
+                restored[key] = (attempt, self.estimator.neighbours.machine(rec.get("worker"), float(rec["t"])),
                                  PlanEstimate.from_event(rec.get("est")),
                                  predicted if isinstance(predicted, dict) else None)
             elif ev in CLOSE_EVS:
@@ -469,7 +475,7 @@ class Dispatcher:
         if self.log_archive is not None:
             self.log_archive.kick()
         try:
-            self.run_store = RunStoreWriter(runs_path(self.config.home, self.queue_name))
+            self.run_store = RunStoreWriter(runs_path(self.config.home, self.queue_name), names_at=names.newest_at())
         except (RunStoreError, OSError) as e:
             print(f"queue: run-data file not written: {e}", file=sys.stderr, flush=True)
 

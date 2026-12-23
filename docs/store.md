@@ -49,6 +49,7 @@ An explicit `--home` names a store: only `--url` or that home's own `config.toml
 | `jobs`, `shards` | Queue state: manifests as submitted and normalized, host, approval, attempts, wait reasons |
 | `shard_history`, `shard_history_rewrites` | Finished runs (keys, peak, mean memory, cores, wall time, planned typical, censoring); a counter of rows deleted or changed, so the dispatcher's kept history knows when to rebuild |
 | `queue_meta` | Dispatcher lease, accounts, hold, last tick, worker state and commands |
+| `machine_names` | One row: the dated machine renames every reader of a logged machine name applies, and each queue's coordinator ([operations.md](operations.md#renaming-a-machine)) |
 | `queue_held_results`, `queue_room_waiters` | Results held for one batched mail; submitters a busy queue refused |
 | `pr_watches`, `run_watches` | GitHub watches with their last snapshot and ETags |
 | `service_status` | What background services report they can do (a monitor polling GitHub and whether it has a token) |

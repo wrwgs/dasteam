@@ -18,10 +18,11 @@ from .mail import MailMixin
 from .questions import QuestionsMixin
 from .tasks import TasksMixin
 from .alerts import AlertsMixin
+from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -212,6 +213,17 @@ CREATE TABLE IF NOT EXISTS queue_meta (
     value_json  TEXT NOT NULL,
     updated_at  REAL NOT NULL,
     PRIMARY KEY (queue_name, key)
+);
+
+-- Machine names across time (`dasteam.machine_names`): ONE row (id 1), JSON
+-- `{"renames": [{"from", "to", "at"}], "coordinators": {queue: machine}}`: the dated renames
+-- every reader of a logged machine name applies, and each queue's coordinator (the machine of its
+-- runs logged without a worker). Written only by `dasteam rename-machine`/`forget-machine` and,
+-- once per queue, by the dispatcher (`record_coordinator`).
+CREATE TABLE IF NOT EXISTS machine_names (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    value_json  TEXT NOT NULL,
+    updated_at  REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -564,7 +576,8 @@ CREATE TABLE IF NOT EXISTS {_watch_table_name} (
 """
 
 
-class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin):
+class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin,
+                 MachinesMixin):
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
     def __init__(self, config: DasteamConfig) -> None:
@@ -686,6 +699,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     "UPDATE jobs SET approval = 'lapsed' "
                     "WHERE approval = 'pending' AND state IN ('done','failed','cancelled')"
                 )
+            # 52: the table `machine_names`, created by the schema script.
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

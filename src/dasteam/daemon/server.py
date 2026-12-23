@@ -32,6 +32,8 @@ from . import gitserve
 BLOB_CHUNK = 1 << 20
 
 ALLOWED_RPC_METHODS = frozenset({
+    "machine_names",
+    "record_coordinator",
     "list_attempt_files",
     "lock_holders",
     "create_topic",

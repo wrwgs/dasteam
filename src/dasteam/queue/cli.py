@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
+from ..machine_names import MachineNames
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -55,7 +56,7 @@ from .model_status import panel, text_lines
 from .outcomes import OutcomeScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
-from .runstore import RunStoreError, RunStoreReader, runs_path
+from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
 from .workload_model import shard_tokens
@@ -1204,7 +1205,7 @@ def _time_arg(flag: str, text: str) -> float:
     return t.timestamp()
 
 
-def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) -> int:
+def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace, store: Any) -> int:
     """`queue run-data rebuild|show`."""
     path = runs_path(config.home, queue_name)
     archive = config.logs_dir / "archive"
@@ -1213,9 +1214,11 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) 
             out = args.out or path
             events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
             series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
-            stored, dropped = rebuild(out, events, series, config.machine.name)
+            names = MachineNames.from_record(store.machine_names())
+            stored, dropped = rebuild(out, events, series, names, queue_name)
+            renamed = f", machine names as of the rename at {fmt_ts(names.newest_at())}" if names.renames else ""
             print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
-                  f"{len(series)} series log files")
+                  f"{len(series)} series log files{renamed}")
             return 0
         with RunStoreReader(path) as r:
             recs = [(0, x) for x in r.runs(args.key)] if args.key else r.records()
@@ -1238,7 +1241,7 @@ def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) 
 
 
 def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now: float,
-                  local_name: str) -> list[dict[str, Any]]:
+                  names: MachineNames, queue_name: str) -> list[dict[str, Any]]:
     """What `predictor` says each running shard of `jobs` needs, the shards on one machine asked
     together: one row per shard (`job`, `shard`, `machine`, `elapsed_s` and the `ShardNeed`)."""
     by_machine: dict[str, list[tuple[str, str, ShardQuery]]] = {}
@@ -1249,7 +1252,8 @@ def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now:
                 continue
             spec = specs[sh["shard_id"]]
             host = str(sh.get("attempt_host") or "")
-            machine = host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX) else local_name
+            machine = names.run_machine(queue_name, host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX)
+                                        else None, float(sh.get("started_at") or now))
             cmd = spec.get("cmd")
             tokens = tuple(shard_tokens(spec, normalize_cmd_tokens(cmd) if cmd else ()))
             elapsed = max(0.0, now - float(sh.get("started_at") or now))
@@ -1411,6 +1415,15 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     )
 
 
+def _attempt_machine(sh: Mapping[str, Any], names: MachineNames) -> str | None:
+    """The machine a shard's latest attempt ran on, by its current name (`machine_at` at the
+    attempt's start); None for an attempt without a worker. The shard id (`B@H`) stays as stored."""
+    host = str(sh.get("attempt_host") or "")
+    if not host.startswith(REMOTE_HOST_PREFIX):
+        return None
+    return names.machine_at(host[len(REMOTE_HOST_PREFIX):], float(sh.get("started_at") or 0.0))
+
+
 def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`list`."""
     jobs = store.list_jobs(
@@ -1447,6 +1460,7 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if not jobs:
         print("(queue idle)")
         return 0
+    names = MachineNames.from_record(store.machine_names())
     for j in jobs:
         print(_format_job_oneline(j))
         pinned = _pin_words(j)
@@ -1456,8 +1470,8 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for sh in j["shards"]:
                 why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
                 mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
-                ah = str(sh.get("attempt_host") or "")
-                loc = f" @{ah[len(REMOTE_HOST_PREFIX):]}" if ah.startswith(REMOTE_HOST_PREFIX) else ""
+                machine = _attempt_machine(sh, names)
+                loc = f" @{machine}" if machine else ""
                 print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
     return 0
 
@@ -1499,13 +1513,15 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
                        *(f"  {r}" for r in results.summaries(job))]:
                 print(ln)
+        names = MachineNames.from_record(store.machine_names())
         for sh in job["shards"]:
             if sid and sh["shard_id"] != sid:
                 continue
+            machine = _attempt_machine(sh, names)
             print(
                 f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
                 f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
-                f"wall={sh.get('wall_s')}s"
+                f"wall={sh.get('wall_s')}s" + (f" on={machine}" if machine else "")
             )
             log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
             for ln in (log or "").splitlines()[-args.tail:]:
@@ -1692,7 +1708,7 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_run_data(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`run-data`."""
-    return _run_data(config, queue_name, args)
+    return _run_data(config, queue_name, args, store)
 
 
 def cmd_hold(*, args, bg, config, qcfg, queue_name, store) -> int | None:
@@ -1871,16 +1887,17 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
                              Calibrator(source=outcome_log_path(config.logs_dir, queue_name)))
+    names = MachineNames.from_record(store.machine_names())
     try:
         status = switch.status(now)
         info = switch.info(now)
         pred, _ = switch.plan_predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
         rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
-                              config.machine.name)
+                              names, queue_name)
     finally:
         switch.close()
     training = read_status(status_path(config.home, queue_name))
-    score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name))
+    score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name), names)
     accuracy = score.summary(now, born=(training or {}).get("born"))
     status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
     mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
@@ -1909,7 +1926,14 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 
 def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
-    """`train-serve`, `train-init`, `train-eval`."""
+    """`train-serve`, `train-init`, `train-eval`. The logs' machine names are read through the
+    store's renames; train-serve refuses a run-data file made before the newest rename."""
+    names = MachineNames.from_record(store.machine_names())
+    if args.cmd == "train-serve":
+        owed = rebuild_owed(runs_path(config.home, queue_name), names.newest_at())
+        if owed is not None:
+            print(f"queue: train-serve refused: {owed}", file=sys.stderr)
+            return 1
     try:  # imports PyTorch: only here
         from ..train.holdout import run_train_eval
         from ..train.init import run_train_init
@@ -1918,16 +1942,16 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
         return EX_UNAVAILABLE
     if args.cmd == "train-serve":
-        return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+        return run_train_serve(config.home, config.logs_dir, qcfg, names, interval_s=args.interval)
     if args.cmd == "train-eval":
         return run_train_eval(
-            Path(args.logs) if args.logs else config.logs_dir, queue_name, config.machine.name, qcfg,
+            Path(args.logs) if args.logs else config.logs_dir, queue_name, names, qcfg,
             half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
             replay=qcfg.train_replay if args.replay is None else args.replay,
             cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
             epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
             machine_vectors=args.machine_vectors, as_json=bool(args.json))
-    return run_train_init(config.home, config.logs_dir, queue_name, config.machine.name, qcfg,
+    return run_train_init(config.home, config.logs_dir, queue_name, names, qcfg,
                           epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                           include_unmatched=args.include_unmatched)
 
