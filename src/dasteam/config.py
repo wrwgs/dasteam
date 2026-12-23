@@ -222,7 +222,8 @@ class QueueConfig:
     # without the wish to train starts none.
     train_hosts: list[str] = field(default_factory=list)
     # The teams whose jobs may pin a host (`queue submit --pin`, docs/queue.md "pin"): a pin is
-    # for the queue's own tests, so a submit whose job's team is not listed is refused. None by
+    # for a trial, a diagnosis or a manager's stopgap, so a submit whose job's team is not listed
+    # is refused. None by
     # default: no job may pin.
     pin_teams: list[str] = field(default_factory=list)
     # Settings of the queue's table that are no longer read (`REMOVED_QUEUE_KEYS`), with why; the

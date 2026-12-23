@@ -95,7 +95,7 @@ class TestWithdraw(TempDirCase):
                  "no_writes": True, "cmd": [sys.executable, "-c", "pass"]}]}
             manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)
             # Pinned to a host that is not online: no shard of it is placed anywhere.
-            manifest["pin"] = {"host": "away"}
+            manifest["pin"] = {"host": "away", "reason": "a placement test"}
             submit_commit(store, git_root, manifest, job_id="j", queue_name="default", who="alice", team="default",
                           prio="medium", label="j")
             # B asked for on the coordinator (by a placement of an earlier tick), not started.

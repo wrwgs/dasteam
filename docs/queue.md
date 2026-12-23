@@ -10,7 +10,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 - [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
 - [`after`: builds a shard needs](#after-builds-a-shard-needs)
 - [`requires`: capabilities of a machine](#requires-capabilities-of-a-machine)
-- [`pin`: one machine, for the queue's own tests](#pin-one-machine-for-the-queues-own-tests)
+- [`pin`: one machine, for a trial, a diagnosis or a stopgap](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap)
 - [Writes and results back](#writes-and-results-back)
 - [Results by mail](#results-by-mail)
 - [Logs and run data](#logs-and-run-data)
@@ -117,17 +117,18 @@ node = "node --version"
 
 A test that skips when its software is missing passes on a machine without it, so a shard that runs it states the name too: otherwise it may land on such a machine and the test does not run.
 
-Each machine runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A machine that has not finished probing has none. A shard is placed only on a machine that has every name it requires; while no online machine has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit; `queue run` and `queue graph` pass the defined names to `[generators]` in `QUEUE_CAPABILITIES` (comma-separated, sorted; empty when none are defined) so a generator can omit names an installation does not define. An ordinary manifest never names a machine ([`pin`](#pin-one-machine-for-the-queues-own-tests) is for the queue's own tests).
+Each machine runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A machine that has not finished probing has none. A shard is placed only on a machine that has every name it requires; while no online machine has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit; `queue run` and `queue graph` pass the defined names to `[generators]` in `QUEUE_CAPABILITIES` (comma-separated, sorted; empty when none are defined) so a generator can omit names an installation does not define. An ordinary manifest never names a machine ([`pin`](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap) is for a trial, a diagnosis or a manager's stopgap).
 
-## `pin`: one machine, for the queue's own tests
+## `pin`: one machine, for a trial, a diagnosis or a stopgap
 
-A test of the queue itself (dasteam's own tests: placement, a worker's behaviour) may need its job on one named machine. Only those name a machine; ordinary work never does, as placement is the queue's. The job states it at the top of its manifest, `"pin": "<host>"` with `"pin_reason": "<why>"` (single command, or over a manifest's: `--pin HOST --pin-reason WHY`). Every shard of the job is placed only on that machine: the pin is a machine filter in the same place as `requires` (a machine that is not the pinned one is not eligible), so the pinned machine is chosen even where another would finish sooner, and the shard still meets that machine's own rules (its capabilities, its checkouts).
+A trial (a test of the queue itself: placement, a worker's behaviour), a diagnosis of one machine, or a manager's stopgap may need a job on one named machine. Only those name a machine; a pin is never a way to get a faster machine, as placement is the queue's. The reason says which of the three it is. The job states it at the top of its manifest, `"pin": "<host>"` with `"pin_reason": "<why>"` (single command, or over a manifest's: `--pin HOST --pin-reason WHY`). Every shard of the job is placed only on that machine: the pin is a machine filter in the same place as `requires` (a machine that is not the pinned one is not eligible), so the pinned machine is chosen even where another would finish sooner, and the shard still meets that machine's own rules (its capabilities, its checkouts).
 
 - **The reason is required**: a pin without `pin_reason` (or with an empty one), and a reason without a pin, are refused at submit.
 - **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The coordinator’s config decides this, including for remote submissions. The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
 - **The machine must be the queue's**: a registered worker, online or not (`queue workers`); any other name is refused at submit, naming the machines.
 - **An offline machine makes the job wait**, as a shard whose capabilities no online machine has does (`queue show`: `pinned to m2: it is not online`, glyph `⚙`); when the pinned machine is online but may not run a shard whatever the load, the shard waits with that machine's reason (`pinned to mac2, which may not run it: it lacks torch`).
-- **Recorded on the job**: the manifest keeps `pin` (`{"host", "reason"}`), `queue show` prints `pinned to <host>: <reason>`, and every start event of the job carries `pin`.
+- **Recorded on the job and shown**: the manifest keeps `pin` (`{"host", "reason"}`); `queue show` and `queue list` print `pinned to <host> by <who>: <reason>` under the job, `queue load` one such line per queued or running pinned job, from the dispatcher's last tick (`--json`: `tick.pinned`, `[{job, who, host, reason}]`; a dispatcher that has not ticked since the submit shows the pin one tick late), the dashboard marks the job 📌`<host>` beside its submitter, with the line in its card; every start event of the job carries `pin`.
+- **The team's managers are told**: at submit the queue sends the managers of the job's team one passive mail (kind `queue-pin`, priority fyi: it wakes no one) per job, from `queue.<q>`: who pinned which job to which machine, and why. A job without a team (a submitter in none), or whose team has no manager, sends none, and the submit's note says so.
 
 ## Writes and results back
 
@@ -161,7 +162,7 @@ All in `$DASTEAM_HOME/logs` unless noted:
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
 | `$DASTEAM_HOME/queue-<name>-runs.bin` | Run-data file: per command its 16 newest runs with their series and the runs that overlapped them (`queue run-data show\|rebuild`) |
 
-Each tick also publishes a summary to the store (`last_tick`): per machine the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows).
+Each tick also publishes a summary to the store (`last_tick`): per machine the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows), and the queued and running [pinned](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap) jobs (`pinned`), which `queue load` shows.
 
 ### Logs and out files
 
@@ -227,7 +228,7 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
-| `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-machine-for-the-queues-own-tests) a machine |
+| `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap) a machine |
 | `services` | `[]` | The machine's shared services (names, or `[queues.<q>.services.<name>]` tables), which its worker starts and keeps |
 | `attempt_file_cap_mib`, `attempt_job_cap_mib`, `attempt_keep_days` | 64, 1024, 7 | [Logs and out files](#logs-and-out-files) a worker delivers: per file, per job; how long they are kept after their job ended |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](scheduling.md#archive-transfer) of build outputs between build servers; each server's cache cap |
