@@ -3680,14 +3680,19 @@ function termFileLinks(c) {
 // A Markdown file shows rendered (with a Source view): its links open in the card (Back returns),
 // its images come from the same host (`/raw`), and a line number lands on the block holding it.
 // It shows a file or, as the file explorer, a directory (`kind`); Back walks both.
-const fileView = { open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [], edit: null };
+const FILE_POLL_MS = 2500;
+const fileView = {
+  open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, etag: null,
+  at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false, diskNotice: "",
+};
 const fileHere = () => fileView.kind === "dir" ? { kind: "dir", path: fileView.path } : { kind: "file", path: fileView.path, at: fileView.at, mode: fileView.mode };
 function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, or a fresh start
   if (!fileCanLeave()) return null;
+  filePollStop();
   if (opts.back) fileView.history.pop();
   else if (opts.push && fileView.path) fileView.history.push(fileHere());
   else fileView.history = [];
-  Object.assign(fileView, { card: c, res: null, edit: null });
+  Object.assign(fileView, { card: c, res: null, etag: null, edit: null, diskNotice: "" });
   fileEditControls();
   for (const id of ["filemode", "filefiles"]) document.getElementById(id).hidden = true;
   document.getElementById("fileback").hidden = !fileView.history.length;
@@ -3699,7 +3704,8 @@ function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, 
 function setFileOpen(on) {
   if (!on) {
     if (!fileCanLeave()) return;
-    Object.assign(fileView, { edit: null, res: null, seq: fileView.seq + 1 });
+    filePollStop();
+    Object.assign(fileView, { edit: null, res: null, etag: null, diskNotice: "", seq: fileView.seq + 1 });
     fileEditControls();
     replace("filebody");
   }
@@ -3957,15 +3963,165 @@ function fileResolve(rel) {
 }
 const fileRoute = (c, kind) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
 const fileUrl = (c, kind, params) => fileRoute(c, kind) + "?" + new URLSearchParams(params);
+async function fileFetch(c, path, etag = null) {
+  const headers = { "X-Dasteam-Token": snap.token };
+  if (etag) headers["If-None-Match"] = etag;
+  const r = await fetch(`${fileRoute(c, "file")}?${new URLSearchParams({ path })}`, { headers });
+  const nextEtag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
+  if (r.status === 304) return { notModified: true, etag: nextEtag || etag };
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
+  return { notModified: false, etag: nextEtag, res };
+}
+function fileSameResponse(a, b) {
+  return Boolean(a && b && a.text === b.text && a.size === b.size && Boolean(a.truncated) === Boolean(b.truncated)
+                 && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null));
+}
+function fileShouldPoll() {
+  return Boolean(fileView.open && fileView.kind === "file" && fileView.card && fileView.res
+                 && snap && snap.token && document.visibilityState === "visible");
+}
+function filePollStop() {
+  if (fileView.pollTimer != null) { clearTimeout(fileView.pollTimer); fileView.pollTimer = null; }
+}
+function filePollSchedule() {
+  filePollStop();
+  if (!fileShouldPoll() || fileView.polling || fileView.edit?.busy) return;
+  fileView.pollTimer = setTimeout(() => {
+    fileView.pollTimer = null;
+    return filePollNow();
+  }, FILE_POLL_MS);
+}
+function fileConflictActions(edit) {
+  return [
+    el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(true) }),
+    el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) }),
+  ];
+}
+function fileSetDiskNotice(notice) {
+  const v = fileView;
+  if (v.diskNotice === notice) return;
+  v.diskNotice = notice;
+  if (v.kind !== "file" || !v.res) return;
+  const lines = v.text.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}`
+    + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
+    + (v.at ? ` · line ${v.at}` : "")
+    + (v.diskNotice ? ` · ${v.diskNotice}` : ""));
+}
+async function filePollNow() {
+  const v = fileView;
+  if (v.polling || !fileShouldPoll() || v.edit?.busy) return;
+  const seq = v.seq, card = v.card, path = v.path, edit = v.edit;
+  const etag = edit ? (edit.diskEtag ?? v.etag) : v.etag;
+  v.polling = true;
+  try {
+    const got = await fileFetch(card, path, etag);
+    if (seq !== v.seq || !v.open || v.kind !== "file" || v.edit !== edit || edit?.busy) return;
+    if (got.notModified) {
+      if (edit) {
+        edit.diskEtag = got.etag;
+        if (edit.diskMissing) {
+          edit.diskMissing = false;
+          if (edit.conflict) fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(edit));
+          else { edit.status.replaceChildren(); edit.status.hidden = true; }
+          fileEditControls();
+        }
+      } else {
+        v.etag = got.etag;
+        fileSetDiskNotice("");
+      }
+      return;
+    }
+    const res = got.res;
+    if (edit) {
+      edit.diskEtag = got.etag;
+      const wasMissing = edit.diskMissing;
+      edit.diskMissing = false;
+      if (fileSameResponse(v.res, res)) {
+        // Disk matches the editor's base version again (e.g. reverted): clear any disk-changed notice.
+        edit.diskRes = null;
+        if (edit.conflict || wasMissing || !edit.status.hidden) {
+          edit.conflict = false;
+          edit.status.replaceChildren();
+          edit.status.hidden = true;
+          fileEditControls();
+        }
+        return;
+      }
+      if (!fileChanged() && !edit.conflict && res.version && !res.truncated) {
+        // Untouched edit mode: update editor and base version cleanly, keeping scroll and focus.
+        const scrollTop = edit.editor.scrollTop;
+        edit.editor.value = res.text;
+        edit.original = edit.editor.value;
+        edit.crlf = res.text.includes("\r\n") && !/[\r\n]/.test(res.text.replaceAll("\r\n", ""));
+        edit.diskRes = null;
+        Object.assign(v, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
+        if (wasMissing) { edit.status.replaceChildren(); edit.status.hidden = true; }
+        edit.editor.scrollTop = scrollTop;
+        fileEditControls();
+        return;
+      }
+      // Unsaved edits (or file became read-only/conflicted): never overwrite the editor; show changed-on-disk.
+      edit.diskRes = res;
+      const wasConflict = edit.conflict;
+      edit.conflict = true;
+      if (!wasConflict || wasMissing || edit.status.hidden) {
+        fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(edit));
+      }
+      fileEditControls();
+      return;
+    }
+    // View mode (rendered or source).
+    if (fileSameResponse(v.res, res)) {
+      v.etag = got.etag;
+      fileSetDiskNotice("");
+      return;
+    }
+    Object.assign(v, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
+    await renderFile(null, { keepScroll: true });
+  } catch (e) {
+    if (seq !== v.seq || !v.open || v.kind !== "file" || v.edit !== edit || edit?.busy) return;
+    if (e && (e.status === 404 || e.status === 400)) {
+      if (edit) {
+        edit.diskMissing = true;
+        const msg = e.status === 404
+          ? (fileChanged() ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
+          : String(e.message || e);
+        const actions = fileChanged()
+          ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) })]
+          : [];
+        fileEditStatus(edit, msg, actions);
+        fileEditControls();
+      } else {
+        fileSetDiskNotice(e.status === 404 ? "removed on disk" : "unavailable on disk");
+      }
+    }
+  } finally {
+    v.polling = false;
+    filePollSchedule();
+  }
+}
+function fileVisibilityChanged() {
+  if (document.visibilityState === "visible") {
+    if (fileShouldPoll() && !fileView.polling && !fileView.edit?.busy) filePollNow();
+  } else {
+    filePollStop();
+  }
+}
 async function openFile(c, path, at, opts = {}) {
   const seq = fileGo(c, opts);
   if (seq === null) return;
   setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
   try {
-    const res = await termGet(fileRoute(c, "file"), { path });
+    const got = await fileFetch(c, path);
     if (seq !== fileView.seq) return;
-    Object.assign(fileView, { kind: "file", path: res.path, text: res.text, res, at, mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
+    const res = got.res;
+    Object.assign(fileView, { kind: "file", path: res.path, text: res.text, res, etag: got.etag, diskNotice: "", at,
+                              mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
     await renderFile(opts.anchor);
+    if (seq === fileView.seq) filePollSchedule();
   } catch (e) {
     if (seq !== fileView.seq) return;
     setText("fileinfo", "");
@@ -4019,15 +4175,15 @@ function renderDir() {
   })));
   document.getElementById("filebody").scrollTop = 0;
 }
-async function renderFile(anchor) {
-  const v = fileView, seq = v.seq, md = isMarkdown(v.path);
+async function renderFile(anchor, opts = {}) {
+  const v = fileView, seq = v.seq, md = isMarkdown(v.path), keepScroll = Boolean(opts && opts.keepScroll);
   fileEditControls();
   document.getElementById("filefiles").hidden = false;
   const lines = v.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   setText("filepath", v.path);
   setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
-                      + (v.at ? ` · line ${v.at}` : ""));
+                      + (v.at ? ` · line ${v.at}` : "") + (v.diskNotice ? ` · ${v.diskNotice}` : ""));
   document.getElementById("fileback").hidden = !v.history.length;
   const modeBtn = document.getElementById("filemode");
   modeBtn.hidden = !md; modeBtn.textContent = v.mode === "rendered" ? "Source" : "Rendered";
@@ -4039,9 +4195,11 @@ async function renderFile(anchor) {
       return;
     }
     if (seq !== v.seq) return;
+    const keepTop = body.scrollTop, keepLeft = body.scrollLeft;
     const view = mdRender(lib, v.text);
     replace("filebody", view);
-    if (anchor) mdAnchor(anchor); else if (v.at) mdJump(view, v.at); else body.scrollTop = 0;
+    if (keepScroll) { body.scrollTop = keepTop; body.scrollLeft = keepLeft; }
+    else if (anchor) mdAnchor(anchor); else if (v.at) mdJump(view, v.at); else body.scrollTop = 0;
     return;
   }
   // The line view is highlighted by the file's language (its extension or name), up to HL_MAX.
@@ -4055,12 +4213,14 @@ async function renderFile(anchor) {
     } catch (e) { html = null; }  // shown plain
   }
   if (seq !== v.seq) return;
+  const keepTop = body.scrollTop, keepLeft = body.scrollLeft;
   const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => {
     const line = el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1 });
     if (html) line.innerHTML = html[i] + "\n"; else line.textContent = t + "\n";  // highlight.js escapes the text
     return line;
   }));
   replace("filebody", pre);
+  if (keepScroll) { body.scrollTop = keepTop; body.scrollLeft = keepLeft; return; }
   const hit = v.at && pre.children[Math.min(v.at, lines.length) - 1];
   if (hit) hit.scrollIntoView({ block: "center" }); else body.scrollTop = 0;
 }
@@ -4093,7 +4253,7 @@ function fileEditControls() {
   reasonEl.hidden = !reason;
   document.getElementById("fileactions").hidden = !edit;
   document.getElementById("filedirty").hidden = !changed;
-  document.getElementById("filesave").disabled = !changed || Boolean(edit?.busy || edit?.conflict);
+  document.getElementById("filesave").disabled = !changed || Boolean(edit?.busy || edit?.conflict || edit?.diskMissing);
   document.getElementById("filediscard").disabled = Boolean(edit?.busy);
 }
 function fileStartEdit() {
@@ -4102,23 +4262,25 @@ function fileStartEdit() {
                                   spellcheck: "false", autocapitalize: "off", oninput: () => {
     const edit = v.edit;
     // A copy notice (including a pending clipboard operation) describes an older draft.
-    if (edit.conflict) edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
+    if (edit.conflict && !edit.diskMissing) edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
     fileEditControls();
   } });
   editor.value = v.text;
   const status = el("div", { class: "feditstatus", hidden: true });
   // A textarea exposes LF. Keep CRLF on save when the original uses it throughout.
   const crlf = v.text.includes("\r\n") && !/[\r\n]/.test(v.text.replaceAll("\r\n", ""));
-  v.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false };
-  ++v.seq;  // A completed highlight request must not replace the editor.
+  v.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false, diskMissing: false, diskRes: null, diskEtag: v.etag };
+  ++v.seq;  // A completed highlight or poll request must not replace the editor.
   replace("filebody", status, editor);
   fileEditControls();
   editor.focus();
+  filePollSchedule();
 }
-function fileEndEdit(res = fileView.res) {
-  Object.assign(fileView, { edit: null, res, path: res.path, text: res.text });
+function fileEndEdit(res = fileView.res, etag = fileView.etag) {
+  Object.assign(fileView, { edit: null, res, etag, path: res.path, text: res.text, diskNotice: "" });
   ++fileView.seq;
   renderFile();
+  filePollSchedule();
   (document.getElementById("fileedit").hidden ? document.getElementById("sec-file")
                                            : document.getElementById("fileedit")).focus();
 }
@@ -4140,33 +4302,48 @@ async function fileCopyEdit(edit) {
 }
 async function fileSave(reload = false) {
   const v = fileView, edit = v.edit;
-  if (!edit || edit.busy || (reload ? !fileCanLeave() : !fileChanged() || edit.conflict)) return;
+  if (!edit || edit.busy || (reload ? !fileCanLeave() : !fileChanged() || edit.conflict || edit.diskMissing)) return;
   const route = fileRoute(v.card, "file"), path = v.path;
   let text = edit.editor.value;
   if (edit.crlf) text = text.replaceAll("\n", "\r\n");
+  filePollStop();
   edit.busy = true;
   edit.editor.readOnly = true;
   fileEditStatus(edit, reload ? "Reloading…" : "Saving…");
   fileEditControls();
   try {
-    const res = reload ? await termGet(route, { path }) : await termPost(route, { path, text, version: v.res.version });
-    fileEndEdit(res);
+    let res, etag = null;
+    if (reload) {
+      const got = await fileFetch(v.card, path);
+      res = got.res; etag = got.etag;
+    } else {
+      const r = await fetch(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+        body: JSON.stringify({ path, text, version: v.res.version }),
+      });
+      res = await r.json().catch(() => ({}));
+      if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
+      etag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
+    }
+    fileEndEdit(res, etag);
   } catch (e) {
-    if (e.status === 409) edit.conflict = true;
-    const actions = edit.conflict ? [
-      el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(true) }),
-      el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) })
-    ] : [];
+    if (e.status === 409) { edit.conflict = true; edit.diskEtag = null; }
+    const actions = edit.conflict ? fileConflictActions(edit) : [];
     const message = e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e);
     fileEditStatus(edit, message, actions);
     edit.busy = false;
     edit.editor.readOnly = false;
     fileEditControls();
+    filePollSchedule();
   }
 }
 document.getElementById("fileedit").addEventListener("click", fileStartEdit);
 document.getElementById("filesave").addEventListener("click", () => fileSave());
-document.getElementById("filediscard").addEventListener("click", () => fileEndEdit());
+document.getElementById("filediscard").addEventListener("click", () => {
+  const edit = fileView.edit;
+  fileEndEdit(edit?.diskRes || fileView.res, edit?.diskRes ? edit.diskEtag : fileView.etag);
+});
 document.getElementById("sec-file").addEventListener("keydown", e => {
   if (!fileView.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
   e.preventDefault();
@@ -4174,10 +4351,17 @@ document.getElementById("sec-file").addEventListener("keydown", e => {
 });
 document.getElementById("filemode").addEventListener("click", () => {
   if (!fileCanLeave()) return;
-  if (fileView.edit) replace("filebody");
+  const edit = fileView.edit;
+  if (edit) {
+    replace("filebody");
+    if (edit.diskRes) Object.assign(fileView, { res: edit.diskRes, etag: edit.diskEtag, path: edit.diskRes.path, text: edit.diskRes.text });
+  }
   fileView.edit = null;
+  fileView.diskNotice = "";
   ++fileView.seq;
-  fileView.mode = fileView.mode === "rendered" ? "source" : "rendered"; renderFile();
+  fileView.mode = fileView.mode === "rendered" ? "source" : "rendered";
+  renderFile();
+  filePollSchedule();
 });
 document.getElementById("fileback").addEventListener("click", () => {
   const prev = fileView.history.at(-1);
@@ -5001,6 +5185,7 @@ const termActivityChanged = () => {
 };
 document.addEventListener("visibilitychange", () => {
   termActivityChanged();
+  fileVisibilityChanged();
   if (document.visibilityState === 'visible') connect();  // the iOS resume: unchanged reconnect behavior
 });
 window.addEventListener("focus", termActivityChanged);

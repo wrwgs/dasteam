@@ -176,6 +176,29 @@ def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _file_etag(path: Path, size: int, truncated: bool, digest: str, edit_error: str | None) -> str:
+    """Strong ETag covering path, total size, truncation, preview digest, and editability."""
+    raw = f"{path}\0{size}\0{int(truncated)}\0{digest}\0{edit_error or ''}".encode()
+    return f'"{hashlib.sha256(raw).hexdigest()}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Whether an `If-None-Match` header matches entity tag `etag` (RFC 9110 §13.1.2)."""
+    if not if_none_match:
+        return False
+    for raw in if_none_match.split(","):
+        tag = raw.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
 def check_file_text(path: Path, data: bytes) -> None:
     if len(data) > FILE_MAX:
         raise UsageError(f"{path} is larger than {FILE_MAX >> 20} MiB")
@@ -405,8 +428,8 @@ class Bridge:
         except OSError as e:
             raise NotFound(f"{path}: {e.strerror}") from e
 
-    def file(self, name: str, path: str) -> dict[str, Any]:
-        """A text preview, with a version when the whole file is eligible for editing."""
+    def file_response(self, name: str, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """A text preview and its ETag; payload is None when `if_none_match` matches."""
         if not path:
             raise UsageError("a file path is required")
         cwd = Path(self._local_member(name)["cwd"])
@@ -414,16 +437,35 @@ class Bridge:
         size, data = self._read_preview(p, FILE_MAX)
         if b"\0" in data[:8192]:
             raise UsageError(f"{p} is not a text file")
-        result = {"path": str(p), "size": size, "truncated": len(data) > FILE_MAX,
-                  "text": data[:FILE_MAX].decode("utf-8", "replace")}
+        truncated = len(data) > FILE_MAX
+        preview = data[:FILE_MAX]
+        digest = hashlib.sha256(preview).hexdigest()
+        edit_error: str | None = None
         try:
             check_file_text(p, data)
             self._editable_path(p, cwd)
         except UsageError as e:
-            return {**result, "edit_error": str(e)}
+            edit_error = str(e)
         except OSError as e:
-            return {**result, "edit_error": f"cannot resolve {p}: {e.strerror}"}
-        return {**result, "version": hashlib.sha256(data).hexdigest()}
+            edit_error = f"cannot resolve {p}: {e.strerror}"
+        etag = _file_etag(p, size, truncated, digest, edit_error)
+        if _etag_matches(if_none_match, etag):
+            return etag, None
+        result: dict[str, Any] = {
+            "path": str(p), "size": size, "truncated": truncated,
+            "text": preview.decode("utf-8", "replace"),
+        }
+        if edit_error is not None:
+            result["edit_error"] = edit_error
+        else:
+            result["version"] = digest
+        return etag, result
+
+    def file(self, name: str, path: str) -> dict[str, Any]:
+        """A text preview, with a version when the whole file is eligible for editing."""
+        _etag, result = self.file_response(name, path)
+        assert result is not None
+        return result
 
     def _editable_roots(self, cwd: Path) -> tuple[list[Path], bool]:
         """Resolved roots whose files may be edited: the member's working directory and, when
@@ -627,14 +669,23 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _json(self, obj: Any, code: int = 200) -> None:
+        def _json(self, obj: Any, code: int = 200, *, etag: str | None = None) -> None:
             body = json.dumps(obj, default=str).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if etag:
+                self.send_header("ETag", etag)
             self.end_headers()
             self.wfile.write(body)
+
+        def _not_modified(self, etag: str | None = None) -> None:
+            self.send_response(304)
+            self.send_header("Cache-Control", "no-store")
+            if etag:
+                self.send_header("ETag", etag)
+            self.end_headers()
 
         def _authorized(self) -> bool:
             if bridge.team is None:
@@ -668,7 +719,13 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
                 try:
                     if m.group(1) == "file":
-                        self._json(bridge.file(m.group(2), want))
+                        etag, payload = bridge.file_response(
+                            m.group(2), want, if_none_match=self.headers.get("If-None-Match"),
+                        )
+                        if payload is None:
+                            self._not_modified(etag)
+                        else:
+                            self._json(payload, etag=etag)
                     elif m.group(1) == "list":
                         self._json(bridge.listing(m.group(2), want))
                     else:
@@ -728,7 +785,9 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 if m := re.fullmatch(r"/control/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
                     self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
                 elif save:
-                    self._json(bridge.save_file(save.group(1), req))
+                    saved = bridge.save_file(save.group(1), req)
+                    etag = _file_etag(Path(saved["path"]), saved["size"], False, saved["version"], None)
+                    self._json(saved, etag=etag)
                 elif path == "/add":
                     self._json(bridge.add(req))
                 elif path == "/shells":

@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.parse
 import zlib
+from collections.abc import Mapping
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -492,20 +493,36 @@ class Dashboard:
         except ValueError:
             return 502, {"error": f"bridge answered {status}"}
 
-    def bridge_request(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, str, bytes]:
-        """One request to the team's bridge: its status, content type and body."""
+    def bridge_http(
+        self,
+        topic: str,
+        path: str,
+        body: dict[str, Any] | None,
+        timeout: float,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        """One request to the team's bridge: its status, headers and body."""
         url, token = self.bridge(topic)
         host, _, port = url.removeprefix("http://").rpartition(":")
         conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
+        req_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        if headers:
+            req_headers.update(headers)
         try:
             conn.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body).encode(),
-                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                         headers=req_headers)
             resp = conn.getresponse()
-            return resp.status, resp.getheader("Content-Type") or "", resp.read()
+            return resp.status, resp.headers, resp.read()
         except OSError as e:
             raise Conflict(f"the bridge of {topic} does not answer: {e}") from e
         finally:
             conn.close()
+
+    def bridge_request(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, str, bytes]:
+        """One request to the team's bridge: its status, content type and body."""
+        status, resp_headers, raw = self.bridge_http(topic, path, body, timeout)
+        return status, resp_headers.get("Content-Type") or "", raw
 
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
@@ -606,6 +623,49 @@ def _host_matches(name: str, allowed: frozenset[str], patterns: list[str]) -> bo
     return False
 
 
+def _proxy_etag(etag: str | None, *, as_set: bool) -> str | None:
+    """Tag a bridge file ETag with `-ro` when `[web] as` is unset so toggling `[web] as`
+    invalidates conditional GETs without waiting for a disk edit."""
+    if not etag:
+        return None
+    if as_set:
+        return etag
+    if etag.startswith('"') and etag.endswith('"') and len(etag) >= 2:
+        return f'"{etag[1:-1]}-ro"'
+    return f"{etag}-ro"
+
+
+def _proxy_if_none_match(if_none_match: str | None, *, as_set: bool) -> str | None:
+    """Translate the browser's `If-None-Match` for the bridge, dropping tags from the other
+    `[web] as` editability state so the bridge answers with a fresh `200` when `[web] as` changes."""
+    if not if_none_match:
+        return None
+    forwarded: list[str] = []
+    for raw in if_none_match.split(","):
+        tag = raw.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            forwarded.append("*")
+            continue
+        weak = ""
+        if tag.startswith("W/"):
+            weak = "W/"
+            tag = tag[2:].strip()
+        if not (tag.startswith('"') and tag.endswith('"') and len(tag) >= 2):
+            continue
+        inner = tag[1:-1]
+        if as_set:
+            if inner.endswith("-ro"):
+                continue
+            forwarded.append(f'{weak}"{inner}"')
+        else:
+            if not inner.endswith("-ro"):
+                continue
+            forwarded.append(f'{weak}"{inner[:-3]}"')
+    return ", ".join(forwarded) if forwarded else None
+
+
 def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "dasteam-top"
@@ -623,19 +683,31 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             name = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0] if ":" in host else host
             return _host_matches(name, allowed_hosts, list(dash.ui.get("allowed_hosts") or ()))
 
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        def _send(self, code: int, body: bytes, ctype: str, *, etag: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if etag:
+                self.send_header("ETag", etag)
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, obj: Any, code: int = 200) -> None:
-            self._send(code, json.dumps(obj, default=str).encode(), "application/json")
+        def _not_modified(self, etag: str | None = None) -> None:
+            self.send_response(304)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if etag:
+                self.send_header("ETag", etag)
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _json(self, obj: Any, code: int = 200, *, etag: str | None = None) -> None:
+            self._send(code, json.dumps(obj, default=str).encode(), "application/json", etag=etag)
 
         def _origin_ok(self, *, required: bool) -> bool:
             """The page sends its own Origin; a request from another site carries that site's.
@@ -701,11 +773,29 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
                     where = f"/{m.group(3)}/{m.group(2)}?{q}"
                     try:
-                        if m.group(3) in ("file", "list"):
-                            code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
-                            if m.group(3) == "file" and code == 200 and not dash.ui["as"] and "version" in res:
+                        if m.group(3) == "file":
+                            as_set = bool(dash.ui["as"])
+                            fwd_inm = _proxy_if_none_match(self.headers.get("If-None-Match"), as_set=as_set)
+                            hdrs = {"If-None-Match": fwd_inm} if fwd_inm else None
+                            code, resp_hdrs, raw = dash.bridge_http(
+                                m.group(1).lower(), where, None, timeout=30.0, headers=hdrs,
+                            )
+                            etag = _proxy_etag(resp_hdrs.get("ETag"), as_set=as_set)
+                            if code == 304:
+                                self._not_modified(etag)
+                                return
+                            try:
+                                res = json.loads(raw or b"null")
+                            except ValueError:
+                                self._json({"error": f"bridge answered {code}"}, 502)
+                                return
+                            if code == 200 and not as_set and isinstance(res, dict) and "version" in res:
                                 del res["version"]
                                 res["edit_error"] = "Set [web] as to edit files"
+                            self._json(res, code, etag=etag)
+                            return
+                        if m.group(3) == "list":
+                            code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
                             self._json(res, code)
                             return
                         code, ctype, body = dash.bridge_request(m.group(1).lower(), where, None, timeout=30.0)
@@ -815,13 +905,20 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     fields = {k: req.get(k) for k in ("path", "text", "version")}
                     fields["as"] = dash._acting_owner("saving a file")
                     try:
-                        code, res = dash.bridge_call(save.group(1).lower(), f"/file/{save.group(2)}",
-                                                     fields, timeout=30.0)
+                        code, resp_hdrs, raw = dash.bridge_http(
+                            save.group(1).lower(), f"/file/{save.group(2)}", fields, timeout=30.0,
+                        )
                     except Conflict as e:
                         # A file version conflict arrives as a 409 response from the bridge itself.
                         self._json({"error": str(e)}, 502)
                         return
-                    self._json(res, code)
+                    dash.wake.set()
+                    try:
+                        res = json.loads(raw or b"null")
+                    except ValueError:
+                        self._json({"error": f"bridge answered {code}"}, 502)
+                        return
+                    self._json(res, code, etag=_proxy_etag(resp_hdrs.get("ETag"), as_set=True))
                     return
                 if control:
                     action, fresh = req.get("action"), req.get("fresh", False)

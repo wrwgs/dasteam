@@ -987,6 +987,310 @@ eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m)
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
+    def test_file_viewer_auto_refreshes_while_visible_preserving_scroll_and_edits(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+
+// Minimal DOM supporting scrollTop/scrollLeft, textarea value, status banner, buttons, and visibilityState.
+class Node {
+  constructor(tag, id = "") {
+    this.tag = tag; this.id = id; this.hidden = false; this.disabled = false; this.readOnly = false;
+    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = "";
+    this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.on = {}; this.focused = 0;
+    this.classes = new Set();
+    const classes = this.classes;
+    this.classList = {
+      toggle(k, on) { on ? classes.add(k) : classes.delete(k); },
+      contains(k) { return classes.has(k); },
+      add(k) { classes.add(k); },
+      remove(k) { classes.delete(k); },
+    };
+  }
+  get firstChild() { return this.children[0] || null; }
+  replaceChildren(...kids) {
+    this.children = kids.flat().filter(x => x != null);
+    for (const k of this.children) k.parentNode = this;
+  }
+  replaceWith(next) {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) { this.parentNode.children[i] = next; next.parentNode = this.parentNode; }
+  }
+  addEventListener(k, f) { this.on[k] = f; }
+  focus() { this.focused++; }
+  select() {}
+  scrollIntoView() { this.scrolledIntoView = true; }
+  all() { return [this, ...this.children.flatMap(c => (typeof c === "object" && c.all ? c.all() : []))]; }
+}
+const nodes = {};
+const getNode = id => nodes[id] || (nodes[id] = new Node("div", id));
+const document = { getElementById: getNode, visibilityState: "visible" };
+const window = { confirm: () => true, addEventListener: () => {} };
+const navigator = { clipboard: { writeText: async () => {} } };
+const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
+let bodyReplaces = 0;
+const replace = (id, ...kids) => {
+  if (id === "filebody") bodyReplaces++;
+  getNode(id).replaceChildren(...kids);
+};
+const el = (tag, attrs, ...kids) => {
+  const n = new Node(tag); attrs = attrs || {};
+  n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
+  if (attrs.hidden) n.hidden = true;
+  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
+  n.replaceChildren(...kids.flat().filter(k => k != null && typeof k === "object"));
+  return n;
+};
+const snap = { token: "tok" };
+const HL_MAX = 0, fileLangHint = () => null, loadHighlight = async () => ({});
+const loadMarkdown = async () => ({ render: t => t });
+const mdRender = (_lib, text) => el("div", { class: "mdview", text: "MD:" + text });
+const mdAnchor = () => {}, mdJump = () => {};
+const layoutApply = () => {}, layoutLeave = r => r, layoutUpdate = () => {};
+
+// Controlled timers.
+let nextTimer = 0;
+const timers = new Map();
+const setTimeout = (f, ms) => { const id = ++nextTimer; timers.set(id, { f, ms }); return id; };
+const clearTimeout = id => { timers.delete(id); };
+const fireTimer = async () => {
+  assert.equal(timers.size, 1, "expected exactly one scheduled poll timer");
+  const [[id, t]] = [...timers.entries()];
+  timers.delete(id);
+  await t.f();
+};
+
+// Controlled fake bridge/dashboard responses per path.
+const disk = new Map();
+const fetchLog = [];
+let nextError = null;
+let holdFetch = null;
+const fetch = async (url, init = {}) => {
+  const headers = init.headers || {};
+  const u = new URL("http://localhost/" + url);
+  const path = u.searchParams.get("path");
+  const inm = headers["If-None-Match"] || null;
+  fetchLog.push({ method: init.method || "GET", path, inm, token: headers["X-Dasteam-Token"] });
+  if (holdFetch) {
+    const p = holdFetch;
+    holdFetch = null;
+    await p;
+  }
+  if (nextError) {
+    const err = nextError;
+    nextError = null;
+    return { ok: false, status: err.status, statusText: err.message, headers: { get: () => null }, json: async () => ({ error: err.message }) };
+  }
+  const entry = disk.get(path);
+  if (!entry) {
+    return { ok: false, status: 404, statusText: "Not Found", headers: { get: () => null }, json: async () => ({ error: "no such file" }) };
+  }
+  if (inm && entry.etag && inm === entry.etag) {
+    return { ok: false, status: 304, statusText: "Not Modified", headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+             json: async () => { throw new Error("304 has no body"); } };
+  }
+  const payload = { path, size: entry.text.length, truncated: false, text: entry.text };
+  if (entry.version) payload.version = entry.version;
+  if (entry.edit_error) payload.edit_error = entry.edit_error;
+  return { ok: true, status: 200, statusText: "OK", headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+           json: async () => payload };
+};
+
+// Verify visibilitychange wires fileVisibilityChanged in the page.
+assert.match(page, /document\.addEventListener\("visibilitychange",\s*\(\)\s*=>\s*\{[^}]*fileVisibilityChanged\(\)/ms,
+             "visibilitychange listener must call fileVisibilityChanged()");
+
+eval(
+  pick(/^const FILE_POLL_MS = .*$/m) + "\n"
+  + pick(/^const fileView = \{.*?^\};/ms) + "\n"
+  + pick(/^const fileHere = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const fileDir = .*$/m) + "\n"
+  + pick(/^const fileRoute = .*$/m) + "\n"
+  + pick(/^const fileChanged = .*$/m) + "\n"
+  + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
+  + ["fileGo", "setFileOpen", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "filePollSchedule", "fileConflictActions", "fileSetDiskNotice", "filePollNow", "fileVisibilityChanged",
+     "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls", "fileStartEdit",
+     "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave"].map(fn).join("\n")
+  + "\nglobalThis.V = { FILE_POLL_MS, fileView, openFile, setFileOpen, filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileSave, fileEditControls, fileChanged };"
+);
+
+const card = { topic: "demo", name: "Ada", xt: { focus() {} } };
+
+(async () => {
+  // 1. Rendered Markdown: unchanged poll sends If-None-Match -> 304 (no DOM replace); disk change updates in place & keeps scroll.
+  disk.set("/w/doc.md", { text: "# One\n\nline 2\n", version: "v1", etag: '"e1"' });
+  await V.openFile(card, "/w/doc.md", null);
+  assert.equal(V.fileView.mode, "rendered");
+  assert.equal(getNode("filebody").children[0].textContent, "MD:# One\n\nline 2\n");
+  assert.equal(timers.size, 1);
+  assert.ok(V.FILE_POLL_MS >= 1000 && V.FILE_POLL_MS <= 5000, "poll interval should be a few seconds");
+
+  getNode("filebody").scrollTop = 320;
+  getNode("filebody").scrollLeft = 12;
+  const replacesBefore304 = bodyReplaces;
+  await fireTimer();
+  assert.equal(fetchLog.at(-1).inm, '"e1"', "poll must send If-None-Match");
+  assert.equal(bodyReplaces, replacesBefore304, "304 unchanged must not re-render DOM");
+  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [320, 12]);
+
+  disk.set("/w/doc.md", { text: "# Two\n\nupdated\nmore\n", version: "v2", etag: '"e2"' });
+  await fireTimer();
+  assert.equal(getNode("filebody").children[0].textContent, "MD:# Two\n\nupdated\nmore\n");
+  assert.equal(V.fileView.res.version, "v2");
+  assert.equal(texts.fileinfo, "4 lines");
+  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [320, 12],
+                   "rendered refresh must preserve scrollTop and scrollLeft");
+
+  // 2. Source mode on a read-only plain text file (no `version`): auto-refreshes and preserves scroll.
+  disk.set("/outside/log.txt", { text: "a\nb\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro1"' });
+  await V.openFile(card, "/outside/log.txt", null);
+  assert.equal(V.fileView.mode, "source");
+  getNode("filebody").scrollTop = 210;
+  getNode("filebody").scrollLeft = 45;
+  const roReplaces = bodyReplaces;
+  await fireTimer();
+  assert.equal(bodyReplaces, roReplaces, "read-only unchanged 304 must not re-render");
+  disk.set("/outside/log.txt", { text: "a\nb\nc\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro2"' });
+  await fireTimer();
+  assert.equal(texts.fileinfo, "3 lines");
+  assert.equal(getNode("filebody").children[0].children.map(n => n.textContent).join(""), "a\nb\nc\n");
+  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [210, 45],
+                   "source refresh must preserve scrollTop and scrollLeft");
+
+  // 3. Hidden page pauses polling immediately; becoming visible triggers an immediate check.
+  assert.equal(timers.size, 1);
+  document.visibilityState = "hidden";
+  V.fileVisibilityChanged();
+  assert.equal(timers.size, 0, "hidden page must stop polling timer");
+  const fetchesWhileHidden = fetchLog.length;
+  await V.filePollNow();
+  assert.equal(fetchLog.length, fetchesWhileHidden, "hidden page must not poll");
+
+  disk.set("/outside/log.txt", { text: "a\nb\nc\nd\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro3"' });
+  document.visibilityState = "visible";
+  V.fileVisibilityChanged();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(fetchLog.length, fetchesWhileHidden + 1, "becoming visible must check immediately");
+  assert.equal(texts.fileinfo, "4 lines");
+  assert.equal(timers.size, 1, "chained timer must resume when visible");
+
+  // 4. Stale in-flight poll ignored when user switches files; no overlapping polls.
+  let release;
+  holdFetch = new Promise(r => { release = r; });
+  const slowPoll = fireTimer();
+  assert.equal(V.fileView.polling, true);
+  const countDuringPoll = fetchLog.length;
+  await V.filePollNow();  // must not overlap
+  assert.equal(fetchLog.length, countDuringPoll, "concurrent poll must not overlap");
+  disk.set("/w/other.txt", { text: "other\n", version: "o1", etag: '"oe1"' });
+  await V.openFile(card, "/w/other.txt", null);
+  disk.set("/outside/log.txt", { text: "stale-overwrite\n", etag: '"ro4"' });
+  release();
+  await slowPoll;
+  assert.equal(V.fileView.path, "/w/other.txt", "stale poll must not overwrite switched file");
+  assert.equal(V.fileView.text, "other\n");
+
+  // 5. Clean edit mode (untouched): refreshes editor & version cleanly, preserves scroll, stays not-dirty.
+  V.fileStartEdit();
+  const edit = V.fileView.edit;
+  edit.editor.scrollTop = 77;
+  disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
+  await fireTimer();
+  assert.equal(edit.editor.value, "other-v2\n");
+  assert.equal(V.fileView.res.version, "o2");
+  assert.equal(V.fileChanged(), false);
+  assert.equal(edit.editor.scrollTop, 77);
+  assert.equal(edit.status.hidden, true);
+
+  // 6. Unsaved edits: NEVER overwrite; show disk-changed notice + actions; revert clears; Discard loads latest disk copy.
+  edit.editor.value = "my unsaved draft\n";
+  V.fileEditControls();
+  assert.equal(V.fileChanged(), true);
+  assert.equal(getNode("filesave").disabled, false);
+
+  disk.set("/w/other.txt", { text: "disk-v3\n", version: "o3", etag: '"oe3"' });
+  await fireTimer();
+  assert.equal(edit.editor.value, "my unsaved draft\n", "unsaved edits must NEVER be overwritten");
+  assert.equal(edit.conflict, true);
+  assert.equal(edit.status.hidden, false);
+  assert.match(edit.status.firstChild.textContent, /changed on disk/i);
+  assert.deepEqual(edit.status.children.slice(1).map(b => b.textContent), ["Reload file", "Copy changes"]);
+  assert.equal(getNode("filesave").disabled, true);
+  assert.equal(getNode("filedirty").hidden, false);
+
+  // Unchanged poll while conflicted sends the latest disk ETag (304) and does not churn status.
+  await fireTimer();
+  assert.equal(fetchLog.at(-1).inm, '"oe3"');
+  assert.equal(edit.editor.value, "my unsaved draft\n");
+
+  // Disk reverts back to the user's base version (o2): notice clears and Save re-enables, draft intact.
+  disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
+  await fireTimer();
+  assert.equal(edit.editor.value, "my unsaved draft\n");
+  assert.equal(edit.conflict, false);
+  assert.equal(edit.status.hidden, true);
+  assert.equal(getNode("filesave").disabled, false);
+
+  // Disk changes again to v4; Discard loads fresh v4 instead of stale v2.
+  disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
+  await fireTimer();
+  assert.equal(edit.conflict, true);
+  assert.equal(edit.editor.value, "my unsaved draft\n");
+  V.fileEndEdit(edit.diskRes || V.fileView.res, edit.diskRes ? edit.diskEtag : V.fileView.etag);
+  assert.equal(V.fileView.text, "disk-v4\n");
+  assert.equal(V.fileView.res.version, "o4");
+  assert.equal(V.fileView.etag, '"oe4"');
+
+  // 7. Error & deletion resilience: transient 503 keeps content; 404 keeps content with subtle notice and clears on return.
+  nextError = { status: 503, message: "store busy" };
+  await fireTimer();
+  assert.equal(V.fileView.text, "disk-v4\n");
+  assert.equal(texts.fileinfo, "1 line");
+  assert.equal(timers.size, 1);
+
+  disk.delete("/w/other.txt");
+  await fireTimer();
+  assert.equal(V.fileView.text, "disk-v4\n", "404 must not wipe displayed file");
+  assert.match(texts.fileinfo, /removed on disk/);
+
+  disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
+  await fireTimer();
+  assert.equal(texts.fileinfo, "1 line", "notice clears when file returns");
+
+  // 8. 404 while editing with unsaved edits keeps draft, shows removed notice + Copy changes, and clears if file returns.
+  V.fileStartEdit();
+  const edit2 = V.fileView.edit;
+  edit2.editor.value = "draft while deleted\n";
+  V.fileEditControls();
+  disk.delete("/w/other.txt");
+  await fireTimer();
+  assert.equal(edit2.editor.value, "draft while deleted\n", "404 during edit must never lose draft");
+  assert.equal(edit2.status.hidden, false);
+  assert.match(edit2.status.firstChild.textContent, /removed on disk/i);
+  assert.deepEqual(edit2.status.children.slice(1).map(b => b.textContent), ["Copy changes"]);
+  assert.equal(getNode("filesave").disabled, true);
+  disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
+  await fireTimer();
+  assert.equal(edit2.status.hidden, true);
+  assert.equal(getNode("filesave").disabled, false);
+  V.fileEndEdit();
+
+  // Closing the file card stops polling completely.
+  V.setFileOpen(false);
+  assert.equal(timers.size, 0, "closing file card must stop polling");
+})().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
