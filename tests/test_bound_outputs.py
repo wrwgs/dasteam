@@ -70,8 +70,17 @@ class TestKey(unittest.TestCase):
         portable, bound = archive_key(specs, "b", roots, "tree"), archive_key(specs, "c", roots, "tree")
         self.assertNotEqual(portable, bound)
         self.assertEqual(portable, archive.build_key("tree", BUILD["cmd"], "/w", ["/w/target"], {}, roots))
-        self.assertTrue(outputs_travel(specs["b"]))
-        self.assertFalse(outputs_travel(specs["c"]))
+        self.assertTrue(outputs_travel(specs["b"], roots))
+        self.assertFalse(outputs_travel(specs["c"], roots))
+
+    def test_a_whole_repository_does_not_travel_and_keeps_its_key(self) -> None:
+        roots = {"self": "/w", "repos/lib": "/libs/lib"}
+        for writes, travels in ((["/w"], False), (["/w/target", "/libs/lib"], False), (["/libs"], False),
+                                (["/w/target", "/libs/lib/target"], True)):
+            spec = {**BUILD, "cwd": "/w", "writes": writes, "env": {}}
+            self.assertIs(outputs_travel(spec, roots), travels, writes)
+            self.assertEqual(archive_key({"b": spec}, "b", roots, "tree"),
+                             archive.build_key("tree", BUILD["cmd"], "/w", writes, {}, roots))
 
 
 if __name__ == "__main__":

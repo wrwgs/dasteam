@@ -330,7 +330,7 @@ class TestPackUnpack(ArchiveCase):
         self.archives.mkdir(parents=True)
         data = subprocess.check_output([archive.ZSTD, "-c"], input=tar.getvalue())
         arc_p.write_bytes(data)
-        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from}))
+        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from, "outputs": OUTPUTS}))
 
         tgt = self.target()
         ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
@@ -412,6 +412,114 @@ class TestPackUnpack(ArchiveCase):
                                  capture_output=True)
         self.assertEqual(unnamed.returncode, archive.ARCHIVE_MISS_EXIT)
         self.assertIn(b"[machine] ssh", unnamed.stdout)
+
+
+class TestProductsOnly(ArchiveCase):
+    """An archive holds what a build produced, never a checkout, and a fetch touches nothing else
+    of the tree it fetches into, whatever the archive holds."""
+
+    LAKE = "self/pkg/.lake"
+
+    def refused_pack(self, roots: dict[str, str], outputs: list[str], why: str) -> None:
+        ok, what = archive.pack(self.archives, "k", roots, outputs, self.built_from, self.built_from)
+        self.assertFalse(ok, what)
+        self.assertIn(why, what)
+        self.assertEqual([p.name for p in self.archives.glob("*")] if self.archives.exists() else [], [])
+
+    def refused_fetch(self, tree: Path, why: str, kept: list[Path]) -> None:
+        """The fetch of `k` into `tree` is refused, and each file of `kept` is as it was."""
+        before = {p: p.read_bytes() for p in kept}
+        ok, what = self.fetch({"self": str(tree)}, self.built_from, "k")
+        self.assertEqual({p: p.read_bytes() if p.exists() else None for p in kept}, before)
+        self.assertFalse(ok, what)
+        self.assertIn(why, what)
+
+    def store(self, tar: io.BytesIO, outputs: list[str]) -> None:
+        """The archive `k` of the tar `tar`, as code that did not refuse it would have packed it."""
+        data = subprocess.check_output([archive.ZSTD, "-c"], input=tar.getvalue())
+        arc_p, meta_p = archive.paths(self.archives, "k")
+        self.archives.mkdir(parents=True, exist_ok=True)
+        arc_p.write_bytes(data)
+        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from, "outputs": outputs}))
+
+    def store_member(self, name: str) -> None:
+        """An archive that declares `LAKE` and holds one file, `name`."""
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w") as tf:
+            m = tarfile.TarInfo(name)
+            m.size = len(b"theirs")
+            tf.addfile(m, io.BytesIO(b"theirs"))
+        self.store(tar, [self.LAKE])
+
+    def test_a_whole_repository_is_not_packed(self) -> None:
+        (self.home / "pkg/.lake/dep").mkdir()
+        for roots, outputs in (
+                ({"self": str(self.home)}, ["self"]),
+                # A second repository is one too, also when an output holds it.
+                ({"self": str(self.home), "repos/dep": str(self.home / "pkg/.lake/dep")}, ["repos/dep"]),
+                ({"self": str(self.home), "repos/dep": str(self.home / "pkg/.lake/dep")}, [self.LAKE])):
+            with self.subTest(outputs=outputs):
+                self.refused_pack(roots, outputs, f"hold a whole repository: {outputs[0]}")
+
+    def test_an_output_with_a_git_at_any_depth_is_not_packed(self) -> None:
+        nested = self.home / "pkg/.lake/packages/dep"
+        (nested / ".git").mkdir(parents=True)  # a clone's
+        (nested / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        self.refused_pack({"self": str(self.home)}, [self.LAKE], "packages/dep/.git")
+        (nested / ".git/HEAD").unlink()
+        (nested / ".git").rmdir()
+        (nested / ".git").write_text("gitdir: /packer/mirror.git/worktrees/x\n")  # a linked worktree's
+        self.refused_pack({"self": str(self.home)}, [self.LAKE], "packages/dep/.git")
+
+    def test_an_archive_of_a_whole_repository_changes_nothing(self) -> None:
+        # Both trees are linked worktrees of their host's own mirror, as workers' checkouts are,
+        # with ignored files of the runs in them.
+        trees = {}
+        for host in ("packer", "fetcher"):
+            mirror = _checkout(self.tmp / host / "mirror", {**SOURCES, ".gitignore": ".lake\nrun.json\n"})
+            trees[host] = self.tmp / host / "checkout"
+            _git(mirror, "worktree", "add", "--quiet", "--detach", str(trees[host]))
+            (trees[host] / "run.json").write_text(host)
+        packer, fetcher = trees["packer"], trees["fetcher"]
+        self.built_from = self.ident(packer)
+        self.assertNotEqual((packer / ".git").read_bytes(), (fetcher / ".git").read_bytes())
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w") as tf:
+            tf.add(packer, arcname="self")
+        self.store(tar, ["self"])
+        self.refused_fetch(fetcher, "is of a whole repository (self)", [fetcher / ".git", fetcher / "run.json"])
+        self.assertEqual(self.ident(fetcher), self.built_from)
+
+    def test_a_git_member_is_refused_at_any_depth(self) -> None:
+        tgt = self.target()
+        dep = tgt / "pkg/.lake/packages/dep"
+        dep.mkdir(parents=True)
+        (dep / ".git").write_text("ours")
+        self.store_member(f"{self.LAKE}/packages/dep/.git")
+        self.refused_fetch(tgt, "part of a Git repository", [dep / ".git"])
+
+    def test_a_file_the_archive_does_not_declare_is_not_overwritten(self) -> None:
+        tgt = self.target()
+        (tgt / "run.json").write_text("ours")
+        self.store_member("self/run.json")
+        self.refused_fetch(tgt, "under none of its declared outputs", [tgt / "run.json"])
+
+    def test_a_path_outside_the_tree_is_refused_and_the_file_there_kept(self) -> None:
+        tgt = self.target()
+        (tgt / "pkg/.lake").mkdir()
+        victim = tgt.parent / "victim"
+        for name in ("self/../victim", f"{self.LAKE}/../../../victim"):
+            with self.subTest(name=name):
+                victim.write_text("ours")
+                self.store_member(name)
+                self.refused_fetch(tgt, "no plain path", [victim])
+
+    def test_nothing_is_written_through_a_symbolic_link_out_of_the_output(self) -> None:
+        tgt = self.target()
+        (tgt / "pkg/.lake").mkdir()
+        (tgt / "pkg/.lake/link").symlink_to(tgt / "dep")
+        self.store_member(f"{self.LAKE}/link/B.lean")
+        self.refused_fetch(tgt, "behind a symbolic link", [tgt / "dep/B.lean"])
 
 
 class TestSecondRepository(ArchiveCase):

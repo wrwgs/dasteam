@@ -44,6 +44,20 @@ with (a workspace changed since its build): its outputs may be of neither. Unpac
 file it writes (unlinks it first), so an output that is a hard link into a shared cache is never
 written through. It copies archived hard links and makes fetched regular files owner-writable.
 Both need the `zstd` binary (`ZSTD`); without it they fail, and the queue builds.
+
+An archive holds what a build produced, never a checkout. So an output that is or holds the root of
+one of the job's repositories (`whole_root`; what a build that declares no outputs has) does not
+travel: with the products it holds the checkout's `.git` and the ignored files any other run left
+there, and what the build made cannot be told from them (a checkout keeps its ignored files from job
+to job, so an incremental build leaves good outputs untouched: its changes are not its outputs).
+The plan asks for no pack of such a build (`scheduler.outputs_travel`), and pack refuses it. Pack
+also refuses an output that holds a `.git` at any depth, file or directory: it belongs to one
+host's checkout, and the output without it is not what was built (git run in a clone that lost its
+`.git` acts on the repository around it).
+Fetch trusts no archive to keep this (older code packed them): it refuses one of a whole root, and
+stops at the first member that is no plain path, lies under none of the outputs the archive's
+record declares, has a `.git` in its path, or would be written through a symbolic link out of its
+output (`_member_refusal`), before it touches the file there.
 """
 
 from __future__ import annotations
@@ -62,7 +76,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 from . import gittree
 from ..util import host_name
@@ -110,7 +124,7 @@ def rooted(path: str, roots: dict[str, str]) -> str | None:
     return None
 
 
-def _unroot(name: str, roots: dict[str, str]) -> tuple[Path, str] | None:
+def _unroot(name: str, roots: Mapping[str, str | Path]) -> tuple[Path, str] | None:
     """The tree and the path in it of the archive member `name` (`rooted`), or None."""
     for label in sorted(roots, key=len, reverse=True):
         if name == label:
@@ -118,6 +132,27 @@ def _unroot(name: str, roots: dict[str, str]) -> tuple[Path, str] | None:
         if name.startswith(label + "/"):
             return Path(roots[label]), name[len(label) + 1:]
     return None
+
+
+def whole_root(path: str, roots: Mapping[str, str | Path]) -> bool:
+    """Whether the output `path` is or holds the root of one of the repositories `roots` (label ->
+    tree): a checkout, not what a build produced (module docstring)."""
+    p = os.path.normpath(path)
+    return any(r == p or r.startswith(p.rstrip("/") + "/") for r in (os.path.normpath(t) for t in roots.values()))
+
+
+def _has_git(name: str) -> bool:
+    return any(part.casefold() == ".git" for part in name.split("/"))  # as git: a filesystem may ignore case
+
+
+def _is_whole(name: str, roots: Mapping[str, str | Path]) -> bool:
+    """`whole_root` of the output `name` (`rooted`)."""
+    hit = _unroot(name, roots)
+    return hit is not None and whole_root(str(hit[0] / hit[1]), roots)
+
+
+class _Refused(Exception):
+    """The archive may not be packed; the message says why."""
 
 
 def first_estimate_s(action: str, out_bytes: int | None) -> float:
@@ -228,6 +263,10 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
     outside = [o for o in outputs if _unroot(o, roots) is None]
     if outside:
         return False, f"outputs outside the job's repositories: {', '.join(outside)}"
+    whole = [o for o in outputs if _is_whole(o, roots)]
+    if whole:
+        return False, (f"outputs that hold a whole repository: {', '.join(whole)}: not packed "
+                       "(declare what the build produces as its outputs)")
     missing = zstd_missing()
     if missing:
         return False, missing
@@ -237,6 +276,12 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
     if record(d, key) is not None:
         os.utime(meta_p)
         return True, "already packed"
+
+    def no_git(m: tarfile.TarInfo) -> tarfile.TarInfo:
+        if _has_git(m.name):
+            raise _Refused(f"the outputs hold a Git repository ({m.name}): not packed")
+        return m
+
     tmp = d / f".tmp-{key}-{uuid.uuid4().hex[:8]}"
     try:
         with open(tmp, "wb") as out:
@@ -247,7 +292,7 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
                     for name in sorted(set(outputs)):
                         tree, rel = _unroot(name, roots) or (Path("/nonexistent"), name)
                         if os.path.lexists(tree / rel):
-                            tf.add(tree / rel, arcname=name, recursive=True)
+                            tf.add(tree / rel, arcname=name, recursive=True, filter=no_git)
             finally:
                 z.stdin.close()
                 rc = z.wait()
@@ -263,6 +308,8 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
         meta_tmp = d / f".tmp-{key}-{uuid.uuid4().hex[:8]}.json"
         meta_tmp.write_text(json.dumps(meta), encoding="utf-8")
         os.replace(meta_tmp, meta_p)
+    except _Refused as e:
+        return False, str(e)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -329,7 +376,11 @@ def fetch(cmd: list[str], key: str, roots: dict[str, str], ident: str | None) ->
             return False, f"archive {key} is not there"
         if not gittree.same_sources(ident, meta.get("source")):
             return False, f"archive {key} was built from other sources than this tree's"
-        ok, what = _extract(proc.stdout.fileno(), key, roots, int(meta.get("size") or 0), stop=proc.kill)
+        outputs = [str(o) for o in meta.get("outputs") or []]
+        whole = [o for o in outputs if _is_whole(o, roots)]
+        if whole:
+            return False, f"archive {key} is of a whole repository ({', '.join(whole)}), not of a build's outputs"
+        ok, what = _extract(proc.stdout.fileno(), key, roots, outputs, int(meta.get("size") or 0), stop=proc.kill)
     finally:
         if not ok and proc.poll() is None:
             proc.kill()  # refused or torn: the rest of its stream is not wanted
@@ -340,11 +391,33 @@ def fetch(cmd: list[str], key: str, roots: dict[str, str], ident: str | None) ->
     return ok, what
 
 
-def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable[[], None]) -> tuple[bool, str]:
-    """Decompress the archive stream on `fd` and extract it into `roots` (`fetch`): whole when
+def _member_refusal(m: tarfile.TarInfo, tree: Path, rel: str, outputs: list[tuple[Path, str]]) -> str | None:
+    """Why the archive member `m`, `rel` in `tree`, is not extracted (module docstring), or None.
+    `outputs`: the archive's declared outputs, each as its tree and path there."""
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        return "no plain path in the repository"
+    if _has_git(rel):
+        return "part of a Git repository"
+    out = next((o for t, o in outputs if t == tree and (rel == o or rel.startswith(o + "/"))), None)
+    if out is None:
+        return "under none of its declared outputs"
+    # Where it would really be written: beside its output's own real place, through no link.
+    base = Path(os.path.realpath((tree / out).parent))
+    want = base / os.path.relpath(tree / rel, (tree / out).parent)
+    if (not base.is_relative_to(tree) or Path(os.path.realpath((tree / rel).parent)) != want.parent
+            or (m.isdir() and (tree / rel).is_symlink())):
+        return "behind a symbolic link here"
+    return None
+
+
+def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size: int,
+             stop: Callable[[], None]) -> tuple[bool, str]:
+    """Decompress the archive stream on `fd` and extract it into `roots` (`fetch`), each member
+    under one of the archive's declared `outputs` (`_member_refusal`): whole when
     exactly `size` bytes came (its record's) and both the decompressor and the tar ended well.
     `stop` ends the stream's source, when extraction stops before its end."""
-    trees = {label: str(Path(t).resolve()) for label, t in roots.items()}
+    trees = {label: Path(t).resolve() for label, t in roots.items()}
+    declared = [hit for o in outputs if (hit := _unroot(o, trees)) is not None]
     n = 0
     z = subprocess.Popen([ZSTD, "-d", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert z.stdin is not None and z.stdout is not None
@@ -377,8 +450,10 @@ def _extract(fd: int, key: str, roots: dict[str, str], size: int, stop: Callable
                     ok, what = False, f"archive {key} holds {m.name!r}, in none of this job's repositories"
                     break
                 tree, rel = hit
-                if not rel:  # the tree itself
-                    continue
+                refusal = _member_refusal(m, tree, rel, declared)
+                if refusal is not None:
+                    ok, what = False, f"archive {key} holds {m.name!r}, {refusal}"
+                    break
                 target = tree / rel
                 m.name = rel
                 if m.islnk():  # copy the previously extracted file into an independent inode
