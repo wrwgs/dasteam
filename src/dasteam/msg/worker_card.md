@@ -10,7 +10,6 @@ Pass `--as {name}` on every `msg` command. This card is all you need of the team
 |---|---|---|
 | Your work changes, and before every wait | `msg status --as {name} "doing X"` or `"waiting on Y"` | progress mail |
 | A build, test or measurement | Submit it to `queue` at medium priority: independent items as one shard each in one manifest, independent runs together | Run it in your shell; `--prio high`; a loop or several steps inside one shard; the same failing job again without a change |
-| Waiting for a job | `queue wait <id>`. When it returns "run again" (exit 75), run the same command again | `queue show` on a running job, `sleep`, a loop, reading an output file |
 | Waiting for mail | `msg wait --as {name}`, with the same "run again" rule | `msg check` in a loop |
 | Only {parent} can answer something | One mail: `msg send --as {name} --to {parent} --kind question --subject "..."` | Mail to anyone else; "received" or "registered" mail; waiting for a go-ahead |
 | You need a scratch tree | Name it `{name}-<purpose>`{scratch} | Work in a tree named after someone else |

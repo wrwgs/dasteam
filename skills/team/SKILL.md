@@ -55,6 +55,8 @@ The tool refuses the entries marked ✗.
 | A decision only the owner can make | Only the architect and the manager ask the owner. Everyone else sends the question to the manager (design, soundness or scope: the architect), who decides it or asks the owner. The architect or manager asks with `msg ask-owner "<question>" [--options a,b] [--task <id>]` (on the dashboard until answered; the answer comes as a `decision` mail; a follow-up from him as a `question` mail: answer it with `msg ask-owner --reply <id> "..."`). If the owner selects Discuss, open the question and its thread and present it in your CLI discussion dialog; do not repost it to the dashboard. Every question for the owner goes through `msg ask-owner`, also when he is in your session (then also say it in chat): chat scrolls away, the dashboard keeps it. He answered in chat: `msg ask-owner --withdraw <id> "answered in chat"` | A developer, operator or sub-agent asking the owner (by `ask-owner`, mail or chat); asking only in chat |
 | A bug you will not fix now | `msg task add --kind bug --title "..."` (no `--to`: the backlog) | Leaving it in a mail |
 
+The first three rows are printed to every brief by `msg brief` (`src/dasteam/msg/waiting_rules.md`); a test keeps the commands they name in step.
+
 ## Your alerts
 The monitor sends an alert (`monitor:*` mail, `dasteam alerts`) to the member it concerns. Find the cause in the evidence, fix it or restate the task, answer `msg ack <alert-id> "addressed: <what>"`, and clear it with `dasteam alerts --resolve <id>` once the cause is gone. A sub-agent's alerts are its parent's. What you do not resolve in time goes to the manager.
 

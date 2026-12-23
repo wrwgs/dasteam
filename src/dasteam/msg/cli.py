@@ -257,7 +257,7 @@ SHELL_RULE = ("One purpose per shell call. `rm` alone in its call, with absolute
 
 def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     """The brief of a task, as the text its owner starts from: the task and its brief fields,
-    for a sub-agent (`<Parent>.<name>`) the worker card, then the project's cards."""
+    the waiting rules, for a sub-agent (`<Parent>.<name>`) the worker card, then the project's cards."""
     t = store.get_task(task_id=task_id)
     if not t["owner"]:
         raise UsageError(f"task #{task_id} has no owner: assign it with `msg task update {task_id} --owner NAME`")
@@ -283,6 +283,7 @@ def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     lines += [f"- Tree: {brief['tree']}"] if brief.get("tree") else []
     lines += [f"- Checks: {brief['checks']}"] if brief.get("checks") else []
     lines += [f"- Result to: {result_to}", f"- Shell: {SHELL_RULE}"]
+    lines += ["", (Path(__file__).parent / "waiting_rules.md").read_text(encoding="utf-8").rstrip()]
     if sub:
         card = (Path(__file__).parent / "worker_card.md").read_text(encoding="utf-8")
         scratch_s = f" under `{config.scratch_root}`" if config.scratch_root else ""
