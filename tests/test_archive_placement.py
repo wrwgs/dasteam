@@ -16,7 +16,7 @@ from dasteam.queue.archive import first_estimate_s
 from dasteam.queue.scheduler import (Accounts, History, PlanResult, WorkerView, default_plan_estimate,
                                      pack_id, plan)
 
-from test_shard_placement import NOW, _history, _job, _running, _spec, _view
+from test_shard_placement import NOW, WS, _history, _job, _running, _spec, _view
 from cluster import COORDINATOR
 
 
@@ -50,10 +50,12 @@ def _workers(*names: str) -> list[WorkerView]:
             *[_view(n, 16.0) for n in names]]
 
 
-def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False, via: str | None = None) -> dict[str, Any]:
+def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False, via: str | None = None,
+             output: str = f"{WS}/out") -> dict[str, Any]:
     """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown);
-    `bound`: B's outputs are bound to the path they were built at (`bound_outputs`)."""
-    build = {**_spec("B", kind="build"), **({"bound_outputs": True} if bound else {})}
+    `bound`: B's outputs are bound to the path they were built at (`bound_outputs`);
+    `output`: what B declares it writes."""
+    build = {**_spec("B", kind="build", writes=[output]), **({"bound_outputs": True} if bound else {})}
     job = _job("j", [build, *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
                states={"B": "done"})
     job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": via,
@@ -86,6 +88,13 @@ class TestFetchOrBuild(unittest.TestCase):
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.fetch, {})
         self.assertEqual(res.packs, [])
+        self.assertEqual(_ready(res), {600.0})
+
+    def test_a_build_whose_output_is_the_whole_repository_is_built_not_fetched(self) -> None:
+        # What a build that declares no outputs has: its checkout, not what it produced.
+        res = _plan([_backlog(output=WS)], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual((res.fetch, res.packs), ({}, []))
         self.assertEqual(_ready(res), {600.0})
 
     def test_a_bound_build_held_via_key_is_built_not_fetched(self) -> None:
