@@ -55,8 +55,8 @@ class ContainmentBackend:
         return {"shared_services": sorted(self.shared_services)} if self.shared_services else {}
 
     def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
-        """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it
-        declared) sets its share of the CPU when the machine is contended, where the backend can."""
+        """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it was
+        admitted with) sets its share of the CPU when the machine is contended, where the backend can."""
         raise NotImplementedError
 
     def attach_current_process(self, unit: dict[str, Any]) -> None:
@@ -146,8 +146,8 @@ class ContainmentBackend:
 
 class CgroupV2Backend(ContainmentBackend):
     """Linux cgroup v2 per-attempt containment: exact memory, a kernel memory cap, a CPU share by
-    declared cores (`cpu.weight`: a shard may use idle cores, and under contention gets CPU in
-    proportion to what it declared), and a kill that nothing escapes.
+    admitted cores (`cpu.weight`: a shard may use idle cores, and under contention gets CPU in
+    proportion to what it was admitted with), and a kill that nothing escapes.
 
     It needs the cgroup `<mount>/dasteam` delegated to this user, with the cpu, memory and pids
     controllers, and permission to move this process into it (`detect`). Each queue's shards

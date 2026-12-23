@@ -1532,6 +1532,22 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
     }
 
 
+# How far the cores the running shards were admitted with may exceed the CPU budget. They may at
+# all because shards wait for much of their time; the bound is what a shard gets at worst: weighted
+# by its admitted cores, on a full machine it still gets two thirds of them.
+ADMITTED_PER_BUDGET = 1.5
+
+
+def host_cpu_used(running: list[RunningShardView]) -> float:
+    """The cores of a build server's CPU budget its running shards take: what they count for
+    (`counted_cores`), and at least their admitted cores (or what they count for, if more) over
+    `ADMITTED_PER_BUDGET`, so that shards idle now cannot be joined by more than the machine
+    could serve once they are not."""
+    counted = sum(r.counted_cores for r in running)
+    admitted = sum(max(r.counted_cores, r.admitted_cores or 0.0) for r in running)
+    return max(counted, admitted / ADMITTED_PER_BUDGET)
+
+
 def host_capacity(cfg: QueueConfig, *, cores_effective: float, outside_busy_cores: float,
                   mem_headroom_gib: float, queue_mem_room_gib: float | None,
                   services_busy_cores: float = 0.0) -> tuple[float, float]:
@@ -1845,6 +1861,8 @@ class RunningShardView:
     combined_mean_gib: float | None = None
     # The checkout its job runs in on its worker (`checkout_key`), None: its job's own.
     checkout_key: str | None = None
+    # The cores of the estimate it started with, None: those it counts for.
+    admitted_cores: float | None = None
 
     @property
     def eff_typical_gib(self) -> float:
