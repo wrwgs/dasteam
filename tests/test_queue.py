@@ -896,10 +896,11 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             self.assertIn("source", end["memory_v1"])
             series = [json.loads(line) for line in disp.series_log.path.read_text().splitlines()]
             [run] = series
-            for key, expected in (("build_mode", "full"), ("built_modules", 3)):
+            for key, expected in (("build_mode", "full"), ("work", {"modules_built": 3})):
                 self.assertNotIn(key, start)
                 self.assertEqual(end[key], expected)
                 self.assertEqual(run[key], expected)
+            self.assertNotIn("built_modules", end)
             [closure] = [event for event in events if event["ev"] == "build_closure"]
             self.assertEqual(closure["host"], "coordinator")
             self.assertEqual(closure["build_shards"], 1)

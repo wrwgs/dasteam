@@ -694,11 +694,14 @@ class Dispatcher:
             fields["censored"] = not success
             if isinstance(rec.get("memory_v1"), dict):
                 fields["memory_v1"] = rec["memory_v1"]
-            if success:
-                for key in ("build_mode", "built_modules"):
-                    if key in rec:
-                        fields[key] = rec[key]
+            if success and "build_mode" in rec:
+                fields["build_mode"] = rec["build_mode"]
         return fields
+
+    @staticmethod
+    def _work_fields(rec: dict[str, Any]) -> dict[str, Any]:
+        """The quantities the command measured (`outcome.json`), of any attempt that has them."""
+        return {"work": rec["work"]} if isinstance(rec.get("work"), dict) and rec["work"] else {}
 
     def _log_series(
         self,
@@ -731,6 +734,7 @@ class Dispatcher:
             fields["work_done"] = rec["work_done"]
         if isinstance(rec.get("memory_v1"), dict):
             fields["memory_v1"] = rec["memory_v1"]
+        fields.update(self._work_fields(rec))
         line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             kind=spec.get("kind"), cores=spec["cores"],
@@ -2087,6 +2091,7 @@ class Dispatcher:
                 attempt=sr.att_n, who=jr.job["who"], prio=effective_prio(jr.job), mem_gib=round(peak_gib, 2),
                 bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                 **self._build_completion_fields(sr.spec, rec, success=False),
+                **self._work_fields(rec),
                 **self._workload_fields(sr.spec),
             )
             sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
@@ -2132,6 +2137,7 @@ class Dispatcher:
             backend=str((sr.wstate or {}).get("containment") or "remote"), times=times,
             **self._build_completion_fields(
                 sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
+            **self._work_fields(rec),
             **self._workload_fields(sr.spec),
             **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
         )
