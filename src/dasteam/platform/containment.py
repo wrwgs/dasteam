@@ -433,13 +433,16 @@ class CgroupV2Backend(ContainmentBackend):
         except OSError:
             return []
 
-    def _release_shared_services(self, cg: Path, pids: list[int], pgid: int | None) -> list[int]:
-        """Move shared services (see ContainmentBackend.shared_services) the shard started out of
-        its cgroup, into `ctl`, so its end neither counts nor kills them; the shard's own clients
-        of the same name stay (they run in its process group)."""
-        if not self.shared_services or not pids:
+    def _shard_pids(self, cg: Path, pgid: int | None, own: frozenset[int] = frozenset()) -> list[int]:
+        """The processes in the shard's cgroup, after moving the shared services (see
+        ContainmentBackend.shared_services) it started out of it, into `ctl`, so its end neither
+        counts nor kills them. The shard's own clients of the same name stay: they run in its
+        session, which `pgid` leads, or in their parent's. Nothing moves when `pgid` is unknown,
+        since a client whose parent ended then looks like a server, nor any process in `own`."""
+        pids = self._pids(cg)
+        if not self.shared_services or not pids or not pgid:
             return pids
-        shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid} if pgid else set()) & set(pids)
+        shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid}, daemons=True) & (set(pids) - own)
         for p in shared:
             try:
                 (self.services / "cgroup.procs").write_text(str(p), encoding="utf-8")
@@ -449,7 +452,7 @@ class CgroupV2Backend(ContainmentBackend):
 
     def unit_stats(self, unit: dict[str, Any], *, pid: int | None = None, pgid: int | None = None) -> UnitStats:
         cg = Path(unit["cgroup"])
-        pids = self._release_shared_services(cg, self._pids(cg), pgid)
+        pids = self._shard_pids(cg, pgid)
         try:
             mem_gib = _private_gib(cg)
         except (OSError, ValueError):
@@ -473,15 +476,16 @@ class CgroupV2Backend(ContainmentBackend):
         grace_s: float = 10.0,
     ) -> None:
         cg = Path(unit["cgroup"])
-        stats = self.unit_stats(unit, pid=pid, pgid=pgid)
-        for p in stats.pids:
+        # What is the shard's now stays the shard's: SIGTERM may end a client's parent, not the client.
+        own = frozenset(self._shard_pids(cg, pgid))
+        for p in own:
             try:
                 os.kill(p, signal.SIGTERM)
             except OSError:
                 pass
         deadline = time.monotonic() + max(0.2, grace_s)
         while time.monotonic() < deadline:
-            if not self.unit_stats(unit).alive:
+            if not self._shard_pids(cg, pgid, own):
                 return
             time.sleep(0.2)
         kill_file = cg / "cgroup.kill"
@@ -491,7 +495,7 @@ class CgroupV2Backend(ContainmentBackend):
                 return
             except OSError:
                 pass
-        for p in self.unit_stats(unit).pids:
+        for p in self._shard_pids(cg, pgid, own):
             try:
                 os.kill(p, signal.SIGKILL)
             except OSError:
@@ -516,11 +520,11 @@ class PosixPgidBackend(ContainmentBackend):
 
     def _descendants(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
         """The shard's processes without any shared service it started (see shared_services):
-        such a server runs in its own process group, while the shard's own clients of the same
-        name stay in the shard's."""
+        such a server runs in its own session, while the shard's own clients of the same name run
+        in the shard's or in their parent's."""
         found = self._unit_pids(root_pid, pgid, token)
         if found and self.shared_services:
-            shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid} if pgid else set())
+            shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid} if pgid else set(), daemons=True)
             found = [p for p in found if p not in shared]
         return found
 

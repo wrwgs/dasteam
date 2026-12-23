@@ -978,12 +978,25 @@ def process_table() -> list[tuple[int, int, int, str]]:
     return rows
 
 
+def session_of(pid: int, pgid: int) -> int:
+    """The session of process `pid`; its process group `pgid` when the session cannot be read (the
+    process ended, or its session is outside this pid namespace)."""
+    try:
+        return os.getsid(pid) or pgid
+    except OSError:
+        return pgid
+
+
 def named_tree_pids(
-    names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None
+    names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None,
+    daemons: bool = False,
 ) -> set[int]:
     """The processes named `names` and all their descendants, skipping processes in
-    `exclude_pgids` (with their subtrees). Linux truncates command names to 15 characters,
-    so names compare on their first 15."""
+    `exclude_pgids` (with their subtrees) and named ones in a session of that number: a shard leads
+    its session, and its command may run a client in another process group (`timeout` does).
+    `daemons`: of the named ones only those in another session than their parent's, as a server that
+    detached itself is and a client that a build runs is not. Linux truncates command names to 15
+    characters, so names compare on their first 15."""
     if not names:
         return set()
     rows = process_table() if table is None else table
@@ -993,8 +1006,17 @@ def named_tree_pids(
     for pid, ppid, _, _ in rows:
         children.setdefault(ppid, []).append(pid)
     pgid_of = {pid: pgid for pid, _, pgid, _ in rows}
+
+    def wanted(pid: int, ppid: int, pgid: int) -> bool:
+        if pgid in excluded:
+            return False
+        session = session_of(pid, pgid)
+        if session in excluded:
+            return False
+        return not daemons or ppid not in pgid_of or session_of(ppid, pgid_of[ppid]) != session
+
     seen: set[int] = set()
-    stack = [pid for pid, _, pgid, comm in rows if comm[:15] in want and pgid not in excluded]
+    stack = [pid for pid, ppid, pgid, comm in rows if comm[:15] in want and wanted(pid, ppid, pgid)]
     while stack:
         pid = stack.pop()
         if pid in seen or pgid_of.get(pid) in excluded:
