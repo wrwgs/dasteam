@@ -30,6 +30,7 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
     CandidateShard,
     apply_id,
+    _MemLoad,
     _WorkerState,
     job_terminal_state,
     shard_specs,
@@ -456,7 +457,7 @@ class TestPlacement(unittest.TestCase):
         cand = CandidateShard(job_id="j1", shard_id="S", who="a", team="t", prio="medium", spec=specs["S"],
                               ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, has_commit=True)
         base = dict(name="m2", allow_exclusive=False,
-                    cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, active_mem_items=[],
+                    cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, load=_MemLoad(),
                     running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertEqual(_WorkerState(**base, checkouts=False).ineligible_reason(cand, None), "no-checkouts")
         self.assertIsNone(_WorkerState(**base, checkouts=True).ineligible_reason(cand, None))

@@ -38,6 +38,8 @@ Every finished shard is recorded in `shard_history`: its keys, private memory pe
 
 The dispatcher keeps the history from tick to tick: each tick it reads only the runs recorded since the last one (by primary key) and drops those that left the window. It rebuilds from the whole window only when a row was deleted or changed (counted by triggers in `shard_history_rewrites`), the last id went back, a run was recorded out of order, or the window's start went back. Cost per tick: O(new runs + runs leaving the window), instead of O(window).
 
+A tick asks the history for every waiting shard on every machine, so what an estimate needs of a command's or family's runs (its last 20 peaks, means, times and cores, its largest mapped size, its kill floor) is derived once per change of those runs and kept (`History._of_runs`), never read from the runs again per shard. A new lookup must do the same: a family holds tens of thousands of runs. `tests/test_tick_work.py` counts the history rows a plan reads and the calls it makes at a backlog of 800 shards, and fails when either grows with the backlog.
+
 ## Memory reservation
 
 Each shard reserves memory up to a **bound**: the peak that its command's next run passes with a chance of at most `mem_exceed_target` (`alpha`, default 2 %). The rule is in `queue/mem_spread.py`; in short:
@@ -81,7 +83,7 @@ A predictor answers what a set of shards will need on a machine over the next mi
 
 The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256, and the machine names with their rows follow the parameters. A file from before the one vocabulary (version 5 or older) or with the flag of the retired separate workload model is invalid and says why. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
 
-The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, machine) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
+The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, machine) and kept while the shard waits, so a tick rolls only for shards new to it, for those whose default's estimate (an input of the model) new runs changed, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
 
 `queue predictor` shows the predictor in force and its answer for the running shards.
 

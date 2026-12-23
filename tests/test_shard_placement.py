@@ -166,24 +166,18 @@ def _work_end(
     return scheduler._WorkEnd(at_s, r.mem_item, (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
 
 
-def _test_memory_timeline(w: WorkerView, work: list[scheduler._WorkEnd]) -> list[tuple[int, float, float]]:
-    """The room before each distinct end and after the last, independently of production's cache."""
-    timeline = []
-    room, i, at = w.avail_room_gib, 0, 0.0
-    while i < len(work):
-        timeline.append((i, at, room))
-        at = work[i].at_s
-        while i < len(work) and work[i].at_s == at:
-            room += work[i].freed_gib
-            i += 1
-    timeline.append((len(work), at, room))
-    return timeline
+def _load(ends: list[scheduler._WorkEnd], cfg: QueueConfig) -> scheduler._MemLoad:
+    return scheduler._MemLoad.of([e.mem_item for e in ends], [e.part for e in ends], cfg.mem_pending_factor)
 
 
 def _binary_memory_s(
     w: WorkerView, c: CandidateShard, work: list[scheduler._WorkEnd], cfg: QueueConfig,
 ) -> float:
-    return scheduler._memory_s(w, c, work=work, timeline=_test_memory_timeline(w, work), cfg=cfg)
+    """The production search, over a walk half of which is there from the start and half added end by end."""
+    walk = scheduler._MemWalk(w.avail_room_gib, work[::2], cfg.mem_pending_factor)
+    for end in work[1::2]:
+        walk.add(end)
+    return scheduler._memory_s(w, c, walk=walk, cfg=cfg)
 
 
 def _linear_memory_s(
@@ -191,7 +185,6 @@ def _linear_memory_s(
 ) -> float:
     """The original linear admission walk, independently retaining the first accepting end."""
     work = sorted(work, key=lambda end: end.at_s)
-    part = scheduler.candidate_mapped(c, worker=w.name)
     write_scope = c.write_scope(str(w.name))
     room, i, t = w.avail_room_gib, 0, 0.0
     while True:
@@ -200,7 +193,7 @@ def _linear_memory_s(
             c,
             cpu_avail=math.inf,
             avail_room_gib=room,
-            active_mem_items=[end.mem_item for end in active],
+            load=_load(active, cfg),
             active_writes=[],
             cand_write_scope=write_scope,
             running_pools={},
@@ -208,8 +201,6 @@ def _linear_memory_s(
             worker_running_count=len(active),
             cfg=cfg,
             worker=w.name,
-            mapped_parts=[end.part for end in active],
-            cand_part=part,
         )
         if why is None:
             return t
@@ -406,6 +397,58 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertGreater(tied, 0)
         self.assertGreater(mapped, 0)
 
+    def test_a_load_commits_what_the_whole_list_does(self) -> None:
+        """`_MemLoad`, summed one shard at a time or from two parts, against `host_commitment` over
+        the list, on 400 seeded sets with private reservations, declared means and shared checkouts."""
+        splits = charged = 0
+        for seed in range(400):
+            rng = random.Random(seed)
+            items, parts = [], []
+            for _ in range(rng.randrange(0, 12)):
+                mem, typical = rng.uniform(0.0, 3.0), rng.uniform(0.0, 6.0)
+                bound = typical + rng.uniform(0.0, 4.0)
+                item = (mem, typical, bound, rng.choice([None, typical / 2.0]))
+                if rng.random() < 0.4:
+                    item += (typical + 0.5, bound + rng.uniform(0.0, 3.0), rng.choice([None, typical]))
+                    splits += 1
+                items.append(item)
+                parts.append(rng.choice([(None, None, 0.0), ("a", rng.uniform(0.0, 5.0), rng.uniform(0.0, 5.0)),
+                                         ("b", rng.uniform(0.0, 5.0), 0.0), ("b", None, 1.0)]))
+            charged += scheduler.mapped_tree_charge(parts) > 0.0
+            pf = rng.choice([0.0, 0.7, 1.0])
+            want = scheduler._committed_with_charge(items, parts, pf)
+            cut = rng.randrange(len(items) + 1)
+            two = scheduler._MemLoad.of(items[:cut], parts[:cut], pf).plus(scheduler._MemLoad.of(items[cut:], parts[cut:], pf))
+            with self.subTest(seed=seed):
+                self.assertAlmostEqual(scheduler._MemLoad.of(items, parts, pf).committed_gib, want, places=9)
+                self.assertAlmostEqual(two.committed_gib, want, places=9)
+        self.assertGreater(splits, 0)
+        self.assertGreater(charged, 0)
+
+    def test_a_walk_of_many_chunks_is_the_walk_of_the_list(self) -> None:
+        """After 500 ends added in no order, among them ties, each step's time, room, shards left and
+        load are those of the sorted list."""
+        rng = random.Random(7)
+        worker, cfg = _view(COORDINATOR, 4.0, avail_room_gib=3.0), QueueConfig()
+        walk = scheduler._MemWalk(3.0, [], cfg.mem_pending_factor)
+        work: list[scheduler._WorkEnd] = []
+        for n in range(500):
+            end = _work_end(worker, float(rng.randrange(200)), freed=rng.choice([0.0, 0.5]), typical=rng.uniform(0.1, 2.0),
+                            bound=3.0, mean=0.5, checkout=rng.choice([None, "a", "b"]), mapped=rng.uniform(0.0, 2.0))
+            walk.add(end)
+            work = sorted([*work, end], key=lambda e: e.at_s)
+            if n in (0, 1, 63, 64, 65, 200, 499):
+                times = sorted({e.at_s for e in work})
+                self.assertEqual(len(walk), len(times) + 1)
+                for step in range(len(walk)):
+                    at_s, room, left, load = walk.step(step)
+                    self.assertEqual(at_s, times[step - 1] if step else 0.0)
+                    rest = [e for e in work if e.at_s > at_s] if step else work
+                    self.assertEqual(left, len(rest))
+                    self.assertAlmostEqual(room, 3.0 + sum(e.freed_gib for e in work) - sum(e.freed_gib for e in rest))
+                    self.assertAlmostEqual(load.committed_gib, _load(rest, cfg).committed_gib)
+        self.assertGreater(len(walk.chunks), 5)
+
     def test_memory_wait_search_observes_the_active_count_limit(self) -> None:
         worker = _view(COORDINATOR, 4.0, avail_room_gib=20.0)
         work = [_work_end(worker, 4.0, freed=1.0, typical=1.0, bound=1.0, mean=0.5) for _ in range(2)]
@@ -423,7 +466,7 @@ class TestMemoryPlacement(unittest.TestCase):
         candidate = _memory_candidate("counterexample")
 
         def nonmonotone(_candidate: CandidateShard, **kwargs: Any) -> str | None:
-            return None if len(kwargs["active_mem_items"]) in (1, 3) else "mem"
+            return None if kwargs["worker_running_count"] in (1, 3) else "mem"
 
         with mock.patch.object(scheduler, "_check_admission", side_effect=nonmonotone):
             linear = _linear_memory_s(worker, candidate, work, QueueConfig())

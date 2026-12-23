@@ -365,7 +365,9 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
     return unc, cen, first, unc_sizes, cen_sizes
 
 
-def _version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
+def rows_version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
+    """The version of a command's or family's runs, in O(1): how many, the first and the last. A
+    window only adds runs at its end and drops them at its start, so equal versions are equal runs."""
     if not rows:
         return (0, None, None)
     return (len(rows), run_id(rows[0]), run_id(rows[-1]))
@@ -424,7 +426,7 @@ class MemSpread:
                    valid: Callable[[Row], bool]) -> tuple[tuple[Any, ...], Fit | None]:
         """(version, fit) of a family: its scored runs shrunk to the global fit `g` when it has
         `FAM_MIN` of them, else the global fit."""
-        version = (_version(rows), g[0])
+        version = (rows_version(rows), g[0])
         got = self._fam.get(key_family)
         if got is not None and got[0] == version:
             return got
@@ -438,7 +440,7 @@ class MemSpread:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
         their sizes (`floor_gib`) and the order-statistic bound of their peak sizes
         (`rank_size_gib`). With no scored runs, use the family's fit."""
-        version = (_version(rows), fam[0])
+        version = (rows_version(rows), fam[0])
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
             return got[1]
