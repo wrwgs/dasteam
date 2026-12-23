@@ -150,7 +150,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((got["worker_keys_deleted"], got["speed_of"]), ([], ["default", "other"]))
         self.assertNotIn("moderato", self._speeds().machines)
 
-    def test_migration_52_adds_attempt_timeout(self) -> None:
+    def test_migration_52_to_53_adds_attempt_timeout(self) -> None:
         self.store.close()
         conn = sqlite3.connect(self.cfg.db_path)
         conn.execute("ALTER TABLE shards DROP COLUMN attempt_timeout")
@@ -232,6 +232,28 @@ def _run_spec(root: Path, timeout: speed.AttemptTimeout | None, timeout_s: float
     p = root / "token"
     p.write_text(json.dumps(spec), encoding="utf-8")
     return p
+
+
+class ShowTests(unittest.TestCase):
+    """`queue show` prints the timeout only when it was scaled or ended the attempt (invariant 5)."""
+
+    def _brief(self, factor: float, state: str, exit_code: int | None) -> str:
+        t = speed.AttemptTimeout.place("adagio", 900.0, 900.0, 600.0, factor, REF)
+        job = {"id": "j", "state": "running", "label": "l", "who": "w", "prio": "medium", "created_at": time.time(),
+               "manifest": {}, "shards": [
+            {"shard_id": "s", "state": state, "exit_code": exit_code, "attempts": 1, "peak_gib": None,
+             "wall_s": None, "attempt_timeout": t.to_record()}]}
+        return queue_cli._format_job_brief(job, long_step_s=300.0, names=queue_cli.MachineNames())
+
+    def test_factor_one_prints_nothing_more(self) -> None:
+        self.assertNotIn("timeout", self._brief(1.0, "running", None))
+        self.assertEqual(queue_cli._timeout_words({"state": "done", "exit_code": 0, "attempt_timeout":
+                         speed.AttemptTimeout.place("m", 9.0, 9.0, 6.0, 1.0, None).to_record()}), "")
+
+    def test_a_scaled_or_timed_out_attempt_prints_its_timeout(self) -> None:
+        self.assertIn("    timeout 900 s x1.47 = 1323 s on adagio", self._brief(1.47, "running", None))
+        self.assertIn("    timed out: timeout 900 s x1.00 = 900 s on adagio",
+                      self._brief(1.0, "failed", TIMEOUT_EXIT))
 
 
 class RunnerTests(unittest.TestCase):
