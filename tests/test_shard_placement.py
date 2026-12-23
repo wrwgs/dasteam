@@ -24,7 +24,6 @@ from dasteam.queue.scheduler import (
     PlanResult,
     RunningShardView,
     WorkerView,
-    instance_id,
     plan,
 )
 from cluster import COORDINATOR
@@ -279,77 +278,13 @@ class TestDrain(unittest.TestCase):
         self.assertEqual(res.placed[("y", "Y1")]["finish_s"], {COORDINATOR: 300.0, "mac2": 300.0})
 
     def test_running_work_counts_by_its_remaining_time_over_the_hosts_cores(self) -> None:
-        # Here 4 one-core shards end in 100 s on 4 cores (drain 100 s); mac2 is full with 8
-        # one-core shards ending in 50 s (drain 50 s): the 30 s shard finishes sooner there.
-        workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=100.0)),
-                   _view("mac2", 8.0, _running("mac2", 8, ends_in_s=50.0))]
-        res = _plan([_job("j", [_spec("T1")])], workers)
-        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {COORDINATOR: 130.0, "mac2": 80.0})
-        self.assertEqual(res.starts, [])
-
-    def test_free_cores_on_a_mostly_idle_host_give_zero_cores_wait(self) -> None:
         # Here 4 one-core shards end in 100 s on 4 cores (drain 100 s); mac2 has 1 of 8 cores
-        # busy for 400 s (drain 50 s, 7 cores free): T1's cores are free now, so start_s is 0.
+        # busy for 400 s (drain 50 s): the 30 s shard finishes sooner there.
         workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=100.0)),
                    _view("mac2", 8.0, _running("mac2", 1, ends_in_s=400.0))]
         res = _plan([_job("j", [_spec("T1")])], workers)
-        placed = res.placed[("j", "T1")]
-        self.assertEqual((placed["host"], placed["start_s"]), ("mac2", 0.0))
-        self.assertEqual(placed["finish_s"], {COORDINATOR: 130.0, "mac2": 30.0})
+        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {COORDINATOR: 130.0, "mac2": 80.0})
         self.assertEqual(_started_on(res), {"mac2": 1})
-
-    def test_mostly_idle_host_behind_long_shard_beats_full_host_with_shorter_drain(self) -> None:
-        # Coordinator is full for 100 s (drain 100 s); mac2 runs one 4-core shard for 400 s on 8
-        # cores (drain 200 s, 4 cores free): T1 fits in mac2's free cores now and starts there.
-        workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=100.0)),
-                   _view("mac2", 8.0, _running("mac2", 1, ends_in_s=400.0, cores=4.0))]
-        res = _plan([_job("j", [_spec("T1")])], workers)
-        placed = res.placed[("j", "T1")]
-        self.assertEqual((placed["host"], placed["start_s"]), ("mac2", 0.0))
-        self.assertEqual(placed["finish_s"], {COORDINATOR: 130.0, "mac2": 30.0})
-        self.assertEqual(_started_on(res), {"mac2": 1})
-
-    def test_multiple_placements_exhausting_free_cores_fall_back_to_drain(self) -> None:
-        # mac2 has 4 of 8 cores free beside a 4-core 400 s shard (drain 200 s): the first four
-        # 1-core shards get 0 cores-wait, and the fifth falls back to drain.
-        workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=1800.0)),
-                   _view("mac2", 8.0, _running("mac2", 1, ends_in_s=400.0, cores=4.0))]
-        res = _plan([_job("j", [_spec(f"T{i}") for i in range(5)])], workers)
-        for i in range(4):
-            placed = res.placed[("j", f"T{i}")]
-            self.assertEqual((placed["host"], placed["start_s"], placed["finish_s"]["mac2"]), ("mac2", 0.0, 30.0), i)
-        fifth = res.placed[("j", "T4")]
-        self.assertEqual(fifth["host"], "mac2")
-        self.assertEqual(fifth["start_s"], 215.0)
-        self.assertEqual(fifth["finish_s"]["mac2"], 245.0)
-
-    def test_exclusive_shard_waits_on_drain_while_anything_runs_or_was_placed_ahead(self) -> None:
-        # Running shard: exclusive shard does not get 0 wait even with 7 cores free.
-        running_workers = [_view(COORDINATOR, 8.0, _running(COORDINATOR, 1, ends_in_s=400.0))]
-        excl = _job("e", [dict(_spec("E"), pools={"exclusive": 1})])
-        res = _plan([excl], running_workers)
-        self.assertEqual(res.placed[("e", "E")]["start_s"], 400.0)
-        self.assertEqual(res.placed[("e", "E")]["finish_s"][COORDINATOR], 430.0)
-
-        # Shard placed earlier in the same pass on an empty host: high-prio bound build instance
-        # B@coordinator (1 core, 60 s) takes 1 core on the 16-core coordinator (drain 3.75 s);
-        # medium-prio exclusive E sees placed > 0 there, counts that drain (33.8 s) rather than 0,
-        # and chooses the empty 8-core mac2 so both start. (With only running_count > 0, E would
-        # see 0 wait on both hosts, tie at 30 s, pick coordinator on 15 > 8 free cores, and block.)
-        empty_workers = [
-            _view(COORDINATOR, 16.0),
-            WorkerView(name="mac2", allow_exclusive=True, checkouts=True, cpu_budget=8.0,
-                       cpu_used=0.0, avail_room_gib=20.0, running=[]),
-        ]
-        bound = dict(_job("h", [_spec("B", kind="build", expected_s=60.0)], states={"B": "done"}),
-                     prio="high", created_at=800.0)
-        bound["shards"].append({"shard_id": instance_id("B", COORDINATOR), "instance_of": "B",
-                                "state": "ready", "ready_at": 800.0})
-        res2 = _plan([bound, excl], empty_workers)
-        placed_e = res2.placed[("e", "E")]
-        self.assertEqual((placed_e["host"], placed_e["start_s"]), ("mac2", 0.0))
-        self.assertEqual(placed_e["finish_s"], {COORDINATOR: 33.8, "mac2": 30.0})
-        self.assertEqual(_started_on(res2), {COORDINATOR: 1, "mac2": 1})
 
 
 class TestMemoryPlacement(unittest.TestCase):
@@ -610,15 +545,6 @@ class TestTie(unittest.TestCase):
         )
         self.assertEqual(res.placed[("j", "T1")]["host"], COORDINATOR)
         self.assertEqual(_started_on(res), {COORDINATOR: 1})
-
-    def test_ties_within_one_pass_use_remaining_free_cores_and_spread_across_equal_hosts(self) -> None:
-        # Two identical idle 8-core hosts paced to 2 starts each: all 4 shards tie at start_s = 0,
-        # and breaking ties by remaining free cores spreads them 2 and 2 so all 4 start this tick.
-        workers = [_view(COORDINATOR, 8.0, max_starts=2), _view("mac2", 8.0, max_starts=2)]
-        res = _plan([_job("j", [_spec(f"T{i}") for i in range(4)])], workers)
-        for i in range(4):
-            self.assertEqual(res.placed[("j", f"T{i}")]["start_s"], 0.0, i)
-        self.assertEqual(_started_on(res), {COORDINATOR: 2, "mac2": 2})
 
 
 class TestRevision(unittest.TestCase):

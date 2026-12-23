@@ -51,17 +51,15 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
                    _view("mac2", 16.0, _running("mac2", 1, ends_in_s=900.0, cores=4.0), **mac2)]
         res = _plan([*jobs, _backlog(1)], workers, build_s=8.0, fetch_from=None)
         self.assertEqual(res.placed[("j", "T0")]["host"], "mac2")
+        self.assertGreater(res.placed[("j", "T0")]["start_s"], 8.0)
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
         return res
 
     def test_a_shard_with_its_cores_free_on_a_mostly_idle_host_asks_for_its_builds(self) -> None:
-        res = self._behind_one_long_shard()
-        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
-        self.assertEqual(res.placed[("j", "T0")]["start_s"], 8.0)
-        self.assertEqual(res.placed[("j", "T0")]["finish_s"]["mac2"], 38.0)
+        self.assertEqual(self._behind_one_long_shard().host_builds, [("j", "B", "mac2")])
 
     def test_shards_placed_earlier_in_the_pass_take_the_free_cores(self) -> None:
-        for n, asked, bound_by_ready in ((11, [("j", "B", "mac2")], True), (12, [], False)):
+        for n, asked in ((11, [("j", "B", "mac2")]), (12, [])):
             first = _job("first", [_spec(f"F{i}") for i in range(n)])
             first["created_at"] = 800.0
             for sh in first["shards"]:
@@ -69,26 +67,9 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
             res = self._behind_one_long_shard(first)
             self.assertEqual({res.placed[("first", f"F{i}")]["host"] for i in range(n)}, {"mac2"})
             self.assertEqual(res.host_builds, asked, n)
-            if bound_by_ready:
-                self.assertEqual(res.placed[("j", "T0")]["start_s"], 8.0, n)
-            else:
-                self.assertGreater(res.placed[("j", "T0")]["start_s"], 8.0, n)
 
     def test_a_shard_with_free_cores_that_waits_longer_for_memory_asks_nothing_yet(self) -> None:
-        res = self._behind_one_long_shard(avail_room_gib=0.2)
-        self.assertEqual(res.host_builds, [])
-        self.assertEqual(res.placed[("j", "T0")]["start_s"], 900.0)
-
-    def test_bound_instance_ahead_consumes_free_cores_for_both_start_and_ask(self) -> None:
-        # A bound build instance on mac2 (12 cores) placed earlier in the pass consumes mac2's
-        # remaining 12 free cores, so T0 falls back to drain for both start_s and build asking.
-        bound = _job("early", [_spec("E", kind="build", cores=12, expected_s=60.0)], states={"E": "done"})
-        bound["created_at"] = 800.0
-        bound["shards"].append({"shard_id": instance_id("E", "mac2"), "instance_of": "E",
-                                "state": "ready", "ready_at": 800.0})
-        res = self._behind_one_long_shard(bound)
-        self.assertGreater(res.placed[("j", "T0")]["start_s"], 8.0)
-        self.assertEqual(res.host_builds, [])
+        self.assertEqual(self._behind_one_long_shard(avail_room_gib=0.2).host_builds, [])
 
 
 class TestWithdraw(TempDirCase):
