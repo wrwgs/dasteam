@@ -265,6 +265,21 @@ class TestCheckoutPool(_Case):
         self.assertEqual(len(list(self.trees.glob(".trash-co-*"))), 1)
         self.assertEqual(len(self.pool.rows()), 2)
 
+    def test_over_the_limit_a_second_checkout_of_one_tree_goes_before_the_only_one_of_another(self) -> None:
+        a, b = self.commit(**{"src.txt": "a"}), self.commit(**{"src.txt": "b"})
+        got = {}
+        for job, snap, tree in (("j0", a, "A"), ("j1", b, "B"), ("j2", b, "B")):
+            got[job] = self.pool.prepare(job, snap.project, snap.commit, sync=True, tree=tree, share=job != "j2")[0]
+        self.pool.note_key("j1", [""], "k")
+        # The two of tree B: j1's holds a build's outputs, j2's (not shared until here) holds none.
+        with self.pool._locked() as rows:
+            for r in rows:
+                r["share"] = True
+        self.pool.release({"j1", "j2"}, 100.0)
+        self.pool.release({"j2"}, 200.0)
+        self.pool.release(set(), 300.0)
+        self.assertEqual({j: p.exists() for j, p in got.items()}, {"j0": True, "j1": True, "j2": False})
+
     def test_a_key_recorded_on_two_checkouts_goes_from_both_when_one_loses_its_outputs(self) -> None:
         # A build's outputs in the workspace's checkout and in a second repository's: its key is
         # recorded on both, and when one of them is switched to other sources its outputs are no

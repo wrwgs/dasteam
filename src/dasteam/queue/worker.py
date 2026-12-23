@@ -1078,6 +1078,7 @@ class QueueWorker:
         state["build_keys"] = self.checkouts.keys()
         state["checkout_keys"] = self.checkouts.keys_by_checkout()
         state["leases"] = self.checkouts.leases()  # by job: which checkout it holds (`Dispatcher._note_held`)
+        state["repository_leases"] = self.checkouts.repository_leases()  # and of its second repositories
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:

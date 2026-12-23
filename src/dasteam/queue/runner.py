@@ -191,6 +191,7 @@ def run_gate(argv: list[str]) -> int:
 
     tree_prep_record = None
     source_tree = None
+    withhold: list[str] = []
     tree_ident = None
     if tree:
         # The parent's preparation deadline starts before the gated child. Use its start for
@@ -219,6 +220,7 @@ def run_gate(argv: list[str]) -> int:
             return TREE_UNUSABLE_EXIT
         spec, rec, how = got
         tree_ident = rec.get("ident")
+        withhold = rec.get("withhold") or []
         wb = spec.get("writes_back")
         why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
         if why is not None:
@@ -300,6 +302,18 @@ def run_gate(argv: list[str]) -> int:
     env.pop(rewrite.SOURCE_TREE_ENV, None)
     if source_tree is not None:
         env[rewrite.SOURCE_TREE_ENV] = source_tree
+    if withhold:
+        # A build rooted in a second repository is keyed by that repository alone
+        # (`scheduler.repository_keys`) and shared by jobs at other commits of the workspace: it
+        # gets no variable that names another repository, so one that needs it fails here
+        # instead of leaving outputs other jobs would take for theirs.
+        gone = sorted(k for k, v in env.items() if any(archive.names_tree(v, t) for t in withhold))
+        for k in [*gone, rewrite.SOURCE_TREE_ENV]:
+            env.pop(k, None)
+        if gone:
+            print(f"dasteam tree: built from its own repository alone, without {', '.join(gone)}", flush=True)
+            if tree_prep_record is not None:  # said again after a failure (`run_attempt`)
+                tree_prep_record["withheld"] = gone
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
@@ -330,28 +344,36 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     # and build recipe (`scheduler.checkout_key`, sent as `lease`; from an older dispatcher, of the
     # identity): the workspace's and each second repository's, all by the same name, so that only
     # those jobs hold one at once and a checkout taken for others drops its keys; each the one
-    # that holds the outputs the job relies on in it.
+    # that holds the outputs the job relies on in it. A second repository named in
+    # `repository_leases` is leased by its own tree and builds instead (`scheduler.repository_keys`)
+    # and shared by every job of both, one that returns results included.
     lease = str(src.get("lease") or "") or ident
     share = bool(tree.get("share"))
     repo_need = tree.get("repository_need_keys") or {}
+    repo_leases = src.get("repository_leases") or {}
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")), tree=lease, share=share,
                                  need_keys=[str(k) for k in tree.get("need_keys") or []])
         mapped = rewrite.rewrite_run_spec(spec, str(src.get("root")), str(path))
+        trees = {"": [str(src.get("root")), str(path)]}  # by repository: its root at submit and here
         for name in sorted(repos):  # each second repository in its own checkout, its root mapped there
             r = repos[name]
             rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
                                     sync=bool(tree.get("sync")), repository=str(name),
-                                    tree=lease, share=share,
+                                    tree=str(repo_leases.get(name) or lease), share=share or name in repo_leases,
                                     need_keys=[str(k) for k in repo_need.get(name) or []])
             mapped = rewrite.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
+            trees[str(name)] = [str(r.get("root")), str(rpath)]
     except checkouts.KeysGone:
         raise  # a miss, not an unusable checkout (`run_gate`)
     except (checkouts.CheckoutError, gittree.GitError, rewrite.RewriteError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
-                    "ident": ident}, how
+                    "ident": ident,
+                    # Of a build rooted in one repository: the trees of the others, which it runs without.
+                    "withhold": [t for name, ts in trees.items() if name != src["rooted_in"] for t in ts]
+                    if src.get("rooted_in") else []}, how
 
 
 def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, Any], path: str) -> str | None:
@@ -682,7 +704,16 @@ def run_attempt(token_path: str | Path) -> int:
                 except (OSError, ValueError):
                     tree_preparation = {"duration_s": round(wall_s, 3), "file_count": None,
                                         "ok": False, "reason": "tree preparation ended without a result"}
+            withheld = tree_preparation.pop("withheld", None)
             receipt["tree_preparation"] = tree_preparation
+            if withheld and exit_code != 0:
+                try:
+                    with log_path.open("a", encoding="utf-8") as log:
+                        log.write(f"dasteam tree: {', '.join(withheld)} withheld from this build: its checkout is shared "
+                                  "by the repository's tree, so it runs without the job's other repositories "
+                                  "(docs/scheduling.md, \"Build outputs per machine\")\n")
+                except OSError:
+                    pass
         if spec.get("source_identity"):
             try:
                 receipt["source_ident"] = json.loads(

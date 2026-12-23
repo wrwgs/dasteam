@@ -21,10 +21,10 @@ from dasteam.queue import cli as queue_cli
 from dasteam.queue import gittree, source
 from dasteam.queue.checkouts import CheckoutPool
 from dasteam.queue.graph import QueueGraph
-from dasteam.queue.scheduler import build_keys
+from dasteam.queue.scheduler import build_keys, job_keys, repository_keys
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
-from cluster import Cluster
+from cluster import Cluster, shard_log
 from test_git_source import _git, _repo
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -195,10 +195,10 @@ class TestOnAWorker(_Case):
 
 
 class TestOutputsInTheSecondRepository(_Case):
-    """A build whose outputs lie in the second repository (a Cargo build there): a job holds that
-    repository's checkout by its joined source identity, as its workspace's; the build's key is
-    recorded on the checkout its outputs lie in; a job of the same sources that shares the key relies
-    on them there and runs in that checkout, and when no checkout holds them its build runs."""
+    """A build rooted in the second repository (a Cargo build there): that repository's checkout is
+    of its own tree and builds, whatever the workspace is at; the build's key is recorded on the
+    checkout its outputs lie in; a job that shares the key relies on them there and runs in that
+    checkout, and when no checkout holds them its build runs."""
 
     # The build: one line in the log of builds per run (outside the repositories), the checkout it
     # ran in and whether the output was there before (a warm target), then the output.
@@ -250,7 +250,7 @@ class TestOutputsInTheSecondRepository(_Case):
         self.assertEqual((held["keys"], ws["keys"]), ([self.key(jid)], []))
         return w.checkouts_dir / ".checkouts.json", held
 
-    def test_jobs_of_two_identities_reading_one_repository_tree_do_not_hold_one_checkout_at_once(self) -> None:
+    def test_jobs_at_two_commits_of_the_workspace_share_the_second_repositorys_checkout_and_build(self) -> None:
         go = self.root / "go"
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")
@@ -259,23 +259,40 @@ class TestOutputsInTheSecondRepository(_Case):
                 return all(next(s for s in self.job(j)["shards"] if s["shard_id"] == "T")["state"] == "running"
                            for j in jobs)
 
-            # j2 starts while j1 holds its prepared checkout of the second repository (one it could join).
+            # j2 starts while j1 holds its checkout of the second repository.
             j1, _ = self.submit(self.paired, self.shards("j1", go))
             c.run(j1, until=lambda: running(j1))
             (self.ws / "other.txt").write_text("another workspace tree, the same second repository's")
             j2, _ = self.submit(self.paired, self.shards("j2", go))
             self.assertEqual(self.job(j1)["manifest"]["source"]["repositories"]["paired"]["tree"],
                              self.job(j2)["manifest"]["source"]["repositories"]["paired"]["tree"])
-            c.run([j1, j2], until=lambda: running(j1, j2))
+            # T is j2's first shard: its runner leases the checkouts after the dispatcher has it running.
+            c.run([j1, j2], until=lambda: running(j1, j2) and any(j2 in r["jobs"] for r in self.paired_rows(w, j1)))
             rows = self.paired_rows(w, j1)
-            self.assertEqual(sorted(tuple(r["jobs"]) for r in rows), sorted([(j1,), (j2,)]), rows)
+            self.assertEqual([sorted(r["jobs"]) for r in rows], [sorted([j1, j2])], rows)
+            workspaces = [r for r in CheckoutPool(w.checkouts_dir, str(self.git_root), 4).rows() if r["id"] != rows[0]["id"]]
+            self.assertEqual(sorted(tuple(r["jobs"]) for r in workspaces), sorted([(j1,), (j2,)]), workspaces)
             go.write_text("")
             jobs = c.run([j1, j2])
             self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
-            self.assertEqual(c.events("build_shared"), [])
-            self.assertNotEqual(Path(self.used("j1")["path"]).parents[2], Path(self.used("j2")["path"]).parents[2])
+            self.assertEqual([e["job"] for e in c.events("build_shared")], [j2])
+            self.assertEqual(len(self.builds()), 1, self.builds())
+            self.assertEqual(self.used("j1")["path"], self.used("j2")["path"])
 
-    def test_a_job_of_another_identity_takes_the_released_checkout_without_its_keys_and_with_its_target(self) -> None:
+    def test_jobs_at_two_commits_submitted_together_build_once(self) -> None:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            j1, _ = self.submit(self.paired, self.shards("j1"))
+            (self.ws / "other.txt").write_text("another workspace tree, the same second repository's")
+            j2, _ = self.submit(self.paired, self.shards("j2"))
+            jobs = c.run([j1, j2])
+            self.assertEqual([j["state"] for j in jobs], ["done", "done"], json.dumps([j["shards"] for j in jobs]))
+            self.assertEqual(len(self.builds()), 1, self.builds())
+            self.assertEqual(len(self.paired_rows(w, j1)), 1)
+            self.assertEqual(self.used("j1")["path"], self.used("j2")["path"])
+
+    def test_a_later_job_at_another_commit_relies_on_the_build_left_there(self) -> None:
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")
             c.tick_workers()
@@ -284,10 +301,8 @@ class TestOutputsInTheSecondRepository(_Case):
             j2, _ = self.submit(self.paired, self.shards("j2"))
             [job] = c.run(j2)
             self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
-            self.assertEqual(c.events("build_shared"), [])
-            # The checkout of the fewest files differing (none), switched: the target is kept (an
-            # incremental build), the first identity's key is not.
-            self.assertEqual(self.builds(), [f"{held['path']} cold", f"{held['path']} warm"])
+            self.assertEqual([e["job"] for e in c.events("build_shared")], [j2])
+            self.assertEqual(self.builds(), [f"{held['path']} cold"])
             self.assertTrue(self.used("j2")["path"].startswith(held["path"] + "/"))
             [row] = self.paired_rows(w, j2)
             self.assertEqual((row["id"], row["keys"]), (held["id"], [self.key(j2)]))
@@ -326,6 +341,39 @@ class TestOutputsInTheSecondRepository(_Case):
             self.assertEqual(self.used("j2")["text"], "built from dirty")
             self.assertTrue(self.used("j2")["path"].startswith(held["path"] + "/"), self.used("j2"))
 
+    def test_the_build_runs_without_the_variables_that_name_the_workspace(self) -> None:
+        # The task after it, which is not shared by key, has them.
+        env = {"WS": str(self.ws), "FLAGS": f"-I {self.ws}/include -O2", "SIBLING": f"{self.ws}-other", "PLAIN": "x"}
+        names = [*env, "PAIRED_ROOT", "QUEUE_SOURCE_TREE"]
+        dump = f"import json, os, sys; json.dump({{k: os.environ.get(k) for k in {names!r}}}, open(sys.argv[1], 'w'))"
+        shards = self.shards("j1")
+        for sh in shards:
+            sh["env"] = {**sh["env"], **env}
+        shards[0]["cmd"] = [sys.executable, "-c", f"{self.BUILD}; {dump}", str(self.root / "build-env.json")]
+        shards[1]["cmd"] = [sys.executable, "-c", dump, str(self.root / "task-env.json")]
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            c.add_worker("w2")
+            c.tick_workers()
+            jid, _ = self.submit(self.paired, shards)
+            [job] = c.run(jid)
+            self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        built, task = (json.loads((self.root / f"{n}-env.json").read_text()) for n in ("build", "task"))
+        self.assertEqual({k for k, v in built.items() if v is None}, {"WS", "FLAGS", "QUEUE_SOURCE_TREE"}, built)
+        self.assertEqual([k for k, v in task.items() if v is None], [], task)
+
+    def test_a_build_that_needs_the_workspace_fails_and_its_log_says_what_was_withheld(self) -> None:
+        shards = self.shards("j1")[:1]
+        shards[0]["env"]["WS"] = str(self.ws)
+        shards[0]["cmd"] = [sys.executable, "-c", f"{self.BUILD}; open(os.path.join(os.environ['WS'], 'queue.toml'))"]
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            c.add_worker("w2")
+            c.tick_workers()
+            jid, _ = self.submit(self.paired, shards)
+            [job] = c.run(jid)
+            self.assertEqual(job["state"], "failed", json.dumps(job["shards"]))
+            last = shard_log(self.store, job, "B").splitlines()[-1]
+        self.assertIn("WS withheld from this build: its checkout is shared by the repository's tree", last)
+
     def test_when_no_checkout_holds_the_outputs_the_build_runs(self) -> None:
         with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")
@@ -345,6 +393,57 @@ class TestOutputsInTheSecondRepository(_Case):
             self.assertEqual(c.events("build_shared"), [])
             self.assertEqual(len(self.builds()), 2, self.builds())
             self.assertEqual(self.used("j2")["text"], "built from dirty")
+
+
+class TestRepositoryKeys(unittest.TestCase):
+    """`repository_keys`: when a second repository is leased by its own tree and builds."""
+
+    def job(self, *more: dict[str, Any], tree: str = "w1", lib: str = "l1", **fields: Any) -> dict[str, Any]:
+        build = {"id": "B", "kind": "build", "cwd": "/s/lib", "writes": ["/s/lib/target"], "cmd": ["make"], "env": {"WS": "/s/ws"}}
+        return {"id": "j", "manifest": {"workspace": "/s/ws", "shards": [build, *more], "source": {
+            "tree": tree, "root": "/s/ws", "writes": {}, "repositories": {"lib": {"tree": lib, "root": "/s/lib"}}}}, **fields}
+
+    def lease(self, job: dict[str, Any]) -> str | None:
+        return repository_keys(job).leases.get("lib")
+
+    def test_it_is_of_the_repositorys_tree_and_builds_not_of_the_workspace(self) -> None:
+        a, b = self.job(tree="w1"), self.job(tree="w2")
+        self.assertIsNotNone(self.lease(a))
+        self.assertEqual(self.lease(a), self.lease(b))
+        self.assertEqual(build_keys(a), build_keys(b))
+        self.assertNotEqual(job_keys(a).checkout, job_keys(b).checkout)
+        self.assertNotEqual(self.lease(a), self.lease(self.job(lib="l2")))
+        other = self.job()
+        other["manifest"]["shards"][0]["cmd"] = ["make", "all"]
+        self.assertNotEqual(self.lease(a), self.lease(other))
+
+    def test_a_job_that_returns_results_shares_the_repository_and_not_its_workspace(self) -> None:
+        job = self.job({"id": "W", "kind": "task", "writes": ["/s/ws/out"], "cmd": ["gen"]})
+        job["manifest"]["source"]["writes"] = {"W": ["out"]}
+        keys = job_keys(job)
+        self.assertEqual((keys.shares, keys.checkout), (False, "j"))
+        self.assertEqual(self.lease(job), self.lease(self.job()))
+        self.assertEqual(keys.builds, build_keys(self.job()))
+        self.assertEqual(keys.scope({"id": "B@h", "instance_of": "B"}), keys.scope({"id": "B"}))
+        self.assertEqual(keys.scope({"id": "W"}), "j")
+
+    def test_a_repository_other_shards_work_or_write_in_goes_by_the_jobs_own_key(self) -> None:
+        for shard in ({"id": "T", "kind": "task", "cwd": "/s/lib", "cmd": ["make", "check"]},
+                      {"id": "C", "kind": "build", "writes": ["/s/lib/gen"], "cmd": ["gen"]},
+                      {"id": "D", "kind": "build", "cwd": "/s/lib", "writes": ["/s/lib/a", "/s/ws/b"], "cmd": ["gen"]},
+                      {"id": "E", "kind": "build", "cwd": "/s/lib", "writes": ["/s/lib/a"], "cmd": ["gen", "/s/ws/spec"]}):
+            with self.subTest(shard["id"]):
+                job = self.job(shard)
+                self.assertIsNone(self.lease(job))
+                self.assertEqual(job_keys(job).scope({"id": "B"}), job_keys(job).checkout)
+                self.assertNotEqual(build_keys(job)["B"], build_keys(self.job())["B"])
+
+    def test_a_job_that_holds_the_repository_by_another_name_keeps_its_own_key(self) -> None:
+        held = self.job(held_repositories={"lib": "w1 lib:l1 recipe:old"})
+        self.assertIsNone(self.lease(held))
+        self.assertNotEqual(build_keys(held)["B"], build_keys(self.job())["B"])
+        own = self.lease(self.job())
+        self.assertEqual(self.lease(self.job(held_repositories={"lib": own})), own)
 
 
 class TestSourceIdentity(unittest.TestCase):
