@@ -37,7 +37,13 @@ commit in the checkout they now share, which waits for that writer (`writes`, or
 to start one build of a key per checkout and tick, in its own order (`same-key-build`): 6
 scenarios change (6 of 2,064 entries), each a build of the same command and outputs as another
 job's of the same commit that the plan starts in that tick, which now waits for that build
-instead of for memory or pacing; no start changes."""
+instead of for memory or pacing; no start changes. It was made again when placement replaced
+average core drain with timeline `_cores_wait_s` (0 when cores are free now, else earliest end
+of running and placed-ahead work freeing them, with exact finish ties broken by remaining free
+cores in the pass): 31 of 300 scenarios change (6 with strictly more starts, 12 with the same
+started set, and 13 where some shard starts later — 6 of them because a higher-priority shard
+now wins the free cores or slot, and the rest from accurate completion waves or remaining-free-cores
+tie-breaking)."""
 
 from __future__ import annotations
 

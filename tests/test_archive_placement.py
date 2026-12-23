@@ -45,19 +45,20 @@ def _from_home(packed_in: float | None) -> Any:
 
 
 def _workers(*names: str) -> list[WorkerView]:
-    # The coordinator is full for 30 minutes; the workers are free.
-    return [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+    # The coordinator has 21 of 22 cores busy for 30 minutes: 1 free core for a 1-core pack,
+    # while 2-core backlog tasks wait 30 minutes there; the other workers are free.
+    return [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=1800.0)),
             *[_view(n, 16.0) for n in names]]
 
 
 def _backlog(n: int = 40, out_bytes: int | None = None, bound: bool = False, via: str | None = None,
-             output: str = f"{WS}/out", defaulted: bool = False) -> dict[str, Any]:
+             output: str = f"{WS}/out", defaulted: bool = False, task_cores: int = 2) -> dict[str, Any]:
     """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown);
     `bound`: B's outputs are bound to the path they were built at (`bound_outputs`);
     `output`: what B writes; `defaulted`: B declared no outputs, `output` is the default."""
     build = {**_spec("B", kind="build", writes=[output]), **({"bound_outputs": True} if bound else {}),
              **({"outputs_defaulted": True} if defaulted else {})}
-    job = _job("j", [build, *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
+    job = _job("j", [build, *[_spec(f"T{i}", cores=task_cores, after=["B"]) for i in range(n)]],
                states={"B": "done"})
     job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": via,
                            "out_bytes": out_bytes}]
@@ -190,6 +191,63 @@ class TestFetchOrBuild(unittest.TestCase):
             self.assertEqual(res.host_builds, [("j", "B", "mac2")])
             self.assertEqual((res.fetch, res.packs), ({}, []))
             self.assertEqual({p["ready_s"] for p in res.placed.values()}, {600.0})
+
+    def test_a_congested_source_host_adds_its_wait_to_fetch_and_builds_when_sooner(self) -> None:
+        # Coordinator is completely full for 1800 s (no free core for the pack): waiting 1800 s to
+        # pack is slower than a 600 s local build on mac2, so mac2 builds locally instead.
+        full = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+                _view("mac2", 16.0)]
+        res = _plan([_backlog(1)], full, build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual((res.fetch, res.packs), ({}, []))
+        self.assertEqual(_ready(res), {600.0})
+
+        # When one 1-core shard on coordinator finishes in 50 s, pack waits 50 s: fetch finishes
+        # at 50 + PACK_S + FETCH_S < 600 s, so mac2 fetches and includes the 50 s source wait.
+        partial = [_view(COORDINATOR, 22.0, [
+            *_running(COORDINATOR, 21, ends_in_s=1800.0),
+            *_running(COORDINATOR, 1, ends_in_s=50.0),
+        ]), _view("mac2", 16.0)]
+        res2 = _plan([_backlog(1)], partial, build_s=600.0, fetch_from=_from_home(None))
+        self.assertEqual(res2.fetch, {("j", "B", "mac2"): COORDINATOR})
+        self.assertEqual(res2.packs, [("j", "B", COORDINATOR)])
+        self.assertEqual(_ready(res2), {round(50.0 + PACK_S + FETCH_S, 1)})
+
+    def test_a_throttled_source_host_adds_floor_wait_and_external_backpressure_never_fails_shard(self) -> None:
+        # Coordinator has 1 free core but is cpu_throttled until its shards end in 100 s:
+        # 100 s + pack + fetch > 60 s local build, so mac2 builds locally.
+        throttled = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=100.0), backpressure="cpu_throttled"),
+                     _view("mac2", 16.0)]
+        res = _plan([_backlog(1)], throttled, build_s=60.0, fetch_from=_from_home(None))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual((res.fetch, res.packs), ({}, []))
+        self.assertEqual(_ready(res), {60.0})
+
+        # External backpressure on source with nothing running (floor = inf): falls back to local
+        # build and never marks the task `host-build-failed` even when a pending fetch row exists.
+        job = _backlog(1, out_bytes=5_000_000)
+        job["manifest"]["pin"] = {"host": "mac2", "reason": "test external backpressure fallback"}
+        job["build_hosts"].append({"build_id": "B", "host": "mac2", "state": "pending",
+                                   "run": "B@mac2", "via": f"fetch:{COORDINATOR}"})
+        ext_bp = [_view(COORDINATOR, 22.0, [], backpressure="reclaim"), _view("mac2", 16.0)]
+        res2 = _plan([job], ext_bp, build_s=60.0, fetch_from=_from_home(None))
+        self.assertEqual(res2.build_failed, [])
+        self.assertEqual(res2.placed[("j", "T0")]["host"], "mac2")
+        self.assertEqual(res2.placed[("j", "T0")]["ready_s"], 60.0)
+
+    def test_ready_pack_placed_ahead_does_not_double_count_its_own_wait(self) -> None:
+        # B#pack@coordinator is ready earlier than T0 and takes coordinator's 1 free core in the
+        # pass; T0 must see pack_s + fetch_s (10 s), not 2*pack_s + fetch_s (15 s).
+        job = _backlog(1, out_bytes=5_000_000)
+        pid = pack_id("B", COORDINATOR)
+        job["shards"].insert(0, {
+            "shard_id": pid, "instance_of": "B", "state": "ready", "ready_at": 800.0,
+            "archive_source": "tree1", "archive_bytes": 5_000_000,
+        })
+        res = _plan([job], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None),
+                    learned={"queue-archive:pack": 5.0, "queue-archive:fetch": 5.0})
+        self.assertEqual(res.placed[("j", "T0")]["host"], "mac2")
+        self.assertEqual(res.placed[("j", "T0")]["ready_s"], 10.0)
 
 
 if __name__ == "__main__":

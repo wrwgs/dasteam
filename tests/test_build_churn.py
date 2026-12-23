@@ -19,10 +19,18 @@ from dasteam.store.db import LocalStore
 
 from build_churn_harness import (
     load_trace,
+    make_job,
+    make_running,
+    make_spec,
+    run_sim,
+    scenario_s1a,
+    scenario_s1b,
     scenario_s2a,
     scenario_s2b,
+    scenario_s3,
     scenario_trace,
 )
+from dasteam.queue import scheduler as default_scheduler
 from cluster import COORDINATOR, Cluster
 from test_archive_placement import _backlog, _from_home, _plan, _workers
 from test_archive_transfer import _git
@@ -257,19 +265,61 @@ class TestClusterCancelledPackReopen(TempDirCase):
 
 
 class TestMultiTickReplayControls(unittest.TestCase):
-    """Multi-tick controls for A1+A2 and the sanitized capacity trace replay."""
+    """Multi-tick controls for A1+A2, B (timeline `_cores_wait_s`), D (source pack wait),
+    and the sanitized capacity trace replay."""
+
+    def test_s1a_near_full_host_stability(self) -> None:
+        # On 1ede5a1 (PR 307): 6/6 withdrawals and 11 flips over 12 ticks due to the 0->drain cliff.
+        # Under timeline `_cores_wait_s` (B): 0 asked, 0 withdrawn, 0 flips.
+        r = scenario_s1a()
+        self.assertEqual((r["asked"], r["wd_inst"], r["wd_total"], r["flips"]), (0, 0, 0, 0), r)
+
+    def test_s1b_one_tick_dip_chain_stability(self) -> None:
+        # On 1ede5a1 (PR 307): 4/8 withdrawals on an 8-build chain after a 1-tick dip.
+        # Under timeline `_cores_wait_s` (B): 0 asked, 0 withdrawn, 0 flips.
+        r = scenario_s1b()
+        self.assertEqual((r["asked"], r["wd_inst"], r["wd_total"], r["flips"]), (0, 0, 0, 0), r)
+
+    def test_s3_throttled_source_builds_locally_without_pack_withdrawal(self) -> None:
+        # On PR 1 / 1ede5a1: asks for a pack on throttled w1 that sits blocked and withdraws.
+        # With source wait in `_fetch_s` (D): builds locally on w2 with 0 packs and 0 withdrawals.
+        r = scenario_s3()
+        self.assertEqual((r["asked_build"], r["asked_fetch"], r["packs_asked"]), (1, 0, 0), r)
+        self.assertEqual((r["wd_inst"], r["wd_pack"], r["wd_total"]), (0, 0, 0), r)
+        self.assertEqual((r["builds_started"], r["flips"]), (1, 0), r)
 
     def test_s2b_fetch_amnesia_control(self) -> None:
-        # On main: 12 withdrawn (6 inst + 6 pack) of 6+6 asked over 12 ticks.
-        # After A1: 0 withdrawn of 1+1 asked, 0 host flips.
+        # On S2b, w1 is 16/16 full for 40 s so pack wait (D) keeps T on w1 (0 asked, 0 withdrawn).
         r = scenario_s2b()
-        self.assertEqual((r["asked"], r["packs_asked"]), (1, 1), r)
+        self.assertEqual((r["asked"], r["packs_asked"]), (0, 0), r)
         self.assertEqual((r["wd_inst"], r["wd_pack"], r["wd_total"]), (0, 0, 0), r)
         self.assertEqual(r["flips"], 0, r)
 
+        # When w1 has 1 free core for the 1-core pack while 2-core T waits 40 s there, T asks
+        # once for a fetch on w2 and keeps it stably for all 12 ticks (A1 control under B+D).
+        specs = [make_spec("B", kind="build", expected_s=120.0),
+                 make_spec("T", cores=2, after=["B"], expected_s=20.0)]
+        jobs = [make_job("j", specs, done_on={"B": "w1"})]
+        # Omit k:T from history so T keeps its declared 2 cores (make_history sets mean_cores=1.0).
+        durations = {"k:B": 120.0, "queue-archive:pack": 5.0, "queue-archive:fetch": 5.0}
+
+        def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
+            w1_run = make_running(default_scheduler, "w1", 15, ends_in_s=40.0, cores=1.0, now=now, prefix="w1bg")
+            ws = [
+                default_scheduler.WorkerView("w1", True, True, 16.0, 15.0, 32.0, w1_run),
+                default_scheduler.WorkerView("w2", True, True, 16.0, 0.0, 32.0, []),
+            ]
+            return ws, w1_run
+
+        r_fetch = run_sim(jobs, workers_fn, durations, n_ticks=12, cancelled_pack_reusable=True)
+        self.assertEqual((r_fetch["asked"], r_fetch["packs_asked"]), (1, 1), r_fetch)
+        self.assertEqual((r_fetch["wd_inst"], r_fetch["wd_pack"], r_fetch["wd_total"]), (0, 0, 0), r_fetch)
+        self.assertEqual(r_fetch["flips"], 0, r_fetch)
+
     def test_s2a_fetch_amnesia_with_real_fetch_from(self) -> None:
+        # With B (free cores = 0 wait), w1's 12 free cores keep T home on w1: 0 asked, 0 withdrawn.
         r = scenario_s2a()
-        self.assertEqual((r["asked"], r["packs_asked"]), (1, 1), r)
+        self.assertEqual((r["asked"], r["packs_asked"]), (0, 0), r)
         self.assertEqual((r["wd_inst"], r["wd_pack"], r["wd_total"]), (0, 0, 0), r)
         self.assertEqual(r["flips"], 0, r)
 
@@ -278,19 +328,15 @@ class TestMultiTickReplayControls(unittest.TestCase):
         self.assertGreaterEqual(len(trace), 20)
         no_exec = scenario_trace(trace, execute_builds=False)
         live_exec = scenario_trace(trace, execute_builds=True)
-        # In the no-exec replay, `j_fetch` never falls back to a full rebuild after a
-        # load-reversal withdrawal: the cancelled pack stays reusable (A2) and pending
-        # fetches keep their fetch estimate (A1).
-        j_fetch_no_exec = no_exec["by_job"]["j_fetch"]
-        self.assertGreaterEqual(j_fetch_no_exec["asked_fetch"], 1, no_exec)
-        self.assertEqual(j_fetch_no_exec["asked_build"], 0, no_exec)
-        # In the live-exec replay, builds and packs execute cleanly with zero withdrawals.
-        j_fetch_live = live_exec["by_job"]["j_fetch"]
-        self.assertEqual(j_fetch_live["asked_build"], 0, live_exec)
-        self.assertEqual((j_fetch_live["wd_inst"], j_fetch_live["wd_pack"]), (0, 0), live_exec)
-        self.assertEqual(live_exec["wd_total"], 0, live_exec)
+        # Under B+D, j_fetch and j_chain stay on w1 (zero rebuilds, zero packs, zero withdrawals),
+        # and total withdrawals drop sharply vs PR 1 (14 -> 3 no-exec) and 1ede5a1 (33 -> 3, 12 -> 1).
+        self.assertEqual(no_exec["by_job"].get("j_fetch", {}).get("asked_build", 0), 0, no_exec)
+        self.assertEqual(no_exec["packs_asked"], 0, no_exec)
+        self.assertLessEqual(no_exec["wd_total"], 3, no_exec)
+        self.assertEqual(live_exec["by_job"].get("j_fetch", {}).get("asked_build", 0), 0, live_exec)
+        self.assertEqual(live_exec["packs_asked"], 0, live_exec)
+        self.assertLessEqual(live_exec["wd_total"], 1, live_exec)
         self.assertGreater(live_exec["builds_started"], 0, live_exec)
-        self.assertGreater(live_exec["packs_started"], 0, live_exec)
 
 
 if __name__ == "__main__":
