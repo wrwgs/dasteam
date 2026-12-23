@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
-from ..machine_names import MachineNames, read_names
+from ..machine_names import MachineNames, display_names, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -491,9 +491,9 @@ def _submit_manifest(
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
     (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
     results are applied (`source["machine"]`). `token`: the store server's, for an http(s) `remote`
-    (`gittree.remote_env`). Waiting, it reads the machine names before it queues (`read_names`:
+    (`gittree.remote_env`). Waiting, it reads the machine names before it queues (`display_names`:
     the brief names the pin's host by its current name)."""
-    names = read_names(store) if args.wait else None
+    names = display_names(store, "queue") if args.wait else None
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -1468,7 +1468,7 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if not jobs:
         print("(queue idle)")
         return 0
-    names = read_names(store)
+    names = display_names(store, "queue")
     for j in jobs:
         print(_format_job_oneline(j))
         pinned = _pin_words(j, names)
@@ -1515,7 +1515,7 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     if args.full or sid:
         print(_format_job_oneline(job))
-        names = read_names(store)
+        names = display_names(store, "queue")
         if not sid:
             ended = job["state"] in ("done", "failed", "cancelled")
             hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
@@ -1535,8 +1535,8 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for ln in (log or "").splitlines()[-args.tail:]:
                 print(f"    | {ln}")
     else:
-        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=read_names(store), tail_lines=args.tail,
-                                waits=_writes_waits(job), store=store))
+        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=display_names(store, "queue"),
+                                tail_lines=args.tail, waits=_writes_waits(job), store=store))
         for ln in results.summaries(job):
             print(f"  {ln}")
     return 0
@@ -1558,7 +1558,7 @@ def cmd_status(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_wait(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`wait`."""
-    rc, final = _wait_for_job(store, args.job_id, names=read_names(store), quiet=args.quiet or args.json,
+    rc, final = _wait_for_job(store, args.job_id, names=display_names(store, "queue"), quiet=args.quiet or args.json,
                               long_step_s=qcfg.long_step_s, slice_s=_wait_slice(store, args))
     if args.json:
         print(json.dumps(final, indent=2))

@@ -12,14 +12,16 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.daemon.server import ALLOWED_RPC_METHODS
-from dasteam.machine_names import LOCAL, MachineNames, Rename, read_names
+from dasteam.machine_names import LOCAL, MachineNames, Rename, display_names, read_names
 from dasteam.platform import singleton
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
@@ -31,13 +33,15 @@ from dasteam.queue.predictor import weights_path
 from dasteam.queue.rundata import log_files, records_from_logs
 from dasteam.queue.runstore import RunStoreReader, RunStoreWriter, rebuild_owed, runs_path
 from dasteam.queue.train_status import read_status, recover_from_train_log, status_path
-from dasteam.queue.worker import WORKER_STALE_S
+from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.rename_machine import forget_machine, rename_machine, report_lines
 from dasteam.store import machines as store_machines
 from dasteam.store.db import LocalStore
 from dasteam.tui import snapshot
 from dasteam.tui.snapshot import _shard_worker
-from dasteam.util import Conflict, UnknownMethod, UsageError
+from dasteam.util import EX_USAGE, Conflict, UnknownMethod, UsageError, now_ts
+from test_job_placement import QUEUE
+from test_requires import _SubmitCase
 
 T1, T2, T3 = 1_000_000.0, 1_000_100.0, 1_000_200.0  # the three renames of the swap, in order
 SWAP = MachineNames((Rename("allegro", "alo-dev2", T1), Rename("moderato", "mto-dev5", T2),
@@ -564,18 +568,82 @@ class _OldDaemon:
 
 
 class TestOldDaemon(unittest.TestCase):
-    """Deploy order: the store server before its readers. A command reading the names through a
-    daemon from before them is refused with one line naming the restart; the dashboard shows the
-    names as stored, said once."""
+    """Deploy order: the store server before its readers. A reader that draws a conclusion from a
+    logged name, through a daemon from before the names, is refused with one line naming the
+    restart; one that only displays a name (the dashboard, `queue wait`, `list`, `show`) shows the
+    names as stored, said in one line."""
 
-    def test_a_command_is_refused_and_the_dashboard_shows_the_names_as_stored(self) -> None:
+    def test_a_conclusion_is_refused_and_a_display_shows_the_names_as_stored(self) -> None:
         with self.assertRaisesRegex(UsageError, "restart it on the current dasteam"):
             read_names(_OldDaemon())
         err = io.StringIO()
+        said: set[str] = set()
         with contextlib.redirect_stderr(err):
-            self.assertEqual(snapshot._machine_names(_OldDaemon()), MachineNames())
-            self.assertEqual(snapshot._machine_names(_OldDaemon()), MachineNames())
+            self.assertEqual(display_names(_OldDaemon(), "dasteam top", said), MachineNames())
+            self.assertEqual(display_names(_OldDaemon(), "dasteam top", said), MachineNames())
+        self.assertEqual(err.getvalue().count("restart the store daemon"), 1)  # once per store with `said`
+        self.assertTrue(err.getvalue().startswith("dasteam top: method not allowed: machine_names"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(display_names(_OldDaemon(), "queue"), MachineNames())
         self.assertEqual(err.getvalue().count("restart the store daemon"), 1)
+
+
+class TestOldDaemonCommands(_SubmitCase):
+    """The `queue` commands through a store daemon from before the machine names (`_OldDaemon`'s
+    refusal of the RPC on the store the CLI opens): the deploy window, in which the checkout is new
+    and the daemon old."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config('pin_teams = ["default"]', QUEUE)
+        self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("DASTEAM_", "QUEUE_"))}
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
+        self.enterContext(mock.patch.object(LocalStore, "machine_names", _OldDaemon.machine_names))
+
+    def q(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = queue_cli.run_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def end_the_jobs(self, _s: float = 0.0) -> None:
+        """The coordinator's part, in place of the wait's sleep: every active job ends done."""
+        for job in self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10):
+            self.store.update_job_state(job_id=job["id"], state="done", ended_at=now_ts())
+
+    def submit_pinned(self, *extra: str) -> tuple[int, str, str]:
+        return self.q("submit", "--who", "Hector", "--no-notify", "--cwd", str(self.ws), "--no-writes", "--after",
+                      "none", "--pin", "mac2", "--pin-reason", "a trial", *extra, "--", "true")
+
+    def test_submit_wait_completes_and_shows_the_stored_pin(self) -> None:
+        with mock.patch.object(queue_cli.time, "sleep", self.end_the_jobs):
+            rc, out, err = self.submit_pinned("--wait")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pinned to mac2 by Hector: a trial", out)
+        self.assertEqual(err.count("restart the store daemon"), 1, err)
+
+    def test_wait_list_and_show_complete_and_show_the_stored_pin(self) -> None:
+        rc, out, err = self.submit_pinned()
+        self.assertEqual(rc, 0, err)
+        jid = out.split()[0]
+        for argv in (("list",), ("show", jid), ("show", jid, "--full")):
+            rc, out, err = self.q(*argv)
+            self.assertEqual(rc, 0, (argv, err))
+            self.assertIn("pinned to mac2 by Hector: a trial", out, argv)
+            self.assertEqual(err.count("restart the store daemon"), 1, (argv, err))
+        with mock.patch.object(queue_cli.time, "sleep", self.end_the_jobs):
+            rc, out, err = self.q("wait", jid)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pinned to mac2 by Hector: a trial", out)
+        self.assertEqual(err.count("restart the store daemon"), 1, err)
+
+    def test_a_conclusion_from_a_logged_name_is_refused(self) -> None:
+        for argv in (("run-data", "rebuild"), ("train-serve",), ("train-init",), ("train-eval",)):
+            rc, _, err = self.q(*argv)
+            self.assertEqual(rc, EX_USAGE, (argv, err))
+            self.assertIn("restart it on the current dasteam", err, argv)
 
 
 class TestDisplay(unittest.TestCase):

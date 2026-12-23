@@ -237,9 +237,11 @@ naming the staged files (the store did not commit them: nothing of them is in pl
 
 The machine names are read from the store server by the RPC `machine_names` (and
 `record_coordinator`), which a store daemon from before them refuses: deploy the store server
-first. Until it is restarted, a `queue` command that reads the names (`list`, `show`,
-`wait`, `run --wait`, `submit --wait`, `predictor`, `run-data rebuild`, `train-*`) refuses with
-one line naming the restart, before it queues or waits, and the dashboard shows the names as stored. A dispatcher whose run-data file was made before the newest
+first. Until it is restarted, a `queue` command that draws a conclusion from a logged name
+(`predictor`, `run-data rebuild`, `train-*`) refuses with one line naming the restart; one that
+only displays a name (`wait`, `run --wait`, `submit --wait`, `list`, `show`) shows the names as
+stored, with one line on stderr naming the restart, as the dashboard does: a wait running across
+a deploy does not fail. A dispatcher whose run-data file was made before the newest
 rename does not write it (its runs go to the logs) and says that `queue run-data rebuild` is
 owed, as the trainer does.
 

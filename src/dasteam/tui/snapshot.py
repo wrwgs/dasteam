@@ -6,14 +6,13 @@ it to the browser. Neither gathers anything itself, so the two cannot drift apar
 
 from __future__ import annotations
 
-import sys
 from collections import deque
 from dataclasses import asdict
 from typing import Any
 
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
-from ..machine_names import MachineNames
+from ..machine_names import MachineNames, display_names
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..queue import blocked
@@ -25,7 +24,7 @@ from ..queue.train_status import StatusReader, status_path
 from ..queue.worker import WORKER_STALE_S
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import UnknownMethod, fmt_ts, now_ts
+from ..util import fmt_ts, now_ts
 
 # Message bodies longer than this are cut in a snapshot; the web view fetches the rest.
 # A job is shown without its manifest, and its shards with these fields only.
@@ -36,21 +35,6 @@ BODY_PREVIEW = 600
 
 
 _OLD_DAEMON_SAID: set[str] = set()  # the stores whose daemon has no machine names, said once each
-
-
-def _machine_names(store: LocalStore | RemoteStore) -> MachineNames:
-    """The store's machine names; from a store daemon from before them (`machine_names` refused:
-    it holds no rename, as the store server is deployed before its readers) the names as stored,
-    said once on stderr."""
-    try:
-        return MachineNames.from_record(store.machine_names())
-    except UnknownMethod as e:
-        key = getattr(store, "url", "")
-        if key not in _OLD_DAEMON_SAID:
-            _OLD_DAEMON_SAID.add(key)
-            print(f"dasteam top: {e}: worker labels and outcome scores use the machine names as stored; "
-                  f"restart the store daemon on the current dasteam", file=sys.stderr, flush=True)
-        return MachineNames()
 
 
 def _pin(job: dict[str, Any], names: MachineNames) -> dict[str, Any] | None:
@@ -504,7 +488,7 @@ def collect(
     # This machine's services, as its worker measures them (`last_tick.workers`).
     services_gib = sum(sum(float(g) for g in (w.get("services_mem_gib") or {}).values())
                        for w in workers if w.get("online") and w.get("machine") == config.machine.name)
-    names = _machine_names(store)
+    names = display_names(store, "dasteam top", _OLD_DAEMON_SAID)
     if model is not None:
         model = model_status(config, queue_name or "default", model, now, names)
     # Local servers as reported by every container's guards (listeners and the dispatcher).

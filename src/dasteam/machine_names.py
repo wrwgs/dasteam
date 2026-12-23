@@ -18,16 +18,21 @@ dispatcher ran shards itself). The dispatcher records it at start when the queue
 (`record_coordinator`); without it such a run reads as `LOCAL`, never as the reader's own
 machine.
 
-A store daemon from before the table has no `machine_names` RPC: `read_names` refuses then with
-one line naming the restart (deploy the store server before its readers); the dashboard shows the
-names as stored instead (`tui.snapshot.collect`).
+A store daemon from before the table has no `machine_names` RPC (deploy the store server before
+its readers). A reader that draws a conclusion from a logged name (`queue run-data rebuild`, the
+trainer's commands, the predictor's accuracy by machine) reads through `read_names`, which refuses
+then with one line naming the restart. A reader that only displays a name (the dashboard, `queue
+wait`, `run --wait`, `submit --wait`, `list`, `show`) reads through `display_names`, which shows the
+names as stored with one line on stderr: at a deploy the checkout is new before the daemon is
+restarted, and a wait in that window must not fail.
 
-Work: `machine_at` is O(r) for r renames (a handful); nothing here does I/O but `read_names`'s
-one call of the store it is given.
+Work: `machine_at` is O(r) for r renames (a handful); nothing here does I/O but the one call of
+the store `read_names` and `display_names` are given, and `display_names`'s line.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -96,3 +101,20 @@ def read_names(store: Any) -> MachineNames:
     except UnknownMethod:
         raise UsageError("the store daemon has no machine_names (machine names across renames): restart it on "
                          "the current dasteam; the store server is deployed before its readers") from None
+
+
+def display_names(store: Any, reader: str, said: set[str] | None = None) -> MachineNames:
+    """The store's machine names for a reader that only displays a name (module doc): from a store
+    daemon from before them (it holds no rename, as the store server is deployed before its
+    readers) the names as stored, said on stderr in one line headed `reader`; with `said`, once per
+    store (its URL) for a reader that reads them again."""
+    try:
+        return MachineNames.from_record(store.machine_names())
+    except UnknownMethod as e:
+        key = str(getattr(store, "url", ""))
+        if said is None or key not in said:
+            if said is not None:
+                said.add(key)
+            print(f"{reader}: {e}: machine names shown as stored; restart the store daemon on the current dasteam",
+                  file=sys.stderr, flush=True)
+        return MachineNames()
