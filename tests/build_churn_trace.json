@@ -1,0 +1,687 @@
+{
+ "version": 1,
+ "description": "Sanitized 40-tick two-worker capacity trace derived from real queue ticks (generic w1/w2).",
+ "tick_s": 5.0,
+ "ticks": [
+  {
+   "dt_s": 0.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.46,
+     "cpu_used": 9.18,
+     "running": 14,
+     "avail_room_gib": 29.76
+    },
+    "w2": {
+     "cpu_budget": 6.32,
+     "cpu_used": 6.67,
+     "running": 7,
+     "avail_room_gib": 29.55
+    }
+   }
+  },
+  {
+   "dt_s": 2.6,
+   "workers": {
+    "w1": {
+     "cpu_budget": 12.14,
+     "cpu_used": 11.89,
+     "running": 14,
+     "avail_room_gib": 27.97
+    },
+    "w2": {
+     "cpu_budget": 8.52,
+     "cpu_used": 5.41,
+     "running": 6,
+     "avail_room_gib": 31.16
+    }
+   }
+  },
+  {
+   "dt_s": 6.1,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.94,
+     "cpu_used": 8.28,
+     "running": 14,
+     "avail_room_gib": 28.34
+    },
+    "w2": {
+     "cpu_budget": 13.35,
+     "cpu_used": 4.4,
+     "running": 5,
+     "avail_room_gib": 36.88
+    }
+   }
+  },
+  {
+   "dt_s": 7.9,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.72,
+     "cpu_used": 9.3,
+     "running": 16,
+     "avail_room_gib": 36.89
+    },
+    "w2": {
+     "cpu_budget": 16.11,
+     "cpu_used": 3.75,
+     "running": 4,
+     "avail_room_gib": 36.42
+    }
+   }
+  },
+  {
+   "dt_s": 9.3,
+   "workers": {
+    "w1": {
+     "cpu_budget": 12.76,
+     "cpu_used": 13.46,
+     "running": 14,
+     "avail_room_gib": 36.57
+    },
+    "w2": {
+     "cpu_budget": 15.81,
+     "cpu_used": 3.35,
+     "running": 3,
+     "avail_room_gib": 36.45
+    }
+   }
+  },
+  {
+   "dt_s": 12.2,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.51,
+     "cpu_used": 8.94,
+     "running": 12,
+     "avail_room_gib": 37.19
+    },
+    "w2": {
+     "cpu_budget": 15.45,
+     "cpu_used": 1.5,
+     "running": 3,
+     "avail_room_gib": 36.37
+    }
+   }
+  },
+  {
+   "dt_s": 15.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.61,
+     "cpu_used": 6.08,
+     "running": 14,
+     "avail_room_gib": 37.65
+    },
+    "w2": {
+     "cpu_budget": 15.57,
+     "cpu_used": 1.13,
+     "running": 3,
+     "avail_room_gib": 36.74
+    }
+   }
+  },
+  {
+   "dt_s": 18.1,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.14,
+     "cpu_used": 8.43,
+     "running": 15,
+     "avail_room_gib": 37.79
+    },
+    "w2": {
+     "cpu_budget": 14.97,
+     "cpu_used": 0.9,
+     "running": 2,
+     "avail_room_gib": 36.45
+    }
+   }
+  },
+  {
+   "dt_s": 23.9,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.23,
+     "cpu_used": 9.04,
+     "running": 13,
+     "avail_room_gib": 36.72
+    },
+    "w2": {
+     "cpu_budget": 6.34,
+     "cpu_used": 0.89,
+     "running": 2,
+     "avail_room_gib": 35.61
+    }
+   }
+  },
+  {
+   "dt_s": 25.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.23,
+     "cpu_used": 10.94,
+     "running": 13,
+     "avail_room_gib": 36.72
+    },
+    "w2": {
+     "cpu_budget": 14.55,
+     "cpu_used": 0.0,
+     "running": 1,
+     "avail_room_gib": 35.53
+    }
+   }
+  },
+  {
+   "dt_s": 30.6,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.7,
+     "cpu_used": 7.81,
+     "running": 14,
+     "avail_room_gib": 36.9
+    },
+    "w2": {
+     "cpu_budget": 14.55,
+     "cpu_used": 0.0,
+     "running": 1,
+     "avail_room_gib": 34.91
+    }
+   }
+  },
+  {
+   "dt_s": 36.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.5,
+     "cpu_used": 3.65,
+     "running": 13,
+     "avail_room_gib": 37.76
+    },
+    "w2": {
+     "cpu_budget": 14.2,
+     "cpu_used": 0.0,
+     "running": 1,
+     "avail_room_gib": 34.49
+    }
+   }
+  },
+  {
+   "dt_s": 42.1,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.3,
+     "cpu_used": 7.53,
+     "running": 14,
+     "avail_room_gib": 37.08
+    },
+    "w2": {
+     "cpu_budget": 15.2,
+     "cpu_used": 0.0,
+     "running": 1,
+     "avail_room_gib": 34.68
+    }
+   }
+  },
+  {
+   "dt_s": 47.9,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.34,
+     "cpu_used": 5.79,
+     "running": 14,
+     "avail_room_gib": 37.52
+    },
+    "w2": {
+     "cpu_budget": 8.56,
+     "cpu_used": 0.0,
+     "running": 1,
+     "avail_room_gib": 34.86
+    }
+   }
+  },
+  {
+   "dt_s": 53.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.53,
+     "cpu_used": 6.33,
+     "running": 12,
+     "avail_room_gib": 37.44
+    },
+    "w2": {
+     "cpu_budget": 14.11,
+     "cpu_used": 0.0,
+     "running": 2,
+     "avail_room_gib": 35.0
+    }
+   }
+  },
+  {
+   "dt_s": 54.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.53,
+     "cpu_used": 10.44,
+     "running": 12,
+     "avail_room_gib": 37.44
+    },
+    "w2": {
+     "cpu_budget": 13.9,
+     "cpu_used": 0.0,
+     "running": 2,
+     "avail_room_gib": 38.2
+    }
+   }
+  },
+  {
+   "dt_s": 60.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.36,
+     "cpu_used": 8.31,
+     "running": 14,
+     "avail_room_gib": 36.55
+    },
+    "w2": {
+     "cpu_budget": 15.64,
+     "cpu_used": 1.17,
+     "running": 4,
+     "avail_room_gib": 36.2
+    }
+   }
+  },
+  {
+   "dt_s": 62.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.91,
+     "cpu_used": 10.27,
+     "running": 14,
+     "avail_room_gib": 36.53
+    },
+    "w2": {
+     "cpu_budget": 15.37,
+     "cpu_used": 2.2,
+     "running": 5,
+     "avail_room_gib": 36.54
+    }
+   }
+  },
+  {
+   "dt_s": 63.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.49,
+     "cpu_used": 12.97,
+     "running": 14,
+     "avail_room_gib": 32.73
+    },
+    "w2": {
+     "cpu_budget": 16.02,
+     "cpu_used": 3.26,
+     "running": 4,
+     "avail_room_gib": 36.31
+    }
+   }
+  },
+  {
+   "dt_s": 64.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.49,
+     "cpu_used": 12.97,
+     "running": 14,
+     "avail_room_gib": 32.73
+    },
+    "w2": {
+     "cpu_budget": 16.2,
+     "cpu_used": 2.2,
+     "running": 4,
+     "avail_room_gib": 36.32
+    }
+   }
+  },
+  {
+   "dt_s": 65.7,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.46,
+     "cpu_used": 10.77,
+     "running": 13,
+     "avail_room_gib": 33.78
+    },
+    "w2": {
+     "cpu_budget": 15.14,
+     "cpu_used": 2.2,
+     "running": 4,
+     "avail_room_gib": 35.37
+    }
+   }
+  },
+  {
+   "dt_s": 67.4,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.46,
+     "cpu_used": 11.17,
+     "running": 13,
+     "avail_room_gib": 33.78
+    },
+    "w2": {
+     "cpu_budget": 15.63,
+     "cpu_used": 2.45,
+     "running": 3,
+     "avail_room_gib": 35.51
+    }
+   }
+  },
+  {
+   "dt_s": 72.6,
+   "workers": {
+    "w1": {
+     "cpu_budget": 8.24,
+     "cpu_used": 8.54,
+     "running": 11,
+     "avail_room_gib": 29.66
+    },
+    "w2": {
+     "cpu_budget": 15.01,
+     "cpu_used": 2.45,
+     "running": 3,
+     "avail_room_gib": 33.45
+    }
+   }
+  },
+  {
+   "dt_s": 78.4,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.33,
+     "cpu_used": 8.04,
+     "running": 11,
+     "avail_room_gib": 32.13
+    },
+    "w2": {
+     "cpu_budget": 15.04,
+     "cpu_used": 2.45,
+     "running": 3,
+     "avail_room_gib": 33.95
+    }
+   }
+  },
+  {
+   "dt_s": 83.8,
+   "workers": {
+    "w1": {
+     "cpu_budget": 7.32,
+     "cpu_used": 7.57,
+     "running": 10,
+     "avail_room_gib": 29.36
+    },
+    "w2": {
+     "cpu_budget": 15.13,
+     "cpu_used": 2.45,
+     "running": 4,
+     "avail_room_gib": 35.01
+    }
+   }
+  },
+  {
+   "dt_s": 84.8,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.5,
+     "cpu_used": 6.52,
+     "running": 11,
+     "avail_room_gib": 28.22
+    },
+    "w2": {
+     "cpu_budget": 14.88,
+     "cpu_used": 2.0,
+     "running": 15,
+     "avail_room_gib": 35.07
+    }
+   }
+  },
+  {
+   "dt_s": 85.4,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.5,
+     "cpu_used": 8.61,
+     "running": 11,
+     "avail_room_gib": 28.22
+    },
+    "w2": {
+     "cpu_budget": 14.86,
+     "cpu_used": 13.9,
+     "running": 14,
+     "avail_room_gib": 34.86
+    }
+   }
+  },
+  {
+   "dt_s": 86.3,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.5,
+     "cpu_used": 8.61,
+     "running": 11,
+     "avail_room_gib": 28.22
+    },
+    "w2": {
+     "cpu_budget": 13.13,
+     "cpu_used": 13.07,
+     "running": 13,
+     "avail_room_gib": 33.9
+    }
+   }
+  },
+  {
+   "dt_s": 86.8,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.83,
+     "cpu_used": 9.05,
+     "running": 12,
+     "avail_room_gib": 31.71
+    },
+    "w2": {
+     "cpu_budget": 11.13,
+     "cpu_used": 12.15,
+     "running": 12,
+     "avail_room_gib": 33.71
+    }
+   }
+  },
+  {
+   "dt_s": 92.0,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.67,
+     "cpu_used": 7.97,
+     "running": 12,
+     "avail_room_gib": 32.45
+    },
+    "w2": {
+     "cpu_budget": 8.3,
+     "cpu_used": 13.09,
+     "running": 12,
+     "avail_room_gib": 31.39
+    }
+   }
+  },
+  {
+   "dt_s": 97.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.03,
+     "cpu_used": 9.26,
+     "running": 10,
+     "avail_room_gib": 30.56
+    },
+    "w2": {
+     "cpu_budget": 15.06,
+     "cpu_used": 13.01,
+     "running": 14,
+     "avail_room_gib": 30.52
+    }
+   }
+  },
+  {
+   "dt_s": 99.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 9.41,
+     "cpu_used": 7.06,
+     "running": 10,
+     "avail_room_gib": 32.89
+    },
+    "w2": {
+     "cpu_budget": 14.8,
+     "cpu_used": 13.66,
+     "running": 14,
+     "avail_room_gib": 30.39
+    }
+   }
+  },
+  {
+   "dt_s": 104.2,
+   "workers": {
+    "w1": {
+     "cpu_budget": 13.31,
+     "cpu_used": 13.65,
+     "running": 8,
+     "avail_room_gib": 28.17
+    },
+    "w2": {
+     "cpu_budget": 6.91,
+     "cpu_used": 13.22,
+     "running": 13,
+     "avail_room_gib": 29.39
+    }
+   }
+  },
+  {
+   "dt_s": 104.7,
+   "workers": {
+    "w1": {
+     "cpu_budget": 13.31,
+     "cpu_used": 13.65,
+     "running": 8,
+     "avail_room_gib": 28.17
+    },
+    "w2": {
+     "cpu_budget": 6.51,
+     "cpu_used": 12.11,
+     "running": 12,
+     "avail_room_gib": 29.35
+    }
+   }
+  },
+  {
+   "dt_s": 110.3,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.48,
+     "cpu_used": 4.3,
+     "running": 7,
+     "avail_room_gib": 33.53
+    },
+    "w2": {
+     "cpu_budget": 7.58,
+     "cpu_used": 12.08,
+     "running": 12,
+     "avail_room_gib": 28.54
+    }
+   }
+  },
+  {
+   "dt_s": 115.5,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.1,
+     "cpu_used": 2.35,
+     "running": 5,
+     "avail_room_gib": 37.99
+    },
+    "w2": {
+     "cpu_budget": 10.23,
+     "cpu_used": 9.89,
+     "running": 12,
+     "avail_room_gib": 29.29
+    }
+   }
+  },
+  {
+   "dt_s": 120.9,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.44,
+     "cpu_used": 2.71,
+     "running": 4,
+     "avail_room_gib": 38.26
+    },
+    "w2": {
+     "cpu_budget": 9.75,
+     "cpu_used": 10.71,
+     "running": 12,
+     "avail_room_gib": 29.66
+    }
+   }
+  },
+  {
+   "dt_s": 123.1,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.76,
+     "cpu_used": 2.08,
+     "running": 5,
+     "avail_room_gib": 38.28
+    },
+    "w2": {
+     "cpu_budget": 7.22,
+     "cpu_used": 8.4,
+     "running": 11,
+     "avail_room_gib": 29.39
+    }
+   }
+  },
+  {
+   "dt_s": 129.3,
+   "workers": {
+    "w1": {
+     "cpu_budget": 11.59,
+     "cpu_used": 1.67,
+     "running": 4,
+     "avail_room_gib": 38.61
+    },
+    "w2": {
+     "cpu_budget": 7.33,
+     "cpu_used": 8.51,
+     "running": 11,
+     "avail_room_gib": 29.7
+    }
+   }
+  },
+  {
+   "dt_s": 129.6,
+   "workers": {
+    "w1": {
+     "cpu_budget": 10.97,
+     "cpu_used": 1.55,
+     "running": 4,
+     "avail_room_gib": 38.6
+    },
+    "w2": {
+     "cpu_budget": 6.86,
+     "cpu_used": 7.56,
+     "running": 10,
+     "avail_room_gib": 29.5
+    }
+   }
+  }
+ ]
+}
