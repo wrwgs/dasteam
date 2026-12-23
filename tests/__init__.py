@@ -5,7 +5,8 @@ tests.test_x`) does two things, here and nowhere else:
 
 - Every test runs isolated from the host's own configuration: `HOME`, `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `DASTEAM_HOME` name directories of a
-  temporary directory of its own, and no other `DASTEAM_` variable reaches it but the
+  temporary directory of its own, as does `TMUX_TMPDIR`, and no `TMUX` reaches it: the tmux server
+  of the host's managed team is not the one a test addresses. No other `DASTEAM_` variable reaches it but the
   `DASTEAM_TEST_*` inputs of test tools; its environment is restored after it. A host's
   `~/.config/dasteam/config.toml` (a `[machine] remote`, a `url`) never reaches a test.
 - This directory is on `sys.path`, where the tests import their helpers by name (`cluster`, ...).
@@ -26,7 +27,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 # The variables that name where a process finds its configuration and keeps its state.
-ISOLATED = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "DASTEAM_HOME")
+ISOLATED = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "DASTEAM_HOME",
+            "TMUX_TMPDIR")
 
 
 @contextlib.contextmanager
@@ -37,6 +39,8 @@ def isolated_environment() -> Iterator[Path]:
         for name in list(os.environ):
             if name.startswith("DASTEAM_") and not name.startswith("DASTEAM_TEST_"):
                 del os.environ[name]
+        for name in ("TMUX", "TMUX_PANE"):
+            os.environ.pop(name, None)
         with tempfile.TemporaryDirectory(prefix="dasteam-test-") as temporary:
             root = Path(temporary)
             for name in ISOLATED:

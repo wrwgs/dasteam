@@ -1,4 +1,4 @@
-"""The tmux server of a managed team: one fixed socket name on a host (`tmux -L dasteam`).
+"""The tmux server of a managed team: one fixed socket name on a host (what `tmux -L dasteam` names).
 
 Only the `dasteam managed` commands start the server, from the caller's shell, and on Linux with
 a systemd user manager in a scope of its own, so it is in no service's cgroup and no restart of a
@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -75,7 +76,10 @@ class Tmux:
         self.executable = executable
 
     def argv(self, *args: str) -> list[str]:
-        return [self.executable, "-L", self.socket, *args]
+        """Every command names the server by its socket's path. By name (`-L`), tmux looks for the
+        socket in `/tmp` when the directory `TMUX_TMPDIR` names is gone, and so reaches another
+        server than `socket_path`: a test's `kill-server` could end the host's team (#6356)."""
+        return [self.executable, "-S", str(self.socket_path()), *args]
 
     def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         try:
@@ -88,7 +92,7 @@ class Tmux:
         return p
 
     def socket_path(self) -> Path:
-        """Where the server's socket is: `$TMUX_TMPDIR/tmux-<uid>/<socket>`, as tmux places it."""
+        """Where the server's socket is: `$TMUX_TMPDIR/tmux-<uid>/<socket>`, where `tmux -L` has it."""
         base = self.env.get("TMUX_TMPDIR") or "/tmp"
         # tmux resolves links in the directory (macOS: /tmp), and `$TMUX` names the resolved path.
         return Path(os.path.realpath(base)) / f"tmux-{os.getuid()}" / self.socket
@@ -102,11 +106,24 @@ class Tmux:
         """Start the server with dasteam's configuration unless it runs; True when started here."""
         if self.running():
             return False
+        self._make_socket_dir()
         argv = [*systemd_user_scope(), *self.argv("-f", str(CONF), "start-server")]
         p = subprocess.run(argv, env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         if p.returncode != 0 or not self.running():
             raise TmuxError(f"could not start the tmux server: {(p.stderr or p.stdout).strip() or p.returncode}")
         return True
+
+    def _make_socket_dir(self) -> None:
+        """Create the socket's directory, or check that it is this user's alone: tmux does both only
+        for a socket given by name."""
+        directory = self.socket_path().parent
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            st = directory.lstat()
+        except OSError as e:
+            raise TmuxError(f"could not start the tmux server: {e}") from None
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & stat.S_IRWXO:
+            raise TmuxError(f"could not start the tmux server: {directory} is not a directory of this user alone")
 
     def kill_server(self) -> None:
         self.run("kill-server", check=False)
