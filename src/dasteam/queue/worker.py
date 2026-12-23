@@ -697,6 +697,10 @@ class QueueWorker:
         sample_t = time.monotonic()
         self._queue_cpu.sample(sample_t)
         protected_busy = self._protected_busy_cores(sample_t)
+        services_busy = 0.0
+        if self.services.managed:
+            services_busy = self.services.busy_cores(
+                process_table(), {int(e["pgid"]) for e in self._units.values() if e.get("pgid")}, sample_t)
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
 
@@ -936,6 +940,8 @@ class QueueWorker:
         # (before there is an interval, the running units' rates).
         queue_busy = self._queue_cpu.busy_cores()
         queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
+        # What this worker's managed servers run is the queue's load too, though in no shard.
+        queue_busy_cores += services_busy
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
         headroom = float(metrics.mem_headroom_gib or 0.0)
         queue_mem_room = self.containment.queue_mem_room_gib()

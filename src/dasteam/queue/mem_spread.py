@@ -58,11 +58,25 @@ typical still decides admission. Commands whose runs are not exchangeable pass i
 fixture sweep (one command over hundreds of fixtures, in order) passed it at 3 to 3.7 % in a
 replay of 15,102 starts; the remedy there is a finer command identity, not a larger bound.
 
+Bound of few runs. Between those two a command with 5 to 48 runs and no kill has sizes that already
+bound the next run closely: for exchangeable runs it is above the largest of `n` with a chance of
+`1 / (n + 1)`. Only from there to `alpha` a tail has to be assumed, the t's own: a tail of index
+`nu` passes `m` times a size with `m ** -nu` of its chance, so `m = ((1 / (n + 1)) / alpha) **
+(1 / nu)` times the largest size bounds it (`few_runs_bound`). `m` is 2.9 at 5 runs, 1.5 at 20, and
+1 where the order-statistic bound begins. It is taken where it is below the t's quantile, which it
+is for a key that mixes no-op runs and real builds: the t takes the real builds' ratio to the
+no-ops' typical and applies it to the real builds' typical (46 runs of at most 4.5 GiB reserved
+24 GiB, the shard's cap). In a replay of 190,000 recorded runs up to 12-23, the runs of a command
+with 5 to 48 earlier ones passed their private bound at 2.2 % with it and at 2.1 % without, their
+combined one at 0.6 % and 0.3 %, at 0.75 and 0.62 of the memory reserved. With fewer than
+`FEW_MIN` runs the t alone is past the target (3.3 % private), and this bound would add to it.
+
 Reservation. Where the command's order-statistic bound is defined, `bound = max(typ, size_r)`,
 `size_r` its bound of the sizes: no scaling from the typical and no floor (the floor, the
 `floor(alpha * n) + 1`-th largest size, is never above it). Otherwise `bound = max(typ, floor,
 expm1(log1p(typ) + max(0, loc + q * scale)))`, `q` the t quantile at `1 - alpha` (the smallest
-buffer at which the fitted model puts a run's chance of passing its reservation at `alpha`). GiB
+buffer at which the fitted model puts a run's chance of passing its reservation at `alpha`), and at
+most the bound of few runs where the command has one (which is never below the floor). GiB
 in and out. The caller caps it at the shard's cap (a reservation beyond the cap protects nothing).
 A kill (censored score) moves the command's location and scale and its floor, not its typical
 value, and ends its order-statistic bound until it leaves the window.
@@ -102,6 +116,7 @@ W_FAM = 200
 W_ALL = 2000
 GLOBAL_EVERY = 200
 FAM_MIN = 3
+FEW_MIN = 5  # runs from which a command's own largest size bounds its reservation (`few_runs_bound`)
 GLOBAL_MIN = 50
 ITERS = 10
 MIN_SCALE = 0.01  # log1p units: a command that never varies still has a buffer of ~1 % per unit of q
@@ -112,7 +127,8 @@ class Fit(NamedTuple):
     """A fitted score distribution: location and scale (`log1p` units) of the t (or normal), and
     the number of scored runs it was fitted on (the pseudo-runs not counted); for a command's own
     fit, its floor (`floor_gib`, GiB) and the order-statistic bound of its peak sizes
-    (`rank_size_gib`, GiB). The bound is None while its window has too few uncensored runs.
+    (`rank_size_gib`, GiB), None while its window has too few uncensored runs, and until then the
+    bound its few runs give (`few_size_gib`, GiB), None with a kill or too few of them.
     Family and global fits have neither a floor nor a size bound."""
 
     loc: float
@@ -120,6 +136,7 @@ class Fit(NamedTuple):
     n: int
     floor_gib: float | None = None
     rank_size_gib: float | None = None
+    few_size_gib: float | None = None
 
 
 def score(peak_gib: float, typ_gib: float) -> float:
@@ -305,16 +322,28 @@ def rank_bound(uncensored: Sequence[float], n_censored: int, alpha: float) -> fl
     return float(sorted(uncensored)[r - 1])
 
 
+def few_runs_bound(uncensored: Sequence[float], n_censored: int, alpha: float, nu: float | None = NU) -> float | None:
+    """The bound of a command's few runs (module docstring, "Bound of few runs"): the largest of
+    their peaks `uncensored` times `((1 / (n + 1)) / alpha) ** (1 / nu)`, at least 1. None with
+    fewer than `FEW_MIN` runs, with one ended by a memory path (its peak is unknown), and for the
+    normal, which has no tail index. O(n)."""
+    n = len(uncensored)
+    if n < FEW_MIN or n_censored or nu is None:
+        return None
+    return float(max(uncensored)) * max(1.0, (1.0 / ((n + 1) * alpha)) ** (1.0 / nu))
+
+
 def reservation_gib(typ_gib: float, f: Fit, alpha: float, nu: float | None = NU) -> float:
     """The reservation of a run planned at `typ_gib` under the fit `f` (module docstring,
     "Reservation"): the fit's order-statistic bound of the sizes where it has one, else the
-    `1 - alpha` quantile of the peak under the t, at least the fit's floor; never below
-    `typ_gib`. The caller caps it at the shard's cap."""
+    `1 - alpha` quantile of the peak under the t, at least the fit's floor and at most its bound of
+    few runs; never below `typ_gib`. The caller caps it at the shard's cap."""
     if f.rank_size_gib is not None:
         return max(float(typ_gib), f.rank_size_gib)
     q = f.loc + t_quantile(1.0 - alpha, nu) * f.scale
     spread = math.expm1(math.log1p(max(0.0, float(typ_gib))) + max(0.0, q))
-    return max(float(typ_gib), spread, f.floor_gib if f.floor_gib is not None else 0.0)
+    spread = max(spread, f.floor_gib if f.floor_gib is not None else 0.0)
+    return max(float(typ_gib), spread if f.few_size_gib is None else min(spread, f.few_size_gib))
 
 
 # ---------------------------------------------------------------- the fits of a history
@@ -439,7 +468,8 @@ class MemSpread:
                     valid: Callable[[Row], bool]) -> Fit | None:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
         their sizes (`floor_gib`) and the order-statistic bound of their peak sizes
-        (`rank_size_gib`). With no scored runs, use the family's fit."""
+        (`rank_size_gib`), else that of its few runs (`few_size_gib`). With no scored runs, use the
+        family's fit."""
         version = (rows_version(rows), fam[0])
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
@@ -449,8 +479,10 @@ class MemSpread:
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)
             assert own is not None  # a prior and scores: a fit
-            f = own._replace(floor_gib=floor_gib(unc_sizes + cen_sizes, self.alpha),
-                             rank_size_gib=rank_bound(unc_sizes, len(cen_sizes), self.alpha))
+            rank = rank_bound(unc_sizes, len(cen_sizes), self.alpha)
+            f = own._replace(floor_gib=floor_gib(unc_sizes + cen_sizes, self.alpha), rank_size_gib=rank,
+                             few_size_gib=few_runs_bound(unc_sizes, len(cen_sizes), self.alpha, self.nu)
+                             if rank is None else None)
         self._cmd[key_exact] = (version, f)
         return f
 
