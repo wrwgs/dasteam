@@ -60,6 +60,24 @@ class TestWorkerHostCpuInTick(unittest.TestCase):
         self.assertEqual(entry["outside_busy"], state["outside_busy_cores"])
         self.assertEqual(entry["cpu_throttled_cores"], 1.5)
 
+    def test_what_a_managed_server_runs_is_the_queues_load(self) -> None:
+        self.qcfg.managed_services = {"cc": {"cmd": ["ccserver"]}}
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
+        # A server detached into its own session, with a compiler under it; no shard runs.
+        table = [(100, 1, 100, "ccserver"), (101, 100, 100, "rustc")]
+        used = {"s": 0.0}
+        with mock.patch.object(worker.sampler, "sample", return_value=_metrics(5.0)), \
+                mock.patch.object(worker.services, "ensure"), \
+                mock.patch("dasteam.queue.worker.process_table", return_value=table), \
+                mock.patch("dasteam.platform.metrics.session_of", side_effect=lambda pid, pgid: pgid if pid != 1 else 1), \
+                mock.patch("dasteam.queue.services.proc_cpu_seconds", side_effect=lambda pid, reaped: used["s"]):
+            worker.tick()
+            used["s"] = 1e9
+            state = worker.tick()
+        self.assertEqual(state["outside_busy_cores"], 0.0)
+        self.assertGreater(state["queue_busy_cores"], 5.0)
+
     def test_a_worker_that_does_not_report_them_has_none(self) -> None:
         worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
                              containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
