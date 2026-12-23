@@ -25,10 +25,11 @@ from test_archive_transfer import _git
 
 class TestAskWhenTheOutputsBind(unittest.TestCase):
     def test_a_shard_that_waits_longer_for_the_work_ahead_asks_nothing_yet(self) -> None:
-        # The coordinator, which has B's outputs, is full for 30 minutes; mac2 for 500 s, longer
-        # than a fetch of B's outputs there: the shard is placed on mac2 and waits there for its
-        # cores, not for the outputs, so nothing is asked yet; it still needs them there.
-        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+        # The coordinator, which has B's outputs, has 21/22 cores busy for 30 minutes (1 core free
+        # for the pack, 2-core T0 waits 30 minutes); mac2 is full for 500 s, longer than a fetch of
+        # B's outputs there: the shard is placed on mac2 and waits there for its cores, not for the
+        # outputs, so nothing is asked yet; it still needs them there.
+        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=1800.0)),
                    _view("mac2", 16.0, _running("mac2", 16, ends_in_s=500.0))]
         res = _plan([_backlog(1)], workers, build_s=600.0, fetch_from=_from_home(None))
         self.assertEqual(res.placed[("j", "T0")]["host"], "mac2")
@@ -36,7 +37,7 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
 
     def test_a_shard_whose_start_the_outputs_bind_asks_for_them(self) -> None:
-        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=1800.0)),
                    _view("mac2", 16.0, _running("mac2", 16, ends_in_s=5.0))]
         res = _plan([_backlog(1)], workers, build_s=600.0, fetch_from=_from_home(None))
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
@@ -44,22 +45,23 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
 
     def _behind_one_long_shard(self, *jobs: dict[str, Any], **mac2: Any) -> PlanResult:
-        """T0 of `j` and `jobs`; the coordinator, which has B's outputs, is full for 30 minutes, and
-        mac2 runs one 4-core shard for 900 s on its 16 cores: a drain of 225 s, longer than the 8 s
-        build, with 12 cores free."""
+        """T0 (1 core) of `j` and `jobs`; the coordinator, which has B's outputs, is full for
+        30 minutes, and mac2 runs one 4-core shard for 900 s on its 16 cores: 12 cores free."""
         workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
                    _view("mac2", 16.0, _running("mac2", 1, ends_in_s=900.0, cores=4.0), **mac2)]
-        res = _plan([*jobs, _backlog(1)], workers, build_s=8.0, fetch_from=None)
+        res = _plan([*jobs, _backlog(1, task_cores=1)], workers, build_s=8.0, fetch_from=None)
         self.assertEqual(res.placed[("j", "T0")]["host"], "mac2")
-        self.assertGreater(res.placed[("j", "T0")]["start_s"], 8.0)
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
         return res
 
     def test_a_shard_with_its_cores_free_on_a_mostly_idle_host_asks_for_its_builds(self) -> None:
-        self.assertEqual(self._behind_one_long_shard().host_builds, [("j", "B", "mac2")])
+        res = self._behind_one_long_shard()
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual(res.placed[("j", "T0")]["start_s"], 8.0)
+        self.assertEqual(res.placed[("j", "T0")]["finish_s"]["mac2"], 38.0)
 
     def test_shards_placed_earlier_in_the_pass_take_the_free_cores(self) -> None:
-        for n, asked in ((11, [("j", "B", "mac2")]), (12, [])):
+        for n, asked, expected_start in ((11, [("j", "B", "mac2")], 8.0), (12, [], 30.0)):
             first = _job("first", [_spec(f"F{i}") for i in range(n)])
             first["created_at"] = 800.0
             for sh in first["shards"]:
@@ -67,9 +69,23 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
             res = self._behind_one_long_shard(first)
             self.assertEqual({res.placed[("first", f"F{i}")]["host"] for i in range(n)}, {"mac2"})
             self.assertEqual(res.host_builds, asked, n)
+            self.assertEqual(res.placed[("j", "T0")]["start_s"], expected_start, n)
 
     def test_a_shard_with_free_cores_that_waits_longer_for_memory_asks_nothing_yet(self) -> None:
-        self.assertEqual(self._behind_one_long_shard(avail_room_gib=0.2).host_builds, [])
+        res = self._behind_one_long_shard(avail_room_gib=0.2)
+        self.assertEqual(res.host_builds, [])
+        self.assertEqual(res.placed[("j", "T0")]["start_s"], 900.0)
+
+    def test_bound_instance_ahead_consumes_free_cores_for_both_start_and_ask(self) -> None:
+        # A bound build instance on mac2 (12 cores, 60 s) placed earlier in the pass consumes mac2's
+        # remaining 12 free cores and records its 60 s end time, so T0 waits 60 s (> 8 s) and asks nothing.
+        bound = _job("early", [_spec("E", kind="build", cores=12, expected_s=60.0)], states={"E": "done"})
+        bound["created_at"] = 800.0
+        bound["shards"].append({"shard_id": instance_id("E", "mac2"), "instance_of": "E",
+                                "state": "ready", "ready_at": 800.0})
+        res = self._behind_one_long_shard(bound)
+        self.assertEqual(res.placed[("j", "T0")]["start_s"], 60.0)
+        self.assertEqual(res.host_builds, [])
 
 
 class TestWithdraw(TempDirCase):

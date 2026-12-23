@@ -310,15 +310,26 @@ class TestPlacement(_Case):
                          {self.c.coordinator: True, "mac2": True})
 
     def test_the_shards_of_a_job_that_names_no_build_are_placed_each_on_its_own(self) -> None:
-        """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 then has t1
-        ahead of it on mac2 (30 core-s over 8 cores) and finishes sooner here. On mac2 t1 runs in a
-        checkout of the job's commit; nothing binds the job."""
+        """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 also fits
+        in mac2's remaining 7 free cores (tie at 30 s, 7 against 1), so both run on mac2 in a
+        checkout of the job's commit."""
         self.submit("j", NO_BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], self.worker.started), ("done", ["t1"]))
-        self.assertEqual(self.placed("j", "t2")["finish_s"], {self.c.coordinator: 30.0, "mac2": 33.8})
+        self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["t1", "t2"]))
+        self.assertEqual(self.placed("j", "t2")["finish_s"], {self.c.coordinator: 30.0, "mac2": 30.0})
         self.assertEqual({sid: r["tree"] for sid, r in self.rows(job).items()}, {"t1": "host", "t2": "host"})
         self.assertEqual(self.worker.runs[0]["tree"], "host")
+
+    def test_a_no_build_job_splits_across_hosts_when_one_hosts_free_cores_fill(self) -> None:
+        """When each host has 1 free core, t1 takes the coordinator (1 core, ends at 30 s) and t2
+        goes to mac2 (finish 30 s against 60 s): nothing binds the job."""
+        self.worker = FakeTreeWorker(self.store, "mac2", cpu_budget=1.0)
+        self.worker.tick()
+        self.submit("j", NO_BUILD_JOB)
+        job = self.ticks("j")
+        self.assertEqual((job["state"], self.worker.started), ("done", ["t2"]))
+        self.assertEqual(self.placed("j", "t2")["finish_s"], {self.c.coordinator: 60.0, "mac2": 30.0})
+        self.assertEqual({sid: r["tree"] for sid, r in self.rows(job).items()}, {"t1": "host", "t2": "host"})
 
     def test_a_manifest_naming_persistent_tree_runs_with_a_note(self) -> None:
         """`persistent_tree` lost its meaning (every job on a worker runs in a checkout of its
@@ -337,7 +348,7 @@ class TestPlacement(_Case):
         """T1 (8 cores) runs on mac2 for 3 of its ticks and T2 (8 cores) waits (`cpu`) while the
         coordinator is empty (an empty host admits any need): T1 runs to its end on mac2, once."""
         self.worker.script = {"T1": [(3, {})]}
-        shards = [BUILD_JOB[0], *(dict(t, cores=8) for t in BUILD_JOB[1:])]
+        shards = [dict(BUILD_JOB[0], expected_s=60), *(dict(t, cores=8) for t in BUILD_JOB[1:])]
         self.submit("j", shards, cores_budget=16)
         waited = False
         for _ in range(40):
@@ -362,27 +373,28 @@ def _pspec(sid: str, after: list[str] | None = None, kind: str = "task") -> dict
 
 
 class TestBackpressure(unittest.TestCase):
-    """`plan()` alone. The coordinator (4 cores) runs the build p1 of P (1 core, 600 s), whose
-    p2 waits for it: 3 cores are free now, but 150 s of work is ahead there. Q (2 cores, 60 s) is
-    new. mac2 (8 cores) is under backpressure."""
+    """`plan()` alone. The coordinator (4 cores) runs build p1 of P (150 s); Q (2 cores, 60 s)
+    is new. mac2 (8 cores) is under backpressure."""
 
     @staticmethod
     def spec(sid: str, cores: int, expected_s: float, after: list[str] | None = None) -> dict:
         return dict(_pspec(sid, after), cores=cores, expected_s=expected_s)
 
-    def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView]) -> Any:
+    def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView], *,
+             p1_cores: float = 1.0, p1_expected_s: float = 600.0) -> Any:
         p = {"id": "P", "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
              "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": [
-                 dict(self.spec("p1", 1, 600.0), kind="build"), self.spec("p2", 4, 600.0, ["p1"])]},
+                 dict(self.spec("p1", int(p1_cores), p1_expected_s), kind="build"),
+                 self.spec("p2", 4, 600.0, ["p1"])]},
              "shards": [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}]}
         q = {"id": "Q", "state": "queued", "prio": "medium", "who": "alice", "team": "default", "created_at": 150.0,
              "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": [self.spec("q1", 2, 60.0)]},
              "shards": [{"shard_id": "q1", "state": "ready", "ready_at": 150.0}]}
         p1 = RunningShardView(job_id="P", shard_id="p1", who="alice", team="default", prio="medium", writes=[],
-                              pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0, started_at=200.0,
-                              expected_s=600.0, worker=COORDINATOR)
+                              pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=p1_cores, started_at=200.0,
+                              expected_s=p1_expected_s, worker=COORDINATOR)
         workers = [WorkerView(name=COORDINATOR, allow_exclusive=True, checkouts=True,
-                              cpu_budget=4.0, cpu_used=1.0, avail_room_gib=20.0, running=[p1]),
+                              cpu_budget=4.0, cpu_used=p1_cores, avail_room_gib=20.0, running=[p1]),
                    WorkerView(name="mac2", checkouts=True, cpu_budget=8.0,
                               cpu_used=sum(r.counted_cores for r in mac2_running), avail_room_gib=20.0,
                               running=mac2_running, backpressure=mac2_backpressure)]
@@ -390,14 +402,25 @@ class TestBackpressure(unittest.TestCase):
                     cfg=QueueConfig(max_starts_per_tick=8), now=200.0, workers=workers)
 
     def test_a_throttled_host_is_chosen_when_its_load_ends_soon(self) -> None:
-        """mac2 is throttled (CPU) by F, 8 cores ending in 20 s: Q's finish there (20 + 60 s) is
-        sooner than here (after the 150 s ahead), so Q waits for mac2 rather than start here now."""
+        """The coordinator is full for 150 s (4 cores); mac2 is throttled (CPU) by F, 8 cores
+        ending in 20 s: Q's finish there (20 + 60 s) is sooner than here (150 + 60 s), so Q waits
+        for mac2."""
         f = RunningShardView(job_id="F", shard_id="f", who="bob", team="default", prio="medium", writes=[], pools={},
                              bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0, expected_s=30.0,
                              worker="mac2")
-        res = self.plan("cpu_throttled", [f])
+        res = self.plan("cpu_throttled", [f], p1_cores=4.0, p1_expected_s=150.0)
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("Q", "q1")], "cpu_throttled")
+
+    def test_a_host_with_free_cores_starts_now_instead_of_waiting_for_a_throttled_host(self) -> None:
+        """The coordinator runs only 1 core for 600 s (3 cores free); mac2 is throttled for 20 s:
+        Q (2 cores) fits in the coordinator's free cores and starts now."""
+        f = RunningShardView(job_id="F", shard_id="f", who="bob", team="default", prio="medium", writes=[], pools={},
+                             bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0, expected_s=30.0,
+                             worker="mac2")
+        res = self.plan("cpu_throttled", [f], p1_cores=1.0, p1_expected_s=600.0)
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", COORDINATOR)])
+        self.assertEqual(res.placed[("Q", "q1")]["finish_s"], {COORDINATOR: 60.0, "mac2": 80.0})
 
     def test_a_host_under_pressure_from_outside_the_queue_is_never_chosen(self) -> None:
         """mac2 reclaims memory with nothing of the queue running there: no end of work there says
