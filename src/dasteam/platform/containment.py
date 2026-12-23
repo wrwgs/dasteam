@@ -186,17 +186,22 @@ class CgroupV2Backend(ContainmentBackend):
         mem_high_margin_gib: float = 2.0,
         cpu_limit_cores: float | None = None,
     ) -> CgroupV2Backend | None:
-        """The backend for `queue` when `mount/dasteam` is set up and usable here, else None.
+        """The backend for `queue` when `mount/dasteam` is set up and usable here, or this process
+        runs in a delegated systemd unit (`_enter_delegated_unit`: `<unit>/dasteam`), else None.
         Moves this process (a dispatcher) into `dasteam/ctl`: its shards' cgroups go under
         `dasteam/work/<queue>`, and a process can move them there only from inside `dasteam`.
         `mem_limit_gib` caps the queue's shards together (None: no cap), without swap."""
         if sys.platform != "linux" or os.environ.get("DASTEAM_CGROUP", "").lower() in ("off", "0", "false"):
             return None
-        top = mount / DELEGATED
-        ctl, work = top / "ctl", top / "work"
+        top: Path | None = mount / DELEGATED
         try:
-            if not (mount / "cgroup.controllers").is_file() or not top.is_dir():
+            if not (mount / "cgroup.controllers").is_file():
                 return None
+            if not top.is_dir():
+                top = _enter_delegated_unit(mount)
+                if top is None:
+                    return None
+            ctl, work = top / "ctl", top / "work"
             ctl.mkdir(exist_ok=True)
             work.mkdir(exist_ok=True)
             if not set(CONTROLLERS) <= set((work / "cgroup.controllers").read_text(encoding="utf-8").split()):
@@ -204,9 +209,7 @@ class CgroupV2Backend(ContainmentBackend):
             qdir = work / "".join(c if c.isalnum() or c in "-_." else "_" for c in queue)
             for d in (work, qdir):
                 d.mkdir(exist_ok=True)
-                enabled = set((d / "cgroup.subtree_control").read_text(encoding="utf-8").split())
-                if not set(CONTROLLERS) <= enabled:
-                    (d / "cgroup.subtree_control").write_text(" ".join(f"+{c}" for c in CONTROLLERS), encoding="utf-8")
+                _enable_controllers(d)
             if not _own_cgroup(mount).is_relative_to(top):
                 (ctl / "cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
             probe = qdir / f".probe-{os.getpid()}"
@@ -671,6 +674,73 @@ def _own_cgroup(mount: Path) -> Path:
         if len(parts) == 3 and parts[0] == "0":
             return mount / parts[2].lstrip("/")
     return mount
+
+
+def _enable_controllers(cg: Path) -> None:
+    """Hand the controllers to the children of `cg`, which must hold no process itself."""
+    control = cg / "cgroup.subtree_control"
+    if not set(CONTROLLERS) <= set(control.read_text(encoding="utf-8").split()):
+        control.write_text(" ".join(f"+{c}" for c in CONTROLLERS), encoding="utf-8")
+
+
+def _is_delegated(cg: Path) -> bool:
+    """Whether systemd delegated `cg` (`Delegate=yes`): it marks such a unit's cgroup, and
+    leaves everything below it to the unit's processes."""
+    try:
+        return os.getxattr(cg, "user.delegate") == b"1"
+    except (OSError, AttributeError):  # no such mark, or a platform without xattrs
+        return False
+
+
+def _delegated_unit(mount: Path) -> Path | None:
+    """The cgroup of the delegated systemd service this process runs in, else None. The process is
+    in the unit's `DelegateSubgroup=`, or already below its `dasteam`. In the unit's cgroup itself
+    it is refused: once that hands controllers to its children, systemd cannot start the service
+    again while a shard of the previous worker still runs in it (`219/CGROUP`). Never a user
+    manager's (`user@<uid>.service`), delegated to `systemd --user`, which owns what is below it;
+    never the root cgroup, which is all a container's process sees of its own."""
+    rel = _own_cgroup(mount).relative_to(mount).parts
+    if ".." in rel:  # outside this cgroup namespace
+        return None
+    # What is above `dasteam` or, before this process moved there, above its subgroup.
+    above = rel[: rel.index(DELEGATED)] if DELEGATED in rel[:-1] else rel[:-1]
+    if above and above[-1].endswith(".service") and rel[-1] != DELEGATED:
+        unit = mount.joinpath(*above)
+        if not _is_delegated(unit):
+            return None
+        if unit.name.startswith("user@"):
+            print(f"dasteam containment: {unit.name} is delegated to the user's systemd, not to this process: "
+                  "shards run in process groups, without memory caps", file=sys.stderr, flush=True)
+            return None
+        return unit
+    if rel and rel[-1].endswith(".service") and _is_delegated(mount.joinpath(*rel)):
+        print(f"dasteam containment: {rel[-1]} has Delegate= but no DelegateSubgroup= (systemd 254 or newer): "
+              "shards run in process groups, without memory caps", file=sys.stderr, flush=True)
+    return None
+
+
+def _enter_delegated_unit(mount: Path) -> Path | None:
+    """Set up `<unit>/dasteam` in the delegated systemd unit this process runs in, as
+    `dasteam-cgroup-setup` does `<mount>/dasteam` for a host, and return it (None: no such unit).
+    A cgroup with processes cannot hand controllers to its children, so this process, and any an
+    earlier worker of the unit left there, first move into `dasteam/ctl`. Nothing outside the
+    unit's cgroup is written."""
+    unit = _delegated_unit(mount)
+    if unit is None:
+        return None
+    top = unit / DELEGATED
+    procs = top / "ctl" / "cgroup.procs"
+    procs.parent.mkdir(parents=True, exist_ok=True)
+    if not _own_cgroup(mount).is_relative_to(top):
+        procs.write_text(str(os.getpid()), encoding="utf-8")
+    for pid in (unit / "cgroup.procs").read_text(encoding="utf-8").split():
+        try:
+            procs.write_text(pid, encoding="utf-8")
+        except OSError:
+            pass  # it ended; one that stays makes the next step fail
+    _enable_controllers(unit)
+    _enable_controllers(top)
+    return top
 
 
 def backend_for_unit(unit: dict[str, Any], current: ContainmentBackend | None = None) -> ContainmentBackend:
