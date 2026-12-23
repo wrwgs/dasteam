@@ -26,12 +26,13 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
 from dasteam.queue.outcomes import score_line
+from dasteam.queue.cache_prune import ALERT_KIND
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.rundata import log_files, records_from_logs
 from dasteam.queue.runstore import RunStoreReader, RunStoreWriter, rebuild_owed, runs_path
 from dasteam.queue.train_status import read_status, recover_from_train_log, status_path
 from dasteam.queue.worker import WORKER_STALE_S
-from dasteam.rename_machine import forget_machine, rename_machine
+from dasteam.rename_machine import forget_machine, rename_machine, report_lines
 from dasteam.store import machines as store_machines
 from dasteam.store.db import LocalStore
 from dasteam.tui import snapshot
@@ -272,6 +273,30 @@ class TestStore(unittest.TestCase):
         self.store.record_coordinator(queue_name="default", machine="other")  # the first writer's stays
         self.assertEqual(self.store.machine_names()["coordinators"], {"default": "alo-dev2"})
 
+    def cache_alert(self, worker: str) -> str:
+        key = f"{ALERT_KIND}:{worker}:/caches/lake"  # the worker's dedup key (`Worker._prune_caches`)
+        self.store.create_alert(kind=ALERT_KIND, dedup_key=key, detail=f"over its cap on {worker}")
+        return key
+
+    def open_cache_alerts(self) -> list[str]:
+        return sorted(a["dedup_key"] for a in self.store.list_alerts(open_only=True) if a["kind"] == ALERT_KIND)
+
+    def test_rename_resolves_the_old_workers_cache_alerts(self) -> None:
+        for w in ("allegro", "moderato", "allegro-native"):
+            self.worker(w)
+        vm, mac, other = self.cache_alert("allegro"), self.cache_alert("allegro-native"), self.cache_alert("adagio")
+        res = self.store.rename_machine(old="allegro", new="alo-dev2", at=T1)
+        self.assertEqual(res["alerts_resolved"], [vm])  # the VM's; not the Mac's, whose name extends OLD
+        self.assertEqual(self.open_cache_alerts(), [other, mac])
+        self.store.rename_machine(old="moderato", new="mto-dev5", at=T2)
+        self.assertEqual(self.store.rename_machine(old="allegro-native", new="allegro", at=T3)["alerts_resolved"], [mac])
+        # the Mac, now named allegro, has no open alert to read as its own; another worker's is untouched
+        self.assertEqual(self.open_cache_alerts(), [other])
+        # the inverse does not reopen them: resolved is resolved
+        self.store.rename_machine(old="allegro", new="allegro-native", at=T3 + 1)
+        self.store.rename_machine(old="alo-dev2", new="allegro", at=T3 + 2)
+        self.assertEqual(self.open_cache_alerts(), [other])
+
     def test_rename_refusals(self) -> None:
         self.worker("allegro")
         self.worker("adagio")
@@ -362,8 +387,12 @@ class TestCommand(unittest.TestCase):
             rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
         self.assertEqual(self.store_names().renames, ())
         self.write_config(exclude="moderato", name="alo-dev2")
+        store = LocalStore(self.cfg())
+        store.create_alert(kind=ALERT_KIND, dedup_key=f"{ALERT_KIND}:allegro:/caches/lake", detail="over its cap")
+        store.close()
         res = rename_machine(self.cfg(), "allegro", "alo-dev2", at=T1)
         self.assertTrue(Path(res["backup"], "state.db").exists())
+        self.assertIn("; resolved 1 cache-over-cap alerts", "\n".join(report_lines(res)))
         self.assertEqual(self.rows(), {"alo-dev2": 0, "moderato": 1, "allegro-native": 2})
         # train_exclude still names moderato: refused with its line, then read back right
         with self.assertRaisesRegex(UsageError, r"(?s)train_exclude names 'moderato'.*config\.toml:5: train_exclude"):
@@ -557,6 +586,17 @@ class TestDisplay(unittest.TestCase):
         self.assertEqual(queue_cli._attempt_machine(old, SWAP), "alo-dev2")
         self.assertIsNone(queue_cli._attempt_machine({"attempt_host": "bfe7c59face5"}, SWAP))
         self.assertEqual(old["shard_id"], "B@allegro")  # an id stays as stored
+
+    def test_a_pin_is_the_machine_by_its_current_name_at_the_jobs_creation(self) -> None:
+        pin = {"host": "allegro", "reason": "r"}
+        before = {"who": "A", "created_at": T1 - 5, "manifest": {"pin": pin}}
+        after = {**before, "created_at": T3 + 5}
+        self.assertEqual((queue_cli._pin_words(before, SWAP), queue_cli._pin_words(after, SWAP)),
+                         ("pinned to alo-dev2 by A: r", "pinned to allegro by A: r"))
+        self.assertEqual((snapshot._pin(before, SWAP), snapshot._pin(after, SWAP)),
+                         ({"host": "alo-dev2", "reason": "r"}, {"host": "allegro", "reason": "r"}))
+        self.assertEqual(pin["host"], "allegro")  # the stored pin stays as written
+        self.assertIsNone(queue_cli._pin_words({"who": "A", "created_at": 0, "manifest": {}}, SWAP))
 
 
 if __name__ == "__main__":

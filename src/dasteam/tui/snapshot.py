@@ -53,6 +53,15 @@ def _machine_names(store: LocalStore | RemoteStore) -> MachineNames:
         return MachineNames()
 
 
+def _pin(job: dict[str, Any], names: MachineNames) -> dict[str, Any] | None:
+    """The job's pin (`{"host", "reason"}`) with the host by its current name (`machine_at` at
+    the job's creation, like the worker label; the stored pin stays as written); None without one."""
+    pin = (job.get("manifest") or {}).get("pin")
+    if not pin:
+        return None
+    return {**pin, "host": names.machine_at(str(pin["host"]), float(job["created_at"]))}
+
+
 def _shard_worker(sh: dict[str, Any], names: MachineNames) -> str | None:
     """The machine of a shard's latest attempt by its current name (`machine_at` at the attempt's
     start), None without a worker."""
@@ -532,7 +541,7 @@ def collect(
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
             "workers": j_workers,
             # Its pin (`{"host", "reason"}`), None when it has none: the page marks it.
-            "pin": (j.get("manifest") or {}).get("pin"),
+            "pin": _pin(j, names),
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
             "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}

@@ -225,6 +225,9 @@ renames OLD's keys in the trainer's status, appends the dated rename, and remove
 worker lock, attempts directory (moved into the copy) and cgroup on this host. It prints what is
 owed: the run-data rebuild, and on OLD's own host the config's `[machine] name` and the stale
 paths there. A rename is undone by renaming back, the later renames first.
+It resolves OLD's open cache-over-cap alerts (`lake_cache_over_cap:OLD:*`, counted in its
+report): the worker under NEW raises its own at its next pruning while its cache is over the cap,
+and the rename back does not reopen them (resolved is resolved).
 
 A rename stopped after the store's commit (killed before the staged weights and status files,
 `.<name>.rename` beside them, are in place) leaves the store renamed and those files under the
@@ -235,8 +238,8 @@ naming the staged files (the store did not commit them: nothing of them is in pl
 The machine names are read from the store server by the RPC `machine_names` (and
 `record_coordinator`), which a store daemon from before them refuses: deploy the store server
 first. Until it is restarted, a `queue` command that reads the names (`list`, `show`,
-`predictor`, `run-data rebuild`, `train-*`) refuses with one line naming the restart, and the
-dashboard shows the names as stored. A dispatcher whose run-data file was made before the newest
+`wait`, `run --wait`, `submit --wait`, `predictor`, `run-data rebuild`, `train-*`) refuses with
+one line naming the restart, before it queues or waits, and the dashboard shows the names as stored. A dispatcher whose run-data file was made before the newest
 rename does not write it (its runs go to the logs) and says that `queue run-data rebuild` is
 owed, as the trainer does.
 

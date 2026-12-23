@@ -2,9 +2,9 @@
 "Renaming a machine").
 
 A machine's name is renamed where it is live state: the store (`LocalStore.rename_machine`: the
-worker keys, the queues' coordinator, and the dated rename every reader of the logs applies,
-`dasteam.machine_names`), each queue's weights name table (the row follows the machine) and the
-trainer's status file (`by_machine`, `excluded`, `exclude`). History (the logs, the jobs' rows,
+worker keys, OLD's open cache-over-cap alerts (resolved), the queues' coordinator, and the
+dated rename every reader of the logs applies, `dasteam.machine_names`), each queue's weights
+name table (the row follows the machine) and the trainer's status file (`by_machine`, `excluded`, `exclude`). History (the logs, the jobs' rows,
 instance ids `B@H`) stays as written and is read through the rename. The command runs on the
 store's host with every dispatcher, trainer and the store daemon stopped and no job queued or
 running; it refuses before changing anything when NEW is the name of a worker, a coordinator, a
@@ -250,8 +250,8 @@ def _complete_staged(config: DasteamConfig, names: MachineNames) -> dict[str, An
     if (rec is not None and newest is not None and (newest.old, newest.new, newest.at) == (rec["from"], rec["to"], rec["at"])
             and {str(f) for f in found} <= set(rec["files"].values())):
         res = _put_in_place(config, rec)
-        return {"from": newest.old, "to": newest.new, "at": newest.at, "worker_keys_deleted": [], "coordinator_of": [],
-                "completed": True, **res}
+        return {"from": newest.old, "to": newest.new, "at": newest.at, "worker_keys_deleted": [], "alerts_resolved": [],
+                "coordinator_of": [], "completed": True, **res}
     staged = ", ".join(str(f) for f in found) or "none"
     what = (f"the rename {rec['from']} -> {rec['to']} at {fmt_ts(float(rec['at']))}" if rec is not None
             else "no rename (no readable record)")
@@ -329,6 +329,7 @@ def report_lines(res: dict[str, Any]) -> list[str]:
                if res.get("completed_first") else []),
              f"{done} {res['from']} -> {res['to']} at {fmt_ts(res['at'])}; backup {res['backup']}",
              f"  store: deleted {len(res['worker_keys_deleted'])} worker keys"
+             f"; resolved {len(res['alerts_resolved'])} cache-over-cap alerts"
              + (f"; coordinator of {', '.join(res['coordinator_of'])}" if res["coordinator_of"] else ""),
              *(f"  rewrote {f}" for f in res["files"]), *(f"  removed {r}" for r in res["removed"])]
     lines += [f"  owed: {o}" for o in res["owed"]]

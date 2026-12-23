@@ -491,7 +491,9 @@ def _submit_manifest(
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
     (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
     results are applied (`source["machine"]`). `token`: the store server's, for an http(s) `remote`
-    (`gittree.remote_env`)."""
+    (`gittree.remote_env`). Waiting, it reads the machine names before it queues (`read_names`:
+    the brief names the pin's host by its current name)."""
+    names = read_names(store) if args.wait else None
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -597,8 +599,9 @@ def _submit_manifest(
         notes.append(_tell_managers_of_pin(store, queue_name, job))
     for note in notes:
         print(f"queue: {note}", file=sys.stderr)
-    if args.wait:
-        rc, final = _wait_for_job(store, jid, quiet=args.json, long_step_s=qcfg.long_step_s, slice_s=wait_slice_s(who))
+    if names is not None:
+        rc, final = _wait_for_job(store, jid, names=names, quiet=args.json, long_step_s=qcfg.long_step_s,
+                                  slice_s=wait_slice_s(who))
         if args.json:
             print(json.dumps(final, indent=2))
         return rc
@@ -654,13 +657,17 @@ def _pinned_to(host: str, who: str, reason: str) -> str:
     return f"pinned to {host} by {who}: {reason}"
 
 
-def _pin_words(job: dict[str, Any]) -> str | None:
-    """`pinned to <host> by <who>: <reason>` for a pinned job (`queue show`, `list`), else None."""
+def _pin_words(job: dict[str, Any], names: MachineNames) -> str | None:
+    """`pinned to <host> by <who>: <reason>` for a pinned job (`queue show`, `list`), else None.
+    The host is the machine by its current name (`machine_at` at the job's creation; the stored
+    pin stays as written): a rename needs a drained queue, so only an ended job's pin can differ."""
     pin = (job.get("manifest") or {}).get("pin")
-    return _pinned_to(pin["host"], job["who"], pin["reason"]) if pin else None
+    if not pin:
+        return None
+    return _pinned_to(names.machine_at(str(pin["host"]), float(job["created_at"])), job["who"], pin["reason"])
 
 
-def _reason_lines(job: dict[str, Any]) -> list[str]:
+def _reason_lines(job: dict[str, Any], names: MachineNames) -> list[str]:
     """Why the job asked for high priority, a whole host or past a submit rule, and the decision."""
     reasons = (job.get("manifest") or {}).get("reasons") or {}
     status = {
@@ -674,7 +681,7 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
-    pinned = _pin_words(job)
+    pinned = _pin_words(job, names)
     if pinned:  # its shards run only on that host
         lines.append(f"  {pinned}")
     if reasons.get("allow"):
@@ -811,12 +818,12 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
     return rc
 
 
-def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: int = 8,
+def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: MachineNames, tail_lines: int = 8,
                       waits: dict[str, str] | None = None, store: Any = None) -> str:
-    """The job's line, its reasons, running and failed shards (with error lines of their logs as
-    the coordinator keeps them, read from `store`), what shards waiting on writes wait for
-    (`waits`), and, once it ended, its result hints."""
-    lines = [_format_job_oneline(job), *_reason_lines(job)]
+    """The job's line, its reasons (its pin's host read through `names`), running and failed
+    shards (with error lines of their logs as the coordinator keeps them, read from `store`), what
+    shards waiting on writes wait for (`waits`), and, once it ended, its result hints."""
+    lines = [_format_job_oneline(job), *_reason_lines(job, names)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
     for sh in job["shards"]:  # waiting for a host with the capabilities it requires, or its pinned host
@@ -879,10 +886,11 @@ def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = False,
+def _wait_for_job(store: Any, job_id: str, *, names: MachineNames, long_step_s: float, quiet: bool = False,
                   poll_s: float = 1.0, slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
-    """Block until the job ends; print its brief and return its exit code. With `slice_s`, return
-    `EX_TEMPFAIL` after that long with one line of progress and the command to run again."""
+    """Block until the job ends; print its brief (its pin's host read through `names`, which the
+    caller reads before it waits) and return its exit code. With `slice_s`, return `EX_TEMPFAIL`
+    after that long with one line of progress and the command to run again."""
     start = time.monotonic()
     while True:
         job = store.get_job(job_id=job_id)
@@ -898,7 +906,7 @@ def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = 
             else:
                 rc = 1
             if not quiet:
-                print(_format_job_brief(job, long_step_s=long_step_s, store=store))
+                print(_format_job_brief(job, long_step_s=long_step_s, names=names, store=store))
             if rc == EX_BUSY:
                 print(f"queue busy: job {job_id} was denied high while the queue was busy and is refused; you get "
                       "one queue_room mail when the queue has room: then submit it once", file=sys.stderr)
@@ -1463,7 +1471,7 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     names = read_names(store)
     for j in jobs:
         print(_format_job_oneline(j))
-        pinned = _pin_words(j)
+        pinned = _pin_words(j, names)
         if pinned:
             print(f"  {pinned}")
         if args.shards:
@@ -1507,13 +1515,13 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         return 0
     if args.full or sid:
         print(_format_job_oneline(job))
+        names = read_names(store)
         if not sid:
             ended = job["state"] in ("done", "failed", "cancelled")
             hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
-            for ln in [*_reason_lines(job), *(f"  {h}" for h in hints),
+            for ln in [*_reason_lines(job, names), *(f"  {h}" for h in hints),
                        *(f"  {r}" for r in results.summaries(job))]:
                 print(ln)
-        names = read_names(store)
         for sh in job["shards"]:
             if sid and sh["shard_id"] != sid:
                 continue
@@ -1527,7 +1535,7 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for ln in (log or "").splitlines()[-args.tail:]:
                 print(f"    | {ln}")
     else:
-        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
+        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=read_names(store), tail_lines=args.tail,
                                 waits=_writes_waits(job), store=store))
         for ln in results.summaries(job):
             print(f"  {ln}")
@@ -1550,8 +1558,8 @@ def cmd_status(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_wait(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`wait`."""
-    rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
-                              slice_s=_wait_slice(store, args))
+    rc, final = _wait_for_job(store, args.job_id, names=read_names(store), quiet=args.quiet or args.json,
+                              long_step_s=qcfg.long_step_s, slice_s=_wait_slice(store, args))
     if args.json:
         print(json.dumps(final, indent=2))
     return rc

@@ -14,6 +14,7 @@ import sqlite3
 from typing import Any
 
 from ..machine_names import MachineNames, Rename
+from ..queue.cache_prune import ALERT_KIND as CACHE_ALERT_KIND
 from ..util import Conflict, UsageError, now_ts
 
 WORKER_KEY_PREFIX = "worker:"
@@ -41,6 +42,17 @@ def _worker_keys(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT queue_name, key, updated_at FROM queue_meta WHERE key >= ? AND key < ? ORDER BY queue_name, key",
         (prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)),
+    ).fetchall()
+
+
+def _cache_alerts(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
+    """The open cache-over-cap alerts of the worker `name`: dedup key
+    `lake_cache_over_cap:<name>:<cache>` (`queue.worker.Worker._prune_caches`)."""
+    prefix = f"{CACHE_ALERT_KIND}:{name}:"
+    return conn.execute(
+        "SELECT id, dedup_key FROM alerts WHERE kind = ? AND resolved_at IS NULL "
+        "AND substr(dedup_key, 1, ?) = ? ORDER BY id",
+        (CACHE_ALERT_KIND, len(prefix), prefix),
     ).fetchall()
 
 
@@ -121,9 +133,11 @@ class MachinesMixin:
         no worker's, coordinator's or renamed machine's name (a rename's NEW whose worker has not
         published yet), OLD is one of them, and `at` is later than the
         newest rename; then it deletes OLD's worker keys (`worker:OLD:*`, every queue: the
-        worker publishes its state under NEW when it starts), renames OLD where it coordinates a
-        queue and appends the rename `{from: OLD, to: NEW, at}`. The jobs' rows are history and
-        stay as written. Returns what it did."""
+        worker publishes its state under NEW when it starts), resolves OLD's open cache-over-cap
+        alerts (`lake_cache_over_cap:OLD:*`: no worker of OLD resolves them any more, and the
+        worker under NEW raises its own at its next pruning if its cache is still over the cap),
+        renames OLD where it coordinates a queue and appends the rename `{from: OLD, to: NEW,
+        at}`. The jobs' rows are history and stay as written. Returns what it did."""
         old, new = str(old).strip(), str(new).strip()
         if not old or not new or old == new:
             raise UsageError(f"rename-machine: two different names, not {old!r} and {new!r}")
@@ -155,11 +169,15 @@ class MachinesMixin:
                                f"{names.newest_at()}")
             for r in old_keys:
                 conn.execute("DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (r["queue_name"], r["key"]))
+            alerts = _cache_alerts(conn, old)
+            for a in alerts:
+                conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (now, a["id"]))
             coords = {q: (new if m == old else m) for q, m in names.coordinators.items()}
             names = MachineNames((*names.renames, Rename(old, new, float(at))), coords)
             _write(conn, names)
             return {"from": old, "to": new, "at": float(at),
                     "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in old_keys],
+                    "alerts_resolved": [a["dedup_key"] for a in alerts],
                     "coordinator_of": coordinated}
 
     def forget_machine(self, name: str) -> dict[str, Any]:
