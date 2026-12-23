@@ -5,7 +5,8 @@ machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR
 (`<project>.git`), fetched from `<remote>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
-serialises its preparation.
+serialises its preparation and what changes its index (`_tree_locked`; the runs that only read it,
+to make a result or look for undeclared writes, share it).
 
 - Lease: a checkout is of one source identity and build recipe (`tree`, as the dispatcher names it:
   `scheduler.checkout_key`), and every job of both on the host that returns no results runs in it
@@ -94,6 +95,13 @@ class CheckoutPool:
         self.token = token  # the store server's, for an http(s) `url` (`gittree.remote_env`)
 
     # -- the table ---------------------------------------------------------------------------
+    def _read(self) -> list[dict[str, Any]]:
+        try:
+            rows = json.loads(self.table.read_text(encoding="utf-8")).get("checkouts")
+        except (OSError, ValueError, AttributeError):
+            return []
+        return [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)] if isinstance(rows, list) else []
+
     @contextmanager
     def _locked(self) -> Iterator[list[dict[str, Any]]]:
         """The table's rows under its lock; written back when changed."""
@@ -101,11 +109,7 @@ class CheckoutPool:
         fd = os.open(self.root / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                rows = json.loads(self.table.read_text(encoding="utf-8")).get("checkouts")
-            except (OSError, ValueError, AttributeError):
-                rows = []
-            rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)] if isinstance(rows, list) else []
+            rows = self._read()
             before = json.dumps(rows)
             yield rows
             if json.dumps(rows) != before:
@@ -114,8 +118,26 @@ class CheckoutPool:
             os.close(fd)
 
     def rows(self) -> list[dict[str, Any]]:
-        with self._locked() as rows:
-            return [dict(r) for r in rows]
+        """The table's rows, to read only: without its lock, since a write replaces the file whole."""
+        return self._read()
+
+    @contextmanager
+    def _tree_locked(self, cid: str, *, shared: bool = False) -> Iterator[None]:
+        """Checkout `cid`'s lock: exclusive for what changes its index or its commit, `shared` for
+        what only reads them. Who waits for it holds its gate, which every other takes first, so
+        that a stream of readers does not keep a writer out."""
+        fds: list[int] = []
+        try:
+            for name in (f"{cid}.gate", f"{cid}.lock"):
+                fds.append(os.open(self.dir / name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644))
+            gate, lock = fds
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            fcntl.flock(gate, fcntl.LOCK_UN)
+            yield
+        finally:
+            for fd in fds:
+                os.close(fd)
 
     # -- the mirror of a project -------------------------------------------------------------
     def mirror(self, project: str) -> Path:
@@ -263,11 +285,11 @@ class CheckoutPool:
                 row["tree"] = tree
             elif _commit_of(row, job) != commit:
                 raise CheckoutError(f"{what} holds a checkout of {_commit_of(row, job)}, not {commit}")
+            elif row.get("prepared") is not None and row.get("ready_for"):
+                return Path(row["path"]), "reused"  # nothing left to do, so nothing to wait for
             path = Path(row["path"])
             cid = row["id"]
-        fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with self._tree_locked(cid):
             with self._locked() as rows:
                 cur = next((r for r in rows if r["id"] == cid), {})
                 # Prepared within this lease (`ready_for`: by which of its jobs): one it joined, or
@@ -296,48 +318,50 @@ class CheckoutPool:
                     raise CheckoutError(f"the checkout of {what} was released while it was prepared")
                 cur.update(prepared=commit, ready_for=job)
             return path, how
-        finally:
-            os.close(fd)
 
     @contextmanager
-    def job_lock(self, job: str) -> Iterator[str]:
+    def job_lock(self, job: str, *, shared: bool = False) -> Iterator[str]:
         """The id of the checkout job `job` holds here, under that checkout's lock: the lock its
-        preparation holds, so that a result applied to it, or made of it, sees no other shard of
-        the job change its index (`results`). Raises `CheckoutError`."""
+        preparation holds, so that a result applied to it, or made of it (`shared`: many at once),
+        sees no other shard of the job change its index (`results`). Raises `CheckoutError`."""
         cid = next((str(r["id"]) for r in self.rows() if _leased(r, job, "")), None)
         if cid is None:
             raise CheckoutError(f"job {job} holds no checkout on this host")
-        fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with self._tree_locked(cid, shared=shared):
             yield cid
-        finally:
-            os.close(fd)
 
     def lease_record(self, cid: str) -> dict[str, Any]:
         """The lease fields of checkout `cid` (`applied`, `runs`, `undeclared`, `declared`)."""
-        with self._locked() as rows:
-            row = next((r for r in rows if r["id"] == cid), {})
-            return {k: row.get(k) for k in ("applied", "runs", "undeclared", "declared")}
+        row = next((r for r in self.rows() if r["id"] == cid), {})
+        return {k: row.get(k) for k in ("applied", "runs", "undeclared", "declared")}
+
+    def applied(self, job: str) -> set[str]:
+        """The results applied to the checkout job `job` holds here."""
+        return {str(c) for r in self.rows() if _leased(r, job, "") for c in r.get("applied") or []}
 
     def note(self, cid: str, *, applied: list[str] | None = None, run: tuple[str, float, float | None] | None = None,
-             undeclared: list[str] | None = None, declared: tuple[str, list[str]] | None = None) -> None:
+             undeclared: list[str] | None = None, declared: tuple[str, list[str]] | None = None) -> list[str]:
         """Record on checkout `cid`'s lease: results now applied to it, a shard's run (its start,
         and its end once it ended; `runner._run_name` names the shard with its job), undeclared writes
-        reported (once per lease, by the shard that found them), and a job's declared writes
-        (`declared`: no undeclared write of any job holding it)."""
+        reported (once per lease, by the shard that found them first), and a job's declared writes
+        (`declared`: no undeclared write of any job holding it). Returns those of `undeclared`
+        that no shard reported before."""
+        new: list[str] = []
         with self._locked() as rows:
             row = next((r for r in rows if r["id"] == cid), None)
             if row is None:
-                return
+                return new
             if applied:
                 row["applied"] = [*(row.get("applied") or []), *applied]
             if run is not None:
                 row["runs"] = {**(row.get("runs") or {}), run[0]: [run[1], run[2]]}
             if undeclared:
-                row["undeclared"] = [*(row.get("undeclared") or []), *undeclared]
+                seen = set(row.get("undeclared") or [])
+                new = [p for p in undeclared if p not in seen]
+                row["undeclared"] = [*(row.get("undeclared") or []), *new]
             if declared is not None:
                 row["declared"] = {**(row.get("declared") or {}), declared[0]: list(declared[1])}
+        return new
 
     def note_key(self, job: str, repositories: list[str], key: str) -> None:
         """Record build key `key`, whose outputs are now in the checkouts job `job` holds of
@@ -428,7 +452,8 @@ class CheckoutPool:
                 os.rename(row["path"], self.root / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
             except FileNotFoundError:
                 pass
-            (self.dir / f"{row['id']}.lock").unlink(missing_ok=True)
+            for name in ("lock", "gate"):
+                (self.dir / f"{row['id']}.{name}").unlink(missing_ok=True)
             try:
                 mirror = self.mirror(str(row.get("project")))
             except CheckoutError:

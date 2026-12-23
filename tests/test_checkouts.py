@@ -122,6 +122,48 @@ class TestCheckoutPool(_Case):
         self.assertEqual((failed, overlaps), ([], []))
         self.assertEqual(len({str(r["path"]) for r in pool.rows()}), 7)
 
+    def test_readers_share_a_checkout_and_a_waiting_writer_goes_before_later_readers(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        path, _ = self.prepare("j1", snap)
+        order: list[str] = []
+        asks = threading.Event()  # the writer holds the gate and asks for the checkout
+        writers_ops: list[int] = []
+        real = checkouts.fcntl.flock
+
+        def flock(fd: int, op: int) -> None:
+            if threading.current_thread().name == "writer":
+                writers_ops.append(op)
+                if len(writers_ops) == 2:
+                    asks.set()
+            real(fd, op)
+
+        def take(name: str, shared: bool) -> None:
+            with self.pool.job_lock("j1", shared=shared):
+                order.append(name)
+
+        with mock.patch.object(checkouts.fcntl, "flock", flock):
+            with self.pool.job_lock("j1", shared=True):
+                take("beside", True)  # another reader does not wait
+                # Nor does a run of the job whose checkout is prepared.
+                self.assertEqual(self.prepare("j1", snap, sync=False), (path, "reused"))
+                writer = threading.Thread(target=take, args=("writer", False), name="writer")
+                writer.start()
+                self.assertTrue(asks.wait(10))
+                reader = threading.Thread(target=take, args=("later", True))
+                reader.start()
+                reader.join(0.2)
+                self.assertEqual(order, ["beside"])
+            writer.join(10)
+            reader.join(10)
+        self.assertEqual(order, ["beside", "writer", "later"])
+
+    def test_an_undeclared_write_is_new_to_the_first_shard_that_reports_it(self) -> None:
+        self.prepare("j1", self.commit(**{"src.txt": "v2"}))
+        with self.pool.job_lock("j1", shared=True) as cid:
+            self.assertEqual(self.pool.note(cid, undeclared=["x", "y"]), ["x", "y"])
+            self.assertEqual(self.pool.note(cid, undeclared=["y", "z"]), ["z"])
+            self.assertEqual(self.pool.lease_record(cid)["undeclared"], ["x", "y", "z"])
+
     def test_a_checkout_is_reused_with_its_build_outputs_and_without_the_last_jobs_writes(self) -> None:
         c1 = self.commit(**{"src.txt": "v2"})
         path, how = self.prepare("j1", c1)
