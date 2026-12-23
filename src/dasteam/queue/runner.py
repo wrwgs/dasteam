@@ -41,9 +41,9 @@ SHARD_ENV = (
 def secret_env(names: Iterable[str], drop: Iterable[str], keep: Iterable[str]) -> set[str]:
     """Which of the variables `names` hold the host's secrets, by name alone: dasteam's own
     credentials, always, and those with a word of `drop` (`[machine] drop_env`) among the
-    `_`-separated words of the name, in either case, but not those named in `keep` (`pass_env`)."""
+    `_`-separated words of the name, plural or not, in either case, but not those named in `keep` (`pass_env`)."""
     words = "|".join(re.escape(w) for w in drop)
-    secret = re.compile(rf"(?:^|_)(?:{words})(?:_|$)", re.IGNORECASE) if words else None
+    secret = re.compile(rf"(?:^|_)(?:{words})S?(?:_|$)", re.IGNORECASE) if words else None
     kept, own = set(keep), {*CREDENTIAL_ENV, gittree.GIT_TOKEN_ENV}
     return {n for n in names if n in own or (secret is not None and n not in kept and secret.search(n))}
 

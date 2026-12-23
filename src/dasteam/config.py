@@ -32,8 +32,9 @@ UNSAFE_SQLITE_FSTYPES = frozenset({
 
 # The environment variables `load_config` reads a credential from: never a shard's (`runner.secret_env`).
 CREDENTIAL_ENV = ("DASTEAM_TOKEN",)
-# `[machine] drop_env` by default: the words of a variable's name that say it holds a secret.
-SECRET_WORDS = ("TOKEN", "PAT", "SECRET", "PASSWORD", "KEY")
+# `[machine] drop_env` by default: the words of a variable's name, or their plurals, that say it
+# holds a secret. Not AUTH: `SSH_AUTH_SOCK` names a socket.
+SECRET_WORDS = ("TOKEN", "PAT", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "APIKEY")
 
 # A capability's name (`[capabilities]`, a shard's `requires`).
 CAPABILITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

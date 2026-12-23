@@ -289,9 +289,13 @@ class TestWorkerSecretsStayWithTheWorker(unittest.TestCase):
         self.assertEqual(env["GH_TOKEN"], "s2")
 
     def test_the_rule_by_name(self) -> None:
-        names = {*self.HOST, "GITHUB_PAT", "PATH", "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK"}
+        names = {*self.HOST, "GITHUB_PAT", "PATH", "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK",
+                 "API_TOKENS", "SIGNING_KEYS", "APP_SECRETS", "DB_PASSWD", "GOOGLE_APPLICATION_CREDENTIALS",
+                 "AWS_CREDENTIAL_FILE", "OPENAI_APIKEY"}
         secret = {"DASTEAM_TOKEN", "GH_TOKEN", "SOME_API_KEY", "db_password", "JOB_TOKEN", "KEPT_TOKEN", "GITHUB_PAT",
-                  "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY"}
+                  "KEY", "DASTEAM_GIT_TOKEN", "AWS_SECRET_ACCESS_KEY", "API_TOKENS", "SIGNING_KEYS", "APP_SECRETS",
+                  "DB_PASSWD", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_CREDENTIAL_FILE", "OPENAI_APIKEY"}
+        self.assertFalse(secret & {"PATH", "TOKENIZERS_DIR", "SSH_AUTH_SOCK"})  # these stay
         self.assertEqual(runner.secret_env(names, self.load("").machine.drop_env, []), secret)
         self.assertEqual(runner.secret_env(names, [], []), {"DASTEAM_TOKEN", "DASTEAM_GIT_TOKEN"})
 
