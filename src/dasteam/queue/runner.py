@@ -639,7 +639,8 @@ def run_attempt(token_path: str | Path) -> int:
     finally:
         wall_s = max(0.01, time.monotonic() - start_mono)
         # When the command's exit was seen (by the poll above, every 0.25 s, or after a kill): the
-        # final reap starts here too (only `getrusage` lies between), so it has no time of its own.
+        # final reap starts here too (only `getrusage` and the unit's CPU counters lie between), so it
+        # has no time of its own.
         exit_at = now_ts()
         private_peak_gib = peak_gib
         rss_available = False
@@ -657,6 +658,8 @@ def run_attempt(token_path: str | Path) -> int:
                 cpu_s = ru_cpu
         except Exception:
             pass
+        # Over the command's run, as `wall_s` and `cpu_s` are, so before the reap of survivors.
+        cpu_contention = backend.unit_cpu_contention(unit)
 
         # Reap any detached survivors and inspect OOM events before cleaning up the cgroup
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
@@ -694,6 +697,7 @@ def run_attempt(token_path: str | Path) -> int:
             "mean_gib": round(min(peak_gib, mem_gib_s / sampled_s), 4) if sampled_s > 0 else None,
             "peak_at_s": None if peak_at_s is None else round(peak_at_s, 2),
             "cpu_s": round(cpu_s, 3),
+            **cpu_contention,
             "ended_at": now_ts(),
         }
         if spec.get("tree"):
