@@ -40,6 +40,7 @@ from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .runner import secret_env
 from .services import MachineServices
+from .speed import SpeedProbe
 from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_admission_backpressure,
                         reclaim_thrashing)
 
@@ -256,6 +257,9 @@ class QueueWorker:
         # host's config), run once on the prober's thread when this worker first sees them, and
         # again only when they change; their result is published in the state (`capabilities`).
         self._prober = Prober()
+        # This machine's single-thread speed (`speed.py`), measured once per start (`serve`) on a
+        # thread of its own and published in the state (`bench_s`, `bench_at`) once it is done.
+        self._speed = SpeedProbe()
 
     def _acquire_lock(self) -> None:
         lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
@@ -461,6 +465,8 @@ class QueueWorker:
             "nice": int(spec.get("nice", 12)),
             "timeout_s": spec.get("timeout_s"),
             "tree_prepare_timeout_s": spec.get("tree_prepare_timeout_s", 600.0),
+            # How its timeout was scaled (`speed.AttemptTimeout`), which a timeout's kill names.
+            **({"timeout": spec["timeout"]} if isinstance(spec.get("timeout"), dict) else {}),
             # Archive transfer (`archive`): that the runner records the tree's source identity,
             # and a pack or fetch row's action and archive directory (mapped into the checkout by
             # the runner).
@@ -1078,6 +1084,9 @@ class QueueWorker:
             probed = self._prober.result()
             if probed is not None:  # absent while the probes run: the empty set
                 state["capabilities"] = probed.to_dict()
+        speed = self._speed.result()
+        if speed is not None:  # its timeout factor's input (`speed.py`); absent until measured
+            state["bench_s"], state["bench_at"] = speed
         self._receipts_published.intersection_update(self._receipts)
         publish_at = now_ts()
         for tok, rec in self._receipts.items():
@@ -1215,6 +1224,7 @@ class QueueWorker:
         keep_awake = KeepAwake(enabled=self.config.machine.keep_awake and not once)
         keep_awake.start()
         try:
+            self._speed.start()
             self.services.start_all()
             print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
             for note in self.config.machine.notes:

@@ -22,7 +22,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 52
+SCHEMA_VERSION = 53
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -125,6 +125,10 @@ CREATE TABLE IF NOT EXISTS shards (
     -- server, its files, the undeclared writes, and the state of its apply to the submitter's
     -- workspace; docs/queue.md "Writes and results back").
     result TEXT,
+    -- A placed attempt's timeout (JSON, `queue.speed.AttemptTimeout`): the timeout in seconds of the
+    -- queue's reference machine, the factor of the machine it was placed on, and the effective
+    -- limit there (docs/queue.md "Timeouts per machine"); null: placed before the scaling.
+    attempt_timeout TEXT,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -700,6 +704,10 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     "WHERE approval = 'pending' AND state IN ('done','failed','cancelled')"
                 )
             # 52: the table `machine_names`, created by the schema script.
+            if cur < 53:
+                scols = {r[1] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
+                if "attempt_timeout" not in scols:
+                    conn.execute("ALTER TABLE shards ADD COLUMN attempt_timeout TEXT")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

@@ -23,6 +23,7 @@ from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
 from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, log_files, record_from_series, run_events
 from . import capabilities as caps
+from . import speed
 from . import source
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
@@ -380,6 +381,9 @@ class Dispatcher:
         # gets in its command and runs; what was last published in the queue's `capabilities` key.
         self._probes: dict[str, str] = dict(config.capabilities)
         self._caps_published: dict[str, Any] | None = None
+        # Each machine's latest measured speed (`speed.SpeedTable`, the queue's `machine_speed`
+        # key), read every tick (`_record_speeds`): the input of its timeout factor.
+        self._speeds = speed.SpeedTable({})
 
     def _publish_probes(self) -> None:
         """Publish the probes of `[capabilities]` in the queue's `capabilities` key when they
@@ -388,6 +392,50 @@ class Dispatcher:
         if value != self._caps_published:
             self.store.set_queue_meta(self.queue_name, caps.META_KEY, value)
             self._caps_published = value
+
+    def _record_speeds(self, worker_states: dict[str, dict[str, Any]]) -> None:
+        """Read the stored speed table and record in it each worker's speed measured since
+        (`bench_s` taken at `bench_at`, once per worker start): a value replaces the stored one
+        only when it was measured later. A speed that moved by more than `speed.ALERT_CHANGE`
+        against the stored one raises one alert (`speed.ALERT_KIND`, per machine)."""
+        table = speed.SpeedTable.from_record(self.store.get_queue_meta(self.queue_name, speed.META_KEY))
+        changed = False
+        ref = self.qcfg.timeout_reference
+        for wname, st in sorted(worker_states.items()):
+            try:
+                bench, at = float(st["bench_s"]), float(st["bench_at"])
+            except (KeyError, TypeError, ValueError):
+                continue  # not measured yet, or a worker from before the measurement
+            old = table.machines.get(wname)
+            if bench <= 0 or (old is not None and at <= float(old["at"])):
+                continue
+            new_table = table.with_entry(wname, bench, at)
+            if old is not None and abs(bench / float(old["bench_s"]) - 1.0) > speed.ALERT_CHANGE:
+                moved = (bench / float(old["bench_s"]) - 1.0) * 100.0
+                if ref and wname == ref:
+                    effect = "it is the timeout reference: every machine's timeout factor moves with it"
+                else:
+                    effect = (f"timeout factor x{table.factor(wname, ref):.2f} -> x{new_table.factor(wname, ref):.2f}"
+                              + (f" against {ref}" if ref else " (no timeout_reference: factor 1)"))
+                self.store.create_alert(
+                    kind=speed.ALERT_KIND, dedup_key=f"{speed.ALERT_KIND}:{self.queue_name}:{wname}",
+                    detail=(f"machine {wname}: single-thread speed moved {moved:+.0f}% at its worker's start "
+                            f"(bench {float(old['bench_s']):.3f} s -> {bench:.3f} s); {effect}"),
+                )
+            table, changed = new_table, True
+        if changed:
+            self.store.set_queue_meta(self.queue_name, speed.META_KEY, table.to_record())
+        self._speeds = table
+
+    def _attempt_timeout(self, spec: dict[str, Any], machine: str) -> speed.AttemptTimeout:
+        """The timeout of an attempt of `spec` placed on `machine` (`speed.AttemptTimeout`): the
+        declared timeout under the ceiling, in seconds of the queue's reference machine, scaled by
+        `machine`'s factor; the checkout preparation's limit likewise."""
+        declared = spec.get("timeout_s")
+        ref = self.qcfg.timeout_reference
+        return speed.AttemptTimeout.place(
+            machine, self.qcfg.shard_timeout_s(declared), declared, self.qcfg.tree_prepare_timeout_s,
+            self._speeds.factor(machine, ref), ref)
 
     def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
         """Log each limit a worker restored (its state's `limits_restored`, by id) as one
@@ -771,6 +819,8 @@ class Dispatcher:
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
         shard_env = self._build_shard_env(job, cand, attempt_n, token)
+        # Its timeout there, fixed now and recorded on the attempt (`speed.py`).
+        timeout = self._attempt_timeout(cand.spec, worker_name)
         run_spec: dict[str, Any] = {
             "token": token,
             "job_id": job["id"],
@@ -780,8 +830,9 @@ class Dispatcher:
             "cwd": cand.spec["cwd"],
             "cores": cand.spec["cores"],
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
-            "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
-            "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
+            "timeout_s": timeout.effective_s,
+            "tree_prepare_timeout_s": timeout.prepare_s,
+            "timeout": timeout.to_record(),  # what a timeout's kill names
             **self._archive_fields(job, cand.spec),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
@@ -843,7 +894,7 @@ class Dispatcher:
             **default, cap_gib=round(cap_gib, 2),
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
-            tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot,
+            tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot, timeout=timeout.to_record(),
             **self._start_fields(cand, bound_gib, attempt_n, predicted),
         )
         self._credit.start((job["id"], cand.shard_id), now)
@@ -869,6 +920,7 @@ class Dispatcher:
                 "attempt_token": token,
                 "attempt_host": f"{REMOTE_HOST_PREFIX}{worker_name}",
                 "tree": cand.tree,
+                "attempt_timeout": timeout.to_record(),
             }],
             build_hosts=[r for r in [self._build_row(job, cand.shard_id, "running", worker_name, now, cand.tree)] if r],
         )
@@ -1762,6 +1814,7 @@ class Dispatcher:
         jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
         self._sweep_sources(now)
         worker_states, online_workers, prev_cmds = self._load_workers(now)
+        self._record_speeds(worker_states)
         self._note_held(jobs, worker_states)
         next_runs: dict[str, dict[str, dict[str, Any]]] = {}
         next_kills: dict[str, set[str]] = {}
@@ -2101,6 +2154,8 @@ class Dispatcher:
                 sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
             **self._workload_fields(sr.spec),
             **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
+            # A timeout's kill: the timeout it had there (`speed.AttemptTimeout`), both numbers.
+            **({"timeout": sr.sh.get("attempt_timeout")} if rec.get("timed_out") else {}),
         )
         self.estimator.on_end((jr.job["id"], sr.sid), sr.att_n, state=final_sh_state, wall_s=wall_s,
                           mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=st.now)
@@ -2201,7 +2256,7 @@ class Dispatcher:
                 counted_cores=counted_cores,
                 started_at=sr.started_at,
                 expected_s=sr.est.expected_s,
-                timeout_s=sr.spec.get("timeout_s"),
+                timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                 idempotent=bool(sr.spec.get("idempotent")),
                 worker=sr.wname,
                 **_mapped_fields(
@@ -2242,7 +2297,7 @@ class Dispatcher:
                 counted_cores=sr.est.cores,
                 started_at=sr.started_at,
                 expected_s=sr.est.expected_s,
-                timeout_s=sr.spec.get("timeout_s"),
+                timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                 idempotent=bool(sr.spec.get("idempotent")),
                 worker=sr.wname,
                 **_mapped_fields(sr.est, jr.job["id"], resident=0.0),
@@ -2308,7 +2363,7 @@ class Dispatcher:
                     counted_cores=sr.est.cores,
                     started_at=sr.started_at,
                     expected_s=sr.est.expected_s,
-                    timeout_s=sr.spec.get("timeout_s"),
+                    timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                     idempotent=bool(sr.spec.get("idempotent")),
                     worker=sr.wname,
                     **_mapped_fields(sr.est, jr.job["id"], resident=0.0),

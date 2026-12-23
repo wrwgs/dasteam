@@ -295,6 +295,7 @@ class QueueMixin:
             d["shards"] = [dict(s) for s in shards]
             for s in d["shards"]:
                 s["result"] = json.loads(s["result"]) if s.get("result") else None
+                s["attempt_timeout"] = json.loads(s["attempt_timeout"]) if s.get("attempt_timeout") else None
             d["build_hosts"] = [dict(r) for r in conn.execute(
                 "SELECT build_id, host, state, run, tree, started_at, ended_at, via, source, out_bytes FROM build_hosts "
                 "WHERE job_id = ? ORDER BY build_id, host", (job_id,)).fetchall()]
@@ -592,11 +593,13 @@ class QueueMixin:
                     "archive_source",
                     "archive_bytes",
                     "result",
+                    "attempt_timeout",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")
                         val = sh[col]
-                        sh_params.append(json.dumps(val, sort_keys=True) if col == "result" and val is not None else val)
+                        sh_params.append(json.dumps(val, sort_keys=True)
+                                         if col in ("result", "attempt_timeout") and val is not None else val)
                 if sh_sets:
                     sh_params.extend([job_id, sh["shard_id"]])
                     conn.execute(

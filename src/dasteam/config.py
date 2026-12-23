@@ -144,6 +144,10 @@ class QueueConfig:
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     tree_prepare_timeout_s: float = 600.0  # separate limit for a run's checkout preparation on a worker
+    # The machine whose seconds the queue's timeouts are written in (`queue/speed.py`): each
+    # machine scales them by its measured speed against this one's, never below 1. None: no
+    # scaling (factor 1 everywhere).
+    timeout_reference: str | None = None
     # The git server (`queue/source.py`): the directory of the bare repositories on the
     # coordinator (None: it keeps none, and jobs carry no commit), and the largest untracked file and the
     # total of the untracked files a job's commit takes; more refuses the submit.
@@ -677,6 +681,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     if qc.submit_untracked_total_mib <= 0:
         raise ValueError(f"queues.{name}.submit_untracked_total_mib must be positive")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
+    if "timeout_reference" in raw:
+        ref = raw["timeout_reference"]
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError(f"queues.{name}.timeout_reference must be a machine's name")
+        qc.timeout_reference = ref.strip()
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
     if "job_cap" in raw:

@@ -2,14 +2,15 @@
 "Renaming a machine").
 
 A machine's name is renamed where it is live state: the store (`LocalStore.rename_machine`: the
-worker keys, OLD's open cache-over-cap alerts (resolved), the queues' coordinator, and the
+worker keys, OLD's open cache-over-cap alerts (resolved), the queues' coordinator, the machine's
+measured speed (`queue.speed`), and the
 dated rename every reader of the logs applies, `dasteam.machine_names`), each queue's weights
 name table (the row follows the machine) and the trainer's status file (`by_machine`, `excluded`, `exclude`). History (the logs, the jobs' rows,
 instance ids `B@H`) stays as written and is read through the rename. The command runs on the
 store's host with every dispatcher, trainer and the store daemon stopped and no job queued or
 running; it refuses before changing anything when NEW is the name of a worker, a coordinator, a
 weights row or a status key, and while this host's config still names OLD where it must name NEW
-(`[machine] name`, a queue's `train_exclude`), printing the line to change. It copies the store,
+(`[machine] name`, a queue's `train_exclude` or `timeout_reference`), printing the line to change. It copies the store,
 the weights and the status files first, then records the rename it stages (`staged.json` in
 `<home>/rename-machine/`), writes the files beside their places (`.<name>.rename`), commits the
 store and puts the files in place, so a refusal leaves everything as it was. A run stopped after
@@ -109,8 +110,8 @@ def _key_lines(config: DasteamConfig, name: str, *, value: bool) -> list[str]:
 def config_owed(config: DasteamConfig, old: str, new: str, status_exclude: dict[str, dict[str, Any]]) -> list[str]:
     """What this host's config must say before the rename, read back from its files: no
     `[machine] name` of OLD, and each queue's `train_exclude` naming NEW where the trainer's
-    status (its `exclude` as last written) names OLD, with the same bound. Empty when it reads
-    back right."""
+    status (its `exclude` as last written) names OLD, with the same bound, and no queue's
+    `timeout_reference` of OLD. Empty when it reads back right."""
     owed: list[str] = []
     if config.machine.name == old:
         owed.append(f'[machine] name is {old!r}: set `[machine] name = "{new}"` (and drop `[queue] local_name` and '
@@ -121,6 +122,9 @@ def config_owed(config: DasteamConfig, old: str, new: str, status_exclude: dict[
         if old in ex:
             owed.append(f"[queues.{q}] train_exclude names {old!r}: rename the key to {new!r}")
             owed += [f"  {ln}" for ln in _key_lines(config, old, value=False)]
+        if config.queue_config(q).timeout_reference == old:
+            owed.append(f'[queues.{q}] timeout_reference names {old!r}: set `timeout_reference = "{new}"`')
+            owed += [f"  {ln}" for ln in _key_lines(config, old, value=True)]
         before = status_exclude.get(q) or {}
         if old in before and (new not in ex or ex[new] != before[old]):
             owed.append(f"[queues.{q}] train_exclude must name {new!r} with the bound {old!r} had "
@@ -325,14 +329,16 @@ def forget_machine(config: DasteamConfig, name: str) -> dict[str, Any]:
 def report_lines(res: dict[str, Any]) -> list[str]:
     if "to" not in res:
         return [f"forgot machine {res['machine']}: deleted {len(res['worker_keys_deleted'])} worker keys "
-                f"({', '.join(res['worker_keys_deleted'])})"]
+                f"({', '.join(res['worker_keys_deleted'])})"
+                + (f" and its measured speed (queue {', '.join(res['speed_of'])})" if res.get("speed_of") else "")]
     done = "completed the rename a stopped run left staged:" if res.get("completed") else "renamed machine"
     lines = [*([f"completed first the rename a stopped run left staged: {res['completed_first']}"]
                if res.get("completed_first") else []),
              f"{done} {res['from']} -> {res['to']} at {fmt_ts(res['at'])}; backup {res['backup']}",
              f"  store: deleted {len(res['worker_keys_deleted'])} worker keys"
              f"; resolved {len(res['alerts_resolved'])} cache-over-cap alerts"
-             + (f"; coordinator of {', '.join(res['coordinator_of'])}" if res["coordinator_of"] else ""),
+             + (f"; coordinator of {', '.join(res['coordinator_of'])}" if res["coordinator_of"] else "")
+             + (f"; measured speed of queue {', '.join(res['speed_of'])}" if res.get("speed_of") else ""),
              *(f"  rewrote {f}" for f in res["files"]), *(f"  removed {r}" for r in res["removed"])]
     lines += [f"  owed: {o}" for o in res["owed"]]
     return lines
