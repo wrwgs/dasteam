@@ -118,13 +118,17 @@ def factor_of(bench_s: float | None, ref_bench_s: float | None) -> float:
 @dataclass(frozen=True)
 class SpeedTable:
     """The store's record of each machine's latest measured speed (queue meta `META_KEY`):
-    `{"machines": {<machine>: {"bench_s": s, "at": epoch}}}`."""
+    `{"machines": {<machine>: {"bench_s": s, "at": epoch}}, "reference": <machine> | null}`, the
+    reference being the dispatcher's `timeout_reference` as it last wrote the record (what
+    `queue workers` shows on any machine)."""
 
     machines: Mapping[str, Mapping[str, float]]
+    reference: str | None = None
 
     @classmethod
     def from_record(cls, rec: Any) -> SpeedTable:
         out: dict[str, dict[str, float]] = {}
+        ref = None
         if isinstance(rec, Mapping):
             for name, e in (rec.get("machines") or {}).items():
                 try:
@@ -133,10 +137,11 @@ class SpeedTable:
                     continue
                 if bench > 0:
                     out[str(name)] = {"bench_s": bench, "at": at}
-        return cls(out)
+            ref = str(rec["reference"]) if rec.get("reference") else None
+        return cls(out, ref)
 
     def to_record(self) -> dict[str, Any]:
-        return {"machines": {m: dict(e) for m, e in sorted(self.machines.items())}}
+        return {"machines": {m: dict(e) for m, e in sorted(self.machines.items())}, "reference": self.reference}
 
     def bench(self, machine: str | None) -> float | None:
         e = self.machines.get(machine) if machine else None
@@ -149,7 +154,7 @@ class SpeedTable:
         return factor_of(self.bench(machine), self.bench(reference))
 
     def with_entry(self, machine: str, bench_s: float, at: float) -> SpeedTable:
-        return SpeedTable({**self.machines, machine: {"bench_s": float(bench_s), "at": float(at)}})
+        return SpeedTable({**self.machines, machine: {"bench_s": float(bench_s), "at": float(at)}}, self.reference)
 
 
 @dataclass(frozen=True)

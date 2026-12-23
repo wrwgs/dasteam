@@ -126,7 +126,8 @@ class StoreTests(unittest.TestCase):
     def test_rename_carries_bench_s_and_forget_drops_it(self) -> None:
         for q in ("default", "other"):
             self.store.set_queue_meta(queue_name=q, key=speed.META_KEY, value=speed.SpeedTable(
-                {"adagio": {"bench_s": 0.36, "at": 5.0}, "moderato": {"bench_s": 0.25, "at": 6.0}}).to_record())
+                {"adagio": {"bench_s": 0.36, "at": 5.0}, "moderato": {"bench_s": 0.25, "at": 6.0}},
+                "adagio" if q == "other" else "moderato").to_record())
         self.store.set_queue_meta(queue_name="default", key=worker_state_key("adagio"), value={"t": 0.0})
         conn = self.store._connect()
         try:  # its worker stopped long ago
@@ -140,6 +141,7 @@ class StoreTests(unittest.TestCase):
                              {"largo": {"bench_s": 0.36, "at": 5.0}, "moderato": {"bench_s": 0.25, "at": 6.0}})
         # The factor of the renamed machine, and of every machine against a renamed reference.
         self.assertAlmostEqual(self._speeds().factor("largo", "moderato"), 1.44)
+        self.assertEqual((self._speeds().reference, self._speeds("other").reference), ("moderato", "largo"))
         # NEW with a measured speed of its own is refused, before anything changes.
         with self.assertRaisesRegex(Conflict, "'moderato' has a measured speed"):
             self.store.rename_machine(old="largo", new="moderato", at=200.0)
@@ -175,6 +177,9 @@ class RecordSpeedsTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def _speeds_stored(self) -> speed.SpeedTable:
+        return speed.SpeedTable.from_record(self.store.get_queue_meta(queue_name="default", key=speed.META_KEY))
+
     def _alerts(self) -> list[dict[str, Any]]:
         return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == speed.ALERT_KIND]
 
@@ -183,6 +188,7 @@ class RecordSpeedsTests(unittest.TestCase):
             {REF: {"bench_s": 0.2, "at": 1.0}}).to_record())
         self.disp._record_speeds({"adagio": {"bench_s": 0.3, "bench_at": 10.0}, "old": {"t": 1.0}})
         self.assertAlmostEqual(self.disp._speeds.factor("adagio", REF), 1.5)
+        self.assertEqual(self._speeds_stored().reference, REF)  # `queue workers` shows it on any machine
         self.assertEqual(self._alerts(), [])  # a first measurement is no change
         self.disp._record_speeds({"adagio": {"bench_s": 0.33, "bench_at": 20.0}})  # +10%: recorded, no alert
         self.assertEqual(self.disp._speeds.bench("adagio"), 0.33)
@@ -196,6 +202,19 @@ class RecordSpeedsTests(unittest.TestCase):
         self.assertEqual(len(self._alerts()), 1)
         self.assertEqual(self.disp._speeds.bench("adagio"), 0.40)
         self.assertIn(speed.ALERT_KIND, EVENT_ALERT_TTL_MIN)  # it resolves itself
+
+    def test_queue_workers_shows_bench_and_factor(self) -> None:
+        self.store.set_queue_meta(queue_name="default", key=speed.META_KEY, value=speed.SpeedTable(
+            {REF: {"bench_s": 0.2, "at": 1.0}}).to_record())
+        state = {"t": time.time(), "bench_s": 0.3, "bench_at": 10.0}
+        self.store.set_queue_meta(queue_name="default", key=worker_state_key("adagio"), value=state)
+        self.disp._record_speeds({"adagio": state})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            queue_cli.cmd_workers(args=SimpleNamespace(json=False), bg=None, config=self.cfg, qcfg=QueueConfig(),
+                                  queue_name="default", store=self.store)
+        self.assertIn("timeouts in seconds of refhost (bench 0.200s)", out.getvalue())
+        self.assertIn("bench=0.300s x1.50", out.getvalue())
 
     def test_reference_offline_keeps_its_stored_speed(self) -> None:
         self.disp._record_speeds({REF: {"bench_s": 0.2, "bench_at": 1.0}, "adagio": {"bench_s": 0.3, "bench_at": 1.0}})
