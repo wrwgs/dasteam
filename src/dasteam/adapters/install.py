@@ -214,8 +214,11 @@ def _upsert_stop_hook(
     hook_cmd: str,
     entry_name: str | None = None,
     event: str = "stop",
+    matcher: str | None = None,
+    condition: str | None = None,
 ) -> str:
-    """Insert or update a dasteam hook in-place (avoids duplicates when switching to shared prefix)."""
+    """Insert or update a dasteam hook in-place (avoids duplicates when switching to shared prefix).
+    `matcher` (tool names) and `condition` (Claude Code's `if`) say which tool calls a new hook runs for."""
     suffix = f"hook {event} {cli}"
     bin_cmd = hook_cmd.removesuffix(f" {suffix}")
     for entry in stop_list:
@@ -232,7 +235,12 @@ def _upsert_stop_hook(
                     return "unchanged"
                 h["command"] = hook_cmd
                 return "updated"
-    new_entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}
+    handler: dict[str, Any] = {"type": "command", "command": hook_cmd, "timeout": 10}
+    if condition:
+        handler["if"] = condition
+    new_entry: dict[str, Any] = {"hooks": [handler]}
+    if matcher:
+        new_entry = {"matcher": matcher, **new_entry}
     if entry_name:
         new_entry = {"name": entry_name, **new_entry}
     stop_list.append(new_entry)
@@ -260,10 +268,16 @@ def _install_hooks_json(
     stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
     status = _upsert_stop_hook(stop_list, cli=cli, hook_cmd=f"{bin_cmd} hook stop {cli}")
     statuses = [status, *_upsert_subagent_hooks(cfg, cli, bin_cmd)]
+    if cli == "claude":  # `if` keeps the hook from starting for a command without rm
+        guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="pre-tool-use",
+                                  hook_cmd=f"{bin_cmd} hook pre-tool-use {cli}", matcher="Bash",
+                                  condition="Bash(rm *)")
+        statuses.append(guard)
+        actions.append(f"{cli} PreToolUse hook {guard} in {hooks_p}")
     if any(st != "unchanged" for st in statuses) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"{cli} Stop hook {status} in {hooks_p}")
-    actions.append(f"{cli} SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {hooks_p}")
+    actions.append(f"{cli} SubagentStart/SubagentStop hooks {'/'.join(statuses[1:3])} in {hooks_p}")
     return actions
 
 

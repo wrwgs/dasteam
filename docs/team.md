@@ -74,6 +74,8 @@ Accept the channel at startup, join, and arm the usual `msg wait`. If the whole 
 
 **Stop hooks.** At every turn end, `dasteam hook stop <cli>` checks the listener registry and the unread count (fast and fail-open; `DASTEAM_STOP_HOOK=off` disables it). A member without a listener is held at every turn end until one is armed. Unread mail holds a turn end at most three times; then the hook records a `stop_hook_giveup` alert and does not block again for the same mail (new mail does). Notices hold counts and fixed instructions, never message text.
 
+**The rm guard.** Claude Code stops to ask the user about an `rm` on a relative path after a `cd`, because it cannot tell what that removes, and an unattended member then waits. For team members and their sub-agents, the PreToolUse hook `dasteam hook pre-tool-use claude` refuses such a command first and says how to rewrite it: `rm` alone, with absolute paths. It only refuses; about every other command it says nothing, so Claude Code's permission rules apply unchanged. It fails open, starts only for commands with an `rm`, and `DASTEAM_RM_GUARD=off` disables it. `msg brief` states the same rule.
+
 ## Wake classes and routing
 
 - **Burst coalescing.** `msg wait` debounces a burst (`--debounce 2`, at most `--max-debounce 5` seconds) into one wake.
@@ -142,6 +144,7 @@ msg send --team frontend --to Odin --kind question "Is the IR frozen?" # an arch
 | Idle wake | background `msg wait` | async `msg wait` | `dasteam watch --cli codex` over `app-server-control.sock` | Shell background task with `block_until_ms: 0` |
 | Stop hook | `~/.claude/settings.json` | `~/.gemini/config/hooks.json` | `~/.codex/hooks.json` | `$GROK_HOME/hooks/dasteam.json` |
 | SubagentStart/Stop hooks | yes | no | yes | no |
+| PreToolUse hook (rm guard) | yes | no | no | no |
 | Install | `dasteam install --cli claude` | `--cli agy` | `--cli codex` | `--cli grok` |
 
 `dasteam install` writes through configuration symlinks, so a shared `~/.claude/settings.json` or `~/.codex/hooks.json` stays shared. Grok may load the installed Claude hooks through its compatibility layer; those handlers exit at once when called from a Grok hook process.
