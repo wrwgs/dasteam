@@ -696,8 +696,9 @@ def _delegated_unit(mount: Path) -> Path | None:
     """The cgroup of the delegated systemd service this process runs in, else None. The process is
     in the unit's `DelegateSubgroup=`, or already below its `dasteam`. In the unit's cgroup itself
     it is refused: once that hands controllers to its children, systemd cannot start the service
-    again while a shard of the previous worker still runs in it (`219/CGROUP`). Never the root
-    cgroup, which is all a container's process sees of its own."""
+    again while a shard of the previous worker still runs in it (`219/CGROUP`). Never a user
+    manager's (`user@<uid>.service`), delegated to `systemd --user`, which owns what is below it;
+    never the root cgroup, which is all a container's process sees of its own."""
     rel = _own_cgroup(mount).relative_to(mount).parts
     if ".." in rel:  # outside this cgroup namespace
         return None
@@ -705,7 +706,13 @@ def _delegated_unit(mount: Path) -> Path | None:
     above = rel[: rel.index(DELEGATED)] if DELEGATED in rel[:-1] else rel[:-1]
     if above and above[-1].endswith(".service") and rel[-1] != DELEGATED:
         unit = mount.joinpath(*above)
-        return unit if _is_delegated(unit) else None
+        if not _is_delegated(unit):
+            return None
+        if unit.name.startswith("user@"):
+            print(f"dasteam containment: {unit.name} is delegated to the user's systemd, not to this process: "
+                  "shards run in process groups, without memory caps", file=sys.stderr, flush=True)
+            return None
+        return unit
     if rel and rel[-1].endswith(".service") and _is_delegated(mount.joinpath(*rel)):
         print(f"dasteam containment: {rel[-1]} has Delegate= but no DelegateSubgroup= (systemd 254 or newer): "
               "shards run in process groups, without memory caps", file=sys.stderr, flush=True)

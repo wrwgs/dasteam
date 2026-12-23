@@ -144,6 +144,15 @@ class TestDelegatedUnit(unittest.TestCase):
                 self.assertIsNone(fake.detect(delegated=delegated))
                 self.assertEqual(fake.written, [])
 
+    def test_a_user_managers_cgroup_is_refused(self) -> None:
+        # Its subtree belongs to `systemd --user`: a scope directly below it is no subgroup of ours.
+        manager = "user.slice/user-1000.slice/user@1000.service"
+        fake = FakeCgroups(self.mount, f"{manager}/tmux-spawn-x.scope")
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(fake.detect(delegated=manager))
+        self.assertIn("user@1000.service is delegated to the user's systemd", err.getvalue())
+        self.assertEqual((fake.written, fake.own), ([], self.mount / manager / "tmux-spawn-x.scope"))
+
     def test_the_hosts_own_setup_comes_first(self) -> None:
         # `dasteam-cgroup-setup` made `<mount>/dasteam`: used as before, also from within a unit.
         fake = FakeCgroups(self.mount, f"{self.UNIT}/main")
