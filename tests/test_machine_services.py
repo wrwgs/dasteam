@@ -14,11 +14,13 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.platform import containment as cm
 from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.services import MachineServices
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
 from cluster import Cluster, git_server_toml, git_workspace
@@ -167,6 +169,33 @@ class TestAShardsProcessesAreNotTheService(_Machine):
         self.cluster.run(job_id)
         self.assertEqual(self.store.get_job(job_id)["state"], "done")
         self.assertIn(server, self.pids())  # the shard ended; the machine's server runs on
+
+
+class TestAClientIsNotTheRunningServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.services = MachineServices(SimpleNamespace(managed_services={"cc": {"cmd": ["ccserver"]}}, services=[]))
+        self.now = 1000.0
+
+    def started(self, table: list, sessions: dict[int, int], shards: set[int]) -> bool:
+        """Whether a tick two minutes after the last one starts the service again."""
+        self.now += 120.0
+        with mock.patch.object(self.services, "start") as start, mock.patch("os.getsid", lambda pid: sessions[pid]):
+            self.services.ensure(table, shards, self.now)
+        return start.called
+
+    def test_a_client_that_outlived_its_shard(self) -> None:
+        server, client = (10, 1, 9, "ccserver"), (50, 1, 40, "ccserver")
+        sessions = {1: 1, 10: 9, 50: 40}
+        self.assertFalse(self.started([server, client], sessions, {40}))
+        self.assertFalse(self.started([server, client], sessions, set()))  # the shard ended
+        self.assertTrue(self.started([client], sessions, set()))  # the server went, the client is left
+
+    def test_a_client_of_a_build_outside_the_queue(self) -> None:
+        table = [(60, 1, 60, "zsh"), (61, 60, 61, "cargo"), (62, 61, 61, "ccserver")]
+        sessions = {1: 1, 60: 60, 61: 60, 62: 60}
+        self.assertTrue(self.started(table, sessions, set()))
+        # The server it starts detaches into its own session and is the service.
+        self.assertFalse(self.started([*table, (70, 1, 69, "ccserver")], {**sessions, 70: 69}, set()))
 
 
 class TestProjectServicesAreRetired(unittest.TestCase):

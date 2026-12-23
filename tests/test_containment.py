@@ -6,6 +6,7 @@ import errno
 import io
 import os
 import shutil
+import signal
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -274,6 +275,81 @@ class TestContainment(unittest.TestCase):
         cg = CgroupV2Backend(self.mount / "work")
         cg.shared_services = frozenset({"sccache"})
         self.assertEqual(backend_for_unit(cg.create_unit("t3")).shared_services, frozenset({"sccache"}))
+
+    def shard_with(self, table: list[tuple[int, int, int, str]], sessions: dict[int, int], inside: list[int]) -> tuple:
+        """A shard (process group and session 100) whose cgroup holds `inside`, on a host with the
+        processes `table`: the backend, the unit, its cgroup, and a reader of what moved to `ctl`."""
+        work = self.mount / "dasteam" / "work"
+        ctl = self.mount / "dasteam" / "ctl"
+        work.mkdir(parents=True)
+        ctl.mkdir()
+        backend = CgroupV2Backend(work)
+        backend.shared_services = frozenset({"sccache"})
+        unit = backend.create_unit("j-s-1")
+        cg = Path(unit["cgroup"])
+        (cg / "cgroup.procs").write_text("".join(f"{p}\n" for p in inside))
+        (cg / "memory.stat").write_text("anon 0\n")
+        (cg / "cpu.stat").write_text("usage_usec 0\n")
+        moved: list[int] = []
+        write = Path.write_text
+
+        def move(path: Path, text: str, *a, **k) -> int:
+            if path != ctl / "cgroup.procs":
+                return write(path, text, *a, **k)
+            moved.append(int(text))
+            left = [p for p in (cg / "cgroup.procs").read_text().split() if p != text]
+            return write(cg / "cgroup.procs", "".join(f"{p}\n" for p in left))
+
+        for patch in (mock.patch("dasteam.platform.metrics.process_table", lambda: table),
+                      mock.patch("os.getsid", lambda pid: sessions[pid]),
+                      mock.patch.object(Path, "write_text", move)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return backend, unit, cg, moved
+
+    def test_a_client_that_outlives_sigterm_is_killed_not_moved(self) -> None:
+        # The client (101) is orphaned: SIGTERM ended the build that ran it.
+        backend, unit, cg, moved = self.shard_with([(101, 1, 100, "sccache")], {101: 100}, [101])
+        (cg / "cgroup.kill").write_text("")
+        with mock.patch("os.kill") as kill:
+            backend.kill_unit(unit, pid=100, pgid=100, grace_s=0.0)
+        kill.assert_called_once_with(101, signal.SIGTERM)
+        self.assertEqual(moved, [])
+        self.assertEqual((cg / "cgroup.kill").read_text(), "1")
+
+    def test_a_client_in_a_session_of_its_build_stays_the_shards_when_the_build_ends(self) -> None:
+        table = [(110, 100, 110, "cargo"), (111, 110, 110, "sccache")]
+        backend, unit, cg, moved = self.shard_with(table, {100: 100, 110: 110, 111: 110}, [110, 111])
+        (cg / "cgroup.kill").write_text("")
+
+        def term(pid: int, sig: int) -> None:
+            if pid == 110:  # the build ends, and its client is orphaned
+                table[:] = [(111, 1, 110, "sccache")]
+                (cg / "cgroup.procs").write_text("111\n")
+
+        with mock.patch("os.kill", term):
+            backend.kill_unit(unit, pid=100, pgid=100, grace_s=0.0)
+        self.assertEqual(moved, [])
+        self.assertEqual((cg / "cgroup.kill").read_text(), "1")
+
+    def test_only_a_detached_server_is_moved_out_of_a_shard(self) -> None:
+        # A client in a process group of its own (`timeout` makes one) is in the shard's session;
+        # the server a client started (300, with a compiler) is in its own.
+        table = [(100, 99, 100, "bash"), (110, 100, 110, "timeout"), (111, 110, 110, "sccache"),
+                 (300, 1, 299, "sccache"), (301, 300, 299, "rustc")]
+        sessions = {1: 1, 100: 100, 110: 100, 111: 100, 300: 299, 301: 299}
+        backend, unit, _, moved = self.shard_with(table, sessions, [100, 110, 111, 300, 301])
+        self.assertEqual(backend.unit_stats(unit, pid=100, pgid=100).pids, [100, 110, 111])
+        self.assertEqual(sorted(moved), [300, 301])
+        posix = PosixPgidBackend()
+        posix.shared_services = backend.shared_services
+        with mock.patch.object(posix, "_unit_pids", return_value=[100, 110, 111, 300, 301]):
+            self.assertEqual(posix._descendants(100, 100, None), [100, 110, 111])
+
+    def test_nothing_is_moved_while_the_shards_session_is_unknown(self) -> None:
+        backend, unit, _, moved = self.shard_with([(101, 1, 100, "sccache")], {101: 100}, [101])
+        self.assertEqual(backend.unit_stats(unit).pids, [101])
+        self.assertEqual(moved, [])
 
     def test_cpu_of_cgroups_weighted_above_the_queue_is_protected(self) -> None:
         for name, weight, usage in (("dasteam", 100, 50), ("init", 400, 7_000_000), ("other", 100, 9_000_000)):

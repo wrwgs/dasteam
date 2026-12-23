@@ -2,7 +2,7 @@
 compile server such as sccache is a process of the machine, shared by the shards that run there.
 The machine's worker starts and keeps the managed ones of its machine's config
 (`[queues.<q>.services.<name>]`), finds every one (`services = [...]` names those that run outside
-the queue) by its process names outside its own shards' process groups, and measures their
+the queue) by its process names outside its own shards' sessions, and measures their
 memory with everything they run; no shard owns them (`ContainmentBackend.shared_services`)."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import uuid
 from typing import Any
 
 from ..config import QueueConfig
-from ..platform.metrics import named_tree_private_gib
+from ..platform.metrics import named_tree_pids, named_tree_private_gib, session_of
 
 # A managed service found not running is started again at most this often.
 SERVICE_RESTART_S = 60.0
@@ -38,6 +38,9 @@ class MachineServices:
             if not any(name in names for names in self.names.values()):
                 self.names[name] = {name}
         self.started_at: dict[str, float] = {}
+        # The sessions of the running shards, and of ended ones while a process of a service's name
+        # is still in them: a client that outlived its shard is not the service.
+        self._shard_sessions: set[int] = set()
         # Each time a service was found gone and started again, by an id unique across restarts:
         # the worker's state reports it until the dispatcher, which raises the alert, acknowledges
         # it (`ack_services` of the worker's command).
@@ -72,16 +75,18 @@ class MachineServices:
                 raise RuntimeError(f"failed to start required queue service {sname!r}")
 
     def ensure(self, table: ProcessTable, shard_pgids: set[int], now: float) -> list[str]:
-        """Start a managed service again when no process of it runs outside the shards' process
-        groups `shard_pgids` (a shard's client of the same name does not count), at most once
-        every `SERVICE_RESTART_S`; the names started again."""
+        """Start a managed service again when no server of it runs, at most once every
+        `SERVICE_RESTART_S`; the names started again. A client of the same name is not a server: it
+        runs in the session of a shard (`shard_pgids`, or one that ended since), or in its parent's."""
+        every = {n[:15] for names in self.names.values() for n in names}
+        self._shard_sessions &= {session_of(pid, pgid) for pid, _, pgid, comm in table if comm[:15] in every}
+        self._shard_sessions |= shard_pgids
         again: list[str] = []
         for sname in self.managed:
             names = self.names.get(sname)
             if not names or now - self.started_at.get(sname, 0.0) < SERVICE_RESTART_S:
                 continue
-            want = {n[:15] for n in names}
-            if any(comm[:15] in want and pgid not in shard_pgids for _, _, pgid, comm in table):
+            if named_tree_pids(names, exclude_pgids=self._shard_sessions, table=table, daemons=True):
                 continue
             self.start(sname)
             self._n += 1
@@ -91,7 +96,7 @@ class MachineServices:
 
     def mem_gib(self, table: ProcessTable, shard_pgids: set[int]) -> dict[str, float]:
         """Current private memory of each service with everything it runs (a compile server's
-        compilers count here, not in any shard); the processes in the shards' process groups
+        compilers count here, not in any shard); the processes in the shards' sessions
         `shard_pgids` are skipped, since a service's clients run there under the same name."""
         return {sname: round(named_tree_private_gib(names, exclude_pgids=shard_pgids, table=table), 3)
                 for sname, names in self.names.items()}
