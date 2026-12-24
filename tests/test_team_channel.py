@@ -276,6 +276,82 @@ class TestTeamToStaff(unittest.TestCase):
         s.send_message(topic="rust", sender="Hector", to=["Rob"], kind="question", body="Q?")
         self.assertEqual(self._count(), 2)
 
+    def test_no_stranding_mail_to_another_teams_member_without_team(self) -> None:
+        s = self.store
+        # Manager -> manager of another team without --team (the #5787 scenario): refused, nothing stored,
+        # even with --force or --new-task; recipient's listener never misses stranded mail.
+        for force in ("", "urgent"):
+            with self.assertRaisesRegex(
+                UsageError,
+                r"Loki is not in perf \(active in rust\): use `--team rust` \(its manager\), "
+                r"or `--team rust --to Loki`; nothing sent",
+            ):
+                s.send_message(topic="perf", sender="Athens", to=["Loki"], kind="question", body="Q?", force=force)
+        with self.assertRaisesRegex(UsageError, r"Loki is not in perf \(active in rust\)"):
+            s.send_message(topic="perf", sender="Athens", to=["Loki"], kind="request", body="do it", new_task="Deploy")
+        self.assertEqual(s.list_tasks(states=None), [])
+        # Manager/architect -> architect of another team names --to; developer -> architect points to manager only.
+        with self.assertRaisesRegex(UsageError, r"Odin is not in perf \(active in rust\): .*`--team rust --to Odin`"):
+            s.send_message(topic="perf", sender="Nestor", to=["Odin"], kind="question", body="Q?")
+        with self.assertRaisesRegex(UsageError, r"Odin is not in perf \(active in rust\): use `--team rust` \(its manager\); nothing sent"):
+            s.send_message(topic="perf", sender="Hector", to=["Odin"], kind="question", body="Q?")
+        # Developer or sub-agent of another team: points to that team's manager only.
+        s.join_session(session_id="loki-sub", agent="Loki.sub", topics=["rust"], status="helping")
+        for target in ("Rob", "Loki.sub"):
+            with self.assertRaisesRegex(
+                UsageError,
+                rf"{target} is not in perf \(active in rust\): use `--team rust` \(its manager\); nothing sent",
+            ):
+                s.send_message(topic="perf", sender="Athens", to=[target], kind="question", body="Q?")
+        # A sub-agent sending without --team is refused too.
+        s.join_session(session_id="hector-sub", agent="Hector.sub", topics=["perf"], status="coding")
+        with self.assertRaisesRegex(UsageError, r"Odin is not in perf \(active in rust\): use `--team rust` \(its manager\); nothing sent"):
+            s.send_message(topic="perf", sender="Hector.sub", to=["Odin"], kind="question", body="Q?")
+        # Foreign recipient in --cc or mixed with a local teammate is also refused, sending nothing.
+        with self.assertRaisesRegex(UsageError, r"Loki is not in perf \(active in rust\)"):
+            s.send_message(topic="perf", sender="Athens", to=["Hector"], cc=["Loki"], kind="question", body="Q?")
+        with self.assertRaisesRegex(UsageError, r"Loki is not in perf \(active in rust\)"):
+            s.send_message(topic="perf", sender="Athens", to=["Hector", "Loki"], kind="question", body="Q?")
+        # Multiple foreign recipients in the same team vs different teams vs multi-team recipient vs archived team.
+        with self.assertRaisesRegex(UsageError, r"Loki, Odin are not in perf \(active in rust\): .*`--team rust --to Loki,Odin`"):
+            s.send_message(topic="perf", sender="Athens", to=["Loki", "Odin"], kind="question", body="Q?")
+        s.create_topic("ops", "")
+        s.join_session(session_id="mars", agent="Mars", topics=["ops"], role="manager", cli="claude")
+        with self.assertRaisesRegex(UsageError, r"Loki \(rust\), Mars \(ops\) are not in perf: use `--team <team>`"):
+            s.send_message(topic="perf", sender="Athens", to=["Loki", "Mars"], kind="question", body="Q?")
+        s.join_session(session_id="multi", agent="Multi", topics=["rust", "ops"], role="manager", cli="claude")
+        with self.assertRaisesRegex(UsageError, r"Multi is not in perf \(active in ops, rust\): use `--team <team>`"):
+            s.send_message(topic="perf", sender="Athens", to=["Multi"], kind="question", body="Q?")
+        s.create_topic("old", "")
+        s.join_session(session_id="ghost", agent="Ghost", topics=["old"], role="developer", cli="claude")
+        s.archive_topic("old")
+        with self.assertRaisesRegex(UsageError, r"Ghost is not in perf \(active only in archived team old\); nothing sent"):
+            s.send_message(topic="perf", sender="Athens", to=["Ghost"], kind="question", body="Q?")
+        self.assertEqual(self._count(), 0)
+
+        # Replying to a cross-team message with --to <foreign> instead of omitting --to (or using --team) is refused.
+        incoming = s.send_team_message(topic="rust", sender="Loki", team="perf", to=["Athens"], kind="question", body="Sync?")
+        with self.assertRaisesRegex(
+            UsageError,
+            rf"Loki is not in perf \(active in rust\): to reply to #{incoming['id']}, omit --to \(`--re {incoming['id']}`\), "
+            r"or use `--team rust --to Loki`; nothing sent",
+        ):
+            s.send_message(topic="perf", sender="Athens", to=["Loki"], kind="answer", body="Yes", reply_to=incoming["id"])
+        self.assertEqual(self._count(), 1)
+
+        # Allowed cases: recipient also joined to sender's topic, never-joined recipient, retired recipient,
+        # and session-less system senders are unaffected.
+        s.join_session(session_id="bridge", agent="Bridge", topics=["perf", "rust"], role="developer", cli="claude")
+        s.send_message(topic="perf", sender="Athens", to=["Bridge"], kind="question", body="Local ok")
+        s.send_message(topic="perf", sender="Athens", to=["NeverJoined"], kind="question", body="Waits")
+        s.leave_session(session_id="rob")
+        s.send_message(topic="perf", sender="Athens", to=["Rob"], kind="question", body="Retired ok")
+        s.send_message(topic="perf", sender="dasteam.monitor", to=["Loki"], kind="alert", body="System ok")
+        # And using --team delivers to Loki in rust so Loki's listener receives it.
+        delivered = s.send_team_message(topic="perf", sender="Athens", team="rust", to=["Loki"], kind="question", body="Deploy?")
+        self.assertEqual((delivered["topic"], delivered["origin_topic"], delivered["to"]), ("rust", "perf", ["Loki"]))
+        self.assertEqual(self._actionable("Loki", "rust", mode="manager"), 1)
+
     def test_cli(self) -> None:
         h = ["--home", str(self.home)]
         out = io.StringIO()
@@ -289,6 +365,8 @@ class TestTeamToStaff(unittest.TestCase):
             ("nestor", ["--topic", "rust", "send", "--to", "Odin", "-k", "question", "x"], "you have not joined rust"),
             ("nestor", ["--topic", "rust", "send", "--to", "Odin", "--force", "r", "-k", "question", "x"],
              "you have not joined rust"),
+            ("athens", ["send", "--to", "Loki", "-k", "question", "x"], "Loki is not in perf (active in rust)"),
+            ("athens", ["send", "--re", "2", "--to", "Odin", "-k", "answer", "x"], "Odin is not in perf (active in rust)"),
         ):
             err = io.StringIO()
             with redirect_stderr(err):
@@ -307,6 +385,8 @@ class TestTeamToStaff(unittest.TestCase):
             self.assertEqual((m["topic"], m["to"]), ("rust", ["Odin"]))
             with self.assertRaisesRegex(UsageError, "you have not joined rust"):
                 remote.send_message(topic="rust", sender="Nestor", to=["Odin"], kind="question", body="Q")
+            with self.assertRaisesRegex(UsageError, r"Loki is not in perf \(active in rust\)"):
+                remote.send_message(topic="perf", sender="Athens", to=["Loki"], kind="question", body="Q")
         finally:
             srv.shutdown()
             srv.server_close()
