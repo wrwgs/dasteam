@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from ..file_links import MACHINE_RE
 from ..levels import (
     clean_effort,
     format_free,
@@ -480,6 +481,7 @@ class SessionsMixin:
         if state == "done":
             for table in ("pr_watches", "run_watches"):
                 conn.execute(f"DELETE FROM {table} WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
+            conn.execute("DELETE FROM member_md_files WHERE root_agent_key = ?", (row["agent"],))
 
     @staticmethod
     def _record_status(
@@ -1695,3 +1697,136 @@ class SessionsMixin:
             out.extend(r for r in rows if r["parent"] == t["agent_key"])
         out.extend(r for r in rows if r["parent"] and r["parent"] not in top_keys)
         return out
+
+    # ------------------------------------------------------------------
+    # Per-member Markdown files (PostToolUse hook)
+    # ------------------------------------------------------------------
+
+    MEMBER_MD_FILES_CAP = 50
+    _MD_FILE_OPS = frozenset({"create", "write", "read"})
+
+    @staticmethod
+    def _md_file_dict(row: sqlite3.Row) -> dict[str, Any]:
+        root_key = str(row["root_agent_key"])
+        disp = str(row["member_disp"])
+        is_sub = disp.lower() != root_key
+        return {
+            "member": root_key,
+            "member_disp": disp,
+            "subagent": disp if is_sub else None,
+            "machine": str(row["machine"]),
+            "path": str(row["path"]),
+            "last_write_at": float(row["last_write_at"]) if row["last_write_at"] is not None else None,
+            "last_read_at": float(row["last_read_at"]) if row["last_read_at"] is not None else None,
+            "created": bool(row["created"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def record_member_md_file(
+        self,
+        *,
+        agent: str,
+        machine: str,
+        path: str,
+        op: str,
+        at: float | None = None,
+        parent: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a written, created, or read `.md`/`.markdown` file for `agent` (grouped under
+        its root member), keeping `last_write_at` and `last_read_at` independently and capping at
+        `MEMBER_MD_FILES_CAP` newest rows per root member."""
+        agent_key, agent_disp = validate_agent(agent)
+        if parent:
+            root_key = validate_agent(parent)[0].split(".", 1)[0]
+        else:
+            root_key = agent_key.split(".", 1)[0]
+        if not isinstance(machine, str) or not MACHINE_RE.fullmatch(machine):
+            raise UsageError(f"invalid machine name {machine!r}")
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+            or "\0" in path
+            or "\r" in path
+            or "\n" in path
+        ):
+            raise UsageError(f"invalid absolute path {path!r}")
+        if op not in self._MD_FILE_OPS:
+            raise UsageError(f"invalid op {op!r} (expected create|write|read)")
+        ts = now_ts() if at is None else float(at)
+        with self._tx(write=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM member_md_files WHERE root_agent_key = ? AND machine = ? AND path = ?",
+                (root_key, machine, path),
+            ).fetchone()
+            if existing is not None:
+                prev_write = float(existing["last_write_at"]) if existing["last_write_at"] is not None else None
+                prev_read = float(existing["last_read_at"]) if existing["last_read_at"] is not None else None
+                if op in ("create", "write"):
+                    last_write = ts if prev_write is None else max(prev_write, ts)
+                    last_read = prev_read
+                else:
+                    last_write = prev_write
+                    last_read = ts if prev_read is None else max(prev_read, ts)
+                created = 1 if (op == "create" or int(existing["created"])) else 0
+                updated = max(v for v in (last_write, last_read, ts, float(existing["updated_at"])) if v is not None)
+                disp = agent_disp if ts >= float(existing["updated_at"]) else str(existing["member_disp"])
+                conn.execute(
+                    """
+                    UPDATE member_md_files
+                    SET member_disp = ?, last_write_at = ?, last_read_at = ?, created = ?, updated_at = ?
+                    WHERE root_agent_key = ? AND machine = ? AND path = ?
+                    """,
+                    (disp, last_write, last_read, created, updated, root_key, machine, path),
+                )
+            else:
+                last_write = ts if op in ("create", "write") else None
+                last_read = ts if op == "read" else None
+                created = 1 if op == "create" else 0
+                conn.execute(
+                    """
+                    INSERT INTO member_md_files(
+                        root_agent_key, member_disp, machine, path, last_write_at, last_read_at, created, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (root_key, agent_disp, machine, path, last_write, last_read, created, ts),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM member_md_files
+                    WHERE root_agent_key = ?
+                      AND rowid NOT IN (
+                          SELECT rowid FROM member_md_files
+                          WHERE root_agent_key = ?
+                          ORDER BY updated_at DESC, rowid DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (root_key, root_key, self.MEMBER_MD_FILES_CAP),
+                )
+            row = conn.execute(
+                "SELECT * FROM member_md_files WHERE root_agent_key = ? AND machine = ? AND path = ?",
+                (root_key, machine, path),
+            ).fetchone()
+            assert row is not None
+            return self._md_file_dict(row)
+
+    def list_member_md_files(self, *, agent: str, limit: int = 50) -> list[dict[str, Any]]:
+        """List recorded `.md`/`.markdown` files for `agent`'s root member, newest `updated_at` first."""
+        root_key = validate_agent(agent)[0].split(".", 1)[0]
+        lim = max(0, min(int(limit), self.MEMBER_MD_FILES_CAP))
+        if lim == 0:
+            return []
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM member_md_files WHERE root_agent_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (root_key, lim),
+            ).fetchall()
+            return [self._md_file_dict(r) for r in rows]
+
+    def clear_member_md_files(self, *, agent: str) -> int:
+        """Delete all recorded `.md`/`.markdown` rows for `agent`'s root member."""
+        root_key = validate_agent(agent)[0].split(".", 1)[0]
+        with self._tx(write=True) as conn:
+            cur = conn.execute("DELETE FROM member_md_files WHERE root_agent_key = ?", (root_key,))
+            return int(cur.rowcount)

@@ -65,6 +65,14 @@ RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 RAW_MAX = 10 << 20
 # The entries of a directory the explorer shows; the rest are cut off.
 LIST_MAX = 5000
+# Bounded writes-only `.md`/`.markdown` fallback scan (`GET /md-files/<NAME>`).
+MD_SCAN_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "target", ".lake", ".venv", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build",
+})
+MD_SCAN_MAX_DEPTH = 6
+MD_SCAN_MAX_ENTRIES = 5000
+MD_SCAN_LIMIT = 50
 # The subdirectory names one add-member picker listing shows.
 # What an image may do when opened by itself: nothing (an SVG runs no script, loads nothing).
 RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
@@ -75,6 +83,9 @@ WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
 FILE_PATH = r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)"
+MD_FILES_PATH = re.compile(
+    r"/md-files/(?:([A-Za-z0-9][A-Za-z0-9._-]{0,119})/)?([A-Za-z0-9][A-Za-z0-9_-]*)"
+)
 
 
 def lock_name(host: str) -> str:
@@ -195,6 +206,88 @@ def list_directories(path: str, host: str) -> dict[str, Any]:
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _scan_md_files(
+    roots: list[Path],
+    *,
+    since: float,
+    max_depth: int = MD_SCAN_MAX_DEPTH,
+    max_entries: int = MD_SCAN_MAX_ENTRIES,
+) -> tuple[list[tuple[str, float]], bool]:
+    """Bounded read-only scan of `roots` for `.md`/`.markdown` files modified at or after `since`.
+    Skips large VCS/build dirs and any symlink resolving outside its root."""
+    queue: list[tuple[Path, int, Path]] = []
+    seen_roots: set[Path] = set()
+    for r in roots:
+        try:
+            real = r.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if real.is_dir() and real not in seen_roots:
+            seen_roots.add(real)
+            queue.append((real, 0, real))
+
+    found: dict[str, float] = {}
+    entries_seen = 0
+    truncated = False
+    visited_dirs: set[tuple[int, int]] = set()
+    idx = 0
+    while idx < len(queue):
+        cur, depth, root_real = queue[idx]
+        idx += 1
+        try:
+            dir_st = os.stat(cur)
+        except OSError:
+            continue
+        dir_key = (dir_st.st_dev, dir_st.st_ino)
+        if dir_key in visited_dirs:
+            continue
+        visited_dirs.add(dir_key)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > max_entries:
+                        truncated = True
+                        break
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name in MD_SCAN_SKIP_DIRS or depth >= max_depth:
+                                continue
+                            queue.append((Path(entry.path), depth + 1, root_real))
+                            continue
+                    except OSError:
+                        continue
+                    low = name.lower()
+                    if not (low.endswith(".md") or low.endswith(".markdown")):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            target = Path(entry.path).resolve(strict=True)
+                            if not target.is_relative_to(root_real):
+                                continue
+                            st = os.stat(target)
+                            canon = str(target)
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            canon = str(Path(entry.path).resolve(strict=False))
+                    except (OSError, RuntimeError):
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    mtime = float(st.st_mtime)
+                    if mtime >= since:
+                        prev = found.get(canon)
+                        if prev is None or mtime > prev:
+                            found[canon] = mtime
+        except OSError:
+            continue
+        if truncated:
+            break
+    ordered = sorted(found.items(), key=lambda kv: kv[1], reverse=True)
+    return ordered[:MD_SCAN_LIMIT], truncated
 
 
 def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -627,6 +720,66 @@ class Bridge:
         if member.get("host"):
             return self._remote_read(member, "list", path)
         return self.list_entries(self._member_path(Path(member["cwd"]), path))
+
+    def member_md_files(self, name: str, *, since: float | None = None) -> dict[str, Any]:
+        """Writes-only fallback scan of `.md`/`.markdown` files under `name`'s working directory and
+        matching `[scratch] root` trees (`<Member>-*` / `<Member>.*`) modified since join."""
+        member = self.mg.member(name)
+        member_name = str(member["name"])
+        if member.get("host"):
+            return {"machine": str(member["host"]), "since": since, "truncated": False, "files": [], "scanned": False}
+        if since is None:
+            sess = self.store.get_session(agent=member_name)
+            if sess and sess.get("joined_at") is not None:
+                since = float(sess["joined_at"])
+            elif member.get("created_at") is not None:
+                since = float(member["created_at"])
+            else:
+                since = 0.0
+        roots: list[Path] = [Path(str(member["cwd"])).expanduser()]
+        if self.config.scratch_root is not None and self.config.scratch_root.is_absolute():
+            try:
+                scratch_real = self.config.scratch_root.resolve(strict=True)
+            except (OSError, RuntimeError):
+                scratch_real = None
+            if scratch_real is not None and scratch_real.is_dir():
+                prefix = member_name.lower()
+                try:
+                    with os.scandir(scratch_real) as it:
+                        for entry in it:
+                            low = entry.name.lower()
+                            if not (low == prefix or low.startswith(prefix + "-") or low.startswith(prefix + ".")):
+                                continue
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    roots.append(Path(entry.path))
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
+        found, truncated = _scan_md_files(roots, since=float(since))
+        machine = machine_name(self.config)
+        return {
+            "machine": machine,
+            "since": float(since),
+            "truncated": truncated,
+            "scanned": True,
+            "files": [
+                {
+                    "member": member_name.lower(),
+                    "member_disp": member_name,
+                    "subagent": None,
+                    "machine": machine,
+                    "path": p,
+                    "last_write_at": mtime,
+                    "last_read_at": None,
+                    "created": False,
+                    "updated_at": mtime,
+                    "source": "scan",
+                }
+                for p, mtime in found
+            ],
+        }
 
     @staticmethod
     def list_entries(d: Path) -> dict[str, Any]:
@@ -1305,13 +1458,18 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 return False
             return True
 
-        def _bridge(self) -> Bridge | None:
+        def _bridge(self, topic_override: str | None = None) -> Bridge | None:
             """The bridge of the team the request is for; None when it was refused here."""
             if getattr(served, "file_only", False) or not served.serves_a_team():
                 self.close_connection = True
                 self._json({"error": "this host has no managed team"}, 503)
                 return None
-            topic = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("team") or [None])[0]
+            q_topic = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("team") or [None])[0]
+            if topic_override and q_topic and topic_override.lower() != q_topic.lower():
+                self.close_connection = True
+                self._json({"error": "bridge token required"}, 403)
+                return None
+            topic = topic_override or q_topic
             bridge = served.for_request(self.headers.get("Authorization"), topic)
             if bridge is None:
                 self.close_connection = True
@@ -1353,7 +1511,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     return
                 self._json({"host": machine_name(served.config), "file_only": True, "code": served.code_state()})
                 return
-            bridge = self._bridge()
+            md_match = MD_FILES_PATH.fullmatch(path)
+            bridge = self._bridge(topic_override=md_match.group(1) if md_match else None)
             if bridge is None:
                 return
             if path == "/state":
@@ -1390,6 +1549,21 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                             self.send_header(k, v)
                         self.end_headers()
                         self.wfile.write(data)
+                except NotFound as e:
+                    self._json({"error": str(e)}, 404)
+                except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
+                return
+            if md_match:
+                params = urllib.parse.parse_qs(query)
+                raw_since = (params.get("since") or [""])[0]
+                try:
+                    since_val = float(raw_since) if raw_since else None
+                except ValueError:
+                    self._json({"error": f"invalid since {raw_since!r}"}, 400)
+                    return
+                try:
+                    self._json(bridge.member_md_files(md_match.group(2), since=since_val))
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:

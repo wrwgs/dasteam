@@ -24,6 +24,7 @@ from typing import Any
 
 from ..util import UsageError, atomic_write_text
 from .base import SUPPORTED_CLIS
+from .md_files_hook import MD_HOOK_CLIS, md_files_command
 from .subagent_guard import LAUNCH_TOOLS, guard_command
 
 LAUNCHERS: dict[str, tuple[str, str]] = {
@@ -280,6 +281,12 @@ def _install_hooks_json(
                                   hook_cmd=guard_command(bin_cmd, cli), matcher="*")
         statuses.append(guard)
         actions.append(f"{cli} sub-agent guard {guard} in {hooks_p}")
+    if cli in MD_HOOK_CLIS:
+        md_matcher = "Write|Edit|Read" if cli == "claude" else "*"
+        md_status = _upsert_stop_hook(cfg["hooks"].setdefault("PostToolUse", []), cli=cli, event="md-files",
+                                      hook_cmd=md_files_command(bin_cmd, cli), matcher=md_matcher)
+        statuses.append(md_status)
+        actions.append(f"{cli} PostToolUse md-files hook {md_status} in {hooks_p}")
     if any(st != "unchanged" for st in statuses) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"{cli} Stop hook {status} in {hooks_p}")

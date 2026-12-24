@@ -37,7 +37,7 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, host_name, owner_name,
+from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, host_name, now_ts, owner_name,
                     serve_until_signalled, validate_agent)
 from .snapshot import MachineSeries, collect, parse_pr_links
 
@@ -579,6 +579,66 @@ class Dashboard:
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(message_id=msg_id)]
 
+    def member_md_files(self, topic: str, name: str) -> dict[str, Any]:
+        """Merge hook-recorded `.md`/`.markdown` files from the store with the team bridge's
+        writes-only directory scan fallback (fail-open if the bridge is offline)."""
+        _, disp = validate_agent(name)
+        try:
+            store_rows = self.store.list_member_md_files(agent=disp, limit=50)
+        except UnknownMethod:
+            store_rows = []
+        scan_rows: list[dict[str, Any]] = []
+        scan_ok = False
+        if topic:
+            try:
+                code, res = self.bridge_call(
+                    topic.lower(),
+                    f"/md-files/{urllib.parse.quote(disp, safe='')}",
+                    None,
+                    timeout=5.0,
+                )
+                if code == 200 and isinstance(res, dict) and isinstance(res.get("files"), list):
+                    scan_rows = res["files"]
+                    scan_ok = True
+            except (NotFound, Conflict, UsageError, OSError):
+                pass
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in store_rows:
+            if not isinstance(row, dict) or not row.get("machine") or not row.get("path"):
+                continue
+            item = dict(row)
+            item["source"] = "hook"
+            merged[(str(item["machine"]), str(item["path"]))] = item
+        for row in scan_rows:
+            if not isinstance(row, dict) or not row.get("machine") or not row.get("path"):
+                continue
+            key = (str(row["machine"]), str(row["path"]))
+            scan_w = row.get("last_write_at")
+            if key in merged:
+                cur = merged[key]
+                cur_w = cur.get("last_write_at")
+                if scan_w is not None and (cur_w is None or float(scan_w) > float(cur_w)):
+                    cur["last_write_at"] = float(scan_w)
+                times = [
+                    float(v) for v in (cur.get("last_write_at"), cur.get("last_read_at"), cur.get("updated_at"))
+                    if v is not None
+                ]
+                if times:
+                    cur["updated_at"] = max(times)
+            else:
+                item = dict(row)
+                item["source"] = "scan"
+                merged[key] = item
+        ordered = sorted(merged.values(), key=lambda x: float(x.get("updated_at") or 0.0), reverse=True)
+        return {
+            "member": disp,
+            "topic": topic,
+            "now": now_ts(),
+            "scan_ok": scan_ok,
+            "scan_note": "Directory scan fallback tracks writes only; reads require Claude Code or Codex hook.",
+            "files": ordered[:50],
+        }
+
 
 def _popup_message(m: dict[str, Any]) -> dict[str, Any]:
     """A message as the detail popup shows it: the fields of its header and its whole body."""
@@ -863,6 +923,30 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body)
+                elif m := re.fullmatch(TERM_RE.pattern + "/md-files", path):
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    try:
+                        self._json(dash.member_md_files(m.group(1).lower(), m.group(2)))
+                    except UsageError as e:
+                        self._json({"error": str(e)}, 400)
+                elif path == "/api/member-md-files":
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    params = urllib.parse.parse_qs(query)
+                    topic = (params.get("topic") or [""])[0].strip().lower()
+                    name = (params.get("name") or [""])[0].strip()
+                    if not name:
+                        self._json({"error": "name is required"}, 400)
+                        return
+                    try:
+                        self._json(dash.member_md_files(topic, name))
+                    except UsageError as e:
+                        self._json({"error": str(e)}, 400)
                 elif m := FILE_MACHINE_RE.fullmatch(path):
                     kind, machine = m.group(1), m.group(2)
                     params = urllib.parse.parse_qs(query)
