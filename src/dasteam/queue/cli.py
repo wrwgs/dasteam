@@ -59,8 +59,9 @@ from .outcomes import OutcomeScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
-from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
+from .scheduler import (MEMORY_KILL_EXIT, TIMEOUT_EXIT, History, after_closure, effective_prio, extract_error_lines,
                         result_writers, shard_specs)
+from .speed import META_KEY as SPEED_KEY, AttemptTimeout, SpeedTable, planning_timeout_s
 from .submit_history import SubmitHistory
 from .workload_model import shard_tokens
 from .worker import WORKER_STALE_S, QueueWorker
@@ -862,12 +863,29 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
             wall_s = f" {sh['wall_s']:.0f}s" if sh.get("wall_s") else ""
             why = f": {blocked.describe(sh['blocked_why'])[1]}" if st == "failed" and sh.get("blocked_why") else ""
             lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]{why}")
+            tw = _timeout_words(sh)
+            if tw:
+                lines.append(f"    {tw}")
             if st == "failed" and store is not None:
                 for err in extract_error_lines(attempt_files.log_text(store, job["id"], sh), max_lines=tail_lines):
                     lines.append(f"    | {err}")
     if job["state"] in ("done", "failed", "cancelled"):
         lines.extend(f"  {h}" for h in checks.result_hints(job, long_step_s))
     return "\n".join(lines)
+
+
+def _timeout_words(sh: dict[str, Any]) -> str:
+    """The timeout of a shard row's attempt (`speed.AttemptTimeout`), `timeout 900 s x1.47 = 1323 s
+    on adagio`, when it was scaled (factor not 1) or its kill ended the attempt (then with `timed
+    out:` before it); empty otherwise and for an attempt placed before the scaling, so a queue
+    without a reference shows nothing more than before."""
+    rec = AttemptTimeout.from_record(sh.get("attempt_timeout"))
+    if rec is None or sh.get("state") not in ("running", "failed", "done", "cancelled"):
+        return ""
+    timed_out = sh.get("exit_code") == TIMEOUT_EXIT
+    if rec.factor == 1.0 and not timed_out:
+        return ""
+    return ("timed out: " if timed_out else "") + rec.words()
 
 
 def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
@@ -1283,7 +1301,8 @@ def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now:
         for sh in job["shards"]:
             if sh["state"] != "running" or sh["shard_id"] not in specs:
                 continue
-            spec = specs[sh["shard_id"]]
+            # The deadline arithmetic takes the attempt's effective timeout (`speed.py`).
+            spec = {**specs[sh["shard_id"]], "timeout_s": planning_timeout_s(sh, specs[sh["shard_id"]])}
             host = str(sh.get("attempt_host") or "")
             machine = names.run_machine(queue_name, host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX)
                                         else None, float(sh.get("started_at") or now))
@@ -1557,6 +1576,9 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                 f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
                 f"wall={sh.get('wall_s')}s" + (f" on={machine}" if machine else "")
             )
+            tw = _timeout_words(sh)
+            if tw:
+                out_lines.append(f"    {tw}")
             log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
             for ln in (log or "").splitlines()[-args.tail:]:
                 out_lines.append(f"    | {ln}")
@@ -1675,6 +1697,10 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     now = now_ts()
     probes = _defined_capabilities(store, queue_name)
     rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
+    # The factor as the dispatcher fixes it at placement: the stored speeds against the reference
+    # the dispatcher last recorded with them.
+    speeds = SpeedTable.from_record(store.get_queue_meta(queue_name=queue_name, key=SPEED_KEY))
+    reference = speeds.reference
     items: list[dict[str, Any]] = []
     for row in rows:
         k = str(row.get("key") or "")
@@ -1703,16 +1729,24 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "capabilities": val.get("capabilities"),
             "only": val.get("only") or [],  # it takes only shards that require one of these
             "secret_env": val.get("secret_env"),  # how many variables it keeps from its shards as secrets
+            # Its single-thread speed measured at its start, and its timeout factor (`speed.py`).
+            "bench_s": val.get("bench_s"),
+            "timeout_factor": round(speeds.factor(parts[1], reference), 3),
         })
         if val.get("cache_prune"):
             items[-1]["cache_prune"] = val["cache_prune"]
         if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
             items[-1]["checkouts"] = val["checkouts"]
     if args.json:
-        print(json.dumps({"queue": queue_name, "capabilities": probes, "workers": items}, indent=2))
+        print(json.dumps({"queue": queue_name, "capabilities": probes, "timeout_reference": reference,
+                          "workers": items}, indent=2))
         return 0
     if probes:
         print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
+    if reference:
+        ref_bench = speeds.bench(reference)
+        print(f"timeouts in seconds of {reference} (bench "
+              + (f"{ref_bench:.3f}s" if ref_bench else "not measured yet: factor 1 everywhere") + ")")
     if not items:
         print(f"(no workers registered for queue {queue_name})")
         return 0
@@ -1727,8 +1761,10 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         only = f" only={','.join(it['only'])}" if it["only"] else ""
         plat = f" {it['platform']}" if it.get("platform") else ""
         sec = f" secret-env={it['secret_env']}" if it.get("secret_env") is not None else ""  # None: an older worker
+        bench = (f" bench={float(it['bench_s']):.3f}s x{it['timeout_factor']:.2f}" if it.get("bench_s")
+                 else " bench=measuring")
         print(
-            f"{it['name']:<14} {st:<12}{code}{plat} run={it['running']} "
+            f"{it['name']:<14} {st:<12}{code}{plat}{bench} run={it['running']} "
             f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
             f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
             f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{only}{sec}{cos}"

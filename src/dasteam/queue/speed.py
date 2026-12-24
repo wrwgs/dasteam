@@ -1,0 +1,263 @@
+"""Timeouts in seconds of the queue's reference machine (docs/queue.md, "Timeouts per machine").
+
+A shard's timeout (its manifest's `timeout_s`, a recipe's, the ceiling `max_shard_s`, and the
+limit of its checkout's preparation `tree_prepare_timeout_s`) is written in seconds of one machine,
+the queue's `timeout_reference`, and scaled on each machine by its factor: how much slower its
+single thread is than the reference's, never below 1 (a faster machine does not shorten a
+timeout).
+
+The speed is measured, never configured: each worker runs `measure` once at its start, on a
+thread of its own (`SpeedProbe`), and publishes the minimum of `BENCH_RUNS` runs of a fixed
+stdlib workload in CPU seconds of that thread (`bench_s`, with the time it was taken,
+`bench_at`): the fastest the machine did, since load only ever adds; a new value replaces the old only at the next start. The dispatcher keeps each
+machine's latest value in the store (`SpeedTable`, queue meta `META_KEY`), so the factor is
+defined while the reference's worker is offline; `rename-machine` carries a machine's entry to
+its new name and `forget-machine` drops it. A measured speed that moved by more than
+`ALERT_CHANGE` against the stored one raises one alert (`ALERT_KIND`, an event alert that
+resolves itself, `daemon.monitor.EVENT_ALERT_TTL_MIN`).
+
+The effective timeout is fixed when a shard is placed on a machine (`AttemptTimeout`), recorded
+on the attempt (`shards.attempt_timeout`) and carried in its run spec; `queue show` prints it and a
+timeout's kill names both numbers (`words`). No reference named, or none measured yet: factor 1
+everywhere.
+
+Work: `measure` is five runs of about 0.22 s of CPU each on alo-dev2 (four parts, `PARTS`, of
+about 50 ms each there), under 3 s in all on the slowest machine; everything else is O(m) in the
+m machines of the table.
+"""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+import zlib
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+META_KEY = "machine_speed"
+BENCH_RUNS = 5
+ALERT_KIND = "machine_speed_changed"
+ALERT_CHANGE = 0.15  # a measured speed that moved by more than this share against the stored one alerts
+
+
+_LCG_A, _LCG_C, _LCG_M = 1103515245, 12345, 0x7FFFFFFF
+
+
+def _part_loop(_: Any) -> int:
+    """The interpreter: integer arithmetic and branches."""
+    x, acc = 12345, 0
+    for i in range(1_000_000):
+        x = (x * _LCG_A + _LCG_C) & _LCG_M
+        if x & 1:
+            acc += i
+        else:
+            acc ^= x
+    return acc
+
+
+def _part_alloc(_: Any) -> int:
+    """Allocation and hashing of small objects: a dict of lists, filled and summed."""
+    x = 54321
+    table: dict[int, list[int]] = {}
+    for _i in range(750_000):
+        x = (x * _LCG_A + _LCG_C) & _LCG_M
+        table.setdefault(x % 4096, []).append(x)
+    return sum(len(v) for v in table.values())
+
+
+def _part_sort(inputs: Mapping[str, Any]) -> int:
+    """Compiled code on Python objects: timsort of 400k random integers."""
+    return sorted(inputs["sort"])[200_000]
+
+
+def _part_zlib(inputs: Mapping[str, Any]) -> int:
+    """Compiled code on bytes: zlib compression of 3 MiB of 6-bit symbols."""
+    return len(zlib.compress(inputs["zlib"], 6))
+
+
+def _inputs() -> dict[str, Any]:
+    """The fixed inputs of the compiled parts, made before any part is timed (a fixed seed)."""
+    rng = random.Random(6201)
+    return {"sort": [rng.getrandbits(31) for _ in range(400_000)],
+            "zlib": rng.randbytes(3 << 20).translate(bytes(i % 64 for i in range(256)))}
+
+
+# The parts of one run, in order, by name: what the control (`python3 -m dasteam.queue.speed`)
+# shows one by one.
+PARTS = {"loop": _part_loop, "alloc": _part_alloc, "sort": _part_sort, "zlib": _part_zlib}
+
+
+def run_parts(inputs: Mapping[str, Any] | None = None) -> dict[str, float]:
+    """CPU seconds of this thread each part of one run takes."""
+    inputs = _inputs() if inputs is None else inputs
+    out = {}
+    for name, part in PARTS.items():
+        t0 = time.thread_time()
+        part(inputs)
+        out[name] = time.thread_time() - t0
+    return out
+
+
+def measure(runs: int = BENCH_RUNS) -> float:
+    """The minimum of `runs` runs of the workload (every part), in CPU seconds of this thread: the
+    speed of the machine unloaded, since load only ever adds to a run."""
+    inputs = _inputs()
+    return min(sum(run_parts(inputs).values()) for _ in range(runs))
+
+
+class SpeedProbe:
+    """`measure` once, on a thread of its own (started by `start`), so a worker's start and its
+    heartbeat do not wait for it; `result` is `(bench_s, bench_at)` once it is done, else None."""
+
+    def __init__(self, measure_fn: Any = measure) -> None:
+        self._measure = measure_fn
+        self._result: tuple[float, float] | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+
+        def _run() -> None:
+            bench = float(self._measure())
+            self._result = (round(bench, 4), round(time.time(), 3))
+
+        self._thread = threading.Thread(target=_run, name="speed-probe", daemon=True)
+        self._thread.start()
+
+    def result(self) -> tuple[float, float] | None:
+        return self._result
+
+    def wait(self, timeout_s: float | None = None) -> tuple[float, float] | None:
+        if self._thread is not None:
+            self._thread.join(timeout_s)
+        return self._result
+
+
+def factor_of(bench_s: float | None, ref_bench_s: float | None) -> float:
+    """A machine's timeout factor: its speed against the reference's, never below 1; 1 when either
+    is unknown."""
+    if not bench_s or not ref_bench_s or bench_s <= 0 or ref_bench_s <= 0:
+        return 1.0
+    return max(1.0, float(bench_s) / float(ref_bench_s))
+
+
+@dataclass(frozen=True)
+class SpeedTable:
+    """The store's record of each machine's latest measured speed (queue meta `META_KEY`):
+    `{"machines": {<machine>: {"bench_s": s, "at": epoch}}, "reference": <machine> | null}`, the
+    reference being the dispatcher's `timeout_reference` as it last wrote the record (what
+    `queue workers` shows on any machine)."""
+
+    machines: Mapping[str, Mapping[str, float]]
+    reference: str | None = None
+
+    @classmethod
+    def from_record(cls, rec: Any) -> SpeedTable:
+        out: dict[str, dict[str, float]] = {}
+        ref = None
+        if isinstance(rec, Mapping):
+            for name, e in (rec.get("machines") or {}).items():
+                try:
+                    bench, at = float(e["bench_s"]), float(e["at"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if bench > 0:
+                    out[str(name)] = {"bench_s": bench, "at": at}
+            ref = str(rec["reference"]) if rec.get("reference") else None
+        return cls(out, ref)
+
+    def to_record(self) -> dict[str, Any]:
+        return {"machines": {m: dict(e) for m, e in sorted(self.machines.items())}, "reference": self.reference}
+
+    def bench(self, machine: str | None) -> float | None:
+        e = self.machines.get(machine) if machine else None
+        return None if e is None else float(e["bench_s"])
+
+    def factor(self, machine: str, reference: str | None) -> float:
+        """`machine`'s factor against `reference` (`factor_of`); 1 without a reference."""
+        if not reference:
+            return 1.0
+        return factor_of(self.bench(machine), self.bench(reference))
+
+    def with_entry(self, machine: str, bench_s: float, at: float) -> SpeedTable:
+        return SpeedTable({**self.machines, machine: {"bench_s": float(bench_s), "at": float(at)}}, self.reference)
+
+
+@dataclass(frozen=True)
+class AttemptTimeout:
+    """The timeout of one attempt, fixed at its placement on `machine`: `base_s` the timeout in
+    reference seconds (the declared one under the ceiling, `QueueConfig.shard_timeout_s`),
+    `declared_s` the manifest's (None: undeclared, the ceiling applies), the `factor` and
+    `effective_s` = base x factor, the limit the runner enforces there; `reference` the machine
+    whose seconds `base_s` counts (None: none named). `prepare_s`: the checkout preparation's
+    limit there, scaled the same way."""
+
+    machine: str
+    base_s: float
+    declared_s: float | None
+    factor: float
+    effective_s: float
+    prepare_s: float
+    reference: str | None
+
+    @classmethod
+    def place(cls, machine: str, base_s: float, declared_s: float | None, prepare_base_s: float,
+              factor: float, reference: str | None) -> AttemptTimeout:
+        f = max(1.0, float(factor))
+        return cls(machine=machine, base_s=float(base_s), declared_s=None if declared_s is None else float(declared_s),
+                   factor=round(f, 4), effective_s=round(float(base_s) * f, 1),
+                   prepare_s=round(float(prepare_base_s) * f, 1), reference=reference)
+
+    def to_record(self) -> dict[str, Any]:
+        return {"machine": self.machine, "base_s": self.base_s, "declared_s": self.declared_s,
+                "factor": self.factor, "effective_s": self.effective_s, "prepare_s": self.prepare_s,
+                "reference": self.reference}
+
+    @classmethod
+    def from_record(cls, rec: Any) -> AttemptTimeout | None:
+        if not isinstance(rec, Mapping):
+            return None
+        try:
+            return cls(machine=str(rec["machine"]), base_s=float(rec["base_s"]),
+                       declared_s=None if rec.get("declared_s") is None else float(rec["declared_s"]),
+                       factor=float(rec["factor"]), effective_s=float(rec["effective_s"]),
+                       prepare_s=float(rec["prepare_s"]),
+                       reference=None if rec.get("reference") is None else str(rec["reference"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def planning_s(self) -> float | None:
+        """The timeout the scheduler's deadline arithmetic takes (`expected_remaining_s`): the
+        effective one of a declared timeout; None for an undeclared one, as before scaling."""
+        return None if self.declared_s is None else self.effective_s
+
+    def words(self) -> str:
+        """`timeout 900 s x1.47 = 1323 s on adagio`."""
+        return f"timeout {self.base_s:g} s x{self.factor:.2f} = {self.effective_s:g} s on {self.machine}"
+
+
+def planning_timeout_s(sh: Mapping[str, Any], spec: Mapping[str, Any]) -> float | None:
+    """The timeout of a running shard row `sh` (manifest spec `spec`) for the deadline
+    arithmetic: its attempt's effective one when recorded, else the declared one (an attempt
+    placed before the scaling)."""
+    rec = AttemptTimeout.from_record(sh.get("attempt_timeout"))
+    if rec is not None:
+        return rec.planning_s()
+    t = spec.get("timeout_s")
+    return None if t is None else float(t)
+
+
+if __name__ == "__main__":  # the benchmark alone, for a control: each part's minimum, and each run
+    import platform
+    import sys
+
+    inputs = _inputs()
+    runs = [run_parts(inputs) for _ in range(BENCH_RUNS)]
+    totals = [sum(r.values()) for r in runs]
+    print(f"{platform.node()} {platform.machine()} python {platform.python_version()} "
+          f"({platform.python_implementation()} {platform.python_compiler()})", file=sys.stdout)
+    print("min " + " ".join(f"{n}={min(r[n] for r in runs):.4f}" for n in PARTS)
+          + f" total={min(totals):.4f}", file=sys.stdout)
+    print("runs " + " ".join(f"{t:.4f}" for t in totals), file=sys.stdout)

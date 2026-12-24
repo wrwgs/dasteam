@@ -19,7 +19,7 @@ from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
-from ..queue import cache_prune
+from ..queue import cache_prune, speed
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.common import LIVE_STATES
@@ -68,6 +68,7 @@ EVENT_ALERT_TTL_MIN: dict[str, float] = {
     "mem_kill": 30.0,
     "queue_memory": 30.0,
     "service_restarted": 30.0,
+    speed.ALERT_KIND: 30.0,  # a machine's measured speed moved at its worker's start (`queue/speed.py`)
 }
 
 

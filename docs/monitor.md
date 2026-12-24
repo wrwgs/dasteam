@@ -34,6 +34,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
+| `machine_speed_changed` | a worker measured its machine's single-thread speed at its start more than 15% off the stored one (its timeout factor moves; [queue.md](queue.md#timeouts-per-machine)) | machine-wide |
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |
@@ -60,7 +61,7 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 
 - **Clear** on the dashboard, or `dasteam alerts --resolve ID`, dismisses an alert. A dismissed alert stays hidden while its condition persists and is not raised again; it resolves when the condition clears, and a later recurrence alerts again.
 - An alert about a set of things (the orphaned trees of one member) covers only those: when the set grows, a new alert replaces it and is mailed again even if the old one was dismissed; when it shrinks, the open one stays.
-- Event alerts (`swap_thrash`, `host_low_mem`, `local_server_stopped`, `codex_wake_failed` after 5 min; `mem_kill`, `service_restarted` after 30) resolve once that old; `[monitor] alert_ttl_minutes` overrides or adds kinds (0 keeps one until resolved by hand). An alert without a dedup key resolves at once.
+- Event alerts (`swap_thrash`, `host_low_mem`, `local_server_stopped`, `codex_wake_failed` after 5 min; `mem_kill`, `service_restarted`, `machine_speed_changed` after 30) resolve once that old; `[monitor] alert_ttl_minutes` overrides or adds kinds (0 keeps one until resolved by hand). An alert without a dedup key resolves at once.
 - An open, undismissed alert is mailed to the team's managers again after `escalate_minutes` (30), then after twice as long each time; event alerts are not escalated. Monitors claim each escalation atomically, so two monitors do not repeat each other.
 
 ## Liveness
