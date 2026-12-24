@@ -25,10 +25,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
+from .base import MODEL_NAME_RE
+from .transcript import codex_session_model_effort, transcript_model_effort
 from .. import scratch
 from ..config import DasteamConfig
 from ..levels import clean_effort
@@ -176,6 +179,47 @@ def agent_effort(agent_type: str, cwd: str | None, model: str | None) -> str | N
     return None
 
 
+def _format_model_flags(model: str | None, effort: str | None) -> str:
+    return (f" --model {shlex.quote(model)}" if model else "") + (f" --effort {effort}" if effort else "")
+
+
+def _agy_start_model_effort(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """An agy sub-agent's own model from its SessionStart payload or local transcript, when concrete.
+    Never falls back to the parent's model or `'auto'` so `msg join` can read the sub-agent's real
+    model from its transcript."""
+    tpath = _agy_field(payload, "transcriptPath", "transcript_path")
+    if not tpath:
+        art = _agy_field(payload, "artifactDirectoryPath", "artifact_directory_path")
+        if art:
+            cand = Path(art) / ".system_generated" / "logs" / "transcript.jsonl"
+            if cand.is_file():
+                tpath = str(cand)
+    if tpath:
+        model, effort = transcript_model_effort(tpath)
+        if model:
+            return model, effort
+    model = _agy_field(payload, "modelName", "model_name")
+    if model and model.lower() != "auto" and MODEL_NAME_RE.fullmatch(model):
+        return model, None
+    return None, None
+
+
+def _codex_start_model_effort(
+    payload: dict[str, Any], agent_id: str, sess: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """A Codex sub-agent's own model and effort from its rollout or SubagentStart payload, when known.
+    Never reads Claude's `.claude/` configs or falls back to the parent's model."""
+    model, effort = codex_session_model_effort(
+        agent_id, parent_transcript=payload.get("transcript_path") or sess.get("transcript_path"),
+    )
+    if model:
+        return model, effort
+    raw = payload.get("model")
+    if isinstance(raw, str) and MODEL_NAME_RE.fullmatch(raw.strip()):
+        return raw.strip(), clean_effort(payload.get("effort") or payload.get("reasoning_effort"))
+    return None, None
+
+
 def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli: str = "claude") -> dict[str, Any] | None:
     """Return the hook output that injects the registration notice, or None. Records the start, so the
     monitor sees a sub-agent that never registers. The CLI's own helpers (`HELPER_TYPES`) get neither."""
@@ -198,10 +242,12 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
             store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=agent_type)
         except Exception:
             pass  # the notice matters more (e.g. a daemon of an older version)
+        model, effort = _agy_start_model_effort(payload)
+        model_s = _format_model_flags(model, effort)
         notice = (
             f"Team mailbox: you are a sub-agent of {parent}. You work from a task that is your brief, under your "
             f"own registration. Read it with `msg brief <task-id>` (the id is in your prompt) and join the team "
-            f"before anything else: `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"` "
+            f"before anything else: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "
             f"(<name> from your brief). Without a task and registration your tool calls, `msg send` and `queue` are "
             f"refused: say so in your answer, and your parent adds the task. Pass `--as {parent}.<name>` on every "
             f"`msg` command, keep `msg status` current at each step and before every wait, and run `msg retire` "
@@ -223,9 +269,12 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
         store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=str(payload["agent_type"]))
     except Exception:
         pass  # the notice matters more (e.g. a daemon of an older version)
-    model = agent_model(str(payload.get("agent_type")), payload.get("cwd"), sess.get("model"))
-    effort = agent_effort(str(payload.get("agent_type")), payload.get("cwd"), model)
-    model_s = (f" --model {model}" if model else "") + (f" --effort {effort}" if effort else "")
+    if cli == "codex":
+        model, effort = _codex_start_model_effort(payload, agent_id, sess)
+    else:
+        model = agent_model(str(payload.get("agent_type")), payload.get("cwd"), sess.get("model"))
+        effort = agent_effort(str(payload.get("agent_type")), payload.get("cwd"), model)
+    model_s = _format_model_flags(model, effort)
     notice = (
         f"Team mailbox: you are a sub-agent of {parent}. You work from a task that is your brief, under your "
         f"own registration. Read it with `msg brief <task-id>` (the id is in your prompt) and join the team "

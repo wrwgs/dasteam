@@ -25,6 +25,7 @@ from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
+from ..adapters.transcript import agy_session_model_effort, codex_session_model_effort
 from ..config import DasteamConfig, load_config
 from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..levels import EFFORTS, level_fields
@@ -856,11 +857,33 @@ def cmd_join(*, args, cmd, config, store, tz) -> int | None:
             raise UsageError(refusal)
         sid = args.session or ctx.session_id or f"local-{os.getpid()}"
     model = args.model or None
+    effort = args.effort or None
     if ctx.cli == "grok" and not model:
         conversation = sid
         if is_sub and not args.session and not args.subagent_id and ctx.session_id and not host_sess:
             conversation = ctx.session_id
         model = grok_session_model(conversation)
+    elif ctx.cli == "agy" and (not model or not effort):
+        conversation = sid
+        if is_sub and not args.session and not args.subagent_id and ctx.session_id and not host_sess:
+            conversation = ctx.session_id
+        det_model, det_effort = agy_session_model_effort(conversation)
+        if not model and det_model:
+            model = det_model
+        if not effort and det_effort and (not args.model or det_model == model):
+            effort = det_effort
+    elif ctx.cli == "codex" and (not model or not effort):
+        parent_transcript = None
+        if is_sub:
+            parent_transcript = (host_sess or {}).get("transcript_path")
+            if not parent_transcript:
+                parent_sess = store.get_session(agent=parent_key)
+                parent_transcript = (parent_sess or {}).get("transcript_path")
+        det_model, det_effort = codex_session_model_effort(sid, parent_transcript=parent_transcript)
+        if not model and det_model:
+            model = det_model
+        if not effort and det_effort and (not args.model or det_model == model):
+            effort = det_effort
     res = store.join_session(
         session_id=sid,
         agent=agent,
@@ -875,7 +898,7 @@ def cmd_join(*, args, cmd, config, store, tz) -> int | None:
         create_topics=args.create,
         proxy=args.proxy,
         model=model,
-        effort=args.effort,
+        effort=effort,
         level=args.level,
         # Named only when known, so a daemon of an older version still takes the join.
         **({"cli_pid": own} if (own := _own_cli_process(sid)) else {}),

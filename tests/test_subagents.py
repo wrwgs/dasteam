@@ -371,6 +371,226 @@ class TestSubagents(unittest.TestCase):
         stop = json.loads(settings_p.read_text(encoding="utf-8"))["hooks"]["Stop"]
         self.assertEqual([h["command"] for e in stop for h in e["hooks"]], [guarded])
 
+    def test_agy_subagent_model_and_level_on_join_and_hooks(self) -> None:
+        from dasteam.adapters.stop_hook import evaluate_stop_hook, turn_model_effort
+
+        self.store.join_session(session_id="a-sid", agent="Athena", topics=["team-t"], cli="agy",
+                                model="gemini-helium-high")
+        self.store.declare_free(agent="Athena", free={6: 2}, session_id="a-sid")
+        app_data = Path(self.tmp.name) / "agy-data"
+
+        def write_agy_transcript(conv: str, model: str) -> Path:
+            tpath = app_data / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_text(
+                '{"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE"}\n'
+                f'{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"{model}"}}\n',
+                encoding="utf-8",
+            )
+            return tpath
+
+        def write_launch_msg(conv: str, parent: str = "a-sid") -> Path:
+            art = app_data / "brain" / conv
+            mdir = art / ".system_generated" / "messages"
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / "launch.json").write_text(json.dumps({
+                "recipient": conv,
+                "sender": parent,
+                "sourceMetadata": {"tool": {"conversationId": parent, "toolCall": {
+                    "name": "invoke_subagent",
+                    "argumentsJson": json.dumps({"TypeName": "self", "Model": "inherit"}),
+                }}},
+            }), encoding="utf-8")
+            return art
+
+        # 1. Sub-agent joins via `msg join` without --model: detects its own model (different from parent's)
+        #    immediately from its local agy transcript, without waiting for Stop.
+        t1 = write_agy_transcript("conv-sub-1", "gemini-4-neon-high")
+        with mock.patch.dict(os.environ, {
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-sub-1",
+            "ANTIGRAVITY_APP_DATA_DIR": str(app_data),
+        }, clear=True):
+            rc, out, err = self._msg("join", "--as", "Athena.nopanic-finish", "--subagent-id", "conv-sub-1",
+                                     "--status", "fixing")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("gemini-4-neon-high@high L6", out)
+        row = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Athena.nopanic-finish")
+        self.assertEqual((row["model"], row["effort"], row["level"], row["model_label"]),
+                         ("gemini-4-neon-high", "high", 6, "gemini-4-neon-high@high L6"))
+        _, who_txt, _ = self._msg("who", "--topic", "team-t")
+        self.assertIn("Athena.nopanic-finish", who_txt)
+        self.assertIn("gemini-4-neon-high@high L6", who_txt)
+        # Parent's L6 free slots decremented immediately because slot_level was known at join time.
+        athena = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Athena")
+        self.assertEqual(athena["free_levels"], {6: 1})
+
+        # 2. Legacy join without --subagent-id (<conv>/<name>) also detects model from its transcript.
+        write_agy_transcript("conv-sub-2", "Gemini 4 Neon (Medium)")
+        with mock.patch.dict(os.environ, {
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-sub-2",
+            "ANTIGRAVITY_APP_DATA_DIR": str(app_data),
+        }, clear=True):
+            rc, _, err = self._msg("join", "--as", "Athena.legacy", "--status", "legacy")
+        self.assertEqual(rc, 0, err)
+        legacy = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Athena.legacy")
+        self.assertEqual(legacy["model_label"], "Gemini 4 Neon (Medium)@medium L6")
+
+        # 3. Explicit --model override is never clobbered by the transcript.
+        write_agy_transcript("conv-sub-3", "gemini-4-neon-high")
+        with mock.patch.dict(os.environ, {
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-sub-3",
+            "ANTIGRAVITY_APP_DATA_DIR": str(app_data),
+        }, clear=True):
+            rc, _, err = self._msg("join", "--as", "Athena.override", "--subagent-id", "conv-sub-3",
+                                   "--model", "claude-sonnet-5-6", "--status", "overridden")
+        self.assertEqual(rc, 0, err)
+        ov = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Athena.override")
+        self.assertEqual((ov["model"], ov["level"]), ("claude-sonnet-5-6", 4))
+
+        # 4. SessionStart passes concrete modelName (shell-quoted if needed), never "auto" or parent's model.
+        art = write_launch_msg("conv-sub-4")
+        out_named = evaluate_subagent_start({
+            "conversationId": "conv-sub-4",
+            "artifactDirectoryPath": str(art),
+            "modelName": "Gemini 4 Neon (Medium)",
+        }, self.cfg, cli="agy")
+        assert out_named is not None
+        self.assertIn("--subagent-id conv-sub-4 --model 'Gemini 4 Neon (Medium)' --status",
+                      out_named["injectSteps"][0]["systemMessage"]["systemMessage"])
+        out_auto = evaluate_subagent_start({
+            "conversationId": "conv-sub-4",
+            "artifactDirectoryPath": str(art),
+            "modelName": "auto",
+        }, self.cfg, cli="agy")
+        assert out_auto is not None
+        self.assertNotIn("--model", out_auto["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 5. turn_model_effort prefers PLANNER_RESPONSE in transcriptPath over modelName="auto",
+        #    and parent Stop refreshes an agy sub-agent whose model wasn't recorded at join.
+        self.assertEqual(turn_model_effort({"transcriptPath": str(t1), "modelName": "auto"}),
+                         ("gemini-4-neon-high", None))
+        self.store.join_session(session_id="conv-sub-5", agent="Athena.late", topics=[], cli="agy", status="late")
+        write_agy_transcript("conv-sub-5", "gemini-4-neon-high")
+        with mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "on"}):
+            evaluate_stop_hook("agy", {
+                "conversationId": "a-sid",
+                "artifactDirectoryPath": str(app_data / "brain" / "a-sid"),
+                "modelName": "gemini-helium-high",
+            }, self.cfg)
+        late = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Athena.late")
+        self.assertEqual(late["model_label"], "gemini-4-neon-high@high L6")
+
+    def test_codex_subagent_model_and_level_on_join_and_subagent_start(self) -> None:
+        import time as _time
+
+        codex_home = Path(self.tmp.name) / "codex-home"
+        sessions = codex_home / "sessions"
+        today = sessions / _time.strftime("%Y/%m/%d", _time.gmtime())
+        today.mkdir(parents=True)
+        parent_tid = "01a2a550-04f4-7ff0-9226-9250d8d948d2"
+        parent_rollout = today / f"rollout-2026-12-24T10-00-00-{parent_tid}.jsonl"
+        parent_rollout.write_text('{"type":"turn_context","payload":{"model":"gpt-6.1-terra","effort":"high"}}\n',
+                                  encoding="utf-8")
+        self.store.join_session(session_id=parent_tid, agent="Demeter", topics=["team-t"], cli="codex",
+                                model="gpt-6.1-terra", effort="high")
+        self.store.touch_turn(session_id=parent_tid, transcript=str(parent_rollout))
+        self.store.declare_free(agent="Demeter", free={7: 2}, session_id=parent_tid)
+
+        # 1. Sub-agent joins via `msg join` without --model/--effort: detects its own model & effort
+        #    (different from parent's) immediately from its Codex rollout, without parent Stop firing.
+        sub_tid = "01a2a9db-500c-7562-936d-20c17051ed48"
+        (today / f"rollout-2026-12-24T10-05-00-{sub_tid}.jsonl").write_text(
+            '{"type":"session_meta","payload":{"id":"' + sub_tid + '"}}\n'
+            '{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"medium"}}\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {
+            "CODEX_THREAD_ID": sub_tid,
+            "CODEX_HOME": str(codex_home),
+        }, clear=True):
+            rc, out, err = self._msg("join", "--as", "Demeter.parity", "--subagent-id", sub_tid,
+                                     "--status", "checking parity")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("gpt-6.3-astra@medium L7", out)
+        row = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Demeter.parity")
+        self.assertEqual((row["model"], row["effort"], row["level"], row["model_label"]),
+                         ("gpt-6.3-astra", "medium", 7, "gpt-6.3-astra@medium L7"))
+        _, who_txt, _ = self._msg("who", "--topic", "team-t")
+        self.assertIn("Demeter.parity", who_txt)
+        self.assertIn("gpt-6.3-astra@medium L7", who_txt)
+        demeter = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Demeter")
+        self.assertEqual(demeter["free_levels"], {7: 1})
+
+        # 2. Fallback via parent's transcript_path when CODEX_HOME points elsewhere.
+        sub_tid2 = "01a2a9db-500c-7562-936d-20c17051ed49"
+        (today / f"rollout-2026-12-24T10-06-00-{sub_tid2}.jsonl").write_text(
+            '{"type":"event_msg","payload":{"type":"thread_settings_applied",'
+            '"thread_settings":{"model":"gpt-6.2-sol","reasoning_effort":"low"}}}\n',
+            encoding="utf-8",
+        )
+        other_codex = Path(self.tmp.name) / "empty-codex"
+        other_codex.mkdir()
+        with mock.patch.dict(os.environ, {
+            "CODEX_THREAD_ID": sub_tid2,
+            "CODEX_HOME": str(other_codex),
+        }, clear=True):
+            rc, _, err = self._msg("join", "--as", "Demeter.headers", "--subagent-id", sub_tid2,
+                                   "--status", "checking headers")
+        self.assertEqual(rc, 0, err)
+        row2 = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Demeter.headers")
+        self.assertEqual((row2["model"], row2["effort"], row2["level"]), ("gpt-6.2-sol", "low", 5))
+
+        # 3. Explicit --model override is preserved without attaching an unrelated effort from rollout.
+        sub_tid3 = "01a2a9db-500c-7562-936d-20c17051ed4a"
+        (today / f"rollout-2026-12-24T10-07-00-{sub_tid3}.jsonl").write_text(
+            '{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"xhigh"}}\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {
+            "CODEX_THREAD_ID": sub_tid3,
+            "CODEX_HOME": str(codex_home),
+        }, clear=True):
+            rc, _, err = self._msg("join", "--as", "Demeter.override", "--subagent-id", sub_tid3,
+                                   "--model", "gpt-6.2-sol", "--status", "overridden")
+        self.assertEqual(rc, 0, err)
+        row3 = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Demeter.override")
+        self.assertEqual((row3["model"], row3["effort"], row3["level"]), ("gpt-6.2-sol", None, 5))
+
+        # 4. Codex SubagentStart reads the sub-agent's rollout (even thread_settings_applied before
+        #    turn_context) and never leaks ~/.claude/settings.json effort onto a Codex sub-agent.
+        fake_home = Path(self.tmp.name) / "codex-user"
+        (fake_home / ".claude").mkdir(parents=True)
+        (fake_home / ".claude" / "settings.json").write_text(json.dumps({"effortLevel": "max"}), encoding="utf-8")
+        sub_tid4 = "01a2a9db-500c-7562-936d-20c17051ed4b"
+        with mock.patch("dasteam.adapters.subagent_hook.Path.home", return_value=fake_home), \
+             mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+            # Before rollout exists: no --model, no leaked Claude --effort max.
+            out_early = evaluate_subagent_start({
+                "session_id": parent_tid,
+                "agent_id": sub_tid4,
+                "agent_type": "default",
+                "transcript_path": str(parent_rollout),
+            }, self.cfg, cli="codex")
+            assert out_early is not None
+            ctx_early = out_early["hookSpecificOutput"]["additionalContext"]
+            self.assertNotIn("--model", ctx_early)
+            self.assertNotIn("--effort", ctx_early)
+            # Once rollout has thread_settings_applied: includes exact --model and --effort.
+            (today / f"rollout-2026-12-24T10-08-00-{sub_tid4}.jsonl").write_text(
+                '{"type":"event_msg","payload":{"type":"thread_settings_applied",'
+                '"thread_settings":{"model":"gpt-6.3-astra","reasoning_effort":"medium"}}}\n',
+                encoding="utf-8",
+            )
+            out_ready = evaluate_subagent_start({
+                "session_id": parent_tid,
+                "agent_id": sub_tid4,
+                "agent_type": "default",
+                "transcript_path": str(parent_rollout),
+            }, self.cfg, cli="codex")
+            assert out_ready is not None
+            ctx_ready = out_ready["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(f"--subagent-id {sub_tid4} --model gpt-6.3-astra --effort medium --status", ctx_ready)
+
 
 if __name__ == "__main__":
     unittest.main()
