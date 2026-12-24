@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A shard's receipt and its `end` event carry what the kernel recorded of its unit's CPU, where it
 records it: `stall_us` (`cpu.pressure`, `some` total: runnable but not running), and from
 `cpu.stat` `usage_us`, `nr_throttled` and `throttled_us`. Where a file is absent (POSIX units, no

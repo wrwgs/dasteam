@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A build is asked for on a host only when its outputs bind the start of the shard placed there
 (docs/scheduling.md, "Build outputs per machine"): a shard that waits there longer for the work ahead, a
 core floor or memory may still be placed elsewhere, since placement is revised every tick. And a

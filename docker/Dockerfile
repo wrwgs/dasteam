@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 # The image of `scripts/create-docker-workspace` (docs/docker-workspace.md): the agent CLIs and what
 # dasteam needs. The repositories, dasteam and its state live in volumes, not in the image.
 # Everything runs as the base image's unprivileged user, `node`.

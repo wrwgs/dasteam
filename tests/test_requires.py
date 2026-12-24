@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A shard states `requires`: the installed software it needs, by names the dispatcher's config
 defines (`[capabilities]`, each with a probe command). Every host runs the probes at its start
 (the dispatcher for its own host, each worker the dispatcher's probes from its command) and

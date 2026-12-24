@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A build whose outputs are bound to the path they were built at (`bound_outputs`, a binary that
 reads its build tree at run time): the manifest, written or compiled from a `queue.toml` node,
 takes the property on a build only, keeps it, and leaves every other build's manifest as before;

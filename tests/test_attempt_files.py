@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """An attempt's log and out files reach the coordinator through its worker, not a shared
 directory (docs/queue.md, "Logs and out files"; `queue.attempt_files`)."""
 

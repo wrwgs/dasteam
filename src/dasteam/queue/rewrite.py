@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A run spec for a run in a checkout (`checkouts`): the submitter's workspace prefix replaced
 by the checkout's path in its working directory, environment and command (`rewrite_run_spec`),
 and the tree id of the sources it runs from (`SOURCE_TREE_ENV`)."""

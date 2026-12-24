@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The shared services of one machine (docs/scheduling.md, "Shared services and local servers"): a
 compile server such as sccache is a process of the machine, shared by the shards that run there.
 The machine's worker starts and keeps the managed ones of its machine's config

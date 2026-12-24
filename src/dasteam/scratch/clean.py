@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tier-1 plans and guarded removal of scratch build output.
 
 Planning consumes the per-directory facts recorded by ``scratch_report.scan_tree``; it never walks

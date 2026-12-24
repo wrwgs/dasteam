@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam github-usage`: who spends the account's GitHub quota, from the call logs.
 
 The call log directory holds two kinds of JSON-lines files, one per host:

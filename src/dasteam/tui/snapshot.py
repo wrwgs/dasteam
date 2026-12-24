@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """What `dasteam top` shows, gathered once as plain JSON-serializable data.
 
 The terminal view (`top.py`) lays it out to the terminal size; the web view (`web.py`) sends

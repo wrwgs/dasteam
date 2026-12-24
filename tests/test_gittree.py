@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Source identity of a checkout's directories as they are (`gittree.identity`)."""
 
 from __future__ import annotations

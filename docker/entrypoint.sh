@@ -1,4 +1,8 @@
 #!/bin/bash
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 # Runs as root for the life of the container: cgroups, then the daemons and the managed team as `node`.
 # Before create-docker-workspace has filled /work it only waits.
 set -u

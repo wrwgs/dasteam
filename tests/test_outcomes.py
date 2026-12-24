@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The outcome log: the model's roll over a run, and the dispatcher logging the model's and the
 default's predictions next to each outcome whenever valid weights exist."""
 

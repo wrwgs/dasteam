@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The terminals of the managed teams shown (each in the all-teams view, by team and member): the
 Team roster is a navigator, whose managed members' entries
 open their terminal cards (none holds a terminal); the roster is keyed, so a snapshot leaves its

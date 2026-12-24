@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for delivered work: History standards, the per-shard credit, windows, and the dispatcher."""
 
 from __future__ import annotations

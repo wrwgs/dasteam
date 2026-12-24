@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The documentation's relative links resolve: every link in docs/, skills/, README.md and
 DESIGN.md to a file of the repository names one that exists, and every `#anchor` names a heading
 of its page (GitHub's anchor rules), and a label that is a page name (`[queue.md](...)`) names the

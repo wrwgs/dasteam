@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Synthetic tier-2 whole-tree controls. Only disposable repositories and trees are removed."""
 
 from __future__ import annotations

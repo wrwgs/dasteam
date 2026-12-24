@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Read-only, per-host plans for cache-only Lake artifacts.
 
 This is deliberately a planner, not an applier. Lake v4.36 stores content-addressed files directly

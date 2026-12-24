@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """An interpreter older than the project's minimum (pyproject: Python 3.11; macOS's
 /usr/bin/python3 is 3.9) is refused by every launcher with one line, before any import fails."""
 

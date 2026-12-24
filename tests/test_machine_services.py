@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A shared service is the machine's (docs/scheduling.md, "Shared services and local servers"): the
 machine's worker starts and keeps the services of its machine's config, finds them outside its own
 shards and measures them there; no shard owns one, and the dispatcher runs none."""

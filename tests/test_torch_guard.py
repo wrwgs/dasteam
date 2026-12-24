@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The core runs without PyTorch: every module outside the trainer package imports with `torch`
 blocked, and only the trainer package names it."""
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`msg wait` / `wait_for_mail` / `RemoteStore` resilience across store server restarts.
 
 Transient transport errors (RemoteDisconnected, ConnectionRefusedError, resets, 502/503/504,

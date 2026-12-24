@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tasks and handoffs. A mixin of `LocalStore` (`store/db.py`), which owns the connection (`_tx`)."""
 
 from __future__ import annotations

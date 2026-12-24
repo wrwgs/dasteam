@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Speech input in a terminal card: a microphone toggle on the browser's own SpeechRecognition. The
 page's functions run in Node against a recogniser that records what the page sets and does and lets
 the test fire `result`, `error` and `end` events, a clock the test moves, and a terminal that records

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Cross-platform process containment & reaping: Linux cgroup v2 or POSIX process-group.
 
 cgroup v2 is used only where it is set up for dasteam and usable by this user, and the POSIX

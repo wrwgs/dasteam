@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The slow calls of the store and the daemon, one JSON line each in `$DASTEAM_HOME/logs/store-slow.jsonl`.
 
 Every process that opens the store writes here, not the daemon alone: the one that holds the write

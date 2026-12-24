@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """One cluster in process for the tests (docs/workers.md): a store, its dispatcher and the build
 servers on it (in-process `QueueWorker`s with checkouts), ticked together. A test names hosts by
 name and states their load through `metrics`; where a shard ran it reads from the events. The

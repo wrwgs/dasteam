@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Timeouts in seconds of the queue's reference machine (docs/queue.md, "Timeouts per machine").
 
 A shard's timeout (its manifest's `timeout_s`, a recipe's, the ceiling `max_shard_s`, and the

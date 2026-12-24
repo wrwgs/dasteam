@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`store_ports`: alert when this host's connections to the store server pass half its ephemeral ports.
 
 It runs in `dasteam serve` on every host with a remote store, not in the monitor (one per store):

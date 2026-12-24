@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The dashboard's job list: a stable order (running, then waiting; priority, then age) and a job
 table whose column widths do not follow the figures."""
 

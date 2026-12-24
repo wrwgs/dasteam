@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """An attempt's log and out files, delivered by its worker to the coordinator (docs/queue.md,
 "Logs and out files").
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam top` shows each job's measured CPU in cores, split by host, and a row for each worker;
 a shard counts once it has a measured rate. The scheduler's own CPU numbers do not change."""
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The git checkout of a path, and the mapped-charge key when that cwd has none."""
 from __future__ import annotations
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`remote`, `--local-only` and `queue unpin` are accepted and have no effect: placement is the
 scheduler's alone."""
 

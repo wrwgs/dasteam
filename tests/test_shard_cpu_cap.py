@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`shard_cpu_cap_factor`: each shard's cgroup gets a `cpu.max` of its declared cores times the
 factor, at least 2 cores; off by default; cgroup v2 only, other backends ignore it with one note at
 the worker's start; the receipt and the `end` event name the cap (`cap_cores`) beside the shard's

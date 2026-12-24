@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Forced command of the workers' ssh key (dasteam archive transfer between build servers).
 
 The key in authorized_keys is `restrict,command="dasteam-archive-send"`: it opens no shell and no

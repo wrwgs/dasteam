@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Pure, I/O-free scheduling core for `queue` (decomposed 4-stage planner + History + Accounts).
 
 Core invariants:
