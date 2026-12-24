@@ -1040,6 +1040,71 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tdirbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .tdirbar .mono { flex: 1; overflow-wrap: anywhere; }
 .tdirlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 150px; overflow: auto; }
+/* Shared button feedback: immediate pressed state on every button, busy/disabled spinner while a
+   request runs, and visible done/fail state plus a non-blocking toast for effects elsewhere. */
+button { transition: transform 60ms ease, background-color 100ms ease, border-color 100ms ease, color 100ms ease, box-shadow 100ms ease, opacity 100ms ease; }
+button:not(:disabled):active, button:not(:disabled).btn-pressed {
+  transform: translateY(1px) scale(.98);
+  background-color: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-color: var(--accent);
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / .24), 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+#mail form button:not(.mic):not(:disabled):active, #mail form button:not(.mic):not(:disabled).btn-pressed,
+.q .qsend:not(:disabled):active, .q .qsend:not(:disabled).btn-pressed,
+.chip.on:not(:disabled):active, .chip.on:not(:disabled).btn-pressed {
+  background-color: color-mix(in srgb, var(--accent) 82%, var(--text));
+}
+#mail form button.mic.rec:not(:disabled):active, #mail form button.mic.rec:not(:disabled).btn-pressed,
+.tbtns button.tmic.listening:not(:disabled):active, .tbtns button.tmic.listening:not(:disabled).btn-pressed {
+  background-color: color-mix(in srgb, var(--red) 82%, var(--text));
+  border-color: var(--red);
+}
+button.btn-busy, button[aria-busy="true"] {
+  cursor: progress !important;
+  opacity: .72;
+}
+button.btn-busy::after, button[aria-busy="true"]::after {
+  content: ""; display: inline-block; width: .75em; height: .75em; margin-left: 5px;
+  border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  vertical-align: -1px; animation: btnspin .65s linear infinite;
+}
+@keyframes btnspin { to { transform: rotate(360deg); } }
+button.btn-done {
+  border-color: var(--green) !important;
+  background-color: color-mix(in srgb, var(--green) 16%, var(--panel)) !important;
+  color: var(--green) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 28%, transparent);
+}
+button.btn-done::after { content: " ✓"; font-weight: 700; }
+button.btn-fail {
+  border-color: var(--red) !important;
+  background-color: color-mix(in srgb, var(--red) 16%, var(--panel)) !important;
+  color: var(--red) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+button.btn-fail::after { content: " ✗"; font-weight: 700; }
+#toast { position: fixed; z-index: 9; left: max(16px, env(safe-area-inset-left, 0px));
+  bottom: max(16px, env(safe-area-inset-bottom, 0px)); display: flex; flex-direction: column;
+  gap: 6px; align-items: flex-start; pointer-events: none; max-width: min(420px, calc(100vw - 32px)); }
+#toast .titem { pointer-events: auto; display: flex; align-items: baseline; gap: 8px; padding: 7px 11px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  box-shadow: 0 6px 24px rgb(0 0 0 / .24); font-size: 12.5px; line-height: 1.35; overflow-wrap: anywhere; }
+#toast .titem.done { border-color: var(--green); }
+#toast .titem.done .tico { color: var(--green); font-weight: 700; }
+#toast .titem.fail { border-color: var(--red); }
+#toast .titem.fail .tico { color: var(--red); font-weight: 700; }
+#toast .titem .tx { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+@media (max-width: 760px) {
+  #toast { top: calc(12px + env(safe-area-inset-top, 0px)); bottom: auto;
+    left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px));
+    max-width: none; align-items: stretch; }
+  #toast .titem { font-size: 14px; padding: 9px 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+  button:not(:disabled):active, button:not(:disabled).btn-pressed { transform: none; }
+  button.btn-busy::after, button[aria-busy="true"]::after { animation: none; border-right-color: currentColor; border-style: dotted; }
+}
 </style>
 </head>
 <body>
@@ -1131,6 +1196,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <div id="dsheet" hidden role="dialog" aria-modal="true" aria-label="details"><div class="dbox">
   <div class="dhead"><button type="button" id="dback" title="back" hidden>‹</button><h2 id="dtitle"></h2><button type="button" id="dclose" title="close (Esc)">×</button></div>
   <div class="dbody" id="dbody"></div></div></div>
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="false"></div>
 <script>
 "use strict";
 const HIST = 180;
@@ -1553,6 +1619,119 @@ const inTopic = topic => !ui.topic || topic === ui.topic;
 const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
+
+// Shared button feedback: non-blocking toast stack (`showToast`), brief button result flash
+// (`btnFlash`), async request wrapper (`runBtn`), and delegated immediate press (`bindButtonPress`).
+function showToast(text, kind = "done", ms = null) {
+  if (!text || typeof document === "undefined") return null;
+  const box = document.getElementById("toast");
+  if (!box) return null;
+  while (box.children.length >= 4 && box.firstChild) box.firstChild.remove();
+  let timer = null;
+  const drop = () => { if (timer != null) { clearTimeout(timer); timer = null; } item.remove(); };
+  const item = el("div", { class: "titem " + (kind === "fail" ? "fail" : "done"), role: kind === "fail" ? "alert" : null },
+    el("span", { class: "tico", "aria-hidden": "true", text: kind === "fail" ? "✗" : "✓" }),
+    el("span", { text: String(text) }),
+    el("button", { type: "button", class: "tx", "aria-label": "Dismiss", title: "Dismiss", onclick: drop, text: "×" }));
+  box.append(item);
+  const ttl = ms ?? (kind === "fail" ? 6500 : 3200);
+  if (ttl > 0) timer = setTimeout(drop, ttl);
+  return item;
+}
+function btnFlash(btn, kind, ms = null) {
+  if (!btn || !btn.classList) return;
+  const timers = (btnFlash._timers ||= new WeakMap());
+  if (timers.has(btn)) { clearTimeout(timers.get(btn)); timers.delete(btn); }
+  btn.classList.remove("btn-done", "btn-fail");
+  const cls = kind === "fail" ? "btn-fail" : "btn-done";
+  btn.classList.add(cls);
+  const ttl = ms ?? (kind === "fail" ? 1600 : 1200);
+  timers.set(btn, setTimeout(() => { btn.classList.remove(cls); timers.delete(btn); }, ttl));
+}
+async function runBtn(btn, fn, opts = {}) {
+  const busy = (runBtn._busy ||= new WeakSet());
+  if (btn && busy.has(btn)) return;
+  const manageDisabled = opts.manageDisabled !== false;
+  const restoreDisabled = opts.restoreDisabled !== false;
+  const group = (opts.group || []).filter(x => x && x !== btn);
+  const prevBtn = btn ? Boolean(btn.disabled) : false;
+  const prevGroup = group.map(x => [x, Boolean(x.disabled)]);
+  if (btn) {
+    busy.add(btn);
+    if (manageDisabled) btn.disabled = true;
+    if (btn.setAttribute) btn.setAttribute("aria-busy", "true");
+    if (btn.classList) {
+      btn.classList.remove("btn-pressed", "btn-done", "btn-fail");
+      btn.classList.add("btn-busy");
+    }
+  }
+  for (const x of group) x.disabled = true;
+  let ok = false, res, err;
+  try {
+    res = await fn();
+    ok = true;
+  } catch (e) {
+    err = e;
+  } finally {
+    if (btn) {
+      busy.delete(btn);
+      if (btn.removeAttribute) btn.removeAttribute("aria-busy");
+      if (btn.classList) btn.classList.remove("btn-busy");
+      if (manageDisabled && restoreDisabled) btn.disabled = prevBtn;
+    }
+    if (restoreDisabled) for (const [x, was] of prevGroup) x.disabled = was;
+  }
+  if (ok) {
+    const doFlash = typeof opts.flash === "function" ? Boolean(opts.flash(res)) : opts.flash !== false;
+    if (doFlash && btn) btnFlash(btn, "done");
+    const doneMsg = typeof opts.done === "function" ? opts.done(res) : opts.done;
+    if (doneMsg) showToast(doneMsg, "done");
+    return res;
+  }
+  if (opts.flash !== false && btn) btnFlash(btn, "fail");
+  if (opts.fail !== false) {
+    const failMsg = typeof opts.fail === "function" ? opts.fail(err) : (opts.fail || String(err?.message || err));
+    if (failMsg) showToast(failMsg, "fail");
+  }
+  if (opts.onError) { opts.onError(err); return undefined; }
+  if (opts.rethrow) throw err;
+  return undefined;
+}
+function bindButtonPress() {
+  if (bindButtonPress._bound || typeof document === "undefined") return;
+  bindButtonPress._bound = true;
+  let active = null, pressedAt = 0, releaseTimer = null;
+  const release = immediate => {
+    if (!active) return;
+    const b = active;
+    active = null;
+    if (releaseTimer != null) { clearTimeout(releaseTimer); releaseTimer = null; }
+    const wait = immediate ? 0 : Math.max(0, 90 - (Date.now() - pressedAt));
+    if (wait > 0) releaseTimer = setTimeout(() => { releaseTimer = null; if (b.classList) b.classList.remove("btn-pressed"); }, wait);
+    else if (b.classList) b.classList.remove("btn-pressed");
+  };
+  const press = btn => {
+    if (!btn || btn.disabled || !btn.classList || btn.classList.contains("btn-busy")) return;
+    if (active && active !== btn) release(true);
+    if (releaseTimer != null) { clearTimeout(releaseTimer); releaseTimer = null; }
+    active = btn;
+    pressedAt = Date.now();
+    btn.classList.add("btn-pressed");
+  };
+  document.addEventListener("pointerdown", ev => {
+    if (ev.button != null && ev.button !== 0) return;
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+    press(btn);
+  }, true);
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+    press(btn);
+  }, true);
+  for (const kind of ["pointerup", "pointercancel", "blur"]) window.addEventListener(kind, () => release(false), true);
+  window.addEventListener("keyup", ev => { if (ev.key === "Enter" || ev.key === " ") release(false); }, true);
+}
+bindButtonPress();
 
 // The learned model, for a user: the header chip (state and how often the model's high estimate
 // holds) opens the Model card. The words, the verdicts and the tables come from the snapshot's
@@ -2313,7 +2492,7 @@ function jobCard(j) {
 // handlers are the job list's (delegated), so a redraw adds none. Only an active job has one.
 const LONG_PRESS_MS = 500, PRESS_SLOP_PX = 10;
 const jobMenu = { box: document.getElementById("jobmenu"), id: null, x: 0, y: 0, sig: null,
-  confirm: false, pending: false, error: "", press: null };
+  confirm: false, pending: false, activeKey: null, error: "", press: null };
 function jobMenuOffered(j, s) {
   return Boolean(j && (j.state === "queued" || j.state === "running") && s && s.token && s.ui && s.ui.as);
 }
@@ -2321,18 +2500,22 @@ function jobMenuOffered(j, s) {
 function jobMenuItems(j, st, act) {
   const err = st.error ? el("div", { class: "jmerr", role: "alert", text: st.error }) : null;
   if (st.confirm) {
+    const busyCancel = Boolean(st.pending && (!st.activeKey || st.activeKey === "cancel"));
     return [el("div", { class: "jmhead", text: `Cancel job ${j.id} (${j.label})?` }),
       el("div", { class: "jmacts" },
-        el("button", { type: "button", role: "menuitem", class: "jmdanger", "data-key": "cancel", disabled: st.pending,
-          text: st.pending ? "Cancelling…" : "Cancel job", onclick: () => act("cancel") }),
+        el("button", { type: "button", role: "menuitem", class: "jmdanger" + (busyCancel ? " btn-busy" : ""), "data-key": "cancel",
+          disabled: st.pending, "aria-busy": busyCancel ? "true" : null,
+          text: st.pending ? "Cancelling…" : "Cancel job", onclick: ev => act("cancel", undefined, ev?.currentTarget) }),
         el("button", { type: "button", role: "menuitem", "data-key": "keep", disabled: st.pending, text: "Keep",
           onclick: () => act("keep") })), err];
   }
   return [el("div", { class: "jmhead", text: `${j.id} · ${j.label}` }),
     el("div", { class: "jmgroup", text: "Priority" }),
     Object.keys(PRIO).map(p => el("button", { type: "button", role: "menuitemradio", "data-key": p,
-      "aria-checked": String(p === j.prio), disabled: st.pending || p === j.prio, title: PRIO[p][1],
-      onclick: () => act("prio", p) },
+      class: st.pending && st.activeKey === p ? "btn-busy" : null,
+      "aria-checked": String(p === j.prio), "aria-busy": st.pending && st.activeKey === p ? "true" : null,
+      disabled: st.pending || p === j.prio, title: PRIO[p][1],
+      onclick: ev => act("prio", p, ev?.currentTarget) },
       el("span", { class: "jmmark", text: p === j.prio ? "✓" : "" }), el("span", { class: "prio " + p, text: PRIO[p][0] }), p)),
     el("div", { class: "jmsep" }),
     el("button", { type: "button", role: "menuitem", class: "jmdanger", "data-key": "confirm", disabled: st.pending,
@@ -2347,14 +2530,14 @@ function jobMenuPlace(x, y, w, h, vw, vh) {
 function openJobMenu(j, x, y) {
   if (!jobMenuOffered(j, snap)) return false;
   hideCard();
-  Object.assign(jobMenu, { id: j.id, x, y, confirm: false, pending: false, error: "" });
+  Object.assign(jobMenu, { id: j.id, x, y, confirm: false, pending: false, activeKey: null, error: "" });
   fillJobMenu(true);
   return true;
 }
 function closeJobMenu() {
   if (jobMenu.id === null) return;
   const had = jobMenu.box.contains(document.activeElement);
-  jobMenu.id = jobMenu.sig = null;
+  jobMenu.id = jobMenu.sig = jobMenu.activeKey = null;
   jobMenu.box.classList.remove("on");
   jobMenu.box.replaceChildren();
   if (had && document.activeElement) document.activeElement.blur();
@@ -2364,7 +2547,7 @@ function fillJobMenu(focus) {
   const j = jobMenu.id === null || !snap ? null : snap.jobs.find(x => x.id === jobMenu.id);
   if (!jobMenuOffered(j, snap)) return closeJobMenu();
   const b = jobMenu.box, at = b.contains(document.activeElement) ? document.activeElement.dataset.key : null;
-  jobMenu.sig = JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.error]);
+  jobMenu.sig = JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.activeKey, jobMenu.error]);
   b.replaceChildren(...jobMenuItems(j, jobMenu, jobMenuAct).flat().filter(n => n != null));
   b.classList.add("on");
   const [left, top] = jobMenuPlace(jobMenu.x, jobMenu.y, b.offsetWidth, b.offsetHeight, window.innerWidth, window.innerHeight);
@@ -2378,29 +2561,35 @@ function followJobMenu() {
   if (jobMenu.id === null) return;
   const j = snap.jobs.find(x => x.id === jobMenu.id);
   if (!jobMenuOffered(j, snap)) return closeJobMenu();
-  if (JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.error]) !== jobMenu.sig) fillJobMenu(false);
+  if (JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.activeKey, jobMenu.error]) !== jobMenu.sig) fillJobMenu(false);
 }
-async function jobMenuAct(kind, prio) {
+async function jobMenuAct(kind, prio, btn = null) {
   if (kind === "confirm" || kind === "keep") {
-    Object.assign(jobMenu, { confirm: kind === "confirm", error: "" });
+    Object.assign(jobMenu, { confirm: kind === "confirm", activeKey: null, error: "" });
     return fillJobMenu(true);
   }
   const id = jobMenu.id;
   if (id === null || jobMenu.pending || !snap?.token) return;
-  Object.assign(jobMenu, { pending: true, error: "" });
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  Object.assign(jobMenu, { pending: true, activeKey: kind === "cancel" ? "cancel" : prio, error: "" });
   fillJobMenu(false);
-  try {
+  await run(btn, async () => {
     const r = await fetch(kind === "cancel" ? "api/jobs/cancel" : "api/jobs/prio", { method: "POST",
       headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
       body: JSON.stringify(kind === "cancel" ? { id } : { id, prio }) });
     const res = await r.json().catch(() => null);
     if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
     if (jobMenu.id === id) closeJobMenu();  // the next snapshot shows the new class, or the job ending
-  } catch (e) {
-    if (jobMenu.id !== id) return;
-    Object.assign(jobMenu, { pending: false, error: `Could not ${kind === "cancel" ? "cancel the job" : "change its class"}. ${e.message || e}` });
-    fillJobMenu(true);
-  }
+    return res;
+  }, {
+    done: () => kind === "cancel" ? `Cancel requested for job ${id}` : `Job ${id}: priority → ${prio}`,
+    fail: e => `Could not ${kind === "cancel" ? "cancel the job" : "change its class"}. ${e.message || e}`,
+    onError: e => {
+      if (jobMenu.id !== id) return;
+      Object.assign(jobMenu, { pending: false, activeKey: null, error: `Could not ${kind === "cancel" ? "cancel the job" : "change its class"}. ${e.message || e}` });
+      fillJobMenu(true);
+    },
+  });
 }
 function jobAt(target) {
   const row = target && target.closest ? target.closest("tr[data-job]") : null;
@@ -2685,21 +2874,27 @@ function toggleAsleep(topic) {
 }
 
 const alertClears = new Map();
-async function clearAlert(id) {
+async function clearAlert(id, btn = null) {
   if (!snap?.token || alertClears.get(id)?.pending) return;
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   alertClears.set(id, { pending: true });
   renderAlerts(snap);
-  try {
+  await run(btn, async () => {
     const r = await fetch("api/alerts/resolve", {
       method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
       body: JSON.stringify({ id })
     });
     const res = await r.json().catch(() => null);
     if (!r.ok || !res?.dismissed) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
-  } catch (e) {
-    alertClears.set(id, { error: `Could not clear alert. ${e.message || e}` });
-    renderAlerts(snap);
-  }
+    return res;
+  }, {
+    done: `Alert #${id} cleared`,
+    fail: e => `Could not clear alert. ${e.message || e}`,
+    onError: e => {
+      alertClears.set(id, { error: `Could not clear alert. ${e.message || e}` });
+      renderAlerts(snap);
+    },
+  });
   // The next snapshot removes the cleared row and updates both alert counts.
 }
 
@@ -2730,9 +2925,10 @@ function renderAlerts(s) {
             a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] }),
           a.agent ? el("span", { class: "muted", text: a.agent }) : null,
           el("span", { class: "num faint age", text: age(s.t - a.created_at) }),
-          s.can_clear_alerts && s.token ? el("button", { type: "button", class: "alert-clear", disabled: action?.pending,
+          s.can_clear_alerts && s.token ? el("button", { type: "button", class: "alert-clear" + (action?.pending ? " btn-busy" : ""),
+            disabled: action?.pending, "aria-busy": action?.pending ? "true" : null,
             "aria-label": `Clear ${a.kind} alert #${a.id}`, text: action?.pending ? "Clearing…" : "Clear",
-            onclick: () => clearAlert(a.id) }) : null),
+            onclick: ev => clearAlert(a.id, ev?.currentTarget) }) : null),
         el("div", { class: "status", text: a.detail }),
         action?.error ? el("div", { class: "status alert-error", role: "alert", text: action.error }) : null);
     })))));
@@ -2795,22 +2991,23 @@ function openDetail(kind, id, within = false) {
   showDetail();
 }
 function closeDetail() { detail.stack = []; detail.seq++; dsheet.hidden = true; }
-async function showDetail() {
+async function showDetail(btn = null) {
   const cur = detail.stack.at(-1), seq = ++detail.seq, body = document.getElementById("dbody");
   dsheet.hidden = false;
   document.getElementById("dback").hidden = detail.stack.length < 2;
   document.getElementById("dtitle").textContent = (cur.kind === "task" ? "task #" : "message #") + cur.id;
   body.replaceChildren(el("div", { class: "faint", text: "loading…" }));
-  let f;
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  const f = await run(btn, async () => {
     const r = await fetch(`api/${cur.kind}/${cur.id}`);
     if (!r.ok) throw new Error(cur.kind + " not found");
-    f = await r.json();
-  } catch (e) {
-    if (seq === detail.seq) body.replaceChildren(el("div", { class: "red", text: String(e.message || e) }));
-    return;
-  }
-  if (seq !== detail.seq) return;
+    return await r.json();
+  }, {
+    flash: false,
+    fail: false,
+    onError: e => { if (seq === detail.seq) body.replaceChildren(el("div", { class: "red", text: String(e.message || e) })); },
+  });
+  if (!f || seq !== detail.seq) return;
   const [head, nodes] = cur.kind === "task" ? detailTask(f) : detailMessage(f);
   document.getElementById("dtitle").replaceChildren(el("span", { class: "num", text: (cur.kind === "task" ? "#" : "msg #") + f.id }), head);
   body.replaceChildren(...nodes.filter(n => n != null));
@@ -2864,7 +3061,7 @@ function detailMessage(f) {
     updatesBlock("Thread", (f.thread || []).map(m => updateMessage(m)))]];
 }
 document.getElementById("dclose").addEventListener("click", closeDetail);
-document.getElementById("dback").addEventListener("click", () => { detail.stack.pop(); showDetail(); });
+document.getElementById("dback").addEventListener("click", ev => { detail.stack.pop(); showDetail(ev.currentTarget); });
 dsheet.addEventListener("click", e => { if (e.target === dsheet) closeDetail(); });
 
 // Markdown, the common subset agents write: headings, paragraphs (line breaks kept), lists,
@@ -3193,23 +3390,33 @@ function toggleDictation() {
 }
 if (micBtn) micBtn.addEventListener("click", toggleDictation);
 
-async function sendMail() {
+async function sendMail(btn = null) {
   stopDictation();
   const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
   const text = draft.value.trim();
   if (!text || mail.sending || !snap || !snap.token) return;
-  mail.sending = true; document.getElementById("mailsend").disabled = true;
+  const sendBtn = btn || document.getElementById("mailsend");
   const req = mail.replyTo ? { text, reply_to: mail.replyTo.id } : { text, team: mail.team, to: mail.to || null };
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  mail.sending = true;
   try {
-    const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
-                                        body: JSON.stringify(req) });
-    const res = await r.json();
-    if (!r.ok) throw new Error(res.error || r.statusText);
-    draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
-    setReply(null);
-    note.className = ""; note.textContent = `sent #${res.id} to ${res.to.join(", ")}`;
-  } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
-  mail.sending = false; document.getElementById("mailsend").disabled = false;
+    await run(sendBtn, async () => {
+      const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+                                          body: JSON.stringify(req) });
+      const res = await r.json();
+      if (!r.ok) throw new Error(res.error || r.statusText);
+      draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
+      setReply(null);
+      const summary = `sent #${res.id} to ${res.to.join(", ")}`;
+      note.className = ""; note.textContent = summary;
+      return summary;
+    }, {
+      done: summary => `Mail ${summary}`,
+      onError: e => { note.className = "bad"; note.textContent = String(e.message || e); },
+    });
+  } finally {
+    mail.sending = false;
+  }
 }
 // Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
 // whose stylesheet hides the page's row of controls: it is the Filter sheet there) in the header's
@@ -3289,16 +3496,24 @@ function questionCard(q, s, where) {
       el("div", { class: "qwho" }, el("span", { text: e.who }), el("span", { class: "num faint", title: e.time, text: " " + age(s.t - e.created_at) })),
       el("div", { class: "md" }, md(e.text)))),
     (q.options || []).length ? el("div", { class: "qacts" },
-      q.options.map(o => el("button", { type: "button", class: "qopt", disabled: st.pending, title: "answer " + o + " (with the text, if any)",
-        text: o, onclick: () => answerQuestion(q.id, o) })),
-      el("button", { type: "button", class: "qopt", disabled: st.pending,
-        title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: () => discussQuestion(q.id) }),
+      q.options.map(o => {
+        const busy = Boolean(st.pending && st.active === "opt:" + o);
+        return el("button", { type: "button", class: busy ? "qopt btn-busy" : "qopt", disabled: st.pending,
+          "aria-busy": busy ? "true" : null, title: "answer " + o + " (with the text, if any)",
+          text: o, onclick: ev => answerQuestion(q.id, o, false, ev?.currentTarget) });
+      }),
+      el("button", { type: "button", class: st.pending && st.active === "discuss" ? "qopt btn-busy" : "qopt", disabled: st.pending,
+        "aria-busy": st.pending && st.active === "discuss" ? "true" : null,
+        title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: ev => discussQuestion(q.id, ev?.currentTarget) }),
       text,
-      el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
-        onclick: () => answerQuestion(q.id, "") })) : el("div", { class: "qacts" },
-      el("button", { type: "button", class: "qopt", disabled: st.pending,
+      el("button", { type: "button", class: st.pending && st.active === "send" ? "qsend btn-busy" : "qsend", disabled: st.pending,
+        "aria-busy": st.pending && st.active === "send" ? "true" : null,
+        text: st.pending ? "Sending…" : "Send follow-up",
+        onclick: ev => answerQuestion(q.id, "", false, ev?.currentTarget) })) : el("div", { class: "qacts" },
+      el("button", { type: "button", class: st.pending ? "qopt btn-busy" : "qopt", disabled: st.pending,
+        "aria-busy": st.pending ? "true" : null,
         title: "Acknowledge and close this notice", text: st.pending ? "Closing…" : "OK",
-        onclick: () => answerQuestion(q.id, "OK", true) })),
+        onclick: ev => answerQuestion(q.id, "OK", true, ev?.currentTarget) })),
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
 function questionList(qs, s, where) {
@@ -3333,15 +3548,16 @@ function renderQuestions(s) {
 }
 function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
 // An option answers and closes (with the text, if any); no option sends the text as a follow-up.
-async function answerQuestion(id, choice, optionless) {
+async function answerQuestion(id, choice, optionless, btn = null) {
   const st = quest.state.get(id) || {};
   if (!snap?.token || st.pending) return;
   const q = (snap?.questions || []).find(x => x.id === id);
   const isNotice = Boolean(optionless || (q && !(q.options || []).length));
   const text = (quest.drafts.get(id) || "").trim();
   if (!choice && !text) { quest.state.set(id, { error: "Choose an option, or write a follow-up." }); memo.questions = null; render(); return; }
-  quest.state.set(id, { pending: true }); memo.questions = null; render();
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  quest.state.set(id, { pending: true, active: isNotice ? "ok" : (choice ? "opt:" + choice : "send") }); memo.questions = null; render();
+  await run(btn, async () => {
     const r = await fetch("api/questions/answer", { method: "POST",
       headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, choice, text }) });
     const res = await r.json().catch(() => null);
@@ -3349,29 +3565,39 @@ async function answerQuestion(id, choice, optionless) {
       if (isNotice && r.status === 409) {
         quest.drafts.delete(id);
         quest.state.set(id, { done: true });
-        memo.questions = null; render();
-        return;
+        return { state: "withdrawn" };
       }
       throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
     }
     quest.drafts.delete(id);
     // Answered or dismissed: gone from the page now (the next snapshot drops it); a follow-up: it stays.
     if (res.state === "answered" || res.state === "withdrawn") quest.state.set(id, { done: true }); else quest.state.delete(id);
-  } catch (e) { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); }
+    return res;
+  }, {
+    done: () => isNotice ? `Notice #${id} dismissed` : (choice ? `Answered #${id} (${choice})` : `Follow-up sent on #${id}`),
+    fail: e => `Could not send. ${e.message || e}`,
+    onError: e => { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); },
+  });
   memo.questions = null; render();
 }
-async function discussQuestion(id) {
+async function discussQuestion(id, btn = null) {
   const st = quest.state.get(id) || {};
   if (!snap?.token || st.pending) return;
-  quest.state.set(id, { pending: true }); memo.questions = null; render();
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  quest.state.set(id, { pending: true, active: "discuss" }); memo.questions = null; render();
+  await run(btn, async () => {
     const r = await fetch("api/questions/discuss", { method: "POST",
       headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, text: quest.drafts.get(id) || "" }) });
     const res = await r.json().catch(() => null);
     if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
     quest.drafts.delete(id);
     quest.state.set(id, { done: true });
-  } catch (e) { quest.state.set(id, { error: `Could not request discussion. ${e.message || e}` }); }
+    return res;
+  }, {
+    done: `Discussion requested on #${id}`,
+    fail: e => `Could not request discussion. ${e.message || e}`,
+    onError: e => { quest.state.set(id, { error: `Could not request discussion. ${e.message || e}` }); },
+  });
   memo.questions = null; render();
 }
 document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));
@@ -3607,15 +3833,25 @@ async function termControl(c, action, b = c.buttons[action]) {
   }
   b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
   const all = [...Object.values(c.buttons), c.rowStart, c.rowRemove].filter(Boolean);
-  c.busy = true; for (const x of all) x.disabled = true;
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  c.busy = true;
   termNote(c, `${action}…`);
   try {
-    const fresh = c.fresh.checked;
-    const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
-                               termControlBody(action, fresh));
-    termNote(c, termControlDone(action, fresh, res));
-  } catch (e) { termNote(c, String(e.message || e), true); }
-  c.busy = false; for (const x of all) x.disabled = false;
+    await run(b, async () => {
+      const fresh = c.fresh.checked;
+      const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
+                                 termControlBody(action, fresh));
+      const done = termControlDone(action, fresh, res);
+      termNote(c, done);
+      return done;
+    }, {
+      group: all,
+      done: done => `${c.name}: ${done || action + " done"}`,
+      onError: e => termNote(c, String(e.message || e), true),
+    });
+  } finally {
+    c.busy = false;
+  }
 }
 // A terminal takes the active pair's terminal palette and resolved day/night mode. Solarized and Nord use their
 // published terminal colours; default keeps xterm's set by night and the dashboard's darker set by day.
@@ -3960,14 +4196,14 @@ function createFileCard(key, source, kind, opener = null) {
     diskNotice: "", box, els,
   };
   els.edit.addEventListener("click", () => fileStartEdit(fc));
-  els.save.addEventListener("click", () => fileSave(fc));
+  els.save.addEventListener("click", () => fileSave(fc, false, els.save));
   els.discard.addEventListener("click", () => {
     const edit = fc.edit;
     fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag);
   });
   els.mode.addEventListener("click", () => fileToggleMode(fc));
   els.back.addEventListener("click", () => fileGoBack(fc));
-  els.files.addEventListener("click", () => { if (fc.card && !fc.card.machine) openDir(fc.card, fileDir(fc.path), { opener: fc.id }); });
+  els.files.addEventListener("click", () => { if (fc.card && !fc.card.machine) openDir(fc.card, fileDir(fc.path), { opener: fc.id, btn: els.files }); });
   els.close.addEventListener("click", () => fileCardClose(fc));
   box.addEventListener("keydown", e => {
     if (!fc.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
@@ -4275,8 +4511,8 @@ document.querySelector("main").addEventListener("pointerdown", ev => {
 });
 // While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
-document.getElementById("addcol").addEventListener("click", () => layoutChange(layoutAddColumn));
-document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), document.documentElement.clientWidth, layoutHeight)));
+document.getElementById("addcol").addEventListener("click", ev => { layoutChange(layoutAddColumn); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); if (typeof showToast === "function") showToast("Added column", "done", 2000); });
+document.getElementById("layoutreset").addEventListener("click", ev => { layoutChange(r => layoutReset(r, layoutShown(r), document.documentElement.clientWidth, layoutHeight)); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); });
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
@@ -4323,8 +4559,8 @@ function filePollSchedule(fc) {
 }
 function fileConflictActions(fc, edit) {
   return [
-    el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(fc, true) }),
-    el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(fc, edit) }),
+    el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: ev => fileSave(fc, true, ev?.currentTarget) }),
+    el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: ev => fileCopyEdit(fc, edit, ev?.currentTarget) }),
   ];
 }
 function fileUpdateInfo(fc) {
@@ -4420,7 +4656,7 @@ async function filePollNow(fc) {
           ? (fileChanged(fc) ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
           : String(e.message || e);
         const actions = fileChanged(fc)
-          ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(fc, edit) })]
+          ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: ev => fileCopyEdit(fc, edit, ev?.currentTarget) })]
           : [];
         fileEditStatus(edit, msg, actions);
         fileEditControls(fc);
@@ -4470,9 +4706,11 @@ async function openFile(c, path, at = null, opts = {}) {
   fc.els.info.textContent = "loading…";
   fc.els.body.replaceChildren();
   const seq = ++fc.seq;
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  let finalFc = fc;
+  await run(opts.btn || null, async () => {
     const got = await fileFetch(c, path);
-    if (seq !== fc.seq || !fc.open) return fc;
+    if (seq !== fc.seq || !fc.open) return;
     const res = got.res;
     const canonicalKey = fileCardKey(c, res.path, "file");
     if (canonicalKey !== fc.id) {
@@ -4484,7 +4722,8 @@ async function openFile(c, path, at = null, opts = {}) {
           filePersist();
         }
         fileFocusCard(dup);
-        return dup;
+        finalFc = dup;
+        return;
       }
       fileRekeyCard(fc, canonicalKey);
     }
@@ -4495,12 +4734,16 @@ async function openFile(c, path, at = null, opts = {}) {
     filePersist();
     await renderFile(fc, opts.anchor || null);
     if (seq === fc.seq && fc.open) filePollSchedule(fc);
-  } catch (e) {
-    if (seq !== fc.seq || !fc.open) return fc;
-    fc.els.info.textContent = "";
-    fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
-  }
-  return fc;
+  }, {
+    flash: Boolean(opts.btn),
+    fail: e => opts.btn ? String(e.message || e) : false,
+    onError: e => {
+      if (seq !== fc.seq || !fc.open) return;
+      fc.els.info.textContent = "";
+      fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
+    },
+  });
+  return finalFc;
 }
 function openMachineFile(machine, path, at = null, opts = {}) {
   if (!opts.restoring) {
@@ -4581,17 +4824,22 @@ async function openDir(c, path, opts = {}) {
   fc.els.path.textContent = path || "…";
   fc.els.info.textContent = "loading…";
   fc.els.body.replaceChildren();
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  await run(opts.btn || null, async () => {
     const res = await termGet(fileRoute(c, "list"), { path });
-    if (seq !== fc.seq || !fc.open) return fc;
+    if (seq !== fc.seq || !fc.open) return;
     Object.assign(fc, { kind: "dir", path: res.path, res });
     filePersist();
     renderDir(fc);
-  } catch (e) {
-    if (seq !== fc.seq || !fc.open) return fc;
-    fc.els.info.textContent = "";
-    fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
-  }
+  }, {
+    flash: Boolean(opts.btn),
+    fail: e => opts.btn ? String(e.message || e) : false,
+    onError: e => {
+      if (seq !== fc.seq || !fc.open) return;
+      fc.els.info.textContent = "";
+      fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
+    },
+  });
   return fc;
 }
 const fileJoin = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
@@ -4613,12 +4861,12 @@ function renderDir(fc) {
   fc.els.back.hidden = !fc.history.length;
   fc.els.mode.hidden = true;
   fc.els.files.hidden = true;
-  const up = parts.length ? el("button", { type: "button", class: "fent dir", onclick: () => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true }) },
+  const up = parts.length ? el("button", { type: "button", class: "fent dir", onclick: ev => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true, btn: ev?.currentTarget }) },
                                el("span", { class: "fico", text: "↰" }), el("span", { class: "fname", text: ".." }), el("span")) : null;
   fc.els.body.replaceChildren(el("div", { class: "flist" }, up, fc.res.entries.map(e => {
     const to = fileJoin(fc.path, e.name);
     return el("button", { type: "button", class: "fent" + (e.dir ? " dir" : "") + (e.name.startsWith(".") ? " hid" : ""),
-                          onclick: () => e.dir ? openDir(c, to, { push: true }) : openFile(c, to, null, { opener: fc.id }) },
+                          onclick: ev => e.dir ? openDir(c, to, { push: true, btn: ev?.currentTarget }) : openFile(c, to, null, { opener: fc.id, btn: ev?.currentTarget }) },
               el("span", { class: "fico", text: e.dir ? "▸" : "" }), el("span", { class: "fname", text: e.name }),
               el("span", { class: "fsize", text: e.dir ? "" : fileSize(e.size) }));
   })));
@@ -4734,30 +4982,37 @@ function fileEditStatus(edit, message, actions = []) {
   edit.status.replaceChildren(el("div", { role: "status", text: message }), ...actions);
   edit.status.hidden = false;
 }
-async function fileCopyEdit(fc, edit) {
+async function fileCopyEdit(fc, edit, btn = null) {
   const status = edit.status.firstChild;
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  await run(btn, async () => {
     await navigator.clipboard.writeText(edit.editor.value);
     status.textContent = "Changes copied. Reload to see the file on disk.";
-  } catch (e) {
-    if (fc.edit !== edit || status !== edit.status.firstChild) return;
-    edit.editor.focus();
-    edit.editor.select();
-    status.textContent = "Changes selected. Use your device’s copy command.";
-  }
+    return "Changes copied";
+  }, {
+    done: msg => msg,
+    fail: false,
+    onError: () => {
+      if (fc.edit !== edit || status !== edit.status.firstChild) return;
+      edit.editor.focus();
+      edit.editor.select();
+      status.textContent = "Changes selected. Use your device’s copy command.";
+    },
+  });
 }
-async function fileSave(fc, reload = false) {
+async function fileSave(fc, reload = false, btn = null) {
   const edit = fc.edit;
   if (!edit || edit.busy || (reload ? !fileCanLeave(fc) : !fileChanged(fc) || edit.conflict || edit.diskMissing)) return;
   const route = fileRoute(fc.card, "file"), path = fc.path;
   let text = edit.editor.value;
   if (edit.crlf) text = text.replaceAll("\n", "\r\n");
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   filePollStop(fc);
   edit.busy = true;
   edit.editor.readOnly = true;
   fileEditStatus(edit, reload ? "Reloading…" : "Saving…");
   fileEditControls(fc);
-  try {
+  await run(btn || fc.els.save, async () => {
     let res, etag = null;
     if (reload) {
       const got = await fileFetch(fc.card, path);
@@ -4773,16 +5028,22 @@ async function fileSave(fc, reload = false) {
       etag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
     }
     fileEndEdit(fc, res, etag);
-  } catch (e) {
-    if (e.status === 409) { edit.conflict = true; edit.diskEtag = null; }
-    const actions = edit.conflict ? fileConflictActions(fc, edit) : [];
-    const message = e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e);
-    fileEditStatus(edit, message, actions);
-    edit.busy = false;
-    edit.editor.readOnly = false;
-    fileEditControls(fc);
-    filePollSchedule(fc);
-  }
+    return res;
+  }, {
+    restoreDisabled: false,
+    done: () => `${reload ? "Reloaded" : "Saved"} ${path.split("/").pop() || path}`,
+    fail: e => e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e),
+    onError: e => {
+      if (e.status === 409) { edit.conflict = true; edit.diskEtag = null; }
+      const actions = edit.conflict ? fileConflictActions(fc, edit) : [];
+      const message = e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e);
+      fileEditStatus(edit, message, actions);
+      edit.busy = false;
+      edit.editor.readOnly = false;
+      fileEditControls(fc);
+      filePollSchedule(fc);
+    },
+  });
 }
 function fileToggleMode(fc) {
   if (!fileCanLeave(fc)) return;
@@ -4802,7 +5063,7 @@ function fileToggleMode(fc) {
 function fileGoBack(fc) {
   if (!fc || fc.kind !== "dir" || !fc.history.length) return;
   const prev = fc.history.at(-1);
-  if (prev) openDir(prev.card || fc.card, prev.path, { back: true });
+  if (prev) openDir(prev.card || fc.card, prev.path, { back: true, btn: fc.els.back });
 }
 // highlight.js loads with the first file shown in a language it knows, markdown-it and DOMPurify
 // with the first Markdown file.
@@ -5272,7 +5533,7 @@ async function openMdMenu(c) {
   const seq = ++mdMenu.seq;
   Object.assign(mdMenu, { card: c, filter: "written", loading: true, error: "", files: [], now: 0, scanNote: "" });
   renderMdMenu();
-  try {
+  const run = async () => {
     const res = await termGet(`${c.path}/md-files`, {});
     if (seq !== mdMenu.seq || mdMenu.card !== c) return;
     mdMenu.loading = false;
@@ -5280,11 +5541,21 @@ async function openMdMenu(c) {
     mdMenu.now = Number(res.now || Date.now() / 1000);
     mdMenu.scanNote = String(res.scan_note || "");
     renderMdMenu();
-  } catch (e) {
+  };
+  const onError = e => {
     if (seq !== mdMenu.seq || mdMenu.card !== c) return;
     mdMenu.loading = false;
     mdMenu.error = String(e.message || e);
     renderMdMenu();
+  };
+  if (typeof runBtn === "function" && c.mdBtn) {
+    await runBtn(c.mdBtn, run, { onError, failToast: true });
+    return;
+  }
+  try {
+    await run();
+  } catch (e) {
+    onError(e);
   }
 }
 function toggleMdMenu(c) {
@@ -5321,7 +5592,7 @@ function termCard(topic, name) {
                                onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
   if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
-  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
+  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", { btn: c.filesBtn }) });
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", text: ".md ▾", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
     onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } });
@@ -5365,14 +5636,17 @@ function shellCard(topic, sh) {
 // "+ Terminal" of a managed team: the bridge opens a plain shell, and the card comes with the
 // snapshot that lists it (termSync), brought into view (`term.focusShell`).
 async function shellOpen(t, b) {
-  b.disabled = true;
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  await run(b, async () => {
     const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, {});
     const id = termId(t.topic, "_" + res.name);
     term.closedShells.delete(id);  // its number may be one closed a moment ago
     term.focusShell = id;
-  } catch (e) { b.title = String(e.message || e); b.classList.add("bad"); setTimeout(() => { b.classList.remove("bad"); b.title = SHELL_OPEN_TITLE; }, 5000); }
-  b.disabled = false;
+    return res;
+  }, {
+    done: res => `Opened ${res.name}`,
+    onError: e => { b.title = String(e.message || e); b.classList.add("bad"); setTimeout(() => { b.classList.remove("bad"); b.title = SHELL_OPEN_TITLE; }, 5000); },
+  });
 }
 const SHELL_OPEN_TITLE = "open a plain terminal: a login shell in $HOME of the team's host (not a member)";
 // A plain shell card's x ends its shell. While a process other than the shell runs in it, the bridge
@@ -5381,16 +5655,25 @@ async function shellClose(c) {
   if (c.busy) return;
   const force = c.close.classList.contains("armed");
   c.close.classList.remove("armed"); c.close.textContent = "×";
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   c.busy = true;
   try {
-    const res = await termPost(`${c.path}/close`, { force });
-    if (!res.closed) {
-      c.close.classList.add("armed"); c.close.textContent = "end?";
-      termNote(c, `${(res.running || []).join(", ")} still runs in ${c.name}: click "end?" to end it with the shell`, true);
-      setTimeout(() => { c.close.classList.remove("armed"); c.close.textContent = "×"; }, 5000);
-    } else shellGone(c);
-  } catch (e) { termNote(c, String(e.message || e), true); }
-  c.busy = false;
+    await run(c.close, async () => {
+      const res = await termPost(`${c.path}/close`, { force });
+      if (!res.closed) {
+        c.close.classList.add("armed"); c.close.textContent = "end?";
+        termNote(c, `${(res.running || []).join(", ")} still runs in ${c.name}: click "end?" to end it with the shell`, true);
+        setTimeout(() => { c.close.classList.remove("armed"); c.close.textContent = "×"; }, 5000);
+      } else shellGone(c);
+      return res;
+    }, {
+      flash: res => Boolean(res?.closed),
+      done: res => res?.closed ? `Closed ${c.name}` : null,
+      onError: e => termNote(c, String(e.message || e), true),
+    });
+  } finally {
+    c.busy = false;
+  }
 }
 // A closed shell's card goes at once, and what this browser saved of it; until a snapshot no longer
 // lists the shell, it is not shown again (`term.closedShells`).
@@ -5555,8 +5838,8 @@ function addCard(team, choose = null) {
     addPromptNote(a);
   } });
   a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the host chosen under Run on",
-                            onclick: () => addBrowse(a) });
-  a.dirUp = el("button", { type: "button", text: "Up", disabled: true, onclick: () => a.dirParent ? addBrowse(a, a.dirParent) : null });
+                            onclick: () => addBrowse(a, null, a.browse) });
+  a.dirUp = el("button", { type: "button", text: "Up", disabled: true, onclick: () => a.dirParent ? addBrowse(a, a.dirParent, a.dirUp) : null });
   a.dirSelect = el("button", { type: "button", text: "Select", disabled: true, onclick: () => {
     if (!a.cwdPath) return;
     f.cwd.value = a.cwdPath;
@@ -5632,14 +5915,16 @@ function addForgetBrowse(a) {
   a.dirList.replaceChildren(); a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = "";
   a.dirSelect.disabled = true; a.dirUp.disabled = true;
 }
-async function addBrowse(a, path = null) {
+async function addBrowse(a, path = null, btn = null) {
   if (path === null && !a.picker.hidden) { a.picker.hidden = true; return; }
   a.picker.hidden = false;
   const generation = ++a.dirGeneration, given = a.f.cwd.value.trim();
   const start = path === null ? (given.startsWith("/") ? given : "") : path;
   a.dirList.replaceChildren(); a.dirNote.textContent = "loading…";
   a.dirSelect.disabled = true; a.dirUp.disabled = true;
-  try {
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  let fallbackErr = null;
+  await run(btn, async () => {
     const on = a.f.host.value;
     const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, on ? { path: start, host: on } : { path: start });
     if (generation !== a.dirGeneration) return;
@@ -5649,17 +5934,23 @@ async function addBrowse(a, path = null) {
     a.dirUp.disabled = !res.parent; a.dirSelect.disabled = false;
     for (const name of res.entries) {
       const to = (res.path === "/" ? "" : res.path) + "/" + name;
-      a.dirList.append(el("button", { type: "button", class: "tdirent", text: name, onclick: () => addBrowse(a, to) }));
+      a.dirList.append(el("button", { type: "button", class: "tdirent", text: name, onclick: ev => addBrowse(a, to, ev?.currentTarget) }));
     }
     a.dirNote.textContent = res.truncated ? "more directories are not shown" : "";
-  } catch (e) {
-    if (generation !== a.dirGeneration) return;
-    if (path === null && start) {
-      await addBrowse(a, "");
-      if (a.cwdPath !== null) a.dirNote.textContent = `${start}: ${e.message || e}; showing the home directory`;
-      return;
-    }
-    a.cwdPath = null; a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = String(e.message || e);
+  }, {
+    restoreDisabled: btn !== a.dirUp,
+    flash: false,
+    fail: false,
+    onError: e => {
+      if (generation !== a.dirGeneration) return;
+      if (path === null && start) { fallbackErr = e; return; }
+      a.cwdPath = null; a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = String(e.message || e);
+      if (typeof showToast === "function") showToast(String(e.message || e), "fail");
+    },
+  });
+  if (fallbackErr) {
+    await addBrowse(a, "");
+    if (a.cwdPath !== null) a.dirNote.textContent = `${start}: ${fallbackErr.message || fallbackErr}; showing the home directory`;
   }
 }
 async function submitAdd(a) {
@@ -5669,11 +5960,11 @@ async function submitAdd(a) {
                  proxy: f.proxy.value || null, host: f.host.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
-  if (a.choice) a.choice.disabled = true;
-  a.button.disabled = true; a.note.className = "muted";
+  const run = typeof runBtn === "function" ? runBtn : (_b, fn, o) => Promise.resolve().then(fn).catch(e => { if (o && o.onError) o.onError(e); });
+  a.note.className = "muted";
   a.note.textContent = body.name ? "adding… (moving a running member waits for its turn to end)"
                                  : "adding… (asking the model for a name in the team's theme)";
-  try {
+  await run(a.button, async () => {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
     a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host };
     addWrite(a.team.topic, a.saved);
@@ -5681,14 +5972,17 @@ async function submitAdd(a) {
     addPromptNote(a);
     f.name.value = ""; f.model.value = ""; f.args.value = "";
     if (a.form.isConnected && activePopup === "addmember") setPopup(null);
-  } catch (e) {
-    const error = String(e.message || e);
-    // A snapshot may have retired this form while the bridge was adding the member.
-    if (!a.form.isConnected) window.alert(`Could not add a member to ${a.team.topic}: ${error}`);
-    else { a.note.className = "tnote bad"; a.note.textContent = error; }
-  }
-  if (a.choice) a.choice.disabled = false;
-  a.button.disabled = false;
+    return res;
+  }, {
+    group: a.choice ? [a.choice] : [],
+    done: res => `Added member${res?.name ? " " + res.name : body.name ? " " + body.name : ""} to ${a.team.topic}`,
+    onError: e => {
+      const error = String(e.message || e);
+      // A snapshot may have retired this form while the bridge was adding the member.
+      if (!a.form.isConnected) window.alert(`Could not add a member to ${a.team.topic}: ${error}`);
+      else { a.note.className = "tnote bad"; a.note.textContent = error; }
+    },
+  });
 }
 // The popup's destination is independent of the dashboard filter in the all-teams view.
 function addShow(team) {
