@@ -135,7 +135,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 
 - The dispatcher moves itself into `dasteam/ctl` and runs each shard attempt in its own cgroup with `memory.max` at its cap, no swap, and `memory.oom.group`, so the kernel enforces the cap and kills the whole shard.
 - Managed shared services run in `dasteam/services`, weighted 50 against 100 for all the shards together: under contention a compile server gets at most a third of the queue's CPU, and any that is idle. `cpu_limit_cores` does not cover it.
-- `[queues.<q>] mem_limit_gib` caps the queue's shards together (`memory.max`, with a soft `memory.high` below it), and `cpu_limit_cores` caps their CPU (`cpu.max`).
+- `[queues.<q>] mem_limit_gib` caps the queue's shards together (`memory.max`, with a soft `memory.high` below it), and `cpu_limit_cores` caps their CPU (`cpu.max`). `shard_cpu_cap_factor` (off by default) also gives each shard's cgroup a `cpu.max` of its own, by its declared cores ([queue.md](queue.md#a-cpu-limit-per-shard)).
 - A worker run by systemd needs no `dasteam-cgroup-setup`: with `Delegate=yes` and `DelegateSubgroup=` it sets up the same layout in its unit's cgroup ([workers.md](workers.md#containment)). Where `/sys/fs/cgroup/dasteam` exists, that is used.
 - Agents (`init`) are weighted 4:1 above the queue (`dasteam`), so the queue fills the CPU agents leave idle and gives it back when they need it.
 - A process outside the queue can rewrite these limits; the dispatcher and each worker read them every tick and write back any that differ, with a `limits_restored` event.

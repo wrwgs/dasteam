@@ -478,7 +478,9 @@ class QueueWorker:
 
         # Its CPU share on a full machine: what it was admitted with, and at least one core's.
         share = max(1.0, float(spec.get("admitted_cores") or spec.get("cores", 1)))
-        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=share)
+        # Its own CPU limit, where this machine's config sets one, is by the cores it declared.
+        cpu_cap = self.qcfg.shard_cpu_cap(float(spec.get("cores", 1)))
+        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=share, cpu_cap_cores=cpu_cap)
         shard_env = self.shard_env(spec, out_dir)
 
         token_payload = {
@@ -1293,6 +1295,10 @@ class QueueWorker:
             print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
             for note in self.config.machine.notes:
                 print(f"queue worker {self.name}: {note}", file=sys.stderr, flush=True)
+            if self.qcfg.shard_cpu_cap_factor > 0 and not self.containment.caps_unit_cpu:
+                print(f"queue worker {self.name}: shard_cpu_cap_factor = {self.qcfg.shard_cpu_cap_factor:g} is ignored: "
+                      f"{self.containment.name} containment cannot limit a shard's CPU (cgroup v2 only)",
+                      file=sys.stderr, flush=True)
             self._rehydrate_existing()
             if not once:
                 self._start_sse_watcher()

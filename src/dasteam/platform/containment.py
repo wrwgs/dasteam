@@ -43,6 +43,8 @@ class UnitStats:
 
 class ContainmentBackend:
     name: str = "posix"
+    # Whether `create_unit` can hold one shard to a number of cores (`cpu_cap_cores`).
+    caps_unit_cpu: bool = False
     # Process names of shared services (e.g. a compile server). A shard that starts one
     # leaves it running with the shard's environment; it still belongs to no shard, so the
     # backend neither counts nor kills it (or what it runs) as the shard's. A unit records them
@@ -54,9 +56,12 @@ class ContainmentBackend:
         """The unit's record of the shared services (`shared_services`), when there are any."""
         return {"shared_services": sorted(self.shared_services)} if self.shared_services else {}
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None,
+                    cpu_cap_cores: float | None = None) -> dict[str, Any]:
         """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it was
-        admitted with) sets its share of the CPU when the machine is contended, where the backend can."""
+        admitted with) sets its share of the CPU when the machine is contended, where the backend can.
+        `cpu_cap_cores` limits its CPU even on an idle machine (None: no limit), where the backend
+        can (`caps_unit_cpu`); the unit then records the limit in force as `cap_cores`."""
         raise NotImplementedError
 
     def attach_current_process(self, unit: dict[str, Any]) -> None:
@@ -147,13 +152,15 @@ class ContainmentBackend:
 class CgroupV2Backend(ContainmentBackend):
     """Linux cgroup v2 per-attempt containment: exact memory, a kernel memory cap, a CPU share by
     admitted cores (`cpu.weight`: a shard may use idle cores, and under contention gets CPU in
-    proportion to what it was admitted with), and a kill that nothing escapes.
+    proportion to what it was admitted with), where asked a CPU limit of the shard's own
+    (`cpu.max`, `cpu_cap_cores`), and a kill that nothing escapes.
 
     It needs the cgroup `<mount>/dasteam` delegated to this user, with the cpu, memory and pids
     controllers, and permission to move this process into it (`detect`). Each queue's shards
     share `dasteam/work/<queue>`, which holds the queue's memory limit; no shard swaps."""
 
     name = "cgroupv2"
+    caps_unit_cpu = True
 
     # The `cpu.weight` of the managed services' cgroup, beside 100 for all the shards together:
     # under contention a compile server gets at most a third of the queue's CPU.
@@ -283,10 +290,8 @@ class CgroupV2Backend(ContainmentBackend):
 
     def set_cpu_limit(self, cores: float | None) -> None:
         """Hard kernel CPU quota for all this queue's shards together (`cpu.max`, 100ms period; None: unlimited)."""
-        period = 100_000
         limit = float(cores) if cores and cores > 0 else None
-        quota = "max" if limit is None else str(max(1000, int(round(limit * period))))
-        self._limits["cpu.max"] = f"{quota} {period}"
+        self._limits["cpu.max"] = _cpu_max(limit)
         try:
             (self.root / "cpu.max").write_text(self._limits["cpu.max"], encoding="utf-8")
             self.cpu_limit_cores = limit
@@ -468,7 +473,8 @@ class CgroupV2Backend(ContainmentBackend):
                 pass
         return out or None
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None,
+                    cpu_cap_cores: float | None = None) -> dict[str, Any]:
         safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in token)
         cg = self.root / f"att-{safe}"
         cg.mkdir(parents=True, exist_ok=True)
@@ -484,7 +490,14 @@ class CgroupV2Backend(ContainmentBackend):
                 (cg / "cpu.weight").write_text(str(max(1, min(10000, round(100 * cores)))), encoding="utf-8")
             except OSError:
                 pass
-        return {"backend": self.name, "token": token, "cgroup": str(cg), **self._shared_field()}
+        capped: dict[str, Any] = {}
+        if cpu_cap_cores is not None and cpu_cap_cores > 0:
+            try:
+                (cg / "cpu.max").write_text(_cpu_max(cpu_cap_cores), encoding="utf-8")
+                capped["cap_cores"] = round(cpu_cap_cores, 3)  # in force: the receipt says so
+            except OSError:
+                pass
+        return {"backend": self.name, "token": token, "cgroup": str(cg), **capped, **self._shared_field()}
 
     def attach_current_process(self, unit: dict[str, Any]) -> None:
         cg = unit.get("cgroup")
@@ -583,7 +596,8 @@ class PosixPgidBackend(ContainmentBackend):
 
     name = "posix"
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None,
+                    cpu_cap_cores: float | None = None) -> dict[str, Any]:
         return {"backend": self.name, "token": token, "mem_cap_gib": mem_cap_gib, **self._shared_field()}
 
     def _descendants(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
@@ -729,6 +743,13 @@ def _mem_value(gib: float | None) -> str:
         return "max"
     page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     return str(int(gib * GIB) // page * page)
+
+
+def _cpu_max(cores: float | None) -> str:
+    """A cgroup's `cpu.max` for `cores` cores (None: no limit), over periods of 100 ms."""
+    period = 100_000
+    quota = "max" if cores is None else str(max(1000, int(round(cores * period))))
+    return f"{quota} {period}"
 
 
 def _no_swap(cg: Path) -> None:

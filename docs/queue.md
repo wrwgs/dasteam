@@ -241,6 +241,7 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `usage_us` | CPU microseconds the unit used | `cpu.stat` `usage_usec` |
 | `nr_throttled` | Periods in which `cpu.max` throttled the unit | `cpu.stat` `nr_throttled` |
 | `throttled_us` | Microseconds `cpu.max` throttled the unit | `cpu.stat` `throttled_usec` |
+| `cap_cores` | The unit's own `cpu.max` in cores ([below](#a-cpu-limit-per-shard)); null: it had none, and the two throttle counters stay 0 | the unit as created |
 
 ## Queue settings
 
@@ -250,6 +251,7 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 |---|---|---|
 | `target_cpu` | 1.0 | Share of the host's cores the queue may use |
 | `cpu_limit_cores` | none | Kernel CPU cap of all shards (`cpu.max`) |
+| `shard_cpu_cap_factor` | 0 (off) | Kernel CPU cap of each shard by itself: its declared `cores` times this, at least 2 cores ([below](#a-cpu-limit-per-shard)) |
 | `mem_limit_gib` | none | Kernel memory cap of all shards (cgroups) |
 | `mem_reserve_gib` | 8 | Host memory kept free of new starts |
 | `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
@@ -281,4 +283,21 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
 | `predictor`, `train_*` | | [prediction.md](prediction.md#settings) |
 
+The kernel's caps (`cpu_limit_cores`, `shard_cpu_cap_factor`, `mem_limit_gib`) are set where the shards run: each worker reads them from its own machine's `config.toml` at its start, so they are per machine.
+
 Machine-wide: `[machine] name` (this machine's name, by default its short host name: where the results of a job submitted here are applied; its worker publishes it), `[machine] checkouts`, `cache_dirs` and `cache_cap` (its worker's data, [deployment.md](deployment.md)), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [deployment.md](deployment.md#git-server-and-checkouts)). A key the code does not read is ignored and named at the dispatcher's start.
+
+### A CPU limit per shard
+
+A shard sees every hardware thread of its machine, and a tool that sizes its thread pool by them draws far more than it declared; `cpu_limit_cores` then throttles all shards together. With `shard_cpu_cap_factor` set, each shard's cgroup has a `cpu.max` of its own: its declared `cores` times the factor, at least 2 cores. A shard above its cap is throttled alone, and `cpu_limit_cores` stays as the last guard. It is off by default, and set per machine, in the `config.toml` of the machine whose worker applies it:
+
+```toml
+[queues.default]
+shard_cpu_cap_factor = 1.5   # a shard declaring 8 cores gets at most 12, one declaring 1 gets 2
+```
+
+`dasteam restart worker` there applies it to the shards started from then on; a running shard keeps the cap it started with. Removing the line and restarting the worker turns it off.
+
+- **By the declaration.** The cap follows the declared `cores`, never the learned estimate a shard was admitted with. A shard cannot use idle cores above its cap, so one that declares too little runs longer.
+- **What it shows.** Each receipt and `end` event carries `cap_cores` beside `nr_throttled` and `throttled_us` ([above](#cpu-counters-in-the-end-event)): a capped shard with much `throttled_us` wants more cores than it declares.
+- **cgroup v2 only.** A worker with process groups (macOS, a host without the cgroup setup) ignores the key and says so once at its start.
