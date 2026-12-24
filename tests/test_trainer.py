@@ -22,6 +22,7 @@ from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
+from old_weights import rewrite_as
 from dasteam.queue.predictor import ModelPredictor, PredictorSwitch, ShardQuery, weights_path
 from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter, runs_path
@@ -116,7 +117,7 @@ class TestTrainer(unittest.TestCase):
             torch.manual_seed(1)
             model = ShardModel(Dims(per_machine=per_machine))
             with torch.no_grad():
-                for p in (model.profiles, model.machines, model.tokens):
+                for p in (model.profiles, model.machines, model.tokens, model.w3, model.b3):
                     p.normal_(0.0, 0.3)
             model.machine_rows = {"moderato": 3} if per_machine else {}  # mac1 has no row: zero
             write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0, machine_rows=model.machine_rows)
@@ -178,9 +179,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run(kind, rng), machine=m) for m in ("allegro", "moderato") for kind in ("build", "test") * 5]
         trainer.consume(runs)
         trainer.save(NOW)
-        raw = bytearray(self.path.read_bytes())
-        raw[8:12] = version.to_bytes(4, "little")
-        self.path.write_bytes(bytes(raw))
+        rewrite_as(self.path, version)
         return runs
 
     def test_the_switch_to_per_machine_keeps_every_output_bit_for_bit(self) -> None:
@@ -292,6 +291,81 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual((again.steps, again.model.dims), (400, Dims()))
         self.assertEqual(again.model.params(), trainer.model.params())
 
+    def test_the_differences_leave_every_other_parameter_on_the_course_it_had_without_them(self) -> None:
+        # The steps of the trainer before the differences, written out: one loss, one clip and one
+        # Adam over the parameters of a version 7 file. Same seed, runs and weights: same bits.
+        def runs() -> list[RunRecord]:
+            rng = random.Random(11)
+            nb = (Neighbour(tokens=TEST, offset_s=-5.0),)
+            return [replace(_run(kind, rng, neighbours=nb if i % 2 else ()), machine=m, peak_gib=5.0, peak_at_s=4.0)
+                    for i in range(20) for kind, m in (("build", "allegro"), ("test", "moderato"))]
+
+        new = Trainer(self.path, per_machine=True, seed=2)
+        before = Trainer(self.path, per_machine=True, seed=2)
+        old = before.model.network()
+        opt = torch.optim.Adam(old, lr=1e-3)
+
+        def step(recs: list[RunRecord], weights: list[float] | None) -> None:
+            for r in recs:
+                before.assign_row(r.machine)
+            stacked = torch.stack([before.model.run_loss(r) for r in recs])
+            loss = stacked.mean() if weights is None else (stacked * torch.tensor(weights)).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(old, 1.0)
+            opt.step()
+
+        batches = [runs()[i:i + 4] for i in range(0, 40, 4)]
+        for i, batch in enumerate(batches):
+            weights = [1.0, 0.5, 0.25, 1.0] if i % 2 else None
+            new.step_batch(batch, weights)
+            step(batch, weights)
+        for r in runs()[:10]:
+            new.step(r)
+            step([r], None)
+        kept = Dims(per_machine=True).param_count_of(7)
+        self.assertEqual(new.model.params()[:kept], before.model.params()[:kept])
+        self.assertGreater(float(new.model.w3.detach().abs().sum()), 0.0)  # and they did learn
+        self.assertEqual(float(before.model.w3.detach().abs().sum()), 0.0)
+
+    def test_an_untrained_model_answers_the_history_and_a_step_moves_the_peak_by_the_difference(self) -> None:
+        trainer = Trainer(self.path, seed=0)
+        trainer.save(NOW)
+        shard = (TEST, None, [BUILD], "mac1", (0.61, 1.37, 2.0, 30.0), None)
+
+        def roll() -> tuple[float, ...]:
+            w = ModelWeights(self.path)
+            try:
+                return w.roll(*shard)
+            finally:
+                w.close()
+
+        self.assertEqual(roll()[6:], (0.61, 1.37))  # bit for bit
+        trainer.consume([_run("test", random.Random(1)) for _ in range(20)])
+        trainer.save(NOW)
+        with torch.no_grad():
+            y = trainer.model.forward_set([(TEST, None, 0.0, shard[4], None), (BUILD, None, 0.0, DFLT, None)], "mac1")[0]
+            diffs = (y[6:] - torch.log1p(torch.tensor(shard[4][:2]))).tolist()
+        got = roll()
+        for base, diff, value in zip(shard[4], diffs, got[6:]):
+            self.assertGreater(abs(diff), 1e-3)
+            self.assertAlmostEqual(math.log1p(value) - math.log1p(base), diff, delta=TOLERANCE)
+
+    def test_the_trainer_resumes_a_version_7_file_and_writes_version_8(self) -> None:
+        self._generic_weights(7)
+        w = ModelWeights(self.path)
+        kept = w.params()
+        w.close()
+        trainer = Trainer(self.path)
+        self.assertEqual((trainer.steps, trainer.model.params()), (20, kept))
+        self.assertEqual(float(trainer.model.w3.detach().abs().sum() + trainer.model.b3.detach().abs().sum()), 0.0)
+        before = self._outputs("mac1")
+        trainer.save(NOW)
+        self.assertEqual(self._outputs("mac1"), before)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.steps, w.params()), (8, 20, kept))
+
     def test_excluded_runs_take_no_step(self) -> None:
         rng = random.Random(4)
         trainer = Trainer(self.path, exclude={"moderato": NOW, "mac2": None}, seed=0)
@@ -402,8 +476,9 @@ class TestTrainer(unittest.TestCase):
                 ("none", {}))}
             self.assertGreater(need["big"].peak_gib, 3 * need["small"].peak_gib)
             self.assertGreater(need["big"].remaining_s, 2 * need["small"].remaining_s)
-            self.assertLess(need["small"].peak_gib, need["none"].peak_gib)  # unsized: the mix of both
+            # unsized: the mix of both, so its median is no more than the large ones', its high value theirs
             self.assertLess(need["none"].peak_gib, need["big"].peak_gib)
+            self.assertGreater(need["none"].peak_hi_gib, 3 * need["small"].peak_gib)
         finally:
             sw.close()
 

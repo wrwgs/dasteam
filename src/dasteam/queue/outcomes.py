@@ -10,7 +10,7 @@ writes, when the shard ends, one line to the outcome log (`eventlog.QueueOutcome
 
     {"t", "job", "shard", "attempt", "machine", "state", "steps",
      "actual": [memory mean, memory peak, CPU, wall s],
-     "model": P, "raw": P, "default": P}
+     "model": P, "raw": P, "default": P, "model_version": 8}
 
 where a prediction P is [memory, memory high, CPU, CPU high, remaining s, remaining high s,
 peak, peak high]: for the model, `ModelWeights.roll` (memory: the mean of its median over the
@@ -20,7 +20,12 @@ estimate at the start, `predictor.default_estimate`, and the shard's input size 
 spec, `model_weights.input_size`, among its inputs); for the
 default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
 mean cores, also as the high value; its expected time, also as the high value; its typical peak
-and its bound). `steps` is the weights' training steps. With `predictor = model` the model's roll
+and its bound). So a line has the model's peak (`raw`, and calibrated `model`: the history's estimate
+moved by the learned difference, `model_weights.from_history`) and the history's (`default`) side by
+side at the indices 6 and 7, typical and high, whichever of them admission reserves by. `model_version`
+is the version of the model the prediction was made by (`model_weights.FORMAT_VERSION`); a line
+without one was written before version 8, when the model's peak was not a difference to the
+history's. `steps` is the weights' training steps. With `predictor = model` the model's roll
 is the one the scheduler planned the start with (`Estimator._plan_estimator`), taken, not rolled
 again; else it is rolled at the start (its neighbours then also the shards started earlier in the
 tick). The calibrator, `queue predictor`, the dashboard's Model card and `model_status` read the
@@ -35,7 +40,7 @@ its window back from this log at its first use.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
 version), the model's roll unless the scheduler planned with it (a token sum for each of the shards running on the machine, one first
-layer of `hidden x inputs` = 48 x 45 products, then 16 points of 48 + 8 x 48), the default's
+layer of `hidden x inputs` = 48 x 45 products, then 16 points of 48 + 6 x 48, and 2 x 48 for the peak), the default's
 history lookups (for its prediction and for the model's input), and the margins: three sorts of
 the window's scores, once per change of the window (runs added or aged out), else three
 additions; at its end one line of about 400 bytes and one entry of three scores in the window,
@@ -44,7 +49,7 @@ which holds the runs of the last CAL_WINDOW_S seconds (about 2,300 runs an hour 
 (at most OUTCOME_ROTATE_BYTES and one previous file, its lines of the last CAL_WINDOW_S seconds
 kept).
 The predictions made at a shard's start are recorded in its `start` event (`predicted`: `steps`,
-`model`, `raw`, `default`), so a restarted dispatcher reads them back (`Dispatcher._open_run_store`)
+`model`, `raw`, `default`, `model_version`), so a restarted dispatcher reads them back (`Dispatcher._open_run_store`)
 and still writes the line of a shard that ends after the restart.
 The predictions wait in a map of at most PENDING_MAX shards (a shard that never ends with a
 receipt is dropped oldest first). The log is bounded: OUTCOME_ROTATE_BYTES and one previous file.
@@ -61,7 +66,7 @@ from typing import Any, Mapping, Sequence
 from ..machine_names import MachineNames
 from .calibration import SCORED_STATES
 from .eventlog import QueueOutcomeLog
-from .model_weights import input_size
+from .model_weights import FORMAT_VERSION, PEAK, input_size
 from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
 from .scheduler import History
 from .workload_model import model_profile
@@ -82,14 +87,14 @@ class OutcomeRecorder:
         self.calibrator = switch.calibrator  # the one the model predictor applies too
         self.log = log
         self._pending: dict[tuple[str, str], tuple[int, str, int, list[float | None], list[float | None],
-                                                   list[float | None]]] = {}
+                                                   list[float | None], int | None]] = {}
         self._failed: str | None = None
 
     def predict(self, machine: str, spec: Mapping[str, Any], tokens: Sequence[str],
                 neighbours: Sequence[Sequence[str]], history: History, now: float,
                 raw: Sequence[float] | None = None) -> dict[str, Any] | None:
         """The predictions for a shard about to start on `machine` beside `neighbours`, as its
-        `start` event records them (`predicted`: `steps`, `model`, `raw`, `default`); None without
+        `start` event records them (`predicted`: `steps`, `model`, `raw`, `default`, `model_version`); None without
         valid weights, or when the prediction fails (said once). `raw`: the model's roll the
         scheduler planned the start with, taken instead of a second roll."""
         try:
@@ -109,15 +114,17 @@ class OutcomeRecorder:
             self._failed = str(e)
             return None
         return {"steps": weights.steps, "model": [_r(v) for v in model], "raw": [_r(v) for v in raw],
-                "default": [_r(v) for v in default]}
+                "default": [_r(v) for v in default], "model_version": FORMAT_VERSION}
 
     def hold(self, key: tuple[str, str], attempt: int, machine: str, pred: Mapping[str, Any]) -> None:
         """Keep `pred` (`predict`'s, or a `start` event's `predicted` read back after a restart) for
         the shard's attempt on `machine` until it ends."""
         try:
+            version = pred.get("model_version")  # None: predicted before the lines carried it
             entry = (int(attempt), str(machine), int(pred["steps"]), [_r(v) for v in pred["model"]],
-                     [_r(v) for v in pred["raw"]], [_r(v) for v in pred["default"]])
-        except (KeyError, TypeError, ValueError):
+                     [_r(v) for v in pred["raw"]], [_r(v) for v in pred["default"]],
+                     None if version is None else int(version))
+        except (AttributeError, KeyError, TypeError, ValueError):
             return
         self._pending.pop(key, None)
         self._pending[key] = entry
@@ -129,7 +136,7 @@ class OutcomeRecorder:
         got = self._pending.pop(key, None)
         if got is None or got[0] != attempt:
             return
-        _, machine, steps, model, raw, default = got
+        _, machine, steps, model, raw, default, version = got
         if state in SCORED_STATES:  # the window takes the line's numbers, as when read back
             try:  # before the line is written: a first read-back here must not count the run twice
                 self.calibrator.add(now, raw, (_r(mem_peak_gib), _r(cores), _r(wall_s)))
@@ -139,7 +146,7 @@ class OutcomeRecorder:
                 self._failed = str(e)
         self.log.line(now, job=key[0], shard=key[1], attempt=attempt, machine=machine, state=state, steps=steps,
                       actual=[_r(mem_mean_gib), _r(mem_peak_gib), _r(cores), _r(wall_s)], model=model, raw=raw,
-                      default=default)
+                      default=default, model_version=version)
 
     def pending(self) -> int:
         return len(self._pending)
@@ -170,8 +177,8 @@ def score_line(x: Mapping[str, Any], names: MachineNames) -> tuple[float, str, t
             p = [float(v) for v in x[name]]
             if len(p) < 8:
                 return None
-            errs += [abs(p[6] - peak), abs(p[2] - cpu), abs(p[4] - wall)]
-            covs += [peak <= p[7], cpu <= p[3], wall <= p[5]]
+            errs += [abs(p[PEAK] - peak), abs(p[2] - cpu), abs(p[4] - wall)]
+            covs += [peak <= p[PEAK + 1], cpu <= p[3], wall <= p[5]]
         t = float(x["t"])
         machine = str(x.get("machine") or "")
         return t, names.machine_at(machine, t) if machine else "", tuple(errs), tuple(covs)
@@ -353,3 +360,20 @@ def accuracy_lines(summary: Mapping[str, Any]) -> list[str]:
                  if g in summary.get(wname, {})]
         lines.append(f"{g}: " + "; ".join(parts))
     return lines
+
+
+def memory_line(summary: Mapping[str, Any], memory_predictor: str) -> str | None:
+    """The model's peak memory beside the history's, all machines: `memory: shadow, history
+    reserves; model (history + learned difference)|history: hour median 0.06|0.14G mean 0.38|0.42G
+    ≤hi 91|97%; day ...` (absolute errors; share at or below the high prediction). None without scores."""
+    parts = []
+    for wname, _ in WINDOWS:
+        win = summary.get(wname, {}).get("all")
+        if win:
+            a, b = win["model"]["peak"], win["default"]["peak"]
+            parts.append(f"{wname} median {a['median']:.2f}|{b['median']:.2f}G mean {a['mean']:.2f}|{b['mean']:.2f}G "
+                         f"≤hi {a['cov'] * 100:.0f}|{b['cov'] * 100:.0f}%")
+    if not parts:
+        return None
+    role = "shadow, history reserves" if memory_predictor == "history" else "the model's typical peak plans"
+    return f"memory: {role}; model (history + learned difference)|history: " + "; ".join(parts)

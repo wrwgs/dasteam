@@ -3,7 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The shard model in PyTorch: the same function as the plain-Python forward pass
-(`dasteam.queue.model_weights`), its quantile loss on runs, and its online trainer."""
+(`dasteam.queue.model_weights`), its quantile loss on runs, and its online trainer.
+
+The peak memory it answers is the default's estimate plus a learned difference (`w3`, `b3`). The
+differences read the hidden layer but do not train it: their loss stops there and their gradient is
+clipped apart, so every other parameter takes exactly the steps it would take without them, and
+memory, CPU and remaining time, which a queue may plan with while the peak is only scored, do not
+move with them."""
 
 from __future__ import annotations
 
@@ -17,7 +23,7 @@ import torch
 from torch import nn
 
 from ..queue.model_weights import (
-    Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
+    PEAK, PEAK_DIFFS, Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
 )
 from ..queue.workload_model import VOCABULARY, token_terms
 from ..queue.runrecord import RunRecord
@@ -97,6 +103,16 @@ class ShardModel(nn.Module):
         out = nn.Linear(dims.hidden, dims.outputs)
         self.w1, self.b1 = hidden.weight, hidden.bias
         self.w2, self.b2 = out.weight, out.bias
+        self.w3 = nn.Parameter(torch.zeros(PEAK_DIFFS, dims.hidden))  # zero: the peak is the history's estimate
+        self.b3 = nn.Parameter(torch.zeros(PEAK_DIFFS))
+
+    def differences(self) -> list[nn.Parameter]:
+        """The parameters of the peak's differences to the history's estimate."""
+        return [self.w3, self.b3]
+
+    def network(self) -> list[nn.Parameter]:
+        """All other parameters."""
+        return [p for p in self.parameters() if p is not self.w3 and p is not self.b3]
 
     # --- the forward pass ---------------------------------------------------------------
 
@@ -119,10 +135,12 @@ class ShardModel(nn.Module):
                                            torch.tensor(offsets, dtype=torch.long), mode="sum", per_sample_weights=weights)
 
     def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
-            default: torch.Tensor, size: torch.Tensor, machine: str) -> torch.Tensor:
-        """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
-        elapsed seconds and neighbour counts `[n]`, the default's estimate as inputs
-        (`default_inputs`) `[n, 4]` and the input size as inputs (`size_scalars`) `[n, 3]`."""
+            default: torch.Tensor, size: torch.Tensor, machine: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """The network's outputs `[n, 8]` and the peak from the history's estimate `[n, 2]` (log1p
+        scale) for rows of inputs: shard and neighbour vectors `[n, embed]`, elapsed seconds and
+        neighbour counts `[n]`, the default's estimate as inputs (`default_inputs`) `[n, 4]` and the
+        input size as inputs (`size_scalars`) `[n, 3]`. The second's gradient reaches the
+        differences alone."""
         row = self.machine_rows.get(machine) if self.dims.per_machine else None
         if row is not None:
             mvec = self.machines[row].expand(shard.shape[0], -1)
@@ -130,7 +148,13 @@ class ShardModel(nn.Module):
             mvec = torch.zeros(shard.shape[0], self.dims.machine_dim)
         x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], default, size,
                        mvec], 1)
-        return torch.relu(x @ self.w1.T + self.b1) @ self.w2.T + self.b2
+        h = torch.relu(x @ self.w1.T + self.b1)
+        return h @ self.w2.T + self.b2, h.detach() @ self.w3.T + self.b3 + default[:, :PEAK_DIFFS]
+
+    @staticmethod
+    def answer(outputs: torch.Tensor, peak: torch.Tensor) -> torch.Tensor:
+        """What the model answers, as `ModelWeights.raw_outputs`, of what `net` gives."""
+        return torch.cat([outputs[:, :PEAK], peak], 1)
 
     def forward_set(self, shards: Sequence[Shard], machine: str) -> torch.Tensor:
         """As `ModelWeights.raw_outputs`: each shard of a set running together on `machine`."""
@@ -144,12 +168,13 @@ class ShardModel(nn.Module):
         elapsed = torch.tensor([max(0.0, float(sh[2])) for sh in shards])
         default = torch.tensor([default_inputs(sh[3]) for sh in shards], dtype=torch.float32)
         size = torch.tensor([size_scalars(sh[4]) for sh in shards], dtype=torch.float32)
-        return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), default, size, machine)
+        return self.answer(*self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), default, size,
+                                     machine))
 
     def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
         """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
         running beside it (its neighbours started at or before it) as neighbours: what the outcome log
-        asks of a shard it starts, and the first row of `run_loss`."""
+        asks of a shard it starts, and the first row of `run_losses`."""
         if not recs:
             return torch.zeros(0, self.dims.outputs)
         shard = self.token_sums([r.tokens for r in recs])
@@ -167,18 +192,25 @@ class ShardModel(nn.Module):
         size = torch.tensor([size_scalars(rec.input_size) for rec in recs], dtype=torch.float32)
         rows = []  # the machine vector is per run
         for i, rec in enumerate(recs):
-            rows.append(self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1], default[i:i + 1],
-                                 size[i:i + 1], rec.machine))
+            rows.append(self.answer(*self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1],
+                                              default[i:i + 1], size[i:i + 1], rec.machine)))
         return torch.cat(rows, 0)
 
     # --- training ---------------------------------------------------------------------
 
     def run_loss(self, rec: RunRecord) -> torch.Tensor | None:
-        """Quantile loss of predicting each sample of the run's series from the time it starts
+        """The loss of the network's outputs on a run (the first of `run_losses`)."""
+        losses = self.run_losses(rec)
+        return None if losses is None else losses[0]
+
+    def run_losses(self, rec: RunRecord) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Two losses that share no parameter's gradient: of the network's outputs, and of the peak
+        from the history's estimate, which trains its differences alone. Quantile loss of predicting each sample of the run's series from the time it starts
         at: memory (`memory_target`) and CPU of the slot, the time the run went on from there, and
         the peak memory over the rest of the run (`peak_target`), the mean over the outputs of
         each output's weighted mean over the slots: uniform for the slot's memory and CPU,
-        `start_weights` for the remaining time and the peak. The neighbours at a slot are the
+        `start_weights` for the remaining time and the peak (the second loss: the same terms of the
+        peak). The neighbours at a slot are the
         overlapping runs started by then; the default's estimate at the run's start and the
         run's input size are the same inputs at every slot. None for a run without a series or
         without the default's estimate."""
@@ -201,7 +233,7 @@ class ShardModel(nn.Module):
             neigh = torch.zeros(n, self.dims.embed)
         default = torch.tensor(run_default_inputs(rec), dtype=torch.float32).expand(n, -1)
         size = torch.tensor(size_scalars(rec.input_size), dtype=torch.float32).expand(n, -1)
-        y = self.net(shard, neigh, t, count, default, size, rec.machine)
+        y, peak = self.net(shard, neigh, t, count, default, size, rec.machine)
         target = torch.log1p(torch.stack([
             torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
             torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
@@ -209,27 +241,33 @@ class ShardModel(nn.Module):
             torch.tensor(peak_target(rec, n), dtype=torch.float32).clamp(min=0.0),
         ], 1))  # [n, 4]
         q = torch.tensor([self.dims.q_lo, self.dims.q_hi])
-        err = target.repeat_interleave(2, dim=1) - y  # [n, 8]: each quantity at q_lo, q_hi
+        target = target.repeat_interleave(2, dim=1)  # [n, 8]: each quantity at q_lo, q_hi
+        err = target - y
         qq = q.repeat(4)
         uniform = torch.full((n,), 1.0 / n)
         start = torch.tensor(start_weights(n), dtype=torch.float32)
         w = torch.stack([uniform, uniform, start, start], 1).repeat_interleave(2, dim=1)  # [n, 8], columns sum to 1
-        return (torch.maximum(qq * err, (qq - 1.0) * err) * w).sum() / w.shape[1]
+        err_p = target[:, PEAK:] - peak
+        return ((torch.maximum(qq * err, (qq - 1.0) * err) * w).sum() / w.shape[1],
+                (torch.maximum(q * err_p, (q - 1.0) * err_p) * w[:, PEAK:]).sum() / w.shape[1])
 
     # --- the weights file -------------------------------------------------------------
 
+    def blocks(self) -> dict[str, nn.Parameter]:
+        """The parameters by their name in the weights file (`Dims.sections`)."""
+        return {"tokens": self.tokens, "profiles": self.profiles, "machines": self.machines, "w1": self.w1,
+                "b1": self.b1, "w2": self.w2, "b2": self.b2, "w3": self.w3, "b3": self.b3}
+
     def params(self) -> list[float]:
         """All parameters as float values in file order."""
-        blocks = {"tokens": self.tokens, "profiles": self.profiles, "machines": self.machines,
-                  "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2}
+        blocks = self.blocks()
         out: list[float] = []
         for name, _ in self.dims.sections():
             out.extend(blocks[name].detach().reshape(-1).tolist())
         return out
 
     def load_params(self, flat: Sequence[float]) -> None:
-        blocks = {"tokens": self.tokens, "profiles": self.profiles, "machines": self.machines,
-                  "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2}
+        blocks = self.blocks()
         off = 0
         with torch.no_grad():
             for name, n in self.dims.sections():
@@ -344,15 +382,22 @@ class Trainer:
         if not self.trains_on(rec):
             return None
         self.assign_row(rec.machine)
-        loss = self.model.run_loss(rec)
-        if loss is None or not math.isfinite(float(loss.detach())):
+        losses = self.model.run_losses(rec)
+        if losses is None or not math.isfinite(float(losses[0].detach())):
             return None
+        self._update(*losses)
+        return float(losses[0].detach())
+
+    def _update(self, loss: torch.Tensor, diff_loss: torch.Tensor) -> None:
+        """One step: the network's parameters on `loss`, the peak's differences on `diff_loss`, each
+        clipped by its own norm, so the first take the steps they would take without the second."""
         self.opt.zero_grad()
         loss.backward()
-        nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        diff_loss.backward()
+        nn.utils.clip_grad_norm_(self.model.network(), self.max_grad_norm)
+        nn.utils.clip_grad_norm_(self.model.differences(), self.max_grad_norm)
         self.opt.step()
         self.steps += 1
-        return float(loss.detach())
 
     def step_batch(self, recs: Sequence[RunRecord], weights: Sequence[float] | None = None) -> float | None:
         """One gradient step on the mean loss of a batch of finished runs (those it trains on and
@@ -360,24 +405,25 @@ class Trainer:
         runs' unweighted mean loss before the step (so the loss logged over time does not move
         with the weights), None when none of them counts."""
         losses: list[torch.Tensor] = []
+        diff_losses: list[torch.Tensor] = []
         ws: list[float] = []
         for i, rec in enumerate(recs):
             if not self.trains_on(rec):
                 continue
             self.assign_row(rec.machine)
-            x = self.model.run_loss(rec)
-            if x is not None and math.isfinite(float(x.detach())):
-                losses.append(x)
+            x = self.model.run_losses(rec)
+            if x is not None and math.isfinite(float(x[0].detach())):
+                losses.append(x[0])
+                diff_losses.append(x[1])
                 ws.append(1.0 if weights is None else float(weights[i]))
         if not losses:
             return None
-        stacked = torch.stack(losses)
-        loss = (stacked * torch.tensor(ws)).mean() if weights is not None else stacked.mean()
-        self.opt.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-        self.opt.step()
-        self.steps += 1
+        stacked, diffs = torch.stack(losses), torch.stack(diff_losses)
+        if weights is not None:
+            w = torch.tensor(ws)
+            self._update((stacked * w).mean(), (diffs * w).mean())
+        else:
+            self._update(stacked.mean(), diffs.mean())
         return float(stacked.detach().mean())
 
     def consume(self, records: Iterable[RunRecord]) -> int:

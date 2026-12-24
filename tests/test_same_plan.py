@@ -390,9 +390,14 @@ class TestTicks(unittest.TestCase):
         cfg.home.mkdir(parents=True, exist_ok=True)
 
         def weights(steps: int) -> None:
-            out = [math.log1p(v) for v in (0.8, 1.2, 1.0, 1.6, 60.0, 120.0, 1.2, 2.0)]
-            write_weights(weights_path(cfg.home, QUEUE), TINY,
-                          [rng.uniform(-0.3, 0.3) for _ in range(TINY.param_count - len(out))] + out,
+            # the peak: 1.2 and 2 GiB, as differences to the history's 2 and 4 GiB of a new command
+            out = {"b2": [math.log1p(v) for v in (0.8, 1.2, 1.0, 1.6, 60.0, 120.0, 1.2, 2.0)],
+                   "b3": [math.log1p(1.2) - math.log1p(2.0), math.log1p(2.0) - math.log1p(4.0)]}
+            blocks: dict[str, list[float]] = {}
+            for name, n in TINY.sections():
+                blocks[name] = (blocks["w2"][6 * TINY.hidden:] if name == "w3"
+                                else out.get(name) or [rng.uniform(-0.3, 0.3) for _ in range(n)])
+            write_weights(weights_path(cfg.home, QUEUE), TINY, [v for b in blocks.values() for v in b],
                           written_at=time.time(), steps=steps)
 
         weights(1)

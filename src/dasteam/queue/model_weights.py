@@ -32,13 +32,21 @@ These (`2 * embed + scalars + machine_dim` values) pass one hidden layer (`hidde
 run), each at quantile `q_lo` and `q_hi`. Quantiles commute with the monotone `log1p`, so the
 outputs are the quantiles.
 
+The peak memory the model answers is a difference to the history's estimate: `PEAK_DIFFS` = 2
+further values of the same hidden layer, added in `log1p` units to the default's typical and to
+its high peak (`from_history`), so a model that has learned no difference answers exactly the
+history's estimate. The last two of the 8 outputs, the peak predicted without that estimate, are
+still trained, as before version 8, but not answered: the hidden layer learns from the 8 outputs
+alone, so memory, CPU and remaining time do not depend on the differences (`train.model`).
+
 File (little-endian): a `HEADER_SIZE`-byte header (magic, format version, the dimensions,
 flags (`FLAG_PER_MACHINE`), quantile levels, when written, training steps, length of the
 parameters, SHA-256 of all after the header, length of the machine names), then
 the parameters as float32 in this order: token table `buckets x embed`, profile table
 `profiles x embed`, machine table `machines x machine_dim` (unused, zero, in a machine-generic
 model), `w1` (`hidden x inputs`, row per
-hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`; then the machine names, a JSON object
+hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`, the differences' `w3` (`PEAK_DIFFS x
+hidden`) and `b3`; then the machine names, a JSON object
 `{name: row of the machine table}`, absent when no machine has a row. The dimensions are read from the header,
 so a resized model is a new file, not a code change. Format version 2 added the flags, version
 3 the peak output, version 4 the default's estimate as input, version 5 the input size as input
@@ -48,7 +56,9 @@ tokens) and retired the separate workload model's flag (`RETIRED_FLAG_WORKLOAD`)
 another version, or with that flag, is refused with the reason before any dimension is read
 from it, so a version 5 file is never read with version 6 tokens, and the default applies
 until the trainer writes a new one. Version 7 added the machine names; a version 6 file, the same
-without them, is read as one in which no machine has a row. Readers map the file read-only; the
+without them, is read as one in which no machine has a row. Version 8 added the differences `w3`
+and `b3`; an older file, the same without them, is read with zero ones: its memory, CPU and
+remaining time are unchanged, its peak is the history's estimate. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
 
@@ -68,8 +78,9 @@ from typing import Any, Mapping, Sequence
 from .workload_model import token_terms
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 7
-OLDEST_VERSION = 6  # the oldest version read: without the machine names
+FORMAT_VERSION = 8
+OLDEST_VERSION = 6  # the oldest version read: without the machine names and the differences
+DIFFS_VERSION = 8  # the first version with the differences (`PEAK_DIFFS`)
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
 # outputs, flags, q_lo, q_hi, written_at, steps, length of the parameters, SHA-256 of all after the
@@ -86,6 +97,8 @@ SIZE_SCALARS = 3  # the input size (`size_scalars`): log1p(files), log1p(MiB), m
 SCALARS = 2 + DEFAULT_INPUTS + SIZE_SCALARS
 MIB = float(1 << 20)
 OUTPUTS = 8  # (memory, CPU, remaining time, peak over the remaining run) x (q_lo, q_hi)
+PEAK = 6  # the index of the peak in the outputs and in a prediction: typical, then high
+PEAK_DIFFS = 2  # the peak's learned differences to the default's typical and high peak (`default_inputs`' first two)
 
 
 # The size of a shard's named inputs taken at its submit: (files, bytes) (`input_size`); None
@@ -126,9 +139,10 @@ class Dims:
     def inputs(self) -> int:
         return 2 * self.embed + self.scalars + self.machine_dim
 
-    def sections(self) -> list[tuple[str, int]]:
-        """(name, number of float32 values) of each parameter block, in file order."""
-        return [
+    def sections(self, version: int = FORMAT_VERSION) -> list[tuple[str, int]]:
+        """(name, number of float32 values) of each parameter block, in file order, in a file of
+        format `version`."""
+        blocks = [
             ("tokens", self.buckets * self.embed),
             ("profiles", self.profiles * self.embed),
             ("machines", self.machines * self.machine_dim),
@@ -137,10 +151,16 @@ class Dims:
             ("w2", self.outputs * self.hidden),
             ("b2", self.outputs),
         ]
+        if version >= DIFFS_VERSION:
+            blocks += [("w3", PEAK_DIFFS * self.hidden), ("b3", PEAK_DIFFS)]
+        return blocks
 
     @property
     def param_count(self) -> int:
-        return sum(n for _, n in self.sections())
+        return self.param_count_of(FORMAT_VERSION)
+
+    def param_count_of(self, version: int) -> int:
+        return sum(n for _, n in self.sections(version))
 
 
 def bucket(name: str, n: int) -> int:
@@ -155,6 +175,13 @@ def default_inputs(default: Sequence[float]) -> list[float]:
     if len(default) != DEFAULT_INPUTS:
         raise ValueError(f"the default's estimate has {DEFAULT_INPUTS} values, not {len(default)}")
     return [math.log1p(max(0.0, float(v))) for v in default]
+
+
+def from_history(estimate: float, diff: float) -> float:
+    """The value (GiB) `diff` above the history's `estimate` in `log1p` units, at least 0:
+    `expm1(log1p(estimate) + diff)`, written so that a zero difference gives `estimate` bit for bit."""
+    base = max(0.0, float(estimate))
+    return max(0.0, base + (1.0 + base) * math.expm1(diff))
 
 
 def input_size(raw: Any) -> InputSize:
@@ -284,7 +311,8 @@ class ModelWeights:
         if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
             raise WeightsInvalid(f"bad dimensions {dims}")
-        if payload_len != 4 * dims.param_count or size != HEADER_SIZE + payload_len + names_len:
+        count = dims.param_count_of(version)
+        if payload_len != 4 * count or size != HEADER_SIZE + payload_len + names_len:
             raise WeightsInvalid(f"payload of {size - HEADER_SIZE} bytes does not fit dimensions {dims}")
         if hashlib.sha256(self._map[HEADER_SIZE:]).digest() != digest:
             raise WeightsInvalid("bad checksum")
@@ -293,12 +321,13 @@ class ModelWeights:
             raise WeightsInvalid("bad machine names")
         self.dims = dims
         self.version = int(version)
+        self._count = count  # parameters in the file
         self.machine_rows = rows  # machine name -> its row of the machine table
         self.written_at = float(written_at)
         self.steps = int(steps)
         offsets: dict[str, int] = {}
         off = HEADER_SIZE
-        for name, n in dims.sections():
+        for name, n in dims.sections(version):
             offsets[name] = off
             off += 4 * n
         self._tok_off, self._prof_off, self._mach_off = offsets["tokens"], offsets["profiles"], offsets["machines"]
@@ -313,14 +342,19 @@ class ModelWeights:
         self.b1 = block("b1", 1, hidden)[0]
         self.w2 = block("w2", outputs, hidden)
         self.b2 = block("b2", 1, outputs)[0]
+        if version >= DIFFS_VERSION:
+            self.w3, self.b3 = block("w3", PEAK_DIFFS, hidden), block("b3", 1, PEAK_DIFFS)[0]
+        else:
+            self.w3, self.b3 = [(0.0,) * hidden] * PEAK_DIFFS, (0.0,) * PEAK_DIFFS
 
     def close(self) -> None:
         self._map.close()
 
     def params(self) -> list[float]:
-        """All parameters, in file order."""
-        n = self.dims.param_count
-        return list(struct.unpack_from(f"<{n}f", self._map, HEADER_SIZE))
+        """All parameters, in the current version's file order: of an older file, its own and
+        zero differences."""
+        own = struct.unpack_from(f"<{self._count}f", self._map, HEADER_SIZE)
+        return [*own, *[0.0] * (self.dims.param_count - self._count)]
 
     def token_sum(self, tokens: Sequence[str]) -> list[float]:
         acc = [0.0] * self.dims.embed
@@ -339,10 +373,25 @@ class ModelWeights:
             return (0.0,) * d.machine_dim
         return self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * row)
 
+    def _answered(self, h: Sequence[float]) -> list[float]:
+        """The outputs answered as the network gives them (log1p scale), of the hidden layer `h`:
+        memory, CPU and remaining time."""
+        return [b + sum(w * v for w, v in zip(row, h)) for row, b in zip(self.w2[:PEAK], self.b2)]
+
+    def _diffs(self, h: Sequence[float]) -> list[float]:
+        """The peak's differences (typical, high) to the history's estimate, of the hidden layer `h`."""
+        return [b + sum(w * v for w, v in zip(row, h)) for row, b in zip(self.w3, self.b3)]
+
     def raw_outputs(self, shards: Sequence[Shard], machine: str) -> list[list[float]]:
-        """The network's outputs (log1p scale, unclamped) for each shard of a set running together
-        on `machine`, a shard given as (tokens, declared profile or None, elapsed seconds, the
-        default's estimate at its start, its input size)."""
+        """The model's outputs (log1p scale, unclamped, the peak's with the history's estimate in
+        them) for each shard of a set running together on `machine`, a shard given as (tokens,
+        declared profile or None, elapsed seconds, the default's estimate at its start, its input
+        size)."""
+        return [self._answered(h) + [b + d for b, d in zip(default_inputs(sh[3]), self._diffs(h))]
+                for h, sh in zip(self._hidden(shards, machine), shards)]
+
+    def _hidden(self, shards: Sequence[Shard], machine: str) -> list[list[float]]:
+        """The hidden layer for each shard of the set (`raw_outputs`)."""
         d = self.dims
         sums = [self.token_sum(sh[0]) for sh in shards]
         total = [sum(col) for col in zip(*sums)] if sums else []
@@ -357,15 +406,20 @@ class ModelWeights:
             neigh = [(t - o) / n_other for t, o in zip(total, own)] if n_other > 0 else [0.0] * d.embed
             x = [*shard, *neigh, math.log1p(max(0.0, elapsed)), math.log1p(n_other), *default_inputs(default),
                  *size_scalars(size), *mvec]
-            h = [max(0.0, b + sum(w * v for w, v in zip(row, x))) for row, b in zip(self.w1, self.b1)]
-            out.append([b + sum(w * v for w, v in zip(row, h)) for row, b in zip(self.w2, self.b2)])
+            out.append([max(0.0, b + sum(w * v for w, v in zip(row, x))) for row, b in zip(self.w1, self.b1)])
         return out
 
     def predict(self, shards: Sequence[Shard], machine: str) -> list[tuple[float, ...]]:
         """For each shard: (memory GiB, CPU cores, remaining s, peak memory GiB over the remaining
         run), each as (q_lo, q_hi) pairs in that order, in their units; a pair is put in order when
         the network crossed it."""
-        return [_pairs([math.expm1(max(0.0, t)) for t in y]) for y in self.raw_outputs(shards, machine)]
+        return [_pairs([math.expm1(max(0.0, t)) for t in self._answered(h)] + self._peaks(h, sh[3]))
+                for h, sh in zip(self._hidden(shards, machine), shards)]
+
+    def _peaks(self, h: Sequence[float], default: Sequence[float]) -> list[float]:
+        """The peak (typical, high; GiB) of the hidden layer `h`: the default's, `default`'s first
+        two, moved by the learned differences (`from_history`)."""
+        return [from_history(v, d) for v, d in zip(default, self._diffs(h))]
 
     def roll(self, tokens: Sequence[str], profile: str | None, neighbours: Sequence[Sequence[str]], machine: str,
              default: Sequence[float], size: InputSize, points: int = 16) -> tuple[float, ...]:
@@ -380,7 +434,8 @@ class ModelWeights:
 
         Work: a token sum per neighbour and one first layer (`hidden x inputs`); each point
         then only adds the elapsed time's column and takes the second layer (`hidden` +
-        `outputs x hidden`): only the elapsed time varies along the roll."""
+        `PEAK x hidden`), the start also the peak's differences (`PEAK_DIFFS x hidden`): only the
+        elapsed time varies along the roll."""
         d = self.dims
         shard = self.token_sum(tokens)
         if profile:
@@ -398,18 +453,21 @@ class ModelWeights:
         base = [b + sum(w * v for w, v in zip(row, x)) for row, b in zip(self.w1, self.b1)]
         col = [row[e_col] for row in self.w1]
 
-        def at(t: float) -> list[float]:
+        def hidden(t: float) -> list[float]:
             le = math.log1p(max(0.0, t))
-            h = [max(0.0, z + w * le) for z, w in zip(base, col)]
-            return [math.expm1(max(0.0, b + sum(w * v for w, v in zip(row, h)))) for row, b in zip(self.w2, self.b2)]
+            return [max(0.0, z + w * le) for z, w in zip(base, col)]
 
-        first = at(0.0)
+        def answered(h: Sequence[float]) -> list[float]:
+            return [math.expm1(max(0.0, t)) for t in self._answered(h)]
+
+        start = hidden(0.0)
+        first = answered(start)
         rem_lo, rem_hi = min(first[4], first[5]), max(first[4], first[5])
-        peak_lo, peak_hi = min(first[6], first[7]), max(first[6], first[7])
+        peak_lo, peak_hi = sorted(self._peaks(start, default))
         k = max(1, points)
         mem_lo = mem_hi = cpu_lo = cpu_hi = 0.0
         for i in range(k):
-            y = first if i == 0 else at(rem_lo * i / k)
+            y = first if i == 0 else answered(hidden(rem_lo * i / k))
             mem_lo += min(y[0], y[1])
             mem_hi = max(mem_hi, y[0], y[1])
             cpu_lo += min(y[2], y[3])
