@@ -121,9 +121,9 @@ def build_parser() -> StrictMetaParser:
     ph_sub = ph.add_subparsers(dest="hook_cmd", required=True)
     phs = ph_sub.add_parser("stop", help="Stop hook handler")
     phs.add_argument("cli", choices=SUPPORTED_CLIS)
-    for ev in ("subagent-start", "subagent-stop"):
+    for ev, clis in (("subagent-start", ("claude", "codex", "agy")), ("subagent-stop", ("claude", "codex"))):
         phx = ph_sub.add_parser(ev, help=f"{ev} hook handler (sub-agent registration)")
-        phx.add_argument("cli", choices=("claude", "codex"))
+        phx.add_argument("cli", choices=clis)
     phr = ph_sub.add_parser("pre-tool-use", help="PreToolUse hook handler (refuses rm on a relative path after cd)")
     phr.add_argument("cli", choices=("claude",))
     phg = ph_sub.add_parser("subagent-guard", help="PreToolUse hook handler (a sub-agent has a brief and registers first)")

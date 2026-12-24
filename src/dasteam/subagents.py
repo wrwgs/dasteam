@@ -17,6 +17,7 @@ from .util import BRIEF_REQUIRED, OPEN_TASK_STATES
 HELPER_TYPES = {
     "claude": frozenset(("Explore", "Plan", "claude-code-guide", "statusline-setup", "web-fetch")),
     "codex": frozenset(("explorer",)),
+    "agy": frozenset(("research", "image-generator", "browser")),
 }
 
 

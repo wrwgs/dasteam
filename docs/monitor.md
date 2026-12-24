@@ -24,7 +24,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `member_unresponsive` | a member got 3 `msg wait` deliveries without a turn end, reply, ack, check or status change (a session stuck in a loop) | its managers |
 | `member_capacity` | a member declared free slots and no manager assigned work or answered `msg standby` | its managers (a manager's own: that manager) |
 | `member_down` | a member's CLI stopped on a failure it does not recover from (usage limit, login, API) | its managers, with what the member holds (a manager's own: its team's architect) |
-| `subagent_unregistered` | a member's CLI started a sub-agent that has not registered after 5 min (Claude Code and Codex, whose SubagentStart hook reports the start; not the CLI's own helpers) | the member and its team's managers |
+| `subagent_unregistered` | a member's CLI started a sub-agent that has not registered after 5 min (Claude Code and Codex via SubagentStart, `agy` via SessionStart; not the CLI's own helpers) | the member and its team's managers |
 | `managed_session_exited` | a managed team member's CLI exited (its pane shows the status) while the member has not retired | its team's managers |
 | `managed_pane_permission` | a live managed pane stays at a permission or trust prompt for 2 consecutive bridge looks (120 s each) | its team's managers, plus an optionless owner question on the dashboard (withdrawn when cleared) |
 | `managed_pane_limit`, `managed_pane_login` | a live managed pane stays at a usage-limit or signed-out screen for 2 consecutive bridge looks | its team's managers, plus an optionless owner question (with reset time when shown; withdrawn when cleared) |

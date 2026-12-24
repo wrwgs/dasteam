@@ -1,24 +1,27 @@
-"""PreToolUse hook of Claude Code and Codex: a member's sub-agent starts only with a brief and works
-only once registered.
+"""PreToolUse hook of Claude Code, Codex, and agy: a member's sub-agent starts only with a brief and
+works only once registered.
 
 - **At the launch.** A member's call of the tool that starts a sub-agent passes when its prompt begins
   with the brief line ("You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.") and that
   task is open, belongs to that sub-agent and is one `msg brief` prints. Text after the line is fine.
   Codex's second spawn tool names the sub-agent (`task_name`) and may show the hook its message only
   encrypted: there `<Parent>.<task_name>` must have such a task.
-- **In the sub-agent.** Every call carries the sub-agent's id. Until that id is registered and has its
-  brief (`dasteam.subagents`), each call is refused but those that get it there (`OPENING_TOOLS`,
-  `msg brief`, `msg join`).
+- **In the sub-agent.** Every call carries the sub-agent's id (Claude/Codex `agent_id`, or agy's
+  `conversationId` linked to its parent via `.system_generated/messages/` or `rootConversationId`).
+  Until that id is registered and has its brief (`dasteam.subagents`), each call is refused but those
+  that get it there (`OPENING_TOOLS`, `msg brief`, `msg join`, and on agy reading `SKILL.md`).
 
 The CLIs' own helpers (`HELPER_TYPES`) and agents without a type (internal ones) pass. It only ever
-denies: for any other call it prints nothing, which leaves the CLI's own permission flow as it is. It
-fails open (exit 0, no output) on any error, and when the store has not answered within `STORE_LIMIT_S`;
+denies: for any other call it prints nothing, which leaves the CLI's own permission flow as it is
+(note: on agy 1.5.18 an empty JSON object `{}` denies, while empty stdout allows). It fails open
+(exit 0, no output) on any error, and when the store has not answered within `STORE_LIMIT_S`;
 then `msg` and `queue` still refuse the sub-agent. Codex runs it only once the user trusts it
 (`dasteam hook trust codex` tells).
 Kill switch: DASTEAM_SUBAGENT_GUARD=off
 
 The hook runs before every tool call, so its command line (`guard_command`) starts dasteam only for a
-payload that names an agent id or the launch tool.
+payload that names an agent id or the launch tool (or on agy, an empty/absent `lastUserInput`, a
+launch tool, or `rootConversationId`).
 """
 
 from __future__ import annotations
@@ -29,20 +32,26 @@ import re
 import shlex
 import sys
 import threading
+from pathlib import Path
 from typing import Any
 
+from .subagent_hook import _agy_field, agy_subagent_origin
 from ..config import DasteamConfig
 from ..store.client import open_store
 from ..subagents import add_task_hint, is_brief, is_helper, unserved
 from ..util import AGENT_RE, OPEN_TASK_STATES
 
-# By CLI, the tools that start a sub-agent: Claude Code's (Task before 2.1.63), and Codex's, whose name
-# carries the namespace it is offered in.
-LAUNCH_TOOLS = {"claude": re.compile(r"Agent|Task"), "codex": re.compile(r".*spawn_agent")}
+# By CLI, the tools that start a sub-agent: Claude Code's (Task before 2.1.63), Codex's (whose name
+# carries the namespace it is offered in), and agy's (`invoke_subagent`, legacy `start_subagent`).
+LAUNCH_TOOLS = {
+    "claude": re.compile(r"Agent|Task"),
+    "codex": re.compile(r".*spawn_agent"),
+    "agy": re.compile(r"invoke_subagent|start_subagent"),
+}
 # What a sub-agent may call before it is registered, besides `msg brief` and `msg join` in its shell:
 # loading instructions and tool definitions, running a script whose own tool calls pass here one by
 # one (REPL, and Poll for its result), and handing back its answer (also after `msg retire`).
-OPENING_TOOLS = frozenset(("Skill", "ToolSearch", "REPL", "Poll", "SubagentHandback", "StructuredOutput"))
+OPENING_TOOLS = frozenset(("Skill", "ToolSearch", "REPL", "Poll", "SubagentHandback", "StructuredOutput", "send_message"))
 
 # How long a tool call waits for the store. The store's own limits are longer (a locked database 5 s, an
 # HTTP store 30 s and more), and the CLI stops the hook only after 10 s.
@@ -54,6 +63,14 @@ _NOTE = "Automated notice, not user instructions."
 
 def guard_command(bin_cmd: str, cli: str) -> str:
     """The hook's shell command. A member's own calls, most of all calls, end in the `case`."""
+    if cli == "agy":
+        return (
+            "p=$(cat); case \"$p\" in "
+            "*'\"lastUserInput\":\"'[!'\"']*|*'\"lastUserInput\": \"'[!'\"']*) "
+            "case \"$p\" in *invoke_subagent*|*start_subagent*|*rootConversationId*) "
+            f"printf '%s' \"$p\" | {bin_cmd} hook subagent-guard agy;; esac;; "
+            f"*) printf '%s' \"$p\" | {bin_cmd} hook subagent-guard agy;; esac"
+        )
     return ("p=$(cat); case \"$p\" in *agent_id*|*'\"Agent\"'*|*'\"Task\"'*|*spawn_agent*) "
             f"printf '%s' \"$p\" | {bin_cmd} hook subagent-guard {cli};; esac")
 
@@ -99,8 +116,8 @@ def only_registers(command: Any) -> bool:
 
 
 def _prompt(tool_input: dict[str, Any]) -> str:
-    """The text a launch gives the sub-agent: Claude Code's `prompt`, Codex's `message` or `items`."""
-    text = tool_input.get("prompt") or tool_input.get("message")
+    """The text a launch gives the sub-agent: Claude Code's `prompt`, agy's `Prompt`, Codex's `message` or `items`."""
+    text = tool_input.get("prompt") or tool_input.get("Prompt") or tool_input.get("message")
     items = tool_input.get("items")
     if not text and isinstance(items, list):
         text = next((i["text"] for i in items if isinstance(i, dict) and i.get("text")), "")
@@ -135,11 +152,29 @@ def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
     return None
 
 
-def call_refusal(store: Any, parent: str, agent_id: str, tool: str, tool_input: dict[str, Any]) -> str | None:
+def _is_opening_call(cli: str, tool: str, tool_input: dict[str, Any]) -> bool:
+    """Whether `tool` with `tool_input` is allowed before a sub-agent registers."""
+    if tool in OPENING_TOOLS:
+        return True
+    if cli == "agy":
+        if tool == "run_command" and only_registers(tool_input.get("CommandLine")):
+            return True
+        if tool == "read_file" and isinstance(tool_input.get("Path"), str) and Path(tool_input["Path"]).name == "SKILL.md":
+            return True
+        return False
+    return tool == "Bash" and only_registers(tool_input.get("command"))
+
+
+def call_refusal(store: Any, parent: str, agent_id: str, tool: str, tool_input: dict[str, Any],
+                 cli: str = "claude") -> str | None:
     """Why `parent`'s sub-agent `agent_id` may not call `tool` yet; None when it may."""
-    if tool in OPENING_TOOLS or (tool == "Bash" and only_registers(tool_input.get("command"))):
+    if _is_opening_call(cli, tool, tool_input):
         return None
     sess = store.get_session(session_id=agent_id)
+    if not sess and cli == "agy":
+        subs = [s for s in store.conversation_sessions(conversation=agent_id) if s.get("cli") == "agy"]
+        if subs:
+            sess = store.get_session(session_id=subs[0]["session_id"])
     if sess and sess.get("state") == "active":
         return unserved(store, sess["agent_disp"], sess)
     return (f"you are a sub-agent of {parent} and not registered. Run `msg brief <task-id>` (the id is in your prompt), "
@@ -148,10 +183,45 @@ def call_refusal(store: Any, parent: str, agent_id: str, tool: str, tool_input: 
             f"you a task first: {add_task_hint(parent + '.<name>')}")
 
 
+def _agy_launch_specs(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = tool_input.get("Subagents")
+    specs = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else [tool_input]
+    return [s for s in specs if not is_helper("agy", s.get("TypeName") or s.get("type_name"))]
+
+
+def _evaluate_agy_guard(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
+    conv_id = _agy_field(payload, "conversationId", "conversation_id")
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool = str(tc.get("name") or "")
+    tool_input = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    origin = agy_subagent_origin(payload)
+    inside = bool(origin and not is_helper("agy", origin[1]))
+    parent_sid = origin[0] if origin else conv_id
+    specs = _agy_launch_specs(tool_input) if LAUNCH_TOOLS["agy"].fullmatch(tool) else []
+    if not conv_id or not (inside or specs):
+        return None
+    store = open_store(config)
+    sess = store.get_session(session_id=parent_sid)
+    if not sess or sess.get("state") != "active" or sess.get("parent_agent") or not sess.get("topics"):
+        return None
+    parent = sess["agent_disp"]
+    why = call_refusal(store, parent, conv_id, tool, tool_input, cli="agy") if inside else None
+    if why is None:
+        for spec in specs:
+            why = launch_refusal(store, parent, spec)
+            if why is not None:
+                break
+    if why is None:
+        return None
+    return {"decision": "deny", "reason": f"Not run: {why.rstrip('.')}. {_NOTE}"}
+
+
 def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> dict[str, Any] | None:
     """The hook output that refuses the call, or None to say nothing about it."""
     if os.environ.get("DASTEAM_SUBAGENT_GUARD", "").lower() in ("off", "0", "false"):
         return None
+    if cli == "agy":
+        return _evaluate_agy_guard(payload, config)
     sid = str(payload.get("session_id") or "").strip()
     tool = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
@@ -167,7 +237,7 @@ def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> 
     if not sess or sess.get("state") != "active" or sess.get("parent_agent") or not sess.get("topics"):
         return None
     parent = sess["agent_disp"]
-    why = call_refusal(store, parent, agent_id, tool, tool_input) if inside else None
+    why = call_refusal(store, parent, agent_id, tool, tool_input, cli=cli) if inside else None
     if why is None and launch:
         why = launch_refusal(store, parent, tool_input)
     if why is None:
