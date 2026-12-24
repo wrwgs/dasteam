@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -20,7 +21,7 @@ from unittest import mock
 from dasteam.config import load_config
 from dasteam.daemon import roles, serve
 from dasteam.daemon.server import start_daemon
-from dasteam.managed.bridge import RAW_CSP, Bridge, HostBridge, make_server
+from dasteam.managed.bridge import FILE_MAX, RAW_CSP, Bridge, HostBridge, make_server
 from dasteam.platform import singleton
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
@@ -379,6 +380,111 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(body)["text"], "from extra root\n")
 
+    def dash_save(self, machine: str, path: Path, text: str, version: str) -> tuple[int, http.client.HTTPMessage, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.dash_port, timeout=5)
+        try:
+            conn.request("POST", f"/file/{machine}", body=json.dumps({"path": str(path), "text": text, "version": version}),
+                         headers={"Host": f"localhost:{self.dash_port}", "X-Dasteam-Token": self.dash_b.token})
+            resp = conn.getresponse()
+            return resp.status, resp.headers, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def dash_file(self, machine: str, path: Path) -> tuple[http.client.HTTPMessage, dict]:
+        code, hdrs, body = self.dash_get(f"/file/{machine}?{urllib.parse.urlencode({'path': str(path)})}")
+        self.assertEqual(code, 200, body)
+        return hdrs, json.loads(body)
+
+    def check_edit_and_stale_save(self, machine: str, target: Path) -> None:
+        """An edit from the dashboard on machine-b is on `machine`'s disk; one of an old version is refused."""
+        _, read = self.dash_file(machine, target)
+        self.assertNotIn("edit_error", read)
+        code, hdrs, saved = self.dash_save(machine, target, "edited on b\n", read["version"])
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(target.read_text(encoding="utf-8"), "edited on b\n")
+        # The card polls on with the save's ETag and version.
+        now, again = self.dash_file(machine, target)
+        self.assertEqual((now["ETag"], again["version"]), (hdrs["ETag"], saved["version"]))
+
+        target.write_text("changed meanwhile\n", encoding="utf-8")
+        code, _, err = self.dash_save(machine, target, "stale\n", saved["version"])
+        self.assertEqual(code, 409, err)
+        self.assertIn("changed since it was read", err["error"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "changed meanwhile\n")
+        self.assertEqual([p.name for p in target.parent.iterdir() if p.name.startswith(".dasteam-save-")], [])
+
+    def test_edit_and_save_through_machine_link(self) -> None:
+        nested = self.extra_root / "checkouts"
+        nested.mkdir()
+        (nested / "tree.txt").write_text("queue tree\n", encoding="utf-8")
+        config = (
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            f'[scratch]\nroot = "{self.scratch_dir}"\n[files]\nroots = ["{self.extra_root}"]\n'
+            '[machine]\nname = "machine-a"\ncheckouts = '
+        )
+
+        def configure(checkouts: Path, ahead: int) -> None:
+            self.cfg_a_path.write_text(f'{config}"{checkouts}"\n', encoding="utf-8")
+            os.utime(self.cfg_a_path, (time.time() + ahead, time.time() + ahead))
+            self.bridge_a.reload_config()
+
+        configure(self.checkouts_dir, 5)
+        extra, log = self.extra_root / "extra.md", self.checkouts_dir / "build.log"
+
+        # Without `[web] as` nobody edits, and setting it reaches a card that polls with its old ETag.
+        hdrs, ro = self.dash_file("machine-a", extra)
+        self.assertNotIn("version", ro)
+        self.assertIn("[web] as", ro["edit_error"])
+        self.dash_b.ui["as"] = "Owner"
+        q = urllib.parse.urlencode({"path": str(extra)})
+        code, _, _ = self.dash_get(f"/file/machine-a?{q}", headers={"If-None-Match": hdrs["ETag"]})
+        self.assertEqual(code, 200)
+
+        for target in (extra, self.member_cwd / "plan.md", self.scratch_dir / "notes.txt"):
+            with self.subTest(target=target):
+                self.check_edit_and_stale_save("machine-a", target)
+
+        def refused(path: Path, status: int, reason: str) -> None:
+            version = hashlib.sha256(path.read_bytes()).hexdigest()
+            before = path.read_bytes()
+            code, _, err = self.dash_save("machine-a", path, "no\n", version)
+            self.assertEqual(code, status, err)
+            self.assertIn(reason, err["error"])
+            self.assertEqual(path.read_bytes(), before)
+
+        # A checkout offers no edit and takes no save, also inside a [files] root.
+        _, shown = self.dash_file("machine-a", log)
+        self.assertNotIn("version", shown)
+        self.assertIn("checkouts", shown["edit_error"])
+        refused(log, 400, "checkouts")
+        configure(nested, 10)
+        _, shown = self.dash_file("machine-a", nested / "tree.txt")
+        self.assertNotIn("version", shown)
+        refused(nested / "tree.txt", 400, "checkouts")
+
+        # Outside the read roots, and through a symlink inside them, nothing is written.
+        refused(self.outside_dir / "secret.txt", 403, "[files] roots")
+        refused(self.member_cwd / "escape-link.txt", 403, "[files] roots")
+        link = self.extra_root / "link.md"
+        link.symlink_to(extra)
+        refused(link, 400, "symlink")
+        self.assertTrue(link.is_symlink())
+
+        # Too large and non-text files offer no edit.
+        for name, data in (("large.txt", b"x" * (FILE_MAX + 1)), ("latin.txt", b"caf\xe9\n")):
+            (self.extra_root / name).write_bytes(data)
+            _, shown = self.dash_file("machine-a", self.extra_root / name)
+            self.assertNotIn("version", shown)
+            self.assertTrue(shown["edit_error"])
+
+        # The bridge itself takes a save only with its token.
+        conn = http.client.HTTPConnection("127.0.0.1", self.bridge_a_srv.server_address[1], timeout=5)
+        try:
+            conn.request("POST", "/host/file", body="{}", headers={"Authorization": "Bearer wrong"})
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()
+
     def test_file_only_bridge_in_dasteam_serve_without_managed_team_or_tmux(self) -> None:
         # Worker machine with NO managed team: `dasteam serve` runs the `files` inner role (never touches tmux).
         worker_root = self.root / "worker-files"
@@ -425,6 +531,8 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
             code, _, body = self.dash_get(f"/file/worker-w?{q}")
             self.assertEqual(code, 200, body)
             self.assertEqual(json.loads(body)["text"], "# Worker report\n")
+            self.dash_b.ui["as"] = "Owner"
+            self.check_edit_and_stale_save("worker-w", worker_root / "report.md")
 
             # Direct managed route on file-only bridge returns 503:
             conn = http.client.HTTPConnection("127.0.0.1", worker_port, timeout=5)
@@ -537,6 +645,10 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
             code, _, body = self.dash_get(f"/file/multi-host?{q}")
             self.assertEqual(code, 200, (target, body))
             self.assertEqual(json.loads(body)["text"], expected)
+
+        # An edit reaches the disk through the host's bridge, too:
+        with mock.patch.dict(self.dash_b.ui, {"as": "Owner"}):
+            self.check_edit_and_stale_save("multi-host", cwd_t2 / "from-t2.md")
 
         # Remote-execution-host member's cwd is NOT readable via /host/file:
         q_rem = urllib.parse.urlencode({"path": str(cwd_remote / "remote-only.md")})
@@ -843,7 +955,12 @@ const fetch = async (url, init = {}) => {
   const u = new URL("http://localhost/" + url);
   const key = u.pathname + "?" + u.searchParams.get("path");
   const inm = headers["If-None-Match"] || null;
-  fetchLog.push({ pathname: u.pathname, path: u.searchParams.get("path"), inm, token: headers["X-Dasteam-Token"] });
+  fetchLog.push({ pathname: u.pathname, path: u.searchParams.get("path"), inm, token: headers["X-Dasteam-Token"], body: init.body });
+  if (init.method === "POST") {
+    const { path, text } = JSON.parse(init.body);
+    return { ok: true, status: 200, headers: { get: () => '"saved"' },
+             json: async () => ({ path, size: text.length, truncated: false, text, version: "v2" }) };
+  }
   const entry = remoteFiles.get(key);
   if (!entry) {
     return { ok: false, status: 503, statusText: "Service Unavailable", headers: { get: () => null },
@@ -861,7 +978,7 @@ const fetch = async (url, init = {}) => {
   return { ok: true, status: 200, statusText: "OK",
            headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
            json: async () => ({ path: u.searchParams.get("path"), size: entry.text.length, truncated: false,
-                                text: entry.text, edit_error: "Open from a member's terminal card to edit" }) };
+                                text: entry.text, ...(entry.version ? { version: entry.version } : { edit_error: "read-only" }) }) };
 };
 
 eval(
@@ -884,8 +1001,9 @@ eval(
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash", "renderFile",
-     "fileCanLeave", "fileEditReason", "fileEditControls"].map(fn).join("\n")
-  + "\nglobalThis.U = { fileCards, fileRoute, openMachineFile, checkFileHash, fileCardClose };"
+     "fileCanLeave", "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
+     "fileSave"].map(fn).join("\n")
+  + "\nglobalThis.U = { fileCards, fileRoute, openMachineFile, checkFileHash, fileCardClose, fileStartEdit, fileSave };"
 );
 
 (async () => {
@@ -937,8 +1055,20 @@ eval(
   assert.equal(fcOff.els.path.textContent, "offline-box:/tmp/x.txt");
   assert.match(fcOff.els.body.children[0].textContent, /offline-box is offline/i);
 
+  // 5. A file the machine offers for editing is saved to that machine:
+  remoteFiles.set("/file/worker-a?/w/edit.txt", { text: "one\n", etag: '"t1"', version: "v1" });
+  const fcEdit = await U.openMachineFile("worker-a", "/w/edit.txt", null);
+  assert.equal(fcEdit.els.edit.hidden, false);
+  U.fileStartEdit(fcEdit);
+  fcEdit.edit.editor.value = "two\n";
+  await U.fileSave(fcEdit);
+  assert.equal(fetchLog.at(-1).pathname, "/file/worker-a");
+  assert.deepEqual(JSON.parse(fetchLog.at(-1).body), { path: "/w/edit.txt", text: "two\n", version: "v1" });
+  assert.deepEqual([fcEdit.edit, fcEdit.text, fcEdit.etag], [null, "two\n", '"saved"']);
+
   U.fileCardClose(fc1);
   U.fileCardClose(fcOff);
+  U.fileCardClose(fcEdit);
   assert.equal(timers.size, 0);
 })().catch(e => { console.error(e); process.exit(1); });
 """
