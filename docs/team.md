@@ -89,7 +89,7 @@ What each CLI cannot block:
 |---|---|---|---|---|
 | Claude Code | yes | yes | yes | sub-agents that something other than the Agent tool starts (a workflow) are stopped in the sub-agent, not at the launch |
 | Codex | yes | yes | yes | calls Codex runs no hooks for: its hosted tools such as web search, input to a shell session that is already open, and a code-mode script itself (the tools the script calls are checked one by one); a sub-agent's text answer. All of it, while the user has not trusted the hooks (below): then only `msg` and `queue` refuse |
-| agy | yes | yes | yes | sub-agents started outside `invoke_subagent` (`run_workflow`, `/swarm`) are not blocked at launch (and before `agy` CLI 1.5.22, which adds `rootConversationId`, have no parent link inside the sub-agent unless started by `invoke_subagent`); a sub-agent's text answer and `send_message` handback. `agy` has no `SubagentStop` event (its `Stop` fires after every turn), so registered sub-agents leave via `msg retire`, parent leave, or the monitor's idle sweep rather than on turn end |
+| agy | yes | yes | yes | sub-agents started outside `invoke_subagent` (`run_workflow`, `/swarm`) are not blocked at launch (and before `agy` CLI 1.5.22, which adds `rootConversationId`, have no parent link inside the sub-agent unless started by `invoke_subagent`); a sub-agent's text answer and `send_message` handback. `agy` has no `SubagentStop` event (its `Stop` fires after every turn), so registered sub-agents leave via `msg retire`, `manage_subagents` `kill`/`kill_all` (`PostToolUse`), parent leave, or the monitor's idle sweep rather than on turn end |
 | Grok Build | no | no | yes | the launch, and the files a sub-agent reads and edits without a brief: dasteam has only a Stop hook there, and the monitor does not see its sub-agents either |
 
 **Codex hook trust** (seen on Codex 0.172). Codex skips a new or changed hook, dasteam's Stop and SubagentStart/SubagentStop hooks included, until the user trusts it. The terminal UI asks at its start ("Hooks need review"), and `/hooks` does so later; `codex exec` skips the hooks without a word. The trust is stored in `$CODEX_HOME/config.toml` by the path of the hooks file and a hash of each hook, so every home, and every hook whose definition changes, needs it again; a dasteam update that leaves the hook's command alone does not. `dasteam hook trust codex` lists dasteam's hooks with their state and exits 1 when Codex skips any. A sub-agent that got no "Team mailbox" notice at its start is a sign of the same. Only the user trusts hooks.
@@ -164,7 +164,7 @@ msg send --team frontend --to Odin --kind question "Is the IR frozen?" # an arch
 | Session id | `CLAUDE_CODE_SESSION_ID` | `ANTIGRAVITY_CONVERSATION_ID` | `CODEX_SESSION_ID` + `CODEX_THREAD_ID` | `GROK_SESSION_ID` |
 | Idle wake | background `msg wait` | async `msg wait` | `dasteam watch --cli codex` over `app-server-control.sock` | Shell background task with `block_until_ms: 0` |
 | Stop hook | `~/.claude/settings.json` | `~/.gemini/config/hooks.json` | `~/.codex/hooks.json` | `$GROK_HOME/hooks/dasteam.json` |
-| SubagentStart/Stop hooks | yes | SessionStart only (no SubagentStop) | yes | no |
+| SubagentStart/Stop hooks | yes | SessionStart + PostToolUse (`manage_subagents`) | yes | no |
 | PreToolUse hook (rm guard) | yes | no | no | no |
 | PreToolUse hook (sub-agent guard) | yes | yes | yes | no |
 | Install | `dasteam install --cli claude` | `--cli agy` | `--cli codex` | `--cli grok` |
