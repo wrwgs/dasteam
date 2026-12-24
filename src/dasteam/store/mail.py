@@ -63,7 +63,9 @@ class MailMixin:
         of a new task for the one `to` recipient), and a low-traffic member (`set_quiet`) gets no
         kind `note` and no copy, and is passed by in a broadcast. `force` (a reason, put first in
         the body) overrides the low-traffic rule. A sender with an active session posts only into a
-        team it has joined (`send_team_message` reaches another team); `force` does not lift that."""
+        team it has joined (`send_team_message` reaches another team), and a joined sender cannot
+        address recipients active only in other teams without `--team`; `force` does not lift
+        either."""
         to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
         if any(r == "*" for r in (to or [])):
             broadcast = True
@@ -244,6 +246,118 @@ class MailMixin:
             f"or override with --force \"<reason>\""
         )
 
+    @staticmethod
+    def _check_foreign_recipients(
+        conn: sqlite3.Connection,
+        *,
+        topic_slug: str,
+        sender_role: str,
+        to_list: list[tuple[str, str]],
+        cc_list: list[tuple[str, str]],
+        parent: sqlite3.Row | None,
+    ) -> None:
+        """Refuse sending in `topic_slug` to a recipient who is not joined here but is active in
+        another team: their listener watches their own team(s), so mail stored here would be
+        silently stranded."""
+        recips: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for r_key, r_disp in (*to_list, *cc_list):
+            if r_key not in seen:
+                seen.add(r_key)
+                recips.append((r_key, r_disp))
+        if not recips:
+            return
+
+        foreign: list[tuple[str, dict[str, bool], list[str]]] = []
+        for r_key, r_disp in recips:
+            rows = conn.execute(
+                "SELECT s.agent_disp, s.role, s.parent_agent, t.value AS topic, tp.archived_at "
+                "FROM sessions s, json_each(s.topics_json) t "
+                "LEFT JOIN topics tp ON tp.name = t.value "
+                "WHERE s.agent = ? AND s.state = 'active' "
+                "ORDER BY s.heartbeat_at",
+                (r_key,),
+            ).fetchall()
+            if not rows or any(r["topic"] == topic_slug for r in rows):
+                continue
+            disp = rows[-1]["agent_disp"] or r_disp
+            staff_role: dict[str, str] = {}
+            live_topics: set[str] = set()
+            archived_topics: set[str] = set()
+            for r in rows:
+                t = r["topic"]
+                if r["archived_at"] is not None:
+                    archived_topics.add(t)
+                else:
+                    live_topics.add(t)
+                    if r["parent_agent"] is None and r["role"] in STAFFING_ROLES:
+                        was = staff_role.get(t, "")
+                        staff_role[t] = "architect" if "architect" in (r["role"], was) else "manager"
+            live_can_name = {
+                t: (
+                    staff_role.get(t) == "manager"
+                    or (staff_role.get(t) == "architect" and sender_role in STAFFING_ROLES)
+                )
+                for t in sorted(live_topics)
+            }
+            foreign.append((disp, live_can_name, sorted(archived_topics)))
+
+        if not foreign:
+            return
+
+        all_live_teams = sorted({t for _, live, _ in foreign for t in live})
+        if len(all_live_teams) == 1 and all(live for _, live, _ in foreign):
+            dest = all_live_teams[0]
+            names = ", ".join(disp for disp, _, _ in foreign)
+            verb = "is" if len(foreign) == 1 else "are"
+            all_named = all(live[dest] for _, live, _ in foreign)
+            reply_back = (
+                parent is not None
+                and parent["origin_topic"] == dest
+                and parent["topic"] == topic_slug
+                and not cc_list
+                and len({k for k, _ in to_list}) == len(foreign)
+            )
+            if reply_back:
+                if all_named:
+                    hint = (
+                        f"to reply to #{parent['id']}, omit --to (`--re {parent['id']}`), "
+                        f"or use `--team {dest} --to {','.join(d for d, _, _ in foreign)}`"
+                    )
+                else:
+                    hint = (
+                        f"to reply to #{parent['id']}, omit --to (`--re {parent['id']}`), "
+                        f"or use `--team {dest}` (its manager)"
+                    )
+            elif all_named:
+                hint = f"use `--team {dest}` (its manager), or `--team {dest} --to {','.join(d for d, _, _ in foreign)}`"
+            else:
+                hint = f"use `--team {dest}` (its manager)"
+            raise UsageError(f"{names} {verb} not in {topic_slug} (active in {dest}): {hint}; nothing sent")
+
+        if not all_live_teams:
+            names = ", ".join(disp for disp, _, _ in foreign)
+            verb = "is" if len(foreign) == 1 else "are"
+            arch = ", ".join(sorted({t for _, _, a in foreign for t in a}))
+            raise UsageError(
+                f"{names} {verb} not in {topic_slug} (active only in archived team {arch}); nothing sent"
+            )
+
+        if len(foreign) == 1:
+            disp, live, _ = foreign[0]
+            raise UsageError(
+                f"{disp} is not in {topic_slug} (active in {', '.join(sorted(live))}): "
+                f"use `--team <team>` (its manager), or `--team <team> --to <architect or manager>`; nothing sent"
+            )
+
+        parts = ", ".join(
+            f"{disp} ({', '.join(sorted(live) or arch)})" for disp, live, arch in foreign
+        )
+        raise UsageError(
+            f"{parts} are not in {topic_slug}: "
+            f"use `--team <team>` (its manager), or `--team <team> --to <architect or manager>`; nothing sent"
+        )
+
     def _send(
         self,
         *,
@@ -369,6 +483,15 @@ class MailMixin:
                     raise UsageError(
                         f"you have not joined {topic_slug}: use `--team {topic_slug}` (its manager), or "
                         f"`--team {topic_slug} --to <architect or manager>`"
+                    )
+                if joined_only and joined:
+                    self._check_foreign_recipients(
+                        conn,
+                        topic_slug=topic_slug,
+                        sender_role=joined["role"],
+                        to_list=to_list,
+                        cc_list=cc_list,
+                        parent=parent_row,
                     )
                 if new_task:
                     if broadcast or len({k for k, _ in to_list}) != 1:
