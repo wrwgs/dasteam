@@ -18,12 +18,13 @@ from unittest import mock
 
 from dasteam.adapters.base import without_agent_identity
 from dasteam.config import load_config
-from dasteam.msg.cli import _read_optional_stdin, run_cli as msg_cli
+from dasteam.msg.cli import _STDIN_PIPE_GRACE_S, _read_optional_stdin, run_cli as msg_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN_MSG = ROOT / "bin" / "msg"
+IDLE_STDIN_NOTICE = "stdin not read (nothing within 1 s); pass - to wait for it"
 
 
 class TestMsgSendStdin(unittest.TestCase):
@@ -67,7 +68,7 @@ class TestMsgSendStdin(unittest.TestCase):
             *args,
         ]
 
-    def _run_with_open_idle_pipe(self, *args: str, timeout: float = 3.0) -> tuple[int, str, str]:
+    def _run_with_open_idle_pipe(self, *args: str, timeout: float = 5.0) -> tuple[int, str, str]:
         proc = subprocess.Popen(
             self._base_cmd(*args),
             stdin=subprocess.PIPE,
@@ -96,8 +97,10 @@ class TestMsgSendStdin(unittest.TestCase):
     def test_subject_only_does_not_hang_on_open_idle_pipe(self) -> None:
         rc, out, err = self._run_with_open_idle_pipe("send", "--to", "Bob", "--subject", "Build green")
         self.assertEqual(rc, 0, err)
+        self.assertEqual(err, f"{IDLE_STDIN_NOTICE}\n")
         msg = json.loads(out)
         self.assertEqual(msg["subject"], "Build green")
+        self.assertEqual(msg["body"], "Build green")
 
     def test_subject_only_does_not_hang_on_open_idle_socketpair(self) -> None:
         s_child, s_parent = socket.socketpair()
@@ -113,7 +116,7 @@ class TestMsgSendStdin(unittest.TestCase):
             s_child.close()
             try:
                 assert proc.stdout is not None and proc.stderr is not None
-                proc.wait(timeout=3.0)
+                proc.wait(timeout=5.0)
                 out, err = proc.stdout.read(), proc.stderr.read()
             except subprocess.TimeoutExpired:
                 proc.kill()
@@ -125,8 +128,10 @@ class TestMsgSendStdin(unittest.TestCase):
                 if proc.stderr is not None:
                     proc.stderr.close()
             self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(err, f"{IDLE_STDIN_NOTICE}\n")
             msg = json.loads(out)
             self.assertEqual(msg["subject"], "Socket ping")
+            self.assertEqual(msg["body"], "Socket ping")
         finally:
             s_child.close()
             s_parent.close()
@@ -134,6 +139,7 @@ class TestMsgSendStdin(unittest.TestCase):
     def test_no_subject_no_body_errors_on_open_idle_pipe_instead_of_hanging(self) -> None:
         rc, _out, err = self._run_with_open_idle_pipe("send", "--to", "Bob")
         self.assertEqual(rc, EX_USAGE)
+        self.assertIn(IDLE_STDIN_NOTICE, err)
         self.assertIn("message body or --subject required", err)
 
     def test_attach_only_does_not_hang_on_open_idle_pipe(self) -> None:
@@ -141,6 +147,7 @@ class TestMsgSendStdin(unittest.TestCase):
         att.write_text("attachment content\n", encoding="utf-8")
         rc, out, err = self._run_with_open_idle_pipe("send", "--to", "Bob", "--attach", str(att))
         self.assertEqual(rc, 0, err)
+        self.assertEqual(err, f"{IDLE_STDIN_NOTICE}\n")
         msg = json.loads(out)
         self.assertEqual(len(msg["artifacts"]), 1)
 
@@ -157,6 +164,7 @@ class TestMsgSendStdin(unittest.TestCase):
                 timeout=5.0,
             )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
         msg = json.loads(res.stdout)
         self.assertEqual(msg["subject"], "Report")
         self.assertEqual(msg["body"], "line one\nline two")
@@ -171,6 +179,7 @@ class TestMsgSendStdin(unittest.TestCase):
             timeout=5.0,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
         msg = json.loads(res.stdout)
         self.assertEqual(msg["subject"], "Piped")
         self.assertEqual(msg["body"], "piped line 1\npiped line 2")
@@ -185,15 +194,61 @@ class TestMsgSendStdin(unittest.TestCase):
             timeout=5.0,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
         msg = json.loads(res.stdout)
         self.assertEqual(msg["subject"], "hello from pipe")
         self.assertEqual(msg["body"], "hello from pipe")
+
+    def test_delayed_pipe_within_grace_reads_full_body(self) -> None:
+        proc = subprocess.Popen(
+            self._base_cmd("send", "--to", "Bob", "--subject", "Delayed"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._clean_env(),
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        def _delayed_writer() -> None:
+            time.sleep(0.5)
+            try:
+                proc.stdin.write("delayed pipe line 1\ndelayed pipe line 2\n")
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+
+        writer = threading.Thread(target=_delayed_writer)
+        writer.start()
+        try:
+            proc.wait(timeout=5.0)
+            out, err = proc.stdout.read(), proc.stderr.read()
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            writer.join(timeout=2.0)
+            proc.stdout.close()
+            proc.stderr.close()
+
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(err, "")
+        msg = json.loads(out)
+        self.assertEqual(msg["subject"], "Delayed")
+        self.assertEqual(msg["body"], "delayed pipe line 1\ndelayed pipe line 2")
 
     def test_positional_body_ignores_open_idle_pipe(self) -> None:
         rc, out, err = self._run_with_open_idle_pipe(
             "send", "--to", "Bob", "--subject", "Note", "inline body text"
         )
         self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
         msg = json.loads(out)
         self.assertEqual(msg["subject"], "Note")
         self.assertEqual(msg["body"], "inline body text")
@@ -203,6 +258,7 @@ class TestMsgSendStdin(unittest.TestCase):
             "send", "--to", "Bob", "--subject", "Note", "--body", "flag body text"
         )
         self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
         msg = json.loads(out)
         self.assertEqual(msg["subject"], "Note")
         self.assertEqual(msg["body"], "flag body text")
@@ -219,7 +275,7 @@ class TestMsgSendStdin(unittest.TestCase):
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
         def _delayed_writer() -> None:
-            time.sleep(0.35)
+            time.sleep(1.25)
             try:
                 proc.stdin.write("delayed body\n")
                 proc.stdin.flush()
@@ -246,6 +302,7 @@ class TestMsgSendStdin(unittest.TestCase):
             proc.stderr.close()
 
         self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(err, "")
         msg = json.loads(out)
         self.assertEqual(msg["subject"], "Slow")
         self.assertEqual(msg["body"], "delayed body")
@@ -260,6 +317,7 @@ class TestMsgSendStdin(unittest.TestCase):
             timeout=5.0,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
         msg = json.loads(res.stdout)
         self.assertEqual(msg["subject"], "DevNull ping")
 
@@ -276,26 +334,38 @@ class TestMsgSendStdin(unittest.TestCase):
         self.assertEqual(msg["body"], "mocked stdin body")
 
     def test_read_optional_stdin_edge_cases(self) -> None:
-        # TTY returns None without reading
+        self.assertEqual(_STDIN_PIPE_GRACE_S, 1.0)
+
+        # TTY returns None without reading or warning
+        err = io.StringIO()
         tty_stream = mock.MagicMock()
         tty_stream.isatty.return_value = True
-        self.assertIsNone(_read_optional_stdin(tty_stream))
+        self.assertIsNone(_read_optional_stdin(tty_stream, stderr=err))
         tty_stream.read.assert_not_called()
+        self.assertEqual(err.getvalue(), "")
 
-        # Closed stream returns None
+        # Closed stream returns None without warning
+        err = io.StringIO()
         closed = io.StringIO("ignored")
         closed.close()
-        self.assertIsNone(_read_optional_stdin(closed))
+        self.assertIsNone(_read_optional_stdin(closed, stderr=err))
+        self.assertEqual(err.getvalue(), "")
 
-        # Open idle os.pipe returns None after brief grace timeout
+        # Open idle os.pipe returns None after grace timeout and writes notice
+        err = io.StringIO()
         r_fd, w_fd = os.pipe()
         try:
             with os.fdopen(r_fd, "r", encoding="utf-8") as reader:
-                self.assertIsNone(_read_optional_stdin(reader, timeout_s=0.02))
+                self.assertIsNone(_read_optional_stdin(reader, timeout_s=0.02, stderr=err))
         finally:
             os.close(w_fd)
+        self.assertEqual(
+            err.getvalue(),
+            "stdin not read (nothing within 0.02 s); pass - to wait for it\n",
+        )
 
-        # os.pipe that becomes ready within the grace timeout is read completely
+        # os.pipe that becomes ready within the grace timeout is read completely without warning
+        err = io.StringIO()
         r_fd, w_fd = os.pipe()
 
         def _write_soon() -> None:
@@ -307,15 +377,18 @@ class TestMsgSendStdin(unittest.TestCase):
         t.start()
         try:
             with os.fdopen(r_fd, "r", encoding="utf-8") as reader:
-                self.assertEqual(_read_optional_stdin(reader, timeout_s=0.5), "arrived in time\n")
+                self.assertEqual(_read_optional_stdin(reader, timeout_s=0.5, stderr=err), "arrived in time\n")
         finally:
             t.join(timeout=2.0)
+        self.assertEqual(err.getvalue(), "")
 
-        # Closed empty os.pipe returns "" immediately
+        # Closed empty os.pipe returns "" immediately without warning
+        err = io.StringIO()
         r_fd, w_fd = os.pipe()
         os.close(w_fd)
         with os.fdopen(r_fd, "r", encoding="utf-8") as reader:
-            self.assertEqual(_read_optional_stdin(reader, timeout_s=0.5), "")
+            self.assertEqual(_read_optional_stdin(reader, timeout_s=0.5, stderr=err), "")
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":

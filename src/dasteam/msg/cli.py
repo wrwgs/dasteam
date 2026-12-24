@@ -1053,10 +1053,15 @@ def cmd_quiet(*, args, cmd, config, store, tz) -> int | None:
     return 0
 
 
-_STDIN_PIPE_GRACE_S = 0.1  # brief wait for a concurrent pipeline writer before treating an open pipe as idle
+_STDIN_PIPE_GRACE_S = 1.0  # wait for a concurrent pipeline writer before treating an open pipe as idle
 
 
-def _read_optional_stdin(stream: Any = None, *, timeout_s: float = _STDIN_PIPE_GRACE_S) -> str | None:
+def _read_optional_stdin(
+    stream: Any = None,
+    *,
+    timeout_s: float = _STDIN_PIPE_GRACE_S,
+    stderr: Any = None,
+) -> str | None:
     """Read an implicit message body from `stream` (default `sys.stdin`) without hanging on an open idle pipe.
 
     - TTY or closed/invalid stream: return None (no implicit body).
@@ -1065,7 +1070,9 @@ def _read_optional_stdin(stream: Any = None, *, timeout_s: float = _STDIN_PIPE_G
     - Pipes, sockets, and other non-regular streams (e.g. `printf ... | msg send`, `/dev/null`, or an
       agent shell runner's open idle stdin pipe): poll briefly (`timeout_s`) for data or EOF. If
       nothing becomes ready in time, treat stdin as idle and return None so `msg send --subject` does
-      not hang forever; callers with slow producers can pass `-` to block on stdin explicitly.
+      not hang forever; on a pipe or socket timeout, print a one-line notice on `stderr` so a slow
+      producer does not silently lose its body. Callers with slow producers can pass `-` to block on
+      stdin explicitly.
     """
     stream = sys.stdin if stream is None else stream
     if stream is None:
@@ -1095,6 +1102,12 @@ def _read_optional_stdin(stream: Any = None, *, timeout_s: float = _STDIN_PIPE_G
         r, _, _ = select.select([fd], [], [], max(0.0, timeout_s))
         ready = bool(r)
     if not ready:
+        if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            err = sys.stderr if stderr is None else stderr
+            print(
+                f"stdin not read (nothing within {timeout_s:g} s); pass - to wait for it",
+                file=err,
+            )
         return None
     return stream.read()
 
