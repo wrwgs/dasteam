@@ -668,8 +668,12 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     flush=True,
                 )
                 return False
-            if fresh.artifacts_dir != cur.artifacts_dir:
-                fresh = dataclasses.replace(fresh, artifacts_dir=cur.artifacts_dir)
+            fresh = dataclasses.replace(
+                fresh,
+                url=cur.url,
+                daemon_token=cur.daemon_token,
+                artifacts_dir=cur.artifacts_dir,
+            )
             self.config = fresh
             self.artifacts.config = fresh
             self._config_sig = sig

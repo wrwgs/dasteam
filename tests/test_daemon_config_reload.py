@@ -261,6 +261,23 @@ class TestDaemonConfigReload(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(self.remote.queue_pin_teams(queue_name=QUEUE), ["final-team"])
 
+    def test_reload_pins_none_url_and_daemon_token(self) -> None:
+        """Startup-bound `url` and `daemon_token` stay None even if added later to config.toml."""
+        store = LocalStore(load_config(home=self.home, allow_unsafe_fs=True))
+        self.addCleanup(store.close)
+        self.assertIsNone(store.config.url)
+        self.assertIsNone(store.config.daemon_token)
+
+        self._write_home_config(
+            'url = "http://other-host:7742"\n'
+            'daemon_token = "late-token"\n'
+            + git_server_toml(self.git_root, QUEUE, 'pin_teams = ["dasteam"]')
+        )
+        self.assertTrue(store.reload_config())
+        self.assertEqual(store.queue_pin_teams(queue_name=QUEUE), ["dasteam"])
+        self.assertIsNone(store.config.url)
+        self.assertIsNone(store.config.daemon_token)
+
 
 if __name__ == "__main__":
     unittest.main()
