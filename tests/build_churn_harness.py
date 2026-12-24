@@ -310,6 +310,7 @@ def apply_dispatcher_builds(
         )
         stats["asked"] += 1
         stats["unique_asked"].add((job_id, build, host))
+        stats["asked_by_host"][host] = stats["asked_by_host"].get(host, 0) + 1
         jstat = stats["by_job"].setdefault(
             job_id, {"asked": 0, "asked_fetch": 0, "asked_build": 0, "wd_inst": 0, "wd_pack": 0},
         )
@@ -406,6 +407,7 @@ def run_sim(
         "tasks_started": 0,
         "unique_asked": set(),
         "unique_withdrawn": set(),
+        "asked_by_host": {},
         "host_flips": 0,
         "by_job": {},
     }
@@ -553,6 +555,7 @@ def run_sim(
         "builds_started": stats["builds_started"],
         "packs_started": stats["packs_started"],
         "flips": stats["host_flips"],
+        "asked_by_host": dict(stats["asked_by_host"]),
         "by_job": stats["by_job"],
     }
 
@@ -758,6 +761,63 @@ def scenario_s4b(
     )
 
 
+def scenario_s5(sched: Any = default_scheduler) -> dict[str, Any]:
+    """3-host Cause 2 control: started chain on w2 under services_busy/cpu_throttled dips (16 ticks).
+
+    Ticks 0-1: w1 and w3 are saturated while w2 is idle, so T places on w2 and asks + starts B1@w2.
+    Ticks 2-15: unbuilt w1 and w3 become idle while w2 suffers alternating `services_busy` budget
+    collapses (cpu_budget=1.0 with running work) and `cpu_throttled` backpressure dips beside
+    normal recovery ticks as the 5-build chain progresses.
+    Before Cause 2: T repeatedly flips off w2 onto unbuilt w1/w3, asking and withdrawing builds there.
+    With Cause 2: 0 flips off w2, 0 withdrawals, and 0 asks on unbuilt w1/w3.
+    """
+    specs = [make_spec("B1", kind="build", expected_s=15.0, bound_outputs=True)]
+    for i in range(2, 6):
+        specs.append(make_spec(f"B{i}", kind="build", after=[f"B{i - 1}"], expected_s=15.0, bound_outputs=True))
+    specs.append(make_spec("T", after=["B5"], expected_s=15.0))
+    jobs = [make_job("j", specs, states={f"B{i}": "done" for i in range(1, 6)})]
+    durations = {f"k:B{i}": 15.0 for i in range(1, 6)}
+    durations["k:T"] = 15.0
+
+    def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
+        if tick <= 1:
+            w1_run = make_running(sched, "w1", 16, ends_in_s=200.0, cores=1.0, now=now, prefix="w1busy")
+            w3_run = make_running(sched, "w3", 16, ends_in_s=200.0, cores=1.0, now=now, prefix="w3busy")
+            w2_run: list[Any] = []
+            w2_budget, w2_bp = 12.0, None
+        else:
+            w1_run = []
+            w3_run = []
+            if tick in (2, 5, 9, 13):
+                # services_busy / outside_busy collapses cpu_budget while background shards run
+                w2_run = make_running(sched, "w2", 3, ends_in_s=180.0, cores=1.0, now=now, prefix="w2bg")
+                w2_budget, w2_bp = 1.0, None
+            elif tick in (3, 7, 11):
+                # cpu_throttled backpressure while shards run (finish < inf)
+                w2_run = make_running(sched, "w2", 3, ends_in_s=180.0, cores=1.0, now=now, prefix="w2bg")
+                w2_budget, w2_bp = 12.0, "cpu_throttled"
+            else:
+                w2_run = []
+                w2_budget, w2_bp = 12.0, None
+        ws = [
+            sched.WorkerView("w1", True, True, 16.0, sum(r.counted_cores for r in w1_run), 32.0, w1_run),
+            sched.WorkerView(
+                "w2", True, True, w2_budget, sum(r.counted_cores for r in w2_run), 32.0, w2_run, backpressure=w2_bp,
+            ),
+            sched.WorkerView("w3", True, True, 16.0, sum(r.counted_cores for r in w3_run), 32.0, w3_run),
+        ]
+        return ws, w1_run + w2_run + w3_run
+
+    return run_sim(
+        jobs,
+        workers_fn,
+        durations,
+        n_ticks=16,
+        sched=sched,
+        start_builds_after_ticks=1,
+    )
+
+
 def load_trace(path: Path = DEFAULT_TRACE_PATH) -> list[dict[str, dict[str, Any]]]:
     """Load a sanitized trace JSON (`{"ticks": [{"workers": {"w1": ..., "w2": ...}}, ...]}`)."""
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -891,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
         ("S3 : Throttled src blocks pack (10t)", scenario_s3()),
         ("S4b: Deep 8-build chain 1-tick flip (12t)", scenario_s4b()),
         ("S4b: Deep 8-build chain flip no-exec (12t)", scenario_s4b(start_builds_after_ticks=999)),
+        ("S5 : 3-host started-chain dips (16t)", scenario_s5()),
         (f"Trace ({len(trace)}t, no build exec)", scenario_trace(trace, execute_builds=False)),
         (f"Trace ({len(trace)}t, live build exec)", scenario_trace(trace, execute_builds=True)),
     ]

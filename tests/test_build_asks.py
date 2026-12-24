@@ -361,5 +361,288 @@ class TestFrontierBuildAsks(unittest.TestCase):
         self.assertEqual(res_keep.wanted, {("j", "B1", "mac2"), ("j", "B2", "mac2")})
 
 
+class TestStartedChainStickiness(unittest.TestCase):
+    """Cause 2 (#6105): keep started build chains on `built U started` hosts unless every started
+    host is lost, and prefer a host with a pending build on an exact `finish_s` tie."""
+
+    @staticmethod
+    def _chain_job(*, build_hosts: list[dict[str, Any]], shards_extra: list[dict[str, Any]] | None = None,
+                   tree_unusable: list[str] | None = None, task_mem_gib: float = 0.5) -> dict[str, Any]:
+        b1 = {**_spec("B1", kind="build", expected_s=20.0, writes=[f"{WS}/out1"]), "bound_outputs": True}
+        b2 = {**_spec("B2", kind="build", expected_s=20.0, writes=[f"{WS}/out2"], after=["B1"]), "bound_outputs": True}
+        t = _spec("T", expected_s=15.0, after=["B2"])
+        t["mem_gib"] = task_mem_gib
+        job = _job("j", [b1, b2, t], states={"B1": "done", "B2": "done"})
+        if shards_extra:
+            job["shards"].extend(shards_extra)
+        job["build_hosts"] = list(build_hosts)
+        if tree_unusable:
+            job["tree_unusable"] = list(tree_unusable)
+        return job
+
+    def test_running_chain_stays_on_started_host_under_budget_collapse_and_throttle(self) -> None:
+        b1_run = instance_id("B1", "h1")
+        for label, via, h1_view in (
+            (
+                "budget_collapse",
+                None,
+                _view("h1", 1.0, [
+                    RunningShardView(
+                        job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+                        writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+                        started_at=NOW - 5.0, expected_s=20.0, worker="h1",
+                    ),
+                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                ]),
+            ),
+            (
+                "cpu_throttled",
+                None,
+                _view("h1", 16.0, [
+                    RunningShardView(
+                        job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+                        writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+                        started_at=NOW - 50.0, expected_s=20.0, worker="h1",
+                    ),
+                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                ], backpressure="cpu_throttled"),
+            ),
+            (
+                "running_fetch_counts_as_started",
+                "fetch:h0",
+                _view("h1", 1.0, [
+                    RunningShardView(
+                        job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+                        writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+                        started_at=NOW - 5.0, expected_s=20.0, worker="h1",
+                    ),
+                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                ]),
+            ),
+        ):
+            with self.subTest(case=label):
+                job = self._chain_job(
+                    build_hosts=[{"build_id": "B1", "host": "h1", "state": "running", "run": b1_run, "via": via}],
+                    shards_extra=[{"shard_id": b1_run, "instance_of": "B1", "state": "running"}],
+                )
+                workers = [h1_view, _view("h2", 16.0), _view("h3", 16.0)]
+                res = TestFrontierBuildAsks._plan_raw([job], workers)
+                placed = res.placed[("j", "T")]
+                self.assertEqual(placed["host"], "h1")
+                # Observability: finish_s still records all eligible hosts.
+                self.assertEqual(set(placed["finish_s"]), {"h1", "h2", "h3"})
+                self.assertLess(placed["finish_s"]["h2"], placed["finish_s"]["h1"])
+                self.assertEqual(res.host_builds, [])
+                self.assertEqual(res.wanted, {("j", "B1", "h1"), ("j", "B2", "h1")})
+
+    def test_partially_done_chain_stays_on_started_host_across_dip(self) -> None:
+        # B1 is done on h1 (via=None), B2 still needed; h1 dips below idle unbuilt h2
+        # (both via services_busy budget collapse and via cpu_throttled backpressure).
+        for label, h1_view in (
+            ("budget_collapse", _view("h1", 1.0, _running("h1", 3, ends_in_s=180.0, cores=1.0))),
+            ("cpu_throttled", _view("h1", 16.0, _running("h1", 2, ends_in_s=180.0, cores=1.0), backpressure="cpu_throttled")),
+        ):
+            with self.subTest(case=label):
+                job = self._chain_job(
+                    build_hosts=[{"build_id": "B1", "host": "h1", "state": "done", "run": instance_id("B1", "h1"), "via": None}],
+                )
+                workers = [h1_view, _view("h2", 16.0)]
+                res = TestFrontierBuildAsks._plan_raw([job], workers)
+                self.assertEqual(res.placed[("j", "T")]["host"], "h1")
+                self.assertEqual(res.host_builds, [])  # cores_wait/floor > ready_s on h1, zero asks on h2
+                self.assertEqual(res.wanted, {("j", "B2", "h1")})
+
+    def test_overrunning_running_build_counts_as_started_not_built(self) -> None:
+        # Single build B1 -> T: B1@h1 is running with remaining_s == 0.0 (overrunning), so
+        # ready_s == 0.0 on h1, yet state is "running" (not "done"). h1 must count as started,
+        # not built, keeping T on h1 when h1 dips below idle unbuilt h2.
+        b1 = {**_spec("B1", kind="build", expected_s=10.0, writes=[f"{WS}/out1"]), "bound_outputs": True}
+        t = _spec("T", expected_s=15.0, after=["B1"])
+        b1_run = instance_id("B1", "h1")
+        job = _job("j", [b1, t], states={"B1": "done"})
+        job["shards"].append({"shard_id": b1_run, "instance_of": "B1", "state": "running"})
+        job["build_hosts"] = [{"build_id": "B1", "host": "h1", "state": "running", "run": b1_run, "via": None}]
+        overrunning = _ZeroRemainingRun(
+            job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+            writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+            started_at=NOW - 100.0, expected_s=10.0, worker="h1",
+        )
+        workers = [
+            _view("h1", 1.0, [overrunning, *_running("h1", 2, ends_in_s=180.0, cores=1.0)]),
+            _view("h2", 16.0),
+        ]
+        res = TestFrontierBuildAsks._plan_raw([job], workers)
+        self.assertEqual(res.placed[("j", "T")]["host"], "h1")
+        self.assertEqual(res.host_builds, [])
+        self.assertEqual(res.wanted, {("j", "B1", "h1")})
+
+    def test_shared_key_row_does_not_count_as_started(self) -> None:
+        # h2 only has B1 via "key" (shared from another job); h1 has B1 via "key" and B2 running
+        # (non-key). When h1 dips, T must stay on h1 and not flip to h2.
+        b2_run = instance_id("B2", "h1")
+        job = self._chain_job(
+            build_hosts=[
+                {"build_id": "B1", "host": "h1", "state": "done", "run": "B1", "via": "key"},
+                {"build_id": "B2", "host": "h1", "state": "running", "run": b2_run, "via": None},
+                {"build_id": "B1", "host": "h2", "state": "done", "run": "B1", "via": "key"},
+            ],
+            shards_extra=[{"shard_id": b2_run, "instance_of": "B2", "state": "running"}],
+        )
+        b2_rv = RunningShardView(
+            job_id="j", shard_id=b2_run, who="alice", team="default", prio="medium",
+            writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+            started_at=NOW - 5.0, expected_s=20.0, worker="h1",
+        )
+        workers = [
+            _view("h1", 1.0, [b2_rv, *_running("h1", 2, ends_in_s=180.0, cores=1.0)]),
+            _view("h2", 16.0),
+        ]
+        res = TestFrontierBuildAsks._plan_raw([job], workers)
+        self.assertEqual(res.placed[("j", "T")]["host"], "h1")
+        self.assertEqual(res.host_builds, [])
+        self.assertEqual(res.wanted, {("j", "B2", "h1")})
+
+        # Converse: when ONLY h2 has B1 via "key" (no host has started non-key), started is empty,
+        # so if h2 is saturated and unbuilt h1 finishes sooner, T may still choose h1.
+        job_key_only = self._chain_job(
+            build_hosts=[{"build_id": "B1", "host": "h2", "state": "done", "run": "B1", "via": "key"}],
+        )
+        workers_key_only = [
+            _view("h1", 16.0),
+            _view("h2", 4.0, _running("h2", 4, ends_in_s=180.0, cores=1.0)),
+        ]
+        res_key_only = TestFrontierBuildAsks._plan_raw([job_key_only], workers_key_only)
+        self.assertEqual(res_key_only.placed[("j", "T")]["host"], "h1")
+        self.assertEqual(res_key_only.host_builds, [("j", "B1", "h1")])
+
+    def test_built_host_remains_selectable_and_overflow_resumes_when_chain_finishes(self) -> None:
+        # h0 has all builds done (built); h1 has B1 running (started); h2 is unbuilt and idle.
+        b1_run = instance_id("B1", "h1")
+        b1_rv = RunningShardView(
+            job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+            writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+            started_at=NOW - 5.0, expected_s=20.0, worker="h1",
+        )
+        job = self._chain_job(
+            build_hosts=[
+                {"build_id": "B1", "host": "h0", "state": "done", "run": "B1", "via": None, "source": "tree1", "out_bytes": 1024},
+                {"build_id": "B2", "host": "h0", "state": "done", "run": "B2", "via": None, "source": "tree1", "out_bytes": 1024},
+                {"build_id": "B1", "host": "h1", "state": "running", "run": b1_run, "via": None},
+            ],
+            shards_extra=[{"shard_id": b1_run, "instance_of": "B1", "state": "running"}],
+        )
+        # Case A: h0 frees in 60 s, h1 dips to 180 s, unbuilt h2 would finish in 55 s.
+        # pick_from = [h0, h1] -> built h0 is selectable and beats h1, staying off unbuilt h2.
+        workers_a = [
+            _view("h0", 4.0, _running("h0", 4, ends_in_s=60.0)),
+            _view("h1", 1.0, [b1_rv, *_running("h1", 2, ends_in_s=180.0)]),
+            _view("h2", 16.0),
+        ]
+        res_a = TestFrontierBuildAsks._plan_raw([job], workers_a)
+        self.assertEqual(res_a.placed[("j", "T")]["host"], "h0")
+        self.assertEqual(res_a.host_builds, [])
+
+        # Case B: once h1 finishes both B1 and B2 (started empties), saturated h0 + h1 overflow
+        # normally to unbuilt h2 (including archive fetch when outputs travel).
+        b1 = _spec("B1", kind="build", expected_s=600.0, writes=[f"{WS}/out1"])
+        b2 = _spec("B2", kind="build", expected_s=600.0, writes=[f"{WS}/out2"], after=["B1"])
+        t = _spec("T", cores=2, expected_s=15.0, after=["B2"])
+        job_done = _job("j", [b1, b2, t], states={"B1": "done", "B2": "done"})
+        job_done["build_hosts"] = [
+            {"build_id": "B1", "host": "h0", "state": "done", "run": "B1", "via": None, "source": "tree1", "out_bytes": 1024},
+            {"build_id": "B2", "host": "h0", "state": "done", "run": "B2", "via": None, "source": "tree1", "out_bytes": 1024},
+            {"build_id": "B1", "host": "h1", "state": "done", "run": instance_id("B1", "h1"), "via": None, "source": "tree1", "out_bytes": 1024},
+            {"build_id": "B2", "host": "h1", "state": "done", "run": instance_id("B2", "h1"), "via": None, "source": "tree1", "out_bytes": 1024},
+        ]
+        workers_b = [
+            _view("h0", 4.0, _running("h0", 3, ends_in_s=1800.0)),
+            _view("h1", 4.0, _running("h1", 4, ends_in_s=1800.0)),
+            _view("h2", 16.0),
+        ]
+        res_b = TestFrontierBuildAsks._plan_raw(
+            [job_done],
+            workers_b,
+            fetch_from=lambda j, b, h: ("h0", None) if h != "h0" else None,
+            learned={"queue-archive:pack": 5.0, "queue-archive:fetch": 5.0},
+        )
+        self.assertEqual(res_b.placed[("j", "T")]["host"], "h2")
+        self.assertEqual(res_b.host_builds, [("j", "B1", "h2")])
+        self.assertEqual(res_b.fetch, {("j", "B1", "h2"): "h0"})
+
+    def test_host_lost_fallbacks_move_cleanly_to_unbuilt_host(self) -> None:
+        b1_done = {"build_id": "B1", "host": "h1", "state": "done", "run": instance_id("B1", "h1"), "via": None}
+        cases = [
+            (
+                "offline",
+                self._chain_job(build_hosts=[b1_done]),
+                [_view("h2", 16.0)],
+            ),
+            (
+                "tree_unusable",
+                self._chain_job(build_hosts=[b1_done], tree_unusable=["h1"]),
+                [_view("h1", 16.0), _view("h2", 16.0)],
+            ),
+            (
+                "failed_build_in_need",
+                self._chain_job(build_hosts=[
+                    b1_done,
+                    {"build_id": "B2", "host": "h1", "state": "failed", "run": instance_id("B2", "h1"), "via": None},
+                ]),
+                [_view("h1", 16.0), _view("h2", 16.0)],
+            ),
+            (
+                "not_admits_when_empty",
+                self._chain_job(build_hosts=[b1_done], task_mem_gib=0.8),
+                [_view("h1", 16.0, avail_room_gib=0.2), _view("h2", 16.0)],
+            ),
+            (
+                "outside_backpressure_with_nothing_running",
+                self._chain_job(build_hosts=[b1_done]),
+                [_view("h1", 16.0, backpressure="cpu_throttled"), _view("h2", 16.0)],
+            ),
+        ]
+        for label, job, workers in cases:
+            with self.subTest(case=label):
+                res = TestFrontierBuildAsks._plan_raw([job], workers)
+                self.assertEqual(res.placed[("j", "T")]["host"], "h2")
+                self.assertEqual(res.host_builds, [("j", "B1", "h2")])
+                self.assertEqual(res.wanted, {("j", "B1", "h2"), ("j", "B2", "h2")})
+
+    def test_pending_build_wins_exact_finish_tie_but_not_slower_host(self) -> None:
+        b1 = {**_spec("B1", kind="build", expected_s=20.0, writes=[f"{WS}/out1"]), "bound_outputs": True}
+        t = _spec("T", expected_s=15.0, after=["B1"])
+        b1_i = instance_id("B1", "h1")
+        job = _job("j", [b1, t], states={"B1": "done"})
+        job["shards"].append({"shard_id": b1_i, "instance_of": "B1", "state": "ready", "ready_at": 900.0})
+        job["build_hosts"] = [{"build_id": "B1", "host": "h1", "state": "pending", "run": b1_i, "via": None}]
+
+        # Exact finish_s tie (35.0 on both): h1 has 4 free cores + pending B1, h2 has 16 free cores.
+        # Pending build must win ahead of free-core tie-breaking.
+        workers_tie = [
+            _view("h1", 8.0, _running("h1", 4, ends_in_s=50.0)),
+            _view("h2", 16.0),
+        ]
+        res_tie = TestFrontierBuildAsks._plan_raw([job], workers_tie)
+        self.assertEqual(res_tie.placed[("j", "T")]["finish_s"], {"h1": 35.0, "h2": 35.0})
+        self.assertEqual(res_tie.placed[("j", "T")]["host"], "h1")
+        self.assertEqual(res_tie.host_builds, [])
+        self.assertEqual(res_tie.wanted, {("j", "B1", "h1")})
+
+        # When h1 is genuinely slower (full for 60 s -> finish_s 75.0 > 35.0), T moves to h2.
+        workers_slow = [
+            _view("h1", 8.0, _running("h1", 8, ends_in_s=60.0)),
+            _view("h2", 16.0),
+        ]
+        res_slow = TestFrontierBuildAsks._plan_raw([job], workers_slow)
+        self.assertEqual(res_slow.placed[("j", "T")]["host"], "h2")
+        self.assertEqual(res_slow.host_builds, [("j", "B1", "h2")])
+        self.assertEqual(res_slow.wanted, {("j", "B1", "h2")})
+
+        # When need is empty, free-core tie-breaking is unchanged (h2 with 16 free beats h1 with 4).
+        no_build_job = _job("j2", [_spec("T0", expected_s=15.0)])
+        res_plain = TestFrontierBuildAsks._plan_raw([no_build_job], workers_tie)
+        self.assertEqual(res_plain.placed[("j2", "T0")]["host"], "h2")
+
+
 if __name__ == "__main__":
     unittest.main()
