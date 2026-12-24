@@ -45,7 +45,10 @@ def _unpack(repo: Path) -> None:
         data = pack.read_bytes()
         for f in pack.parent.glob(f"{pack.stem}.*"):
             f.unlink()
-        subprocess.run(["git", "--git-dir", str(repo), "unpack-objects", "-q"], input=data, check=True)
+        subprocess.run(
+            ["git", "--git-dir", str(repo), "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+             "unpack-objects", "-q"],
+            input=data, check=True)
 
 
 def _metrics() -> HostMetrics:
@@ -462,6 +465,51 @@ class TestCheckoutPool(_Case):
             w._release_lock()
             store.close()
 
+    def test_worker_shutdown_waits_for_its_collection_thread(self) -> None:
+        # `QueueWorker._release_lock()` must wait for an in-flight checkout-mirror GC thread
+        # before releasing its lock/resources so no writer outlives shutdown (mirroring
+        # `Dispatcher._release_lock()`).
+        snap, _ = self.many_loose()
+        self.prepare("j1", snap)
+        self.pool.release(set(), time.time())
+        cfg = dataclasses.replace(load_config(home=self.tmp / "home"),
+                                  machine=MachineConfig(remote=str(self.git_root)))
+        store = LocalStore(cfg)
+        w = QueueWorker(store, cfg, name="m2", queue_name="default",
+                        qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                        containment=PosixPgidBackend(), work_home=self.tmp / "home2",
+                        checkouts_dir=self.trees)
+        started = threading.Event()
+        release = threading.Event()
+        real_gc_auto = checkouts.gc_auto
+
+        def slow_gc(git_dir: Path) -> str:
+            started.set()
+            release.wait(30.0)
+            return real_gc_auto(git_dir)
+
+        try:
+            with mock.patch.object(checkouts, "gc_auto", slow_gc), contextlib.redirect_stderr(io.StringIO()):
+                w._collect_host_volume(time.time())
+                self.assertTrue(started.wait(10.0))
+                gc_thread = w._gc_thread
+                assert gc_thread is not None
+                shutdown = threading.Thread(target=w._release_lock)
+                shutdown.start()
+                shutdown.join(0.2)
+                self.assertTrue(shutdown.is_alive(), "worker shutdown returned while mirror gc was still running")
+                release.set()
+                shutdown.join(30.0)
+                self.assertFalse(shutdown.is_alive())
+                self.assertFalse(gc_thread.is_alive())
+                self.assertIsNone(w._gc_thread)
+        finally:
+            release.set()
+            if w._gc_thread is not None:
+                w._gc_thread.join(30.0)
+            w._release_lock()
+            store.close()
+
     def test_the_run_is_mapped_into_the_checkout_and_paths_outside_the_repository_stay(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         outside = self.tmp / "aptos-core"
@@ -654,6 +702,21 @@ class TestGitServerGc(_CheckoutJobCase):
         source.ensure_bare(legacy)
         self.assertEqual(_git(legacy, "config", "--get", "receive.autogc").strip(), "false")
 
+    def test_fixture_commits_do_not_start_automatic_maintenance(self) -> None:
+        # Regression control (#6687): `setUp` commits 1200 files through `test_git_source._git`.
+        # Without `-c maintenance.auto=false -c gc.auto=0`, Git spawns detached
+        # `git maintenance run --auto` / `git gc --auto` writers into `big/.git`, racing with
+        # `tearDown`'s temp-dir cleanup (`Directory not empty`). Forcing synchronous auto-gc on
+        # `self.ws` makes that regression fail deterministically on every Git version.
+        _git(self.ws, "config", "gc.auto", "1")
+        _git(self.ws, "config", "gc.autoDetach", "false")
+        _git(self.ws, "config", "maintenance.autoDetach", "false")
+        _git(self.ws, "commit", "--quiet", "--allow-empty", "-m", "noop")
+        self.assertGreater(_loose(self.ws), 1200)
+        self.assertEqual(list((self.ws / ".git" / "objects" / "pack").glob("*.pack")), [])
+        self.assertEqual([n for n in ("gc.pid", "gc.log", "objects/maintenance.lock")
+                          if (self.ws / ".git" / n).exists()], [])
+
     def test_pushes_and_fetches_during_the_gc_succeed(self) -> None:
         first = self.snapshot("v0")
         source.promote(self.git_root, first, "j0")
@@ -678,8 +741,10 @@ class TestGitServerGc(_CheckoutJobCase):
                                             max_untracked_total_bytes=2**30)
                 mirror = self.tmp / f"fetch{i}.git"
                 _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
-                got = subprocess.run(["git", "--git-dir", str(mirror), "fetch", "--quiet", str(bare), base],
-                                     capture_output=True, check=False)
+                got = subprocess.run(
+                    ["git", "--git-dir", str(mirror), "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                     "fetch", "--quiet", str(bare), base],
+                    capture_output=True, check=False)
                 outcomes.append((during, f"{why} / {got.returncode} {got.stderr.decode().strip()}"
                                  if snap is None or got.returncode else "ok"))
                 (self.ws / "many" / "1").write_text(f"push {i}")

@@ -6,17 +6,24 @@
   </picture>
 </h1>
 
-**DasTeam** is a team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
+**DasTeam** is a web-based multi-agent development environment. It supports:
+
+- Coordinating multiple CLIs (currently supported: `claude`, `codex`, `agy`, `grok`) to work together on one project.
+- Running the CLIs in persistent `tmux` sessions which can spread across different machines and are hosted on a unified DasTeam web page.
+- Having a set of skills and hooks harnessing the CLIs for team work.
+- Let the CLIs communicate via message passing and a task board backed by a `sqlite` data base.
+- Let the CLIs submit jobs to a multi-machine managed job queue for heavy build and verification tests. 
+- Optionally, use virtual Linux docker machines (OrbStack recommended on Mac) for cgroup controlled build and YOLO CLI operation.
+- Control DasTeam operation across your devices (computers, tablets, phones) via tailscale.
+
+**DasTeam** was developed by @wrwg as a side project at Aptos Labs, simply because he could not found any other solution satisfying the requirement for a heavy agent based and compute development.
+
+DasTeam in action:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dasteam-web-dark.png">
   <img src="docs/dasteam-web.png" alt="DasTeam web dashboard" width="100%">
 </picture>
-
-- **Plain CLI sessions, not a framework.** Team members are the CLI sessions you start and prompt as usual, each with its own login, model and tools. DasTeam adds message passing, tasks and a queue, so you can mix CLIs and move a persona to another CLI or model at any time.
-- **No tokens while idle.** A waiting session costs nothing: its listener blocks outside the model and wakes it only for mail that needs it. Acknowledgements, status updates and FYIs wake nobody.
-- **Built for heavy compute.** Builds and test suites run through one queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and stops runaways before the host runs out of memory.
-- **Little infrastructure.** Python standard library and one SQLite file. A few local services (monitor, dispatcher, dashboard) run as plain processes; you watch everything on a live web page or with `dasteam top`.
 
 [DESIGN.md](DESIGN.md) explains the design; the pages under [docs/](#pages) cover each part in depth.
 
