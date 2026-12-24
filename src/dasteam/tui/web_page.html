@@ -4364,7 +4364,7 @@ function createFileCard(key, source, kind, opener = null) {
   const grip = el("div", { class: "hgrip", title: "drag to size the card" });
   const box = el("section", { class: "fcard", "data-file-card": key, "aria-label": kind === "dir" ? "files" : "file", tabindex: "-1" }, h2, els.body, grip);
   const fc = {
-    id: key, open: true, card: source, opener, seq: 0, kind, path: "", rawPath: "", text: "", res: null,
+    id: key, keys: new Set([key]), open: true, card: source, opener, seq: 0, kind, path: "", rawPath: "", text: "", res: null,
     etag: null, at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false,
     diskNotice: "", box, els,
   };
@@ -4392,8 +4392,24 @@ function fileCardClose(fc, opts = {}) {
   if (!opts.silent && !fileCanLeave(fc)) return false;
   filePollStop(fc);
   const id = fc.id;
+  const keys = fc.keys ? new Set(fc.keys) : new Set([id]);
+  keys.add(id);
+  if (fc.card && fc.card.machine) {
+    if (fc.rawPath) keys.add(fileCardKey(fc.card, fc.rawPath, "file"));
+    if (fc.path) keys.add(fileCardKey(fc.card, fc.path, "file"));
+  }
   Object.assign(fc, { open: false, edit: null, res: null, etag: null, diskNotice: "", seq: fc.seq + 1 });
   fileCards.delete(id);
+  if (!opts.keepHash && typeof location !== "undefined" && location.hash && typeof parseFileHash === "function") {
+    const parsed = parseFileHash(location.hash);
+    if (parsed && keys.has(fileCardKey({ machine: parsed.machine }, parsed.path, "file"))) {
+      fileState.lastHash = null;
+      fileState.pendingHash = null;
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        try { history.replaceState(null, "", (location.pathname || "/") + (location.search || "")); } catch (e) {}
+      }
+    }
+  }
   if (fileState.activeId === id) {
     const next = fileCards.size ? [...fileCards.values()].at(-1) : null;
     fileCardMarkActive(next);
@@ -4438,6 +4454,8 @@ function fileRekeyCard(fc, newKey) {
   fileCards.clear();
   for (const [k, v] of entries) fileCards.set(k === oldId ? newKey : k, v);
   fc.id = newKey;
+  if (fc.keys) { fc.keys.add(oldId); fc.keys.add(newKey); }
+  else fc.keys = new Set([oldId, newKey]);
   if (fc.box) {
     fc.box.setAttribute("data-file-card", newKey);
     fc.box._cardId = newKey;
@@ -4857,6 +4875,7 @@ function fileVisibilityChanged() {
 async function openFile(c, path, at = null, opts = {}) {
   const existing = fileFindOpen(c, path, "file");
   if (existing) {
+    if (existing.keys) existing.keys.add(fileCardKey(c, path, "file"));
     if (!existing.edit && (at != null || opts.anchor)) {
       fileApplyLine(existing, at, opts.anchor || null);
       filePersist();
@@ -4889,7 +4908,11 @@ async function openFile(c, path, at = null, opts = {}) {
     if (canonicalKey !== fc.id) {
       const dup = fileCards.get(canonicalKey);
       if (dup && dup !== fc) {
-        fileCardClose(fc, { silent: true });
+        if (fc.keys) {
+          if (!dup.keys) dup.keys = new Set([dup.id]);
+          for (const k of fc.keys) dup.keys.add(k);
+        }
+        fileCardClose(fc, { silent: true, keepHash: true });
         if (!dup.edit && (at != null || opts.anchor)) {
           fileApplyLine(dup, at, opts.anchor || null);
           filePersist();

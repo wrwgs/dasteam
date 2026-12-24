@@ -166,7 +166,25 @@ function makeEnv(initialStorage = {}) {
     createElement: tag => { const n = new Node(tag); n._doc = document; return n; },
     createTextNode: s => String(s),
   };
-  const location = { hash: "", origin: "http://localhost:8765" };
+  const location = { hash: "", pathname: "/", search: "", origin: "http://localhost:8765" };
+  const replaceStateCalls = [];
+  const pushStateCalls = [];
+  const history = {
+    replaceState(state, unused, url) {
+      replaceStateCalls.push({ state, unused, url });
+      const u = new URL(String(url), location.origin + location.pathname + location.search);
+      location.pathname = u.pathname;
+      location.search = u.search;
+      location.hash = u.hash;
+    },
+    pushState(state, unused, url) {
+      pushStateCalls.push({ state, unused, url });
+      const u = new URL(String(url), location.origin + location.pathname + location.search);
+      location.pathname = u.pathname;
+      location.search = u.search;
+      location.hash = u.hash;
+    },
+  };
   let confirmReply = true;
   let confirmCalls = 0;
   const window = {
@@ -331,7 +349,8 @@ function makeEnv(initialStorage = {}) {
   );
 
   return {
-    api, stored, localStorage, document, location, timers, fireTimer, remoteFiles, remoteDirs, fetchLog,
+    api, stored, localStorage, document, location, history, replaceStateCalls, pushStateCalls,
+    timers, fireTimer, remoteFiles, remoteDirs, fetchLog,
     layoutLeaves, layoutRenames, term,
     get detailClosed() { return detailClosed; },
     get popupClosed() { return popupClosed; },
@@ -656,6 +675,163 @@ class TestMultiFileCards(unittest.TestCase):
   assert.equal(r2.open, true, "offline restored card stays open with error so user sees why and can close it");
   assert.match(r2.els.body.children[0].textContent, /offline/i);
   assert.equal(r3.els.path.textContent, "box-c:/w/extra.txt");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_close_clears_matching_file_hash_and_stays_closed_on_reload(self) -> None:
+        self.run_js(r"""
+(async () => {
+  // 1. Open via openMachineFile (sets #file=...), close it, simulate reload -> stays closed.
+  const env1 = makeEnv();
+  env1.location.pathname = "/top";
+  env1.location.search = "?team=dasteam";
+  env1.api.setSnap({ token: "tok1" });
+  env1.remoteFiles.set("/file/box-a?/w/report.md", { text: "# Report\nline 2\n", etag: '"r1"' });
+
+  const fc = await env1.api.openMachineFile("box-a", "/w/report.md", 2);
+  assert.equal(env1.location.hash, "#file=box-a:/w/report.md#L2");
+  assert.equal(env1.replaceStateCalls.length, 0);
+
+  // Declining unsaved-edit confirm keeps card open AND preserves #file= hash.
+  env1.remoteFiles.set("/file/box-a?/w/report.md", { text: "# Report\nline 2\n", etag: '"r1"', version: "v1" });
+  fc.res.version = "v1";
+  env1.api.fileStartEdit(fc);
+  fc.edit.editor.value = "unsaved\n";
+  env1.setConfirmReply(false);
+  assert.equal(env1.api.fileCardClose(fc), false);
+  assert.equal(env1.location.hash, "#file=box-a:/w/report.md#L2", "cancelled close must preserve hash");
+  assert.equal(env1.replaceStateCalls.length, 0);
+
+  // Confirming close drops matching #file= hash via history.replaceState (no pushState), keeping pathname+search.
+  env1.setConfirmReply(true);
+  assert.equal(env1.api.fileCardClose(fc), true);
+  assert.equal(env1.api.fileCards.size, 0);
+  assert.equal(env1.location.hash, "", "closing card must clear matching #file= hash");
+  assert.equal(env1.location.pathname, "/top");
+  assert.equal(env1.location.search, "?team=dasteam");
+  assert.equal(env1.replaceStateCalls.length, 1);
+  assert.equal(env1.replaceStateCalls[0].url, "/top?team=dasteam");
+  assert.equal(env1.pushStateCalls.length, 0);
+
+  // Simulate page reload with same localStorage and post-close location.hash -> stays closed!
+  const reload1 = makeEnv({ "dasteam-file-cards": env1.stored["dasteam-file-cards"] });
+  reload1.location.pathname = env1.location.pathname;
+  reload1.location.search = env1.location.search;
+  reload1.location.hash = env1.location.hash;
+  reload1.remoteFiles.set("/file/box-a?/w/report.md", { text: "# Report\nline 2\n", etag: '"r1"' });
+  reload1.api.setSnap({ token: "tok2" });
+  await Promise.all(reload1.api.fileRestoreCards());
+  reload1.api.checkFileHash(false);
+  await flush();
+  assert.equal(reload1.api.fileCards.size, 0, "closed card must NOT reopen on page reload");
+
+  // Re-navigating back to the same #file= hash after closing still opens the card (lastHash cleared).
+  env1.location.hash = "#file=box-a:/w/report.md#L2";
+  env1.api.checkFileHash(true);
+  await flush();
+  assert.equal(env1.api.fileCards.size, 1, "re-opening the same hash after close must work");
+
+  // 2. Two open cards (A, B): close A while location.hash names B -> B's hash is preserved; reload restores B only.
+  const env2 = makeEnv();
+  env2.api.setSnap({ token: "tok1" });
+  env2.remoteFiles.set("/file/box-a?/w/a.md", { text: "# A\n", etag: '"a1"' });
+  env2.remoteFiles.set("/file/box-b?/w/b.md", { text: "# B\n", etag: '"b1"' });
+
+  const fcA = await env2.api.openMachineFile("box-a", "/w/a.md", null);
+  const fcB = await env2.api.openMachineFile("box-b", "/w/b.md", 1);
+  assert.equal(env2.location.hash, "#file=box-b:/w/b.md#L1");
+
+  fcA.els.close.click();
+  assert.equal(env2.location.hash, "#file=box-b:/w/b.md#L1", "closing A must NOT clear B's hash");
+  assert.equal(env2.replaceStateCalls.length, 0);
+
+  const reload2 = makeEnv({ "dasteam-file-cards": env2.stored["dasteam-file-cards"] });
+  reload2.location.hash = env2.location.hash;
+  reload2.remoteFiles.set("/file/box-a?/w/a.md", { text: "# A\n", etag: '"a1"' });
+  reload2.remoteFiles.set("/file/box-b?/w/b.md", { text: "# B\n", etag: '"b1"' });
+  reload2.api.setSnap({ token: "tok2" });
+  await Promise.all(reload2.api.fileRestoreCards());
+  reload2.api.checkFileHash(false);
+  await flush();
+  assert.equal(reload2.api.fileCards.size, 1, "open card B must restore while closed card A stays closed");
+  assert.equal(reload2.api.fileCards.has("file:host:box-b:/w/b.md"), true);
+  assert.equal(reload2.api.fileCards.has("file:host:box-a:/w/a.md"), false);
+
+  // 3. Non-#file= hash is untouched when closing a file card.
+  const env3 = makeEnv();
+  env3.api.setSnap({ token: "tok1" });
+  env3.remoteFiles.set("/file/box-a?/w/note.txt", { text: "hi\n", etag: '"n1"' });
+  const fcN = await env3.api.openMachineFile("box-a", "/w/note.txt", null);
+  env3.location.hash = "#section";
+  fcN.els.close.click();
+  assert.equal(env3.location.hash, "#section", "non-#file= hash must be preserved on close");
+  assert.equal(env3.replaceStateCalls.length, 0);
+
+  // 4. Canonical-path rekey: hash names symlink/non-canonical path, server resolves to canonical path -> close still clears hash.
+  const env4 = makeEnv();
+  env4.location.pathname = "/dash";
+  env4.location.hash = "#file=m:/link/doc.md#L4";
+  env4.remoteFiles.set("/file/m?/link/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  env4.remoteFiles.set("/file/m?/real/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  env4.api.setSnap({ token: "tok1" });
+  env4.api.checkFileHash(false);
+  await flush();
+
+  const fcRekeyed = env4.api.fileCards.get("file:host:m:/real/doc.md");
+  assert.ok(fcRekeyed, "card must be rekeyed to canonical path");
+  assert.equal(env4.location.hash, "#file=m:/link/doc.md#L4");
+  fcRekeyed.els.close.click();
+  assert.equal(env4.location.hash, "", "closing rekeyed card must clear original #file= hash");
+  assert.equal(env4.replaceStateCalls.length, 1);
+  assert.equal(env4.replaceStateCalls[0].url, "/dash");
+
+  const reload4 = makeEnv({ "dasteam-file-cards": env4.stored["dasteam-file-cards"] });
+  reload4.location.hash = env4.location.hash;
+  reload4.remoteFiles.set("/file/m?/link/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  reload4.remoteFiles.set("/file/m?/real/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  reload4.api.setSnap({ token: "tok2" });
+  await Promise.all(reload4.api.fileRestoreCards());
+  reload4.api.checkFileHash(false);
+  await flush();
+  assert.equal(reload4.api.fileCards.size, 0, "closed rekeyed card must stay closed on reload");
+
+  // 4b. Duplicate-after-fetch merge: /real/doc.md already open, then /link/doc.md opens & merges into it ->
+  // hash stays while card is open, then clears when the canonical card closes!
+  const env4b = makeEnv();
+  env4b.remoteFiles.set("/file/m?/real/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  env4b.remoteFiles.set("/file/m?/link/doc.md", { text: "# Real\n", resolvedPath: "/real/doc.md", etag: '"d1"' });
+  env4b.api.setSnap({ token: "tok1" });
+  const fcReal = await env4b.api.openMachineFile("m", "/real/doc.md", null);
+  const merged = await env4b.api.openMachineFile("m", "/link/doc.md", 2);
+  assert.equal(merged, fcReal);
+  assert.equal(env4b.location.hash, "#file=m:/link/doc.md#L2", "dedup merge must keep hash while card stays open");
+  assert.equal(env4b.replaceStateCalls.length, 0);
+  fcReal.els.close.click();
+  assert.equal(env4b.location.hash, "", "closing merged canonical card must clear alias #file= hash");
+  assert.equal(env4b.replaceStateCalls.length, 1);
+
+  // 5. Esc close (fileCloseFocused, wired to document keydown Escape) clears matching #file= hash & reload stays closed.
+  assert.match(page, /if\s*\(e\.key === "Escape"\)[\s\S]*?else if\s*\(fileCloseFocused\(\)\)/,
+               "Escape keydown handler must delegate to fileCloseFocused()");
+  const env5 = makeEnv();
+  env5.remoteFiles.set("/file/box-a?/w/esc.md", { text: "# Esc\n", etag: '"e1"' });
+  env5.api.setSnap({ token: "tok1" });
+  const fcEsc = await env5.api.openMachineFile("box-a", "/w/esc.md", null);
+  assert.equal(env5.location.hash, "#file=box-a:/w/esc.md");
+  fcEsc.box.focus();
+  assert.equal(env5.api.fileCloseFocused(), true);
+  assert.equal(env5.api.fileCards.size, 0);
+  assert.equal(env5.location.hash, "", "Esc close must clear matching #file= hash");
+  assert.equal(env5.replaceStateCalls.length, 1);
+
+  const reload5 = makeEnv({ "dasteam-file-cards": env5.stored["dasteam-file-cards"] });
+  reload5.location.hash = env5.location.hash;
+  reload5.remoteFiles.set("/file/box-a?/w/esc.md", { text: "# Esc\n", etag: '"e1"' });
+  reload5.api.setSnap({ token: "tok2" });
+  await Promise.all(reload5.api.fileRestoreCards());
+  reload5.api.checkFileHash(false);
+  await flush();
+  assert.equal(reload5.api.fileCards.size, 0, "Esc-closed card must stay closed on reload");
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
