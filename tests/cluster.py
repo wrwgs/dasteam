@@ -50,7 +50,10 @@ def git_workspace(ws: Path) -> Path:
     if not (ws / ".git").exists():
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV}
         for args in (("init", "--quiet", "-b", "main"), ("add", "-A"), ("commit", "--quiet", "--allow-empty", "-m", "c1")):
-            subprocess.run(["git", "-C", str(ws), *args], env=env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(ws), "-c", "commit.gpgsign=false",
+                 "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+                env=env, check=True, capture_output=True)
     return ws
 
 
@@ -202,6 +205,8 @@ class Cluster:
                 p.wait(timeout=30.0)
         finally:
             for w in self.workers.values():
+                if w._gc_thread is not None:
+                    w._gc_thread.join(60.0)
                 if w._trash_thread is not None:
                     w._trash_thread.join(30.0)
                 w._release_lock()  # its shutdown, lock held or not

@@ -286,9 +286,16 @@ class QueueWorker:
             self._bell = Bell(worker_bell(self.config.home, self.queue_name, self.name))
 
     def _release_lock(self) -> None:
+        """Release this worker's resources after its background checkout writers have stopped."""
         if self._bell is not None:
             self._bell.close()
             self._bell = None
+        if self._gc_thread is not None:
+            self._gc_thread.join()
+            self._gc_thread = None
+        if self._trash_thread is not None:
+            self._trash_thread.join()
+            self._trash_thread = None
         for p, exit_fd in self._runner_procs.items():
             if p.poll() is None:
                 try:

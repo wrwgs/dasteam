@@ -31,8 +31,10 @@ ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
 
 def _git(repo: Path, *args: str) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return subprocess.check_output(["git", "-C", str(repo), *args], env={**env, **ENV},
-                                   stderr=subprocess.STDOUT).decode()
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false",
+         "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        env={**env, **ENV}, stderr=subprocess.STDOUT).decode()
 
 
 def _repo(path: Path, files: dict[str, str]) -> Path:
@@ -601,9 +603,11 @@ class TestRefs(_Case):
         env["GIT_TRACE_PACKET"] = "1"
 
         def fetch_version_2(mirror: Path, commit: str) -> subprocess.CompletedProcess:
-            return subprocess.run(["git", "-C", str(mirror), "-c", "protocol.version=2",
-                                   "fetch", "--quiet", str(bare), commit],
-                                  env=env, capture_output=True, check=False)
+            return subprocess.run(
+                ["git", "-C", str(mirror), "-c", "protocol.version=2",
+                 "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                 "fetch", "--quiet", str(bare), commit],
+                env=env, capture_output=True, check=False)
 
         # Protocol v2 fetches held objects without unrestricted wants from older protocols.
         _git(bare, "config", "uploadpack.allowAnySHA1InWant", "false")
