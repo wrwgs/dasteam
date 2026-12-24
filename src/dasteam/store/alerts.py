@@ -201,6 +201,36 @@ class AlertRouter:
                 )
                 self._send_alert(team, [manager], label, detail, subject=subject)
 
+    def _notify_owner_and_managers(
+        self, label: str, detail: str, teams: list[str], *, subject: str | None = None
+    ) -> None:
+        """A store-server outage goes to the owner (`[web] as`, as `block`) and team managers."""
+        try:
+            owner = owner_name(self.config.web["as"]) if self.config.web.get("as") else None
+        except UsageError:
+            owner = None
+        sent = False
+        live = False
+        owner_topic = teams[0] if teams else self.topic
+        if owner and owner_topic:
+            sent |= self._send_alert(owner_topic, [owner], label, detail, mail_kind="block", subject=subject)
+        for team in teams:
+            route = self.store.route_recipients(topic=team, agents=[], managers=True)
+            if self._send_alert(team, route["to"], label, detail, subject=subject):
+                sent = True
+                live |= route["live"]
+        if not live and self.manager and self.topic:
+            route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
+            if self._send_alert(self.topic, route["to"], label, detail, subject=subject):
+                sent = True
+                live = route["live"]
+        if not (sent or live):
+            print(
+                f"dasteam monitor: alert {label} reached nobody who is there: {detail[:160]}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def _teams(self, kind: str, teams: list[str], agent: str | None) -> list[str]:
         teams = list(dict.fromkeys(team for team in teams if team))
         if kind not in MEMBER_TEAM_ALERTS or not agent:
@@ -242,6 +272,9 @@ class AlertRouter:
         manager = self._manager_name(agent) if kind == "listener_dead" and agent and teams else None
         if manager:
             self._notify_about_manager(label, detail, teams, manager, subject=subject)
+            return
+        if kind == "store_unreachable":
+            self._notify_owner_and_managers(label, detail, teams or self._active_teams(), subject=subject)
             return
         owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
         live = False
