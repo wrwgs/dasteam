@@ -9,7 +9,7 @@ import urllib.parse
 from typing import Any, Callable, Iterator
 
 from ..config import DasteamConfig
-from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError
+from ..util import Conflict, NotFound, StoreBusy, StoreUnavailable, UnknownMethod, UsageError
 from .db import LocalStore
 
 
@@ -52,26 +52,32 @@ class RemoteStore:
         return hdrs
 
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
-        """Probe `GET /health` on the store server; raises OSError/RuntimeError if unreachable."""
+        """Probe `GET /health` on the store server; raises StoreUnavailable/RuntimeError if unreachable."""
         conn, base = self._make_conn(timeout=timeout)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request("GET", f"{base}/health", headers=self._auth_headers())
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status in (502, 503, 504):
+                raise StoreUnavailable(f"store server returned HTTP {resp.status}")
             if resp.status != 200:
                 raise RuntimeError(f"store server returned HTTP {resp.status}")
             data = json.loads(raw) if raw else {}
             if not isinstance(data, dict) or not data.get("ok"):
                 raise RuntimeError("store server health check did not report ok")
             return data
-        except (http.client.HTTPException, json.JSONDecodeError) as e:
-            raise RuntimeError(f"store server transport error: {e}") from e
+        except (http.client.HTTPException, json.JSONDecodeError, OSError) as e:
+            raise StoreUnavailable(f"store server transport error: {e}") from e
         finally:
+            if resp is not None:
+                resp.close()
             conn.close()
 
     def _call(self, method: str, **params: Any) -> Any:
         conn, base = self._make_conn(timeout=30.0)
         payload = json.dumps({"method": method, "params": params}).encode("utf-8")
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(
                 "POST",
@@ -81,7 +87,20 @@ class RemoteStore:
             )
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw) if raw else {}
+            try:
+                data = json.loads(raw) if raw else {}
+            except json.JSONDecodeError as e:
+                if resp.status in (502, 503, 504):
+                    raise StoreUnavailable(f"daemon RPC unavailable (HTTP {resp.status})") from e
+                if resp.status >= 400:
+                    raise RuntimeError(f"daemon RPC error {resp.status}: {raw[:200]!r}") from e
+                raise StoreUnavailable(f"daemon RPC transport error: {e}") from e
+            if not isinstance(data, dict):
+                if resp.status in (502, 503, 504):
+                    raise StoreUnavailable(f"daemon RPC unavailable (HTTP {resp.status})")
+                if resp.status >= 400:
+                    raise RuntimeError(f"daemon RPC error {resp.status}")
+                raise StoreUnavailable(f"daemon RPC transport error: unexpected JSON {type(data).__name__}")
             # Daemons answer an unknown method with 400 "method not allowed: <method>" (since
             # 2026-12-14 also with error_type "usage"; before, without, which read as a RuntimeError).
             if resp.status == 400 and str(data.get("error", "")).startswith("method not allowed:"):
@@ -94,26 +113,33 @@ class RemoteStore:
                 raise Conflict(data.get("error", "conflict"))
             if resp.status == 503 and data.get("error_type") == "busy":
                 raise StoreBusy(data.get("error", "store busy"))
+            if resp.status in (502, 503, 504):
+                raise StoreUnavailable(data.get("error", f"daemon RPC unavailable (HTTP {resp.status})"))
             if resp.status >= 400:
                 raise RuntimeError(data.get("error", f"daemon RPC error {resp.status}"))
             return data.get("result")
-        except (http.client.HTTPException, json.JSONDecodeError) as e:
-            raise RuntimeError(f"daemon RPC transport error: {e}") from e
+        except (http.client.HTTPException, OSError) as e:
+            raise StoreUnavailable(f"daemon RPC transport error: {e}") from e
         finally:
+            if resp is not None:
+                resp.close()
             conn.close()
 
     def _blob(self, method: str, query: dict[str, Any], body: bytes | None = None,
               headers: dict[str, str] | None = None) -> tuple[int, bytes, Any]:
         """One `/blob` request (the daemon's attempt files): status, body and response headers."""
         conn, base = self._make_conn(timeout=120.0)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(method, f"{base}/blob?{urllib.parse.urlencode(query)}", body=body,
                          headers=self._auth_headers(headers))
             resp = conn.getresponse()
             return resp.status, resp.read(), resp.headers
         except (http.client.HTTPException, OSError) as e:
-            raise RuntimeError(f"daemon blob transport error: {e}") from e
+            raise StoreUnavailable(f"daemon blob transport error: {e}") from e
         finally:
+            if resp is not None:
+                resp.close()
             conn.close()
 
     def put_attempt_file(self, job_id: str, shard_id: str, attempt: int, name: str, data: bytes, *,
@@ -150,6 +176,7 @@ class RemoteStore:
                       on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
         """Yield SSE event dicts until timeout or disconnect; `on_connect` fires once subscribed."""
         conn, base = self._make_conn(timeout=timeout)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request("GET", f"{base}/events", headers=self._auth_headers({"Accept": "text/event-stream"}))
             resp = conn.getresponse()
@@ -167,9 +194,11 @@ class RemoteStore:
                         yield json.loads(text[5:].strip())
                     except json.JSONDecodeError:
                         continue
-        except (TimeoutError, socket.timeout, OSError):
+        except (TimeoutError, socket.timeout, OSError, http.client.HTTPException):
             return
         finally:
+            if resp is not None:
+                resp.close()
             conn.close()
 
     def __getattr__(self, name: str) -> Any:
