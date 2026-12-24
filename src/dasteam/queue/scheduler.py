@@ -1812,9 +1812,8 @@ def _history_memory(history: History, spec: dict[str, Any], src: str) -> dict[st
 @dataclass(frozen=True)
 class HistoryPart:
     """What a model estimate of a shard takes from the history whatever the model rolls
-    (`model_plan_estimate`), so the same on every machine: read once per shard and version of the
-    history, not once per machine too. `memory`: the memory fields when the history alone decides
-    memory (`memory_predictor = "history"`), None when they depend on the roll."""
+    (`model_plan_estimate`), so the same on every machine. `memory`: the memory fields when the
+    history alone decides memory (`memory_predictor = "history"`), None when they depend on the roll."""
 
     measured_cores: float
     memory: Mapping[str, Any] | None
@@ -2606,9 +2605,13 @@ class _MemWalk:
                 chunk.left[j].plus(self.after[i]))
 
 
-def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk, cfg: QueueConfig) -> float:
+def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk, cfg: QueueConfig,
+              others_s: float = -math.inf) -> float:
     """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
     now. Core drain supplies the CPU term separately; the memory check is admission's own.
+    `others_s`: when `c` could start there but for memory. An accepting end at or before it ends
+    the search: what is left of it could only find an earlier one, and `c` starts at `others_s`
+    either way. For most of a backlog that is the first end looked at.
 
     Ended work frees room and commits nothing, so the search takes admission as monotone over the
     steps. (Not strictly: a checkout's resident size, which lowers the charge of the others mapping
@@ -2636,6 +2639,8 @@ def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk
         )
         if why is None:
             first, high = at_s, mid - 1
+            if at_s <= others_s:
+                break
         else:
             low = mid + 1
     return first
@@ -3336,8 +3341,10 @@ class _Placement:
                 self.plan.cfg.mem_pending_factor)
         return got
 
-    def _memory_wait(self, w: _WorkerState, c: CandidateShard) -> float:
-        return _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg)
+    def _start_s(self, w: _WorkerState, c: CandidateShard, ready_s: float) -> float:
+        """When `c`, whose builds are on `w` in `ready_s`, would start there (above)."""
+        others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
+        return max(others_s, _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg, others_s=others_s))
 
     def _core_ends(self, w: _WorkerState) -> list[tuple[float, float]]:
         """Sorted `(end_s, cores)` of shards running on `w` and those placed ahead of the current
@@ -3503,8 +3510,7 @@ class _Placement:
             return pack_s
         if src_w.ineligible_reason(pcand, src) is not None or not src_w.admits_when_empty(pcand, self.plan.cfg):
             return math.inf
-        src_wait = max(self._cores_wait_s(src_w, pcand), self._floor_s(src_w, pcand), self._memory_wait(src_w, pcand))
-        return src_wait + pack_s
+        return self._start_s(src_w, pcand, 0.0) + pack_s
 
     def _fetch_s(self, job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
         """The host build `b`'s outputs may be fetched from to `host`, when their archive is
@@ -3581,10 +3587,7 @@ class _Placement:
                         self.plan.res.blocked_reasons[key] = "host-build-failed"
                         unplaceable.add(key)
                     else:
-                        start_s = max(
-                            self._cores_wait_s(bound, c), ready_s, self._floor_s(bound, c),
-                            self._memory_wait(bound, c),
-                        )
+                        start_s = self._start_s(bound, c, ready_s)
                         run_s = c.est_on(bound.name).expected_s if bound.admits_when_empty(c, self.plan.cfg) else math.inf
                         if PACK_MARK in c.shard_id and c.spec.get("instance_of"):
                             self.packs_in_flight.setdefault(
@@ -3606,10 +3609,7 @@ class _Placement:
             for w in hosts:
                 run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, self.plan.cfg) else math.inf
                 ready_s, missing = self._ready_s(c, w)
-                options[w.host] = (
-                    max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c), self._memory_wait(w, c)),
-                    run_s, ready_s, missing,
-                )
+                options[w.host] = (self._start_s(w, c, ready_s), run_s, ready_s, missing)
             if all(math.isinf(v[2]) for v in options.values()):
                 self.plan.res.build_failed.append(key)
                 self.plan.res.blocked_reasons[key] = "host-build-failed"
