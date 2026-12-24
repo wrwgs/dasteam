@@ -25,7 +25,8 @@ from ..config import QueueConfig
 from .calibration import Calibrator, calibrated
 from .model_weights import ModelWeights, WeightsInvalid, input_size
 from .workload_model import model_profile
-from .scheduler import History, PlanEstimate, default_plan_estimate, expected_remaining_s, model_plan_estimate
+from .scheduler import (History, HistoryPart, PlanEstimate, default_plan_estimate, expected_remaining_s,
+                        model_plan_estimate)
 
 
 @dataclass(frozen=True)
@@ -164,10 +165,10 @@ class ModelPredictor:
                                  default_estimate(self.history, spec) if default is None else default,
                                  input_size(spec.get("inputs_size")))
 
-    def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any]) -> PlanEstimate:
+    def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any], part: HistoryPart | None = None) -> PlanEstimate:
         """The plan estimate from a raw roll: calibrated by the margins at `now`, the reservation
-        from the command's spread in the history (`model_plan_estimate`)."""
-        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec), self.history)
+        from the command's spread in the history (`model_plan_estimate`, which takes `part`)."""
+        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec), self.history, part)
 
     def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
                       neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:

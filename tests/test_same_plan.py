@@ -1,0 +1,481 @@
+"""The planner decides what its plain form decides (#6742).
+
+Placing a backlog was made cheaper three times without a change of any decision: what an estimate
+takes from the history is read once per shard and not once per machine; the wait for cores bisects
+running sums; the search for memory stops where the other waits decide. The plain forms are kept
+here as they were (`PlainPlacement`, `PlainEstimates`), and every result of a plan (starts,
+placements, wait reasons, build requests, all fields) must be theirs: over seeded plans that hold
+each kind of shard and host, and over the ticks of a dispatcher with the learned model.
+
+To change a decision on purpose, change its plain form here too, and say so in the PR."""
+
+from __future__ import annotations
+
+import collections
+import copy
+import dataclasses
+import heapq
+import math
+import random
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from cluster import Cluster
+from dasteam.config import QueueConfig, load_config
+from dasteam.queue import dispatcher, estimator, scheduler
+from dasteam.queue.calibration import calibrated
+from dasteam.queue.estimator import Estimator, _Kept, model_tokens
+from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.model_weights import Dims, write_weights
+from dasteam.queue.predictor import default_estimate, weights_path
+from dasteam.queue.scheduler import (Accounts, History, PlanEstimate, PlanResult, RunningShardView, WorkerView,
+                                     instance_id, plan)
+from dasteam.queue.worker import worker_cmd_key, worker_state_key
+from dasteam.store.db import LocalStore
+from test_job_placement import with_commit
+from test_shard_placement import NOW, WS, _job, _spec
+
+# How often the plain placement met what the cheaper one could get wrong (`PlainPlacement`).
+MET: collections.Counter[str] = collections.Counter()
+
+
+class PlainPlacement(scheduler._Placement):
+    """The placement pass with each wait computed by itself, in a plain walk."""
+
+    def _cores_wait_s(self, w: Any, c: Any) -> float:
+        placed = self.placed_cores.get(w.host, 0.0)
+        if (w.running_count > 0 or placed > 0.0) and (c.spec.get("pools") or {}).get("exclusive", 0) > 0:
+            events = self._core_ends(w)
+            return max(0.0, events[-1][0]) if events else self._drain_s(w)
+        need = c.est_on(w.name).cores
+        if need <= w.cpu_avail - placed:
+            return 0.0
+        events = self._core_ends(w)
+        if not events:
+            return self._drain_s(w)
+        free = w.cpu_avail_raw - placed
+        i, n = 0, len(events)
+        while i < n:
+            t = events[i][0]
+            while i < n and events[i][0] == t:
+                free += events[i][1]
+                i += 1
+            if need != free and abs(need - free) < 1e-9:
+                MET["cores fit but for rounding"] += 1
+            if need <= free:
+                return max(0.0, t)
+        return max(events[-1][0], self._drain_s(w))
+
+    def _memory_wait(self, w: Any, c: Any) -> tuple[float, dict[int, bool]]:
+        """The first end at which admission takes `c` for memory, and what it said at each asked."""
+        walk = self._memory_walk(w)
+        said: dict[int, bool] = {}
+        low, high, first = 0, len(walk) - 1, math.inf
+        while low <= high:
+            mid = (low + high) // 2
+            at_s, ok = self._admits(w, c, mid)
+            said[mid] = ok
+            if ok:
+                first, high = at_s, mid - 1
+            else:
+                low = mid + 1
+        return first, said
+
+    def _admits(self, w: Any, c: Any, step: int) -> tuple[float, bool]:
+        at_s, room, left, load = self._memory_walk(w).step(step)
+        return at_s, scheduler._check_admission(
+            c, cpu_avail=math.inf, avail_room_gib=room, load=load, active_writes=[], cand_write_scope=c.write_scope(w.name),
+            running_pools={}, total_running_count=left, worker_running_count=left, cfg=self.plan.cfg, worker=w.name) is None
+
+    def _start_s(self, w: Any, c: Any, ready_s: float) -> float:
+        others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
+        memory_s, _ = self._memory_wait(w, c)
+        if others_s < memory_s < math.inf:
+            MET["memory decides"] += 1
+            # Taken at the others' start and refused later: the ends are not monotone here, and
+            # checking that start first would give another answer than the search.
+            step = max(i for i in range(len(self._memory_walk(w))) if self._memory_walk(w).step(i)[0] <= max(0.0, others_s))
+            MET["admission not monotone"] += self._admits(w, c, step)[1]
+        return max(others_s, memory_s)
+
+    def _pack_s(self, job_id: str, b: str, src: str) -> float | None:
+        pcand = self._archive_cand(job_id, b, src, src)
+        if pcand is None:
+            return None
+        pack_s = pcand.est_on(src).expected_s
+        src_w = self.workers_by_host.get(src)
+        if src_w is None:
+            return pack_s
+        if src_w.ineligible_reason(pcand, src) is not None or not src_w.admits_when_empty(pcand, self.plan.cfg):
+            return math.inf
+        others_s = max(self._cores_wait_s(src_w, pcand), self._floor_s(src_w, pcand))
+        memory_s, _ = self._memory_wait(src_w, pcand)
+        MET["memory decides a pack"] += others_s < memory_s < math.inf
+        return max(others_s, memory_s) + pack_s
+
+
+def decided(res: PlanResult) -> dict[str, Any]:
+    """All a plan decided and reports."""
+    out = {f.name: getattr(res, f.name) for f in dataclasses.fields(res)}
+    out["starts"] = [(c.job_id, c.shard_id, c.worker, c.est, c.placed) for c in res.starts]
+    return out
+
+
+def plain_plan(**kw: Any) -> PlanResult:
+    with mock.patch.object(scheduler, "_Placement", PlainPlacement):
+        return plan(**kw)
+
+
+# ------------------------------------------------------------------
+# Seeded plans
+# ------------------------------------------------------------------
+
+HOSTS = ("m0", "m1", "m2", "m3")
+CHECKOUTS = (None, "/c/a", "/c/b")
+
+
+def memory(rng: random.Random) -> dict[str, Any]:
+    """The memory of an estimate: alone, or a private reservation with its checkout's mapped files."""
+    typical = rng.choice([0.5, 1.0, 2.0, round(rng.uniform(0.3, 6.0), 3)])
+    bound = typical * rng.choice([1.0, 1.5, 2.5])
+    out: dict[str, Any] = {"typical_gib": typical, "bound_gib": bound, "mean_gib": rng.choice([None, typical * 0.6])}
+    checkout = rng.choice(CHECKOUTS)
+    if checkout is not None:
+        mapped = rng.choice([0.5, 2.0, 5.0])
+        out.update(checkout=checkout, mapped_gib=mapped, combined_typical_gib=typical + mapped,
+                   combined_bound_gib=bound + mapped, combined_mean_gib=out["mean_gib"])
+    return out
+
+
+def cores(rng: random.Random, whole: bool) -> float:
+    return float(rng.choice([1, 1, 2, 4])) if whole else rng.choice([0.7, 1.1, 1.3, round(rng.uniform(0.25, 5.0), 3)])
+
+
+def case(seed: int) -> dict[str, Any]:
+    """The arguments of one plan. Made anew for each plan, so that no two share an object."""
+    rng = random.Random(seed)
+    whole = seed % 3 == 0  # whole cores wait for the ends of runs that count fractions: exact fits
+    hosts = HOSTS[:rng.randint(1, 4)]
+    workers, running = [], []
+    for h in hosts:
+        budget = float(rng.choice([4, 8, 16]))
+        runs = [RunningShardView(
+            job_id=f"busy{i % 2}", shard_id=f"{h}-{i}", who="bob", team=rng.choice(["default", "other"]), prio="medium",
+            writes=[], pools={"exclusive": 1} if i == 0 and rng.random() < 0.05 else {},
+            mem_gib=(mem := round(rng.uniform(0.2, 4.0), 3)), counted_cores=round(rng.uniform(0.05, 3.0), 4),
+            started_at=NOW - rng.choice([10.0, 50.0]), expected_s=float(rng.choice([20, 60, 60, 120, 300])), worker=h,
+            mapped_resident_gib=rng.choice([0.0, mem / 2, 4.0]), **memory(rng)) for i in range(rng.randint(0, 9))]
+        if len(runs) > 2 and rng.random() < 0.3:
+            # The run that holds the checkout's mapped files ends first and frees little: the others
+            # are then charged for them, and what was admitted before that end is not after it.
+            shared = {"checkout": "/c/a", "mapped_gib": 6.0, "typical_gib": 0.5, "bound_gib": 0.5, "mean_gib": None,
+                      "combined_typical_gib": 6.5, "combined_bound_gib": 6.5, "combined_mean_gib": None}
+            runs = [dataclasses.replace(r, **shared, mapped_resident_gib=0.0 if i else 6.0, mem_gib=0.2,
+                                        started_at=NOW - 10.0, expected_s=11.0 + 20.0 * i) for i, r in enumerate(runs)]
+        running += runs
+        workers.append(WorkerView(
+            name=h, allow_exclusive=rng.random() < 0.7, checkouts=rng.random() < 0.97, cpu_budget=budget,
+            cpu_used=sum(r.counted_cores for r in runs), avail_room_gib=rng.choice([2.0, 8.0, 20.0, 60.0]), running=runs,
+            backpressure="cpu" if rng.random() < 0.1 else None, max_starts=rng.choice([None, 0, 2]),
+            capabilities=frozenset({"node"} if rng.random() < 0.6 else ()),
+            only=frozenset({"node"} if rng.random() < 0.1 else ())))
+    jobs = []
+    for j in range(rng.randint(2, 7)):
+        kind = rng.choice(["plain"] * 4 + ["build"] * 5 + ["pinned", "pinned", "writes", "writes", "needs", "exclusive"])
+        shards = [_spec(f"T{i}", expected_s=30.0, after=["B"] if kind == "build" else None,
+                        writes=[f"{WS}/out{i % 3}"] if kind == "writes" else None) for i in range(rng.randint(1, 24))]
+        if kind == "exclusive":
+            shards = [{**shards[0], "pools": {"exclusive": 1}}]
+        if kind == "needs":
+            shards = [{**s, "requires": ["node"]} for s in shards]
+        if kind == "build":
+            shards.insert(0, _spec("B", kind="build", writes=[f"{WS}/out"]))
+        job = _job(f"j{j}", shards, states={"B": "done"})
+        job.update(prio=rng.choice(["high", "medium", "medium", "low"]), who=rng.choice(["alice", "bob"]),
+                   created_at=NOW - rng.randint(1, 500))
+        if kind == "pinned":
+            job["manifest"]["pin"] = {"host": rng.choice([*hosts, "away"]), "reason": "test"}
+        if kind == "build":
+            job["build_hosts"] = []
+            for h in hosts:
+                state = rng.choice(["done", "done", "running", "pending", "failed", None, None, None, None])
+                if state is None:
+                    continue
+                iid = instance_id("B", h)
+                job["build_hosts"].append({"build_id": "B", "host": h, "run": iid, "state": state,
+                                           **({"source": "tree1", "out_bytes": 10**6} if state == "done" else {})})
+                if state == "pending":  # asked for there: its row waits, bound to the host
+                    job["shards"].append({"shard_id": iid, "instance_of": "B", "state": "ready", "ready_at": NOW - 5.0})
+                if state == "running":
+                    r = RunningShardView(job_id=job["id"], shard_id=iid, who=job["who"], team="default", prio=job["prio"],
+                                         writes=[], pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0,
+                                         started_at=NOW - 5.0, expected_s=float(rng.choice([30, 200])), worker=h)
+                    running.append(r)
+                    next(w for w in workers if w.name == h).running.append(r)
+        jobs.append(job)
+    # Where a host may fetch a build's outputs from: one that has them, packed now, in 15 s, or not asked.
+    done = {j["id"]: [r["host"] for r in j.get("build_hosts") or [] if r["state"] == "done"] for j in jobs}
+    sources = {j["id"]: (rng.choice(done[j["id"]]), rng.choice([None, None, 0.0, 15.0])) for j in jobs if done[j["id"]]}
+
+    def estimate(c: Any, worker: str | None) -> PlanEstimate:
+        r = random.Random(f"{seed}/{c.job_id}/{c.shard_id}/{worker}")
+        # A build takes long and its archive's rows do not, so a host may rather fetch what it lacks.
+        expected_s = 400.0 if c.shard_id == "B" else 5.0 if "@" in c.shard_id else float(r.choice([5, 30, 30, 60, 300]))
+        return PlanEstimate(cores=cores(r, whole), expected_s=expected_s, **memory(r))
+
+    def fetch_from(job_id: str, _build: str, host: str) -> tuple[str, float | None] | None:
+        src = sources.get(job_id)
+        return None if src is None or src[0] == host else src
+
+    return {"jobs": jobs, "running": running, "accounts": Accounts(aged_dispatches=1), "history": History(), "now": NOW, "workers": workers,
+            "cfg": QueueConfig(max_starts_per_tick=0, job_cap=rng.choice([None, None, 3]), aging_s=rng.choice([180.0, 40.0])),
+            "estimate": estimate,
+            "fetch_from": fetch_from if seed % 2 else None}
+
+
+class TestSeededPlans(unittest.TestCase):
+    def test_every_plan_is_the_plain_one(self) -> None:
+        seen: collections.Counter[str] = collections.Counter()
+        MET.clear()
+        for seed in range(400):
+            got, want = decided(plan(**case(seed))), decided(plain_plan(**case(seed)))
+            for what, value in want.items():
+                self.assertEqual(got[what], value, f"seed {seed}: {what}")
+            seen.update({k: len(want[k]) for k in ("starts", "placed", "host_builds", "fetch", "packs", "wanted", "build_failed",
+                                                   "draining")})
+            seen.update(why.split(":")[0] for why in want["blocked_reasons"].values())
+            seen["aged"] += want["aged_hold_for"] is not None
+        # The plans held what they are to compare: each result, each kind of wait, and the fits and
+        # memories on which a cheaper form could differ.
+        seen.update(MET)
+        few = {what: (seen[what], least) for what, least in {
+            "starts": 500, "placed": 5000, "host_builds": 80, "fetch": 20, "packs": 10, "wanted": 100, "draining": 50, "aged": 10,
+            "cpu": 100, "mem": 100, "host-build": 100, "pinned": 100, "writes": 50, "drain-for-exclusive": 100,
+            "cores fit but for rounding": 20, "memory decides": 100, "memory decides a pack": 10,
+            "admission not monotone": 1}.items() if seen[what] < least}
+        self.assertEqual(few, {}, dict(seen))
+
+
+# ------------------------------------------------------------------
+# The ticks of a dispatcher with the learned model
+# ------------------------------------------------------------------
+
+QUEUE = "default"
+TINY = Dims(buckets=16, embed=3, profiles=4, machines=4, machine_dim=2, hidden=5)
+FAMILIES = ("lean", "suite", "bench")
+
+
+def plain_model_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
+    """The plan estimate of a calibrated roll, everything read from the history for it alone."""
+    if history.cfg.memory_predictor == "history":
+        typical, bound, _ = history.shard_mem_profile_gib(spec)
+        mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+        src = "model (history memory)"
+    else:
+        typical = max(0.25, float(pred[6]))
+        reserved = history.shard_reservation_gib(spec, typical)
+        bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
+        typical, bound, _ = scheduler.declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
+        bound = max(bound, history.censored_floor_gib(spec))
+        mean = float(pred[0])
+        src = "model"
+    combined = typical, bound, mean
+    typical, bound, mean, src, mapped, charge = scheduler._apply_private_plan(history, spec, typical, bound, mean, src)
+    kept = combined if src == "private" else (None, None, None)
+    measured = history.measured_cores(spec["key_exact"], spec["key_family"], spec["cores"]) or 0.0
+    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=max(float(pred[2]), measured),
+                        expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw), mapped_gib=mapped,
+                        checkout=charge, combined_typical_gib=kept[0], combined_bound_gib=kept[1], combined_mean_gib=kept[2])
+
+
+class PlainEstimates:
+    """The estimates of the waiting shards by the learned model, each made for its machine alone. It
+    keeps its own rolls from tick to tick, beside those of `est`, whose weights, margins and
+    neighbours it reads."""
+
+    def __init__(self, est: Estimator) -> None:
+        self.est = est
+        self.memo: dict[tuple[Any, ...], _Kept] = {}
+        self.rolled = 0
+
+    def tick(self, pred: Any, history: History, attempts: dict[tuple[str, str], int]) -> Any:
+        neighbours: dict[str, Any] = {}
+        stamp = self.est.switch.weights_stamp
+        memo = self.memo = {k: v for k, v in self.memo.items() if attempts.get((k[0], k[1])) == k[2]}
+        old = [(v.made, k) for k, v in memo.items() if v.stale or v.stamp != stamp]
+        refresh = {k for _, k in heapq.nsmallest(estimator.REFRESH_ROLLS, old, key=lambda x: x[0])}
+        margins = pred.calibrator.margins(pred.now)
+
+        def read(raw: Any, spec: dict[str, Any]) -> PlanEstimate:
+            return plain_model_estimate(calibrated(raw, margins), raw, dict(spec), history)
+
+        def estimate(cand: Any, worker: str | None) -> PlanEstimate:
+            machine, spec = str(worker), cand.spec
+            key = (cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine)
+            version = history.shard_inputs_version(spec)
+            got = memo.get(key)
+            again = got is None or key in refresh
+            if got is not None and not again and got.version == version and got.margins == margins:
+                return got.est
+            if got is not None and got.version == version and not got.stale:
+                d = got.default
+            else:
+                d = default_estimate(history, spec)
+            if got is not None and not again:
+                memo[key] = got = got._replace(version=version, margins=margins, est=read(got.raw, spec), stale=got.default != d)
+                return got.est
+            if machine not in neighbours:
+                neighbours[machine] = self.est.neighbours.running(machine, ("", ""))
+            raw = pred.roll(spec, model_tokens(spec), machine, neighbours[machine], d)
+            refresh.discard(key)
+            self.rolled += 1
+            memo[key] = _Kept(stamp, d, self.rolled, raw, version, margins, read(raw, spec), False)
+            return memo[key].est
+
+        return estimate
+
+
+class Server:
+    """A build server that runs what it is told; its longest run ends when `tick` says so."""
+
+    def __init__(self, store: LocalStore, name: str, budget: float, room_gib: float, rng: random.Random) -> None:
+        self.store, self.name, self.budget, self.room_gib, self.rng = store, name, budget, room_gib, rng
+        self.runs: dict[str, dict[str, Any]] = {}
+        self.receipts: dict[str, dict[str, Any]] = {}
+
+    def tick(self, *, end: bool = False) -> None:
+        cmd = self.store.get_queue_meta(QUEUE, worker_cmd_key(self.name)) or {}
+        for tok in cmd.get("ack_receipts") or []:
+            self.receipts.pop(tok, None)
+        for tok, run in (cmd.get("run") or {}).items():
+            if tok not in self.receipts:
+                self.runs.setdefault(tok, run)
+        self.runs = {t: r for t, r in self.runs.items() if t in (cmd.get("run") or {})}
+        if end and self.runs:
+            tok = next(iter(self.runs))
+            del self.runs[tok]
+            self.receipts[tok] = {"exit_code": 0, "wall_s": self.rng.uniform(5, 200), "cpu_s": self.rng.uniform(5, 300),
+                                  "peak_gib": self.rng.uniform(0.5, 4), "mean_gib": self.rng.uniform(0.3, 2)}
+        self.store.set_queue_meta(QUEUE, worker_state_key(self.name), {
+            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0), "containment": "fake",
+            "cpu_budget": self.budget, "mem_avail_gib": self.room_gib, "avail_room_gib": self.room_gib, "backpressure": None,
+            "max_starts_per_tick": 0, "exclusive": self.name == "m0", "receipts": self.receipts,
+            "checkouts": {"url": "ssh://coordinator/git"}, "trees": {},
+            "units": {t: {"alive": True, "mem_gib": 0.7, "cpu_s": 5.0, "ema_cores": self.rng.uniform(0.3, 2.0)} for t in self.runs}})
+
+
+class TestTicks(unittest.TestCase):
+    TICKS = 14
+
+    def run_ticks(self, **qcfg: Any) -> collections.Counter[str]:
+        """A working queue: runs end, new weights come and jobs are submitted while others wait. Each
+        tick's plan is compared with the plain one of the same store state and `PlainEstimates`, and
+        so are the estimates kept for the next tick. Returns what was compared."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root, rng = Path(td.name), random.Random(5)
+        ws = root / "ws"
+        ws.mkdir()
+        cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+        cfg.queues[QUEUE] = QueueConfig(predictor="model", ramp_s=0.0, max_starts_per_tick=0, busy_core_h=1e9,
+                                        pin_teams=["default"], **qcfg)
+        cfg.home.mkdir(parents=True, exist_ok=True)
+
+        def weights(steps: int) -> None:
+            out = [math.log1p(v) for v in (0.8, 1.2, 1.0, 1.6, 60.0, 120.0, 1.2, 2.0)]
+            write_weights(weights_path(cfg.home, QUEUE), TINY,
+                          [rng.uniform(-0.3, 0.3) for _ in range(TINY.param_count - len(out))] + out,
+                          written_at=time.time(), steps=steps)
+
+        weights(1)
+        store = LocalStore(cfg)
+        self.addCleanup(store.close)
+        t = time.time()
+        c = Cluster(store, cfg, root, queue_name=QUEUE, lock=False, coordinator=False)
+        self.addCleanup(c.close)
+        est = c.disp.estimator
+        self.addCleanup(est.close)
+        for i in range(60):
+            est.switch.calibrator.add(t - 3000 + i, (1.0, 2.0, 1.0, 2.0, 60.0, 120.0, 1.0, 2.0),
+                                            (rng.uniform(1, 2), rng.uniform(1, 2), rng.uniform(60, 120)))
+        servers = [Server(store, f"m{i}", b, r, rng) for i, (b, r) in enumerate([(8.0, 12.0), (6.0, 30.0), (4.0, 6.0)])]
+        for s in servers:
+            s.tick()
+
+        def submit(jid: str, n: int, *, build: bool = False, **manifest: Any) -> None:
+            shards: list[dict[str, Any]] = [{"id": "B", "kind": "build", "outputs": ["o"], "cmd": ["make", jid], "cores": 2,
+                                             "expected_s": 60}] if build else []
+            for i in range(n):
+                fam = FAMILIES[i % 3]
+                shards.append({"id": f"T{i}", "after": ["B"] if build else [], "cmd": ["run", fam, str(i % 40)], "profile": fam,
+                               "cores": [1, 1, 2, 4][i % 4], "expected_s": [30, 60, 120][i % 3], "idempotent": True,
+                               **({"mem_gib": 2.0} if i % 5 == 0 else {}),
+                               **({"pools": {"exclusive": 1}} if manifest.get("exclusive") else {})})
+            m, _ = validate_manifest({"workspace": str(ws), "shards": shards}, base_dir=ws, queue_cfg=cfg.queue_config(QUEUE))
+            if "pin" in manifest:
+                m["pin"] = {"host": manifest["pin"], "reason": "test"}
+            store.submit_job(job_id=jid, queue_name=QUEUE, who=rng.choice(["alice", "bob"]), team="default",
+                             prio=rng.choice(["medium", "low"]), label=jid, manifest=with_commit(m, ws))
+
+        seen: collections.Counter[str] = collections.Counter()
+        plain, plain_estimate = PlainEstimates(est), None
+        real_plan, real_estimator = scheduler.plan, est._plan_estimator
+
+        def plan_estimator(pred: Any, src: str, history: History, attempts: Any, stats: Any) -> Any:
+            nonlocal plain_estimate
+            self.assertEqual(src, "model")
+            plain_estimate = plain.tick(pred, history, attempts)
+            return real_estimator(pred, src, history, attempts, stats)
+
+        def compared(**kw: Any) -> PlanResult:
+            accounts = copy.deepcopy(kw["accounts"])
+            res = real_plan(**kw)
+            want, got = decided(plain_plan(**{**kw, "accounts": accounts, "estimate": plain_estimate})), decided(res)
+            for what, value in want.items():
+                self.assertEqual(got[what], value, what)
+            self.assertEqual(est._memo, plain.memo)
+            seen.update(starts=len(want["starts"]), placed=len(want["placed"]), builds=len(want["host_builds"]), plans=1,
+                        estimates=len(plain.memo), stale=sum(v.stale for v in plain.memo.values()))
+            return res
+
+        submit("j0", 40)
+        # Runs of every other command of the shards; the others have none, some not even of their family.
+        for i, spec in enumerate(store.get_job("j0")["manifest"]["shards"] * 4):
+            if i % 2 == 0 and spec["profile"] != FAMILIES[2]:
+                store.record_shard_history(
+                    queue_name=QUEUE, key_exact=spec["key_exact"], key_family=spec["key_family"], anon_gib=rng.uniform(0.5, 4),
+                    mean_cores=rng.uniform(0.3, 3), wall_s=rng.uniform(5, 200), exit_code=0, recorded_at=t - 5000 + i,
+                    mean_gib=0.8, typ_gib=1.2, cpu_contended=False,
+                    memory_v1={"private_peak_gib": rng.uniform(0.4, 2), "mapped_peak_gib": 0.4, "source": "rss_adjusted"})
+        submit("j1", 30, build=True)
+        submit("j2", 6, pin="m1")
+        with mock.patch.object(dispatcher, "plan", compared), mock.patch.object(est, "_plan_estimator", plan_estimator), \
+                mock.patch.object(estimator, "REFRESH_ROLLS", 40):
+            for k in range(self.TICKS):
+                if k == 3:
+                    submit("j3", 1, exclusive=True)
+                    submit("j4", 20, build=True)
+                if k % 3 == 2:
+                    weights(2 + k)
+                for s in servers:
+                    s.tick(end=k % 2 == 1)
+                c.disp.tick()
+        self.assertEqual(seen["plans"], self.TICKS)
+        seen["rolls"] = plain.rolled
+        for what, least in {"starts": 20, "placed": 300, "builds": 2, "rolls": 300, "estimates": 1500, "stale": 10}.items():
+            self.assertGreaterEqual(seen[what], least, f"{what}: {dict(seen)}")
+        return seen
+
+    def test_memory_from_the_model(self) -> None:
+        self.run_ticks()
+
+    def test_memory_from_the_history_with_private_admission(self) -> None:
+        self.run_ticks(memory_predictor="history", private_memory_admission=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

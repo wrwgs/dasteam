@@ -45,6 +45,7 @@ import hashlib
 import itertools
 import json
 import math
+import operator
 import os
 import re
 import statistics
@@ -1789,7 +1790,43 @@ def _apply_private_plan(
     return p_typical, p_bound, p_mean, "private", mapped, charge
 
 
-def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
+def _memory_fields(
+    history: History, spec: dict[str, Any], typical: float, bound: float, mean: float | None, src: str,
+) -> dict[str, Any]:
+    """The memory fields and the `src` of a `PlanEstimate` with this combined reservation, after
+    private admission (`_apply_private_plan`), beside which the combined one is kept."""
+    p_typical, p_bound, p_mean, p_src, mapped, charge = _apply_private_plan(history, spec, typical, bound, mean, src)
+    split = p_src == "private"
+    return {"typical_gib": p_typical, "bound_gib": p_bound, "mean_gib": p_mean, "src": p_src,
+            "mapped_gib": mapped, "checkout": charge, "combined_typical_gib": typical if split else None,
+            "combined_bound_gib": bound if split else None, "combined_mean_gib": mean if split else None}
+
+
+def _history_memory(history: History, spec: dict[str, Any], src: str) -> dict[str, Any]:
+    """`_memory_fields` of the reservation the history gives the shard."""
+    typical, bound, _ = history.shard_mem_profile_gib(spec)
+    return _memory_fields(history, spec, typical, bound,
+                          history.mem_mean_gib(history.memory_key(spec), spec["key_family"]), src)
+
+
+@dataclass(frozen=True)
+class HistoryPart:
+    """What a model estimate of a shard takes from the history whatever the model rolls
+    (`model_plan_estimate`), so the same on every machine. `memory`: the memory fields when the
+    history alone decides memory (`memory_predictor = "history"`), None when they depend on the roll."""
+
+    measured_cores: float
+    memory: Mapping[str, Any] | None
+
+    @classmethod
+    def of(cls, history: History, spec: dict[str, Any]) -> HistoryPart:
+        return cls(history.measured_cores(spec["key_exact"], spec["key_family"], spec["cores"]) or 0.0,
+                   _history_memory(history, spec, "model (history memory)")
+                   if history.cfg.memory_predictor == "history" else None)
+
+
+def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History,
+                        part: HistoryPart | None = None) -> PlanEstimate:
     """The plan estimate from the model's calibrated roll `pred` (a P: memory, memory high, CPU, CPU
     high, remaining s, remaining high s, peak, peak high) made of its raw roll `raw`: the typical
     peak P[6] and as the reservation the command's spread on it (`History.shard_reservation_gib`;
@@ -1801,30 +1838,20 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     Private admission, when the level qualifies and there is a charge key, replaces those
     memory numbers and caps that reservation by this combined bound: the model was fitted
     to combined peaks, and a private peak cannot exceed the overall peak. The charge key is
-    the git checkout, or the job workspace when `cwd` is outside one."""
-    if history.cfg.memory_predictor == "history":
-        typical, bound, _ = history.shard_mem_profile_gib(spec)
-        mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
-        src = "model (history memory)"
-    else:
+    the git checkout, or the job workspace when `cwd` is outside one.
+    `part`: what it takes from `history` alone, when the caller has read it already."""
+    if part is None:
+        part = HistoryPart.of(history, spec)
+    memory = part.memory
+    if memory is None:
         typical = max(0.25, float(pred[6]))
         reserved = history.shard_reservation_gib(spec, typical)
         bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
         typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
         bound = max(bound, history.censored_floor_gib(spec))
-        mean = float(pred[0])
-        src = "model"
-    combined_typical, combined_bound, combined_mean = typical, bound, mean
-    typical, bound, mean, src, mapped, charge = _apply_private_plan(
-        history, spec, typical, bound, mean, src)
-    split = src == "private"
-    cores = max(float(pred[2]), history.measured_cores(spec["key_exact"], spec["key_family"], spec["cores"]) or 0.0)
-    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
-                        expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw),
-                        mapped_gib=mapped, checkout=charge,
-                        combined_typical_gib=combined_typical if split else None,
-                        combined_bound_gib=combined_bound if split else None,
-                        combined_mean_gib=combined_mean if split else None)
+        memory = _memory_fields(history, spec, typical, bound, float(pred[0]), "model")
+    return PlanEstimate(cores=max(float(pred[2]), part.measured_cores), expected_s=float(pred[4]),
+                        raw=tuple(float(v) for v in raw), **memory)
 
 
 def private_plan_memory(
@@ -1860,17 +1887,7 @@ def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimat
     and a charge key, the memory fields are that level's private reservation capped by this
     combined bound, and the mapped files are charged once on the key."""
     exp_s, cores = history.shard_estimate(spec)
-    typical, bound, _ = history.shard_mem_profile_gib(spec)
-    mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
-    combined_typical, combined_bound, combined_mean = typical, bound, mean
-    typical, bound, mean, src, mapped, charge = _apply_private_plan(
-        history, spec, typical, bound, mean, "default")
-    split = src == "private"
-    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
-                        expected_s=exp_s, src=src, mapped_gib=mapped, checkout=charge,
-                        combined_typical_gib=combined_typical if split else None,
-                        combined_bound_gib=combined_bound if split else None,
-                        combined_mean_gib=combined_mean if split else None)
+    return PlanEstimate(cores=cores, expected_s=exp_s, **_history_memory(history, spec, "default"))
 
 
 def _mem_commitment_item(
@@ -2588,9 +2605,13 @@ class _MemWalk:
                 chunk.left[j].plus(self.after[i]))
 
 
-def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk, cfg: QueueConfig) -> float:
+def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk, cfg: QueueConfig,
+              others_s: float = -math.inf) -> float:
     """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
     now. Core drain supplies the CPU term separately; the memory check is admission's own.
+    `others_s`: when `c` could start there but for memory. An accepting end at or before it ends
+    the search: what is left of it could only find an earlier one, and `c` starts at `others_s`
+    either way. For most of a backlog that is the first end looked at.
 
     Ended work frees room and commits nothing, so the search takes admission as monotone over the
     steps. (Not strictly: a checkout's resident size, which lowers the charge of the others mapping
@@ -2618,6 +2639,8 @@ def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk
         )
         if why is None:
             first, high = at_s, mid - 1
+            if at_s <= others_s:
+                break
         else:
             low = mid + 1
     return first
@@ -3318,8 +3341,10 @@ class _Placement:
                 self.plan.cfg.mem_pending_factor)
         return got
 
-    def _memory_wait(self, w: _WorkerState, c: CandidateShard) -> float:
-        return _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg)
+    def _start_s(self, w: _WorkerState, c: CandidateShard, ready_s: float) -> float:
+        """When `c`, whose builds are on `w` in `ready_s`, would start there (above)."""
+        others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
+        return max(others_s, _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg, others_s=others_s))
 
     def _core_ends(self, w: _WorkerState) -> list[tuple[float, float]]:
         """Sorted `(end_s, cores)` of shards running on `w` and those placed ahead of the current
@@ -3370,17 +3395,13 @@ class _Placement:
         events = self._core_ends(w)
         if not events:
             return self._drain_s(w)
-        free = w.cpu_avail_raw - placed
-        i = 0
-        n = len(events)
-        while i < n:
-            t = events[i][0]
-            while i < n and events[i][0] == t:
-                free += events[i][1]
-                i += 1
-            if need <= free:
-                return max(0.0, t)
-        return max(events[-1][0], self._drain_s(w))
+        # The cores free after each end, summed in the order of the ends: every candidate asks each
+        # host, so the sums are made by `accumulate`, not by a loop here. No sums are kept over parts
+        # of the list, though that would pass most ends at once: they would add the cores in another
+        # order, and rounding would then decide the shards that need exactly what is free.
+        free = list(itertools.accumulate(map(operator.itemgetter(1), events), initial=w.cpu_avail_raw - placed))
+        i = bisect.bisect_left(free, need, 1)
+        return max(0.0, events[i - 1][0]) if i < len(free) else max(events[-1][0], self._drain_s(w))
 
     def _floor_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
@@ -3489,8 +3510,7 @@ class _Placement:
             return pack_s
         if src_w.ineligible_reason(pcand, src) is not None or not src_w.admits_when_empty(pcand, self.plan.cfg):
             return math.inf
-        src_wait = max(self._cores_wait_s(src_w, pcand), self._floor_s(src_w, pcand), self._memory_wait(src_w, pcand))
-        return src_wait + pack_s
+        return self._start_s(src_w, pcand, 0.0) + pack_s
 
     def _fetch_s(self, job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
         """The host build `b`'s outputs may be fetched from to `host`, when their archive is
@@ -3567,10 +3587,7 @@ class _Placement:
                         self.plan.res.blocked_reasons[key] = "host-build-failed"
                         unplaceable.add(key)
                     else:
-                        start_s = max(
-                            self._cores_wait_s(bound, c), ready_s, self._floor_s(bound, c),
-                            self._memory_wait(bound, c),
-                        )
+                        start_s = self._start_s(bound, c, ready_s)
                         run_s = c.est_on(bound.name).expected_s if bound.admits_when_empty(c, self.plan.cfg) else math.inf
                         if PACK_MARK in c.shard_id and c.spec.get("instance_of"):
                             self.packs_in_flight.setdefault(
@@ -3592,10 +3609,7 @@ class _Placement:
             for w in hosts:
                 run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, self.plan.cfg) else math.inf
                 ready_s, missing = self._ready_s(c, w)
-                options[w.host] = (
-                    max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c), self._memory_wait(w, c)),
-                    run_s, ready_s, missing,
-                )
+                options[w.host] = (self._start_s(w, c, ready_s), run_s, ready_s, missing)
             if all(math.isinf(v[2]) for v in options.values()):
                 self.plan.res.build_failed.append(key)
                 self.plan.res.blocked_reasons[key] = "host-build-failed"
