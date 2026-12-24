@@ -1219,14 +1219,16 @@ const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: 
   assert.equal(fcOther.text, "other\n");
   assert.equal(V.fileCards.has(fcLog.id), false, "closed card must not revive from stale poll");
 
-  // 5. Clean edit mode (untouched): refreshes editor & version cleanly, preserves scroll, stays not-dirty.
+  const dispatchClick = node => { for (const f of node.on.click || []) f({ target: node, currentTarget: node }); };
+  // 5. Clean edit mode (untouched): refreshes editor, header info & version cleanly, preserves scroll, stays not-dirty.
   V.fileStartEdit(fcOther);
   const edit = fcOther.edit;
   edit.editor.scrollTop = 77;
-  disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
+  disk.set("/w/other.txt", { text: "other-v2\nline 2\nline 3\n", version: "o2", etag: '"oe2"' });
   await fireTimer(fcOther.pollTimer);
-  assert.equal(edit.editor.value, "other-v2\n");
+  assert.equal(edit.editor.value, "other-v2\nline 2\nline 3\n");
   assert.equal(fcOther.res.version, "o2");
+  assert.equal(fcOther.els.info.textContent, "3 lines", "clean edit refresh must update header line count");
   assert.equal(V.fileChanged(fcOther), false);
   assert.equal(edit.editor.scrollTop, 77);
   assert.equal(edit.status.hidden, true);
@@ -1253,7 +1255,7 @@ const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: 
   assert.equal(edit.editor.value, "my unsaved draft\n");
 
   // Disk reverts back to the user's base version (o2): notice clears and Save re-enables, draft intact.
-  disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
+  disk.set("/w/other.txt", { text: "other-v2\nline 2\nline 3\n", version: "o2", etag: '"oe2"' });
   await fireTimer(fcOther.pollTimer);
   assert.equal(edit.editor.value, "my unsaved draft\n");
   assert.equal(edit.conflict, false);
@@ -1265,7 +1267,7 @@ const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: 
   await fireTimer(fcOther.pollTimer);
   assert.equal(edit.conflict, true);
   assert.equal(edit.editor.value, "my unsaved draft\n");
-  V.fileEndEdit(fcOther, edit.diskRes || fcOther.res, edit.diskRes ? edit.diskEtag : fcOther.etag);
+  dispatchClick(fcOther.els.discard);
   assert.equal(fcOther.text, "disk-v4\n");
   assert.equal(fcOther.res.version, "o4");
   assert.equal(fcOther.etag, '"oe4"');
@@ -1286,7 +1288,7 @@ const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: 
   await fireTimer(fcOther.pollTimer);
   assert.equal(fcOther.els.info.textContent, "1 line", "notice clears when file returns");
 
-  // 8. 404 while editing with unsaved edits keeps draft, shows removed notice + Copy changes, and clears if file returns.
+  // 8. 404 while editing with unsaved edits keeps draft, shows removed notice + Copy changes without churning on repeat 404 polls, and clears if file returns.
   V.fileStartEdit(fcOther);
   const edit2 = fcOther.edit;
   edit2.editor.value = "draft while deleted\n";
@@ -1298,11 +1300,31 @@ const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: 
   assert.match(edit2.status.firstChild.textContent, /removed on disk/i);
   assert.deepEqual(edit2.status.children.slice(1).map(b => b.textContent), ["Copy changes"]);
   assert.equal(fcOther.els.save.disabled, true);
+  const copyBtnBefore = edit2.status.children[1];
+  edit2.status.firstChild.textContent = "Changes copied. Reload to see the file on disk.";
+  await fireTimer(fcOther.pollTimer);
+  assert.equal(edit2.status.children[1], copyBtnBefore, "repeated 404 poll must not recreate status controls");
+  assert.match(edit2.status.firstChild.textContent, /Changes copied/, "repeated 404 poll must not clobber copy confirmation");
   disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
   await fireTimer(fcOther.pollTimer);
   assert.equal(edit2.status.hidden, true);
   assert.equal(fcOther.els.save.disabled, false);
   V.fileEndEdit(fcOther);
+
+  // 9. Discard immediately after a 409 conflict on Save (before next poll) immediately fetches the latest disk copy.
+  V.fileStartEdit(fcOther);
+  fcOther.edit.editor.value = "stale save attempt\n";
+  V.fileEditControls(fcOther);
+  disk.set("/w/other.txt", { text: "disk-v5-after-409\n", version: "o5", etag: '"oe5"' });
+  nextError = { status: 409, message: "/w/other.txt changed since it was read" };
+  await V.fileSave(fcOther);
+  assert.equal(fcOther.edit.conflict, true);
+  assert.equal(fcOther.edit.diskRes, null);
+  dispatchClick(fcOther.els.discard);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(fcOther.text, "disk-v5-after-409\n", "Discard after 409 Save must immediately refresh instead of showing stale pre-conflict text");
+  assert.equal(fcOther.res.version, "o5");
 
   // Closing the file card stops polling completely.
   V.fileCardClose(fcOther);

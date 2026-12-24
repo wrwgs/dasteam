@@ -334,6 +334,18 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         self.assertNotEqual(etag3, etag1)
         self.assertEqual(json.loads(body3)["text"], "# Plan v2\n\nupdated!\n")
 
+        # Same-size edit with identical mtime still changes content-hashed ETag -> 200 (never false 304):
+        st3 = target.stat()
+        target.write_text("# Plan v3\n\nupdated!\n", encoding="utf-8")
+        os.utime(target, ns=(st3.st_atime_ns, st3.st_mtime_ns))
+        self.assertEqual(target.stat().st_size, st3.st_size)
+        code4, hdrs4, body4 = self.dash_get(f"/file/machine-a?{q}", headers={"If-None-Match": etag3})
+        self.assertEqual(code4, 200)
+        etag4 = hdrs4.get("ETag")
+        self.assertTrue(etag4)
+        self.assertNotEqual(etag4, etag3)
+        self.assertEqual(json.loads(body4)["text"], "# Plan v3\n\nupdated!\n")
+
     def test_out_of_scope_symlink_escape_refused_and_files_roots_allows(self) -> None:
         # Outside allowed roots, symlink escape, non-existent outside root, broken symlink escaping root -> 403 naming [files] roots:
         for blocked in (
@@ -1069,6 +1081,202 @@ eval(
   U.fileCardClose(fc1);
   U.fileCardClose(fcOff);
   U.fileCardClose(fcEdit);
+  assert.equal(timers.size, 0);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    def test_host_file_card_edit_refresh_unsaved_guard_and_409_leave(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+
+class Node {
+  constructor(tag, id = "") {
+    this.tag = tag; this.id = id; this.hidden = false; this.disabled = false; this.readOnly = false;
+    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = ""; this.className = "";
+    this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.parentNode = null; this.on = {};
+    this.attrs = {}; this.dataset = {};
+    this.classes = new Set();
+    const classes = this.classes;
+    this.classList = { toggle(k, on) { on ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k), add: k => classes.add(k), remove: k => classes.delete(k) };
+  }
+  get firstChild() { return this.children[0] || null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v); }
+  replaceChildren(...kids) {
+    this.children = kids.flat().filter(x => x != null);
+    for (const k of this.children) k.parentNode = this;
+  }
+  replaceWith(next) {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) { this.parentNode.children[i] = next; next.parentNode = this.parentNode; }
+  }
+  addEventListener(k, f) { (this.on[k] ||= []).push(f); }
+  click() { for (const f of this.on.click || []) f({ target: this, currentTarget: this }); }
+  scrollIntoView() {}
+  focus() {}
+  select() {}
+  remove() {}
+  querySelectorAll() { return []; }
+}
+const stored = {};
+const localStorage = { getItem: k => stored[k] ?? null, setItem: (k, v) => { stored[k] = String(v); } };
+const document = { activeElement: null, visibilityState: "visible" };
+const location = { hash: "" };
+const window = { confirm: () => true, addEventListener: () => {} };
+const navigator = { clipboard: { writeText: async () => {} } };
+const el = (tag, attrs = {}, ...kids) => {
+  const n = new Node(tag); n.className = attrs.class || "";
+  for (const c of n.className.split(/\s+/).filter(Boolean)) n.classes.add(c);
+  n.textContent = attrs.text || "";
+  if (attrs.hidden) n.hidden = true;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k !== "class" && k !== "text" && k !== "hidden") n.setAttribute(k, v);
+  }
+  n.children = kids.flat().filter(k => k != null && typeof k === "object");
+  for (const k of n.children) k.parentNode = n;
+  return n;
+};
+const snap = { token: "tok1" };
+const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({ render: t => t });
+const mdRender = (_lib, text) => el("div", { class: "mdview", text: "MD:" + text });
+const mdAnchor = () => {}, mdJump = () => {};
+const layoutApply = () => {}, layoutLeave = r => r, layoutRename = r => r, layoutUpdate = () => {};
+const term = { cards: new Map() };
+
+let nextTimer = 0;
+const timers = new Map();
+const setTimeout = (f, ms) => { const id = ++nextTimer; timers.set(id, { f, ms }); return id; };
+const clearTimeout = id => { timers.delete(id); };
+const fireTimer = async id => {
+  assert.ok(timers.has(id));
+  const t = timers.get(id);
+  timers.delete(id);
+  await t.f();
+};
+const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+
+const remoteFiles = new Map();
+let nextPostError = null;
+const fetch = async (url, init = {}) => {
+  const headers = init.headers || {};
+  const u = new URL("http://localhost/" + url);
+  if (init.method === "POST") {
+    if (nextPostError) {
+      const err = nextPostError; nextPostError = null;
+      return { ok: false, status: err.status, statusText: err.message, headers: { get: () => null }, json: async () => ({ error: err.message }) };
+    }
+    const { path, text } = JSON.parse(init.body);
+    return { ok: true, status: 200, headers: { get: () => '"saved"' },
+             json: async () => ({ path, size: text.length, truncated: false, text, version: "saved-v" }) };
+  }
+  const key = u.pathname + "?" + u.searchParams.get("path");
+  const entry = remoteFiles.get(key);
+  if (!entry) {
+    return { ok: false, status: 404, statusText: "Not Found", headers: { get: () => null },
+             json: async () => ({ error: "no such file" }) };
+  }
+  const inm = headers["If-None-Match"] || null;
+  if (inm && entry.etag === inm) {
+    return { ok: false, status: 304, statusText: "Not Modified",
+             headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+             json: async () => { throw new Error("304 has no body"); } };
+  }
+  return { ok: true, status: 200, statusText: "OK",
+           headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+           json: async () => ({ path: u.searchParams.get("path"), size: entry.text.length, truncated: false,
+                                text: entry.text, version: entry.version }) };
+};
+
+eval(
+  pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
+  + fn("parseFileRef") + "\n"
+  + fn("formatFileHash") + "\n"
+  + fn("parseFileHash") + "\n"
+  + pick(/^const FILE_POLL_MS = .*$/m) + "\n"
+  + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
+  + pick(/^const fileCards = .*$/m) + "\n"
+  + pick(/^const fileState = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const fileDir = .*$/m) + "\n"
+  + pick(/^const fileRoute = .*$/m) + "\n"
+  + pick(/^const fileChanged = .*$/m) + "\n"
+  + pick(/^const fileAnyChanged = .*$/m) + "\n"
+  + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
+  + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
+     "fileVisibilityChanged", "openFile", "openMachineFile", "renderFile", "fileCanLeave", "fileEditReason",
+     "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave",
+     "fileToggleMode"].map(fn).join("\n")
+  + "\nglobalThis.H = { openMachineFile, fileStartEdit, fileEditControls, fileSave, fileToggleMode, fileCardClose };"
+);
+
+(async () => {
+  // 1. Host Markdown file card: switch to Source -> Edit -> clean disk refresh updates textarea AND .fileinfo.
+  remoteFiles.set("/file/worker-a?/w/plan.md", { text: "# Plan v1\n", etag: '"e1"', version: "v1" });
+  const fc = await H.openMachineFile("worker-a", "/w/plan.md", null);
+  fc.els.mode.click();
+  await flush();
+  H.fileStartEdit(fc);
+  assert.equal(fc.els.info.textContent, "1 line");
+  remoteFiles.set("/file/worker-a?/w/plan.md", { text: "# Plan v2\nline 2\nline 3\nline 4\n", etag: '"e2"', version: "v2" });
+  await fireTimer(fc.pollTimer);
+  assert.equal(fc.edit.editor.value, "# Plan v2\nline 2\nline 3\nline 4\n");
+  assert.equal(fc.els.info.textContent, "4 lines", "host card clean edit refresh must update .fileinfo");
+
+  // 2. Host file card unsaved edits: disk change keeps draft, shows conflict notice + Reload/Copy, disables Save.
+  fc.edit.editor.value = "# My host unsaved draft\n";
+  H.fileEditControls(fc);
+  remoteFiles.set("/file/worker-a?/w/plan.md", { text: "# Plan v3 on disk\n", etag: '"e3"', version: "v3" });
+  await fireTimer(fc.pollTimer);
+  assert.equal(fc.edit.editor.value, "# My host unsaved draft\n", "host card unsaved draft must never be overwritten");
+  assert.equal(fc.edit.conflict, true);
+  assert.match(fc.edit.status.firstChild.textContent, /changed on disk/i);
+  assert.deepEqual(fc.edit.status.children.slice(1).map(b => b.textContent), ["Reload file", "Copy changes"]);
+  assert.equal(fc.els.save.disabled, true);
+
+  // 3. Repeated 404 polls while editing do not churn edit.status; typing after clean 404 adds Copy changes.
+  remoteFiles.delete("/file/worker-a?/w/plan.md");
+  await fireTimer(fc.pollTimer);
+  assert.match(fc.edit.status.firstChild.textContent, /removed on disk/i);
+  const copyBtn = fc.edit.status.children[1];
+  fc.edit.status.firstChild.textContent = "Changes copied. Reload to see the file on disk.";
+  await fireTimer(fc.pollTimer);
+  assert.equal(fc.edit.status.children[1], copyBtn);
+  assert.match(fc.edit.status.firstChild.textContent, /Changes copied/);
+
+  // 4. Toggling back to Rendered immediately after a 409 on Save (before next poll) fetches latest disk copy at once.
+  remoteFiles.set("/file/worker-a?/w/plan.md", { text: "# Plan v4\n", etag: '"e4"', version: "v4" });
+  await fireTimer(fc.pollTimer);
+  fc.els.discard.click();
+  await flush();
+  assert.equal(fc.text, "# Plan v4\n");
+
+  H.fileStartEdit(fc);
+  fc.edit.editor.value = "# Stale save\n";
+  H.fileEditControls(fc);
+  remoteFiles.set("/file/worker-a?/w/plan.md", { text: "# Plan v5 after 409\n", etag: '"e5"', version: "v5" });
+  nextPostError = { status: 409, message: "/w/plan.md changed since it was read" };
+  await H.fileSave(fc);
+  assert.equal(fc.edit.conflict, true);
+  assert.equal(fc.edit.diskRes, null);
+  H.fileToggleMode(fc);
+  await flush();
+  assert.equal(fc.mode, "rendered");
+  assert.equal(fc.text, "# Plan v5 after 409\n", "switching to Rendered after 409 Save must immediately fetch latest disk copy");
+  assert.equal(fc.els.body.children[0].textContent, "MD:# Plan v5 after 409\n");
+
+  H.fileCardClose(fc);
   assert.equal(timers.size, 0);
 })().catch(e => { console.error(e); process.exit(1); });
 """

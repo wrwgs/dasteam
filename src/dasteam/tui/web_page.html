@@ -4385,7 +4385,8 @@ function createFileCard(key, source, kind, opener = null) {
   els.save.addEventListener("click", () => fileSave(fc, false, els.save));
   els.discard.addEventListener("click", () => {
     const edit = fc.edit;
-    fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag);
+    const pollNow = Boolean(edit && (edit.conflict || edit.diskMissing) && !edit.diskRes);
+    fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag, { pollNow });
   });
   els.mode.addEventListener("click", () => fileToggleMode(fc));
   els.back.addEventListener("click", () => fileGoBack(fc));
@@ -4794,6 +4795,8 @@ async function filePollNow(fc) {
         edit.diskEtag = got.etag;
         if (edit.diskMissing) {
           edit.diskMissing = false;
+          edit.diskMissingKey = "";
+          edit.diskMissingMsg = "";
           if (edit.conflict) fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(fc, edit));
           else { edit.status.replaceChildren(); edit.status.hidden = true; }
           fileEditControls(fc);
@@ -4809,6 +4812,8 @@ async function filePollNow(fc) {
       edit.diskEtag = got.etag;
       const wasMissing = edit.diskMissing;
       edit.diskMissing = false;
+      edit.diskMissingKey = "";
+      edit.diskMissingMsg = "";
       if (fileSameResponse(fc.res, res)) {
         // Disk matches the editor's base version again (e.g. reverted): clear any disk-changed notice.
         edit.diskRes = null;
@@ -4830,6 +4835,7 @@ async function filePollNow(fc) {
         Object.assign(fc, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
         if (wasMissing) { edit.status.replaceChildren(); edit.status.hidden = true; }
         edit.editor.scrollTop = scrollTop;
+        fileUpdateInfo(fc);
         fileEditControls(fc);
         return;
       }
@@ -4855,14 +4861,21 @@ async function filePollNow(fc) {
     if (seq !== fc.seq || !fc.open || fc.kind !== "file" || fc.edit !== edit || edit?.busy) return;
     if (e && (e.status === 404 || e.status === 400)) {
       if (edit) {
-        edit.diskMissing = true;
+        const changed = fileChanged(fc);
         const msg = e.status === 404
-          ? (fileChanged(fc) ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
+          ? (changed ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
           : String(e.message || e);
-        const actions = fileChanged(fc)
+        const actions = changed
           ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: ev => fileCopyEdit(fc, edit, ev?.currentTarget) })]
           : [];
-        fileEditStatus(edit, msg, actions);
+        const missingKey = `${e.status}:${changed ? 1 : 0}:${msg}`;
+        const prevKey = edit.diskMissingKey || "";
+        edit.diskMissing = true;
+        edit.diskMissingKey = missingKey;
+        edit.diskMissingMsg = msg;
+        if (prevKey !== missingKey || edit.status.hidden) {
+          fileEditStatus(edit, msg, actions);
+        }
         fileEditControls(fc);
       } else {
         fileSetDiskNotice(fc, e.status === 404 ? "removed on disk" : "unavailable on disk");
@@ -5166,25 +5179,30 @@ function fileStartEdit(fc) {
                                   spellcheck: "false", autocapitalize: "off", oninput: () => {
     const edit = fc.edit;
     // A copy notice (including a pending clipboard operation) describes an older draft.
-    if (edit.conflict && !edit.diskMissing) edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
+    if (edit.diskMissing && edit.diskMissingMsg && edit.status.firstChild) {
+      edit.status.firstChild.replaceWith(el("div", { role: "status", text: edit.diskMissingMsg }));
+    } else if (edit.conflict && !edit.diskMissing) {
+      edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
+    }
     fileEditControls(fc);
   } });
   editor.value = fc.text;
   const status = el("div", { class: "feditstatus", hidden: true });
   // A textarea exposes LF. Keep CRLF on save when the original uses it throughout.
   const crlf = fc.text.includes("\r\n") && !/[\r\n]/.test(fc.text.replaceAll("\r\n", ""));
-  fc.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false, diskMissing: false, diskRes: null, diskEtag: fc.etag };
+  fc.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false, diskMissing: false, diskMissingKey: "", diskMissingMsg: "", diskRes: null, diskEtag: fc.etag };
   ++fc.seq;  // A completed highlight or poll request must not replace the editor.
   fc.els.body.replaceChildren(status, editor);
   fileEditControls(fc);
   editor.focus();
   filePollSchedule(fc);
 }
-function fileEndEdit(fc, res = fc.res, etag = fc.etag) {
+function fileEndEdit(fc, res = fc.res, etag = fc.etag, opts = {}) {
   Object.assign(fc, { edit: null, res, etag, path: res.path, text: res.text, diskNotice: "" });
   ++fc.seq;
   renderFile(fc);
-  filePollSchedule(fc);
+  if (opts && opts.pollNow) filePollNow(fc);
+  else filePollSchedule(fc);
   (fc.els.edit.hidden ? fc.box : fc.els.edit).focus();
 }
 function fileEditStatus(edit, message, actions = []) {
@@ -5257,6 +5275,7 @@ async function fileSave(fc, reload = false, btn = null) {
 function fileToggleMode(fc) {
   if (!fileCanLeave(fc)) return;
   const edit = fc.edit;
+  const pollNow = Boolean(edit && (edit.conflict || edit.diskMissing) && !edit.diskRes);
   if (edit) {
     fc.els.body.replaceChildren();
     if (edit.diskRes) Object.assign(fc, { res: edit.diskRes, etag: edit.diskEtag, path: edit.diskRes.path, text: edit.diskRes.text });
@@ -5267,7 +5286,8 @@ function fileToggleMode(fc) {
   fc.mode = fc.mode === "rendered" ? "source" : "rendered";
   filePersist();
   renderFile(fc);
-  filePollSchedule(fc);
+  if (pollNow) filePollNow(fc);
+  else filePollSchedule(fc);
 }
 function fileGoBack(fc) {
   if (!fc || fc.kind !== "dir" || !fc.history.length) return;
