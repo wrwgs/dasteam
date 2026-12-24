@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Admission control (`queue busy`): above `busy_core_h` of waiting work the queue refuses new
 jobs (exit 76) and subscribes their submitters to one `queue_room` mail, sent once the waiting work
 is at or below `room_core_h`; a high job is admitted, waiting for its approval."""

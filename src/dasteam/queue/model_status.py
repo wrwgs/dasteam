@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The model's status in plain words, for a user: the dashboard's Model card and header chip,
 `queue predictor`, and `dasteam top` show the same panel, built here once from plain data.
 

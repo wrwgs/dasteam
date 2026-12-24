@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Manual macOS proof that `queue worker` and `dasteam serve` hold `pmset -g assertions` sleep assertions.
 
 Not named `test_*.py`, so unittest discovery and `dasteam-suite` do not run it automatically; run it

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The Add member popup as the owner used it: SSH hosts configured after the dashboard started, a
 bridge still running the code from before an update, the template shown, and a form submitted with
 a blank name."""

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A wake-up between the dispatcher and the worker of its own host, which both use the store's
 database directly: a store server's events (`RemoteStore.stream_events`), by which the dispatcher and
 a remote worker wake each other, tell them nothing. A `Bell` is a Unix datagram socket in the

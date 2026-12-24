@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The plan's phases, each called alone on a plan's state (`scheduler._Plan`): the candidates, the
 admission (exclusive drain and job cap), the placement (`_Placement`), the aged hold and the
 fair-share picking."""

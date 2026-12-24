@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Writes and results back (`queue/results.py`; docs/queue.md, "Writes and results back"): a
 writing shard of a job with a commit runs in a checkout on any host, its declared writes come back
 to the submitter's workspace as a result commit, applied only when every file it touches is still

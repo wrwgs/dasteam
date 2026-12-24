@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Logo and visual identity (`docs/branding.md`): SVG glyph outlines, terminal fallback, config & web header."""
 
 from __future__ import annotations

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """One finished shard run as the shard-dynamics model learns from it (`RunRecord`).
 
 The dispatcher builds one when a run finishes and stores it in the run-data file

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The tick's phases, each called alone on a tick's state (`TickState`): the inputs, reconcile (and
 in it each state of a running shard: receipt, cancel, live, starting, lost), memory pressure, plan
 and start, publish commands, and the summaries."""

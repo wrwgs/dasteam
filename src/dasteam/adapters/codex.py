@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Codex CLI adapter: RFC 6455 WebSocket-over-Unix-domain-socket root wake client.
 
 Ported and hardened from `dev-config/skills/team/scripts/wake-codex-thread.py`.

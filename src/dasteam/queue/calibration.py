@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Calibration of the model's high estimates: split conformal on a trailing window.
 
 The model's high estimate of the peak memory, the CPU and the remaining time is moved by its

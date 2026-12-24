@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Reading a CLI session's JSONL transcript from its end: the newest entry of a kind, and whether
 the session stopped on a failure it cannot recover from by itself (`session_outage`).
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Host-keyed file bridges (`bridge:<host>`), host-stamped links, legacy shared-worker resolution,
 and same-host-name collision protection (#6575 / Venus #91629)."""
 

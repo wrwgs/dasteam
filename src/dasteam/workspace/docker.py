@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`scripts/create-docker-workspace`: the workspace of `create.py` inside one Docker container
 (docs/docker-workspace.md).
 

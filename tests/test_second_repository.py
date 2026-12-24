@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A job's second repository (`queue.toml` `[repositories]`): its checkout, as it is at submit,
 becomes a commit of its own; a worker runs the job against a checkout of each commit, the
 variable naming the second one; its contents are part of a build's source identity."""

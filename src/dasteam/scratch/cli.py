@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam scratch report|plan|apply|gc`: scratch trees, sized reports and guarded cleanup, and
 the pruning of Lake caches. `msg scratch` and `dasteam tree gc` are its aliases for one release:
 each runs the same code and names this command."""

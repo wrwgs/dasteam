@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The tests of dasteam.
 
 Importing this package (`python -m unittest discover -s tests -t .`, or `python -m unittest

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A slow store call or daemon request leaves one line that says where its time went (`store/slowlog.py`)."""
 
 from __future__ import annotations

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The tick event keeps each worker's host CPU as the worker measured it: the host's busy cores,
 the queue's, the CPU beside the queue and the throttled cores (docs/queue.md, "Host CPU in the tick
 event")."""

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Write sets conflict only in the tree where both runs land: one checkout on one host (Q2).
 
 Runs in different checkouts, or on different hosts, may write the same submitted paths without

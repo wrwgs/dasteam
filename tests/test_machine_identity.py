@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """One machine name and the machine's worker data under `[machine]`; the archive transfer's
 forced ssh command (`bin/dasteam-archive-send`) accepts exactly what `archive.source_command` sends."""
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A member's second `msg wait` queues behind the live listener and takes over when it ends
 (never refused while the live one may be about to return); one waiter may queue, a third is refused."""
 

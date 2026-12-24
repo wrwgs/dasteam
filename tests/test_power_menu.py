@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Terminal card power-button drop-down (Start / Stop / Restart / Reset, no fresh) & card icon glyphs in `web_page.html`."""
 
 from __future__ import annotations

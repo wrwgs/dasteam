@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Why a host takes no work: the plan counts, per host, the ready shards it could take, those
 whose host it is, those it starts, and why each other one does not start there
 (`PlanResult.host_waits`); the dispatcher logs it as the `host_waits` event when it changes, at

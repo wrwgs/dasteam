@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Containment: cgroup v2 only where it is set up for dasteam, the POSIX backend otherwise."""
 
 from __future__ import annotations

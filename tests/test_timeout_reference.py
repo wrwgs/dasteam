@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Timeouts in seconds of the queue's reference machine (`queue/speed.py`, docs/queue.md
 "Timeouts per machine"): each machine scales them by its measured single-thread speed against the
 reference's, never below 1 nor above 3; a machine's speed is the minimum of its measurements of 7

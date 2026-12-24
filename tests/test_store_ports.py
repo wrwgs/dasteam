@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Sockets piling up towards the store server: the count, the `store_ports` alert of `dasteam serve`
 and `scripts/restart-store-container`, which does not leave a published port connected to itself."""
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Project queue manifest (`queue.toml`) discovery, resolution, and recipe compilation."""
 
 from __future__ import annotations

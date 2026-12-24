@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """One instance of a daemon per `$DASTEAM_HOME`: an exclusive `flock` on a lock file there.
 
 The lock file also names its holder (host, pid, command, the commit of its code) so that `dasteam up` can say where

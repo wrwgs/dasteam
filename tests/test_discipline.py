@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tool backstops for team discipline: status nudges, no ACK mail, leftover sub-agents, idle
 members, stuck tasks, and the CLI fixes found in the transcript analysis."""
 

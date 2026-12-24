@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A worker measures the queue's own CPU over the host sample's interval, so shards that end
 between two heartbeats are not booked as load beside the queue."""
 

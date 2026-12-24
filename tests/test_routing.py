@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Who receives what, as things are when it is sent: members who are there, stand-ins for those
 who are not, finished sessions cleaned up however they end, and the monitor's alert routing."""
 

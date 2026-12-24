@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Memory pressure alerts must survive monitor passes and ignore shard cap kills."""
 import tempfile
 import unittest

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The queue's git repositories over the store server (`daemon/gitserve.py`; docs/deployment.md, "Git
 server and checkouts"): fetch and push through `/git/<queue>/` with the store's bearer token; without
 it 401 and no git process; a path that is not a repository endpoint under the queue's `git_root`

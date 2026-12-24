@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The history of finished runs is kept from tick to tick (`Dispatcher._current_history`,
 `History.advance`): after any appends, a window that moves, deletions, changes and runs recorded out
 of order it equals a history built from the whole window, and a tick reads only the runs recorded

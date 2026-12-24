@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The jobs a dispatcher's tick works on (`LocalStore.tick_jobs`): every running job, however many
 jobs are active, every job to cancel, and the first active ones by class, then age. A tick once took the newest 200 active jobs: a burst
 of submits pushed the older running jobs out of it, and it had their shards killed as orphans

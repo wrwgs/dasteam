@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for #6501 PR 3: path stamping, CLI/TUI OSC 8 hyperlinks, and Venus #89995 end-to-end scenarios."""
 
 from __future__ import annotations

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`[machine] only = [<capability>...]`: the machine's worker publishes it, and the plan places on
 that machine only the shards that require one of those capabilities, and the builds such a shard
 needs there. A shard that requires none of them never goes there; when no other host may take it

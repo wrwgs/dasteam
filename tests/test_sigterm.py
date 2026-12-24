@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Supervised services end cleanly on SIGTERM: `docker stop`, `docker restart` and a supervisor's stop
 send it, and a process that ignores it (Python as PID 1 has no default action) is killed after the
 grace period. The dashboard (`dasteam top --http`), terminal bridge (`dasteam managed serve`) and

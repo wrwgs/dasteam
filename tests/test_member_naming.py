@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A blank add (docs/managed.md, "A member named by the model"): the CLI's model names the member
 in the theme of the team's names. The model call is faked only at its seam, `Managed(ask_model=...)`;
 `run_model`, the real call, is run against stand-in executables."""

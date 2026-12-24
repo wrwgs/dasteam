@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Archive transfer in the plan (docs/scheduling.md, "Archive transfer"): a host that lacks a build's
 outputs fetches them as an archive packed on the host that built them when that is done sooner
 than building them there; a pack is asked once per (job, build, source host), however many hosts

@@ -44,3 +44,4 @@ The generator discovers every `tests/test_*.py` module exactly once, derives `no
 
 Run this from the checkout to test: static recipes have no `tree` parameter, so the directory containing its `queue.toml` is the job workspace. A shard that runs only some test modules requires `node`, `torch`, or `browser` when one of them uses it and the dispatcher defines that capability.
 For CLI changes, also smoke-test `bin/dasteam`, `bin/msg`, and `bin/queue` with `PYTHONPATH` unset.
+Every tracked first-party source file must carry the 3-line Apache-2.0 license header (enforced by `tests/test_license_headers.py`).

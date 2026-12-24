@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """What is left of host trees: the placement fields the queue ignores, the path rewrite into a
 checkout (`rewrite.rewrite_run_spec`), and the schema upgrades. A worker runs no shard in a host
 tree: every shard runs in a checkout of its job's commit (`test_checkouts`)."""

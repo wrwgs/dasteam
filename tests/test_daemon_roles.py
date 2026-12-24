@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """One monitor and one dispatcher: lock files naming their holder, and `dasteam up|down|restart|status`."""
 
 from __future__ import annotations
