@@ -57,6 +57,11 @@ const document = { documentElement: { clientWidth: 0 }, querySelector: () => mai
 const term = { cards: new Map() };
 const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
 term.cards.set(ada.id, ada);
+const fileCards = new Map();
+const f1 = { id: "file:host:box-a:/w/a.md", box: new Node("section", "fcard-a") };
+const f2 = { id: "file:host:box-b:/w/b.md", box: new Node("section", "fcard-b") };
+fileCards.set(f1.id, f1);
+fileCards.set(f2.id, f2);
 """
 
 
@@ -78,9 +83,9 @@ assert.ok(rec.cols.every(c => c.cards.every(x => x.h === null)));
 // column at least a new column's width.
 assert.deepEqual(cols(L.layoutDefault(["team", "queue", "prs"], 1600)), [["team", "queue", "prs"]]);
 assert.deepEqual(L.layoutDefault(BASE, 500).cols.map(c => c.w), [340, 340]);
-// The minimum sizes, by card (a terminal card by its kind).
-assert.deepEqual(["queue", "team", "messages", "tasks", "alerts", "prs", "term:t/ada", "file"].map(L.cardMin),
-                 [[390, 200], [255, 160], [340, 200], [340, 160], [255, 120], [340, 120], [660, 240], [480, 240]]);
+// The minimum sizes, by card (a terminal card and each dynamic file card by its kind).
+assert.deepEqual(["queue", "team", "messages", "tasks", "alerts", "prs", "term:t/ada", "file", "file:host:box-a:/w/a.md"].map(L.cardMin),
+                 [[390, 200], [255, 160], [340, 200], [340, 160], [255, 120], [340, 120], [660, 240], [480, 240], [480, 240]]);
 // A column is as wide as the user made it, at least its widest card's minimum; a drag below the
 // minimum stops at it, for a column's width and for a card's height alike.
 rec = L.layoutDefault(BASE, 1000);
@@ -422,8 +427,8 @@ assert.deepEqual([layoutCardMinHeight(tall, "prs"), tall.style.height], [120, "3
 // A card whose body fills its height (terminal, file view) measures tiny when sized: its table
 // minimum stays.
 const filled = fakeCard(30);
-assert.deepEqual(["term:t/ada", "file"].map(id => layoutCardMinHeight(filled, id)), [240, 240]);
-assert.deepEqual(["term:t/ada", "file", "prs", "queue"].map(id => cardFills(id)), [true, true, false, false]);
+assert.deepEqual(["term:t/ada", "file", "file:host:box-a:/w/a.md"].map(id => layoutCardMinHeight(filled, id)), [240, 240, 240]);
+assert.deepEqual(["term:t/ada", "file", "file:host:box-a:/w/a.md", "prs", "queue"].map(id => cardFills(id)), [true, true, true, false, false]);
 const plan = (...cs) => ({ phone: false, cols: cs.map(([id, width, cards]) => ({ id, width, cards: cards.map(c => typeof c === "string" ? { id: c, h: null } : c) })) });
 const shape = () => main.children.map(w => [w._col, w._box.children.map(s => s.id)]);
 moved.length = 0;
@@ -466,7 +471,8 @@ assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, 
 // A window 1600 px wide whose vertical scrollbar takes 15 px: the columns' room is 1585 px.
 const innerWidth = 1600;
 document.documentElement.clientWidth = 1585;
-const snap = {}, fileView = { open: false }, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
+const snap = {}, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
+fileCards.clear();
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, narrowLayout = () => false, layoutHeight = () => 0, ui = { topic: null };
 eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "layoutState"]
        .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
