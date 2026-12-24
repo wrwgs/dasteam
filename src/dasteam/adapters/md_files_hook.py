@@ -1,10 +1,12 @@
 """PostToolUse hook for Claude Code and Codex: record `.md`/`.markdown` files written or read.
 
-- **Zero overhead on non-`.md` tool calls:** its installed shell command (`md_files_command`) filters
-  stdin JSON with a POSIX `case` match before ever starting Python.
+- **Zero overhead on non-`.md` or non-file tool calls:** its installed shell command
+  (`md_files_command`) checks both for `.md`/`.markdown` and for a handled JSON `tool_name` with
+  pure POSIX `sh` before ever starting Python.
 - **Claude Code:** matches `Write|Edit|Read` (excluding `NotebookEdit`).
 - **Codex:** matches patch/write and read tools (`apply_patch` Add/Update/Move lines, `read_file`, etc.).
-- **Fail-open strictly:** always exits 0, prints nothing, never blocks a tool call.
+- **Fail-open strictly:** always exits 0, prints nothing, never blocks a tool call, and waits at
+  most `STORE_LIMIT_S` (2 s) for the store.
 - **Kill switch:** `DASTEAM_MD_HOOK=off` (or `0`, `false`).
 """
 
@@ -14,6 +16,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,16 +27,44 @@ from ..store.client import open_store
 MD_HOOK_CLIS = ("claude", "codex")
 MD_SUFFIXES = frozenset({".md", ".markdown"})
 
+# How long a tool call waits for the store. The store's own limits are longer (a locked database 5 s, an
+# HTTP store 30 s and more), and the CLI stops the hook only after 10 s.
+STORE_LIMIT_S = 2.0
+
 _CODEX_PATCH_LINE_RE = re.compile(r"^\*\*\*\s+(Add File|Update File|Move to):\s*(.+?)\s*$", re.M)
 _CODEX_WRITE_TOOLS = frozenset({"write", "write_file", "create_file", "edit", "edit_file", "multiedit"})
 _CODEX_READ_TOOLS = frozenset({"read", "read_file", "view_file", "open_file"})
+_CODEX_TAIL_TOOLS = tuple(sorted({"patch", *_CODEX_WRITE_TOOLS, *_CODEX_READ_TOOLS}))
+
+
+def _ci_glob(word: str) -> str:
+    return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in word)
+
+
+def _tool_case_pattern(cli: str) -> str:
+    if cli == "claude":
+        return "Read|Edit|Write"
+    pats = [f"*{_ci_glob('apply_patch')}*"]
+    pats.extend(f"*.{_ci_glob(name)}" for name in _CODEX_TAIL_TOOLS)
+    return "|".join(pats)
 
 
 def md_files_command(bin_cmd: str, cli: str) -> str:
-    """Shell-filtered PostToolUse command: starts Python only when stdin names `.md` or `.markdown`."""
+    """Shell-filtered PostToolUse command: starts Python only for handled tools whose stdin names `.md`/`.markdown`."""
+    match_target = '"$t"' if cli == "claude" else '".$t"'
+    tool_pat = _tool_case_pattern(cli)
     return (
         'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
-        f"printf '%s' \"$p\" | {bin_cmd} hook md-files {cli};; esac"
+        't=${p#*[{, ]\'"tool_name"\'}; '
+        'if [ "$t" != "$p" ]; then '
+        't=${t#"${t%%[! ]*}"}; '
+        'case "$t" in :*) '
+        't=${t#:}; t=${t#"${t%%[! ]*}"}; '
+        'case "$t" in \'"\'*) '
+        't=${t#\'"\'}; t=${t%%\'"\'*}; '
+        f'case {match_target} in {tool_pat}) '
+        f"printf '%s' \"$p\" | {bin_cmd} hook md-files {cli};; esac;; "
+        'esac;; esac; fi;; esac'
     )
 
 
@@ -195,11 +226,20 @@ def evaluate_md_files(payload: dict[str, Any], config: DasteamConfig, cli: str) 
 
 def run_md_files_hook_cli(cli: str, config: DasteamConfig) -> int:
     """Read the PostToolUse hook's stdin JSON, record matching `.md` files, and always exit 0."""
+    def evaluate() -> None:
+        try:
+            evaluate_md_files(payload, config, cli)
+        except Exception:
+            pass  # strictly fail open
+
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if isinstance(payload, dict):
-            evaluate_md_files(payload, config, cli)
+            # A daemon thread: one still waiting for the store does not keep the process.
+            worker = threading.Thread(target=evaluate, daemon=True)
+            worker.start()
+            worker.join(STORE_LIMIT_S)
     except Exception:
         pass  # strictly fail open
     return 0

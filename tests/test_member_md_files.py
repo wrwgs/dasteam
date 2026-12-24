@@ -7,9 +7,12 @@ import http.client
 import io
 import json
 import os
+import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -391,6 +394,230 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
             self.assertEqual(x_entry["matcher"], "*")
         self.assertIn("claude PostToolUse md-files hook unchanged", "\n".join(actions))
         self.assertIn("codex PostToolUse md-files hook unchanged", "\n".join(actions))
+
+    def _timed_hook(self, payload: dict[str, object], cli: str, *args: str) -> tuple[str, float]:
+        begin = time.monotonic()
+        res = subprocess.run(
+            [sys.executable, str(BIN), *args, "hook", "md-files", cli],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        return res.stdout, time.monotonic() - begin
+
+    def test_a_store_that_does_not_answer_lets_the_call_pass_within_the_limit(self) -> None:
+        work = self.tmp / "timeout-work"
+        work.mkdir()
+        target = (work / "note.md").resolve(strict=False)
+        payload = {
+            "session_id": "p-sid",
+            "cwd": str(work),
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(target)},
+            "tool_response": {"type": "create"},
+        }
+        # Control: a live store answers and records the .md file.
+        out, _ = self._timed_hook(payload, "claude", "--home", str(self.home))
+        self.assertEqual(out, "")
+        self.assertEqual([r["path"] for r in self.store.list_member_md_files(agent="Saturn")], [str(target)])
+
+        # Silent store: accepts TCP, never replies (HTTP timeout is 30 s); hook must exit 0 within STORE_LIMIT_S.
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            out, took = self._timed_hook(payload, "claude", "--url", f"http://127.0.0.1:{silent.getsockname()[1]}")
+        self.assertEqual(out, "")
+        self.assertGreater(took, 1.9)
+        self.assertLess(took, 8)
+
+    def test_a_locked_database_lets_the_call_pass_within_the_limit(self) -> None:
+        self.store.close()
+        lock = sqlite3.connect(self.home / "state.db", isolation_level=None)
+        self.addCleanup(lock.close)
+        lock.execute("PRAGMA locking_mode=EXCLUSIVE")
+        lock.execute("BEGIN EXCLUSIVE")
+        payload = {
+            "session_id": "p-sid",
+            "tool_name": "Write",
+            "tool_input": {"file_path": "/tmp/locked.md"},
+            "tool_response": {"type": "create"},
+        }
+        with mock.patch("dasteam.adapters.md_files_hook.STORE_LIMIT_S", 0.5):
+            begin = time.monotonic()
+            self.assertEqual(self._run_hook(payload, cli="claude"), "")
+            self.assertLess(time.monotonic() - begin, 4)  # the database's own limit is 5 s
+
+    def test_codex_shell_filter_rejects_non_file_tools_and_allows_md_tools(self) -> None:
+        from dasteam.adapters.md_files_hook import md_files_command
+
+        marker = self.tmp / "sentinel_started"
+        sentinel = self.tmp / "fake-dasteam"
+        sentinel.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8")
+        sentinel.chmod(0o755)
+
+        codex_probe = md_files_command(shlex.quote(str(sentinel)), "codex")
+        non_file_payloads: list[tuple[str, str]] = [
+            (
+                "shell_command listing README.md",
+                json.dumps({
+                    "session_id": "c-sid",
+                    "tool_name": "shell_command",
+                    "tool_input": {"command": "ls"},
+                    "tool_response": "README.md\nDESIGN.md\n",
+                }),
+            ),
+            (
+                "exec_command compact JSON with .md in output",
+                json.dumps(
+                    {
+                        "session_id": "c-sid",
+                        "tool_name": "exec_command",
+                        "tool_input": {"cmd": "git status"},
+                        "tool_response": "modified: docs/dashboard.md",
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+            (
+                "Bash mentioning apply_patch and .markdown in response",
+                json.dumps({
+                    "session_id": "c-sid",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "grep md README.md"},
+                    "tool_response": "apply_patch read_file README.markdown",
+                }),
+            ),
+            (
+                "grep with escaped tool_name in response before real tool_name",
+                '{"tool_response":"\\"tool_name\\": \\"apply_patch\\" README.md","tool_name":"grep","session_id":"c-sid"}',
+            ),
+            (
+                "NotebookEdit on .md",
+                json.dumps({"session_id": "c-sid", "tool_name": "NotebookEdit", "tool_input": {"notebook_path": "nb.md"}}),
+            ),
+            (
+                "substring-only tool name thread_read",
+                json.dumps({"session_id": "c-sid", "tool_name": "thread_read", "tool_input": {"path": "notes.md"}}),
+            ),
+            (
+                "null tool_name with apply_patch and .md in response",
+                json.dumps({"session_id": "c-sid", "tool_name": None, "tool_response": "apply_patch README.md"}),
+            ),
+            (
+                "missing tool_name key with .md in response",
+                json.dumps({"session_id": "c-sid", "tool_response": "apply_patch README.md"}),
+            ),
+        ]
+        for label, raw in non_file_payloads:
+            with self.subTest(rejected=label):
+                res = subprocess.run(["/bin/sh", "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
+                self.assertEqual((res.returncode, res.stderr), (0, ""))
+                self.assertFalse(marker.exists(), f"shell filter started Python for {label}")
+
+        # Claude shell filter also rejects non-file tools (e.g. Bash/NotebookEdit) mentioning .md.
+        claude_probe = md_files_command(shlex.quote(str(sentinel)), "claude")
+        for tool in ("Bash", "NotebookEdit", "Grep"):
+            raw = json.dumps({"session_id": "p-sid", "tool_name": tool, "tool_response": "README.md"})
+            res = subprocess.run(["/bin/sh", "-c", claude_probe], input=raw, capture_output=True, text=True, timeout=15)
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            self.assertFalse(marker.exists(), f"claude shell filter started Python for {tool}")
+
+        # Real Codex .md tools pass the shell filter, invoke bin/dasteam, and record the files.
+        work = self.tmp / "codex-filter-work"
+        work.mkdir()
+        codex_real = md_files_command(f"{shlex.quote(sys.executable)} {shlex.quote(str(BIN))} --home {shlex.quote(str(self.home))}", "codex")
+        patch_with_quoted_tool = (
+            "*** Begin Patch\n"
+            "*** Add File: patched.md\n"
+            '+"tool_name": "shell_command"\n'
+            "*** End Patch\n"
+        )
+        real_payloads: list[tuple[str, str]] = [
+            (
+                "apply_patch compact with tool_input before tool_name",
+                json.dumps(
+                    {
+                        "tool_input": {"patch": patch_with_quoted_tool},
+                        "session_id": "c-sid",
+                        "cwd": str(work),
+                        "tool_name": "apply_patch",
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+            (
+                "namespaced functions.write_file",
+                json.dumps({
+                    "session_id": "c-sid",
+                    "cwd": str(work),
+                    "tool_name": "functions.write_file",
+                    "tool_input": {"file_path": "written.md"},
+                }),
+            ),
+            (
+                "edit_file on .markdown",
+                json.dumps({
+                    "session_id": "c-sid",
+                    "cwd": str(work),
+                    "tool_name": "edit_file",
+                    "tool_input": {"path": "edited.markdown"},
+                }),
+            ),
+            (
+                "mixed-case namespaced functions.Read_File",
+                json.dumps(
+                    {
+                        "session_id": "c-sid",
+                        "cwd": str(work),
+                        "tool_name": "functions.Read_File",
+                        "tool_input": {"path": "read.md"},
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+        ]
+        for label, raw in real_payloads:
+            with self.subTest(allowed=label):
+                marker.unlink(missing_ok=True)
+                res_probe = subprocess.run(["/bin/sh", "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
+                self.assertEqual((res_probe.returncode, res_probe.stderr), (0, ""))
+                self.assertTrue(marker.exists(), f"shell filter dropped real Codex tool: {label}")
+
+                res_real = subprocess.run(["/bin/sh", "-c", codex_real], input=raw, capture_output=True, text=True, timeout=30)
+                self.assertEqual((res_real.returncode, res_real.stderr, res_real.stdout), (0, "", ""))
+
+        rows = {r["path"]: r for r in self.store.list_member_md_files(agent="Mars")}
+        patched_p = str((work / "patched.md").resolve(strict=False))
+        written_p = str((work / "written.md").resolve(strict=False))
+        edited_p = str((work / "edited.markdown").resolve(strict=False))
+        read_p = str((work / "read.md").resolve(strict=False))
+        self.assertEqual(set(rows), {patched_p, written_p, edited_p, read_p})
+        self.assertTrue(rows[patched_p]["created"])
+        self.assertTrue(rows[written_p]["created"])
+        self.assertIsNotNone(rows[edited_p]["last_write_at"])
+        self.assertIsNone(rows[read_p]["last_write_at"])
+        self.assertIsNotNone(rows[read_p]["last_read_at"])
+
+        # Upgrading an existing PR #373 Codex hook via dasteam install updates it in-place (no duplicate).
+        upgrade_home = self.tmp / "upgrade-home"
+        codex_hooks = upgrade_home / ".codex" / "hooks.json"
+        codex_hooks.parent.mkdir(parents=True)
+        old_cmd = (
+            'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
+            f"printf '%s' \"$p\" | {shlex.quote(str(BIN))} hook md-files codex;; esac"
+        )
+        codex_hooks.write_text(
+            json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": old_cmd, "timeout": 10}]}]}}),
+            encoding="utf-8",
+        )
+        first = install_cli_integrations(["codex"], home_dir=upgrade_home)
+        self.assertIn("codex PostToolUse md-files hook updated", "\n".join(first))
+        cfg = json.loads(codex_hooks.read_text(encoding="utf-8"))
+        entries = [e for e in cfg["hooks"]["PostToolUse"] if "hook md-files codex" in e["hooks"][0]["command"]]
+        self.assertEqual(len(entries), 1)
+        self.assertNotEqual(entries[0]["hooks"][0]["command"], old_cmd)
+        second = install_cli_integrations(["codex"], home_dir=upgrade_home)
+        self.assertIn("codex PostToolUse md-files hook unchanged", "\n".join(second))
 
 
 class TestBridgeScanFallbackAndDashboardMerge(unittest.TestCase):
