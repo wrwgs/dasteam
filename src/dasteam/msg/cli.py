@@ -17,6 +17,7 @@ from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
+from ..file_links import dashboard_base_url, linkify_terminal_refs, machine_name, stamp_local_paths
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
 from ..store.client import open_store
@@ -65,6 +66,30 @@ class MsgParser(StrictParser):
 
 def _is_done(status: str | None) -> bool:
     return (status or "").strip().upper().startswith("[DONE]")
+
+
+_STAMP_BRIEF_FIELDS = ("goal", "done", "checks", "tree")
+
+
+def _stamp_text(config: DasteamConfig, text: str) -> str:
+    return stamp_local_paths(text, machine_name(config)) if text else text
+
+
+def _stamp_opt(config: DasteamConfig, text: str | None) -> str | None:
+    return _stamp_text(config, text) if text is not None else None
+
+
+def _stamp_brief(config: DasteamConfig, brief: dict[str, str]) -> dict[str, str]:
+    if not brief:
+        return brief
+    host = machine_name(config)
+    return {k: (stamp_local_paths(v, host) if k in _STAMP_BRIEF_FIELDS and v else v) for k, v in brief.items()}
+
+
+def _linkify_tty(config: DasteamConfig, text: str) -> str:
+    if not text or not sys.stdout.isatty():
+        return text
+    return linkify_terminal_refs(text, dashboard_base_url(config), enabled=True)
 
 
 def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str], *, keep_all: bool = False) -> list[str]:
@@ -900,7 +925,7 @@ def cmd_leave_retire(*, args, cmd, config, store, tz) -> int | None:
 
 def cmd_brief(*, args, cmd, config, store, tz) -> int | None:
     """`brief`."""
-    print(_brief(store, config, args.task_id))
+    print(_linkify_tty(config, _brief(store, config, args.task_id)))
     return 0
 
 
@@ -1063,6 +1088,8 @@ def cmd_send(*, args, cmd, config, store, tz) -> int | None:
             "`msg status`; if a reader must act, say what (or send with --force \"<reason>\")"
         )
 
+    body = _stamp_text(config, body)
+
     attachments: list[dict[str, Any]] = []
     if args.attach:
         from ..store.artifacts import ArtifactStore
@@ -1177,12 +1204,15 @@ def cmd_check(*, args, cmd, config, store, tz) -> int | None:
         )
         return 0
     print(
-        format_delivery_batch(
-            res["messages"],
-            passive_pending=res["passive_pending"],
-            headlines_only=args.headlines,
-            inline_budget=config.wait_inline_budget,
-            tz=tz,
+        _linkify_tty(
+            config,
+            format_delivery_batch(
+                res["messages"],
+                passive_pending=res["passive_pending"],
+                headlines_only=args.headlines,
+                inline_budget=config.wait_inline_budget,
+                tz=tz,
+            ),
         )
     )
     return 0
@@ -1226,12 +1256,15 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
             _emit_json(res)
         else:
             print(
-                format_delivery_batch(
-                    res["messages"],
-                    passive_pending=res.get("passive_pending", 0),
-                    headlines_only=args.headlines,
-                    inline_budget=config.wait_inline_budget,
-                    tz=tz,
+                _linkify_tty(
+                    config,
+                    format_delivery_batch(
+                        res["messages"],
+                        passive_pending=res.get("passive_pending", 0),
+                        headlines_only=args.headlines,
+                        inline_budget=config.wait_inline_budget,
+                        tz=tz,
+                    ),
                 )
             )
     elif rc == 2 and slice_s:
@@ -1313,7 +1346,9 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
             raise UsageError("--reply takes only the text")
         if not text:
             raise UsageError(f'msg ask-owner --reply {args.reply} "<text>"')
-        res = store.reply_owner_question(question_id=args.reply, by=agent or "", text=text, session_id=sid)
+        res = store.reply_owner_question(
+            question_id=args.reply, by=agent or "", text=_stamp_text(config, text), session_id=sid
+        )
         if args.json:
             _emit_json(res)
         else:
@@ -1336,7 +1371,7 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
     if opts is not None and not opts:
         raise UsageError("--options needs at least one option")
     res = store.ask_owner(
-        topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=text,
+        topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=_stamp_text(config, text),
         options=opts, task_id=args.task,
         session_id=sid,
     )
@@ -1353,7 +1388,7 @@ def cmd_read(*, args, cmd, config, store, tz) -> int | None:
     if args.json:
         _emit_json(msgs)
     else:
-        print("\n\n".join(format_message_full(m, tz) for m in msgs))
+        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz) for m in msgs)))
     return 0
 
 
@@ -1364,9 +1399,9 @@ def cmd_thread(*, args, cmd, config, store, tz) -> int | None:
         _emit_json(msgs)
     elif args.compact:
         for m in msgs:
-            print(format_message_headline(m, tz))
+            print(_linkify_tty(config, format_message_headline(m, tz)))
     else:
-        print("\n\n".join(format_message_full(m, tz) for m in msgs))
+        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz) for m in msgs)))
     return 0
 
 
@@ -1386,7 +1421,8 @@ def cmd_search(*, args, cmd, config, store, tz) -> int | None:
         _emit_json(msgs)
     else:
         for m in msgs:
-            print(format_message_full(m, tz) if args.full else format_message_headline(m, tz))
+            rendered = format_message_full(m, tz) if args.full else format_message_headline(m, tz)
+            print(_linkify_tty(config, rendered))
     return 0
 
 
@@ -1403,11 +1439,11 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
             assigner=agent or "",
             priority=args.prio,
             ack_minutes=args.ack_min,
-            summary=args.summary,
+            summary=_stamp_text(config, args.summary),
             notify=not args.no_notify,
             kind=args.kind,
             pr=_pr_ref(args.pr),
-            brief=_brief_args(args),
+            brief=_stamp_brief(config, _brief_args(args)),
             level=args.level,
         )
         if args.json:
@@ -1440,14 +1476,14 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
             task_id=args.task_id,
             state=args.state,
             owner=args.owner,
-            summary=args.summary,
+            summary=_stamp_opt(config, args.summary),
             kind=args.kind,
             priority=args.prio,
             title=args.title,
             pr="" if args.no_pr else _pr_ref(args.pr),
             actor=agent,
             ack_minutes=args.ack_min,
-            brief=_brief_args(args),
+            brief=_stamp_brief(config, _brief_args(args)),
             level=args.level,
         )
         if args.json:
@@ -1474,14 +1510,17 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
         if args.json:
             _emit_json(t)
         else:
-            print(_task_line(t))
-            print(f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""))
+            lines = [
+                _task_line(t),
+                f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""),
+            ]
             if t["summary"]:
-                print(f"  {t['summary']}")
+                lines.append(f"  {t['summary']}")
             for k, v in (t.get("brief") or {}).items():
-                print(f"  {k}: {v}")
+                lines.append(f"  {k}: {v}")
             for e in t["events"]:
-                print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
+                lines.append(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
+            print(_linkify_tty(config, "\n".join(lines)))
         return 0
 
 

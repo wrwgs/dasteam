@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
+from ..file_links import dashboard_base_url, linkify_terminal_refs, machine_name, stamp_local_paths
 from ..machine_names import MachineNames, display_names, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
@@ -218,7 +219,14 @@ def _asked_words(job: dict[str, Any]) -> str:
     return " and ".join(w for w, on in (("high priority", high), ("a whole host", excl)) if on)
 
 
-def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: str | None = None) -> None:
+def _linkify_tty(config: DasteamConfig, text: str) -> str:
+    if not text or not sys.stdout.isatty():
+        return text
+    return linkify_terminal_refs(text, dashboard_base_url(config), enabled=True)
+
+
+def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: str | None = None,
+                      *, machine: str | None = None) -> None:
     """Ask the team's architects to decide on `job`'s exclusive shards and/or its high priority,
     on behalf of `asker` (default: the job's submitter; else whoever raised it with `queue prio`)."""
     team = job["team"]
@@ -241,6 +249,9 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
     if job.get("busy_admission") == "admitted":
         deny_note = " (while the queue is busy, this refuses the job)"
     lines.append(f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\"{deny_note}")
+    body = "\n".join(lines)
+    if machine:
+        body = stamp_local_paths(body, machine)
     route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
     msg = store.send_message(
         topic=team,
@@ -248,7 +259,7 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
         to=route["to"],
         kind="approval",
         subject=f"[queue] {asker} asks for {_asked_words(job)}: job {job['id']}",
-        body="\n".join(lines),
+        body=body,
         job_id=job["id"],
     )
     if msg and msg.get("id") is not None:
@@ -258,7 +269,7 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: s
             pass
 
 
-def _tell_managers_of_pin(store: Any, queue_name: str, job: dict[str, Any]) -> str:
+def _tell_managers_of_pin(store: Any, queue_name: str, job: dict[str, Any], *, machine: str | None = None) -> str:
     """Tell the managers of the pinned `job`'s team of its pin: one passive mail (fyi: it wakes no
     one) from the queue for the job, naming who pinned it, the job, the host and the reason.
     Returns the submit's note: to whom it went, or why to no one (the job has no team, its team
@@ -269,6 +280,9 @@ def _tell_managers_of_pin(store: Any, queue_name: str, job: dict[str, Any]) -> s
         if not managers:
             why = "the job has no team" if team == "default" else f"team {team} has no manager"
             return f"pinned to {pin['host']}; no manager is told of the pin: {why}"
+        body = f"{job['who']} pinned job {job['id']} ({job['label']}) to {pin['host']}: {pin['reason']}"
+        if machine:
+            body = stamp_local_paths(body, machine)
         store.send_message(
             topic=team,
             sender=f"queue.{queue_name}",
@@ -276,7 +290,7 @@ def _tell_managers_of_pin(store: Any, queue_name: str, job: dict[str, Any]) -> s
             kind="queue-pin",
             priority="fyi",
             subject=f"[queue] {job['who']} pinned job {job['id']} to {pin['host']}",
-            body=f"{job['who']} pinned job {job['id']} ({job['label']}) to {pin['host']}: {pin['reason']}",
+            body=body,
             job_id=job["id"],
         )
     except Exception as e:  # the job is queued: a mail that failed does not undo it
@@ -297,7 +311,7 @@ def _pending_words(job: dict[str, Any]) -> str:
     return "; it runs as medium until an architect approves high"
 
 
-def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool) -> int:
+def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool, *, machine: str | None = None) -> int:
     job = store.get_job(job_id=args.job_id)
     if not job:
         raise UsageError(f"job {args.job_id!r} not found")
@@ -319,6 +333,9 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
     else:
         verdict = "denied (the job is cancelled)" if excl else "denied (the job runs as medium)"
     what = " and ".join(w for w, on in (("high priority", high), ("the exclusive shards", excl)) if on)
+    body = f"{me} {verdict} {what} of job {job['id']} ({job['label']})" + (f": {words}" if words else ".")
+    if machine:
+        body = stamp_local_paths(body, machine)
     route = store.route_recipients(topic=job["team"], agents=[job["notify_to"] or job["who"]])
     store.send_message(
         topic=job["notify_topic"] or job["team"],
@@ -326,14 +343,14 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
         to=route["to"],
         kind="approval",
         subject=f"[queue] job {job['id']} {verdict.split(' ')[0]} by {me}",
-        body=f"{me} {verdict} {what} of job {job['id']} ({job['label']})" + (f": {words}" if words else "."),
+        body=body,
     )
     print(f"{job['id']} {verdict.split(' ')[0]}")
     return 0
 
 
 def change_prio(store: Any, queue_name: str, *, job_id: str, prio: str, who: str,
-                reason: str | None = None, as_owner: bool = False) -> dict[str, Any]:
+                reason: str | None = None, as_owner: bool = False, machine: str | None = None) -> dict[str, Any]:
     """Move a queued or running job to class `prio` on behalf of `who`: `queue prio`, and the
     dashboard's job menu for the owner. The dispatcher schedules the job's shards that have not
     started in it from its next plan; running shards keep their nice level. Raising to high asks
@@ -375,14 +392,14 @@ def change_prio(store: Any, queue_name: str, *, job_id: str, prio: str, who: str
     job = store.change_job_prio(job_id=jid, prio=new, old=old, by=who, approval=approval, approved_by=approved_by,
                                 reason=reason if new == "high" else None, as_owner=as_owner)
     if approval == "pending" and new == "high":
-        _request_approval(store, queue_name, job, asker=who)
+        _request_approval(store, queue_name, job, asker=who, machine=machine)
     return job
 
 
-def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
+def _change_prio(store: Any, queue_name: str, args: argparse.Namespace, *, machine: str | None = None) -> int:
     """`queue prio` (`change_prio`), as `--who`."""
     job = change_prio(store, queue_name, job_id=args.job_id, prio=args.prio, who=_resolve_who(store, args.who),
-                      reason=args.reason)
+                      reason=args.reason, machine=machine)
     if args.json:
         print(json.dumps(job, indent=2))
     else:
@@ -573,6 +590,9 @@ def _submit_manifest(
     refused = checks.submit_refusals(manifest, unreturned)
     if refused:
         raise UsageError("; ".join(refused) + "; the job is not queued")
+    stamp_host = (machine or "").strip() or host_name()
+    if label:
+        label = stamp_local_paths(label, stamp_host)
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -598,9 +618,9 @@ def _submit_manifest(
         if why is not None:
             notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
     if approval == "pending":
-        _request_approval(store, queue_name, job)
+        _request_approval(store, queue_name, job, machine=stamp_host)
     if manifest.get("pin"):
-        notes.append(_tell_managers_of_pin(store, queue_name, job))
+        notes.append(_tell_managers_of_pin(store, queue_name, job, machine=stamp_host))
     for note in notes:
         print(f"queue: {note}", file=sys.stderr)
     if names is not None:
@@ -1518,32 +1538,34 @@ def cmd_show(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     if args.json:
         print(json.dumps(job, indent=2))
         return 0
+    out_lines: list[str] = []
     if args.full or sid:
-        print(_format_job_oneline(job))
+        out_lines.append(_format_job_oneline(job))
         names = display_names(store, "queue")
         if not sid:
             ended = job["state"] in ("done", "failed", "cancelled")
             hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
             for ln in [*_reason_lines(job, names), *(f"  {h}" for h in hints),
                        *(f"  {r}" for r in results.summaries(job))]:
-                print(ln)
+                out_lines.append(ln)
         for sh in job["shards"]:
             if sid and sh["shard_id"] != sid:
                 continue
             machine = _attempt_machine(sh, names)
-            print(
+            out_lines.append(
                 f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
                 f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
                 f"wall={sh.get('wall_s')}s" + (f" on={machine}" if machine else "")
             )
             log = attempt_files.log_text(store, jid, sh)  # the coordinator's copy
             for ln in (log or "").splitlines()[-args.tail:]:
-                print(f"    | {ln}")
+                out_lines.append(f"    | {ln}")
     else:
-        print(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=display_names(store, "queue"),
-                                tail_lines=args.tail, waits=_writes_waits(job), store=store))
+        out_lines.append(_format_job_brief(job, long_step_s=qcfg.long_step_s, names=display_names(store, "queue"),
+                                           tail_lines=args.tail, waits=_writes_waits(job), store=store))
         for ln in results.summaries(job):
-            print(f"  {ln}")
+            out_lines.append(f"  {ln}")
+    print(_linkify_tty(config, "\n".join(out_lines)))
     return 0
 
 
@@ -1591,12 +1613,12 @@ def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_prio(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`prio`."""
-    return _change_prio(store, queue_name, args)
+    return _change_prio(store, queue_name, args, machine=machine_name(config))
 
 
 def cmd_approve_deny(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`approve`, `deny`."""
-    return _decide(store, queue_name, args, approve=args.cmd == "approve")
+    return _decide(store, queue_name, args, approve=args.cmd == "approve", machine=machine_name(config))
 
 
 def cmd_serve(*, args, bg, config, qcfg, queue_name, store) -> int | None:

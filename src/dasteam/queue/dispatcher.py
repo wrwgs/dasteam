@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
+from ..file_links import machine_name, stamp_local_paths
 from ..machine_names import MachineNames
 from .checks import result_hints
 from .delivered import DeliveredWindows, ShardCredit
@@ -1633,7 +1634,8 @@ class Dispatcher:
                 print(f"queue: result of {what} reaches nobody in {topic}", file=sys.stderr, flush=True)
                 return True
             self.store.send_message(topic=topic, sender=f"queue.{self.queue_name}", to=route["to"], kind=kind,
-                                    subject=subject, body=body, job_id=job_id)
+                                    subject=subject, body=stamp_local_paths(body, machine_name(self.config)),
+                                    job_id=job_id)
             return True
         except Exception as e:
             print(f"queue: result of {what} not delivered: {e}", file=sys.stderr, flush=True)
