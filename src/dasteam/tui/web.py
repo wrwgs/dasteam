@@ -21,7 +21,7 @@ import threading
 import time
 import urllib.parse
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -558,9 +558,10 @@ class Dashboard:
         path: str,
         timeout: float,
         *,
+        body: dict[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
-        """One read-only GET request to `machine`'s file bridge: status, headers and body."""
+        """One request (a POST with `body`) to `machine`'s file bridge: status, headers and body."""
         url, token = self.machine_bridge(machine)
         host, _, port = url.removeprefix("http://").rpartition(":")
         conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
@@ -568,7 +569,8 @@ class Dashboard:
         if headers:
             req_headers.update(headers)
         try:
-            conn.request("GET", path, headers=req_headers)
+            conn.request("GET" if body is None else "POST", path,
+                         body=None if body is None else json.dumps(body).encode(), headers=req_headers)
             resp = conn.getresponse()
             return resp.status, resp.headers, resp.read()
         except OSError as e:
@@ -868,6 +870,28 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             finally:
                 upstream.release()
 
+        def _file_preview(
+            self, get: Callable[[dict[str, str] | None], tuple[int, http.client.HTTPMessage, bytes]],
+        ) -> None:
+            """Answer with a bridge's file preview (`get`, given the headers to send), read-only while
+            `[web] as` is unset."""
+            as_set = bool(dash.ui["as"])
+            fwd_inm = _proxy_if_none_match(self.headers.get("If-None-Match"), as_set=as_set)
+            code, resp_hdrs, raw = get({"If-None-Match": fwd_inm} if fwd_inm else None)
+            etag = _proxy_etag(resp_hdrs.get("ETag"), as_set=as_set)
+            if code == 304:
+                self._not_modified(etag)
+                return
+            try:
+                res = json.loads(raw or b"null")
+            except ValueError:
+                self._json({"error": f"bridge answered {code}"}, 502)
+                return
+            if code == 200 and not as_set and isinstance(res, dict) and "version" in res:
+                del res["version"]
+                res["edit_error"] = "Set [web] as to edit files"
+            self._json(res, code, etag=etag)
+
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
             if not self._host_ok():
                 self._send(403, b"forbidden host\n", "text/plain")
@@ -886,25 +910,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     where = f"/{m.group(3)}/{m.group(2)}?{q}"
                     try:
                         if m.group(3) == "file":
-                            as_set = bool(dash.ui["as"])
-                            fwd_inm = _proxy_if_none_match(self.headers.get("If-None-Match"), as_set=as_set)
-                            hdrs = {"If-None-Match": fwd_inm} if fwd_inm else None
-                            code, resp_hdrs, raw = dash.bridge_http(
+                            self._file_preview(lambda hdrs: dash.bridge_http(
                                 m.group(1).lower(), where, None, timeout=30.0, headers=hdrs,
-                            )
-                            etag = _proxy_etag(resp_hdrs.get("ETag"), as_set=as_set)
-                            if code == 304:
-                                self._not_modified(etag)
-                                return
-                            try:
-                                res = json.loads(raw or b"null")
-                            except ValueError:
-                                self._json({"error": f"bridge answered {code}"}, 502)
-                                return
-                            if code == 200 and not as_set and isinstance(res, dict) and "version" in res:
-                                del res["version"]
-                                res["edit_error"] = "Set [web] as to edit files"
-                            self._json(res, code, etag=etag)
+                            ))
                             return
                         if m.group(3) == "list":
                             code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
@@ -960,19 +968,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     where = f"/host/{kind}?{q}"
                     try:
                         if kind == "file":
-                            inm = self.headers.get("If-None-Match")
-                            hdrs = {"If-None-Match": inm} if inm else None
-                            code, resp_hdrs, raw = dash.machine_http(machine, where, timeout=30.0, headers=hdrs)
-                            etag = resp_hdrs.get("ETag")
-                            if code == 304:
-                                self._not_modified(etag)
-                                return
-                            try:
-                                res = json.loads(raw or b"null")
-                            except ValueError:
-                                self._json({"error": f"bridge answered {code}"}, 502)
-                                return
-                            self._json(res, code, etag=etag)
+                            self._file_preview(lambda hdrs: dash.machine_http(machine, where, timeout=30.0, headers=hdrs))
                             return
                         code, resp_hdrs, body = dash.machine_http(machine, where, timeout=30.0)
                     except Conflict as e:
@@ -1067,27 +1063,33 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             path = self.path.split("?", 1)[0]
             control = re.fullmatch(TERM_RE.pattern + "/control", path)
             save = re.fullmatch(TERM_RE.pattern + "/file", path)
+            machine_save = m if (m := FILE_MACHINE_RE.fullmatch(path)) and m.group(1) == "file" else None
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel") and not any((control, save, add, shell_open, shell_close)):
+                            "/api/jobs/cancel") and not any((control, save, machine_save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= (FILE_BODY_MAX if save else 2 * SEND_MAX):
+                if not 0 < size <= (FILE_BODY_MAX if save or machine_save else 2 * SEND_MAX):
                     raise UsageError("message too long" if size else "empty request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
-                if save:
+                if save or machine_save:
                     fields = {k: req.get(k) for k in ("path", "text", "version")}
                     fields["as"] = dash._acting_owner("saving a file")
                     try:
-                        code, resp_hdrs, raw = dash.bridge_http(
-                            save.group(1).lower(), f"/file/{save.group(2)}", fields, timeout=30.0,
-                        )
+                        if machine_save:
+                            code, resp_hdrs, raw = dash.machine_http(
+                                machine_save.group(2), "/host/file", timeout=30.0, body=fields,
+                            )
+                        else:
+                            code, resp_hdrs, raw = dash.bridge_http(
+                                save.group(1).lower(), f"/file/{save.group(2)}", fields, timeout=30.0,
+                            )
                     except Conflict as e:
                         # A file version conflict arrives as a 409 response from the bridge itself.
                         self._json({"error": str(e)}, 502)

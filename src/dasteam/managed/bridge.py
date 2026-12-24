@@ -5,7 +5,8 @@ of its own; a request is for the team whose bridge token it carries, and names i
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
-images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), lists host
+images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and those a
+cross-machine link names (`/host/file`: read or save; `/host/raw`), lists host
 subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
 STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
@@ -49,7 +50,6 @@ from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
 BRIDGE_SERVICE_FRESH_S = 300.0
-HOST_FILE_EDIT_ERROR = "Open from a member's terminal card to edit"
 # How often the bridge reads each live managed member pane (read-only `capture-pane -p`), and
 # how many consecutive unchanged unrecognised looks without a live listener count as unresponsive.
 SCREEN_INTERVAL_S = 120.0
@@ -347,6 +347,79 @@ def read_regular_file(path: Path, limit: int, *, parent_fd: int | None = None) -
             return st, f.read(limit + 1)
     finally:
         os.close(fd)
+
+
+def _save_request(req: dict[str, Any]) -> tuple[str, str, str, str, bytes]:
+    """The checked path, text, version, dashboard user and UTF-8 bytes of a file save."""
+    path, text, version, actor = (req.get(k) for k in ("path", "text", "version", "as"))
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise UsageError("a valid file path is required")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
+        raise UsageError("a file version is required")
+    if not isinstance(actor, str) or not actor:
+        raise UsageError("a dashboard user is required")
+    actor = owner_name(actor)
+    if not isinstance(text, str):
+        raise UsageError("text is a string")
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise UsageError("saved text must be valid UTF-8") from e
+    check_file_text(Path(path), data)
+    return path, text, version, actor, data
+
+
+def _replace_file(path: Path, target: Path, parent_fd: int, version: str, data: bytes,
+                  resolve: Callable[[], Path]) -> None:
+    """Replace `target` (in the open directory `parent_fd`) if its text is still `version`.
+    `resolve` maps the request's path to its editable file again, just before the rename."""
+    original, current = read_regular_file(target, FILE_MAX, parent_fd=parent_fd)
+    check_file_text(path, current)
+    changed = f"{path} changed since it was read"
+    if hashlib.sha256(current).hexdigest() != version:
+        raise Conflict(changed)
+
+    temp = ".dasteam-save-" + secrets.token_hex(16)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            st = os.fstat(fd)
+            if (st.st_uid, st.st_gid) != (original.st_uid, original.st_gid):
+                os.fchown(fd, original.st_uid, original.st_gid)
+            os.fchmod(fd, stat.S_IMODE(original.st_mode))
+            os.fsync(fd)
+        # Check that the request still names this directory and the file remains as opened.
+        if resolve() != target:
+            raise Conflict(changed)
+        checked_parent_fd = open_directory(target.parent)
+        try:
+            if not os.path.samestat(os.fstat(parent_fd), os.fstat(checked_parent_fd)):
+                raise Conflict(changed)
+        finally:
+            os.close(checked_parent_fd)
+        checked_file = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        if file_signature(checked_file) != file_signature(original):
+            raise Conflict(changed)
+        os.replace(temp, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        try:
+            os.unlink(temp, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _log_file_save(where: dict[str, Any], target: Path, data: bytes, actor: str) -> None:
+    event = {"time": datetime.now(timezone.utc).isoformat(), **where, "path": str(target),
+             "bytes": len(data), "as": actor}
+    print("dasteam managed serve: file save " + json.dumps(event), file=sys.stderr, flush=True)
+
+
+def _saved_response(path: Path, text: str, data: bytes) -> dict[str, Any]:
+    return {"path": str(path), "size": len(data), "truncated": False, "text": text,
+            "version": hashlib.sha256(data).hexdigest()}
 
 
 @dataclass
@@ -899,21 +972,7 @@ class Bridge:
         The bridge serializes saves and rechecks the path and file just before the rename. A process
         outside the bridge can still write in the final check-to-rename interval and lose its change.
         """
-        path, text, version, actor = (req.get(k) for k in ("path", "text", "version", "as"))
-        if not isinstance(path, str) or not path or "\0" in path:
-            raise UsageError("a valid file path is required")
-        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
-            raise UsageError("a file version is required")
-        if not isinstance(actor, str) or not actor:
-            raise UsageError("a dashboard user is required")
-        actor = owner_name(actor)
-        if not isinstance(text, str):
-            raise UsageError("text is a string")
-        try:
-            data = text.encode("utf-8")
-        except UnicodeEncodeError as e:
-            raise UsageError("saved text must be valid UTF-8") from e
-        check_file_text(Path(path), data)
+        path, text, version, actor, data = _save_request(req)
 
         # Keep the pathname/version check and rename together across all dashboard saves, including
         # two members viewing the same directory. Processes outside the bridge do not share this lock.
@@ -925,57 +984,15 @@ class Bridge:
                 target = self._editable_path(p, cwd)
                 parent_fd = open_directory(target.parent)
                 try:
-                    self._replace_file(p, cwd, target, parent_fd, version, data)
+                    _replace_file(p, target, parent_fd, version, data, lambda: self._editable_path(p, cwd))
                 finally:
                     os.close(parent_fd)
             except FileNotFoundError as e:
                 raise NotFound(f"{p}: {e.strerror}") from e
             except OSError as e:
                 raise UsageError(f"cannot save {p}: {e.strerror}") from e
-            event = {"time": datetime.now(timezone.utc).isoformat(), "team": member["topic"],
-                     "member": member["name"], "path": str(target), "bytes": len(data), "as": actor}
-            print("dasteam managed serve: file save " + json.dumps(event), file=sys.stderr, flush=True)
-        return {"path": str(p), "size": len(data), "truncated": False, "text": text,
-                "version": hashlib.sha256(data).hexdigest()}
-
-    def _replace_file(self, path: Path, cwd: Path, target: Path, parent_fd: int,
-                      version: str, data: bytes) -> None:
-        original, current = read_regular_file(target, FILE_MAX, parent_fd=parent_fd)
-        check_file_text(path, current)
-        changed = f"{path} changed since it was read"
-        if hashlib.sha256(current).hexdigest() != version:
-            raise Conflict(changed)
-
-        temp = ".dasteam-save-" + secrets.token_hex(16)
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd)
-        try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(data)
-                output.flush()
-                st = os.fstat(fd)
-                if (st.st_uid, st.st_gid) != (original.st_uid, original.st_gid):
-                    os.fchown(fd, original.st_uid, original.st_gid)
-                os.fchmod(fd, stat.S_IMODE(original.st_mode))
-                os.fsync(fd)
-            # Check that the request still names this directory and the file remains as opened.
-            if self._editable_path(path, cwd) != target:
-                raise Conflict(changed)
-            checked_parent_fd = open_directory(target.parent)
-            try:
-                if not os.path.samestat(os.fstat(parent_fd), os.fstat(checked_parent_fd)):
-                    raise Conflict(changed)
-            finally:
-                os.close(checked_parent_fd)
-            checked_file = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
-            if file_signature(checked_file) != file_signature(original):
-                raise Conflict(changed)
-            os.replace(temp, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        except BaseException:
-            try:
-                os.unlink(temp, dir_fd=parent_fd)
-            except FileNotFoundError:
-                pass
-            raise
+            _log_file_save({"team": member["topic"], "member": member["name"]}, target, data, actor)
+        return _saved_response(p, text, data)
 
     def raw(self, name: str, path: str) -> tuple[str, bytes]:
         """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type and bytes."""
@@ -1013,8 +1030,13 @@ class Bridge:
         return _read_real_file(target, limit)
 
     def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
-        """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+        """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
         return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+
+    def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
+        with self._file_save_lock:
+            return _save_host_file(self.config, self._host_read_roots, req)
 
     def host_raw(self, path: str) -> tuple[str, bytes]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
@@ -1201,7 +1223,7 @@ def _host_file_response(
     *,
     if_none_match: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+    """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
     target = _resolve_host_readable_path(config, roots, path)
     st, data = _read_real_file(target, FILE_MAX)
     if b"\0" in data[:8192]:
@@ -1210,7 +1232,13 @@ def _host_file_response(
     truncated = len(data) > FILE_MAX
     preview = data[:FILE_MAX]
     digest = hashlib.sha256(preview).hexdigest()
-    etag = _file_etag(target, size, truncated, digest, HOST_FILE_EDIT_ERROR)
+    edit_error: str | None = None
+    try:
+        check_file_text(target, data)
+        _check_host_editable(config, target)
+    except UsageError as e:
+        edit_error = str(e)
+    etag = _file_etag(target, size, truncated, digest, edit_error)
     if _etag_matches(if_none_match, etag):
         return etag, None
     return etag, {
@@ -1218,8 +1246,53 @@ def _host_file_response(
         "size": size,
         "truncated": truncated,
         "text": preview.decode("utf-8", "replace"),
-        "edit_error": HOST_FILE_EDIT_ERROR,
+        **({"version": digest} if edit_error is None else {"edit_error": edit_error}),
     }
+
+
+def _check_host_editable(config: DasteamConfig, target: Path) -> None:
+    """Refuse an edit of the readable real file `target` under `[machine] checkouts`, the queue's
+    trees, also where these lie inside another root. Every other read root is editable."""
+    if not config.machine.checkouts:
+        return
+    try:
+        checkouts = Path(config.machine.checkouts).expanduser().resolve(strict=True)
+    except FileNotFoundError:
+        return  # no such directory, so nothing is inside it
+    except (OSError, RuntimeError) as e:
+        raise UsageError(f"{target} cannot be edited: [machine] checkouts does not resolve: {e}") from e
+    if target.is_relative_to(checkouts):
+        raise UsageError(f"{target} is in this machine's checkouts")
+
+
+def _save_host_file(config: DasteamConfig, read_roots: Callable[[], list[Path]], req: dict[str, Any]) -> dict[str, Any]:
+    """Save an existing readable and editable file if its text still matches the version read.
+    The path is the real one the preview returned: a symlink in it is refused, not followed."""
+    path, text, version, actor, data = _save_request(req)
+    p = Path(path)
+
+    def resolve() -> Path:
+        target = _resolve_host_readable_path(config, read_roots(), path)
+        if str(target) != path:
+            raise UsageError(f"{path} is not a real path (a symlink is not followed)")
+        _check_host_editable(config, target)
+        return target
+
+    target = resolve()
+    try:
+        parent_fd = open_directory(target.parent)
+        try:
+            _replace_file(p, target, parent_fd, version, data, resolve)
+        finally:
+            os.close(parent_fd)
+    except FileNotFoundError as e:
+        raise NotFound(f"{p}: {e.strerror}") from e
+    except OSError as e:
+        if e.errno is None:  # `resolve`: no longer inside the read roots
+            raise
+        raise UsageError(f"cannot save {p}: {e.strerror}") from e
+    _log_file_save({"machine": machine_name(config)}, target, data, actor)
+    return _saved_response(target, text, data)
 
 
 def _host_raw(config: DasteamConfig, roots: list[Path], path: str) -> tuple[str, bytes]:
@@ -1368,8 +1441,13 @@ class HostBridge:
         )
 
     def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
-        """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+        """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
         return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+
+    def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
+        with self._file_save_lock:
+            return _save_host_file(self.config, self._host_read_roots, req)
 
     def host_raw(self, path: str) -> tuple[str, bytes]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
@@ -1599,22 +1677,25 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802 (http.server API)
             self.close_connection = True
-            bridge = self._bridge()
-            if bridge is None:
-                return
             path = self.path.split("?", 1)[0]
+            host_save = path == "/host/file"
+            if host_save:
+                if not self._host_authorized():
+                    return
+            elif (bridge := self._bridge()) is None:
+                return
             save = re.fullmatch(FILE_PATH, path)
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= (FILE_BODY_MAX if save else BODY_MAX):
+                if not 0 < size <= (FILE_BODY_MAX if save or host_save else BODY_MAX):
                     raise UsageError("empty or too long request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
                 if m := re.fullmatch(r"/control/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
                     self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
-                elif save:
-                    saved = bridge.save_file(save.group(1), req)
+                elif save or host_save:
+                    saved = served.save_host_file(req) if host_save else bridge.save_file(save.group(1), req)
                     etag = _file_etag(Path(saved["path"]), saved["size"], False, saved["version"], None)
                     self._json(saved, etag=etag)
                 elif path == "/add":
@@ -1628,6 +1709,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     self._json(bridge.close_shell(int(m.group(1)), force))
                 else:
                     self._json({"error": "not found"}, 404)
+            except PermissionError as e:
+                self._json({"error": str(e)}, 403)
             except NotFound as e:
                 self._json({"error": str(e)}, 404)
             except Conflict as e:
