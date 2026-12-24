@@ -67,9 +67,9 @@ A host's memory room is `min(headroom - mem_reserve_gib, queue_mem_room - mem_cg
 A new shard is admitted when the running shards' committed memory plus its own fits the room:
 
 - A command with 3 or more runs that measured their mean memory is expected to hold that mean: its growth term is `max(0, mean - mem)`, its tail the distance from the mean to the bound. A command at its peak only briefly reserves little; a steady one nearly its peak.
-- Otherwise the running shards' uncommitted growth is `min(sum(bound - mem), mem_pending_factor * sum(max(0, typical - mem)) + sqrt(sum(max(0, bound - max(mem, typical))^2)))`.
+- Otherwise the running shards' uncommitted growth is `min(sum(bound - mem), mem_pending_factor * sum(max(0, typical - mem)) + sqrt(sum over families F of (sum over the shards of F of max(0, bound - max(mem, typical)))^2))`: the tails of the shards of one key family add linearly, those of different families in quadrature. A shard without a key family is its own family.
 
-Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty machine admits any need once its room is at least 1 GiB.
+Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. Shards of one key family are not independent: they run the same command on the same fixtures, in the same phase, and peak together (2026-12-24: twelve verify shards of one family were admitted at once because their tails, added as if independent, came to 7 GiB where they add to 24; they then held 42-46 GiB and the host fell below its floor). Their tails therefore add linearly. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty machine admits any need once its room is at least 1 GiB.
 
 With `private_memory_admission`, a qualifying shard's bound is the spread reservation of that level's private typical, and the mapped files of its checkout are one charge beside `committed_mem_gib`: linear, not scaled by `mem_pending_factor`, and outside the tail quadrature ([Versioned memory measurements](#versioned-memory-measurements)).
 
@@ -206,8 +206,8 @@ its private peaks, and the queue charges mapped files once per checkout:
   shards that map disjoint libraries (two packages of one workspace) can need more. Two checkouts
   that share files are both charged.
 - **Commitment.** The machine commits the smaller of two upper bounds of the same memory: the
-  quadrature of each shard's combined reservation, with no tree charge (that reservation contains
-  the shard's mapped files), and the quadrature of the private reservations plus one charge per
+  quadrature of each shard's combined reservation (by key family, as above), with no tree charge (that reservation contains
+  the shard's mapped files), and the same sum of the private reservations plus one charge per
   key. One helper computes both wherever a charge enters, so the private side never commits more
   than the combined one.
 - **With the model**, cores (at least what the history measured) and expected seconds stay the model's; its memory figures, fitted to
