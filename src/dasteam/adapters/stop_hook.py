@@ -19,18 +19,21 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
-import time
-from pathlib import Path
 from typing import Any
 
 from .base import MODEL_NAME_RE
 from .grok import session_model as grok_session_model
 from .launch import adapter
-from .transcript import search_back
+from .transcript import (
+    agy_brain_dir,
+    agy_session_model_effort,
+    agy_transcript_path,
+    codex_rollout_path,
+    transcript_model_effort,
+)
 from ..config import DasteamConfig
-from ..levels import clean_effort, fits, normalize_free
+from ..levels import fits, normalize_free
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
 from ..store.common import LIVE_STATES
@@ -70,51 +73,34 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
-# An entry that may record which model answered (see `_entry_model`).
-_ENTRY_RE = re.compile(rb'"type"\s*:\s*"(?:assistant|turn_context)"')
-
-
-def turn_model_effort(payload: dict[str, Any], *, grok_session_id: str | None = None) -> tuple[str | None, str | None]:
+def turn_model_effort(
+    payload: dict[str, Any],
+    *,
+    grok_session_id: str | None = None,
+    agy_conversation_id: str | None = None,
+) -> tuple[str | None, str | None]:
     """The model the turn ran on and its reasoning effort: the ones of the reply, from the
     transcript (see `transcript_model_effort`), else the hook input's model (`model`; agy:
     `modelName`, also under `common`, which carries agy's effort in the name), which may be an
-    alias, with no effort. Grok can also report its selection through local session metadata."""
-    path = payload.get("transcript_path") or payload.get("transcriptPath")
+    alias, with no effort. Grok and agy can also report their selection through local session metadata."""
+    common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
+    path = (
+        payload.get("transcript_path")
+        or payload.get("transcriptPath")
+        or common.get("transcriptPath")
+        or common.get("transcript_path")
+    )
     model, effort = transcript_model_effort(path) if isinstance(path, str) and path else (None, None)
     if model:
         return model, effort
-    common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
+    if agy_conversation_id:
+        model, effort = agy_session_model_effort(agy_conversation_id, brain_dir=agy_brain_dir(payload))
+        if model:
+            return model, effort
     for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
         if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model.strip()):
             return model.strip(), None
     return (grok_session_model(grok_session_id) if grok_session_id else None), None
-
-
-def _entry_model(line: bytes) -> tuple[str, str | None] | None:
-    """The model and reasoning effort of one transcript entry that records which model answered:
-    a Claude reply (`type: assistant`, `message.model`, the entry's `effort`) or a Codex turn
-    (`type: turn_context`, `payload.model` and `payload.effort`). Other entries name models too
-    (a request's `params.model` is the model asked for), so they do not count."""
-    if b'"assistant"' not in line and b'"turn_context"' not in line:
-        return None
-    try:
-        d = json.loads(line)
-    except ValueError:
-        return None
-    if not isinstance(d, dict):
-        return None
-    holder = d.get("message") if d.get("type") == "assistant" else d.get("payload") if d.get("type") == "turn_context" else None
-    model = holder.get("model") if isinstance(holder, dict) else None
-    if not (isinstance(model, str) and MODEL_NAME_RE.fullmatch(model)):
-        return None
-    return model, clean_effort((d if d.get("type") == "assistant" else holder).get("effort"))
-
-
-def transcript_model_effort(path: str) -> tuple[str | None, str | None]:
-    """The model and effort of the newest reply in a JSONL transcript (see `_entry_model`);
-    (None, None) when there is none. Codex records its model only where a turn starts, which in
-    a long turn can be far back: `search_back` costs what that distance costs, not the file's size."""
-    return search_back(path, _ENTRY_RE, _entry_model) or (None, None)
 
 
 def unfit_tasks(tasks: list[dict[str, Any]], roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -161,30 +147,20 @@ def _staffing_part(store: Any, topics: list[str]) -> str | None:
     return text
 
 
-_THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
-
-
 def _codex_rollout(transcript: str, sub: dict[str, Any]) -> str | None:
     """A Codex sub-agent's own rollout: `<sessions>/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`,
     beside the parent's (`transcript`), in the directory of the day its thread started (UTC): the
     day it joined, or the one before when it joined just after midnight."""
     tid, joined = str(sub.get("session_id") or ""), sub.get("joined_at")
-    parents = Path(transcript).parents
-    if not _THREAD_ID_RE.fullmatch(tid) or not isinstance(joined, (int, float)) or len(parents) < 4:
+    if not isinstance(joined, (int, float)):
         return None
-    sessions = parents[3]
-    for ts in (joined, joined - 86400):
-        day = sessions / time.strftime("%Y/%m/%d", time.gmtime(ts))
-        hits = sorted(day.glob(f"rollout-*-{tid}.jsonl")) if day.is_dir() else []
-        if hits:
-            return str(hits[-1])
-    return None
+    return codex_rollout_path(tid, parent_transcript=transcript, ref_ts=joined)
 
 
 def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, tuple[str, str | None]]:
     """Models and efforts of `parent`'s active sub-agents of this CLI where either changed, read
     from their own transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent
-    id>.jsonl`, Codex's own rollout (`_codex_rollout`)."""
+    id>.jsonl`, Codex's own rollout (`_codex_rollout`), or agy's `<brain>/<conv>/.system_generated/logs/transcript.jsonl`."""
     out: dict[str, tuple[str, str | None]] = {}
     for sub in store.subagent_sessions(parent=parent):
         if sub.get("cli") != cli:
@@ -192,8 +168,12 @@ def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcri
         if cli == "claude":
             path: str | None = os.path.join(os.path.dirname(transcript), parent_sid, "subagents",
                                             f"agent-{sub['session_id']}.jsonl")
-        else:
+        elif cli == "codex":
             path = _codex_rollout(transcript, sub)
+        elif cli == "agy":
+            path = agy_transcript_path(str(sub["session_id"]).split("/", 1)[0], brain_dir=transcript or None)
+        else:
+            path = None
         model, effort = transcript_model_effort(path) if path else (None, None)
         if model and (model != sub.get("model") or (effort and effort != sub.get("effort"))):
             out[sub["session_id"]] = (model, effort)
@@ -224,13 +204,14 @@ def evaluate_stop_hook(
         return None
 
     grok_sid = sid if cli == "grok" else None
+    agy_sid = sid if cli == "agy" else None
     store = open_store(config)
     sess = store.get_session(session_id=sid)
     if not sess and cli in ("agy", "grok"):
         # These CLIs run sub-agents in their own conversations.
         subs = [sub for sub in store.conversation_sessions(conversation=sid) if sub.get("cli") == cli]
         if subs:
-            model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
+            model, effort = turn_model_effort(payload, grok_session_id=grok_sid, agy_conversation_id=agy_sid)
             for sub in subs:
                 store.touch_turn(session_id=sub["session_id"], model=model, effort=effort)
         elif cli == "agy" and payload.get("fullyIdle") is True and (
@@ -248,7 +229,7 @@ def evaluate_stop_hook(
         return None
     if sess.get("parent_agent"):
         if cli in ("agy", "grok"):
-            model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
+            model, effort = turn_model_effort(payload, grok_session_id=grok_sid, agy_conversation_id=agy_sid)
             store.touch_turn(session_id=sid, model=model, effort=effort)
         return None  # sub-agents are never stop-hook gated
 
@@ -256,17 +237,21 @@ def evaluate_stop_hook(
     if not topics:
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
-    model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
+    model, effort = turn_model_effort(payload, grok_session_id=grok_sid, agy_conversation_id=agy_sid)
     transcript = payload.get("transcript_path")
     readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
     # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
     store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None,
                      cli_pid=adapter(cli).own_process())
+    models: dict[str, tuple[str, str | None]] = {}
     if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
-        if models:
-            store.set_session_models(models={k: m for k, (m, _) in models.items()},
-                                     efforts={k: e for k, (_, e) in models.items() if e})
+    elif cli == "agy":
+        brain = agy_brain_dir(payload)
+        models = subagent_models(store, cli, sess["agent_disp"], sid, str(brain) if brain else "")
+    if models:
+        store.set_session_models(models={k: m for k, (m, _) in models.items()},
+                                 efforts={k: e for k, (_, e) in models.items() if e})
     resp = _gate(store, cli, sess, sid, topics, is_continuation)
     if resp is None:  # the turn ends here: the member is between turns (`dasteam managed add` moves it then)
         store.end_turn(session_id=sid)

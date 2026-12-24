@@ -17,9 +17,14 @@ import json
 import mmap
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .base import MODEL_NAME_RE
+from ..levels import clean_effort
 
 # The first window of a backwards search, doubling after each window without a hit.
 WINDOW = 1 << 20
@@ -194,3 +199,169 @@ def session_outage(cli: str, path: str) -> dict[str, Any] | None:
     else:
         return None
     return got if isinstance(got, dict) else None
+
+
+# An entry that may record which model answered (see `_entry_model`).
+_MODEL_ENTRY_RE = re.compile(
+    rb'"type"\s*:\s*"(?:assistant|turn_context|thread_settings_applied|PLANNER_RESPONSE)"'
+)
+_THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
+_CONV_ID_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
+
+
+def _entry_model(line: bytes) -> tuple[str, str | None] | None:
+    """The model and reasoning effort of one transcript entry that records which model answered:
+    a Claude reply (`type: assistant`, `message.model`, the entry's `effort`), a Codex turn
+    (`type: turn_context`, `payload.model` and `payload.effort`), a Codex thread-settings event
+    (`type: event_msg`, `payload.type: thread_settings_applied`, `payload.thread_settings.model`
+    and `reasoning_effort`), or an agy planner response (`type: PLANNER_RESPONSE`, `model`).
+    Other entries name models too (a request's `params.model` is the model asked for), so they do
+    not count."""
+    if (
+        b'"assistant"' not in line
+        and b'"turn_context"' not in line
+        and b'"thread_settings_applied"' not in line
+        and b'"PLANNER_RESPONSE"' not in line
+    ):
+        return None
+    d = _json(line)
+    if not d:
+        return None
+    kind = d.get("type")
+    if kind == "assistant":
+        holder = d.get("message")
+        effort_src: Any = d
+        effort_key = "effort"
+    elif kind == "turn_context":
+        holder = d.get("payload")
+        effort_src = holder
+        effort_key = "effort"
+    elif kind == "event_msg":
+        payload = d.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "thread_settings_applied":
+            return None
+        holder = payload.get("thread_settings")
+        effort_src = holder
+        effort_key = "reasoning_effort"
+    elif kind == "PLANNER_RESPONSE":
+        holder = d
+        effort_src = d
+        effort_key = "effort"
+    else:
+        return None
+    model = holder.get("model") if isinstance(holder, dict) else None
+    if not (isinstance(model, str) and MODEL_NAME_RE.fullmatch(model)):
+        return None
+    if kind == "PLANNER_RESPONSE" and model.lower() == "auto":
+        return None
+    effort = clean_effort(effort_src.get(effort_key)) if isinstance(effort_src, dict) else None
+    return model, effort
+
+
+def transcript_model_effort(path: str) -> tuple[str | None, str | None]:
+    """The model and effort of the newest reply in a JSONL transcript (see `_entry_model`);
+    (None, None) when there is none. Codex records its model only where a turn starts, which in
+    a long turn can be far back: `search_back` costs what that distance costs, not the file's size."""
+    return search_back(path, _MODEL_ENTRY_RE, _entry_model) or (None, None)
+
+
+def codex_rollout_path(
+    thread_id: str,
+    *,
+    parent_transcript: str | None = None,
+    ref_ts: float | None = None,
+) -> str | None:
+    """A Codex thread's own rollout: `<sessions>/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`,
+    in the directory of the UTC day `ref_ts` (default now) or the day before (midnight crossing).
+    Searches `parent_transcript`'s sessions root first when given, then `$CODEX_HOME/sessions`
+    (default `~/.codex/sessions`)."""
+    tid = str(thread_id or "").strip()
+    if not _THREAD_ID_RE.fullmatch(tid):
+        return None
+    roots: list[Path] = []
+    if isinstance(parent_transcript, str) and parent_transcript:
+        parents = Path(parent_transcript).parents
+        if len(parents) >= 4:
+            roots.append(parents[3])
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    default_sessions = codex_home / "sessions"
+    if default_sessions not in roots:
+        roots.append(default_sessions)
+    base_ts = time.time() if ref_ts is None else float(ref_ts)
+    for sessions in roots:
+        if not sessions.is_dir():
+            continue
+        for ts in (base_ts, base_ts - 86400):
+            day = sessions / time.strftime("%Y/%m/%d", time.gmtime(ts))
+            hits = sorted(day.glob(f"rollout-*-{tid}.jsonl")) if day.is_dir() else []
+            if hits:
+                return str(hits[-1])
+    return None
+
+
+def codex_session_model_effort(
+    thread_id: str,
+    *,
+    parent_transcript: str | None = None,
+    ref_ts: float | None = None,
+) -> tuple[str | None, str | None]:
+    """Read `(model, effort)` from a Codex thread's local rollout JSONL; `(None, None)` when absent."""
+    path = codex_rollout_path(thread_id, parent_transcript=parent_transcript, ref_ts=ref_ts)
+    return transcript_model_effort(path) if path else (None, None)
+
+
+def agy_brain_dir(payload: dict[str, Any]) -> Path | None:
+    """The `<app_data>/brain` directory derived from an agy hook payload's `artifactDirectoryPath`
+    or `transcriptPath`, else None."""
+    common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
+    for src in (payload, common):
+        for k in ("artifactDirectoryPath", "artifact_directory_path"):
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                return Path(v.strip()).expanduser().parent
+        for k in ("transcriptPath", "transcript_path"):
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                p = Path(v.strip()).expanduser()
+                if len(p.parents) >= 4 and p.parent.name == "logs" and p.parents[1].name == ".system_generated":
+                    return p.parents[3]
+    return None
+
+
+def agy_transcript_path(conversation_id: str, *, brain_dir: str | Path | None = None) -> str | None:
+    """An agy conversation's local JSONL transcript:
+    `<app_data>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`.
+    Searches `brain_dir` first when given, then `$ANTIGRAVITY_APP_DATA_DIR/brain`, or the default
+    `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain` roots when the env var is unset."""
+    conv = str(conversation_id or "").strip()
+    if not _CONV_ID_RE.fullmatch(conv) or conv in (".", ".."):
+        return None
+    roots: list[Path] = []
+    if brain_dir:
+        roots.append(Path(brain_dir).expanduser())
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        roots.append(Path(env_dir).expanduser() / "brain")
+    else:
+        gemini = Path.home() / ".gemini"
+        for prod in ("antigravity-cli", "antigravity", "antigravity-ide"):
+            roots.append(gemini / prod / "brain")
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        cand = root / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def agy_session_model_effort(
+    conversation_id: str,
+    *,
+    brain_dir: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Read `(model, effort)` from an agy conversation's local transcript JSONL; `(None, None)` when absent."""
+    path = agy_transcript_path(conversation_id, brain_dir=brain_dir)
+    return transcript_model_effort(path) if path else (None, None)
