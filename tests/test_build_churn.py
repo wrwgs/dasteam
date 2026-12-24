@@ -28,6 +28,7 @@ from build_churn_harness import (
     scenario_s2a,
     scenario_s2b,
     scenario_s3,
+    scenario_s4b,
     scenario_trace,
 )
 from dasteam.queue import scheduler as default_scheduler
@@ -337,6 +338,41 @@ class TestMultiTickReplayControls(unittest.TestCase):
         self.assertEqual(live_exec["packs_asked"], 0, live_exec)
         self.assertLessEqual(live_exec["wd_total"], 1, live_exec)
         self.assertGreater(live_exec["builds_started"], 0, live_exec)
+
+    def test_s4b_deep_chain_flip_drops_domino_withdrawals(self) -> None:
+        # Live build execution: on PR 2 main, tick 0 asks all 8 builds and domino-unwinds with
+        # 4 wasted build starts + 4 withdrawals; with PR 3 (C), only frontier B1 is asked (0 wd).
+        live = scenario_s4b(start_builds_after_ticks=1)
+        self.assertEqual((live["asked"], live["wd_inst"], live["wd_total"], live["builds_started"]), (1, 0, 0, 1), live)
+
+        # Without build starts: on PR 2 main, 8 asked + 8 domino withdrawals across 8 ticks;
+        # with PR 3 (C), 1 frontier ask + 1 single-tick withdrawal.
+        no_exec = scenario_s4b(start_builds_after_ticks=999)
+        self.assertEqual((no_exec["asked"], no_exec["wd_inst"], no_exec["wd_total"]), (1, 1, 1), no_exec)
+
+        # Pre-existing unstarted 3-build chain (e.g. across upgrade) unwinds all 3 in ONE tick.
+        specs = [
+            make_spec("B1", kind="build", expected_s=4.0, bound_outputs=True),
+            make_spec("B2", kind="build", after=["B1"], expected_s=4.0, bound_outputs=True),
+            make_spec("B3", kind="build", after=["B2"], expected_s=4.0, bound_outputs=True),
+            make_spec("T", after=["B3"], expected_s=10.0),
+        ]
+        job = make_job("j", specs, done_on={"B1": "w1", "B2": "w1", "B3": "w1"})
+        for b in ("B1", "B2", "B3"):
+            iid = instance_id(b, "w2")
+            job["shards"].append({"shard_id": iid, "instance_of": b, "state": "ready", "ready_at": 900.0})
+            job["build_hosts"].append({"build_id": b, "host": "w2", "state": "pending", "run": iid, "via": None})
+        durations = {"k:B1": 4.0, "k:B2": 4.0, "k:B3": 4.0, "k:T": 10.0}
+
+        def idle_workers(tick: int, now: float) -> tuple[list[Any], list[Any]]:
+            ws = [
+                default_scheduler.WorkerView("w1", True, True, 12.0, 0.0, 32.0, []),
+                default_scheduler.WorkerView("w2", True, True, 16.0, 0.0, 32.0, []),
+            ]
+            return ws, []
+
+        one_tick = run_sim([job], idle_workers, durations, n_ticks=1, start_builds_after_ticks=999)
+        self.assertEqual((one_tick["asked"], one_tick["wd_inst"], one_tick["wd_total"]), (0, 3, 3), one_tick)
 
 
 if __name__ == "__main__":
