@@ -33,8 +33,8 @@ class QuestionsMixin:
     def _question_options(options: list[str] | None) -> list[str]:
         """The options of a question: yes and no unless given; 1 to OWNER_QUESTION_MAX_OPTIONS of
         them, each one line of 1 to OWNER_QUESTION_OPTION_LEN characters, distinct (case aside),
-        or an explicit empty list `[]` for terminal-only monitor notices (never answered on the
-        dashboard)."""
+        or an explicit empty list `[]` for terminal-only monitor notices (dismissible on the
+        dashboard, never answered with options or discussed)."""
         if options is None:
             return ["yes", "no"]
         if len(options) == 0:
@@ -62,8 +62,8 @@ class QuestionsMixin:
         """Ask the owner (the name in `[web] as`) a question in team `topic`: a message of kind
         `owner_question` to the owner, open until the owner answers it (`answer_owner_question`)
         or its asker withdraws it (`withdraw_owner_question`). `options` default to yes and no;
-        an explicit empty list `[]` records a terminal-only notice with no dashboard answer
-        controls. `subject`, when given, overrides the default first-line subject. The text is what
+        an explicit empty list `[]` records a terminal-only notice (dismissible from the dashboard,
+        with no answer, follow-up or discussion controls). `subject`, when given, overrides the default first-line subject. The text is what
         the owner reads on the dashboard: at most `inline_body_limit` bytes, never cut. Returns the
         question (`owner_questions`)."""
         named = self.config.web.get("as") if isinstance(self.config.web, dict) else None
@@ -91,12 +91,19 @@ class QuestionsMixin:
         case aside) and an optional text, which closes it. The answer is mailed to the asker (as
         `route_recipients` routes it: a sub-agent that is gone, to its parent) as kind `decision`,
         a reply to the question, in the transaction that closes it. Text alone is no answer: it is
-        a follow-up (`follow_up_owner_question`). Raises NotFound for no such question, Conflict
-        when it is no longer open. Returns the question."""
+        a follow-up (`follow_up_owner_question`). An optionless notice (`options == []`) accepts
+        only `"Dismiss"` (case aside), which withdraws it passively without waking the asker.
+        Raises NotFound for no such question, Conflict when it is no longer open. Returns the
+        question."""
         q = self._owner_question(question_id)
         by_disp = self._check_owner(q, by, "answers")
         if not q["options"]:
-            raise UsageError(f"question #{question_id} has no options; handle it in the terminal")
+            if " ".join((choice or "").split()).lower() == "dismiss":
+                note = (text or "").strip()
+                return self.withdraw_owner_question(
+                    question_id=question_id, by=by_disp, reason=note or "dismissed by owner"
+                )
+            raise UsageError(f"question #{question_id} has no options; handle it in the terminal or dismiss it")
         match = [o for o in q["options"] if o.lower() == " ".join((choice or "").split()).lower()]
         if not (choice or "").strip():
             raise UsageError(f"answer with an option ({', '.join(q['options'])}); text alone is a follow-up")
@@ -183,12 +190,12 @@ class QuestionsMixin:
     def withdraw_owner_question(
         self, *, question_id: int, by: str, reason: str, session_id: str | None = None
     ) -> dict[str, Any]:
-        """The asker of open question `question_id`, or its parent, withdraws it (e.g. answered in
-        chat): a passive reply (priority fyi) to the owner, whose body is `reason`, closes it in the
-        same transaction. Raises NotFound for no such question, Conflict when it is no longer open.
-        Returns the question."""
+        """The asker of open question `question_id`, or its parent (or, for an optionless notice,
+        its owner), withdraws it: a passive reply (priority fyi) to the owner, whose body is
+        `reason`, closes it in the same transaction. Raises NotFound for no such question, Conflict
+        when it is no longer open. Returns the question."""
         q = self._owner_question(question_id)
-        by_disp = self._check_asker(q, by, "withdraws")
+        by_disp = self._check_withdrawer(q, by)
         why = (reason or "").strip()
         if not why:
             raise UsageError(f'say why: msg ask-owner --withdraw {question_id} "<reason>"')
@@ -217,6 +224,18 @@ class QuestionsMixin:
             raise UsageError(f"only {q['asker']} or its parent {what} question #{q['id']}")
         return by_disp
 
+    @staticmethod
+    def _check_withdrawer(q: dict[str, Any], by: str) -> str:
+        """`by`'s display name if it may withdraw `q`: its asker or parent, or (when `q` has no
+        options) its owner; else UsageError."""
+        by_key, by_disp = validate_agent(by)
+        if by_key == q["asker_key"] or q["asker_key"].startswith(by_key + "."):
+            return by_disp
+        if not q["options"] and by_key == validate_agent(q["owner"])[0]:
+            return by_disp
+        who = f"{q['asker']}, its parent, or {q['owner']}" if not q["options"] else f"{q['asker']} or its parent"
+        raise UsageError(f"only {who} withdraws question #{q['id']}")
+
     def _discussion_route(self, q: dict[str, Any]) -> list[tuple[str, str]]:
         """Choose one CLI: keep a restarting member; replace an ended agent."""
         key, _ = validate_agent(q["asker"])
@@ -241,11 +260,17 @@ class QuestionsMixin:
         state: str = "open",
         topics: list[str] | None = None,
         to: str | None = None,
+        asker: str | None = None,
+        subjects: list[str] | None = None,
+        since: float | None = None,
         ids: list[int] | None = None,
+        latest: bool = False,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         """Owner questions, oldest first: in `state` (`open`: waiting on the owner or the agent;
-        or one of OWNER_QUESTION_STATES; `all`), of teams `topics`, asked of `to`, with ids `ids`.
+        or one of OWNER_QUESTION_STATES; `all`), of teams `topics`, asked of `to`, asked by
+        `asker`, with `subjects`, created at or after `since`, with ids `ids`. With `latest=True`,
+        selects the newest `limit` matches (still returned oldest first) instead of the oldest.
         Each: `id` (its message), `topic`, `asker`, `asker_key`, `owner`, `subject`, `text`,
         `options`, `task_id`, `created_at`, `state`, `choice`, `closed_by`, `closed_at`, `reply_id`,
         the closing reply's text as `answer` (answered) or `reason` (withdrawn), and `thread`: the
@@ -267,11 +292,23 @@ class QuestionsMixin:
             where.append("EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = q.message_id "
                          "AND r.recipient = ? AND r.delivery = 'to')")
             params.append(validate_agent(to)[0])
+        if asker:
+            where.append("m.sender = ?")
+            params.append(validate_agent(asker)[0])
+        if subjects is not None:
+            if not subjects:
+                return []
+            where.append(f"m.subject IN ({','.join('?' for _ in subjects)})")
+            params += [str(s) for s in subjects]
+        if since is not None:
+            where.append("m.created_at >= ?")
+            params.append(float(since))
         if ids is not None:
             if not ids:
                 return []
             where.append(f"q.message_id IN ({','.join('?' for _ in ids)})")
             params += [int(i) for i in ids]
+        order = "ORDER BY m.created_at DESC, q.message_id DESC" if latest else "ORDER BY m.created_at, q.message_id"
         with self._tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT q.message_id, q.options, q.state, q.choice, q.closed_by, q.closed_at, q.reply_id, m.topic, "
@@ -281,9 +318,11 @@ class QuestionsMixin:
                 "FROM owner_questions q JOIN messages m ON m.id = q.message_id "
                 "LEFT JOIN messages rep ON rep.id = q.reply_id"
                 + (" WHERE " + " AND ".join(where) if where else "")
-                + " ORDER BY m.created_at, q.message_id LIMIT ?",
+                + f" {order} LIMIT ?",
                 (*params, max(1, int(limit))),
             ).fetchall()
+            if latest:
+                rows = list(reversed(rows))
             thread: dict[int, list[dict[str, Any]]] = {r["message_id"]: [] for r in rows}
             if thread:
                 # The exchange: the messages that reply to the questions (idx_messages_thread: a

@@ -263,8 +263,8 @@ The monitor raises `managed_session_exited`, sent to the team's managers when a 
 
 For live managed panes, the monitor reads the states published by each host's bridge and acts only after 2 consecutive looks (so a prompt answered within two minutes raises nothing). Each alert deduplicates per member and episode and auto-resolves when the published state clears:
 
-- **`managed_pane_permission`**: alerts the team's managers and raises an optionless owner question on the dashboard telling the owner to answer it in the terminal (`dasteam managed attach NAME`); the monitor withdraws the question automatically when the prompt is gone. Nobody (not the monitor, a manager, or an architect) answers a CLI permission prompt on the owner's behalf.
-- **`managed_pane_limit`**, **`managed_pane_login`**: alerts the team's managers and raises an optionless owner question (including the reset time when present), auto-resolved and withdrawn when cleared.
+- **`managed_pane_permission`**: alerts the team's managers and raises an optionless owner question on the dashboard telling the owner to answer it in the terminal (`dasteam managed attach NAME`); the owner can dismiss it from the card (a dismissed prompt is not filed again), and the monitor withdraws the question automatically when the prompt is gone. Nobody (not the monitor, a manager, or an architect) answers a CLI permission prompt on the owner's behalf.
+- **`managed_pane_limit`**, **`managed_pane_login`**: alerts the team's managers and raises an optionless owner question (including the reset time when present), dismissible from the dashboard (not re-filed once dismissed) and auto-resolved and withdrawn when cleared.
 - **`managed_pane_unresponsive`**: alerts the team's managers only (no owner question) when an unrecognised screen stays unchanged across 3 consecutive looks (6 min) with no live listener.
 
 The one published terminal line is treated as untrusted data: it is shown quoted and labelled as terminal text only on the dashboard and in alert bodies, never in message subjects, member statuses, or Stop-hook reasons.
