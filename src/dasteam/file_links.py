@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from .util import host_name
@@ -13,6 +13,7 @@ from .util import host_name
 if TYPE_CHECKING:
     from .config import DasteamConfig
 
+HOST_NAME_ENV = "DASTEAM_HOST_NAME"
 MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _LINE_FRAG_RE = re.compile(r"^L([1-9][0-9]*)$")
 _DEFAULT_WEB_LISTEN = "127.0.0.1:8765"
@@ -37,8 +38,16 @@ _TERM_REF_RE = re.compile(
 )
 
 
+def link_host(env: Mapping[str, str] | None = None) -> str:
+    """This host/container's canonical link and bridge name: `$DASTEAM_HOST_NAME` when set,
+    else `host_name()` (`socket.gethostname()`). Unlike `[machine] name` (the shared worker
+    name), this identifies the specific host or container a session runs on."""
+    src = os.environ if env is None else env
+    return (src.get(HOST_NAME_ENV) or "").strip() or host_name()
+
+
 def machine_name(config: DasteamConfig) -> str:
-    """This machine's canonical link name (`[machine] name`, else `host_name()`)."""
+    """This machine's configured worker name (`[machine] name`, else `host_name()`)."""
     return (config.machine.name or "").strip() or host_name()
 
 
@@ -260,10 +269,12 @@ def linkify_terminal_refs(text: str, dashboard_url: str, *, enabled: bool) -> st
 
 
 __all__ = [
+    "HOST_NAME_ENV",
     "MACHINE_RE",
     "dashboard_base_url",
     "format_file_ref",
     "format_file_url",
+    "link_host",
     "linkify_terminal_refs",
     "machine_name",
     "parse_file_hash",

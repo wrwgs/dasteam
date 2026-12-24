@@ -31,6 +31,7 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 import pty
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -43,13 +44,15 @@ from typing import Any
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
-from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
+from ..platform.metrics import boot_id
+from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
 BRIDGE_SERVICE_FRESH_S = 300.0
+BRIDGE_CONFLICT_RETRY_S = 30.0
 # How often the bridge reads each live managed member pane (read-only `capture-pane -p`), and
 # how many consecutive unchanged unrecognised looks without a live listener count as unresponsive.
 SCREEN_INTERVAL_S = 120.0
@@ -435,6 +438,47 @@ class _PaneTracker:
     same_hash_looks: int = 0
 
 
+def _bridge_service_identity(config: DasteamConfig, *, instance_id: str, boot: str) -> dict[str, Any]:
+    """Host and instance identity carried on `bridge:<machine>` registrations and clears so the
+    store can distinguish same-host restarts from another live VM sharing `[machine] name`."""
+    return {
+        "instance_id": instance_id,
+        "os_host": host_name(),
+        "managed_host": managed_host(os.environ),
+        "boot_id": boot,
+        "home": str(config.home.resolve()),
+        "pid": os.getpid(),
+    }
+
+
+def _clear_bridge_machine(
+    store: Any,
+    config: DasteamConfig,
+    machine: str,
+    *,
+    owner_url: str | None,
+    instance_id: str,
+    boot: str,
+) -> None:
+    """Expire `bridge:<machine>` for this bridge instance only; silently ignored if not owner."""
+    try:
+        store.report_service(
+            name=f"bridge:{machine}",
+            data={
+                "host": machine,
+                "url": "",
+                "owner_url": owner_url or "",
+                "token": "",
+                "managed": False,
+                "offline": True,
+                **_bridge_service_identity(config, instance_id=instance_id, boot=boot),
+            },
+            fresh_s=-1.0,
+        )
+    except Exception:
+        pass
+
+
 class Bridge:
     """What the host's bridge does for one managed team: the one `managed` is on."""
 
@@ -453,6 +497,12 @@ class Bridge:
         self.file_only = bool(file_only)
         self._publish_host_service = bool(publish_host_service)
         self._file_token: str | None = secrets.token_urlsafe(24)
+        self._instance_id: str = secrets.token_hex(8)
+        self._boot_id: str = boot_id() if self._publish_host_service else ""
+        self._published_machine: str | None = None
+        self._bridge_conflict: str | None = None
+        self._bridge_conflict_at: float = 0.0
+        self._bridge_conflict_machine: str | None = None
         self._server: ThreadingHTTPServer | None = None
         self.interval_s = interval_s
         self.screen_interval_s = float(screen_interval_s)
@@ -509,37 +559,68 @@ class Bridge:
         return str(self.team["bridge_token"]) if self.team is not None else None
 
     def publish_bridge_service(self, *, fresh_s: float = BRIDGE_SERVICE_FRESH_S) -> None:
-        """Publish this machine's file-bridge endpoint (`bridge:<machine>`) to the shared store."""
+        """Publish this host's file-bridge endpoint (`bridge:<host>`) to the shared store, recording
+        its configured worker name (`[machine] name`) in metadata for legacy shared-name resolution."""
         token = self.bridge_token()
         if not self.url or not token:
             return
-        machine = machine_name(self.config)
+        if not self._boot_id:
+            self._boot_id = boot_id()
+        bridge_host = self.mg.host
+        worker_machine = machine_name(self.config)
+        prev = self._published_machine
         self.store.report_service(
-            name=f"bridge:{machine}",
+            name=f"bridge:{bridge_host}",
             data={
-                "host": machine,
+                "host": bridge_host,
+                "machine": worker_machine,
                 "url": self.url,
                 "token": token,
                 "managed": (not self.file_only and self.team is not None),
                 "started": self.started,
                 "code": self.code_state(),
+                **_bridge_service_identity(self.config, instance_id=self._instance_id, boot=self._boot_id),
             },
             fresh_s=fresh_s,
         )
+        self._published_machine = bridge_host
+        self._bridge_conflict = None
+        self._bridge_conflict_machine = None
+        if prev and prev != bridge_host:
+            _clear_bridge_machine(
+                self.store, self.config, prev, owner_url=self.url, instance_id=self._instance_id, boot=self._boot_id
+            )
+
+    def _publish_bridge_service_managed(self) -> None:
+        """Best-effort `bridge:<host>` publish for a managed bridge: never lets a duplicate host
+        name take down managed-team terminals, logs once per conflict, and retries after
+        `BRIDGE_CONFLICT_RETRY_S`."""
+        bridge_host = self.mg.host
+        if (
+            self._bridge_conflict is not None
+            and bridge_host == self._bridge_conflict_machine
+            and (time.monotonic() - self._bridge_conflict_at) < BRIDGE_CONFLICT_RETRY_S
+        ):
+            return
+        try:
+            self.publish_bridge_service()
+        except Conflict as e:
+            self._bridge_conflict_at = time.monotonic()
+            self._bridge_conflict_machine = bridge_host
+            msg = str(e)
+            if msg != self._bridge_conflict:
+                self._bridge_conflict = msg
+                print(f"dasteam managed serve: {msg}", file=sys.stderr, flush=True)
 
     def clear_bridge_service(self) -> None:
         """Expire `bridge:<machine>` immediately on clean shutdown so dashboards see it offline."""
-        if not self.url:
+        machine = self._published_machine
+        if not self.url or not machine:
             return
-        machine = machine_name(self.config)
-        try:
-            self.store.report_service(
-                name=f"bridge:{machine}",
-                data={"host": machine, "url": "", "token": "", "managed": False, "offline": True},
-                fresh_s=-1.0,
-            )
-        except Exception:
-            pass
+        self._published_machine = None
+        _clear_bridge_machine(
+            self.store, self.config, machine, owner_url=self.url, instance_id=self._instance_id, boot=self._boot_id
+        )
 
     def refresh(self) -> None:
         """Read the team again (it may be created, re-created or destroyed meanwhile) and record
@@ -569,7 +650,7 @@ class Bridge:
             self.mg.bind(team)  # its server may have moved to the team's own socket
         self.team = team
         if self._publish_host_service and self.team is not None and not self.stop.is_set():
-            self.publish_bridge_service()
+            self._publish_bridge_service_managed()
 
     def look_screens(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:
         """Read each live managed member pane read-only (`Tmux.screen`), classify the bottom lines
@@ -831,9 +912,9 @@ class Bridge:
                 except OSError:
                     pass
         found, truncated = _scan_md_files(roots, since=float(since))
-        machine = machine_name(self.config)
+        host_label = self.mg.host
         return {
-            "machine": machine,
+            "machine": host_label,
             "since": float(since),
             "truncated": truncated,
             "scanned": True,
@@ -842,7 +923,7 @@ class Bridge:
                     "member": member_name.lower(),
                     "member_disp": member_name,
                     "subagent": None,
-                    "machine": machine,
+                    "machine": host_label,
                     "path": p,
                     "last_write_at": mtime,
                     "last_read_at": None,
@@ -1022,7 +1103,7 @@ class Bridge:
 
     def _host_readable_path(self, path: str) -> Path:
         """Resolve `path` strictly and verify its real path lies strictly inside `_host_read_roots()`."""
-        return _resolve_host_readable_path(self.config, self._host_read_roots(), path)
+        return _resolve_host_readable_path(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
     @staticmethod
     def _read_real_file(target: Path, limit: int) -> tuple[os.stat_result, bytes]:
@@ -1031,16 +1112,18 @@ class Bridge:
 
     def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
         """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
-        return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+        return _host_file_response(
+            self.config, self._host_read_roots(), path, if_none_match=if_none_match, host_label=self.mg.host
+        )
 
     def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
         """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
         with self._file_save_lock:
-            return _save_host_file(self.config, self._host_read_roots, req)
+            return _save_host_file(self.config, self._host_read_roots, req, host_label=self.mg.host)
 
     def host_raw(self, path: str) -> tuple[str, bytes]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
-        return _host_raw(self.config, self._host_read_roots(), path)
+        return _host_raw(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
@@ -1155,7 +1238,9 @@ def _collect_host_read_roots(
     return roots
 
 
-def _resolve_host_readable_path(config: DasteamConfig, roots: list[Path], path: str) -> Path:
+def _resolve_host_readable_path(
+    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
+) -> Path:
     """Resolve `path` strictly and verify its real path lies strictly inside `roots`."""
     if not path:
         raise UsageError("a file path is required")
@@ -1164,11 +1249,11 @@ def _resolve_host_readable_path(config: DasteamConfig, roots: list[Path], path: 
     p = Path(path)
     if not p.is_absolute():
         raise UsageError("an absolute file path is required")
-    machine = machine_name(config)
+    label = (host_label or "").strip() or managed_host(os.environ)
 
     def out_of_scope() -> PermissionError:
         return PermissionError(
-            f"{p} is outside the allowed read roots on {machine} "
+            f"{p} is outside the allowed read roots on {label} "
             f"(add its directory to [files] roots in config.toml)"
         )
 
@@ -1222,9 +1307,10 @@ def _host_file_response(
     path: str,
     *,
     if_none_match: str | None = None,
+    host_label: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
-    target = _resolve_host_readable_path(config, roots, path)
+    target = _resolve_host_readable_path(config, roots, path, host_label=host_label)
     st, data = _read_real_file(target, FILE_MAX)
     if b"\0" in data[:8192]:
         raise UsageError(f"{target} is not a text file")
@@ -1265,14 +1351,20 @@ def _check_host_editable(config: DasteamConfig, target: Path) -> None:
         raise UsageError(f"{target} is in this machine's checkouts")
 
 
-def _save_host_file(config: DasteamConfig, read_roots: Callable[[], list[Path]], req: dict[str, Any]) -> dict[str, Any]:
+def _save_host_file(
+    config: DasteamConfig,
+    read_roots: Callable[[], list[Path]],
+    req: dict[str, Any],
+    *,
+    host_label: str | None = None,
+) -> dict[str, Any]:
     """Save an existing readable and editable file if its text still matches the version read.
     The path is the real one the preview returned: a symlink in it is refused, not followed."""
     path, text, version, actor, data = _save_request(req)
     p = Path(path)
 
     def resolve() -> Path:
-        target = _resolve_host_readable_path(config, read_roots(), path)
+        target = _resolve_host_readable_path(config, read_roots(), path, host_label=host_label)
         if str(target) != path:
             raise UsageError(f"{path} is not a real path (a symlink is not followed)")
         _check_host_editable(config, target)
@@ -1291,13 +1383,15 @@ def _save_host_file(config: DasteamConfig, read_roots: Callable[[], list[Path]],
         if e.errno is None:  # `resolve`: no longer inside the read roots
             raise
         raise UsageError(f"cannot save {p}: {e.strerror}") from e
-    _log_file_save({"machine": machine_name(config)}, target, data, actor)
+    _log_file_save({"machine": (host_label or "").strip() or machine_name(config)}, target, data, actor)
     return _saved_response(target, text, data)
 
 
-def _host_raw(config: DasteamConfig, roots: list[Path], path: str) -> tuple[str, bytes]:
+def _host_raw(
+    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
+) -> tuple[str, bytes]:
     """Host-level read-only image bytes for `/host/raw`, confined to `roots`."""
-    target = _resolve_host_readable_path(config, roots, path)
+    target = _resolve_host_readable_path(config, roots, path, host_label=host_label)
     ctype = RAW_TYPES.get(target.suffix.lower())
     if ctype is None:
         raise UsageError(f"{target} is not an image ({', '.join(sorted(RAW_TYPES))})")
@@ -1326,6 +1420,12 @@ class HostBridge:
         self.interval_s = interval_s
         self.url: str | None = None
         self._file_token: str | None = secrets.token_urlsafe(24)
+        self._instance_id: str = secrets.token_hex(8)
+        self._boot_id: str = boot_id()
+        self._published_machine: str | None = None
+        self._bridge_conflict: str | None = None
+        self._bridge_conflict_at: float = 0.0
+        self._bridge_conflict_machine: str | None = None
         self._server: ThreadingHTTPServer | None = None
         self.stop = threading.Event()
         self.started = now_ts()
@@ -1363,36 +1463,65 @@ class HostBridge:
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def publish_bridge_service(self, *, fresh_s: float = BRIDGE_SERVICE_FRESH_S) -> None:
-        """Publish this host's file-bridge endpoint (`bridge:<machine>`) to the shared store."""
+        """Publish this host's file-bridge endpoint (`bridge:<host>`) to the shared store, recording
+        its configured worker name (`[machine] name`) in metadata for legacy shared-name resolution."""
         if not self.url or not self._file_token:
             return
-        machine = machine_name(self.config)
+        bridge_host = self.host
+        worker_machine = machine_name(self.config)
+        prev = self._published_machine
         self.store.report_service(
-            name=f"bridge:{machine}",
+            name=f"bridge:{bridge_host}",
             data={
-                "host": machine,
+                "host": bridge_host,
+                "machine": worker_machine,
                 "url": self.url,
                 "token": self._file_token,
                 "managed": self.serves_a_team(),
                 "started": self.started,
                 "code": self.code_state(),
+                **_bridge_service_identity(self.config, instance_id=self._instance_id, boot=self._boot_id),
             },
             fresh_s=fresh_s,
         )
+        self._published_machine = bridge_host
+        self._bridge_conflict = None
+        self._bridge_conflict_machine = None
+        if prev and prev != bridge_host:
+            _clear_bridge_machine(
+                self.store, self.config, prev, owner_url=self.url, instance_id=self._instance_id, boot=self._boot_id
+            )
+
+    def _publish_bridge_service_managed(self) -> None:
+        """Best-effort `bridge:<host>` publish for `HostBridge`: never lets a duplicate host name
+        take down managed-team terminals, logs once per conflict, and retries after
+        `BRIDGE_CONFLICT_RETRY_S`."""
+        bridge_host = self.host
+        if (
+            self._bridge_conflict is not None
+            and bridge_host == self._bridge_conflict_machine
+            and (time.monotonic() - self._bridge_conflict_at) < BRIDGE_CONFLICT_RETRY_S
+        ):
+            return
+        try:
+            self.publish_bridge_service()
+        except Conflict as e:
+            self._bridge_conflict_at = time.monotonic()
+            self._bridge_conflict_machine = bridge_host
+            msg = str(e)
+            if msg != self._bridge_conflict:
+                self._bridge_conflict = msg
+                print(f"dasteam managed serve: {msg}", file=sys.stderr, flush=True)
 
     def clear_bridge_service(self) -> None:
         """Expire `bridge:<machine>` immediately on clean shutdown so dashboards see it offline."""
-        if not self.url:
+        machine = self._published_machine
+        if not self.url or not machine:
             return
-        machine = machine_name(self.config)
-        try:
-            self.store.report_service(
-                name=f"bridge:{machine}",
-                data={"host": machine, "url": "", "token": "", "managed": False, "offline": True},
-                fresh_s=-1.0,
-            )
-        except Exception:
-            pass
+        self._published_machine = None
+        _clear_bridge_machine(
+            self.store, self.config, machine, owner_url=self.url, instance_id=self._instance_id, boot=self._boot_id
+        )
 
     def refresh(self) -> None:
         """Serve the host's managed teams as they are now."""
@@ -1417,7 +1546,7 @@ class HostBridge:
                 self.bridges.pop(gone).stop.set()
                 self._publishers.pop(gone, None)
         if self.url and not self.stop.is_set():
-            self.publish_bridge_service()
+            self._publish_bridge_service_managed()
 
     def authorized_host(self, header: str | None) -> bool:
         """Whether `header` authorizes host-level `/host/file` or `/host/raw`: accepts this
@@ -1442,16 +1571,18 @@ class HostBridge:
 
     def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
         """Host-level text preview and ETag; payload is None when `if_none_match` matches."""
-        return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+        return _host_file_response(
+            self.config, self._host_read_roots(), path, if_none_match=if_none_match, host_label=self.host
+        )
 
     def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
         """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
         with self._file_save_lock:
-            return _save_host_file(self.config, self._host_read_roots, req)
+            return _save_host_file(self.config, self._host_read_roots, req, host_label=self.host)
 
     def host_raw(self, path: str) -> tuple[str, bytes]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
-        return _host_raw(self.config, self._host_read_roots(), path)
+        return _host_raw(self.config, self._host_read_roots(), path, host_label=self.host)
 
     def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
         """The team a request is for: the one whose token it carries, which is the one it names (a
@@ -1587,7 +1718,13 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             if path == "/state" and getattr(served, "file_only", False):
                 if not self._host_authorized():
                     return
-                self._json({"host": machine_name(served.config), "file_only": True, "code": served.code_state()})
+                host_label = served.mg.host if isinstance(served, Bridge) else served.host
+                self._json({
+                    "host": host_label,
+                    "machine": machine_name(served.config),
+                    "file_only": True,
+                    "code": served.code_state(),
+                })
                 return
             md_match = MD_FILES_PATH.fullmatch(path)
             bridge = self._bridge(topic_override=md_match.group(1) if md_match else None)
@@ -1730,7 +1867,13 @@ def make_server(bridge: Bridge | HostBridge, listen: str) -> ThreadingHTTPServer
     name = f"[{host}]" if ":" in host else host
     bridge._server = server
     bridge.url = f"http://{name}:{server.server_address[1]}"
-    bridge.refresh()
+    try:
+        bridge.refresh()
+    except BaseException:
+        bridge._server = None
+        bridge.url = None
+        server.server_close()
+        raise
     return server
 
 

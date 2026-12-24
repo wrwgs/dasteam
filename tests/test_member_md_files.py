@@ -220,9 +220,9 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.home = self.tmp / "dasteam"
         self.home.mkdir()
-        (self.home / "config.toml").write_text('[machine]\nname = "box-hook"\n', encoding="utf-8")
+        (self.home / "config.toml").write_text('[machine]\nname = "shared-worker"\n', encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "DASTEAM_", "GROK"))}
-        patch = mock.patch.dict(os.environ, {**env, "DASTEAM_ALLOW_UNSAFE_FS": "1"}, clear=True)
+        patch = mock.patch.dict(os.environ, {**env, "DASTEAM_ALLOW_UNSAFE_FS": "1", "DASTEAM_HOST_NAME": "box-hook"}, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)

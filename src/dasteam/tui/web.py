@@ -22,6 +22,7 @@ import time
 import urllib.parse
 import zlib
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -537,7 +538,7 @@ class Dashboard:
         return status, resp_headers.get("Content-Type") or "", raw
 
     def machine_bridge(self, machine: str) -> tuple[str, str]:
-        """Where `machine`'s file bridge listens and its bearer token, from `bridge:<machine>` or managed team."""
+        """Where `machine`'s file bridge listens and its bearer token, from `bridge:<host>` or managed team."""
         if not MACHINE_RE.fullmatch(machine):
             raise UsageError(f"invalid machine name {machine!r}")
         svc_name = f"bridge:{machine}"
@@ -552,6 +553,49 @@ class Dashboard:
             return str(team["bridge_url"]), str(team["bridge_token"])
         raise Conflict(f"Machine {machine} is offline (no file bridge reachable — start `dasteam up serve` there)")
 
+    def _worker_bridges(self, worker: str) -> list[tuple[str, str, str]]:
+        """Live `(host, url, token)` entries for bridges registered under shared worker name `worker`."""
+        found: list[tuple[str, str, str]] = []
+        for svc in self.store.current_services(prefix="bridge:"):
+            name = str(svc.get("name") or "")
+            if not name.startswith("bridge:") or not svc.get("url") or not svc.get("token"):
+                continue
+            if str(svc.get("machine") or "").strip() == worker:
+                host = str(svc.get("host") or name[len("bridge:"):]).strip() or name[len("bridge:"):]
+                found.append((host, str(svc["url"]), str(svc["token"])))
+        found.sort(key=lambda item: item[0])
+        return found
+
+    @staticmethod
+    def _host_http_once(
+        url: str,
+        token: str,
+        path: str,
+        timeout: float,
+        *,
+        body: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        host, _, port = url.removeprefix("http://").rpartition(":")
+        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
+        req_headers = {"Authorization": f"Bearer {token}"}
+        if headers:
+            req_headers.update(headers)
+        resp = None
+        try:
+            conn.request(
+                "GET" if body is None else "POST",
+                path,
+                body=None if body is None else json.dumps(body).encode(),
+                headers=req_headers,
+            )
+            resp = conn.getresponse()
+            return resp.status, resp.headers, resp.read()
+        finally:
+            if resp is not None:
+                resp.close()
+            conn.close()
+
     def machine_http(
         self,
         machine: str,
@@ -560,23 +604,111 @@ class Dashboard:
         *,
         body: dict[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
-    ) -> tuple[int, http.client.HTTPMessage, bytes]:
-        """One request (a POST with `body`) to `machine`'s file bridge: status, headers and body."""
+    ) -> tuple[int, Mapping[str, str], bytes]:
+        """One request (a POST with `body`) to `machine`'s file bridge: status, headers and body.
+
+        Prefers a direct `bridge:<machine>` registration (or managed team on `machine`). When none
+        exists, resolves a legacy shared worker `[machine] name` by probing every live bridge on
+        that worker with a read-only GET first: succeeds only when exactly one bridge has the path
+        readable (for POST saves, also requires all sibling bridges to answer before forwarding the
+        write to that unique bridge), returns 404 when none does, and returns 409 listing the
+        candidate host names when multiple do.
+        """
+        if not MACHINE_RE.fullmatch(machine):
+            raise UsageError(f"invalid machine name {machine!r}")
+        svc_name = f"bridge:{machine}"
+        for svc in self.store.current_services(prefix=svc_name):
+            if svc.get("name") == svc_name and svc.get("url") and svc.get("token"):
+                try:
+                    return self._host_http_once(
+                        str(svc["url"]), str(svc["token"]), path, timeout, body=body, headers=headers
+                    )
+                except OSError as e:
+                    raise Conflict(f"Machine {machine} is offline (file bridge does not answer: {e})") from e
+
+        candidates = self._worker_bridges(machine)
+        if candidates:
+            if body is None:
+                req_path = (urllib.parse.parse_qs(path.partition("?")[2]).get("path") or [""])[0]
+                probe_path = path
+                probe_headers = headers
+            else:
+                raw_path = body.get("path")
+                req_path = raw_path if isinstance(raw_path, str) else ""
+                probe_path = f"/host/file?{urllib.parse.urlencode({'path': req_path})}"
+                probe_headers = None
+
+            def probe(
+                item: tuple[str, str, str],
+            ) -> tuple[str, str, str, int | None, Mapping[str, str], bytes, str | None]:
+                h, u, tok = item
+                try:
+                    code, resp_hdrs, resp_body = self._host_http_once(
+                        u, tok, probe_path, timeout, headers=probe_headers
+                    )
+                    return h, u, tok, code, resp_hdrs, resp_body, None
+                except OSError as e:
+                    return h, u, tok, None, {}, b"", str(e)
+
+            if len(candidates) == 1:
+                results = [probe(candidates[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as pool:
+                    results = list(pool.map(probe, candidates))
+
+            answered = [
+                (h, u, tok, code, hdrs, resp_body)
+                for h, u, tok, code, hdrs, resp_body, _ in results
+                if code is not None
+            ]
+            unreachable = [(h, err) for h, _, _, code, _, _, err in results if code is None]
+            readable = [
+                (h, u, tok, code, hdrs, resp_body)
+                for h, u, tok, code, hdrs, resp_body in answered
+                if code in (200, 304)
+            ]
+            if len(readable) == 1:
+                h, u, tok, code, hdrs, resp_body = readable[0]
+                if body is None:
+                    return code, hdrs, resp_body
+                if unreachable:
+                    down = ", ".join(uh for uh, _ in unreachable)
+                    choice = f"{h}:{req_path}" if req_path else h
+                    msg = (
+                        f"Cannot save via shared worker {machine!r} while host(s) {down} are unreachable "
+                        f"— specify the host explicitly ({choice})"
+                    )
+                    return 409, {}, json.dumps({"error": msg}).encode("utf-8")
+                try:
+                    return self._host_http_once(u, tok, path, timeout, body=body, headers=headers)
+                except OSError as e:
+                    raise Conflict(f"Machine {h} is offline (file bridge does not answer: {e})") from e
+            if len(readable) > 1:
+                hosts = [h for h, _, _, _, _, _ in readable]
+                choices = ", ".join(f"{h}:{req_path}" for h in hosts) if req_path else ", ".join(hosts)
+                msg = (
+                    f"Ambiguous host {machine!r}: readable on multiple hosts ({', '.join(hosts)}) "
+                    f"— specify the host explicitly ({choices})"
+                )
+                return 409, {}, json.dumps({"error": msg}).encode("utf-8")
+            if answered and all(code == 400 for _, _, _, code, _, _ in answered):
+                _, _, _, code0, hdrs0, body0 = answered[0]
+                return code0, hdrs0, body0
+            if answered:
+                checked = ", ".join(h for h, _, _, _, _, _ in answered)
+                prefix = f"{req_path} is" if req_path else "File is"
+                msg = f"{prefix} not readable on any host of {machine} (checked: {checked})"
+                return 404, {}, json.dumps({"error": msg}).encode("utf-8")
+            errors = [err for _, err in unreachable if err]
+            raise Conflict(
+                f"Machine {machine} is offline (file bridge does not answer: {errors[0] if errors else 'unreachable'})"
+            )
+
         url, token = self.machine_bridge(machine)
-        host, _, port = url.removeprefix("http://").rpartition(":")
-        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
-        req_headers = {"Authorization": f"Bearer {token}"}
-        if headers:
-            req_headers.update(headers)
         try:
-            conn.request("GET" if body is None else "POST", path,
-                         body=None if body is None else json.dumps(body).encode(), headers=req_headers)
-            resp = conn.getresponse()
-            return resp.status, resp.headers, resp.read()
+            return self._host_http_once(url, token, path, timeout, body=body, headers=headers)
         except OSError as e:
             raise Conflict(f"Machine {machine} is offline (file bridge does not answer: {e})") from e
-        finally:
-            conn.close()
 
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(message_id=msg_id)]
@@ -871,7 +1003,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 upstream.release()
 
         def _file_preview(
-            self, get: Callable[[dict[str, str] | None], tuple[int, http.client.HTTPMessage, bytes]],
+            self, get: Callable[[dict[str, str] | None], tuple[int, Mapping[str, str], bytes]],
         ) -> None:
             """Answer with a bridge's file preview (`get`, given the headers to send), read-only while
             `[web] as` is unset."""

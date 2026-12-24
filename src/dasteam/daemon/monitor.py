@@ -705,6 +705,11 @@ class TeamMonitor:
 
         exited_keys, unknown_teams = self._managed_exits(fired)
         pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
+        bridge_collision_keys = {
+            f"bridge_name_collision:{svc['name'][len('bridge_collision:'):]}"
+            for svc in self.store.current_services(prefix="bridge_collision:")
+            if str(svc.get("name") or "").startswith("bridge_collision:")
+        }
 
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
@@ -740,6 +745,8 @@ class TeamMonitor:
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
                     self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "bridge_name_collision" and open_a.get("dedup_key") not in bridge_collision_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
             elif akind in self.alert_ttl_s and ts - float(open_a["created_at"]) >= self.alert_ttl_s[akind]:
                 self.store.resolve_alert(alert_id=open_a["id"])  # an event, now old
 

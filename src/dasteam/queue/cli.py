@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from dataclasses import asdict, replace
 
 from ..config import DasteamConfig, load_config
-from ..file_links import dashboard_base_url, linkify_terminal_refs, machine_name, stamp_local_paths
+from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..machine_names import MachineNames, display_names, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
@@ -590,7 +590,7 @@ def _submit_manifest(
     refused = checks.submit_refusals(manifest, unreturned)
     if refused:
         raise UsageError("; ".join(refused) + "; the job is not queued")
-    stamp_host = (machine or "").strip() or host_name()
+    stamp_host = link_host()
     if label:
         label = stamp_local_paths(label, stamp_host)
     job = store.submit_job(
@@ -1613,12 +1613,12 @@ def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_prio(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`prio`."""
-    return _change_prio(store, queue_name, args, machine=machine_name(config))
+    return _change_prio(store, queue_name, args, machine=link_host())
 
 
 def cmd_approve_deny(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`approve`, `deny`."""
-    return _decide(store, queue_name, args, approve=args.cmd == "approve", machine=machine_name(config))
+    return _decide(store, queue_name, args, approve=args.cmd == "approve", machine=link_host())
 
 
 def cmd_serve(*, args, bg, config, qcfg, queue_name, store) -> int | None:

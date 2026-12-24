@@ -208,7 +208,7 @@ class TestMsgQueueAndTUIIntegration(unittest.TestCase):
 
     def test_msg_send_task_ask_owner_stamp_and_tty_osc8(self) -> None:
         p = str(self.doc)
-        env = {"DASTEAM_ALLOW_UNSAFE_FS": "1"}
+        env = {"DASTEAM_ALLOW_UNSAFE_FS": "1", "DASTEAM_HOST_NAME": "box-a"}
         with mock.patch.dict(os.environ, env, clear=False):
             # 1. msg send stamps body
             rc, out, err = _capture_cli(
@@ -348,7 +348,7 @@ class TestMsgQueueAndTUIIntegration(unittest.TestCase):
     def test_msg_send_falls_back_to_host_name_when_machine_name_unset(self) -> None:
         home2 = self.root / "home-default-host"
         home2.mkdir()
-        (home2 / "config.toml").write_text("", encoding="utf-8")
+        (home2 / "config.toml").write_text('[machine]\nname = "shared-worker"\n', encoding="utf-8")
         cfg2 = load_config(home=home2, allow_unsafe_fs=True)
         store2 = LocalStore(cfg2)
         self.addCleanup(store2.close)
@@ -356,8 +356,9 @@ class TestMsgQueueAndTUIIntegration(unittest.TestCase):
         store2.join_session(session_id="s1", agent="Ada", topics=["alpha"], cli="agy", host="fallback-host")
         store2.join_session(session_id="s2", agent="Bob", topics=["alpha"], cli="agy", host="fallback-host")
         p = str(self.doc)
-        env = {"DASTEAM_ALLOW_UNSAFE_FS": "1"}
-        with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.gethostname", return_value="fallback-host"):
+        env = {k: v for k, v in os.environ.items() if k != "DASTEAM_HOST_NAME"}
+        env["DASTEAM_ALLOW_UNSAFE_FS"] = "1"
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("socket.gethostname", return_value="fallback-host"):
             rc, out, err = _capture_cli(
                 msg_cli.run_cli,
                 ["--home", str(home2), "--as", "Ada", "--topic", "alpha", "--json",
@@ -385,15 +386,16 @@ class TestMsgQueueAndTUIIntegration(unittest.TestCase):
             notify_topic=None,
         )
         disp = Dispatcher(self.store, self.cfg, queue_name="default")
-        ok = disp._mail_result(
-            "alpha",
-            "Bob",
-            kind="queue-fail",
-            subject=f"[queue failed] {job['id']} test",
-            body=f"queue job {job['id']}: failed; see {p}#L2",
-            job_id=job["id"],
-            what=f"job {job['id']}",
-        )
+        with mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "box-a"}, clear=False):
+            ok = disp._mail_result(
+                "alpha",
+                "Bob",
+                kind="queue-fail",
+                subject=f"[queue failed] {job['id']} test",
+                body=f"queue job {job['id']}: failed; see {p}#L2",
+                job_id=job["id"],
+                what=f"job {job['id']}",
+            )
         self.assertTrue(ok)
         msgs = self.store.recent_messages(topics=["alpha"], limit=10)
         q_msg = next(m for m in msgs if m["kind"] == "queue-fail")
@@ -597,7 +599,7 @@ class TestVenus89995EndToEnd(unittest.TestCase):
 
     def test_1_mail_on_machine_a_opens_from_dashboard_on_machine_b(self) -> None:
         """Venus #89995 test 1: mail naming plain local path on A stamps A and opens from dashboard on B."""
-        env = {"DASTEAM_ALLOW_UNSAFE_FS": "1"}
+        env = {"DASTEAM_ALLOW_UNSAFE_FS": "1", "DASTEAM_HOST_NAME": "machine-a"}
         with mock.patch.dict(os.environ, env, clear=False):
             rc, out, err = _capture_cli(
                 msg_cli.run_cli,

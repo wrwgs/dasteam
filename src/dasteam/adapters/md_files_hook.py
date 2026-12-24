@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig
-from ..file_links import machine_name
+from ..file_links import link_host
 from ..store.client import open_store
+from ..store.db import LocalStore
 
 MD_HOOK_CLIS = ("claude", "codex")
 MD_SUFFIXES = frozenset({".md", ".markdown"})
@@ -206,7 +207,7 @@ def evaluate_md_files(payload: dict[str, Any], config: DasteamConfig, cli: str) 
 
         agent_disp = str(sess["agent_disp"])
         parent = sess.get("parent_agent")
-        machine = machine_name(config)
+        machine = link_host()
         recorded = 0
         for path, op in events:
             store.record_member_md_file(
@@ -219,9 +220,8 @@ def evaluate_md_files(payload: dict[str, Any], config: DasteamConfig, cli: str) 
             recorded += 1
         return recorded
     finally:
-        close = getattr(store, "close", None)
-        if callable(close):
-            close()
+        if isinstance(store, LocalStore):
+            store.close()
 
 
 def run_md_files_hook_cli(cli: str, config: DasteamConfig) -> int:

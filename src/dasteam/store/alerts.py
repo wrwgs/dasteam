@@ -6,10 +6,91 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import urllib.parse
+from collections.abc import Mapping
 from typing import Any
 
-from ..util import UsageError, flatten_one_line, now_ts, owner_name, validate_agent, validate_repo, validate_topic
+from ..util import Conflict, UsageError, flatten_one_line, now_ts, owner_name, validate_agent, validate_repo, validate_topic
 from .common import _row_dict
+
+# How long a `bridge_collision:<machine>` heartbeat stays fresh after a refused colliding
+# registration, so `TeamMonitor` keeps the alert open while collisions repeat and auto-resolves
+# it once the colliding host stops or changes `[machine] name`.
+BRIDGE_COLLISION_FRESH_S = 180.0
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return ""
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _valid_boot_id(value: Any) -> str:
+    s = str(value or "").strip()
+    return "" if not s or s == "unknown" else s
+
+
+def _bridge_endpoint_label(data: Mapping[str, Any]) -> str:
+    url = str(data.get("url") or "").strip() or "<no-url>"
+    host_bits: list[str] = []
+    os_host = str(data.get("os_host") or "").strip()
+    m_host = str(data.get("managed_host") or "").strip()
+    if os_host:
+        host_bits.append(os_host)
+    if m_host and m_host != os_host:
+        host_bits.append(f"managed_host={m_host}")
+    return f"{url} ({', '.join(host_bits)})" if host_bits else url
+
+
+def _bridge_owner_conflict(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> str | None:
+    """Return a short conflict reason when `incoming` is from a different host/endpoint than active
+    `existing`, or None when `incoming` is the same bridge instance or a legitimate same-host restart."""
+    ex_inst = str(existing.get("instance_id") or "").strip()
+    in_inst = str(incoming.get("instance_id") or "").strip()
+    if ex_inst and in_inst and ex_inst == in_inst:
+        return None
+
+    reasons: list[str] = []
+    for field in ("os_host", "managed_host", "home"):
+        ev = str(existing.get(field) or "").strip()
+        iv = str(incoming.get(field) or "").strip()
+        if ev and iv and ev != iv:
+            reasons.append(f"{field} differs")
+
+    ex_url = str(existing.get("url") or "").strip()
+    in_url = str(incoming.get("url") or "").strip()
+    if ex_url != in_url:
+        reasons.append("url differs")
+    else:
+        ex_boot = _valid_boot_id(existing.get("boot_id"))
+        in_boot = _valid_boot_id(incoming.get("boot_id"))
+        if ex_boot and in_boot and ex_boot != in_boot and _is_loopback_host(_url_host(in_url)):
+            reasons.append("different boot on loopback address")
+
+    return ", ".join(reasons) if reasons else None
+
+
+def _bridge_clear_allowed(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
+    """Whether a shutdown/offline clear `incoming` may expire an active `bridge:<machine>` row."""
+    ex_inst = str(existing.get("instance_id") or "").strip()
+    in_inst = str(incoming.get("instance_id") or "").strip()
+    if ex_inst:
+        return bool(in_inst) and in_inst == ex_inst
+    owner_url = str(incoming.get("owner_url") or incoming.get("url") or "").strip()
+    ex_url = str(existing.get("url") or "").strip()
+    if owner_url and ex_url and owner_url != ex_url:
+        return False
+    for field in ("os_host", "managed_host", "home"):
+        ev = str(existing.get(field) or "").strip()
+        iv = str(incoming.get(field) or "").strip()
+        if ev and iv and ev != iv:
+            return False
+    return True
 
 # Alerts about a member go to the managers of every team that member belongs to, not just the
 # first team recorded on the alert. Other kinds use their recorded team (or machine-wide routing).
@@ -398,20 +479,105 @@ class AlertsMixin:
     save_pr_watch = save_github_watch
     delete_pr_watch = delete_github_watch
 
+    @staticmethod
+    def _check_bridge_service_tx(
+        conn: sqlite3.Connection, *, name: str, data: Mapping[str, Any], fresh_s: float, ts: float
+    ) -> tuple[str, str, list[str]] | None:
+        """Atomically verify ownership of an active `bridge:<machine>` registration inside a write tx.
+
+        Returns None when the write is allowed, `("clear", detail, [])` when a non-owner tries to
+        expire an active registration, or `("collision", detail, items)` when a different live host
+        tries to overwrite an active registration.
+        """
+        row = conn.execute(
+            "SELECT data_json, fresh_until FROM service_status WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None or float(row["fresh_until"]) < ts:
+            return None
+        try:
+            existing = json.loads(row["data_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(existing, dict) or not existing.get("url") or existing.get("offline"):
+            return None
+
+        incoming_clear = float(fresh_s) < 0 or bool(data.get("offline")) or not data.get("url")
+        if incoming_clear:
+            if _bridge_clear_allowed(existing, data):
+                return None
+            return (
+                "clear",
+                f"{name} is actively held by {_bridge_endpoint_label(existing)}; "
+                "refusing clear from another host or bridge instance",
+                [],
+            )
+
+        reason = _bridge_owner_conflict(existing, data)
+        if reason is None:
+            return None
+        owner_label = _bridge_endpoint_label(existing)
+        incoming_label = _bridge_endpoint_label(data)
+        detail = (
+            f"{name} is already held by {owner_label}; refusing registration from {incoming_label} ({reason}). "
+            "Give each host/container a unique DASTEAM_HOST_NAME or hostname (or set [files] enabled = false)."
+        )
+        return "collision", detail, sorted({owner_label, incoming_label})
+
     def report_service(self, *, name: str, data: dict[str, Any], fresh_s: float) -> None:
         """Record a background service's state, current for `fresh_s`; drops reports a day stale."""
         ts = now_ts()
+        collision: tuple[str, str, list[str]] | None = None
         with self._tx(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO service_status(name, data_json, updated_at, fresh_until) VALUES (?, ?, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET
-                    data_json = excluded.data_json, updated_at = excluded.updated_at,
-                    fresh_until = excluded.fresh_until
-                """,
-                (name, json.dumps(data, sort_keys=True), ts, ts + float(fresh_s)),
-            )
+            if name.startswith("bridge:"):
+                refusal = self._check_bridge_service_tx(conn, name=name, data=data, fresh_s=fresh_s, ts=ts)
+                if refusal is not None:
+                    kind, detail, items = refusal
+                    if kind == "clear":
+                        raise Conflict(detail)
+                    machine = name[len("bridge:"):]
+                    conn.execute(
+                        """
+                        INSERT INTO service_status(name, data_json, updated_at, fresh_until) VALUES (?, ?, ?, ?)
+                        ON CONFLICT(name) DO UPDATE SET
+                            data_json = excluded.data_json, updated_at = excluded.updated_at,
+                            fresh_until = excluded.fresh_until
+                        """,
+                        (
+                            f"bridge_collision:{machine}",
+                            json.dumps({"machine": machine, "items": items, "detail": detail}, sort_keys=True),
+                            ts,
+                            ts + BRIDGE_COLLISION_FRESH_S,
+                        ),
+                    )
+                    collision = (machine, detail, items)
+            if collision is None:
+                conn.execute(
+                    """
+                    INSERT INTO service_status(name, data_json, updated_at, fresh_until) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET
+                        data_json = excluded.data_json, updated_at = excluded.updated_at,
+                        fresh_until = excluded.fresh_until
+                    """,
+                    (name, json.dumps(data, sort_keys=True), ts, ts + float(fresh_s)),
+                )
             conn.execute("DELETE FROM service_status WHERE fresh_until < ?", (ts - 86400.0,))
+        if collision is not None:
+            machine, detail, items = collision
+            try:
+                self.create_alert(
+                    kind="bridge_name_collision",
+                    dedup_key=f"bridge_name_collision:{machine}",
+                    detail=detail,
+                    items=items,
+                )
+            except Exception as e:
+                print(
+                    f"dasteam store: failed to record bridge_name_collision alert for {machine}: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            raise Conflict(detail)
 
     def current_services(self, *, prefix: str) -> list[dict[str, Any]]:
         """The services under `prefix` whose report is still current, freshest first."""
