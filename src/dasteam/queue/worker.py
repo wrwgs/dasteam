@@ -51,6 +51,8 @@ WORKER_STALE_S = 30.0
 MAX_LOG_TAIL_BYTES = 16384
 # How often the worker runs git's garbage collection of its checkout mirrors (`_collect_host_volume`).
 GC_EVERY_S = 3600.0
+# How long a stopping worker waits for that collection, and for the removal of old trees.
+BACKGROUND_JOIN_S = 30.0
 
 
 def _mapped_by_tree(units: dict[str, dict[str, Any]]) -> dict[str, float | None]:
@@ -290,12 +292,14 @@ class QueueWorker:
         if self._bell is not None:
             self._bell.close()
             self._bell = None
-        if self._gc_thread is not None:
-            self._gc_thread.join()
-            self._gc_thread = None
-        if self._trash_thread is not None:
-            self._trash_thread.join()
-            self._trash_thread = None
+        for thread in (self._gc_thread, self._trash_thread):
+            if thread is None:
+                continue
+            thread.join(timeout=BACKGROUND_JOIN_S)
+            if thread.is_alive():  # a daemon thread: the exit does not wait for it either
+                print(f"queue worker {self.name}: {thread.name} still runs after {BACKGROUND_JOIN_S:.0f} s; "
+                      "stopping without it", file=sys.stderr, flush=True)
+        self._gc_thread = self._trash_thread = None
         for p, exit_fd in self._runner_procs.items():
             if p.poll() is None:
                 try:
