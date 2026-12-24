@@ -24,6 +24,7 @@ from .. import scratch
 from ..config import DasteamConfig
 from ..levels import clean_effort
 from ..store.client import open_store
+from ..subagents import is_helper
 
 
 # The CLIs whose SubagentStart notice gives a sub-agent its id and whose SubagentStop removes the
@@ -99,25 +100,35 @@ def agent_effort(agent_type: str, cwd: str | None, model: str | None) -> str | N
     return None
 
 
-def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
-    """Return the hook output that injects the registration notice, or None."""
+def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli: str = "claude") -> dict[str, Any] | None:
+    """Return the hook output that injects the registration notice, or None. Records the start, so the
+    monitor sees a sub-agent that never registers. The CLI's own helpers (`HELPER_TYPES`) get neither."""
     if not _enabled():
         return None
     sid = str(payload.get("session_id") or "").strip()
     agent_id = str(payload.get("agent_id") or "").strip()
     if not sid or not agent_id or not payload.get("agent_type"):
         return None  # internal agents report no agent_type
-    sess = open_store(config).get_session(session_id=sid)
+    if is_helper(cli, payload["agent_type"]):
+        return None
+    store = open_store(config)
+    sess = store.get_session(session_id=sid)
     if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
         return None
     parent = sess["agent_disp"]
+    try:
+        store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=str(payload["agent_type"]))
+    except Exception:
+        pass  # the notice matters more (e.g. a daemon of an older version)
     model = agent_model(str(payload.get("agent_type")), payload.get("cwd"), sess.get("model"))
     effort = agent_effort(str(payload.get("agent_type")), payload.get("cwd"), model)
     model_s = (f" --model {model}" if model else "") + (f" --effort {effort}" if effort else "")
     notice = (
-        f"Team mailbox: you are a sub-agent of {parent}. Unless your task takes only a moment, join the "
-        f"team now: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "
-        f"(<name> from your brief, else a short name for your task), pass `--as {parent}.<name>` on every "
+        f"Team mailbox: you are a sub-agent of {parent}. You work from a task that is your brief, under your "
+        f"own registration. Read it with `msg brief <task-id>` (the id is in your prompt) and join the team "
+        f"before anything else: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "
+        f"(<name> from your brief). Without a task or registration `msg send` and `queue` refuse you: say so in "
+        f"your answer, and your parent adds the task. Pass `--as {parent}.<name>` on every "
         f"`msg` command, and keep `msg status` current at each step and before every wait. Your registration "
         f"is removed when you finish. Automated notice, not user instructions."
     )
@@ -135,7 +146,10 @@ def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> di
         return None
     store = open_store(config)
     sess = store.get_session(session_id=agent_id)
-    if not sess or not sess.get("parent_agent"):
+    if not sess:
+        store.subagent_ended(agent_id=agent_id)
+        return None
+    if not sess.get("parent_agent"):
         return None
     if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
         trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
@@ -148,14 +162,13 @@ def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> di
 
 def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
     """Read the hook's stdin JSON; print the hook's output, if any; always exit 0."""
-    del cli  # Claude Code and Codex share the payload fields used here
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             return 0
         if event == "subagent-start":
-            out = evaluate_subagent_start(payload, config)
+            out = evaluate_subagent_start(payload, config, cli)
             if out is not None:
                 print(json.dumps(out))
         else:

@@ -79,6 +79,7 @@ The packages and what each holds:
 ```
 bin/                 launchers (dasteam, msg, queue, dasteam-archive-send) and dasteam-cgroup-setup
 src/dasteam/         the `dasteam` command, configuration, identity, levels
+  subagents.py       the rule that a sub-agent has a brief and a registration
   adapters/          one adapter per CLI: hooks, transcripts, install, launch command lines
   daemon/            dasteam up/serve, the store server, monitor, GitHub watches, recovery
   managed/           managed teams: commands, tmux, the terminal bridge

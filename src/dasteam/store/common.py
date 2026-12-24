@@ -25,6 +25,11 @@ ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_un
 LIVE_STATES = ("listening", "alive")
 
 
+# How long a started sub-agent that neither registered nor ended is remembered (`subagent_starts`):
+# a CLI that was killed never says that its sub-agents ended.
+SUBAGENT_START_KEEP_S = 86400.0
+
+
 # How long the status history (`status_history`) is kept.
 STATUS_HISTORY_KEEP_S = 90 * 86400.0
 

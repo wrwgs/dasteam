@@ -36,6 +36,7 @@ from .common import (
     ASSIGNED_WIP_STATES,
     LIVE_STATES,
     STATUS_HISTORY_KEEP_S,
+    SUBAGENT_START_KEEP_S,
     WIP_STATES,
     _pid_alive_local,
     classify_peer_listeners,
@@ -161,6 +162,7 @@ class SessionsMixin:
                 conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", sid)
                 conn.execute("DELETE FROM sessions WHERE session_id = ?", sid)
             conn.execute("DELETE FROM replaced_sessions WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (session_id,))
 
             merged_topics = list(canon_topics)
             if existing and existing["agent"] == agent_key and existing["state"] == "active":
@@ -1179,6 +1181,36 @@ class SessionsMixin:
                 (parent_key,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def subagent_started(self, *, agent_id: str, parent_session: str, cli: str, agent_type: str) -> None:
+        """Record that the CLI of session `parent_session` started sub-agent `agent_id`, unless it is
+        registered already; `join_session` with that id, or `subagent_ended`, removes the record."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM subagent_starts WHERE started_at < ?", (ts - SUBAGENT_START_KEEP_S,))
+            conn.execute(
+                "INSERT OR REPLACE INTO subagent_starts(agent_id, parent_session, cli, agent_type, started_at) "
+                "SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE session_id = ? AND state = 'active')",
+                (agent_id, parent_session, cli, agent_type, ts, agent_id),
+            )
+
+    def subagent_ended(self, *, agent_id: str) -> None:
+        """Drop the record of a started sub-agent that never registered."""
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (agent_id,))
+
+    def unregistered_subagents(self) -> list[dict[str, Any]]:
+        """The sub-agents that live members' CLIs started and that have not registered: `agent_id`,
+        `cli`, `agent_type`, `started_at`, their `parent` (display name) and its `topics`."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT u.agent_id, u.cli, u.agent_type, u.started_at, s.agent_disp AS parent, s.topics_json "
+                "FROM subagent_starts u JOIN sessions s ON s.session_id = u.parent_session "
+                "WHERE s.state = 'active' AND u.started_at >= ? ORDER BY u.started_at",
+                (now_ts() - SUBAGENT_START_KEEP_S,),
+            ).fetchall()
+        return [{k: r[k] for k in ("agent_id", "cli", "agent_type", "started_at", "parent")}
+                | {"topics": json.loads(r["topics_json"] or "[]")} for r in rows]
 
     def conversation_sessions(self, *, conversation: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions joined from inside CLI conversation `conversation` (their ids
