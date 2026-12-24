@@ -2945,6 +2945,8 @@ class Dispatcher:
             "busy": busy["active"],
             "est": st.est_stats,
         }
+        if st.plan_res.mem_waits:
+            tick_ev["mem_waits"] = st.plan_res.mem_waits
         if workers_summary:
             tick_ev["workers"] = workers_summary
         closed = self._delivered.add(st.now, {w: (r, u) for w, (r, u) in st.credits.items()}, len(st.running_views))

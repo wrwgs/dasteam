@@ -112,6 +112,10 @@ The reason is, in this order: why it may not run there whatever the load (`no-co
 
 It is logged at a tick when it differs from the last one logged and at least 6 ticks have passed since that one (the first tick of a dispatcher logs it), so it holds from its `t` until the next, except for changes that lasted under 6 ticks. It is logging only: no decision reads it.
 
+### Which shards wait for memory
+
+The `tick` event's `waits` counts the waiting shards by reason. For those that wait for memory (`waits.mem`), its `mem_waits` names the first 50 in the order the plan checked them (fair share, class, readiness), each as `[job, shard, key family, GiB, host]`: the family by which admission adds memory tails ([prediction.md](prediction.md#admission)), the memory the shard would commit alone on that host, and the host it was placed on, whose room is short. The key is absent when none waits for memory. It is logging only: no decision reads it.
+
 ## Admission control
 
 Off by default. With `[queues.<q>] busy_core_h = 8` (and optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode.

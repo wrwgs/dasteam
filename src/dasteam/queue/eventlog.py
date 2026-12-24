@@ -9,9 +9,11 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   machine's services' memory (`services_mem_gib`, by name) as its heartbeat reports them and
   `mem_model` (what admission assumed of that machine's running shards, see
   `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
-  with its shadow time; `delivered`: the work delivered over the trailing window (`window_s`,
-  `rated_s` standard shard-seconds, `unrated_s` wall seconds of commands without standards, and
-  both by worker in `by_worker`; see `delivered.py`).
+  with its shadow time; `mem_waits`: of the shards waiting for memory (`waits.mem` counts all),
+  the first 50 in the plan's order, each `[job, shard, key family, GiB, host]`
+  (`scheduler.PlanResult.mem_waits`; absent when none does); `delivered`: the work delivered over
+  the trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
+  commands without standards, and both by worker in `by_worker`; see `delivered.py`).
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
   epoch time): its `start`, `window_s`, `rated_s`, `unrated_s`, `by_worker`, and `running_mean`,
   the mean number of running shards over its ticks.
