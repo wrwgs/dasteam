@@ -19,7 +19,6 @@ from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher
-from dasteam.queue.scheduler import Accounts
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy
@@ -46,6 +45,18 @@ class _Ticks(unittest.TestCase):
         self.disp = Dispatcher(self.store, cfg, queue_name="q")
         self.disp._sync_worker_events = lambda workers: None  # no worker daemon to reach
         self.units: dict[str, Any] = {}  # what the worker runs, by token
+        self.used: list[dict[str, float]] = []  # the use by submitter in the accounts, each time they are stored
+        store_meta = self.store.set_queue_meta
+
+        def set_meta(queue_name: str, key: str, value: Any) -> None:
+            store_meta(queue_name, key, value)
+            if key == "accounts":
+                self.used.append({})
+                for e in value["entries"]:
+                    self.used[-1][e["who"]] = self.used[-1].get(e["who"], 0.0) + e["s"]
+        stored = mock.patch.object(self.store, "set_queue_meta", set_meta)
+        stored.start()
+        self.addCleanup(stored.stop)
 
     def submit(self, who: str) -> str:
         return self.store.submit_job(queue_name="q", who=who, team="default", prio="medium",
@@ -75,10 +86,12 @@ class _Ticks(unittest.TestCase):
         self.disp.tick()
 
     def debits(self) -> dict[str, list[float]]:
-        """The debits stored, by submitter, in order."""
+        """What each tick added to a submitter's use, in order."""
         got: dict[str, list[float]] = {}
-        for e in Accounts.from_dict(self.store.get_queue_meta("q", "accounts")).entries:
-            got.setdefault(e["who"], []).append(round(e["s"], 6))
+        for before, after in zip([{}, *self.used], self.used):
+            for who, s in after.items():
+                if s != before.get(who, 0.0):
+                    got.setdefault(who, []).append(round(s - before.get(who, 0.0), 6))
         return got
 
 
