@@ -1,0 +1,23 @@
+File access
+─────────────────────────────────────────────────────────────────────────────────
+Read: /home/user/.gemini/config/hooks.json
+Reason: outside workspace
+Allow access to this file?
+> 1. Yes, allow access
+  2. Yes, and always allow non-workspace access
+  3. No, deny access
+  ↑/↓ Navigate
+
+● Explored 1 file (hooks.json)
+
+  Finished reading hooks.json after answering the File access prompt ("Allow
+  access to this file?"). Re-armed background listener.
+
+○ Running (msg wait --status "Waiting on review..." --free L6=1) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [14:15:00] msg wait --status "Waiting on review..." --free L6=1 running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts   auto · Gemini Neon · high · 1 task(s) · /tasks
