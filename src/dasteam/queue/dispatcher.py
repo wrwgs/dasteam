@@ -1712,20 +1712,20 @@ class Dispatcher:
             print(f"queue: result of {what} not delivered: {e}", file=sys.stderr, flush=True)
             return False
 
-    def _flush_held_results(self, jobs: list[dict[str, Any]], now: float) -> None:
-        """Mail the held results (see `_notify_job_terminal`) of each submitter with no job in
-        `jobs` (this tick's, with their new states) still queued or running, or whose oldest is
-        RESULT_BATCH_S old: one mail per recipient and team, one line per job. A lone result
-        keeps the format of a single result. Held results outlive a dispatcher restart."""
+    def _flush_held_results(self, now: float) -> None:
+        """Mail the held results (see `_notify_job_terminal`) of each submitter with no job still
+        queued or running in the queue (`who_active`: of all its jobs in the store, not only this
+        tick's), or whose oldest is RESULT_BATCH_S old: one mail per recipient and team, one line
+        per job. A lone result keeps the format of a single result. Held results outlive a
+        dispatcher restart."""
         held = self.store.held_queue_results(queue_name=self.queue_name)
         if not held:
             return
-        active = {str(j["who"]).lower() for j in jobs if j["state"] in ("queued", "running")}
         by_who: dict[str, list[dict[str, Any]]] = {}
         for h in held:
             by_who.setdefault(str(h["who"]).lower(), []).append(h)
-        for who, rows in by_who.items():
-            if who in active and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
+        for rows in by_who.values():
+            if rows[0]["who_active"] and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
                 continue
             by_dest: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for r in rows:
@@ -1948,7 +1948,7 @@ class Dispatcher:
         running_seen = 0
         for job in st.jobs:
             running_seen += self._reconcile_job(st, job)
-        self._flush_held_results(st.jobs, st.now)
+        self._flush_held_results(st.now)
         # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
         running_keys = {(j["id"], sh["shard_id"]) for j in st.jobs for sh in j["shards"] if sh["state"] == "running"}
         self._credit.retain(running_keys)

@@ -20,6 +20,7 @@ from pathlib import Path
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue import cli as queue_cli
+from dasteam.queue.dispatcher import RESULT_BATCH_S
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_cmd_key
 from dasteam.store.db import LocalStore
@@ -48,13 +49,14 @@ class TestTickJobs(unittest.TestCase):
         for s in self.servers:
             s.tick()
 
-    def submit(self, job_id: str, sids: list[str], prio: str = "medium", approval: str | None = None) -> None:
+    def submit(self, job_id: str, sids: list[str], prio: str = "medium", approval: str | None = None,
+               **job: str) -> None:
         shards = [{"id": sid, "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5, "expected_s": 60, "after": []}
                   for sid in sids]
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=self.cfg.queue_config(QUEUE))
-        self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="alice", team="default", prio=prio, label=job_id,
-                              manifest=with_commit(manifest, self.ws), approval=approval)
+        self.store.submit_job(job_id=job_id, queue_name=QUEUE, team="default", prio=prio, label=job_id,
+                              manifest=with_commit(manifest, self.ws), approval=approval, **{"who": "alice", **job})
 
     def burst(self, prio: str = "medium") -> None:
         for i in range(BURST):
@@ -162,6 +164,41 @@ class TestTickJobs(unittest.TestCase):
             self.assertEqual(queue_cli.run_cli(["--home", str(self.cfg.home), "--queue", QUEUE, "predictor", "--json"]), 0)
         got = {(r["job"], r["shard"]) for r in json.loads(out.getvalue())["running"]}
         self.assertEqual(got, {(j, f"{j}-{i}") for j in RUNNING for i in range(6)})
+
+    def hold_a_result_in_a_burst(self) -> None:
+        """Bob's job `first` succeeds while his job `last` waits behind a burst of alice's."""
+        self.store.join_session(session_id="b", agent="Bob", topics=["team-t"], create_topics=True)
+        mail = {"who": "Bob", "notify_to": "Bob", "notify_topic": "team-t", "notify_on": "batch"}
+        self.submit("first", ["first-0"], **mail)
+        self.burst()
+        self.submit("last", ["last-0"], **mail)
+        self.assertNotIn("last", [j["id"] for j in self.store.tick_jobs(queue_name=QUEUE, limit=200)])
+        self.store.update_job_state(job_id="first", state="running", shards=[{"shard_id": "first-0", "state": "done"}])
+        self.c.tick()
+        self.assertEqual(self.store.get_job("first")["state"], "done")
+
+    def bobs_mail(self) -> list[str]:
+        return [m["subject"] for m in self.store.check_inbox(agent="Bob", topics=["team-t"])["messages"]]
+
+    def test_a_result_is_held_while_a_job_of_its_submitter_waits_beyond_the_planned_jobs(self) -> None:
+        self.hold_a_result_in_a_burst()
+        self.assertEqual(self.bobs_mail(), [])
+        self.c.tick()
+        self.assertEqual(self.bobs_mail(), [])
+        # Alice's jobs hold nothing of Bob's: his last job ends, and his result comes.
+        self.store.request_cancel("last")
+        self.c.tick()
+        self.assertEqual(self.store.get_job("last")["state"], "cancelled")
+        self.assertIn("[queue done] first first (1/1)", self.bobs_mail())
+        self.assertEqual(self.store.held_queue_results(queue_name=QUEUE), [])
+
+    def test_a_held_result_comes_when_it_is_old_though_a_job_waits_beyond_the_planned_jobs(self) -> None:
+        self.hold_a_result_in_a_burst()
+        [held] = self.store.held_queue_results(queue_name=QUEUE)
+        self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S - 1)
+        self.assertEqual(self.bobs_mail(), [])
+        self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S)
+        self.assertEqual(self.bobs_mail(), ["[queue done] first first (1/1)"])
 
     def test_which_jobs_newest_first(self) -> None:
         for i, (prio, approval) in enumerate([("medium", None), ("low", None), ("medium", None), ("low", None),
