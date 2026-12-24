@@ -158,6 +158,8 @@ TICK_JOBS = 200
 
 # `queue serve` rests at least this long between ticks.
 MIN_REST_S = 0.5
+# Wait between reconnect attempts of a remote receipt-event watcher.
+EVENT_RECONNECT_S = 2.0
 
 # After a tick that changed a row only the next tick acts on (`Dispatcher._tick_again`) the next
 # one follows at once, without the rest: at most this many in a row, so that rows that keep
@@ -420,6 +422,9 @@ class Dispatcher:
         self._event_stores: dict[str, RemoteStore] = {}
         self._worker_event_stores: dict[str, RemoteStore] = {}
         self._event_threads: dict[str, threading.Thread] = {}
+        self._event_subs: dict[str, tuple[threading.Event, Any]] = {}
+        self._retiring_event_threads: list[threading.Thread] = []
+        self._event_thread_seq = 0
         self._wake = threading.Event()
         self._wake_read: int | None = None
         self._wake_write: int | None = None
@@ -691,32 +696,97 @@ class Dispatcher:
             client = self._event_stores[url] = RemoteStore(config, url)
         return client
 
+    def _reap_event_threads(self, *, join_timeout: float = 0.0) -> None:
+        """Reap retired receipt-event watcher threads that have exited."""
+        deadline = time.monotonic() + join_timeout if join_timeout > 0.0 else 0.0
+        alive: list[threading.Thread] = []
+        for thread in self._retiring_event_threads:
+            if join_timeout > 0.0:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            elif not thread.is_alive():
+                thread.join(timeout=0.0)
+            if thread.is_alive():
+                alive.append(thread)
+        self._retiring_event_threads = alive
+
+    def _retire_event_subscription(self, url: str) -> None:
+        """Stop and remove the receipt-event subscription for `url`."""
+        sub = self._event_subs.pop(url, None)
+        store = self._event_stores.pop(url, None)
+        if sub is not None:
+            stop, remote = sub
+            stop.set()
+            close = getattr(remote, "close", None)
+            if close is not None:
+                close()
+        if store is not None and (sub is None or store is not sub[1]):
+            close = getattr(store, "close", None)
+            if close is not None:
+                close()
+        thread = self._event_threads.pop(url, None)
+        if thread is not None:
+            if thread.is_alive():
+                self._retiring_event_threads.append(thread)
+            else:
+                thread.join(timeout=0.0)
+
+    def _stop_worker_events(self, *, join_timeout: float = 2.0) -> None:
+        """Retire all active receipt-event subscriptions and wait briefly for them to exit."""
+        urls = list(self._event_threads)
+        urls.extend(u for u in self._event_stores if u not in self._event_threads)
+        for url in urls:
+            self._retire_event_subscription(url)
+        self._worker_event_stores = {}
+        self._reap_event_threads(join_timeout=join_timeout)
+
     def _sync_worker_events(self, workers: dict[str, dict[str, Any]]) -> None:
-        """Track each online worker's event daemon and subscribe once per distinct endpoint."""
-        current: dict[str, RemoteStore] = {}
+        """Track each online worker's event daemon, subscribing once per active endpoint and retiring stale ones."""
+        self._reap_event_threads()
+        active_urls: dict[str, list[str]] = {}
         for wname, state in workers.items():
             url = state.get("events_url")
             if not isinstance(url, str) or not url.startswith(("http://", "https://")):
                 continue
+            active_urls.setdefault(url, []).append(wname)
+
+        stale_urls = [url for url in self._event_threads if url not in active_urls]
+        stale_urls.extend(url for url in self._event_stores if url not in active_urls and url not in self._event_threads)
+        for url in stale_urls:
+            self._retire_event_subscription(url)
+        self._reap_event_threads()
+
+        current: dict[str, RemoteStore] = {}
+        for url, wnames in active_urls.items():
+            existing = self._event_threads.get(url)
+            if existing is not None and not existing.is_alive():
+                existing.join(timeout=0.0)
+                self._retire_event_subscription(url)
+                existing = None
             client = self._event_store(url)
-            current[wname] = client
-            if url in self._event_threads:
+            for wname in wnames:
+                current[wname] = client
+            if existing is not None:
                 continue
 
-            def _watch(remote: RemoteStore = client, endpoint: str = url) -> None:
+            stop = threading.Event()
+            self._event_subs[url] = (stop, client)
+
+            def _watch(remote: RemoteStore = client, endpoint: str = url,
+                       sub_stop: threading.Event = stop) -> None:
                 failed = False
 
                 def connected() -> None:
                     nonlocal failed
                     failed = False
-                    self._wake_serve()
+                    if not (self._stop or sub_stop.is_set()):
+                        self._wake_serve()
 
-                while not self._stop:
+                while not (self._stop or sub_stop.is_set()):
                     try:
                         # Connecting also reconciles durable receipts whose event preceded the
                         # subscription; a receipt-bearing next tick is never missed on reconnect.
                         for ev in remote.stream_events(timeout=20.0, on_connect=connected):
-                            if self._stop:
+                            if self._stop or sub_stop.is_set():
                                 return
                             key = ev.get("key")
                             if (ev.get("method") == "set_queue_meta" and isinstance(key, str)
@@ -725,6 +795,8 @@ class Dispatcher:
                                 self._wake_serve()
                         failed = False
                     except Exception as exc:
+                        if sub_stop.is_set():
+                            return
                         # A dead endpoint fails every reconnect. Report the first failure of each
                         # connected period, without replacing the durable heartbeat fallback.
                         if not failed:
@@ -734,10 +806,11 @@ class Dispatcher:
                                       f"reconnecting: {exc!r}", file=sys.stderr, flush=True)
                             except (OSError, ValueError):
                                 pass
-                    if not self._stop:
-                        time.sleep(2.0)
+                    if not (self._stop or sub_stop.is_set()):
+                        sub_stop.wait(EVENT_RECONNECT_S)
 
-            thread = threading.Thread(target=_watch, name=f"dispatcher-receipts-{len(self._event_threads)}", daemon=True)
+            self._event_thread_seq += 1
+            thread = threading.Thread(target=_watch, name=f"dispatcher-receipts-{self._event_thread_seq}", daemon=True)
             self._event_threads[url] = thread
             thread.start()
         self._worker_event_stores = current
@@ -785,6 +858,7 @@ class Dispatcher:
 
     def _release_lock(self) -> None:
         """Release this dispatcher's resources after its source writer has stopped."""
+        self._stop_worker_events()
         if self._bell is not None:
             self._bell.close()
             self._bell = None

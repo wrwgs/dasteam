@@ -28,7 +28,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.bell import Bell, dispatcher_bell, ring
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
-from dasteam.queue.worker import QueueWorker, worker_state_key
+from dasteam.queue.worker import WORKER_STALE_S, QueueWorker, worker_state_key
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
 from test_git_source import submit_commit, worker_config
@@ -75,7 +75,7 @@ class TestEventHandoff(unittest.TestCase):
             errors = io.StringIO()
             try:
                 with (mock.patch.object(disp, "_event_store", return_value=BrokenEvents()),
-                      mock.patch("dasteam.queue.dispatcher.time.sleep", return_value=None),
+                      mock.patch("dasteam.queue.dispatcher.EVENT_RECONNECT_S", 0.0),
                       contextlib.redirect_stderr(errors)):
                     disp._sync_worker_events({"mac2": {"events_url": endpoint}})
                     disp._event_threads[endpoint].join(timeout=2.0)
@@ -328,6 +328,239 @@ class TestEventHandoff(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 daemon_thread.join(timeout=2.0)
+                store.close()
+
+    def _wait_for(self, pred: Callable[[], bool], timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while not pred():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def test_stale_worker_retires_live_remote_completion_subscription(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            srv, broker = start_daemon(cfg, host="127.0.0.1", port=0)
+            daemon_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            daemon_thread.start()
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default")
+            old_thread: threading.Thread | None = None
+            try:
+                now = time.time()
+                store.set_queue_meta(
+                    queue_name="default",
+                    key=worker_state_key("mac2"),
+                    value={"name": "mac2", "t": now, "events_url": url, "units": {}, "receipts": {}},
+                )
+                with mock.patch("dasteam.queue.dispatcher.now_ts", return_value=now):
+                    disp.tick()
+                self.assertIn(url, disp._event_threads)
+                old_thread = disp._event_threads[url]
+                self.assertTrue(
+                    self._wait_for(lambda: len(broker._subs) == 1),
+                    "dispatcher did not subscribe to live worker event daemon",
+                )
+
+                # Once the worker has been offline past WORKER_STALE_S, its subscription retires
+                # even while the daemon stays alive and idle (no extra events sent).
+                with mock.patch("dasteam.queue.dispatcher.now_ts", return_value=now + WORKER_STALE_S + 5.0):
+                    disp.tick()
+                self.assertNotIn(url, disp._event_threads)
+                self.assertNotIn(url, disp._event_stores)
+                self.assertEqual(disp._worker_event_stores, {})
+                old_thread.join(timeout=2.0)
+                self.assertFalse(old_thread.is_alive(), "stale remote completion watcher thread did not exit")
+
+                with mock.patch("dasteam.queue.dispatcher.now_ts", return_value=now + WORKER_STALE_S + 10.0):
+                    disp.tick()
+                self.assertEqual(getattr(disp, "_retiring_event_threads", []), [])
+            finally:
+                disp._stop = True
+                if hasattr(disp, "_stop_worker_events"):
+                    disp._stop_worker_events(join_timeout=2.0)
+                broker.close()
+                if old_thread is not None:
+                    old_thread.join(timeout=2.0)
+                for thread in list(disp._event_threads.values()):
+                    thread.join(timeout=2.0)
+                srv.shutdown()
+                srv.server_close()
+                daemon_thread.join(timeout=2.0)
+                store.close()
+
+    def test_endpoint_rotation_reappearing_url_and_dead_thread_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg1 = load_config(home=root / "home1", allow_unsafe_fs=True)
+            cfg2 = load_config(home=root / "home2", allow_unsafe_fs=True)
+            srv1, broker1 = start_daemon(cfg1, host="127.0.0.1", port=0)
+            srv2, broker2 = start_daemon(cfg2, host="127.0.0.1", port=0)
+            dt1 = threading.Thread(target=srv1.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            dt2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            dt1.start()
+            dt2.start()
+            url1 = f"http://127.0.0.1:{srv1.server_address[1]}"
+            url2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+            store = LocalStore(cfg1)
+            disp = Dispatcher(store, cfg1, queue_name="default")
+            watched: list[threading.Thread] = []
+            try:
+                disp._sync_worker_events({"mac2": {"events_url": url1}})
+                t1 = disp._event_threads[url1]
+                watched.append(t1)
+                self.assertTrue(self._wait_for(lambda: len(broker1._subs) == 1), "url1 did not connect")
+
+                # Rotate endpoint url1 -> url2: url1 retires promptly, url2 becomes active.
+                disp._sync_worker_events({"mac2": {"events_url": url2}})
+                self.assertNotIn(url1, disp._event_threads)
+                self.assertNotIn(url1, disp._event_stores)
+                self.assertIn(url2, disp._event_threads)
+                t2 = disp._event_threads[url2]
+                watched.append(t2)
+                self.assertEqual(disp._worker_event_stores["mac2"].url, url2)
+                t1.join(timeout=2.0)
+                self.assertFalse(t1.is_alive(), "rotated-out endpoint watcher did not exit")
+                self.assertTrue(self._wait_for(lambda: len(broker2._subs) == 1), "url2 did not connect")
+
+                # Rotate back to url1: url2 retires, exited t1 is reaped, and a fresh url1 watcher wakes on receipt.
+                disp._sync_worker_events({"mac2": {"events_url": url1}})
+                self.assertNotIn(url2, disp._event_threads)
+                self.assertNotIn(url2, disp._event_stores)
+                t2.join(timeout=2.0)
+                self.assertFalse(t2.is_alive(), "url2 watcher did not exit")
+                t1_new = disp._event_threads[url1]
+                watched.append(t1_new)
+                self.assertIsNot(t1_new, t1)
+                self.assertTrue(t1_new.is_alive())
+                self.assertNotIn(t1, getattr(disp, "_retiring_event_threads", []))
+
+                # Confirm the replacement subscription receives live receipt wakeups.
+                disp._wake.clear()
+                remote1 = RemoteStore(dataclasses.replace(cfg1, url=url1), url1)
+                remote1.set_queue_meta(queue_name="default", key="worker:mac2:receipt", value={"tokens": ["tok1"]})
+                self.assertTrue(disp._wake.wait(timeout=2.0), "replacement subscription did not wake dispatcher")
+
+                # If an active endpoint's thread unexpectedly died, the next sync reaps and replaces it.
+                dead = threading.Thread(target=lambda: None, daemon=True)
+                dead.start()
+                dead.join(timeout=1.0)
+                disp._event_threads[url2] = dead
+                disp._sync_worker_events({"mac2": {"events_url": url1}, "mac3": {"events_url": url2}})
+                t2_new = disp._event_threads[url2]
+                watched.append(t2_new)
+                self.assertIsNot(t2_new, dead)
+                self.assertTrue(t2_new.is_alive())
+            finally:
+                disp._stop = True
+                if hasattr(disp, "_stop_worker_events"):
+                    disp._stop_worker_events(join_timeout=2.0)
+                broker1.close()
+                broker2.close()
+                for thread in watched + list(disp._event_threads.values()):
+                    thread.join(timeout=2.0)
+                srv1.shutdown()
+                srv1.server_close()
+                srv2.shutdown()
+                srv2.server_close()
+                dt1.join(timeout=2.0)
+                dt2.join(timeout=2.0)
+                store.close()
+
+    def test_shared_endpoint_survives_one_worker_leaving_and_retires_when_last_leaves(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            srv, broker = start_daemon(cfg, host="127.0.0.1", port=0)
+            dt = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            dt.start()
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default")
+            shared_thread: threading.Thread | None = None
+            try:
+                disp._sync_worker_events({
+                    "mac1": {"events_url": url},
+                    "mac2": {"events_url": url},
+                })
+                self.assertEqual(len(disp._event_threads), 1)
+                shared_thread = disp._event_threads[url]
+                self.assertTrue(self._wait_for(lambda: len(broker._subs) == 1), "shared endpoint did not connect")
+
+                # One worker leaves; the other still uses the shared endpoint, so the subscription stays intact.
+                disp._sync_worker_events({"mac2": {"events_url": url}})
+                self.assertIs(disp._event_threads.get(url), shared_thread)
+                self.assertTrue(shared_thread.is_alive())
+                self.assertNotIn("mac1", disp._worker_event_stores)
+                self.assertIn("mac2", disp._worker_event_stores)
+
+                # Once the last worker on that endpoint leaves, the subscription retires promptly.
+                disp._sync_worker_events({})
+                self.assertNotIn(url, disp._event_threads)
+                self.assertNotIn(url, disp._event_stores)
+                self.assertEqual(disp._worker_event_stores, {})
+                shared_thread.join(timeout=2.0)
+                self.assertFalse(shared_thread.is_alive(), "shared endpoint watcher did not exit after last worker left")
+            finally:
+                disp._stop = True
+                if hasattr(disp, "_stop_worker_events"):
+                    disp._stop_worker_events(join_timeout=2.0)
+                broker.close()
+                if shared_thread is not None:
+                    shared_thread.join(timeout=2.0)
+                for thread in list(disp._event_threads.values()):
+                    thread.join(timeout=2.0)
+                srv.shutdown()
+                srv.server_close()
+                dt.join(timeout=2.0)
+                store.close()
+
+    def test_retire_wakes_reconnecting_watcher_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default")
+            failed_once = threading.Event()
+            closed = threading.Event()
+
+            class FailingEvents:
+                def stream_events(self, *, timeout: float, on_connect: Callable[[], None]) -> Iterator[dict]:
+                    failed_once.set()
+                    raise RuntimeError("daemon unreachable")
+                    if False:  # pragma: no cover
+                        yield {}
+
+                def close(self) -> None:
+                    closed.set()
+
+            endpoint = "http://127.0.0.1:9"
+            thread: threading.Thread | None = None
+            errors = io.StringIO()
+            try:
+                with (mock.patch.object(disp, "_event_store", return_value=FailingEvents()),
+                      contextlib.redirect_stderr(errors)):
+                    disp._sync_worker_events({"mac2": {"events_url": endpoint}})
+                    thread = disp._event_threads[endpoint]
+                    self.assertTrue(failed_once.wait(timeout=2.0), "watcher did not attempt initial connect")
+                    time.sleep(0.05)  # enter the 2s reconnect wait
+                    t0 = time.monotonic()
+                    disp._sync_worker_events({})
+                    thread.join(timeout=1.0)
+                    elapsed = time.monotonic() - t0
+                self.assertFalse(thread.is_alive(), "reconnecting watcher did not wake promptly on retirement")
+                self.assertLess(elapsed, 1.0, f"retirement waited for reconnect sleep ({elapsed:.2f}s)")
+                self.assertTrue(closed.is_set())
+                self.assertNotIn(endpoint, disp._event_threads)
+            finally:
+                disp._stop = True
+                if hasattr(disp, "_stop_worker_events"):
+                    disp._stop_worker_events(join_timeout=2.0)
+                if thread is not None:
+                    thread.join(timeout=3.0)
                 store.close()
 
 

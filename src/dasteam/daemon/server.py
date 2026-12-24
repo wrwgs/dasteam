@@ -417,6 +417,7 @@ def _make_handler(
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
+                    self.close_connection = True
                     broker.unsubscribe(q)
                 return
             self._send_json(404, {"error": "not found"})

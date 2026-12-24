@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import threading
 import urllib.parse
 from typing import Any, Callable, Iterator
 
@@ -35,6 +36,20 @@ class RemoteStore:
     def __init__(self, config: DasteamConfig, url: str) -> None:
         self.config = config
         self.url = url.rstrip("/")
+        self._lock = threading.Lock()
+        self._closed = False
+        self._stream_socks: set[socket.socket] = set()
+
+    def close(self) -> None:
+        """Stop any active `stream_events` streams on this client."""
+        with self._lock:
+            self._closed = True
+            for sock in list(self._stream_socks):
+                try:
+                    # Call the C socket shutdown directly so SSLSocket._sslobj is not mutated cross-thread.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _make_conn(self, timeout: float = 30.0) -> tuple[http.client.HTTPConnection, str]:
         if self.url.startswith("unix://"):
@@ -178,20 +193,41 @@ class RemoteStore:
 
     def stream_events(self, *, timeout: float = 25.0,
                       on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
-        """Yield SSE event dicts until timeout or disconnect; `on_connect` fires once subscribed."""
+        """Yield SSE event dicts until timeout, disconnect, or `close()`; `on_connect` fires once subscribed."""
+        with self._lock:
+            if self._closed:
+                return
         conn, base = self._make_conn(timeout=timeout)
         resp: http.client.HTTPResponse | None = None
+        registered_sock: socket.socket | None = None
         try:
+            conn.connect()
+            sock = conn.sock
+            with self._lock:
+                if self._closed:
+                    return
+                if sock is not None:
+                    self._stream_socks.add(sock)
+                    registered_sock = sock
             conn.request("GET", f"{base}/events", headers=self._auth_headers({"Accept": "text/event-stream"}))
             resp = conn.getresponse()
             if resp.status != 200:
                 return
             if on_connect is not None:
+                with self._lock:
+                    if self._closed:
+                        return
                 on_connect()
             while True:
+                with self._lock:
+                    if self._closed:
+                        return
                 line = resp.fp.readline()
                 if not line:
                     break
+                with self._lock:
+                    if self._closed:
+                        return
                 text = line.decode("utf-8", errors="replace").strip()
                 if text.startswith("data:"):
                     try:
@@ -201,6 +237,9 @@ class RemoteStore:
         except (TimeoutError, socket.timeout, OSError, http.client.HTTPException):
             return
         finally:
+            if registered_sock is not None:
+                with self._lock:
+                    self._stream_socks.discard(registered_sock)
             if resp is not None:
                 resp.close()
             conn.close()
