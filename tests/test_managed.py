@@ -364,6 +364,17 @@ class TestManagedTmux(unittest.TestCase):
         with self.assertRaisesRegex(UsageError, "does not run here"):
             here.rehost("h1")
         self.h.tmux.start_server()
+        # A shell that still holds the old name: its host key is the one to move from.
+        stale = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "h1"})
+        before = self.h.store.managed_team(topic="alpha")
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with mock.patch("dasteam.managed.cli.Managed", return_value=stale):
+                self.assertEqual(run_managed(mock.Mock(managed_cmd="rehost", old="h1", team=None, json=False),
+                                             self.h.store, self.h.config), EX_USAGE)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("h1 is this shell's host key already (from DASTEAM_HOST_NAME)", err.getvalue())
+        self.assertEqual(self.h.store.managed_team(topic="alpha"), before)
         out = io.StringIO()
         with redirect_stdout(out):
             with mock.patch("dasteam.managed.cli.Managed", return_value=here):

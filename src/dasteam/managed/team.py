@@ -349,11 +349,17 @@ class Managed:
     def rehost(self, old: str) -> dict[str, Any]:
         """Move the team keyed by host `old` (as an older dasteam keyed it: `[queue] local_name`; the
         selected one, where it has several) to this host's key. Run on the host whose tmux server is the team's, with its
-        bridge stopped; refused when that server does not run here."""
+        bridge stopped; refused when that server does not run here, or when `old` is this host's
+        key already (a shell from before the host was renamed still holds the old one)."""
         teams = [t for t in self.store.list_managed_teams() if t["host"] == old]
         if not teams:
             raise UsageError(f"{old} has no managed team")
-        team = self.bind(self._which(teams, old))
+        team = self._which(teams, old)
+        if old == self.host:
+            source = HOST_NAME_ENV if (self.env.get(HOST_NAME_ENV) or "").strip() else "the host name"
+            raise UsageError(f"{old} is this shell's host key already (from {source}): nothing to move; "
+                             f"after a rename, run this with {HOST_NAME_ENV} set to the new name")
+        team = self.bind(team)
         if not self.tmux.running():
             raise UsageError(f"the tmux server of {team['topic']} (-L {team['socket']}) does not run here: "
                              f"run this on the host where it runs")
