@@ -108,6 +108,21 @@ class TestPanel(unittest.TestCase):
     def test_the_states(self) -> None:
         st = lambda info: panel(info, {}, [], None, None, NOW, TZ)  # noqa: E731
         self.assertEqual(st({**SHADOWING, "setting": "model", "predictor": "model"})["badge"], "ACTIVE")
+        self.assertEqual(st({**SHADOWING, "setting": "model", "predictor": "model"})["sentence"],
+                         "The model decides memory and time estimates.")
+        self.assertEqual(st({**SHADOWING, "setting": "model", "predictor": "model", "memory_predictor": "model"})["sentence"],
+                         "The model decides memory and time estimates.")
+        self.assertIn(["memory predictor", "model"],
+                      st({**SHADOWING, "setting": "model", "predictor": "model", "memory_predictor": "model"})["details"])
+        hist_mem = panel({**SHADOWING, "setting": "model", "predictor": "model", "memory_predictor": "history"},
+                         SUMMARY, [], None, None, NOW, TZ)
+        self.assertEqual((hist_mem["state"], hist_mem["badge"]), ("active", "ACTIVE"))
+        self.assertEqual(hist_mem["sentence"], "The model decides CPU and time estimates; history decides memory.")
+        self.assertIn(["memory predictor", "history"], hist_mem["details"])
+        self.assertTrue(hist_mem["chip"]["title"].startswith(
+            "Active: The model decides CPU and time estimates; history decides memory."))
+        self.assertTrue(text_lines(hist_mem)[0].startswith(
+            "Model: ACTIVE. The model decides CPU and time estimates; history decides memory."))
         self.assertEqual(st({**SHADOWING, "setting": "model", "reason": "weights absent"})["state"], "not-ready")
         uncal = st({**SHADOWING, "setting": "model", "predictor": "default", "reason": "uncalibrated: 12 of 50 runs"})
         self.assertEqual((uncal["state"], uncal["badge"]), ("not-ready", "NOT READY"))

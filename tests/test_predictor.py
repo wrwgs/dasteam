@@ -240,8 +240,44 @@ class TestPredictorCommand(unittest.TestCase):
             self.assertIn("Model: ACTIVE. The model decides memory and time estimates.", cal_text)
             cal_json = json.loads(run("--json"))
             self.assertEqual(cal_json["model"]["predictor"], "model")
+            self.assertEqual(cal_json["model"]["memory_predictor"], "model")
             self.assertNotIn("reason", cal_json["model"])
             self.assertEqual(cal_json["panel"]["state"], "active")
+
+    def test_queue_predictor_active_reflects_memory_predictor_history(self) -> None:
+        dims = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\npredictor = "model"\nmemory_predictor = "history"\n')
+            write_weights(weights_path(home, "qm"), dims, [0.0] * dims.param_count, written_at=NOW - 5.0, steps=100)
+            self._write_outcomes(home, "qm", CAL_MIN_RUNS)
+
+            def run(*extra: str) -> str:
+                out = io.StringIO()
+                with mock.patch("dasteam.queue.cli.now_ts", return_value=NOW), redirect_stdout(out):
+                    self.assertEqual(queue_cli.run_cli(["--home", td, "--queue", "qm", "predictor", *extra]), 0)
+                return out.getvalue()
+
+            text = run()
+            self.assertTrue(text.splitlines()[0].endswith("; planning (history memory)"), text.splitlines()[0])
+            self.assertIn("Model: ACTIVE. The model decides CPU and time estimates; history decides memory.", text)
+            self.assertNotIn("The model decides memory and time estimates.", text)
+            got = json.loads(run("--json"))
+            self.assertEqual(got["model"]["predictor"], "model")
+            self.assertEqual(got["model"]["memory_predictor"], "history")
+            self.assertEqual(got["panel"]["state"], "active")
+            self.assertEqual(got["panel"]["sentence"],
+                             "The model decides CPU and time estimates; history decides memory.")
+            self.assertIn(["memory predictor", "history"], got["panel"]["details"])
+
+            # Remote summary line also names history memory when active.
+            self.assertEqual(
+                queue_cli._tick_model_line(
+                    {"setting": "model", "predictor": "model", "memory_predictor": "history", "steps": 5433},
+                    "dev2",
+                ),
+                "last tick on dev2: model planning (history memory, 5,433 steps)",
+            )
 
     def test_queue_predictor_warns_when_dispatcher_runs_on_another_host(self) -> None:
         with tempfile.TemporaryDirectory() as td:

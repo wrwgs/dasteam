@@ -255,12 +255,14 @@ class PredictorSwitch:
     def info(self, now: float) -> dict[str, Any]:
         """The predictor in force and its weights, as plain data (the dispatcher's last tick):
         `predictor` (`default`, or `model` when valid weights are calibrated and planning), `setting`,
-        `per_machine`, and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`
-        (also set when valid weights are not yet calibrated under `setting = model`)."""
+        `memory_predictor`, `per_machine`, and the weights' `steps`, `written_at` and
+        `weights_per_machine`, or `reason` (also set when valid weights are not yet calibrated
+        under `setting = model`)."""
         weights, reason = self._current(now)
         cal_reason = self._cal_reason(now) if self.cfg.predictor == "model" and weights is not None else None
         planning = self.cfg.predictor == "model" and weights is not None and cal_reason is None
-        out: dict[str, Any] = {"setting": self.cfg.predictor, "per_machine": self.cfg.predictor_per_machine,
+        out: dict[str, Any] = {"setting": self.cfg.predictor, "memory_predictor": self.cfg.memory_predictor,
+                               "per_machine": self.cfg.predictor_per_machine,
                                "predictor": "model" if planning else "default"}
         if weights is None:
             out["reason"] = reason
@@ -284,6 +286,8 @@ class PredictorSwitch:
         cal_reason = self._cal_reason(now)
         if cal_reason is not None:
             return f"{desc}; default applies ({cal_reason})"
+        if self.cfg.memory_predictor == "history":
+            return f"{desc}; planning (history memory)"
         return f"{desc}; planning"
 
     def close(self) -> None:

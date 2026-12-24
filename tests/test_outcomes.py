@@ -616,8 +616,19 @@ class TestAccuracy(unittest.TestCase):
                                                                           "steps": 1467, "written_at": NOW - 180}})
             with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
                 snap = collect(store, cfg, HostSampler(), queue_name="qm")
+            store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "model", "setting": "model",
+                                                                          "memory_predictor": "history",
+                                                                          "per_machine": False,
+                                                                          "steps": 1467, "written_at": NOW - 180}})
+            with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
+                active_snap = collect(store, cfg, HostSampler(), queue_name="qm")
         finally:
             store.close()
+        active_panel = active_snap["queue"]["model"]["panel"]
+        self.assertEqual((active_panel["state"], active_panel["badge"]), ("active", "ACTIVE"))
+        self.assertEqual(active_panel["sentence"],
+                         "The model decides CPU and time estimates; history decides memory.")
+        self.assertIn(["memory predictor", "history"], active_panel["details"])
         model = snap["queue"]["model"]
         self.assertEqual((model["steps"], model["accuracy"]["hour"]["all"]["n"]), (1467, 3))
         # the snapshot's new fields: the trainer's status, the hourly coverage, the panel

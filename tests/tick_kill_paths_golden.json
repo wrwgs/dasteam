@@ -698,6 +698,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -1182,6 +1186,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -1695,6 +1703,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -2164,6 +2176,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -3007,6 +3023,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -3493,6 +3513,10 @@
         "default"
        ],
        [
+        "memory_predictor",
+        "model"
+       ],
+       [
         "per_machine",
         false
        ],
@@ -3970,6 +3994,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -4439,6 +4467,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -5089,6 +5121,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -5532,6 +5568,10 @@
         "default"
        ],
        [
+        "memory_predictor",
+        "model"
+       ],
+       [
         "per_machine",
         false
        ],
@@ -5970,6 +6010,10 @@
          [
           "setting",
           "default"
+         ],
+         [
+          "memory_predictor",
+          "model"
          ],
          [
           "per_machine",
@@ -6413,6 +6457,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -7186,6 +7234,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -7657,6 +7709,10 @@
         "default"
        ],
        [
+        "memory_predictor",
+        "model"
+       ],
+       [
         "per_machine",
         false
        ],
@@ -8109,6 +8165,10 @@
          [
           "setting",
           "default"
+         ],
+         [
+          "memory_predictor",
+          "model"
          ],
          [
           "per_machine",
@@ -8580,6 +8640,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -9130,6 +9194,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -9341,6 +9409,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -9935,6 +10007,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -10151,6 +10227,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -10507,6 +10587,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -10723,6 +10807,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
@@ -11326,6 +11414,10 @@
           "default"
          ],
          [
+          "memory_predictor",
+          "model"
+         ],
+         [
           "per_machine",
           false
          ],
@@ -11994,6 +12086,10 @@
         "default"
        ],
        [
+        "memory_predictor",
+        "model"
+       ],
+       [
         "per_machine",
         false
        ],
@@ -12571,6 +12667,10 @@
          [
           "setting",
           "default"
+         ],
+         [
+          "memory_predictor",
+          "model"
          ],
          [
           "per_machine",
@@ -13239,6 +13339,10 @@
        [
         "setting",
         "default"
+       ],
+       [
+        "memory_predictor",
+        "model"
        ],
        [
         "per_machine",
