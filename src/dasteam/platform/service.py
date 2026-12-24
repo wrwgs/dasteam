@@ -24,7 +24,7 @@ LAUNCHAGENT_LOG_NAME = "launchagent.log"
 
 def start_command(*, managed: bool = True) -> str:
     """The command the login service runs until it succeeds."""
-    return "dasteam up && dasteam managed restore" if managed else "dasteam up"
+    return "dasteam up && dasteam managed restore --all" if managed else "dasteam up"
 
 
 def launch_agent_path(home_dir: Path | None = None, *, label: str = DEFAULT_LABEL) -> Path:

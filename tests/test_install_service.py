@@ -48,7 +48,7 @@ class TestInstallService(unittest.TestCase):
         parsed = plistlib.loads(xml.encode("utf-8"))
         self.assertEqual(parsed, {
             "Label": service.DEFAULT_LABEL,
-            "ProgramArguments": ["/bin/zsh", "-lc", "dasteam up && dasteam managed restore"],
+            "ProgramArguments": ["/bin/zsh", "-lc", "dasteam up && dasteam managed restore --all"],
             "RunAtLoad": True,
             "KeepAlive": {"SuccessfulExit": False},
             "ThrottleInterval": 30,
@@ -74,7 +74,7 @@ class TestInstallService(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             parsed = plistlib.loads(out.encode("utf-8"))
             self.assertEqual(parsed["Label"], service.DEFAULT_LABEL)
-            self.assertEqual(parsed["ProgramArguments"], ["/bin/zsh", "-lc", "dasteam up && dasteam managed restore"])
+            self.assertEqual(parsed["ProgramArguments"], ["/bin/zsh", "-lc", "dasteam up && dasteam managed restore --all"])
             self.assertEqual(parsed["KeepAlive"], {"SuccessfulExit": False})
             self.assertEqual(parsed["ThrottleInterval"], 30)
             self.assertTrue(parsed["RunAtLoad"])
@@ -148,7 +148,7 @@ class TestInstallService(unittest.TestCase):
                 mock.patch.object(service.subprocess, "run") as run_mock:
             rc, out = self._run("install", "--service")
             self.assertEqual(rc, 0, out)
-            self.assertIn("dasteam up && dasteam managed restore", out)
+            self.assertIn("dasteam up && dasteam managed restore --all", out)
             self.assertIn("bin/dasteam-cgroup-setup", out)
             self.assertFalse((self.user_home / "Library").exists())
             run_mock.assert_not_called()

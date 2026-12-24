@@ -23,12 +23,38 @@ class ManagedMixin:
         d["args"] = json.loads(d.get("args") or "[]")
         return d
 
+    @staticmethod
+    def _managed_team_topic(conn: Any, host: str, topic: str | None) -> str:
+        """The topic of the managed team a command on `host` addresses: `topic`, which must be managed
+        there, or the host's only one. Refused when the host has several and none is named."""
+        if topic is not None:
+            slug = validate_topic(topic)[0]
+            if conn.execute("SELECT 1 FROM managed_teams WHERE host = ? AND topic = ?", (host, slug)).fetchone() is None:
+                raise NotFound(f"{slug} is not a managed team on {host}")
+            return slug
+        topics = [r["topic"] for r in conn.execute(
+            "SELECT topic FROM managed_teams WHERE host = ? ORDER BY created_at, topic", (host,)).fetchall()]
+        if not topics:
+            raise NotFound(f"{host} has no managed team")
+        if len(topics) > 1:
+            raise Conflict(f"{host} has several managed teams ({', '.join(topics)}): name one")
+        return str(topics[0])
+
+    @staticmethod
+    def _managed_socket_free(conn: Any, host: str, socket: str, topic: str) -> None:
+        """Refuse a tmux socket of `host` that another team's server has: ending one would end both."""
+        other = conn.execute("SELECT topic FROM managed_teams WHERE host = ? AND socket = ? AND topic != ?",
+                             (host, socket, topic)).fetchone()
+        if other is not None:
+            raise Conflict(f"the tmux socket {socket} on {host} is that of managed team {other['topic']}")
+
     def create_managed_team(
         self, *, host: str, topic: str, socket: str, bridge_token: str, prompt_template: str | None = None,
         resume_template: str | None = None, reset_template: str | None = None,
     ) -> dict[str, Any]:
-        """Bind `topic` to `host` as its managed team. Refused when the host has a managed team or
-        the topic is managed on another host (each named), or the topic does not exist."""
+        """Bind `topic` to `host` as a managed team, its tmux server on `socket`. Refused when the topic
+        is managed already (its host is named), another team of the host has the socket, or the topic
+        does not exist."""
         host = (host or "").strip()
         if not host:
             raise UsageError("a managed team needs a host")
@@ -37,74 +63,73 @@ class ManagedMixin:
         with self._tx(write=True) as conn:
             if conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone() is None:
                 raise NotFound(f"no topic {slug!r}; create it first (`msg topic create {slug}`)")
-            here = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
-            if here is not None:
-                raise Conflict(f"{host} already has a managed team: {here['topic']} (one per host)")
             there = conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone()
             if there is not None:
                 raise Conflict(f"{slug} is already managed on {there['host']}")
+            self._managed_socket_free(conn, host, socket, slug)
             conn.execute(
                 "INSERT INTO managed_teams(host, topic, socket, prompt_template, resume_template, reset_template, "
                 "bridge_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (host, slug, socket, prompt_template, resume_template, reset_template, bridge_token, ts),
             )
-            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone())
 
     def managed_team(self, *, host: str | None = None, topic: str | None = None) -> dict[str, Any] | None:
-        """The managed team on `host`, or of `topic`; None when there is none."""
+        """The managed team of `topic`, or the first one made on `host` (a host can have several:
+        `list_managed_teams`); None when there is none."""
         if (host is None) == (topic is None):
             raise UsageError("name a host or a topic")
         with self._tx(write=False) as conn:
             if host is not None:
-                row = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
+                row = conn.execute("SELECT * FROM managed_teams WHERE host = ? ORDER BY created_at, topic LIMIT 1",
+                                   (host,)).fetchone()
             else:
                 row = conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (validate_topic(topic or "")[0],)).fetchone()
             return self._managed_team_dict(row)
 
     def list_managed_teams(self) -> list[dict[str, Any]]:
         with self._tx(write=False) as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM managed_teams ORDER BY host").fetchall()]
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM managed_teams ORDER BY host, created_at, topic").fetchall()]
 
     def update_managed_team(
-        self, *, host: str, prompt_template: str | None = None, resume_template: str | None = None,
-        reset_template: str | None = None, bridge_url: str | None = None,
+        self, *, host: str, topic: str | None = None, prompt_template: str | None = None,
+        resume_template: str | None = None, reset_template: str | None = None, bridge_url: str | None = None,
+        socket: str | None = None,
     ) -> dict[str, Any]:
-        """Replace the team's first-prompt, resume or reset template and/or record where its bridge
-        listens."""
+        """Replace a team's first-prompt, resume or reset template, and/or record where its bridge
+        listens or its tmux server's socket. `topic`: which team of `host`, needed where it has several."""
         with self._tx(write=True) as conn:
-            if conn.execute("SELECT 1 FROM managed_teams WHERE host = ?", (host,)).fetchone() is None:
-                raise NotFound(f"{host} has no managed team")
-            if prompt_template is not None:
-                conn.execute("UPDATE managed_teams SET prompt_template = ? WHERE host = ?", (prompt_template, host))
-            if resume_template is not None:
-                conn.execute("UPDATE managed_teams SET resume_template = ? WHERE host = ?", (resume_template, host))
-            if reset_template is not None:
-                conn.execute("UPDATE managed_teams SET reset_template = ? WHERE host = ?", (reset_template, host))
+            slug = self._managed_team_topic(conn, host, topic)
+            if socket is not None:
+                self._managed_socket_free(conn, host, socket, slug)
+            for column, value in (("prompt_template", prompt_template), ("resume_template", resume_template),
+                                  ("reset_template", reset_template), ("socket", socket)):
+                if value is not None:
+                    conn.execute(f"UPDATE managed_teams SET {column} = ? WHERE topic = ?", (value, slug))
             if bridge_url is not None:
-                conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE host = ?", (bridge_url or None, host))
-            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+                conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE topic = ?", (bridge_url or None, slug))
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone())
 
-    def rehost_managed_team(self, *, old: str, host: str) -> dict[str, Any]:
-        """Move the managed team keyed by host `old` to `host` (an operator's step when a host's key
-        changes, `dasteam managed rehost`); its members and tmux server are unchanged. Refused when
-        `host` has a team."""
+    def rehost_managed_team(self, *, old: str, host: str, topic: str | None = None) -> dict[str, Any]:
+        """Move a managed team keyed by host `old` (`topic`, needed where it has several) to `host` (an
+        operator's step when a host's key changes, `dasteam managed rehost`); its members and tmux
+        server are unchanged. Refused when a team of `host` has the same tmux socket."""
         with self._tx(write=True) as conn:
-            if conn.execute("SELECT 1 FROM managed_teams WHERE host = ?", (old,)).fetchone() is None:
-                raise NotFound(f"{old} has no managed team")
-            here = conn.execute("SELECT topic FROM managed_teams WHERE host = ?", (host,)).fetchone()
-            if here is not None:
-                raise Conflict(f"{host} already has a managed team: {here['topic']} (one per host)")
-            conn.execute("UPDATE managed_teams SET host = ?, bridge_url = NULL WHERE host = ?", (host, old))
-            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+            slug = self._managed_team_topic(conn, old, topic)
+            row = conn.execute("SELECT socket FROM managed_teams WHERE topic = ?", (slug,)).fetchone()
+            self._managed_socket_free(conn, host, row["socket"], slug)
+            conn.execute("UPDATE managed_teams SET host = ?, bridge_url = NULL WHERE topic = ?", (host, slug))
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone())
 
-    def delete_managed_team(self, *, host: str) -> dict[str, Any]:
-        """Unbind the host's managed team and unregister its members; the topic stays."""
+    def delete_managed_team(self, *, host: str, topic: str | None = None) -> dict[str, Any]:
+        """Unbind a managed team of `host` (`topic`, needed where it has several) and unregister its
+        members; the topic stays."""
         with self._tx(write=True) as conn:
-            row = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
-            if row is None:
-                raise NotFound(f"{host} has no managed team")
-            n = conn.execute("DELETE FROM managed_members WHERE topic = ?", (row["topic"],)).rowcount
-            conn.execute("DELETE FROM managed_teams WHERE host = ?", (host,))
+            slug = self._managed_team_topic(conn, host, topic)
+            row = conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone()
+            n = conn.execute("DELETE FROM managed_members WHERE topic = ?", (slug,)).rowcount
+            conn.execute("DELETE FROM managed_teams WHERE topic = ?", (slug,))
             return {**dict(row), "members_removed": n}
 
     def add_managed_member(

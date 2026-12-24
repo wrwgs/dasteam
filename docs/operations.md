@@ -189,7 +189,7 @@ dasteam install --service           # write ~/Library/LaunchAgents/com.dasteam.u
 dasteam install --remove-service    # unload and remove the LaunchAgent
 ```
 
-The agent runs `/bin/zsh -lc 'dasteam up && dasteam managed restore'` (or `dasteam up` when
+The agent runs `/bin/zsh -lc 'dasteam up && dasteam managed restore --all'` (or `dasteam up` when
 `[managed] enabled = false`) at login in `gui/<uid>` with `RunAtLoad`,
 `KeepAlive = {SuccessfulExit = false}`, `ThrottleInterval = 30` (retrying while a remote store
 server is not yet reachable, since `dasteam up` exits non-zero until it answers),

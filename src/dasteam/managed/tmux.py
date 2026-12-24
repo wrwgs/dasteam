@@ -1,4 +1,5 @@
-"""The tmux server of a managed team: one fixed socket name on a host (what `tmux -L dasteam` names).
+"""The tmux server of a managed team: one per team, on a socket named after it (`team_socket`: what
+`tmux -L dasteam-<team>` names), so a host runs several and ending one ends one team only.
 
 Only the `dasteam managed` commands start the server, from the caller's shell, and on Linux with
 a systemd user manager in a scope of its own, so it is in no service's cgroup and no restart of a
@@ -7,6 +8,7 @@ dasteam service ends it. The bridge and the dashboard only attach clients and re
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import signal
@@ -18,7 +20,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+# The socket of a team made while a host had one team: its server keeps it until it next starts
+# (`Managed.start_server`). The store records each team's socket (`managed_teams.socket`).
 SOCKET = "dasteam"
+SOCKET_TOPIC_MAX = 32  # a Unix socket's whole path has at most 103 bytes (macOS)
 CONF = Path(__file__).with_name("tmux.conf")
 # What `list-panes` reports per pane, tab-separated (a session has one window with one pane).
 _PANE_FORMAT = "\t".join((
@@ -48,6 +53,14 @@ class Pane:
                 "activity": self.activity, "attached": self.attached}
 
 
+def team_socket(topic: str) -> str:
+    """The name of the socket of `topic`'s server; a long topic is cut and told apart by its hash."""
+    slug = topic.lower()
+    if len(slug) > SOCKET_TOPIC_MAX:
+        slug = f"{slug[:SOCKET_TOPIC_MAX - 9]}-{hashlib.sha256(slug.encode()).hexdigest()[:8]}"
+    return f"{SOCKET}-{slug}"
+
+
 def _int(text: str) -> int | None:
     try:
         return int(text)
@@ -67,13 +80,17 @@ def systemd_user_scope() -> list[str]:
 
 
 class Tmux:
-    """Commands to the team's server. `env`: the environment tmux runs in (a test gives one with a
+    """Commands to one team's server, the one on `socket`. `env`: the environment tmux runs in (a test gives one with a
     private `TMUX_TMPDIR`); the server started by `start_server` inherits it."""
 
     def __init__(self, socket: str = SOCKET, *, env: Mapping[str, str] | None = None, executable: str = "tmux") -> None:
         self.socket = socket
         self.env = dict(env if env is not None else os.environ)
         self.executable = executable
+
+    def at(self, socket: str) -> Tmux:
+        """The server on another socket of the same directory."""
+        return Tmux(socket, env=self.env, executable=self.executable)
 
     def argv(self, *args: str) -> list[str]:
         """Every command names the server by its socket's path. By name (`-L`), tmux looks for the

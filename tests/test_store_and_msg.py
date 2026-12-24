@@ -109,6 +109,32 @@ class TestStoreAndMsg(unittest.TestCase):
         self.assertEqual(self.store.get_job("j-approved")["approval"], "approved")
         self.assertEqual(self.store.query_sql("SELECT COUNT(*) AS n FROM messages")[0]["n"], msg_count_before)
 
+    def test_migrate_54_to_55_keys_managed_teams_by_topic_and_keeps_their_rows(self) -> None:
+        for topic in ("alpha", "beta"):
+            self.store.create_topic(topic)
+        self.store.close()
+        conn = sqlite3.connect(self.cfg.db_path)
+        try:  # the table of schema 54: one team per host
+            conn.execute("DROP TABLE managed_teams")
+            conn.execute(
+                "CREATE TABLE managed_teams (host TEXT PRIMARY KEY, topic TEXT NOT NULL UNIQUE REFERENCES topics(name), "
+                "socket TEXT NOT NULL, prompt_template TEXT, resume_template TEXT, reset_template TEXT, "
+                "bridge_token TEXT NOT NULL, bridge_url TEXT, created_at REAL NOT NULL)")
+            conn.execute("INSERT INTO managed_teams VALUES ('h1', 'alpha', 'dasteam', 'p', 'r', 's', 'tok', "
+                         "'http://127.0.0.1:8767', 5.0)")
+            conn.execute("PRAGMA user_version = 54")
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.store = LocalStore(self.cfg)
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertEqual(self.store.managed_team(topic="alpha"), {
+            "host": "h1", "topic": "alpha", "socket": "dasteam", "prompt_template": "p", "resume_template": "r",
+            "reset_template": "s", "bridge_token": "tok", "bridge_url": "http://127.0.0.1:8767", "created_at": 5.0})
+        self.store.create_managed_team(host="h1", topic="beta", socket="dasteam-beta", bridge_token="t2")
+        self.assertEqual([t["topic"] for t in self.store.list_managed_teams()], ["alpha", "beta"])
+
     def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
         # A command given --home must use that store even where DASTEAM_URL points at a
         # daemon (a remote worker's environment); only an explicit url, or the home's own

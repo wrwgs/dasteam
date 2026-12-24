@@ -24,7 +24,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 54
+SCHEMA_VERSION = 55
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -528,23 +528,24 @@ CREATE TABLE IF NOT EXISTS service_status (
 );
 
 -- Managed teams (`dasteam managed`, docs/managed.md): a topic bound to one host, whose tmux server
--- (socket `socket`) holds one session per root member. At most one per host, and a topic on at
--- most one host. `host`: what the host is called, `$DASTEAM_HOST_NAME` there, else its
+-- (socket `socket`) holds one session per root member. A host has any number of them, each with its
+-- own socket, and a topic is on at most one host. `host`: what the host is called, `$DASTEAM_HOST_NAME` there, else its
 -- `socket.gethostname()` (docs/managed.md). `prompt_template`: the first prompt of a new member, before its placeholders are
 -- filled in, `resume_template` that of a resumed conversation and `reset_template` that of a reset
 -- (NULL: the defaults of dasteam.managed.team); `bridge_token`: what the host's terminal bridge requires of a connection, and
 -- `bridge_url` where it listens (set by the bridge when it starts). Written only by the
 -- `dasteam managed` commands and the bridge; the live state of the sessions is not stored here.
 CREATE TABLE IF NOT EXISTS managed_teams (
-    host            TEXT PRIMARY KEY,
-    topic           TEXT NOT NULL UNIQUE REFERENCES topics(name),
+    host            TEXT NOT NULL,
+    topic           TEXT PRIMARY KEY REFERENCES topics(name),
     socket          TEXT NOT NULL,
     prompt_template TEXT,
     resume_template TEXT,
     reset_template  TEXT,
     bridge_token    TEXT NOT NULL,
     bridge_url      TEXT,
-    created_at      REAL NOT NULL
+    created_at      REAL NOT NULL,
+    UNIQUE (host, socket)
 );
 
 -- The members of a managed team, each a session in its server named after it (case kept, matched
@@ -743,6 +744,20 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 if "cpu_contended" not in hcols:
                     conn.execute("ALTER TABLE shard_history ADD COLUMN cpu_contended INTEGER")
             # 54: the table `subagent_starts`, created by the schema script.
+            if cur < 55:
+                # `managed_teams` was keyed by its host (one team per host): keyed by its topic, with the
+                # same columns, so processes from before it go on reading and writing it by name.
+                keyed = [r[1] for r in conn.execute("PRAGMA table_info(managed_teams)").fetchall() if r[5]]
+                if keyed == ["host"]:
+                    cols = ("host, topic, socket, prompt_template, resume_template, reset_template, bridge_token, "
+                            "bridge_url, created_at")
+                    conn.execute(
+                        "CREATE TABLE managed_teams_55 (host TEXT NOT NULL, topic TEXT PRIMARY KEY REFERENCES topics(name), "
+                        "socket TEXT NOT NULL, prompt_template TEXT, resume_template TEXT, reset_template TEXT, "
+                        "bridge_token TEXT NOT NULL, bridge_url TEXT, created_at REAL NOT NULL, UNIQUE (host, socket))")
+                    conn.execute(f"INSERT INTO managed_teams_55({cols}) SELECT {cols} FROM managed_teams")
+                    conn.execute("DROP TABLE managed_teams")
+                    conn.execute("ALTER TABLE managed_teams_55 RENAME TO managed_teams")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

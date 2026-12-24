@@ -311,7 +311,9 @@ class Bridge:
         self.reload_config()
         team = self.store.managed_team(host=self.mg.host)
         if team is not None and self.url and team.get("bridge_url") != self.url:
-            team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url)
+            team = self.store.update_managed_team(host=self.mg.host, topic=team["topic"], bridge_url=self.url)
+        if team is not None:
+            self.mg.bind(team)  # its server may have moved to the team's own socket
         self.team = team
 
     def look_screens(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:

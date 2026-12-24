@@ -41,7 +41,7 @@ class SSHMemberCase(unittest.TestCase):
         self.store = LocalStore(self.config)
         self.store.create_topic("alpha")
         self.store.create_managed_team(host="local", topic="alpha", socket="dasteam", bridge_token="t")
-        self.mg = Managed(self.store, self.config, tmux=mock.Mock(), host="local", env={},
+        self.mg = Managed(self.store, self.config, tmux=mock.Mock(socket="dasteam"), host="local", env={},
                           dasteam=["/opt/dasteam with 'quote'/bin/dasteam"])
 
     def tearDown(self) -> None:
@@ -179,7 +179,7 @@ class TestCommandAndRegistration(SSHMemberCase):
 
     def test_cli_host_option_reaches_managed_add_without_launching(self) -> None:
         with mock.patch("dasteam.managed.cli.Managed") as cls:
-            cls.return_value.add.return_value = {"name": "Hermes", "cli": "claude", "cwd": "/w", "moved": False,
+            cls.return_value.add.return_value = {"name": "Hermes", "topic": "alpha", "cli": "claude", "cwd": "/w", "moved": False,
                                                 "named": False, "host": "box"}
             rc = run_cli(["--home", str(self.config.home), "managed", "add", "Hermes", "--cli", "claude",
                           "--role", "developer", "--cwd", "/w", "--host", "box"])

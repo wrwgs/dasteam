@@ -22,40 +22,40 @@ An unmanaged member is whatever CLI session someone started somewhere and joined
 
 A **managed team** gives every member a terminal that dasteam knows: a tmux session on one host, named after the member. The owner then can
 
-- attach to any member by name from a terminal on that host (`dasteam managed attach Hermes`, or plain `tmux -L dasteam attach -t Hermes`);
+- attach to any member by name from a terminal on that host (`dasteam managed attach Hermes`, or plain `tmux -L dasteam-<team> attach -t Hermes`);
 - open the same session from the dashboard, as a terminal card that the member's row in the Team roster opens;
 - close either view without ending the member: the session and its CLI keep running.
 
 ## Concepts and invariants
 
-- **Managed team.** A team (topic) that is bound to one host and owns a tmux server there. A topic is managed or not; making it managed does not change its mail, tasks or roles.
-- **Host.** The machine (or container) where the team's tmux server runs, named, as key and label alike, `$DASTEAM_HOST_NAME` when set there (a container's name), else its host name (`managed_host`). Two containers with the same `$DASTEAM_HOST_NAME` are one host to dasteam, a configuration error: `create` in the second refuses (the host has a team). Two containers are two hosts: each has its own `/tmp` and process namespace, so its own tmux server. (`[queue] local_name` names the dispatcher's host for the queue; containers that share a config share it, so it does not tell them apart.)
+- **Managed team.** A team (topic) that is bound to one host and owns a tmux server there. A host can have several managed teams, each with its own server. A topic is managed or not; making it managed does not change its mail, tasks or roles.
+- **Host.** The machine (or container) where the team's tmux server runs, named, as key and label alike, `$DASTEAM_HOST_NAME` when set there (a container's name), else its host name (`managed_host`). Two containers with the same `$DASTEAM_HOST_NAME` are one host to dasteam, a configuration error: each would show the other's teams as its own, without their servers. Two containers are two hosts: each has its own `/tmp` and process namespace, so its own tmux server. (`[queue] local_name` names the dispatcher's host for the queue; containers that share a config share it, so it does not tell them apart.)
 - **Execution host.** Where one member's CLI runs: the team's host by default, or a configured SSH host for that member. The terminal is still local tmux; only the pane's command is remote. With a host, a member's working directory is a path on that host, not on the team's host: nothing assumes the two machines share paths, and `add` checks the path there (the check on `add`, below). Every execution host is assumed to already have the remote environment, `msg` and mailbox working.
 - **Member session.** A tmux session in the team's server whose name is the member's display name (`Hermes`). It runs the member's CLI in its one window, directly or as `ssh -t` to its execution host.
 - **Plain shell.** A session of the team's server that is no member: a login shell opened from the dashboard ([Plain shells](#plain-shells)).
 
 Invariants, each enforced by the tool:
 
-1. **One managed team per host.** The store keys managed teams by host; `dasteam managed create` refuses on a host that has one, naming it.
+1. **One tmux server per managed team.** The store keys managed teams by topic and refuses two teams of a host on one socket, so ending a team's server (`destroy`) ends that team only. A topic is managed on at most one host, and a member's name is in at most one team of a host: `add` refuses a name another team there has, whose running CLI it would otherwise move.
 2. **One session per root member, named after it.** Member names (`[A-Za-z0-9][A-Za-z0-9_-]*` for root members) are valid tmux session names as they are. Sub-agents (`Parent.child`) have no session: they live inside their parent's CLI, and `.` is tmux's pane separator.
 3. **A root member of a managed team runs in its session.** `msg join --as X --topic T` for a root member of a managed topic is refused outside the session `X` of `T`'s server (checked through `DASTEAM_MANAGED`, set by the session, and `$TMUX`). For a registration with a remote execution host only, the socket check is replaced by matching `DASTEAM_MANAGED` plus `DASTEAM_MANAGED_START` against the start token stored on the registration. Every start creates a fresh cryptographically random token, so a session from an earlier start, a manually started session, or one without a token is refused. The remote process is not in the local tmux server. A local registration still requires the socket, and an unregistered name is refused either way. Sub-agents join as anywhere else. This is what lets every member's terminal attach to something.
 4. **dasteam's own restarts never end a session.** The tmux server is not a child of any dasteam service (see [The tmux server](#the-tmux-server)).
 
 ## Commands
 
-All run on the team's host, except `list`, which runs anywhere.
+All run on the team's host, except `list`, which runs anywhere. Where the host has several managed teams, `--team T` says which one a command is on. Every command follows one rule: the team named with `--team`; else the caller's own, whose member's session it runs in or whose server its `$TMUX` names (a plain shell); else the host's only one. With several and none named it does nothing and exits 64 with one line that lists them; no command picks a server by itself. `restore --all`, which the start-at-boot service runs, restores every team of the host.
 
 | Command | What it does |
 |---|---|
-| `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE] [--reset-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
+| `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE] [--reset-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when `T` is managed already |
 | `dasteam managed template show [--resume\|--reset]\|set FILE [--resume\|--reset]` | Show or replace the team's prompt template selected by `--resume` or `--reset` (the first prompt by default) |
 | `dasteam managed add [NAME] --cli claude\|codex\|agy\|grok --role R --cwd DIR [--host SSH_HOST] [--model M] [--prompt TEXT] [--proxy[=prod\|staging]] [-- ARGS...]` | Register a member and create its session, which starts its CLI with the first prompt: the team's template filled in, or `--prompt` for this member. `--host` selects a validated entry of the team's configured `ssh_hosts`; without it the CLI runs on this machine. With `--host`, `--cwd` is an absolute path on that host (no `~`), checked there: the add is refused with `--cwd X: no such directory on HOST` when it is no directory, and with one line (`HOST does not answer: ...`, `HOST runs older dasteam code`) when the host cannot answer; no member is registered then. `--proxy` runs the CLI through the LLM gateway ([The LLM gateway](#the-llm-gateway)). A local member already running outside a session is moved ([Moving a running member](#moving-a-running-member)). Without NAME the CLI's model names the member ([A member named by the model](#a-member-named-by-the-model)) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
 | `dasteam managed restart NAME [--fresh]` | `stop`, then `start` |
 | `dasteam managed reset NAME` | `stop` (when the CLI runs), then start a new conversation with the team's reset prompt ([The reset prompt](#the-reset-prompt)) |
-| `dasteam managed attach NAME` | `tmux -L dasteam attach -t NAME`; the name is matched case-insensitively |
-| `dasteam managed restore` | After a host or container restart: recreate the server and every member's session, and resume each CLI; plain shells are not recreated ([Plain shells](#plain-shells)) |
+| `dasteam managed attach NAME` | `tmux -L <the team's socket> attach -t NAME`; the name is matched case-insensitively |
+| `dasteam managed restore [--all]` | After a host or container restart: recreate the server and every member's session, and resume each CLI; plain shells are not recreated ([Plain shells](#plain-shells)) |
 | `dasteam managed remove NAME [--force]` | End the session and unregister the member; refuses while the member is not retired, unless `--force` |
 | `dasteam managed dirs [PATH] --json` | The subdirectories of `PATH` on this machine (the home directory when omitted), as the add-member picker lists them: directories only, never through a symbolic link, at most 200 names (`truncated` says more exist), with the `parent`. Exit 1 with one line when `PATH` is no directory. It reads no store; an execution host answers the bridge's and `add`'s ssh call with it |
 | `dasteam managed list [--team T]` | The managed teams, their hosts, and per member: session present, CLI running or its exit status, last activity; then, apart from the members, the team's plain shells (`plain shells, not members: shell-1, shell-2`; `--json`: `shells`) |
@@ -66,8 +66,9 @@ The topic must exist (`msg topic create`): `create` never creates a topic.
 
 ## The tmux server
 
-- **Socket.** `tmux -L dasteam`: one fixed socket name, since a host has at most one managed team. Attaching by hand needs no lookup.
-- **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux -L dasteam ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam restart` therefore detaches viewers at most and never ends a session.
+- **Socket.** One server per team, on the socket `dasteam-<team>` (`tmux -L dasteam-<team>`; a team name over 32 characters is cut and ends in a hash, since a Unix socket's path is short). It is a Unix socket: a team opens no port. The store records each team's socket (`managed_teams.socket`), and every command, the bridge and the join check use the recorded one.
+- **A team from before.** While a host had one team, its server was on the socket `dasteam`. Such a team keeps its running server and that socket, with nothing to restart; when its server next starts (`restore`, or an `add` or `start` that finds it ended) it moves to its own socket and the store records that. It stays when its bridge has reported the server running in the last 30 s, since the command may then be looking in another `TMUX_TMPDIR`.
+- **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam restart` therefore detaches viewers at most and never ends a session.
 - **Configuration.** The server reads a configuration file shipped with dasteam, which first sources the user's `~/.tmux.conf` and then sets what dasteam relies on:
   - `remain-on-exit on`: a CLI that exits leaves its pane, showing its exit status, so the member's row shows what happened and `start` can respawn it in place;
   - `window-size latest` and `aggressive-resize on`: with a browser and a terminal attached at the same time, the window takes the size of the one used last; the other shows the area outside it filled with dots until it is used again;
@@ -253,7 +254,7 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 | `dasteam restart serve` (web and bridge) | Viewers detach | The cards attach again by themselves; sessions are untouched |
 | A member's CLI crashes or exits | Pane shows exit status; its row and card show "exited (status)" | **Start** on the row or the card, or `dasteam managed start NAME`; all resume it |
 | tmux server killed | All sessions and CLIs end | `dasteam managed restore` |
-| Host or container restart | All sessions and CLIs end. The host's usual `dasteam up` starts the bridge. | `dasteam managed restore` (or from the host's start script) |
+| Host or container restart | All sessions and CLIs end. The host's usual `dasteam up` starts the bridge. | `dasteam managed restore --all` (or from the host's start script) |
 | Bridge down | The Team card shows the host offline after 30 s; tmux attach by hand still works | `dasteam up serve` |
 | Bridge older than its checkout (not restarted after an update) | It answers as the old code: a route it lacks is "not found", an add is checked by the old rules. The Add member popup says so | `dasteam restart serve` on the team's host |
 

@@ -1,4 +1,5 @@
 """Managed teams (docs/managed.md): a topic bound to one host, one tmux session per root member.
+A host can have several, each with a tmux server of its own.
 
 `Managed` is the code of the `dasteam managed` commands; the terminal bridge runs the same code
 for its controls. The store holds the registrations (`managed_teams`, `managed_members`); what
@@ -30,8 +31,8 @@ from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..util import Conflict, NotFound, UsageError, host_name, now_ts, validate_agent
-from .tmux import SOCKET, Tmux
+from ..util import Conflict, NotFound, UsageError, host_name, now_ts, validate_agent, validate_topic
+from .tmux import SOCKET, Tmux, team_socket
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
 MANAGED_ENV = "DASTEAM_MANAGED"
@@ -232,23 +233,26 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
                     continue
             elif sock is not None and Path(sock).name == team["socket"]:
                 continue
-        where = f"`dasteam managed attach {member['name']}` on {team['host']}" if member else \
-            f"`dasteam managed add {agent} --cli ... --role ... --cwd ...` on {team['host']}"
+        where = f"`dasteam managed attach {member['name']} --team {team['topic']}` on {team['host']}" if member else \
+            f"`dasteam managed add {agent} --team {team['topic']} --cli ... --role ... --cwd ...` on {team['host']}"
         return (f"{team['topic']} is a managed team: its member {agent} joins from its own session ({where}), "
                 f"not from here")
     return None
 
 
 class Managed:
-    """The managed team of this host, and the commands on it. A host is the machine (or
-    container) the team's tmux server runs on, keyed and named by `managed_host`."""
+    """A managed team of this host, and the commands on it. A host is the machine (or container)
+    the team's tmux server runs on, keyed and named by `managed_host`. `topic`: which of the
+    host's teams; None: the caller's own, else the only one (`_which`). `tmux` addresses the server of that team, on the
+    socket the store records for it (`bind`)."""
 
-    def __init__(self, store: Any, config: DasteamConfig, *, tmux: Tmux | None = None, host: str | None = None,
-                 dasteam: list[str] | None = None, env: Mapping[str, str] | None = None,
+    def __init__(self, store: Any, config: DasteamConfig, *, topic: str | None = None, tmux: Tmux | None = None,
+                 host: str | None = None, dasteam: list[str] | None = None, env: Mapping[str, str] | None = None,
                  grace_s: float = STOP_GRACE_S, poll_s: float = 1.0,
                  thread_status: Callable[[str], str | None] | None = None,
                  ask_model: Callable[[list[str], Mapping[str, str], str, float], str] | None = None) -> None:
         self.store = store
+        self.topic = topic.lower() if topic else None
         # Runs a CLI's one-prompt model call (`run_model`): the name of a blank add.
         self.ask_model = ask_model or run_model
         # Reads the status of a thread in the host's shared server (Codex's control socket).
@@ -258,49 +262,99 @@ class Managed:
         self.config = config
         self.env = dict(env if env is not None else os.environ)
         self.host = host or managed_host(self.env)
-        self.tmux = tmux or Tmux(env=without_agent_identity(self.env))
+        # A server started from a member's session is no member's, nor of that member's team.
+        self.tmux = tmux or Tmux(env={k: v for k, v in without_agent_identity(self.env).items()
+                                      if k not in (MANAGED_ENV, MANAGED_START_ENV)})
         self.dasteam = dasteam or dasteam_argv()
 
     # -- the team ---------------------------------------------------------------------------
 
-    def team(self) -> dict[str, Any]:
-        team = self.store.managed_team(host=self.host)
-        if team is None:
-            raise UsageError(f"{self.host} has no managed team (`dasteam managed create --team T`)")
+    def teams_here(self) -> list[dict[str, Any]]:
+        """This host's managed teams, the first made first."""
+        return [t for t in self.store.list_managed_teams() if t["host"] == self.host]
+
+    def bind(self, team: dict[str, Any]) -> dict[str, Any]:
+        """Address `team`'s tmux server from now on: the socket recorded for it, which for a server
+        older than `team_socket` is `SOCKET`."""
+        self.tmux.socket = team["socket"]
         return team
+
+    def team(self) -> dict[str, Any]:
+        teams = self.teams_here()
+        if not teams:
+            raise UsageError(f"{self.host} has no managed team (`dasteam managed create --team T`)")
+        return self.bind(self._which(teams, self.host))
+
+    def _which(self, teams: list[dict[str, Any]], host: str) -> dict[str, Any]:
+        """The one of `teams`, those of `host`, that a command means. The one rule of every command:
+        the team named (`topic`, `--team`); else the caller's own, whose member's session or whose
+        server (`$TMUX`) it runs in; else the only one. With several and none named it is an error
+        that lists them: no command picks a server by itself."""
+        if self.topic is not None:
+            named = next((t for t in teams if t["topic"] == self.topic), None)
+            if named is None:
+                raise UsageError(f"{self.topic} is not a managed team on {host}")
+            return named
+        mine = (self.env.get(MANAGED_ENV) or "").partition("/")[0].lower()
+        own = next((t for t in teams if t["topic"] == mine), None)
+        if own is None and (sock := _tmux_socket(self.env.get("TMUX"))) is not None:
+            own = next((t for t in teams if self.tmux.at(t["socket"]).socket_path() == Path(sock)), None)
+        if own is not None:
+            return own
+        if len(teams) > 1:
+            raise UsageError(f"{host} has several managed teams ({', '.join(t['topic'] for t in teams)}): "
+                             f"name one with --team")
+        return teams[0]
+
+    def start_server(self, team: dict[str, Any]) -> bool:
+        """Start `team`'s tmux server unless it runs; True when started here. A team still on the
+        socket all teams shared (`SOCKET`) moves to its own here, where no session is left to lose,
+        and stays when its bridge has just seen the server running (this shell may look in another
+        `TMUX_TMPDIR`)."""
+        own = team_socket(team["topic"])
+        if team["socket"] != own and not self.tmux.running():
+            seen = self.host_state(team, local=False)
+            if not (seen or {}).get("server"):
+                self.bind(self.store.update_managed_team(host=self.host, topic=team["topic"], socket=own))
+        return self.tmux.start_server()
 
     def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None,
                reset_template: str | None = None) -> dict[str, Any]:
-        """Bind `topic` to this host and start its tmux server."""
-        team = self.store.create_managed_team(host=self.host, topic=topic, socket=self.tmux.socket,
+        """Bind `topic` to this host and start its tmux server, on a socket of its own."""
+        slug = validate_topic(topic)[0]
+        team = self.store.create_managed_team(host=self.host, topic=slug, socket=team_socket(slug),
                                               bridge_token=secrets.token_urlsafe(24), prompt_template=prompt_template,
                                               resume_template=resume_template, reset_template=reset_template)
+        self.topic = slug
+        self.bind(team)
         try:
             started = self.tmux.start_server()
         except Exception:
-            self.store.delete_managed_team(host=self.host)
+            self.store.delete_managed_team(host=self.host, topic=slug)
             raise
         return {**team, "server_started": started}
 
     def rehost(self, old: str) -> dict[str, Any]:
-        """Move the team keyed by host `old` (as an older dasteam keyed it: `[queue] local_name`)
-        to this host's key. Run on the host whose tmux server is the team's, with its
+        """Move the team keyed by host `old` (as an older dasteam keyed it: `[queue] local_name`; the
+        selected one, where it has several) to this host's key. Run on the host whose tmux server is the team's, with its
         bridge stopped; refused when that server does not run here."""
-        team = self.store.managed_team(host=old)
-        if team is None:
+        teams = [t for t in self.store.list_managed_teams() if t["host"] == old]
+        if not teams:
             raise UsageError(f"{old} has no managed team")
-        if team["socket"] != self.tmux.socket or not self.tmux.running():
+        team = self.bind(self._which(teams, old))
+        if not self.tmux.running():
             raise UsageError(f"the tmux server of {team['topic']} (-L {team['socket']}) does not run here: "
                              f"run this on the host where it runs")
-        return self.store.rehost_managed_team(old=old, host=self.host)
+        self.topic = team["topic"]
+        return self.store.rehost_managed_team(old=old, host=self.host, topic=team["topic"])
 
     def set_template(self, text: str, *, resume: bool = False, reset: bool = False) -> dict[str, Any]:
         """Replace the team's first-prompt template, or its resume or reset template."""
-        self.team()
+        team = self.team()
         if resume and reset:
             raise UsageError("one template at a time: --resume or --reset")
         field = "resume_template" if resume else "reset_template" if reset else "prompt_template"
-        return self.store.update_managed_team(host=self.host, **{field: text})
+        return self.store.update_managed_team(host=self.host, topic=team["topic"], **{field: text})
 
     def destroy(self, *, force: bool = False) -> dict[str, Any]:
         """Unbind the topic and stop the server; refused while a member's CLI runs, unless `force`."""
@@ -310,7 +364,7 @@ class Managed:
             raise UsageError(f"{len(running)} session(s) still run: {', '.join(running)} "
                              f"(`dasteam managed stop NAME`, a plain shell's card closed, or `destroy --force` ends them)")
         self.tmux.kill_server()
-        res = self.store.delete_managed_team(host=self.host)
+        res = self.store.delete_managed_team(host=self.host, topic=team["topic"])
         return {**res, "ended": running}
 
     # -- members ----------------------------------------------------------------------------
@@ -319,7 +373,10 @@ class Managed:
         team = self.team()
         m = self.store.managed_member(topic=team["topic"], name=name)
         if m is None:
-            raise UsageError(f"{name} is not a member of managed team {team['topic']}")
+            other = next((t["topic"] for t in self.teams_here()
+                          if self.store.managed_member(topic=t["topic"], name=name) is not None), None)
+            raise UsageError(f"{name} is not a member of managed team {team['topic']}"
+                             + (f" (it is one of {other}: --team {other})" if other else ""))
         return m
 
     def first_prompt(self, team: dict[str, Any], member: dict[str, Any]) -> str:
@@ -502,12 +559,13 @@ class Managed:
         """A local pane carries its start credential in its environment; SSH carries it inline."""
         return None if member.get("host") else {MANAGED_START_ENV: member["start_token"]}
 
-    def _need_server(self, start: bool) -> None:
+    def _need_server(self, team: dict[str, Any], start: bool) -> None:
         if self.tmux.running():
             return
         if not start:
-            raise UsageError("the team's tmux server does not run: run `dasteam managed restore` on the host")
-        self.tmux.start_server()
+            raise UsageError(f"the team's tmux server does not run: run "
+                             f"`dasteam managed restore --team {team['topic']}` on the host")
+        self.start_server(team)
 
     def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
@@ -542,7 +600,14 @@ class Managed:
                 self.remote_dirs(team["topic"], host, cwd)
             except NotFound as e:
                 raise UsageError(f"--cwd {e}") from None
-        self._need_server(start_server)
+        if name is not None:
+            # Members are addressed by name, and the session `name` has now would be moved here: that
+            # of the other team's member would end.
+            for other in self.teams_here():
+                if other["topic"] != team["topic"] and self.store.managed_member(topic=other["topic"], name=name):
+                    raise UsageError(f"{name} is a member of managed team {other['topic']} on {self.host}: "
+                                     f"a name is in one team of a host")
+        self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
                                   "host": host, "start_token": secrets.token_urlsafe(24)}
@@ -776,7 +841,7 @@ class Managed:
         prompt."""
         team = self.team()
         m = self.member(name)
-        self._need_server(start_server)
+        self._need_server(team, start_server)
         session = self.tmux.session_name(m["name"])
         pane = self.tmux.panes().get(session) if session else None
         if pane is not None and not pane.dead:
@@ -840,7 +905,7 @@ class Managed:
         """After the server ended (a host or container restart): start it, recreate every
         member's session and resume each CLI that does not run."""
         team = self.team()
-        started = self.tmux.start_server()
+        started = self.start_server(team)
         out = []
         panes = self.tmux.panes()
         for m in self.store.list_managed_members(topic=team["topic"]):
@@ -894,8 +959,7 @@ class Managed:
         new window, a login shell, in the server's $HOME, in a new session `_shell-<N>` with the
         lowest number no session has. No member: no registration, start token or prompt. The
         caller serialises opens (two could take one number; the second then fails)."""
-        self.team()
-        self._need_server(False)
+        self._need_server(self.team(), False)
         taken = {n for s in self.tmux.panes() if (n := shell_number(s)) is not None}
         number = next(n for n in range(1, len(taken) + 2) if n not in taken)
         home = self.tmux.server_env("HOME") or self.tmux.env.get("HOME") or str(Path.home())
@@ -919,17 +983,18 @@ class Managed:
 
     # -- state ------------------------------------------------------------------------------
 
-    def local_state(self) -> dict[str, Any]:
-        """What runs in this host's server: per session its pane (see `tmux.Pane`)."""
-        running = self.tmux.running()
+    def local_state(self, tmux: Tmux | None = None) -> dict[str, Any]:
+        """What runs in the team's server (or in `tmux`): per session its pane (see `tmux.Pane`)."""
+        tmux = tmux or self.tmux
+        running = tmux.running()
         return {"host": self.host, "t": now_ts(), "server": running,
-                "sessions": {name: p.as_dict() for name, p in (self.tmux.panes() if running else {}).items()}}
+                "sessions": {name: p.as_dict() for name, p in (tmux.panes() if running else {}).items()}}
 
     def host_state(self, team: dict[str, Any], *, local: bool = True) -> dict[str, Any] | None:
         """The live state of `team`'s host: read here on the host itself (with `local`), else
         as its bridge last published it; None when unknown (the host is offline)."""
         if local and team["host"] == self.host:
-            return self.local_state()
+            return self.local_state(self.tmux if team["socket"] == self.tmux.socket else self.tmux.at(team["socket"]))
         reports = self.store.current_services(prefix=state_name(team["host"]))
         return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
 
