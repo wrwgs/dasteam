@@ -471,9 +471,10 @@ class TestDiscipline(unittest.TestCase):
     def test_a_task_is_the_brief_a_subagent_starts_from(self) -> None:
         rc, out, _ = self.msg("--topic", "team-t", "task", "add", "--to", "Hector.scout", "--title", "Classify failures",
                               "--goal", "every failure has a cause class")
-        self.assertEqual((rc, out.strip()), (0, "task #1 -> Hector.scout [task medium]"))  # no mail, no ACK deadline
+        self.assertEqual((rc, out.strip()), (0, "task #1 -> Hector.scout [task medium]"))  # no mail; keeps ACK deadline
         t = self.store.get_task(task_id=1)
-        self.assertEqual((t["ack_due_at"], t["brief"]), (None, {"goal": "every failure has a cause class"}))
+        self.assertIsNotNone(t["ack_due_at"])
+        self.assertEqual(t["brief"], {"goal": "every failure has a cause class"})
         rc, _, err = self.msg("brief", "1")
         self.assertEqual(rc, EX_USAGE)
         self.assertIn('task #1 is no brief yet: add --done "..." --cap "..." with `msg task update 1`', err)
@@ -659,6 +660,74 @@ class TestDiscipline(unittest.TestCase):
                 if m["kind"] == "alert" and m["subject"].startswith("[monitor:ack_overdue]")]
         self.assertEqual(mail, [["Hector", "Priam"]])
         self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+
+    def test_unstarted_subagent_task_raises_ack_overdue_and_resolves_on_start(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        rc, out, err = self.msg(
+            "--topic", "team-t", "task", "add", "--to", "Hector.scout", "--title", "Classify failures",
+            "--goal", "g", "--done", "d", "--cap", "1h",
+        )
+        self.assertEqual((rc, out.strip()), (0, "task #1 -> Hector.scout [task medium]"), err)
+        t1 = self.store.get_task(task_id=1)
+        self.assertIsNotNone(t1["ack_due_at"])
+        self.assertAlmostEqual(t1["ack_due_at"] - t1["created_at"], 600.0, delta=1.0)
+        self.assertEqual(self.store.recent_messages(topics=["team-t"]), [])  # no assignment mail to unjoined sub-agent
+
+        # Before the deadline: no alert.
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
+
+        # Past the deadline while Hector.scout never started: alert fires to parent + manager (never architect).
+        self.sql("UPDATE tasks SET ack_due_at = ack_due_at - 700 WHERE id = 1")
+        self.monitor().check_once()
+        [alert] = [a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"]
+        self.assertEqual((alert["owner"], alert["dedup_key"]), ("Hector.scout", "ack_overdue:task:1"))
+        mail = [sorted(m["to"]) for m in self.store.recent_messages(topics=["team-t"])
+                if m["kind"] == "alert" and m["subject"].startswith("[monitor:ack_overdue]")]
+        self.assertEqual(mail, [["Hector", "Priam"]])
+        self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"])
+                          if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+
+        # Once Hector.scout starts (brief -> join -> in_progress), the alert resolves immediately.
+        self.assertEqual(self.msg("brief", "1")[0], 0)
+        self.assertEqual(self.msg("join", "--as", "Hector.scout", "--subagent-id", "a-1", "--status", "Classify failures")[0], 0)
+        self.assertEqual(self.msg("task", "update", "1", "--state", "in_progress", "--as", "Hector.scout")[0], 0)
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
+
+        # Normal brief/start before deadline produces no false alert even past the original deadline.
+        rc, _, err = self.msg(
+            "--topic", "team-t", "task", "add", "--to", "Hector.worker", "--title", "Run check",
+            "--goal", "g", "--done", "d", "--cap", "1h",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.msg("brief", "2")[0], 0)
+        self.assertEqual(self.msg("join", "--as", "Hector.worker", "--subagent-id", "a-2", "--status", "Run check")[0], 0)
+        self.assertEqual(self.msg("task", "update", "2", "--state", "in_progress", "--as", "Hector.worker")[0], 0)
+        self.sql("UPDATE tasks SET ack_due_at = ack_due_at - 700 WHERE id = 2")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
+
+        # Cancelling an overdue unstarted sub-agent task resolves its alert; --ack-min 0 disables the deadline.
+        self.assertEqual(self.msg(
+            "--topic", "team-t", "task", "add", "--to", "Hector.never", "--title", "Dropped",
+            "--goal", "g", "--done", "d", "--cap", "1h",
+        )[0], 0)
+        self.sql("UPDATE tasks SET ack_due_at = ack_due_at - 700 WHERE id = 3")
+        self.monitor().check_once()
+        self.assertEqual([a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "ack_overdue"],
+                         ["ack_overdue:task:3"])
+        self.assertEqual(self.msg("task", "update", "3", "--state", "cancelled")[0], 0)
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
+
+        self.assertEqual(self.msg(
+            "--topic", "team-t", "task", "add", "--to", "Hector.optout", "--title", "Opt out",
+            "--ack-min", "0", "--goal", "g", "--done", "d", "--cap", "1h",
+        )[0], 0)
+        self.assertIsNone(self.store.get_task(task_id=4)["ack_due_at"])
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"], [])
 
     def test_stuck_task_alerts_its_owner(self) -> None:
         t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Priam", notify=False)

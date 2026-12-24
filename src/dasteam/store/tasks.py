@@ -146,9 +146,9 @@ class TasksMixin:
             raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
         ts = now_ts()
         # A sub-agent gets its task from its brief (`msg brief`) when it starts: no mail to a
-        # member who has not joined yet, and no deadline to accept it.
+        # member who has not joined yet, while the ACK deadline still alerts if it never starts.
         if "." in owner_key:
-            ack_minutes, notify = None, False
+            notify = False
         ack_due = (ts + ack_minutes * 60.0) if (owner_key and ack_minutes and ack_minutes > 0) else None
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
