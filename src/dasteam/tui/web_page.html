@@ -392,6 +392,10 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
   padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; }
 .msg.urgent .who::before { content: "!"; color: var(--red); margin-right: 3px; }
 .err { color: var(--red); padding: 0 16px; font-size: 12px; }
+.store-outage { margin: 8px 16px 0; padding: 10px 14px; border-radius: 8px; font-size: 13px; font-weight: 550;
+  color: var(--red); background: color-mix(in srgb, var(--red) 12%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--red) 55%, var(--line)); overflow-wrap: anywhere; }
+.store-outage[hidden] { display: none; }
 /* The hover card: an entry's details, next to it. */
 #card { position: fixed; z-index: 5; display: none; max-width: min(520px, calc(100vw - 32px)); max-height: 60vh; overflow: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
@@ -1179,6 +1183,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <div id="mailnote"></div>
 </aside>
 <div class="err" id="err"></div>
+<div class="store-outage" id="store-outage" role="alert" hidden></div>
 <!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
 <div class="layout">
@@ -6442,9 +6447,34 @@ function termSync(s) {
   // Closing renders again. Finish updating the destination before that nested render.
   if (stale && activePopup === "addmember") setPopup(null);
 }
+function renderStoreOutage(s) {
+  const banner = document.getElementById("store-outage");
+  const live = document.getElementById("live");
+  const livetext = document.getElementById("livetext");
+  const o = s && s.store_outage;
+  if (o) {
+    if (banner) {
+      banner.hidden = false;
+      banner.textContent = `Store unreachable for ${age(o.elapsed_s || 0)} (${o.url || "store"}): ${o.error || "unreachable"} — listeners are waiting for reconnect.`;
+    }
+    if (live) live.className = "live off";
+    if (livetext) setText("livetext", "store unreachable");
+    return;
+  }
+  if (banner) {
+    banner.hidden = true;
+    banner.textContent = "";
+  }
+  if (livetext && livetext.textContent === "store unreachable") {
+    if (live) live.className = "live on";
+    setText("livetext", "live");
+  }
+}
 function render() {
   if (!snap) return;
   const s = snap;
+  renderStoreOutage(s);
+  if (!s.roster) return;
   applySettings(s.ui);
   renderHeader(s);
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.archived_topics, s.clock], () => renderFilters(s));
@@ -6477,8 +6507,10 @@ function accept(s) {
   if (s.page && pageVersion && s.page !== pageVersion) { location.reload(); return; }
   pageVersion = pageVersion || s.page;
   snap = s;
-  hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
-  for (const k in hist) if (hist[k].length > HIST) hist[k].shift();
+  if (s.host) {
+    hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
+    for (const k in hist) if (hist[k].length > HIST) hist[k].shift();
+  }
   render();
   if (!fileState.restored && snap && snap.token) fileRestoreCards();
   if (fileState.pendingHash && snap && snap.token) checkFileHash(false);

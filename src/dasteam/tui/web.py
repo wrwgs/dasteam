@@ -34,6 +34,7 @@ from typing import Any
 
 from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
+from ..daemon import storewatch
 from ..file_links import MACHINE_RE
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, RAW_CSP
@@ -42,8 +43,8 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, host_name, now_ts, owner_name,
-                    serve_until_signalled, validate_agent)
+from ..util import (Conflict, NotFound, StoreBusy, StoreUnavailable, UnknownMethod, UsageError, flatten_one_line, fmt_ts,
+                    host_name, now_ts, owner_name, serve_until_signalled, validate_agent)
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -221,6 +222,9 @@ class Dashboard:
         queue_name: str | None = None,
         interval_s: float | None = None,
         msg_limit: int = 100,
+        store_grace_s: float | None = None,
+        _clock: Callable[[], float] | None = None,
+        _wall_clock: Callable[[], float] | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -230,6 +234,12 @@ class Dashboard:
         self.config_mtime = self._config_mtime()
         self.interval_s = max(0.25, float(interval_s if interval_s is not None else self.ui["interval"]))
         self.msg_limit = msg_limit
+        self.store_grace_s = storewatch.configured_store_grace_s(config, store_grace_s)
+        self._clock = _clock or time.monotonic
+        self._wall_clock = _wall_clock or now_ts
+        self._unreachable_mono: float | None = None
+        self._unreachable_since: float | None = None
+        self._outage_bucket: int | None = None
         self.sampler = HostSampler()
         self.cond = threading.Condition()
         self.version = 0
@@ -289,15 +299,54 @@ class Dashboard:
             snap["token"] = self.token
             snap["can_clear_alerts"] = True
             snap["managed"] = self.managed_teams()
+            snap["store_outage"] = None
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
             self.error = None
+            self._unreachable_mono = None
+            self._unreachable_since = None
+            self._outage_bucket = None
         except StoreBusy as e:  # transient: keep showing the last snapshot
             self.error = f"store busy: {e}"
+            return
+        except (*storewatch.TRANSIENT_STORE_ERRORS, OSError) as e:
+            self._record_store_outage(e)
             return
         with self.cond:
             self.payload = payload
             self.sections = sections
+            self.version += 1
+            self.cond.notify_all()
+
+    def _record_store_outage(self, err: BaseException) -> None:
+        """Track store unreachability and push a `store_outage` SSE update once past `store_grace_s`."""
+        self.error = f"{type(err).__name__}: {err}"
+        if self.store_grace_s <= 0:
+            return
+        now_m = self._clock()
+        now_w = self._wall_clock()
+        if self._unreachable_mono is None:
+            self._unreachable_mono = now_m
+            self._unreachable_since = now_w
+        elapsed = max(0.0, now_m - self._unreachable_mono)
+        if elapsed <= self.store_grace_s:
+            return
+        bucket = int(elapsed // 15)
+        if self._outage_bucket == bucket:
+            return
+        self._outage_bucket = bucket
+        target = str(getattr(self.store, "url", None) or self.config.url or self.config.db_path)
+        outage = {
+            "since": self._unreachable_since if self._unreachable_since is not None else now_w,
+            "elapsed_s": int(elapsed),
+            "url": target,
+            "error": flatten_one_line(str(err) or type(err).__name__, max_len=200),
+        }
+        outage_bytes = json.dumps(outage, separators=(",", ":")).encode()
+        with self.cond:
+            sections = {**self.sections, "store_outage": outage_bytes}
+            self.sections = sections
+            self.payload = _join(sections)
             self.version += 1
             self.cond.notify_all()
 

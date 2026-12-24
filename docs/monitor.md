@@ -39,6 +39,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |
 | `store_ports` | a host's connections to a remote store server pass half its ephemeral ports; checked every 15 s by `dasteam serve` on that host, not by the monitor, and told late when the store cannot be reached meanwhile. On macOS it sees the sockets of its own user only | machine-wide |
+| `store_unreachable` | the store is unreachable for over `store_grace_s` (120 s): checked by `dasteam serve` on remote-store hosts, by `dasteam monitor` against a remote store or local `[daemon] listen`, and surfaced on open dashboards over SSE; clears automatically when the store answers again | owner (`[web] as` + local OS notification + dashboard banner) and managers |
 | `queue_hold` | the queue was held (`queue hold`) | machine-wide |
 | `service_restarted`, `local_server_stopped` | a managed service was restarted; a local server was stopped at its cap or idle | machine-wide; the server's owner |
 | `bridge_name_collision` | two live hosts share a host name (`DASTEAM_HOST_NAME` or hostname) and collide on `bridge:<host>` (the second is refused so the active bridge is not overwritten; resolves once collisions stop) | machine-wide |
@@ -145,9 +146,10 @@ With a call log directory (`[monitor] github_call_log = "<dir>"`, or `GITHUB_CAL
 # lake_cache_cap_gib = 200
 # github_call_log = "/path/to/dir"        # GitHub request log (below)
 # github_interval_s = 60      # seconds between polls of a watched PR; --github-interval wins
+# store_grace_s = 120         # seconds the store may be unreachable before alerting the owner; 0 disables
 ```
 
-`dasteam monitor` flags (all with defaults): `--manager`, `--topic`, `--interval` (30 s), `--mem-alert-gib` (6), `--listener-grace` (120 s), `--dispatcher-grace` (60 s), `--stall-minutes` (5), `--subagent-idle-minutes` (60), `--member-idle-minutes` (30), `--task-stuck-hours` (4), `--github-interval` (`[monitor] github_interval_s`, else 60 s), `--github-quota-floor` (500), `--no-github`, `--once`. `--stall-minutes`, `--subagent-idle-minutes`, `--member-idle-minutes` and `--task-stuck-hours` at 0 turn their check off.
+`dasteam monitor` flags (all with defaults): `--manager`, `--topic`, `--interval` (30 s), `--mem-alert-gib` (6), `--listener-grace` (120 s), `--dispatcher-grace` (60 s), `--store-grace` (`[monitor] store_grace_s`, else 120 s), `--stall-minutes` (5), `--subagent-idle-minutes` (60), `--member-idle-minutes` (30), `--task-stuck-hours` (4), `--github-interval` (`[monitor] github_interval_s`, else 60 s), `--github-quota-floor` (500), `--no-github`, `--once`. `--stall-minutes`, `--subagent-idle-minutes`, `--member-idle-minutes`, `--task-stuck-hours` and `--store-grace` at 0 turn their check off.
 
 ### Queue memory incidents
 

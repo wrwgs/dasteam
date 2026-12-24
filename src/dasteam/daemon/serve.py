@@ -34,7 +34,7 @@ from ..platform.keepawake import KeepAwake
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import handle_stop_signals
-from . import portwatch
+from . import portwatch, storewatch
 from .roles import INNER, ROLES, Control, Role
 
 POLL_S = 5.0
@@ -136,6 +136,7 @@ def serve(config: DasteamConfig, *, stop: threading.Event | None = None, roles: 
             for t in threads:
                 t.start()
             portwatch.start(config, control.host, stop)
+            storewatch.start(config, control.host, stop)
             say(f"started on {control.host}: {', '.join(r.role.name for r in runners)}")
             while not stop.wait(1.0):
                 pass

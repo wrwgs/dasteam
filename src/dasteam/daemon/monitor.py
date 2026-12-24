@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from .. import github_usage, scratch
@@ -23,13 +24,25 @@ from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
+from ..platform.notify import notify_owner
 from ..queue import cache_prune, speed
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.common import LIVE_STATES
 from ..store.db import LocalStore
 from ..subagents import add_task_hint
-from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
+from ..util import (
+    CAPACITY_EXEMPT_ROLES,
+    StoreBusy,
+    StoreUnavailable,
+    UsageError,
+    fmt_age,
+    fmt_ts,
+    handle_stop_signals,
+    host_name,
+    now_ts,
+)
+from . import storewatch
 from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 
 
@@ -96,6 +109,7 @@ class TeamMonitor:
         mem_alert_gib: float = 6.0,
         listener_grace_s: float = 120.0,
         dispatcher_grace_s: float = 60.0,
+        store_grace_s: float | None = None,
         github: GitHubWatcher | None = None,
         stall_s: float = 300.0,
         subagent_idle_s: float = 3600.0,
@@ -104,6 +118,9 @@ class TeamMonitor:
         task_stuck_s: float = 4 * 3600.0,
         scratch_grace_s: float = 1800.0,
         subagent_join_s: float = 300.0,
+        _clock: Callable[[], float] | None = None,
+        _wall_clock: Callable[[], float] | None = None,
+        _notify_owner: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -123,6 +140,27 @@ class TeamMonitor:
             raise UsageError("[monitor] disk_alert_gib must be a nonnegative number") from None
         self.listener_grace_s = float(listener_grace_s)
         self.dispatcher_grace_s = float(dispatcher_grace_s)
+        self.store_grace_s = storewatch.configured_store_grace_s(config, store_grace_s)
+        notifier = _notify_owner or notify_owner
+        clock_fn = _clock or time.monotonic
+        wall_fn = _wall_clock or now_ts
+        local_host = host_name()
+        self._store_outage = storewatch.OutageTracker(
+            threshold_s=self.store_grace_s,
+            host=local_host,
+            timezone=config.timezone,
+            clock=clock_fn,
+            wall_clock=wall_fn,
+            notify=notifier,
+        )
+        self._daemon_outage = storewatch.OutageTracker(
+            threshold_s=self.store_grace_s,
+            host=local_host,
+            timezone=config.timezone,
+            clock=clock_fn,
+            wall_clock=wall_fn,
+            notify=notifier,
+        )
         self.sampler = HostSampler()
         self._low_mem_streak = 0
         self._check_durations: deque[float] = deque(maxlen=CHECK_SUMMARY_EVERY)
@@ -710,6 +748,7 @@ class TeamMonitor:
 
         exited_keys, unknown_teams = self._managed_exits(fired)
         pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
+        store_unreachable_keys = self._check_daemon_health(fired, sorted(active_teams))
         bridge_collision_keys = {
             f"bridge_name_collision:{svc['name'][len('bridge_collision:'):]}"
             for svc in self.store.current_services(prefix="bridge_collision:")
@@ -752,6 +791,8 @@ class TeamMonitor:
                     self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "bridge_name_collision" and open_a.get("dedup_key") not in bridge_collision_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == storewatch.KIND and open_a.get("dedup_key") not in store_unreachable_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
             elif akind in self.alert_ttl_s and ts - float(open_a["created_at"]) >= self.alert_ttl_s[akind]:
                 self.store.resolve_alert(alert_id=open_a["id"])  # an event, now old
 
@@ -781,7 +822,7 @@ class TeamMonitor:
         if self.github is not None:
             try:
                 _, errors = self.github.poll_once()
-            except StoreBusy:
+            except (StoreBusy, StoreUnavailable):
                 raise
             except Exception as e:  # never let GitHub stop the SLA checks
                 errors = [f"{type(e).__name__}: {e}"]
@@ -878,6 +919,8 @@ class TeamMonitor:
         open_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for q in self.store.owner_questions(state="open", asker="dasteam.monitor"):
             if q.get("asker_key") == "dasteam.monitor" and not q.get("options"):
+                if str(q.get("subject") or "").startswith(storewatch.OWNER_QUESTION_PREFIX):
+                    continue
                 open_by_key.setdefault((str(q["topic"]), str(q["subject"])), []).append(q)
         active_q_keys: set[tuple[str, str]] = set()
         pending_q: list[tuple[tuple[str, str], float, str]] = []
@@ -1034,6 +1077,77 @@ class TeamMonitor:
 
         return keys, unknown
 
+    def _store_target(self) -> str:
+        return str(getattr(self.store, "url", None) or self.config.url or self.config.db_path)
+
+    def _probe_daemon_health(self, url: str) -> dict[str, Any]:
+        return RemoteStore(self.config, url).health(timeout=5.0)
+
+    def _check_daemon_health(self, fired: list[dict[str, Any]], active_teams: list[str]) -> set[str]:
+        """On the store's host (`LocalStore`), probe `[daemon] listen` `/health` so a crashed or
+        hung store server alerts the owner after `store_grace_s` and auto-resolves on recovery."""
+        keys: set[str] = set()
+        if not isinstance(self.store, LocalStore) or self.store_grace_s <= 0:
+            return keys
+        url = storewatch.daemon_health_url(self.config)
+        if url is None:
+            return keys
+        open_store_qs = [
+            q for q in self.store.owner_questions(state="open", asker="dasteam.monitor")
+            if q.get("asker_key") == "dasteam.monitor"
+            and not q.get("options")
+            and str(q.get("subject") or "").startswith(storewatch.OWNER_QUESTION_PREFIX)
+        ]
+        try:
+            self._probe_daemon_health(url)
+        except (*storewatch.TRANSIENT_STORE_ERRORS, OSError, RuntimeError) as e:
+            ev = self._daemon_outage.on_failure(e, target=url)
+            if ev is not None:
+                dedup = f"{storewatch.KIND}:{url}"
+                keys.add(dedup)
+                fired.append(
+                    self._emit_alert(
+                        kind=storewatch.KIND,
+                        dedup_key=dedup,
+                        detail=ev["detail"],
+                        teams=active_teams,
+                    )
+                )
+                subj = f"{storewatch.OWNER_QUESTION_PREFIX}{url})"
+                q_topic = active_teams[0] if active_teams else self.topic
+                if ev["newly_alerted"] and q_topic and not any(str(q.get("subject") or "") == subj for q in open_store_qs):
+                    try:
+                        self.store.ask_owner(
+                            topic=q_topic,
+                            sender="dasteam.monitor",
+                            text=(
+                                f"{ev['detail']}\n\n"
+                                f"Check the store daemon on {host_name()} (`dasteam status daemon` / "
+                                f"`dasteam restart daemon`, or `scripts/restart-store-container` if containerized)."
+                            ),
+                            options=[],
+                            subject=subj,
+                        )
+                    except UsageError:
+                        pass  # no [web] as owner configured: alert + OS notification still fired
+            return keys
+
+        self._daemon_outage.on_success(target=url)
+        for q in open_store_qs:
+            try:
+                self.store.withdraw_owner_question(
+                    question_id=int(q["id"]),
+                    by="dasteam.monitor",
+                    reason="store server reachable again",
+                )
+            except Exception as e:
+                print(
+                    f"dasteam monitor: could not withdraw store_unreachable question #{q['id']}: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return keys
+
     def _prune_caches(self) -> list[dict[str, Any]]:
         """Start a pruning run of the Lake caches when one is due, and act on the results of one
         that finished: one alert per cache the run could not bring under its cap, resolved by a
@@ -1077,10 +1191,15 @@ class TeamMonitor:
                     started = time.monotonic()
                     fired = self.check_once()
                     self._record_check_duration(time.monotonic() - started, len(fired))
+                    self._store_outage.on_success(target=self._store_target())
                 except StoreBusy as e:
                     if once:
                         raise
                     print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
+                except storewatch.TRANSIENT_STORE_ERRORS as e:
+                    if once:
+                        raise
+                    self._store_outage.on_failure(e, target=self._store_target())
                 if once:
                     if self.cache_pruner is not None:  # report the run this check started
                         self.cache_pruner.join()
