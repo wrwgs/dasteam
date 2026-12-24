@@ -21,7 +21,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue.bell import Bell, ring
+from dasteam.queue.bell import Bell, dispatcher_bell, ring
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
@@ -105,6 +105,99 @@ class TestEventHandoff(unittest.TestCase):
             self.assertIsNone(none.fileno())
             none.silence()
             none.close()
+
+    def _idle_dispatcher(self, root: Path, ticks: list[int], gates: dict[int, threading.Event],
+                         entered: threading.Event) -> tuple[LocalStore, Dispatcher, threading.Thread, Path, QueueConfig]:
+        """A dispatcher serving with a 60 s rest on an empty queue; `ticks` gets one entry per tick
+        and a tick listed in `gates` waits there (`entered` is set when it has begun)."""
+        ws = root / "ws"
+        ws.mkdir()
+        cfg = load_config(home=root / "h", allow_unsafe_fs=True)
+        qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
+        cfg.queues["default"] = qcfg
+        store = LocalStore(cfg)
+        disp = Dispatcher(store, cfg, queue_name="default")
+        real_tick = disp.tick
+
+        def tick(**kw: bool) -> dict:
+            ticks.append(len(ticks) + 1)
+            n = len(ticks)
+            if n in gates:
+                entered.set()
+                gates[n].wait(timeout=10.0)
+            return real_tick(**kw)
+
+        disp.tick = tick  # type: ignore[method-assign]
+        thread = threading.Thread(target=disp.serve, kwargs={"interval_s": 60.0}, daemon=True)
+        thread.start()
+        return store, disp, thread, ws, qcfg
+
+    def _submit(self, store: LocalStore, ws: Path, qcfg: QueueConfig, job_id: str) -> None:
+        manifest, _ = validate_manifest(
+            single_shard_manifest(cmd=[sys.executable, "-c", "pass"], cwd=str(ws), cores=1,
+                                  mem_gib=0.5, no_writes=True, after=[]),
+            base_dir=ws, queue_cfg=qcfg)
+        store.submit_job(queue_name="default", who="alice", team="default", prio="medium", manifest=manifest,
+                         job_id=job_id, label=job_id)
+
+    def _wait_ticks(self, ticks: list[int], n: int, within_s: float) -> bool:
+        deadline = time.monotonic() + within_s
+        while len(ticks) < n:
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.005)
+        return True
+
+    def test_a_submit_ends_the_dispatchers_rest_and_so_does_a_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            ticks: list[int] = []
+            store, disp, thread, ws, qcfg = self._idle_dispatcher(root, ticks, {}, threading.Event())
+            try:
+                self.assertTrue(self._wait_ticks(ticks, 1, 10.0), "no first tick")
+                time.sleep(0.2)  # the dispatcher rests for 60 s now
+                self.assertEqual(len(ticks), 1)
+                self._submit(store, ws, qcfg, "bell1")
+                self.assertTrue(self._wait_ticks(ticks, 2, 1.0), "a submit did not end the rest")
+                time.sleep(0.2)
+                # The wakes of a receipt remain: a worker's ring, and the event of a remote receipt.
+                ring(dispatcher_bell(root / "h", "default"))
+                self.assertTrue(self._wait_ticks(ticks, 3, 1.0), "a worker's ring did not end the rest")
+                time.sleep(0.2)
+                disp._wake_serve()
+                self.assertTrue(self._wait_ticks(ticks, 4, 1.0), "a receipt event did not end the rest")
+            finally:
+                disp._stop = True
+                disp._wake_serve()
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive(), "dispatcher did not stop")
+                store.close()
+
+    def test_a_burst_of_submits_costs_one_more_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            ticks: list[int] = []
+            entered = threading.Event()
+            gate = threading.Event()
+            store, disp, thread, ws, qcfg = self._idle_dispatcher(root, ticks, {2: gate}, entered)
+            try:
+                self.assertTrue(self._wait_ticks(ticks, 1, 10.0), "no first tick")
+                time.sleep(0.2)
+                self._submit(store, ws, qcfg, "burst0")  # its tick is held
+                self.assertTrue(entered.wait(timeout=1.0), "a submit did not end the rest")
+                for i in range(1, 30):  # a burst while that tick runs: each rings, none queues a tick
+                    self._submit(store, ws, qcfg, f"burst{i}")
+                gate.set()
+                self.assertTrue(self._wait_ticks(ticks, 3, 2.0), "the burst did not end the next rest")
+                time.sleep(0.5)
+                self.assertEqual(len(ticks), 3, "a burst of submits ran more than one tick")
+            finally:
+                gate.set()
+                disp._stop = True
+                disp._wake_serve()
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive(), "dispatcher did not stop")
+                store.close()
 
     def test_a_local_workers_start_and_receipt_do_not_wait_for_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
