@@ -32,8 +32,9 @@ Core invariants:
   its job's commit, but an apply row, which runs in the submitter's workspace.
 - Build outputs per host (a job's `build_hosts` rows, `build_outputs`): a shard placed
   where the outputs of the builds before it are not waits (`host-build`) while they are built
-  there; `PlanResult.host_builds` asks for each once per (job, build, host), and the build's
-  instance row `B@H` (`instance_of`), bound to H, runs it there like any shard
+  there, and ages and holds room meanwhile like any other; `PlanResult.host_builds` asks for each
+  once per (job, build, host), and the build's instance row `B@H` (`instance_of`), bound to H,
+  runs it there like any shard, as old as the oldest shard that waits for it
 - Capabilities: a shard is placed only on a host whose capabilities (the installed software its
   probes found, `capabilities.py`) hold every name it `requires`; while no online host has them, it waits with the reason
   `needs:<names>` (`needs_reason`). A shard that requires nothing is placed as before
@@ -1484,9 +1485,10 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
             continue
         all_ok = all(s == "done" for s in dep_states)
         if all_ok or spec.get("always", False):
-            sh["state"] = "ready"
-            sh["ready_at"] = now
-            updates.append({"shard_id": sid, "state": "ready", "ready_at": now})
+            # A build's row on another host is as old as the shard it is for (`Dispatcher._ask_builds`).
+            ready_at = sh.get("ready_at") if sh.get("instance_of") else None
+            sh["state"], sh["ready_at"] = "ready", now if ready_at is None else ready_at
+            updates.append({"shard_id": sid, "state": "ready", "ready_at": sh["ready_at"]})
         else:
             sh["state"] = "skipped"
             sh["ended_at"] = now
@@ -2082,6 +2084,9 @@ class CandidateShard:
     # The placement pass's choice for it, for the start event: host, predicted start, run and
     # finish there, and each eligible host's predicted finish.
     placed: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    # Placed where build outputs it needs are not: the time until they are there. It starts nowhere
+    # this tick (`host-build`), but ages and may hold room (`_aged_hold`). 0: they are there.
+    builds_in_s: float = field(default=0.0, repr=False, compare=False)
     # Where it runs once placed: `host`, its job's checkout on the worker; for an apply row
     # (`apply_spec`), `home`: the submitter's workspace, on the worker of its machine.
     tree: str = "host"
@@ -2213,6 +2218,9 @@ class PlanResult:
     # for on a host that is not among them and not started there is withdrawn (the dispatcher's
     # `_withdraw_builds`), so an abandoned chain withdraws in one tick.
     wanted: set[tuple[str, str, str]] = field(default_factory=set)
+    # Since when each of `wanted` is waited for: the `ready_at` of the oldest of those shards. The
+    # build's row there takes it, so it is ordered and ages as that shard does.
+    wanted_since: dict[tuple[str, str, str], float] = field(default_factory=dict)
 
 
 def _pool_conflict(
@@ -2932,6 +2940,9 @@ class _Plan:
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
     running_count: int = 0
+    # The rows there of the builds the held shard waits for (`_Placement.hold`): its hold is not
+    # against them.
+    held_builds: frozenset[str] = frozenset()
     # The accounts' usage (`Accounts.totals`, from `_admission`) and the provisional debits of the
     # starts committed (`_commit`): the fair-share order of placement and picking (`_fair_order`).
     totals: dict[str, dict[str, float]] = field(default_factory=dict)
@@ -3326,16 +3337,33 @@ class _Plan:
         shadow time (None, 0.0: none)."""
         # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
         # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
-        # only blocking medium/low, never high); low never holds.
+        # only blocking medium/low, never high); low never holds. A shard whose builds are not on
+        # its host yet (`builds_in_s`) holds as well, also once its cores are free, else those behind
+        # it take them until the outputs are there; of one age, the build it waits for goes first.
         aged = sorted(
             [c for c in self.pool_cands if (self.now - c.ready_at) >= self.cfg.aging_s],
-            key=lambda c: (PRIO_RANK[c.prio], c.ready_at),
+            key=lambda c: (PRIO_RANK[c.prio], c.ready_at, not c.spec.get("instance_of")),
         )
+
+        def may_hold(c: CandidateShard) -> bool:
+            return c.prio == "high" or (c.prio == "medium" and (self.now - c.ready_at) >= 2.0 * self.cfg.aging_s)
+
+        def check(c: CandidateShard) -> tuple[_WorkerState | None, str | None]:
+            w, why = self._pick_worker(c)
+            if c.builds_in_s <= 0.0:
+                return w, why
+            self.host_why.pop((c.job_id, c.shard_id), None)  # its reason stays `host-build`
+            return None, why or "host-build"
+
+        holding = ("cpu", "mem", "writes", "host-build")
         held: CandidateShard | None = None
         shadow_time = 0.0
+        # One that waits for its builds and holds nothing does not stand before the oldest that may start.
+        while aged and aged[0].builds_in_s > 0.0 and not (may_hold(aged[0]) and check(aged[0])[1] in holding):
+            aged.pop(0)
         if aged:
             oldest = aged[0]
-            w_old, why = self._pick_worker(oldest)
+            w_old, why = check(oldest)
             if w_old is not None and (self.accounts.aged_dispatches % max(1, self.cfg.aging_every) == 0
                                       or len(self.running) == 0):
                 self._commit(oldest, w_old)
@@ -3344,19 +3372,16 @@ class _Plan:
                 # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
                 # that is actually blocked on cpu/mem/writes (a pool-blocked shard must not mask others).
                 for holder in aged:
-                    if not (
-                        holder.prio == "high"
-                        or (holder.prio == "medium" and (self.now - holder.ready_at) >= 2.0 * self.cfg.aging_s)
-                    ):
+                    if not may_hold(holder):
                         continue
                     if holder is oldest:
                         h_why = why
                     else:
-                        _, h_why = self._pick_worker(holder)
-                    if h_why in ("cpu", "mem", "writes"):
+                        _, h_why = check(holder)
+                    if h_why in holding:
                         self.res.aged_hold_for = (holder.job_id, holder.shard_id)
                         held = holder
-                        shadow_time = self._shadow_time_multi(holder)
+                        shadow_time = max(self._shadow_time_multi(holder), holder.builds_in_s)
                         self.res.shadow_s = round(shadow_time, 1)
                         break
         return held, shadow_time
@@ -3374,7 +3399,7 @@ class _Plan:
         # tests/test_fair_share_order.py this loop against one that checks all after every start.
         # That one starts the same shards; it may name another of a shard's reasons when pacing ends
         # the tick, as it saw the reasons between.
-        waiting = list(self.pool_cands)
+        waiting = [c for c in self.pool_cands if c.builds_in_s <= 0.0]  # the others start nowhere yet
         refused: list[CandidateShard] = []  # those checked before the last start
         while True:
             got = self._first_admitted(waiting, held, shadow_time)
@@ -3410,8 +3435,11 @@ class _Plan:
             return (fair[member], PRIO_RANK[c.prio], c.ready_at)
 
         waiting.sort(key=order)
+        holder = held
         for i, c in enumerate(waiting):
             key = (c.job_id, c.shard_id)
+            held = (None if holder is not None and c.job_id == holder.job_id and c.shard_id in self.held_builds
+                    else holder)
             if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
                 self.res.blocked_reasons[key] = "jobcap"
                 self.host_why.pop(key, None)
@@ -3495,6 +3523,8 @@ class _Placement:
     # Memos: `_builds_before`, and each job's shard specs and build shards (`_facts`).
     before_memo: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
     job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = field(default_factory=dict)
+    # The builds missing for each shard placed where they are not (`_ready_s`).
+    missing: dict[tuple[str, str], dict[str, tuple[float, str | None]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         plan = self.plan
@@ -3773,6 +3803,17 @@ class _Placement:
                 self.packs_in_flight[pk] = pack_s
                 self.plan.res.packs.append(pk)
 
+    def hold(self, c: CandidateShard) -> None:
+        """Room is held for `c` (`_aged_hold`): the builds it lacks on its host are asked for now,
+        whatever else it waits for, so that no room is kept for outputs nobody makes; and the hold
+        is not against their rows there."""
+        if c.builds_in_s <= 0.0 or c.target is None:
+            return
+        host = c.target
+        self._ask(c, host, {b: m for b, m in self.missing.get((c.job_id, c.shard_id), {}).items()
+                            if (c.job_id, b, host) not in self.in_flight})
+        self.plan.held_builds = frozenset(instance_id(b, host) for b in self._builds_before(c.job_id, c.shard_id))
+
     def run(self) -> None:
         """Place the candidates that may start (above): their targets, the builds they ask for,
         and those no host may run (out of `pool_cands`)."""
@@ -3804,6 +3845,7 @@ class _Placement:
                         if ready_s > 0:
                             self.targets[key] = {"host": bound.host, "ready_s": _secs(ready_s)}
                             c.placed = self.targets[key]
+                            c.builds_in_s = ready_s
                 continue
             hosts = [w for w in self.plan.worker_states if w.ineligible_reason(c, None) is None]
             if not hosts:
@@ -3848,9 +3890,12 @@ class _Placement:
             self._record_end(best, c, start_s, run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
             # there for cores, a core floor or memory longer, its placement may still change (it is
-            # revised every tick), and a build asked for now would be one it does not need.
+            # revised every tick), and a build asked for now would be one it does not need. Once
+            # it is old enough to hold room there, they are asked for all the same (`hold`).
             if ready_s >= start_s:
                 self._ask(c, best.host, missing)
+            self.missing[key] = missing
+            c.builds_in_s = ready_s
             c.target = best.host
             c.placed = self.targets[key] = {
                 "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
@@ -3864,12 +3909,17 @@ class _Placement:
             host = where.get("host")
             for b in self._builds_before(job_id, sid) if host is not None else ():
                 if (self.host_builds(job_id, b, host) or (None,))[0] != "done":
-                    self.plan.res.wanted.add((job_id, b, host))
-        # A shard placed on a host its build outputs have not reached waits there for them.
+                    key = (job_id, b, host)
+                    self.plan.res.wanted.add(key)
+                    self.plan.res.wanted_since[key] = min(self.plan.res.wanted_since.get(key, math.inf),
+                                                          self.shard_cands[(job_id, sid)].ready_at)
+        # A shard placed on a host its build outputs have not reached waits there for them. It
+        # stays a candidate, and may hold room (`_aged_hold`), unless they never come (one failed there).
         for c in self.plan.pool_cands:
-            if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)
+            if c.builds_in_s > 0.0:
                 self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build"
-                unplaceable.add((c.job_id, c.shard_id))
+                if math.isinf(c.builds_in_s):
+                    unplaceable.add((c.job_id, c.shard_id))
         if unplaceable:
             # No host may run it (or, for a unit, all of its shards): when no online host has every
             # capability it requires, it waits for one (`needs_reason`).
@@ -3915,8 +3965,11 @@ def plan(
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)
         return p.res
     p._admission()
-    _Placement(p).run()
+    placement = _Placement(p)
+    placement.run()
     held, shadow_time = p._aged_hold()
+    if held is not None:
+        placement.hold(held)
     p._fair_share(held, shadow_time)
     p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, p.res.placed, p.host_why, p._usable)
     return p.res
