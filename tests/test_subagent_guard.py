@@ -17,10 +17,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from dasteam.adapters.install import install_cli_integrations
+from dasteam.adapters.install import install_cli_integrations, install_project
+from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.adapters.subagent_guard import guard_command, only_registers
+from dasteam.adapters.subagent_hook import evaluate_subagent_start
 from dasteam.cli import run_cli
 from dasteam.config import load_config
+from dasteam.daemon.monitor import TeamMonitor
 from dasteam.store.db import LocalStore
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "dasteam"
@@ -299,6 +302,226 @@ class TestSubagentGuard(unittest.TestCase):
             code, out, err = self.trust(bad)
             self.assertEqual((code, out), (69, ""))
             self.assertIn("cannot ask Codex for its hooks", err)
+
+    # agy --------------------------------------------------------------------------------
+
+    def _agy_art(self, child: str = "a-agy", parent: str = "a-sid", type_name: str = "self",
+                 tool: str = "invoke_subagent") -> Path:
+        """Create a synthetic agy sub-agent artifact directory with a launch message."""
+        art = self.tmp / "brain" / child
+        mdir = art / ".system_generated" / "messages"
+        mdir.mkdir(parents=True, exist_ok=True)
+        msg = {
+            "id": "m-1",
+            "recipient": child,
+            "sender": parent,
+            "sourceMetadata": {
+                "tool": {
+                    "conversationId": parent,
+                    "stepIndex": 2,
+                    "toolCall": {
+                        "id": "call_1",
+                        "name": tool,
+                        "argumentsJson": json.dumps({"Prompt": "go", "Role": "Worker", "TypeName": type_name}),
+                    },
+                }
+            },
+        }
+        (mdir / "launch.json").write_text(json.dumps(msg), encoding="utf-8")
+        return art
+
+    def agy_refusal(self, tool: str, args: dict[str, object], conv: str = "a-sid", **fields: object) -> str:
+        payload = {
+            "conversationId": conv,
+            "hookEventName": "PreToolUse",
+            "lastUserInput": "work",
+            "toolCall": {"id": "call_1", "name": tool, "args": args},
+            **fields,
+        }
+        out = self.raw(json.dumps(payload), cli="agy")
+        if not out:
+            return ""
+        res = json.loads(out)
+        self.assertEqual(res["decision"], "deny")
+        return res["reason"]
+
+    def test_agy_launches_by_brief(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        tid = self.task("Aeneas.scout")
+        line = f"You are Aeneas.scout. Run `msg brief {tid}` and follow it."
+        self.assertIn("msg task add --to Aeneas.<name>",
+                      self.agy_refusal("invoke_subagent", {"Prompt": "Find it.", "Role": "W", "TypeName": "self"}))
+        self.assertIn("msg task add --to Aeneas.<name>",
+                      self.agy_refusal("invoke_subagent", {"Subagents": [{"Prompt": "Find it.", "TypeName": "self"}]}))
+        self.assertIn("is not Aeneas.other's",
+                      self.agy_refusal("invoke_subagent", {"Prompt": line.replace("scout", "other"), "TypeName": "self"}))
+        self.assertEqual(self.agy_refusal("invoke_subagent", {"Prompt": line, "TypeName": "self"}), "")
+        self.assertEqual(self.agy_refusal("invoke_subagent", {"Subagents": [{"Prompt": line, "TypeName": "self"}]}), "")
+        for helper in ("research", "image-generator", "browser"):
+            self.assertEqual(self.agy_refusal("invoke_subagent", {"Prompt": "Look up x.", "TypeName": helper}), "")
+        self.assertEqual(self.agy_refusal("invoke_subagent", {"Prompt": "No brief.", "TypeName": "self"}, conv="stranger"), "")
+
+    def test_an_unregistered_agy_subagents_calls_are_refused(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        tid = self.task("Aeneas.scout")
+        art = self._agy_art(child="sub-1", parent="a-sid", type_name="self")
+        call = {"conv": "sub-1", "lastUserInput": "", "artifactDirectoryPath": str(art)}
+
+        for tool, args in (("run_command", {"CommandLine": "ls"}), ("read_file", {"Path": "/repo/src/a.py"}),
+                           ("edit_file", {"Path": "/repo/src/a.py"})):
+            with self.subTest(tool=tool):
+                self.assertIn("msg join --as Aeneas.<name> --subagent-id sub-1", self.agy_refusal(tool, args, **call))
+
+        # Opening calls allowed before registration: msg brief/join, SKILL.md, send_message handback.
+        for tool, args in (("run_command", {"CommandLine": f"msg brief {tid}"}),
+                           ("run_command", {"CommandLine": "msg join --as Aeneas.scout --subagent-id sub-1 --status 'work'"}),
+                           ("read_file", {"Path": "/Users/x/.gemini/config/skills/team/SKILL.md"}),
+                           ("send_message", {"Recipient": "a-sid", "Message": "need a task"})):
+            self.assertEqual(self.agy_refusal(tool, args, **call), "")
+
+        # Helpers pass freely inside the sub-agent too.
+        for helper in ("research", "image-generator", "browser"):
+            hart = self._agy_art(child=f"h-{helper}", parent="a-sid", type_name=helper)
+            self.assertEqual(
+                self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, conv=f"h-{helper}",
+                                 lastUserInput="", artifactDirectoryPath=str(hart)),
+                "",
+            )
+
+        # Registered via --subagent-id -> allowed; nested launch still requires brief.
+        self.store.join_session(session_id="sub-1", agent="Aeneas.scout", topics=[], cli="agy")
+        self.assertEqual(self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, **call), "")
+        self.assertIn("msg task add --to Aeneas.<name>",
+                      self.agy_refusal("invoke_subagent", {"Prompt": "No brief.", "TypeName": "self"}, **call))
+
+        # Registered via legacy <conv>/<name> (without --subagent-id) -> also recognized;
+        # leaving returned its open task to the parent, so it needs a brief task again.
+        self.store.leave_session(session_id="sub-1")
+        self.assertIn("not registered", self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, **call))
+        self.store.join_session(session_id="sub-1/scout", agent="Aeneas.scout", topics=[], cli="agy")
+        self.assertIn("Aeneas.scout has no task that is its brief",
+                      self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, **call))
+        self.task("Aeneas.scout")
+        self.assertEqual(self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, **call), "")
+
+        # Kill switch disables agy guard and SessionStart hook.
+        with mock.patch.dict(os.environ, {"DASTEAM_SUBAGENT_GUARD": "off"}):
+            self.assertEqual(self.agy_refusal("invoke_subagent", {"Prompt": "No brief.", "TypeName": "self"}), "")
+        with mock.patch.dict(os.environ, {"DASTEAM_SUBAGENT_HOOK": "off"}):
+            self.assertIsNone(evaluate_subagent_start(
+                {"conversationId": "sub-x", "artifactDirectoryPath": str(art)},
+                load_config(home=self.home, allow_unsafe_fs=True), cli="agy",
+            ))
+
+        # Fallback via rootConversationId (agy CLI 1.5.22+) when no artifact messages exist.
+        self.assertIn("msg join --as Aeneas.<name> --subagent-id sub-2",
+                      self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, conv="sub-2",
+                                       lastUserInput="", rootConversationId="a-sid"))
+        # Top-level conversation has rootConversationId == conversationId -> never treated as sub-agent.
+        self.assertEqual(self.agy_refusal("read_file", {"Path": "/repo/src/a.py"}, conv="a-sid",
+                                          rootConversationId="a-sid"), "")
+
+    def test_agy_session_start_injects_notice_and_feeds_monitor(self) -> None:
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        cfg.monitor["disk_alert_gib"] = 0
+        self.store.join_session(session_id="m-sid", agent="Nestor", topics=["team-t"], role="manager")
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        art = self._agy_art(child="sub-9", parent="a-sid", type_name="self")
+        payload = {
+            "conversationId": "sub-9",
+            "hookEventName": "SessionStart",
+            "lastUserInput": "",
+            "artifactDirectoryPath": str(art),
+        }
+        out = evaluate_subagent_start(payload, cfg, cli="agy")
+        self.assertIsNotNone(out)
+        assert out is not None
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("msg join --as Aeneas.<name> --subagent-id sub-9", msg)
+
+        # Monitor sees the unregistered agy sub-agent.
+        mon = TeamMonitor(self.store, cfg, manager="Nestor", topic="team-t", mem_alert_gib=0.0,
+                          listener_grace_s=1e9, subagent_join_s=0.0)
+        mon.check_once()
+        alerts = [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "subagent_unregistered"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("agy self", alerts[0]["detail"])
+
+        # Helpers and root conversations get neither injectSteps nor subagent_starts.
+        hart = self._agy_art(child="sub-h", parent="a-sid", type_name="research")
+        self.assertIsNone(evaluate_subagent_start({**payload, "conversationId": "sub-h", "artifactDirectoryPath": str(hart)}, cfg, cli="agy"))
+        self.assertIsNone(evaluate_subagent_start({"conversationId": "a-sid", "lastUserInput": "hi"}, cfg, cli="agy"))
+
+        # Joining via <conv>/<name> clears subagent_starts and resolves the alert.
+        self.store.join_session(session_id="sub-9/scout", agent="Aeneas.scout", topics=[], cli="agy")
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts(open_only=True) if a["kind"] == "subagent_unregistered"], [])
+
+        # An unregistered sub-agent that finishes (Stop with fullyIdle=True) clears subagent_starts too.
+        art2 = self._agy_art(child="sub-10", parent="a-sid", type_name="self")
+        self.assertIsNotNone(evaluate_subagent_start({**payload, "conversationId": "sub-10", "artifactDirectoryPath": str(art2)}, cfg, cli="agy"))
+        self.assertIsNone(evaluate_stop_hook("agy", {"conversationId": "sub-10", "fullyIdle": True, "lastUserInput": ""}, cfg))
+        self.assertEqual(self.store.unregistered_subagents(), [])
+
+        # Registered sub-agent keyed directly by --subagent-id records its model on Stop and stays active.
+        self.store.join_session(session_id="sub-11", agent="Aeneas.direct", topics=[], cli="agy")
+        self.assertIsNone(evaluate_stop_hook("agy", {"conversationId": "sub-11", "fullyIdle": True, "modelName": "gemini-4-neon-high"}, cfg))
+        self.assertEqual(self.store.get_session(session_id="sub-11")["model"], "gemini-4-neon-high")
+
+    def test_agy_guard_command_fast_path_and_installer(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        command = guard_command(f"{BIN} --home {self.home}", "agy")
+        launch = {"conversationId": "a-sid", "lastUserInput": "Fix it",
+                  "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "No brief.", "TypeName": "self"}}}
+        self.assertEqual(json.loads(self.shell(command, launch))["decision"], "deny")
+
+        # Root member's ordinary tool call starts nothing (fast path) and prints empty stdout (never {}).
+        marker = self.tmp / "agy_started"
+        probe = guard_command(f"touch {marker};:", "agy")
+        self.assertEqual(
+            self.shell(probe, {"conversationId": "a-sid", "lastUserInput": "Fix it",
+                               "toolCall": {"name": "read_file", "args": {"Path": "/a"}}}),
+            "",
+        )
+        self.assertFalse(marker.exists())
+        # Empty lastUserInput (sub-agent) DOES invoke the guard.
+        self.shell(probe, {"conversationId": "sub-1", "lastUserInput": "",
+                           "toolCall": {"name": "read_file", "args": {"Path": "/a"}}})
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        # Omitted lastUserInput also invokes the guard.
+        self.shell(probe, {"conversationId": "sub-1", "toolCall": {"name": "read_file", "args": {"Path": "/a"}}})
+        self.assertTrue(marker.exists())
+
+        # Installer wires mailbox-stop (Stop) and dasteam-subagent (SessionStart + PreToolUse) idempotently,
+        # preserving symlinks.
+        home = self.tmp / "agy_user"
+        real_hooks = self.tmp / "shared_agy_hooks.json"
+        real_hooks.write_text("{}\n", encoding="utf-8")
+        cfg_dir = home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "hooks.json").symlink_to(real_hooks)
+        for _ in range(2):
+            actions = install_cli_integrations(["agy"], home_dir=home)
+            self.assertTrue((cfg_dir / "hooks.json").is_symlink())
+            data = json.loads(real_hooks.read_text(encoding="utf-8"))
+            self.assertTrue(data["mailbox-stop"]["Stop"][0]["command"].endswith("hook stop agy"))
+            self.assertTrue(data["dasteam-subagent"]["SessionStart"][0]["command"].endswith("hook subagent-start agy"))
+            [entry] = data["dasteam-subagent"]["PreToolUse"]
+            self.assertEqual(entry["matcher"], "*")
+            self.assertIn("hook subagent-guard agy", entry["hooks"][0]["command"])
+        joined = "\n".join(actions)
+        self.assertIn("agy Stop hook unchanged", joined)
+        self.assertIn("agy sub-agent guard unchanged", joined)
+        self.assertIn("agy SessionStart hook unchanged", joined)
+
+        # Project install (.agents/hooks.json) wires the same hooks.
+        proj = self.tmp / "proj"
+        proj.mkdir()
+        install_project(proj, Path(__file__).resolve().parents[1])
+        pdata = json.loads((proj / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("dasteam-subagent", pdata)
+        self.assertEqual(pdata["dasteam-subagent"]["PreToolUse"][0]["matcher"], "*")
 
 
 if __name__ == "__main__":

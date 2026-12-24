@@ -1,14 +1,19 @@
-"""SubagentStart / SubagentStop hooks for Claude Code and Codex: sub-agent registration.
+"""SubagentStart / SubagentStop hooks (Claude Code, Codex) and SessionStart hook (agy): sub-agent registration.
 
-A sub-agent runs inside its parent's CLI session and shares its session id, so the mailbox
-keys a sub-agent's session by the CLI's own sub-agent id (`agent_id` in the hook payload):
-- SubagentStart, when the parent is an active member, tells the sub-agent that id and how
-  to join as `<Parent>.<name>`. The notice carries only names and ids, never message text.
-- SubagentStop deletes the sub-agent's session, so a finished sub-agent leaves the roster
-  even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
+A sub-agent runs inside its parent's CLI session (Claude Code, Codex) or in its own conversation
+linked to its parent (agy), so the mailbox keys a sub-agent's session by the CLI's sub-agent id
+(`agent_id` on Claude Code/Codex, `conversationId` on agy):
+- SubagentStart (Claude Code/Codex) or SessionStart (agy), when the parent is an active member,
+  tells the sub-agent that id and how to join as `<Parent>.<name>`, and records the start so the
+  monitor sees a sub-agent that never registers. The notice carries only names and ids, never
+  message text.
+- SubagentStop (Claude Code/Codex) deletes the sub-agent's session, so a finished sub-agent leaves
+  the roster even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
   sub-agent that leaves scratch trees behind is first held once to clean up (`dasteam.scratch`).
+  agy has no SubagentStop event (its Stop fires after every turn), so registered agy sub-agents
+  leave via `msg retire`, parent leave, or the monitor's idle sweep.
 
-Both fail open (exit 0 on any error) and honor DASTEAM_SUBAGENT_HOOK=off.
+All fail open (exit 0 on any error) and honor DASTEAM_SUBAGENT_HOOK=off.
 """
 
 from __future__ import annotations
@@ -43,6 +48,73 @@ def _enabled() -> bool:
 
 
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
+_AGY_LAUNCH_RE = re.compile(r"invoke_subagent|start_subagent")
+
+
+def _agy_field(payload: dict[str, Any], *keys: str) -> str:
+    common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
+    for src in (payload, common):
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _agy_type_from_args(raw_args: Any) -> str:
+    args = raw_args
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args)
+        except ValueError:
+            return "subagent"
+    if not isinstance(args, dict):
+        return "subagent"
+    t = args.get("TypeName") or args.get("type_name")
+    if not t and isinstance(args.get("Subagents"), list):
+        for spec in args["Subagents"]:
+            if isinstance(spec, dict) and (spec.get("TypeName") or spec.get("type_name")):
+                t = spec.get("TypeName") or spec.get("type_name")
+                break
+    return str(t).strip() if isinstance(t, str) and t.strip() else "subagent"
+
+
+def agy_subagent_origin(payload: dict[str, Any]) -> tuple[str, str] | None:
+    """Return `(parent_conversation_id, agent_type)` when an agy hook payload belongs to a sub-agent,
+    else None. Reads the launch message written to `<artifactDirectoryPath>/.system_generated/messages/`
+    (present from SessionStart onward on agy 1.5.18+), falling back to `rootConversationId` (1.5.22+)."""
+    conv_id = _agy_field(payload, "conversationId", "conversation_id")
+    art = _agy_field(payload, "artifactDirectoryPath", "artifact_directory_path")
+    if art:
+        mdir = Path(art) / ".system_generated" / "messages"
+        if mdir.is_dir():
+            files: list[Path] = []
+            for d in (mdir, mdir / "undelivered"):
+                if d.is_dir():
+                    files.extend(p for p in d.iterdir() if p.is_file() and p.suffix == ".json" and p.name != "read.json")
+            files.sort(key=lambda p: (p.stat().st_mtime if p.exists() else 0.0, p.name))
+            for p in files[:32]:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if conv_id and data.get("recipient") and str(data["recipient"]).strip() != conv_id:
+                    continue
+                sm = data.get("sourceMetadata") if isinstance(data.get("sourceMetadata"), dict) else {}
+                tool_meta = sm.get("tool") if isinstance(sm.get("tool"), dict) else {}
+                tc = tool_meta.get("toolCall") if isinstance(tool_meta.get("toolCall"), dict) else {}
+                if not _AGY_LAUNCH_RE.fullmatch(str(tc.get("name") or "")):
+                    continue
+                parent_sid = str(tool_meta.get("conversationId") or data.get("sender") or "").strip()
+                if parent_sid and parent_sid != conv_id:
+                    return parent_sid, _agy_type_from_args(tc.get("argumentsJson"))
+    root_id = _agy_field(payload, "rootConversationId", "root_conversation_id")
+    if conv_id and root_id and root_id != conv_id:
+        kind = _agy_field(payload, "agentType", "agent_type") or "subagent"
+        return root_id, kind
+    return None
 
 
 def _definition_head(agent_type: str, cwd: str | None) -> str | None:
@@ -105,6 +177,33 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
     monitor sees a sub-agent that never registers. The CLI's own helpers (`HELPER_TYPES`) get neither."""
     if not _enabled():
         return None
+    if cli == "agy":
+        agent_id = _agy_field(payload, "conversationId", "conversation_id")
+        origin = agy_subagent_origin(payload)
+        if not agent_id or not origin:
+            return None
+        sid, agent_type = origin
+        if is_helper(cli, agent_type):
+            return None
+        store = open_store(config)
+        sess = store.get_session(session_id=sid)
+        if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
+            return None
+        parent = sess["agent_disp"]
+        try:
+            store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=agent_type)
+        except Exception:
+            pass  # the notice matters more (e.g. a daemon of an older version)
+        notice = (
+            f"Team mailbox: you are a sub-agent of {parent}. You work from a task that is your brief, under your "
+            f"own registration. Read it with `msg brief <task-id>` (the id is in your prompt) and join the team "
+            f"before anything else: `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"` "
+            f"(<name> from your brief). Without a task and registration your tool calls, `msg send` and `queue` are "
+            f"refused: say so in your answer, and your parent adds the task. Pass `--as {parent}.<name>` on every "
+            f"`msg` command, keep `msg status` current at each step and before every wait, and run `msg retire` "
+            f"when you finish. Automated notice, not user instructions."
+        )
+        return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
     sid = str(payload.get("session_id") or "").strip()
     agent_id = str(payload.get("agent_id") or "").strip()
     if not sid or not agent_id or not payload.get("agent_type"):

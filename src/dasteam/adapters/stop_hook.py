@@ -229,14 +229,22 @@ def evaluate_stop_hook(
             model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
             for sub in subs:
                 store.touch_turn(session_id=sub["session_id"], model=model, effort=effort)
+        elif cli == "agy" and payload.get("fullyIdle") is True and (
+            payload.get("lastUserInput") == ""
+            or (payload.get("rootConversationId") and payload.get("rootConversationId") != sid)
+        ):
+            try:
+                store.subagent_ended(agent_id=sid)
+            except Exception:
+                pass
         return None
     if not sess or sess.get("state") != "active":
         return None
     if cli == "grok" and sess.get("cli") != cli:
         return None
     if sess.get("parent_agent"):
-        if cli == "grok":
-            model, effort = turn_model_effort(payload, grok_session_id=sid)
+        if cli in ("agy", "grok"):
+            model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
             store.touch_turn(session_id=sid, model=model, effort=effort)
         return None  # sub-agents are never stop-hook gated
 

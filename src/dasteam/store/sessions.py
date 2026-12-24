@@ -164,6 +164,8 @@ class SessionsMixin:
                 conn.execute("DELETE FROM sessions WHERE session_id = ?", sid)
             conn.execute("DELETE FROM replaced_sessions WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (session_id,))
+            if parent_agent is not None and "/" in session_id:
+                conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (session_id.split("/", 1)[0],))
 
             merged_topics = list(canon_topics)
             if existing and existing["agent"] == agent_key and existing["state"] == "active":

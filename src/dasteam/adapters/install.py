@@ -353,30 +353,61 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
     return actions + _upsert_agy_hook(home / ".gemini" / "config" / "hooks.json", bin_cmd, dry_run=dry_run)
 
 
-def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> list[str]:
-    """Insert or update dasteam's agy Stop hook in `hooks_p`."""
-    cfg = _load_json(hooks_p)
-    hook_cmd = f"{bin_cmd} hook stop agy"
-    group = cfg.setdefault("mailbox-stop", {})
-    if not isinstance(group, dict):
-        group = {}
-        cfg["mailbox-stop"] = group
-    stop_list = group.setdefault("Stop", [])
-    status = "added"
-    for h in stop_list:
+def _upsert_agy_flat_handler(handlers: list[Any], *, suffix: str, hook_cmd: str, bin_cmd: str,
+                             match_legacy: bool = False) -> str:
+    """Insert or update a flat agy handler entry (Stop, SessionStart) in-place."""
+    for h in handlers:
         if isinstance(h, dict) and isinstance(h.get("command"), str):
-            if h["command"] == hook_cmd:
-                status = "unchanged"
-                break
-            if _is_agy_stop_hook(h):
-                h["command"] = hook_cmd
-                status = "updated"
-                break
-    if status == "added":
-        stop_list.append({"type": "command", "command": hook_cmd, "timeout": 10})
-    if status != "unchanged" and not dry_run:
+            cmd = h["command"]
+            is_ours = (
+                ("dasteam" in cmd and suffix in cmd)
+                or (match_legacy and _is_agy_stop_hook(h))
+            )
+            if not is_ours:
+                continue
+            if cmd == hook_cmd or bin_cmd in cmd:
+                return "unchanged"
+            h["command"] = hook_cmd
+            return "updated"
+    handlers.append({"type": "command", "command": hook_cmd, "timeout": 10})
+    return "added"
+
+
+def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> list[str]:
+    """Insert or update dasteam's agy Stop, SessionStart, and PreToolUse sub-agent hooks in `hooks_p`."""
+    cfg = _load_json(hooks_p)
+    stop_group = cfg.setdefault("mailbox-stop", {})
+    if not isinstance(stop_group, dict):
+        stop_group = {}
+        cfg["mailbox-stop"] = stop_group
+    stop_list = stop_group.setdefault("Stop", [])
+    stop_status = _upsert_agy_flat_handler(
+        stop_list, suffix="hook stop agy", hook_cmd=f"{bin_cmd} hook stop agy", bin_cmd=bin_cmd, match_legacy=True
+    )
+
+    sub_group = cfg.setdefault("dasteam-subagent", {})
+    if not isinstance(sub_group, dict):
+        sub_group = {}
+        cfg["dasteam-subagent"] = sub_group
+    start_list = sub_group.setdefault("SessionStart", [])
+    start_status = _upsert_agy_flat_handler(
+        start_list, suffix="hook subagent-start agy", hook_cmd=f"{bin_cmd} hook subagent-start agy", bin_cmd=bin_cmd
+    )
+    guard_status = _upsert_stop_hook(
+        sub_group.setdefault("PreToolUse", []),
+        cli="agy",
+        event="subagent-guard",
+        hook_cmd=guard_command(bin_cmd, "agy"),
+        matcher="*",
+    )
+
+    if any(st != "unchanged" for st in (stop_status, start_status, guard_status)) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
-    return [f"agy Stop hook {status} in {hooks_p}"]
+    return [
+        f"agy Stop hook {stop_status} in {hooks_p}",
+        f"agy SessionStart hook {start_status} in {hooks_p}",
+        f"agy sub-agent guard {guard_status} in {hooks_p}",
+    ]
 
 
 def install_project(project: Path, checkout: Path) -> list[str]:

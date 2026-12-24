@@ -114,6 +114,8 @@ class TestCreate(unittest.TestCase):
                              f"'{self.root}/dasteam/bin/dasteam' hook stop {cli}")
         agy = json.loads((self.root / ".agents/hooks.json").read_text())
         self.assertTrue(agy["mailbox-stop"]["Stop"][0]["command"].endswith("hook stop agy"))
+        self.assertTrue(agy["dasteam-subagent"]["SessionStart"][0]["command"].endswith("hook subagent-start agy"))
+        self.assertIn("hook subagent-guard agy", agy["dasteam-subagent"]["PreToolUse"][0]["hooks"][0]["command"])
         for top in (".claude", ".agents"):
             self.assertEqual({p.parent.name for p in (self.root / top / "skills").glob("*/SKILL.md")},
                              {"team", "queue", "app"})
