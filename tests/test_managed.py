@@ -35,7 +35,7 @@ from dasteam.config import load_config
 from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV,
                                   MANAGED_START_ENV, MEMBER_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
 from dasteam.managed import websocket
-from dasteam.managed.bridge import FILE_MAX, Bridge, make_server, read_regular_file
+from dasteam.managed.bridge import FILE_MAX, Bridge, HostBridge, make_server, read_regular_file
 from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import SOCKET, Tmux, TmuxError, team_socket
 from dasteam.msg.cli import run_cli as msg_cli
@@ -1265,7 +1265,7 @@ class TestBridge(unittest.TestCase):
         code, state = http_json(self.url, "GET", "/state", token=self.token)
         self.assertEqual((code, state["sessions"]["Hermes"]["running"]), (200, True))
         self.bridge.publish()
-        published = self.h.store.current_services(prefix="managed:h1:state")
+        published = self.h.store.current_services(prefix="managed:h1:alpha:state")
         self.assertTrue(published[0]["sessions"]["Hermes"]["running"])
         self.assertEqual(self.mg.list()[0]["members"][0]["session"]["running"], True)
 
@@ -1910,6 +1910,90 @@ class TestBridge(unittest.TestCase):
         finally:
             idle.close()
             idle.release()
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestBridgeOfTwoTeams(unittest.TestCase):
+    """One bridge on one port serves every managed team of the host, told apart by token and name."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.teams: dict[str, Managed] = {}
+        self.tokens: dict[str, str] = {}
+        self.create("alpha", "Hermes")
+        self.create("beta", "Odin")
+        self.bridge = HostBridge(self.h.store, self.h.config, host="h1", interval_s=0.1, managed=self.h.second)
+        self.server = make_server(self.bridge, "127.0.0.1:0")
+        threads = [threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True),
+                   threading.Thread(target=self.bridge.run_publisher, daemon=True)]
+        for t in threads:
+            t.start()
+
+        def stop() -> None:
+            self.bridge.stop.set()
+            self.server.shutdown()
+            self.server.server_close()
+            for t in threads:
+                t.join(10)
+        self.addCleanup(stop)
+        self.url = self.bridge.url or ""
+
+    def create(self, topic: str, member: str) -> None:
+        self.h.store.create_topic(topic)
+        mg = self.teams[topic] = self.h.second(topic)
+        self.tokens[topic] = mg.create(topic)["bridge_token"]
+        mg.add(member, cli="claude", role="developer", cwd=str(self.h.work))
+        self.h.wait_file(self.h.out / f"claude-{member}.argv")
+
+    def sessions(self, topic: str, path: str = "/state") -> tuple[int, list[str] | None]:
+        code, res = http_json(self.url, "GET", path, token=self.tokens[topic])
+        return code, sorted(res["sessions"]) if code == 200 else None
+
+    def until(self, what: str, done: Any) -> None:
+        deadline = time.monotonic() + 15
+        while not done():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def test_one_address_for_every_team_and_each_request_for_one(self) -> None:
+        self.assertEqual([t["bridge_url"] for t in self.h.store.list_managed_teams()], [self.url] * 2)
+        self.assertEqual(self.sessions("alpha"), (200, ["Hermes"]))
+        self.assertEqual(self.sessions("beta", "/state?team=beta"), (200, ["Odin"]))
+        self.assertEqual(self.sessions("beta", "/state?team=alpha"), (403, None))  # a token is one team's
+        self.assertEqual(http_json(self.url, "GET", "/state?team=alpha")[0], 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/attach/Hermes?team=beta", headers={"Authorization": f"Bearer {self.tokens['beta']}"})
+        self.assertEqual(cm.exception.status, 404)
+        code, res = http_json(self.url, "POST", "/control/Hermes?team=beta", {"action": "stop"}, token=self.tokens["beta"])
+        self.assertEqual(code, 400, res)
+        code, res = http_json(self.url, "POST", "/control/Odin?team=beta", {"action": "stop"}, token=self.tokens["beta"])
+        self.assertEqual((code, res["stopped"]), (200, True))
+        self.assertTrue(self.teams["beta"].tmux.panes()["Odin"].dead)
+        self.assertFalse(self.teams["alpha"].tmux.panes()["Hermes"].dead)
+
+    def test_state_is_published_per_team_and_the_dashboard_reaches_each(self) -> None:
+        dash = Dashboard(self.h.store, self.h.config)
+
+        def shown() -> dict[str, list[str]]:
+            return {t["topic"]: [m["name"] for m in t["members"] if (m["session"] or {}).get("running")]
+                    for t in dash.managed_teams()}
+        self.until("both teams' states were not published", lambda: shown() == {"alpha": ["Hermes"], "beta": ["Odin"]})
+        for topic, name in (("alpha", "Hermes"), ("beta", "Odin")):
+            code, res = dash.bridge_call(topic, "/state", None, timeout=10)
+            self.assertEqual((code, sorted(res["sessions"])), (200, [name]))
+        self.assertEqual(dash.bridge_path("a.b", "/dirs?path=x"), "/dirs?path=x&team=a.b")
+        # One team's server ends: the other's state goes on.
+        self.teams["alpha"].tmux.kill_server()
+        self.until("alpha's end was not published", lambda: shown() == {"alpha": [], "beta": ["Odin"]})
+
+    def test_a_team_made_or_destroyed_meanwhile_is_served_or_dropped(self) -> None:
+        self.create("gamma", "Ra")
+        self.until("gamma is not served", lambda: self.sessions("gamma")[0] == 200)
+        self.assertEqual(self.h.store.managed_team(topic="gamma")["bridge_url"], self.url)
+        self.teams["alpha"].destroy(force=True)
+        self.until("alpha is still served", lambda: self.sessions("alpha")[0] == 403)
+        self.assertEqual((self.sessions("beta"), self.sessions("gamma")), ((200, ["Odin"]), (200, ["Ra"])))
 
 
 class TestDaemonRoles(unittest.TestCase):

@@ -76,8 +76,8 @@ DIR_LIST_MAX = 200  # directory names one listing returns
 STOP_GRACE_S = 10.0
 # How long `add` waits for a running member to come between turns before it gives up.
 MOVE_WAIT_S = 600.0
-# The bridge publishes its host's state this often, as `managed:<host>:state`; a state older than
-# STATE_FRESH_S means the host is offline.
+# The bridge publishes the state of each team of its host this often, as `managed:<host>:<topic>:state`;
+# a state older than STATE_FRESH_S means the host is offline.
 STATE_INTERVAL_S = 2.0
 STATE_FRESH_S = 30.0
 
@@ -130,8 +130,20 @@ def name_prompt(topic: str, names: list[str], rejected: list[str]) -> str:
     return text
 
 
-def state_name(host: str) -> str:
-    return f"managed:{host}:state"
+def state_name(host: str, topic: str | None = None) -> str:
+    """The name of `topic`'s published state; without a topic, that of a bridge from when a host had
+    one team."""
+    return f"managed:{host}:{topic}:state" if topic else f"managed:{host}:state"
+
+
+def published_state(store: Any, team: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The state of `team` as its host's bridge last published it; None when none is fresh (the host
+    is offline). A bridge not yet restarted since a host had one team publishes one state for the
+    host, that of the server on `SOCKET`."""
+    host = str(team["host"])
+    found = {r.get("name"): r for r in store.current_services(prefix=f"managed:{host}:")}
+    state = found.get(state_name(host, str(team["topic"])))
+    return state if state is not None or team["socket"] != SOCKET else found.get(state_name(host))
 
 
 def pid_alive(pid: int) -> bool:
@@ -995,25 +1007,25 @@ class Managed:
         as its bridge last published it; None when unknown (the host is offline)."""
         if local and team["host"] == self.host:
             return self.local_state(self.tmux if team["socket"] == self.tmux.socket else self.tmux.at(team["socket"]))
-        reports = self.store.current_services(prefix=state_name(team["host"]))
-        return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
+        return published_state(self.store, team)
 
     def publish_state(
         self,
         code: dict[str, Any] | None = None,
         screens: Mapping[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Publish this host's state for `list` elsewhere, the monitor and the dashboard; `code`,
+        """Publish the team's state for `list` elsewhere, the monitor and the dashboard; `code`,
         from the bridge, says whether the code it runs is still that of its checkout; `screens`,
         from the bridge's pane watcher, reports live member panes waiting on a dialog or
         unresponsive (pruned to panes currently running)."""
+        topic = self.team()["topic"]
         state = self.local_state()
         if code is not None:
             state["code"] = code
         if screens is not None:
             running = {k.lower() for k, v in state["sessions"].items() if v.get("running")}
             state["screens"] = {k: dict(v) for k, v in screens.items() if k.lower() in running}
-        self.store.report_service(name=state_name(self.host), data=state, fresh_s=STATE_FRESH_S)
+        self.store.report_service(name=state_name(self.host, topic), data=state, fresh_s=STATE_FRESH_S)
         return state
 
     def list(self, topic: str | None = None, *, local: bool = True) -> list[dict[str, Any]]:
@@ -1087,5 +1099,5 @@ class Managed:
 
 
 __all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV",
-           "MANAGED_START_ENV", "MEMBER_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name",
-           "run_model"]
+           "MANAGED_START_ENV", "MEMBER_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "published_state",
+           "root_name", "run_model"]
