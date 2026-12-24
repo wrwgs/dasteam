@@ -110,6 +110,16 @@ KEYS_GONE_EXIT = 68
 # Queue cgroup reclaim rates that, together in one tick, count as reclaim thrash.
 THRASH_REFAULT_MIB_S = 40.0
 THRASH_SCAN_MIB_S = 100.0
+# CPU throttling of the queue cgroup is judged on an exponential average of the throttled cores per
+# tick, not on one tick: admission fills the machine to cpu.max, so a burst of one 100 ms period
+# over the quota is the normal state of a full machine. The weight is chosen so that a sustained
+# throttle of 1 core enters within 4 ticks (1 - 0.75^3 = 0.58 >= 0.5) and, from a steady state,
+# leaves within 5 ticks after it stops (0.75^5 = 0.24 < 0.25); a weight of 0.2 would take 7 ticks
+# to leave. A single tick enters only for a burst of THROTTLE_ENTER_CORES / THROTTLE_EMA_WEIGHT
+# (2 cores) or more. Two thresholds give the hysteresis: between them the state is kept.
+THROTTLE_EMA_WEIGHT = 0.25
+THROTTLE_ENTER_CORES = 0.5
+THROTTLE_LEAVE_CORES = 0.25
 
 # Error-line extractor tuned to skip common false positives ('0 failed', '0 errors', '... ok')
 ERROR_RE = re.compile(r"\b(error|fail(?:ed|ure)?|panic|exception|traceback|abort(?:ed)?|killed|fatal)\b", re.I)
@@ -1583,6 +1593,46 @@ def memory_short(headroom_gib: float, queue_mem_room_gib: float | None, cfg: Que
     return headroom_gib < cfg.mem_reserve_gib or (
         queue_mem_room_gib is not None and queue_mem_room_gib < cfg.mem_cgroup_reserve_gib + 2.0
     )
+
+
+@dataclass
+class ThrottleSignal:
+    """The CPU-throttle backpressure of one worker: an exponential average of the throttled cores
+    per tick (it starts at 0, as after a restart), entered at THROTTLE_ENTER_CORES and left below
+    THROTTLE_LEAVE_CORES."""
+
+    avg: float = 0.0
+    entered: bool = False
+
+    def update(self, throttled_cores: float) -> bool:
+        """Takes one tick's throttled cores; returns whether the signal is entered."""
+        self.avg = (1.0 - THROTTLE_EMA_WEIGHT) * self.avg + THROTTLE_EMA_WEIGHT * throttled_cores
+        if self.entered:
+            self.entered = self.avg >= THROTTLE_LEAVE_CORES
+        else:
+            self.entered = self.avg >= THROTTLE_ENTER_CORES
+        return self.entered
+
+
+@dataclass
+class ReclaimStreak:
+    """The successive samples of cgroup reclaim activity that gate reclaim backpressure. It enters
+    after two active samples (`reclaim_admission_backpressure`) and, symmetrically, leaves after two
+    quiet ones: the first quiet sample after an entry keeps the streak."""
+
+    active: int = 0
+    quiet: int = 0
+
+    def update(self, active: bool) -> int:
+        """Takes one sample; returns the streak to give `reclaim_admission_backpressure`."""
+        if active:
+            self.active += 1
+            self.quiet = 0
+        else:
+            self.quiet += 1
+            if self.active < 2 or self.quiet >= 2:
+                self.active = 0
+        return self.active
 
 
 def reclaim_admission_backpressure(

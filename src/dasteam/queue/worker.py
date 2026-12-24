@@ -43,7 +43,7 @@ from .queue_cpu import QueueCpuMeter
 from .runner import secret_env
 from .services import MachineServices
 from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_admission_backpressure,
-                        reclaim_thrashing)
+                        reclaim_thrashing, ReclaimStreak, ThrottleSignal)
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -247,7 +247,8 @@ class QueueWorker:
         self._prev_throttled: tuple[float, float] | None = None
         self._prev_reclaim: tuple[float, dict[str, int]] | None = None
         self._cg_thrash_streak = 0
-        self._reclaim_admission_streak = 0
+        self._reclaim_streak = ReclaimStreak()
+        self._throttle = ThrottleSignal()
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -1049,16 +1050,14 @@ class QueueWorker:
             self._last_psi_evict_t = now
 
         backpressure: str | None = None
-        if refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
-            self._reclaim_admission_streak += 1
-        else:
-            self._reclaim_admission_streak = 0
+        reclaim_streak = self._reclaim_streak.update(refault_mib_s >= 10.0 or scan_mib_s >= 50.0)
+        cpu_throttled = self._throttle.update(throttled_cores)
         if metrics.swap_out_mib_s >= 4.0:
             backpressure = "swap_out"
-        elif reclaim_admission_backpressure(self._reclaim_admission_streak, headroom, queue_mem_room,
+        elif reclaim_admission_backpressure(reclaim_streak, headroom, queue_mem_room,
                                             mem_psi, self.qcfg):
             backpressure = "reclaim"
-        elif throttled_cores >= 0.5:
+        elif cpu_throttled:
             backpressure = "cpu_throttled"
 
         # Bound _done_tokens memory growth

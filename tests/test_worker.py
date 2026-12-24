@@ -32,7 +32,9 @@ from dasteam.queue.scheduler import (
     Accounts,
     History,
     PlanResult,
+    ReclaimStreak,
     RunningShardView,
+    ThrottleSignal,
     WorkerView,
     extract_error_lines,
     plan,
@@ -476,12 +478,73 @@ class TestWorkerMemoryPressure(unittest.TestCase):
             fake.room = 5.0
             self.assertEqual(worker.tick()["backpressure"], "reclaim")
             rates[0] = (0.0, 0.0)
-            self.assertIsNone(worker.tick()["backpressure"])
+            self.assertEqual(worker.tick()["backpressure"], "reclaim")  # one quiet sample keeps it
+            self.assertIsNone(worker.tick()["backpressure"])  # the second leaves
             fake.room = 20.0
             fake.psi["full10"] = 12.0
             rates[0] = (20.0, 0.0)
             self.assertIsNone(worker.tick()["backpressure"])
             self.assertEqual(worker.tick()["backpressure"], "reclaim")
+
+    def _worker_with_throttle(self, td: str, rates: list[float]) -> QueueWorker:
+        home = Path(td) / "home"
+        cfg = load_config(home=home, allow_unsafe_fs=True)
+        worker = QueueWorker(LocalStore(cfg), worker_config(cfg), name="mac2", containment=PosixPgidBackend(),
+                             work_home=home, checkouts_dir=home / "checkouts")
+        worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: _fake_metrics())  # type: ignore[assignment]
+        worker._reclaim_rates = lambda now: (0.0, 0.0)  # type: ignore[method-assign]
+        worker._cpu_throttled_cores = lambda now: rates.pop(0)  # type: ignore[method-assign]
+        return worker
+
+    def test_one_tick_throttle_bursts_never_enter_backpressure(self) -> None:
+        rates = [1.5 if i % 8 == 0 else 0.0 for i in range(40)]
+        with tempfile.TemporaryDirectory() as td:
+            worker = self._worker_with_throttle(td, rates)
+            states = [worker.tick()["backpressure"] for _ in range(40)]
+        self.assertEqual(states, [None] * 40)
+
+    def test_real_oversubscription_enters_on_the_first_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worker = self._worker_with_throttle(td, [3.0, 3.0])
+            states = [worker.tick()["backpressure"] for _ in range(2)]
+        self.assertEqual(states[0], "cpu_throttled")
+        self.assertEqual(states[1], "cpu_throttled")
+
+    def test_sustained_throttle_of_one_core_enters_within_four_ticks_and_leaves_within_five(self) -> None:
+        sig = ThrottleSignal()
+        entered_at = next(i for i in range(1, 20) if sig.update(1.0))
+        self.assertLessEqual(entered_at, 4)
+        for _ in range(30):  # a steady state
+            sig.update(1.0)
+        left_after = next(i for i in range(1, 20) if not sig.update(0.0))
+        self.assertLessEqual(left_after, 5)
+
+    def test_throttle_thresholds_are_separate(self) -> None:
+        # An average between 0.25 and 0.5 keeps the state it has.
+        out = ThrottleSignal()
+        for _ in range(40):
+            self.assertFalse(out.update(0.4))
+        self.assertAlmostEqual(out.avg, 0.4, places=3)
+        held = ThrottleSignal()
+        for _ in range(3):
+            held.update(3.0)
+        self.assertTrue(held.entered)
+        for _ in range(40):
+            self.assertTrue(held.update(0.4))
+        # Below 0.25 it leaves, and then 0.4 does not enter again.
+        for _ in range(40):
+            held.update(0.0)
+        self.assertFalse(held.entered)
+        for _ in range(40):
+            self.assertFalse(held.update(0.4))
+
+    def test_reclaim_streak_enters_after_two_active_and_leaves_after_two_quiet_samples(self) -> None:
+        streak = ReclaimStreak()
+        self.assertEqual([streak.update(a) for a in (True, False, True)], [1, 0, 1])  # entry needs successive
+        self.assertEqual(streak.update(True), 2)
+        self.assertEqual(streak.update(False), 2)  # one quiet sample keeps the entry
+        self.assertEqual(streak.update(False), 0)  # two leave
+        self.assertEqual([streak.update(a) for a in (True, True, False, True)], [1, 2, 2, 3])
 
     def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
         class FakeReclaimContainment(PosixPgidBackend):
