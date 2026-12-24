@@ -2239,14 +2239,14 @@ class Dispatcher:
 
         cancelled = jr.cancel_all or sr.sid in jr.cancel_shards
         timed_out = bool(rec.get("timed_out", False))
-        is_queue_oom = (
+        host_oom = (
             oom_killed
             and not unit_oom
             and rc != 0
-            and not timed_out
             and peak_gib < sr.cap_gib * 0.9
             and not cancelled
         )
+        is_queue_oom = host_oom and not timed_out
         if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
             self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
             st.worker_preempted.add(sr.wname)
@@ -2302,7 +2302,7 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
-            host_pressure=is_queue_oom,
+            host_pressure=host_oom,
             cpu_contended=self._was_contended(sr),
         )
         if "source_ident" in rec and sr.spec.get("kind") == "build":
