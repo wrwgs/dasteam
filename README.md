@@ -1,4 +1,4 @@
-<h1 align="center">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
+<h1>𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
 
 **DasTeam** is a team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
 
