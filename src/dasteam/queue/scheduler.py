@@ -2059,9 +2059,10 @@ class PlanResult:
     packs: list[tuple[str, str, str]] = field(default_factory=list)
     # Each ready shard placed this tick: (job id, shard id) -> its placement (`CandidateShard.placed`).
     placed: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
-    # The builds this tick's placed shards need on their hosts and that are not there: each
-    # `(job id, build shard id, host)`. A build asked for on a host that is not among them and
-    # not started there is withdrawn (the dispatcher's `_withdraw_builds`).
+    # The builds this tick's placed shards of the job's own (not bound build instances) need on
+    # their hosts and that are not there: each `(job id, build shard id, host)`. A build asked
+    # for on a host that is not among them and not started there is withdrawn (the dispatcher's
+    # `_withdraw_builds`), so an abandoned chain withdraws in one tick.
     wanted: set[tuple[str, str, str]] = field(default_factory=set)
 
 
@@ -3354,14 +3355,17 @@ class _Placement:
         return got
 
     def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]]]:
-        """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each build
-        `w` lacks and is not building with its own finish time: 0 for those it has, the remaining
-        time of one it runs, never for one that failed there, else its predicted duration there
-        after the builds before it there (a second host builds them), or, sooner, after them and
-        its archive's pack, its fetch there (`_fetch_s`). Each missing one maps to its finish and
-        the host it is fetched from (None: built there)."""
+        """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each
+        frontier build `w` lacks and is not building with its own finish time: 0 for those it has,
+        the remaining time of one it runs, never for one that failed there, else its predicted
+        duration there after the builds before it there (a second host builds them), or, sooner,
+        after them and its archive's pack, its fetch there (`_fetch_s`). `done_at` covers the full
+        missing chain, while `missing` keeps only frontier builds whose own prerequisite builds are
+        already `done` on `w`; each maps to its finish and the host it is fetched from (None: built
+        there)."""
         need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
         done_at: dict[str, float] = {}
+        done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
         for b in need:  # each after the builds before it
             o = self._shard_cand(c.job_id, b)
@@ -3369,6 +3373,7 @@ class _Placement:
             got = None if state is None else state[0]
             if got == "done":
                 done_at[b] = 0.0
+                done.add(b)
             elif got == "running" and state is not None and state[1] is not None:
                 done_at[b] = max(0.0, float(state[1]))
             elif got == "failed":
@@ -3376,7 +3381,8 @@ class _Placement:
             elif (c.job_id, b, w.host) in self.in_flight:
                 done_at[b] = self.in_flight[(c.job_id, b, w.host)]
             else:  # not there: built after its own builds there (asked for already, or now)
-                before = max((done_at[d] for d in self._builds_before(c.job_id, b)), default=0.0)
+                prereqs = self._builds_before(c.job_id, b)
+                before = max((done_at[d] for d in prereqs), default=0.0)
                 done_at[b] = o.est_on(w.name).expected_s + before
                 src = None
                 if got is None:
@@ -3384,7 +3390,8 @@ class _Placement:
                     if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
-                    missing[b] = (done_at[b], src)
+                    if all(d in done for d in prereqs):
+                        missing[b] = (done_at[b], src)
                 elif got == "pending" and fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
                     fetched = self._fetch_s(c.job_id, b, w.host)
                     if fetched is not None:
@@ -3544,6 +3551,9 @@ class _Placement:
                 "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
         self.plan.res.placed = self.targets
         for (job_id, sid), where in self.targets.items():
+            specs = self._facts(job_id)[0]
+            if (specs.get(sid) or {}).get("instance_of"):
+                continue
             host = where.get("host")
             for b in self._builds_before(job_id, sid) if host is not None else ():
                 if (self.host_builds(job_id, b, host) or (None,))[0] != "done":

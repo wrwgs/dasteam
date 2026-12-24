@@ -12,12 +12,20 @@ from typing import Any
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import PlanResult, instance_id
+from dasteam.queue.scheduler import (
+    Accounts,
+    History,
+    PlanResult,
+    RunningShardView,
+    instance_id,
+    pack_id,
+    plan,
+)
 from dasteam.store.db import LocalStore
 
 from cluster import COORDINATOR, Cluster
 from test_archive_placement import _backlog, _from_home, _plan
-from test_shard_placement import _job, _running, _spec, _view
+from test_shard_placement import NOW, WS, _job, _running, _spec, _view
 from test_git_source import submit_commit
 from test_host_trees import TempDirCase, _metrics
 from test_archive_transfer import _git
@@ -128,6 +136,229 @@ class TestWithdraw(TempDirCase):
         finally:
             c.close()
             store.close()
+
+
+class _ZeroRemainingRun(RunningShardView):
+    """A running build whose predicted remaining time has hit 0.0 (overrunning), still not `done`."""
+
+    def remaining_s(self, now: float) -> float:
+        return 0.0
+
+
+class TestFrontierBuildAsks(unittest.TestCase):
+    """PR 3 (C): `_ready_s` asks only frontier builds (every prereq `done` on the host) while
+    keeping full-chain `ready_s`, and `PlanResult.wanted` ignores bound build instances so an
+    abandoned chain unwinds in one tick."""
+
+    @staticmethod
+    def _workers_home_full() -> list[Any]:
+        return [
+            _view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+            _view("mac2", 16.0),
+        ]
+
+    @staticmethod
+    def _plan_raw(
+        jobs: list[dict[str, Any]],
+        workers: list[Any],
+        *,
+        extra_running: list[RunningShardView] | None = None,
+        fetch_from: Any = None,
+        learned: dict[str, float] | None = None,
+    ) -> PlanResult:
+        running = [r for w in workers for r in w.running] + list(extra_running or [])
+        rows = [
+            {"key_exact": k, "key_family": k, "anon_gib": 0.5, "mean_gib": None, "mean_cores": 1.0,
+             "wall_s": s, "exit_code": 0, "recorded_at": NOW - 100.0 + i}
+            for k, s in (learned or {}).items()
+            for i in range(5)
+        ]
+        more: dict[str, Any] = {} if fetch_from is None else {"fetch_from": fetch_from}
+        return plan(
+            jobs=jobs,
+            running=running,
+            accounts=Accounts(),
+            history=History(rows),
+            cfg=QueueConfig(max_starts_per_tick=0, archive_transfer=fetch_from is not None),
+            now=NOW,
+            workers=workers,
+            **more,
+        )
+
+    def test_serial_chain_asks_only_frontier_while_keeping_full_ready_s(self) -> None:
+        # B1 (10 s) -> B2 (20 s) -> B3 (30 s) -> T: all done on coordinator, none on mac2.
+        specs = [
+            _spec("B1", kind="build", expected_s=10.0),
+            _spec("B2", kind="build", expected_s=20.0, after=["B1"]),
+            _spec("B3", kind="build", expected_s=30.0, after=["B2"]),
+            _spec("T", expected_s=15.0, after=["B3"]),
+        ]
+        job = _job("j", specs, states={"B1": "done", "B2": "done", "B3": "done"})
+        job["build_hosts"] = [
+            {"build_id": b, "host": COORDINATOR, "state": "done", "run": b}
+            for b in ("B1", "B2", "B3")
+        ]
+
+        # Tick 1: full chain ready_s == 60 s, but ONLY frontier B1 is asked.
+        r1 = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(r1.placed[("j", "T")]["host"], "mac2")
+        self.assertEqual(r1.placed[("j", "T")]["ready_s"], 60.0)
+        self.assertEqual(r1.host_builds, [("j", "B1", "mac2")])
+        self.assertEqual(r1.wanted, {("j", "B1", "mac2"), ("j", "B2", "mac2"), ("j", "B3", "mac2")})
+
+        # Tick 2: B1 finishes on mac2 -> ready_s == 50 s, ONLY B2 is asked.
+        job["build_hosts"].append({"build_id": "B1", "host": "mac2", "state": "done", "run": instance_id("B1", "mac2")})
+        r2 = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(r2.placed[("j", "T")]["ready_s"], 50.0)
+        self.assertEqual(r2.host_builds, [("j", "B2", "mac2")])
+        self.assertEqual(r2.wanted, {("j", "B2", "mac2"), ("j", "B3", "mac2")})
+
+        # Tick 3: B2 finishes on mac2 -> ready_s == 30 s, ONLY B3 is asked.
+        job["build_hosts"].append({"build_id": "B2", "host": "mac2", "state": "done", "run": instance_id("B2", "mac2")})
+        r3 = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(r3.placed[("j", "T")]["ready_s"], 30.0)
+        self.assertEqual(r3.host_builds, [("j", "B3", "mac2")])
+        self.assertEqual(r3.wanted, {("j", "B3", "mac2")})
+
+    def test_overrunning_running_prereq_with_zero_remaining_s_does_not_ask_dependent(self) -> None:
+        # B1@mac2 is still running with remaining_s == 0.0 (overrunning); B2 must NOT be asked
+        # until B1's build_hosts state is actually `done` (guards against `before == 0.0`).
+        specs = [
+            _spec("B1", kind="build", expected_s=10.0),
+            _spec("B2", kind="build", expected_s=20.0, after=["B1"]),
+            _spec("T", expected_s=15.0, after=["B2"]),
+        ]
+        b1_run = instance_id("B1", "mac2")
+        job = _job("j", specs, states={"B1": "done", "B2": "done"})
+        job["shards"].append({"shard_id": b1_run, "instance_of": "B1", "state": "running"})
+        job["build_hosts"] = [
+            {"build_id": "B1", "host": COORDINATOR, "state": "done", "run": "B1"},
+            {"build_id": "B2", "host": COORDINATOR, "state": "done", "run": "B2"},
+            {"build_id": "B1", "host": "mac2", "state": "running", "run": b1_run},
+        ]
+        overrunning = _ZeroRemainingRun(
+            job_id="j", shard_id=b1_run, who="alice", team="default", prio="medium",
+            writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+            started_at=NOW - 100.0, expected_s=10.0, worker="mac2",
+        )
+        workers = [
+            _view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+            _view("mac2", 16.0, [overrunning]),
+        ]
+        res = self._plan_raw([job], workers)
+        self.assertEqual(res.placed[("j", "T")]["host"], "mac2")
+        self.assertEqual(res.placed[("j", "T")]["ready_s"], 20.0)
+        self.assertEqual(res.host_builds, [])
+
+    def test_parallel_frontier_asks_all_unblocked_roots_but_not_join(self) -> None:
+        # B1 (10 s) and B2 (25 s) have no unmet prereqs -> B3 (30 s) -> T.
+        specs = [
+            _spec("B1", kind="build", expected_s=10.0),
+            _spec("B2", kind="build", expected_s=25.0),
+            _spec("B3", kind="build", expected_s=30.0, after=["B1", "B2"]),
+            _spec("T", expected_s=15.0, after=["B3"]),
+        ]
+        job = _job("j", specs, states={"B1": "done", "B2": "done", "B3": "done"})
+        job["build_hosts"] = [
+            {"build_id": b, "host": COORDINATOR, "state": "done", "run": b}
+            for b in ("B1", "B2", "B3")
+        ]
+
+        # Tick 1: both B1 and B2 are frontier; B3 is not; ready_s == max(10, 25) + 30 == 55 s.
+        r1 = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(r1.placed[("j", "T")]["ready_s"], 55.0)
+        self.assertEqual(r1.host_builds, [("j", "B1", "mac2"), ("j", "B2", "mac2")])
+
+        # Tick 2: B1 is done on mac2, B2 is running -> B3 still waits on B2, asks nothing.
+        b2_run = instance_id("B2", "mac2")
+        job["build_hosts"].extend([
+            {"build_id": "B1", "host": "mac2", "state": "done", "run": instance_id("B1", "mac2")},
+            {"build_id": "B2", "host": "mac2", "state": "running", "run": b2_run},
+        ])
+        b2_rv = RunningShardView(
+            job_id="j", shard_id=b2_run, who="alice", team="default", prio="medium",
+            writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
+            started_at=NOW, expected_s=15.0, worker="mac2",
+        )
+        workers_b2 = [
+            _view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
+            _view("mac2", 16.0, [b2_rv]),
+        ]
+        r2 = self._plan_raw([job], workers_b2)
+        self.assertEqual(r2.placed[("j", "T")]["ready_s"], 45.0)
+        self.assertEqual(r2.host_builds, [])
+
+        # Tick 3: both B1 and B2 are done on mac2 -> B3 is now frontier and asked.
+        job["build_hosts"][-1]["state"] = "done"
+        r3 = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(r3.placed[("j", "T")]["ready_s"], 30.0)
+        self.assertEqual(r3.host_builds, [("j", "B3", "mac2")])
+
+    def test_non_frontier_portable_build_defers_fetch_and_pack_until_prereq_done(self) -> None:
+        # B1 (bound, 20 s) -> B2 (portable, 600 s build vs 5 s pack + 5 s fetch) -> T.
+        b1 = {**_spec("B1", kind="build", expected_s=20.0, writes=[f"{WS}/out1"]), "bound_outputs": True}
+        b2 = _spec("B2", kind="build", expected_s=600.0, writes=[f"{WS}/out2"], after=["B1"])
+        t = _spec("T", cores=2, expected_s=10.0, after=["B2"])
+        job = _job("j", [b1, b2, t], states={"B1": "done", "B2": "done"})
+        job["build_hosts"] = [
+            {"build_id": "B1", "host": COORDINATOR, "state": "done", "run": "B1", "source": "tree1", "out_bytes": 1024},
+            {"build_id": "B2", "host": COORDINATOR, "state": "done", "run": "B2", "source": "tree1", "out_bytes": 1024},
+        ]
+        # Coordinator has 1 free core for a 1-core pack while 2-core T waits 1800 s there.
+        workers = [
+            _view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=1800.0)),
+            _view("mac2", 16.0),
+        ]
+        learned = {"queue-archive:pack": 5.0, "queue-archive:fetch": 5.0}
+
+        # Tick 1: B1 is frontier (built locally); B2 is NOT frontier so no fetch/pack asked yet,
+        # while ready_s still equals max(20, 5) + 5 = 25 s (full chain with B2's fetch estimate).
+        r1 = self._plan_raw([job], workers, fetch_from=_from_home(None), learned=learned)
+        self.assertEqual(r1.placed[("j", "T")]["host"], "mac2")
+        self.assertEqual(r1.placed[("j", "T")]["ready_s"], 25.0)
+        self.assertEqual(r1.host_builds, [("j", "B1", "mac2")])
+        self.assertEqual((r1.fetch, r1.packs), ({}, []))
+
+        # Tick 2: B1 is done on mac2 -> B2 is now frontier and asks fetch + pack.
+        job["build_hosts"].append({"build_id": "B1", "host": "mac2", "state": "done", "run": instance_id("B1", "mac2")})
+        r2 = self._plan_raw([job], workers, fetch_from=_from_home(None), learned=learned)
+        self.assertEqual(r2.placed[("j", "T")]["ready_s"], 10.0)
+        self.assertEqual(r2.host_builds, [("j", "B2", "mac2")])
+        self.assertEqual(r2.fetch, {("j", "B2", "mac2"): COORDINATOR})
+        self.assertEqual(r2.packs, [("j", "B2", COORDINATOR)])
+
+    def test_non_instance_wanted_unwinds_preexisting_chain_in_one_tick(self) -> None:
+        # Pre-existing unstarted B1@mac2 and B2@mac2 (ready) when T flips back to coordinator:
+        # bound instances must NOT keep each other in `wanted`, so both drop out in one tick.
+        specs = [
+            _spec("B1", kind="build", expected_s=10.0),
+            _spec("B2", kind="build", expected_s=20.0, after=["B1"]),
+            _spec("T", expected_s=15.0, after=["B2"]),
+        ]
+        b1_i, b2_i = instance_id("B1", "mac2"), instance_id("B2", "mac2")
+        job = _job("j", specs, states={"B1": "done", "B2": "done"})
+        job["shards"].extend([
+            {"shard_id": b1_i, "instance_of": "B1", "state": "ready", "ready_at": 900.0},
+            {"shard_id": b2_i, "instance_of": "B2", "state": "ready", "ready_at": 900.0},
+        ])
+        job["build_hosts"] = [
+            {"build_id": "B1", "host": COORDINATOR, "state": "done", "run": "B1"},
+            {"build_id": "B2", "host": COORDINATOR, "state": "done", "run": "B2"},
+            {"build_id": "B1", "host": "mac2", "state": "pending", "run": b1_i},
+            {"build_id": "B2", "host": "mac2", "state": "pending", "run": b2_i},
+        ]
+        # Coordinator is free (where B1 & B2 are already done), so T places on coordinator.
+        workers = [_view(COORDINATOR, 22.0), _view("mac2", 16.0)]
+        res = self._plan_raw([job], workers)
+        self.assertEqual(res.placed[("j", "T")]["host"], COORDINATOR)
+        self.assertEqual(res.host_builds, [])
+        self.assertEqual(res.wanted, set())
+        # Verify both B1@mac2 and B2@mac2 were actually considered in placement (not silently skipped).
+        self.assertIn(("j", b2_i), res.placed)
+        # Keep-alive control: when T still places on mac2, BOTH B1 and B2 stay in `wanted`.
+        res_keep = self._plan_raw([job], self._workers_home_full())
+        self.assertEqual(res_keep.placed[("j", "T")]["host"], "mac2")
+        self.assertEqual(res_keep.wanted, {("j", "B1", "mac2"), ("j", "B2", "mac2")})
 
 
 if __name__ == "__main__":

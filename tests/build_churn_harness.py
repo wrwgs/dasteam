@@ -716,6 +716,48 @@ def scenario_s3(sched: Any = default_scheduler) -> dict[str, Any]:
     )
 
 
+def scenario_s4b(
+    sched: Any = default_scheduler,
+    *,
+    start_builds_after_ticks: int = 1,
+) -> dict[str, Any]:
+    """Deep 8-build serial chain with a 1-tick genuine saturation flip on w1 (12 ticks).
+
+    Tick 0: w1 (12 cores) is full for 45 s (> 32 s chain on idle w2), so T legitimately
+    places on w2. Tick 1+: w1 frees 6 cores, so T flips back to w1.
+    Before PR 3 (C), tick 0 asks all 8 builds B1..B8@w2 and tick 1+ domino-unwinds them
+    one hop per tick (with live builds: 4 wasted starts + 4 withdrawals; without starts:
+    8 withdrawals across 8 ticks). With C, tick 0 asks only frontier B1@w2 (0 dominoes).
+    """
+    specs = [make_spec("B1", kind="build", expected_s=4.0, bound_outputs=True)]
+    for i in range(2, 9):
+        specs.append(make_spec(f"B{i}", kind="build", after=[f"B{i - 1}"], expected_s=4.0, bound_outputs=True))
+    specs.append(make_spec("T", after=["B8"], expected_s=10.0))
+    jobs = [make_job("j", specs, done_on={f"B{i}": "w1" for i in range(1, 9)})]
+    durations = {f"k:B{i}": 4.0 for i in range(1, 9)}
+    durations["k:T"] = 10.0
+
+    def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
+        if tick == 0:
+            w1_run = make_running(sched, "w1", 12, ends_in_s=45.0, cores=1.0, now=now, prefix="w1full")
+        else:
+            w1_run = make_running(sched, "w1", 6, ends_in_s=40.0, cores=1.0, now=now, prefix="w1half")
+        ws = [
+            sched.WorkerView("w1", True, True, 12.0, sum(r.counted_cores for r in w1_run), 32.0, w1_run),
+            sched.WorkerView("w2", True, True, 16.0, 0.0, 32.0, []),
+        ]
+        return ws, w1_run
+
+    return run_sim(
+        jobs,
+        workers_fn,
+        durations,
+        n_ticks=12,
+        sched=sched,
+        start_builds_after_ticks=start_builds_after_ticks,
+    )
+
+
 def load_trace(path: Path = DEFAULT_TRACE_PATH) -> list[dict[str, dict[str, Any]]]:
     """Load a sanitized trace JSON (`{"ticks": [{"workers": {"w1": ..., "w2": ...}}, ...]}`)."""
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -847,6 +889,8 @@ def main(argv: list[str] | None = None) -> int:
         ("S2a: Fetch amnesia (real _fetch_from, 12t)", scenario_s2a()),
         ("S2b: Fetch amnesia control (reusable, 12t)", scenario_s2b()),
         ("S3 : Throttled src blocks pack (10t)", scenario_s3()),
+        ("S4b: Deep 8-build chain 1-tick flip (12t)", scenario_s4b()),
+        ("S4b: Deep 8-build chain flip no-exec (12t)", scenario_s4b(start_builds_after_ticks=999)),
         (f"Trace ({len(trace)}t, no build exec)", scenario_trace(trace, execute_builds=False)),
         (f"Trace ({len(trace)}t, live build exec)", scenario_trace(trace, execute_builds=True)),
     ]
