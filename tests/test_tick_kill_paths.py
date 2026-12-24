@@ -47,6 +47,9 @@ from test_host_waits import WS, _spec  # noqa: E402
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 GOLDEN = Path(__file__).parent / "tick_kill_paths_golden.json"
+# Fields of the tick event the trace leaves out: its times (`est` is added back without its own),
+# and `mem_waits`, a field for the log alone that is newer than the record (tests/test_mem_waits.py).
+UNRECORDED = {"duration_ms", "phase_ms", "est", "mem_waits"}
 T0 = 1_800_000_000.0
 JOB = "1220-000000-0001"
 
@@ -207,7 +210,7 @@ def run_scenario(name: str) -> list[Any]:
             real_event, real_series = disp.events.event, disp.series_log.run
 
             def event(ev: str, t: float, **fields: Any) -> None:
-                shown = {k: v for k, v in fields.items() if not (ev == "tick" and k in {"duration_ms", "phase_ms", "est"})}
+                shown = {k: v for k, v in fields.items() if not (ev == "tick" and k in UNRECORDED)}
                 if ev == "tick":  # the estimates' statistics hold their time in ms
                     shown["est"] = {k: v for k, v in fields["est"].items() if k != "ms"}
                 trace.add("event", ev, t, json.loads(trace.enc(shown)))

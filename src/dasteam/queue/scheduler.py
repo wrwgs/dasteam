@@ -128,6 +128,9 @@ THROTTLE_EMA_WEIGHT = 0.25
 THROTTLE_ENTER_CORES = 0.5
 THROTTLE_LEAVE_CORES = 0.25
 
+# The shards waiting for memory that `PlanResult.mem_waits` names, at most.
+MEM_WAITS_MAX = 50
+
 # Error-line extractor tuned to skip common false positives ('0 failed', '0 errors', '... ok')
 ERROR_RE = re.compile(r"\b(error|fail(?:ed|ure)?|panic|exception|traceback|abort(?:ed)?|killed|fatal)\b", re.I)
 BENIGN_RE = re.compile(
@@ -2168,6 +2171,10 @@ class PlanResult:
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
     # each of the others did not start there (`_host_waits_summary`).
     host_waits: dict[str, Any] = field(default_factory=dict)
+    # For the log only: of the shards whose reason is `mem`, the first `MEM_WAITS_MAX` in the order
+    # the plan last checked them, each `[job id, shard id, key family, GiB, host]`: the memory it
+    # would commit alone on the host it may start on, whose room is short.
+    mem_waits: list[list[Any]] = field(default_factory=list)
     # The builds this tick's placements need on a host that has not got their outputs and is not
     # building them: each `(job id, build shard id, host)` once.
     host_builds: list[tuple[str, str, str]] = field(default_factory=list)
@@ -2896,6 +2903,8 @@ class _Plan:
     lead_builds: frozenset[str] = frozenset()
     # Each candidate's reason per host from its last admission check (`_pick_worker`), for the log.
     host_why: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    # The shards `PlanResult.mem_waits` names, from the last pass of picking (`_first_admitted`).
+    mem_refused: list[CandidateShard] = field(default_factory=list)
     # What picking commits starts against, set up by `_admission` from what runs: the write sets
     # held (by landing tree), the build keys started (by checkout, `CandidateShard.build_key`),
     # the pool units, the jobs and the number of shards running.
@@ -3362,12 +3371,17 @@ class _Plan:
                 waiting, refused = refused + waiting, []
             else:
                 break
+        # The last pass admitted none, so it checked every shard still waiting.
+        self.res.mem_waits = [[c.job_id, c.shard_id, c.key_family, round(load_on(c, c.target, self.cfg).committed_gib, 2),
+                               c.target] for c in self.mem_refused]
 
     def _first_admitted(self, waiting: list[CandidateShard], held: CandidateShard | None,
                         shadow_time: float) -> tuple[int, _WorkerState] | None:
         """Rank `waiting` in place by fair-share deficit (lower usage/weight ratio first, then
         priority, then ready_at), and the index of the first that may start now with its worker; None
-        when none may. Records why each one before it may not."""
+        when none may. Records why each one before it may not, and in `mem_refused` the first that
+        wait for memory."""
+        self.mem_refused = []
         fair: dict[tuple[str, str, str], Any] = {}  # a member's key is the same for all its shards of a class
 
         def order(c: CandidateShard) -> tuple[Any, ...]:
@@ -3399,9 +3413,11 @@ class _Plan:
                 self.res.blocked_reasons.pop(key, None)
                 return i, chosen
             if why == "pace":
-                self.res.blocked_reasons.setdefault(key, "pace")
+                why = self.res.blocked_reasons.setdefault(key, "pace")
             else:
-                self.res.blocked_reasons[key] = why or "no-worker"
+                why = self.res.blocked_reasons[key] = why or "no-worker"
+            if why == "mem" and len(self.mem_refused) < MEM_WAITS_MAX:
+                self.mem_refused.append(c)
         return None
 
 
