@@ -43,6 +43,11 @@ def applied() -> dict[str, Any]:
     return apply_spec(writer(), "/ws", "host")
 
 
+def typical(hist: History) -> float:
+    """The typical peak (GiB) the history plans the writer with, before any declared `mem_gib`."""
+    return hist.mem_profile_gib(hist.memory_key(writer()), writer()["key_family"])[0]
+
+
 class ApplyRowHistoryTest(unittest.TestCase):
     def test_apply_spec_has_no_workload_key_of_its_own_nor_the_writers(self) -> None:
         spec = applied()
@@ -56,7 +61,7 @@ class ApplyRowHistoryTest(unittest.TestCase):
         key = hist.memory_key(writer())
         self.assertEqual(key, WORKLOAD)
         self.assertEqual(hist.mem_mean_gib(key, writer()["key_family"]), HEAVY_GIB)
-        self.assertEqual(hist.shard_mem_profile_gib(writer())[0], HEAVY_GIB)
+        self.assertEqual(typical(hist), HEAVY_GIB)
         self.assertEqual(len(hist._by_exact[WORKLOAD]), RUNS)
 
     def test_the_apply_row_is_filed_under_its_own_profile(self) -> None:
@@ -67,7 +72,7 @@ class ApplyRowHistoryTest(unittest.TestCase):
             self.assertEqual(hist.memory_key(apply), APPLY_KEY)
             self.assertEqual(len(hist._by_exact[APPLY_KEY]), RUNS)
             self.assertEqual(len(hist._by_family[APPLY_KEY]), RUNS)
-            self.assertEqual(hist.shard_mem_profile_gib(writer())[0], HEAVY_GIB)
+            self.assertEqual(typical(hist), HEAVY_GIB)
 
     def test_a_stored_apply_row_with_the_writers_key_does_not_pollute_it(self) -> None:
         stored = {**applied(), "key_workload": WORKLOAD}  # as rows were stored before the apply row had none
@@ -76,7 +81,7 @@ class ApplyRowHistoryTest(unittest.TestCase):
         self.assertEqual(hist._exact_keys(run_row(stored, APPLY_GIB, 0.0)), (APPLY_KEY,))
         self.assertEqual(hist._by_exact[WORKLOAD], [r for r in hist.rows if r["key_exact"] != APPLY_KEY])
         self.assertEqual(hist.mem_mean_gib(WORKLOAD, writer()["key_family"]), HEAVY_GIB)
-        self.assertEqual(hist.shard_mem_profile_gib(writer())[0], HEAVY_GIB)
+        self.assertEqual(typical(hist), HEAVY_GIB)
 
     def test_the_condition_of_the_workload_key_is_that_of_the_memory_key(self) -> None:
         row = run_row(writer(), HEAVY_GIB, 0.0)
