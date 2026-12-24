@@ -1,10 +1,10 @@
-# dasteam
+<h1 align="center">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
 
-A team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
+**DasTeam** is a team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
 
 <img src="docs/dasteam-web.png" alt="DasTeam web dashboard" width="100%">
 
-- **Plain CLI sessions, not a framework.** Team members are the CLI sessions you start and prompt as usual, each with its own login, model and tools. dasteam adds message passing, tasks and a queue, so you can mix CLIs and move a persona to another CLI or model at any time.
+- **Plain CLI sessions, not a framework.** Team members are the CLI sessions you start and prompt as usual, each with its own login, model and tools. DasTeam adds message passing, tasks and a queue, so you can mix CLIs and move a persona to another CLI or model at any time.
 - **No tokens while idle.** A waiting session costs nothing: its listener blocks outside the model and wakes it only for mail that needs it. Acknowledgements, status updates and FYIs wake nobody.
 - **Built for heavy compute.** Builds and test suites run through one queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and stops runaways before the host runs out of memory.
 - **Little infrastructure.** Python standard library and one SQLite file. A few local services (monitor, dispatcher, dashboard) run as plain processes; you watch everything on a live web page or with `dasteam top`.
@@ -13,7 +13,7 @@ A team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordi
 
 ## Install
 
-Pick one of three ways. The first two set up a workspace for one or more repositories, given as `OWNER/REPO`, a Git URL or a local path, with its own dasteam, state and CLI settings.
+Pick one of three ways. The first two set up a workspace for one or more repositories, given as `OWNER/REPO`, a Git URL or a local path, with its own DasTeam install, state and CLI settings.
 
 ### In a directory on your machine
 
@@ -39,7 +39,7 @@ Then [log in and start the team](docs/docker-workspace.md#log-in-and-start-the-t
 
 ### For your whole account
 
-Makes dasteam available to every CLI session you start, in any directory. Requires Python 3.11+ (no other dependencies; `psutil` optional). The sections below continue from this install.
+Makes DasTeam available to every CLI session you start, in any directory. Requires Python 3.11+ (no other dependencies; `psutil` optional). The sections below continue from this install.
 
 ```bash
 git clone https://github.com/wrwgs/dasteam.git ~/dasteam
@@ -133,4 +133,5 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/workers.md](docs/workers.md) | What a machine needs to run shards: setup, archive transfer, containment, starting, checking, draining |
 | [docs/operations.md](docs/operations.md) | `dasteam up/down/restart/status`, `dasteam serve`, what a restart interrupts, deploying a change, reboots and drains |
 | [docs/scratch.md](docs/scratch.md) | Scratch trees and `dasteam scratch`: the report, the cleanup plans, the Lake cache plan |
+| [docs/branding.md](docs/branding.md) | Logo, visual identity rules and naming convention |
 | [skills/team](skills/team/SKILL.md), [skills/queue](skills/queue/SKILL.md) | What agents are taught |
