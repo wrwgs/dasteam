@@ -45,6 +45,7 @@ import hashlib
 import itertools
 import json
 import math
+import operator
 import os
 import re
 import statistics
@@ -3387,17 +3388,13 @@ class _Placement:
         events = self._core_ends(w)
         if not events:
             return self._drain_s(w)
-        free = w.cpu_avail_raw - placed
-        i = 0
-        n = len(events)
-        while i < n:
-            t = events[i][0]
-            while i < n and events[i][0] == t:
-                free += events[i][1]
-                i += 1
-            if need <= free:
-                return max(0.0, t)
-        return max(events[-1][0], self._drain_s(w))
+        # The cores free after each end, summed in the order of the ends: every candidate asks each
+        # host, so the sums are made by `accumulate`, not by a loop here. No sums are kept over parts
+        # of the list, though that would pass most ends at once: they would add the cores in another
+        # order, and rounding would then decide the shards that need exactly what is free.
+        free = list(itertools.accumulate(map(operator.itemgetter(1), events), initial=w.cpu_avail_raw - placed))
+        i = bisect.bisect_left(free, need, 1)
+        return max(0.0, events[i - 1][0]) if i < len(free) else max(events[-1][0], self._drain_s(w))
 
     def _floor_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
