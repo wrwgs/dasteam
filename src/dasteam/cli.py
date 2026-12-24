@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
-from .adapters.codex import wake_codex_thread
+from .adapters.codex import hook_trust, wake_codex_thread
 from .adapters.install import install_cli_integrations
 from .adapters.rm_guard import run_rm_guard_cli
 from .adapters.stop_hook import run_stop_hook_cli
@@ -128,6 +128,9 @@ def build_parser() -> StrictMetaParser:
     phg = ph_sub.add_parser("subagent-guard", help="PreToolUse hook handler (a sub-agent has a brief and registers first)")
     phg.add_argument("cli", choices=tuple(LAUNCH_TOOLS))
 
+    pht = ph_sub.add_parser("trust", help="tell which dasteam hooks Codex runs: it skips a hook the user has not trusted")
+    pht.add_argument("cli", choices=("codex",))
+
     # load (portable 1-line non-queue sizing helper)
     pl = sub.add_parser("load", help="portable 1-line host load & non-queue concurrency recommendation")
     pl.add_argument("--tier", choices=("high", "medium", "low"), default="medium")
@@ -198,7 +201,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "managed" and args.managed_cmd == "add":
         args.cli_args = cli_args or []
-    if args.cmd == "hook":
+    if args.cmd == "hook" and args.hook_cmd != "trust":
         # Grok can import Claude's hook files. Let Grok's own dasteam hook handle its turns.
         if args.cli != "grok" and os.environ.get("GROK_HOOK_EVENT"):
             return 0
@@ -222,7 +225,25 @@ def run_cli(argv: list[str] | None = None) -> int:
     return run("dasteam", lambda: _run(args))
 
 
+def _hook_trust(args: argparse.Namespace) -> int:
+    """`dasteam hook trust codex`: one line per dasteam hook; exit 1 unless Codex runs them all."""
+    hooks = hook_trust(Path.cwd())
+    skipped = [h for h in hooks if h["state"] not in ("trusted", "managed")]
+    if args.json:
+        print(json.dumps(hooks, indent=2))
+    else:
+        for h in hooks:
+            print(f"{h['event']}: {h['state']} ({h['source']})")
+        if not hooks:
+            print("Codex has no dasteam hooks here: `dasteam install --cli codex`")
+        elif skipped:
+            print(f"Codex skips {len(skipped)} of {len(hooks)}: the user reviews and trusts them with /hooks in Codex")
+    return 1 if skipped or not hooks else 0
+
+
 def _run(args: argparse.Namespace) -> int:
+    if args.cmd == "hook":
+        return _hook_trust(args)
     if args.cmd == "load":
         m = HostSampler().sample(args.sample)
         rec = recommend_concurrency(args.tier, m, mem_per_job_gib=args.mem_per_job)

@@ -284,6 +284,9 @@ def _install_hooks_json(
         _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"{cli} Stop hook {status} in {hooks_p}")
     actions.append(f"{cli} SubagentStart/SubagentStop hooks {'/'.join(statuses[1:3])} in {hooks_p}")
+    if cli == "codex":
+        actions.append("codex skips a new or changed hook until you trust it: start codex and review them (or /hooks); "
+                       "`dasteam hook trust codex` tells which it runs")
     return actions
 
 
