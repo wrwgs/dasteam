@@ -542,7 +542,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
 
         # Top dashboard renders cleanly
         frame = render_frame(self.store, self.cfg, HostSampler(), topics=["team-t"])
-        self.assertIn("dasteam top", frame)
+        self.assertIn("DasTeam top", frame)
         self.assertIn("TEAM", frame)
 
         # Installer wires Claude, Codex, and agy cleanly in temp home
@@ -673,13 +673,14 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertEqual(_cut("\033[1mabcdefgh\033[0m", 5), "\033[1mabcd~\033[0m")
         # Detection: plain without a UTF-8 terminal, no colour under NO_COLOR or when piped.
         tty = SimpleNamespace(encoding="UTF-8", isatty=lambda: True)
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
-            os.environ.pop("NO_COLOR", None)
-            self.assertEqual(Style.detect(tty), Style(glyphs=True, color=True, links=True))
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}, clear=False):
+            for k in ("NO_COLOR", "DASTEAM_PLAIN_BRAND", "NO_UNICODE", "LC_ALL", "LC_CTYPE"):
+                os.environ.pop(k, None)
+            self.assertEqual(Style.detect(tty), Style(glyphs=True, color=True, links=True, wordmark=True))
             self.assertEqual(Style.detect(tty, plain=True), Style())
             self.assertEqual(Style.detect(SimpleNamespace(encoding="ascii", isatty=lambda: False)), Style())
             with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-                self.assertEqual(Style.detect(tty), Style(glyphs=True))
+                self.assertEqual(Style.detect(tty), Style(glyphs=True, wordmark=True))
 
     def test_recent_messages_are_by_time_and_top_shows_the_newest(self) -> None:
         self.store.create_topic("other")
@@ -769,7 +770,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         # Wide values: every header field must survive, each line within the terminal width.
         m = HostMetrics(128, 128.0, 100.0, 0.0, 1024, 1024.0, 512.5, 511.5, 64.0, 32.0, 123.4, "critical", "b1", True,
                         mem_free_gib=100.4, mem_cache_gib=200.0, mem_slab_gib=320.0, mem_headroom_gib=192.5)
-        fields = ["dasteam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 512+320/1024G",
+        fields = ["DasTeam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 512+320/1024G",
                   "DISK 512g/2t free", "SWAP 123.4 MiB/s [critical]"]
         for width, n_header in ((140, 1), (110, 2), (100, 2), (60, 3), (40, 4)):
             with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((width, 40))):
@@ -794,7 +795,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
             header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: vm),
                                   topics=["team-t"]).splitlines()[0]
         self.assertEqual(
-            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 30+32/78G | DISK 512g/2t free | SWAP 16.5 MiB/s [critical]"
+            header, "DasTeam top [container] | CPU 87% busy (30c, runq=18) | MEM 30+32/78G | DISK 512g/2t free | SWAP 16.5 MiB/s [critical]"
         )
 
     def test_top_memory_figures_add_up_to_total_minus_headroom(self) -> None:

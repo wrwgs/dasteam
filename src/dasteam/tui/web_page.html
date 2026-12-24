@@ -166,7 +166,7 @@ a:hover { text-decoration: underline; }
 header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
   padding: calc(10px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 10px max(16px, env(safe-area-inset-left, 0px));
   display: flex; flex-wrap: wrap; gap: 10px var(--header-gap); align-items: center; }
-header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+header h1 { font-size: 20px; line-height: 1.1; margin: 0; font-weight: 400; color: inherit; letter-spacing: 0; }
 .live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .live.on .dot { background: var(--green); } .live.off .dot { background: var(--red); }
@@ -651,7 +651,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
      distribution and disk stay in the Machines details, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
-  header h1 { order: 1; font-size: 19px; }
+  header h1 { order: 1; font-size: 22px; }
   .live { order: 2; font-size: 13px; gap: 5px; }
   .dot { width: 9px; height: 9px; }
   .hactions { order: 3; gap: var(--header-gap); }
@@ -1135,7 +1135,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 </head>
 <body>
 <header>
-  <h1>dasteam</h1>
+  <h1 aria-label="DasTeam">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
   <div class="metric hostload" title="dashboard host CPU load and memory headroom"><span class="label">Dashboard</span><span class="value" id="hostloadvalue">–</span></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>

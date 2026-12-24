@@ -74,7 +74,7 @@ class TestWebHeader(unittest.TestCase):
 
     def test_the_page_is_named_dasteam(self) -> None:
         self.assertIn("<title>dasteam</title>", self.html)
-        self.assertIn("<h1>dasteam</h1>", self.html)
+        self.assertIn('<h1 aria-label="DasTeam">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>', self.html)
         self.assertNotIn("dasteam top", self.html)
 
     def test_no_text_search(self) -> None:

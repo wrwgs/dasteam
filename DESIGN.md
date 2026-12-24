@@ -1,6 +1,6 @@
-# dasteam Design
+# DasTeam Design
 
-dasteam lets ordinary agent CLI sessions (**Claude Code**, **Codex**, **agy**, **Grok Build**) work as one team on **macOS** and **Linux**, natively or in containers: a mailbox (`msg`), a job queue (`queue`), a monitor, a dashboard, and the hooks and skills that tie them to each CLI.
+DasTeam lets ordinary agent CLI sessions (**Claude Code**, **Codex**, **agy**, **Grok Build**) work as one team on **macOS** and **Linux**, natively or in containers: a mailbox (`msg`), a job queue (`queue`), a monitor, a dashboard, and the hooks and skills that tie them to each CLI.
 
 This document holds the goals, the problems that shaped them, the architecture and the decisions with their reasons. How each part behaves in detail, with its settings, is on the pages under [docs/](docs/); the [README](README.md) is the quick start.
 

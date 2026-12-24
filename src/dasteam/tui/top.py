@@ -10,9 +10,11 @@ import sys
 import termios
 import time
 import tty
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from ..branding import BRAND_NAME, WORDMARK, use_wordmark
 from ..config import DasteamConfig
 from ..file_links import dashboard_base_url, linkify_terminal_refs
 from ..msg.service import capacity_tag
@@ -29,8 +31,15 @@ _ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;[^\033]*\033\\")
 LINK_END = "\033]8;;\033\\"
 
 
+def _char_width(ch: str) -> int:
+    """Terminal cell width of one Unicode code point (0 for combining marks, 2 for East Asian Wide/Fullwidth, else 1)."""
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def _visible_len(text: str) -> int:
-    return len(_ANSI_RE.sub("", text))
+    return sum(_char_width(ch) for ch in _ANSI_RE.sub("", text))
 
 
 def _pad(text: str, width: int) -> str:
@@ -45,14 +54,18 @@ def _cut(text: str, width: int) -> str:
     out: list[str] = []
     seen = 0
     pos = 0
-    while pos < len(text) and seen < width - 1:
+    while pos < len(text):
         m = _ANSI_RE.match(text, pos)
         if m:
             out.append(m.group())
             pos = m.end()
             continue
-        out.append(text[pos])
-        seen += 1
+        ch = text[pos]
+        cw = _char_width(ch)
+        if seen + cw > width - 1:
+            break
+        out.append(ch)
+        seen += cw
         pos += 1
     tail = (RESET if "\033[" in text else "") + (LINK_END if "\033]8;" in text else "")
     return "".join(out) + "~" + tail
@@ -62,7 +75,7 @@ def _pack(segments: list[str], width: int) -> list[str]:
     """Join segments with " | " into as few lines as fit `width`; a segment never splits."""
     out: list[str] = []
     for seg in segments:
-        if out and len(out[-1]) + 3 + len(seg) <= width:
+        if out and _visible_len(out[-1]) + 3 + _visible_len(seg) <= width:
             out[-1] += " | " + seg
         else:
             out.append(seg)
@@ -92,13 +105,13 @@ def _mem_breakdown(m: HostMetrics, shards_gib: float, services_gib: float, local
     return f"mem: shards {shards_gib:.1f}G, services {services_gib:.1f}G{local_s}, rest {rest:.0f}G"
 
 
-def _header(m: HostMetrics, width: int, disk_summary: str | None) -> list[str]:
+def _header(m: HostMetrics, width: int, disk_summary: str | None, *, brand: str = BRAND_NAME) -> list[str]:
     """Host header packed to `width`; the pressure tag appears only when it is not normal."""
     env_tag = "container" if m.is_container else sys.platform
     pressure = "" if m.pressure_level == "normal" else f" [{m.pressure_level}]"
     return _pack(
         [
-            f"dasteam top [{env_tag}]",
+            f"{brand} top [{env_tag}]",
             f"CPU {m.cpu_busy_pct:.0f}% busy ({m.cores_effective:g}c, runq={m.runq})",
             _mem_tag(m),
             f"DISK {disk_summary or '–'}",
@@ -122,6 +135,7 @@ class Style:
     glyphs: bool = False
     color: bool = False
     links: bool = False
+    wordmark: bool = False
 
     @classmethod
     def detect(cls, stream: Any, plain: bool = False) -> "Style":
@@ -131,7 +145,11 @@ class Style:
         utf8 = "utf" in str(getattr(stream, "encoding", "") or "").lower()
         tty_ = bool(getattr(stream, "isatty", lambda: False)())
         color = tty_ and not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
-        return cls(glyphs=utf8, color=color, links=color)
+        return cls(glyphs=utf8, color=color, links=color, wordmark=use_wordmark(stream, plain=plain))
+
+    def brand(self) -> str:
+        """Header brand: the Unicode wordmark when supported, else plain `DasTeam` (`docs/branding.md`)."""
+        return WORDMARK if self.wordmark else BRAND_NAME
 
     def paint(self, text: str, *colors: str) -> str:
         if not self.color or not text or not colors:
@@ -390,7 +408,7 @@ def render_frame(
                    job_limit=max(50, h), alert_limit=max(50, h), msg_limit=max(8, h))
     m = host_metrics(snap)
     now = snap["t"]
-    header = _header(m, w, snap["host"]["disk_summary"])
+    header = _header(m, w, snap["host"]["disk_summary"], brand=st.brand())
     jobs, roster, alerts, msgs = snap["jobs"], snap["roster"], snap["alerts"], snap["messages"]
 
     # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),
