@@ -268,11 +268,18 @@ class History:
             got = kept[what] = (version, derive(rows))
         return got[1]
 
-    def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
-        """The keys a run is filed under: its command, and its workload when `memory_key` would key
-        a shard of its profile (its family's, `model_profile`) by it: one condition for both."""
+    def row_memory_key(self, row: dict[str, Any]) -> str:
+        """The memory key of a stored run: its workload when `memory_key` would key a shard of its
+        profile (its family's, `model_profile`: a stored run has no `profile`) by it, else its
+        command. The only place that decides it for runs: `_exact_keys` files a run under it and
+        the private windows score a run against it."""
         workload = row.get("key_workload") if self.cfg.workload_enabled(model_profile(row)) else None
-        return (row["key_exact"], workload) if workload else (row["key_exact"],)
+        return workload or row["key_exact"]
+
+    def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
+        """The keys a run is filed under: its command, then its `row_memory_key` when that differs."""
+        key = self.row_memory_key(row)
+        return (row["key_exact"],) if key == row["key_exact"] else (row["key_exact"], key)
 
     def memory_key(self, spec: dict[str, Any]) -> str:
         if self.cfg.workload_enabled(spec.get("profile")):
@@ -633,7 +640,7 @@ class History:
         fam_mapped = self._private_fam_mapped
         out = self._private_typ
         for r in rows:
-            key = self.memory_key(r)
+            key = self.row_memory_key(r)
             fam = r["key_family"]
             ep = exact_peaks.get(key)
             if exact_mapped.get(key) and ep:
