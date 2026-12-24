@@ -826,6 +826,27 @@ def _web_cfg(raw: Any) -> dict[str, Any]:
     return out
 
 
+def user_config_path() -> Path:
+    """The user-level config file (`$XDG_CONFIG_HOME/dasteam/config.toml` or `~/.config/dasteam/config.toml`)."""
+    return Path(
+        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    ).expanduser() / "dasteam" / "config.toml"
+
+
+def config_signature(
+    home: Path,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]:
+    """Stat signature `(mtime_ns, ctime_ns, size, ino)` of the user and home `config.toml` files."""
+    def _sig(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    return (_sig(user_config_path()), _sig(Path(home) / "config.toml"))
+
+
 def load_config(
     *,
     home: str | Path | None = None,
@@ -835,10 +856,7 @@ def load_config(
 ) -> DasteamConfig:
     # Load user config (~/.config/dasteam/config.toml) first so a `home = ...` setting there
     # takes effect before reading `<home>/config.toml` (e.g. under non-login `docker exec`).
-    user_cfg_path = Path(
-        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    ).expanduser() / "dasteam" / "config.toml"
-    raw = _load_toml(user_cfg_path)
+    raw = _load_toml(user_config_path())
 
     if home is not None:
         resolved_home = Path(home).expanduser()

@@ -296,6 +296,7 @@ def _make_handler(
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
+            store.reload_config()
             try:
                 key = (str(q["job"]), str(q["shard"]), int(q["attempt"]), str(q["name"]))
                 if method == "GET":
@@ -458,6 +459,7 @@ def _make_handler(
                                           "error_type": "usage"})
                     return
                 at["method"] = method
+                store.reload_config()
                 fn = getattr(store, method)
                 try:
                     result = fn(**params)

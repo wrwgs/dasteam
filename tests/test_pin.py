@@ -18,6 +18,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -163,7 +164,12 @@ class TestSubmit(_SubmitCase):
         self.assertEqual(self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10), [])
 
     def test_coordinator_decides_remote_pins(self) -> None:
-        # The daemon starts with no permitted teams. The submitter allows default.
+        # The daemon starts with no permitted teams. The remote submitter's own home allows default.
+        client_home = self.root / "client"
+        client_home.mkdir()
+        client_cfg = client_home / "config.toml"
+        client_cfg.write_text((self.home / "config.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        self.write_pin_teams([])
         server, _ = start_daemon(self.cfg, host="127.0.0.1", port=0, token="test")
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
@@ -171,8 +177,17 @@ class TestSubmit(_SubmitCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}"
-        flags = ("--url", url, "--token", "test",
-                 "--pin", "mac2", "--pin-reason", WHY)
+
+        def remote_pinned() -> tuple[int, str]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = queue_cli([
+                    "--home", str(client_home), "submit", "--who", "Hector", "--no-notify",
+                    "--cwd", str(self.ws), "--no-writes", "--after", "none",
+                    "--url", url, "--token", "test", "--pin", "mac2", "--pin-reason", WHY, "--", "true",
+                ])
+            return rc, err.getvalue()
+
         with self.subTest(policy="store"):
             remote = RemoteStore(dataclasses.replace(self.cfg, daemon_token="test"), url)
             manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": NO_BUILD_JOB,
@@ -183,14 +198,22 @@ class TestSubmit(_SubmitCase):
                 remote.submit_job(queue_name=QUEUE, who="Hector", team="default", prio="medium", manifest=manifest)
             self.nothing_stored()
         with self.subTest(policy="deny"):
-            rc, err = self.pinned(*flags)
+            rc, err = remote_pinned()
             self.assertEqual(rc, EX_USAGE, err)
             self.assertIn("pin refused: team 'default'", err)
             self.nothing_stored()
         with self.subTest(policy="allow"):
-            self.cfg.queues[QUEUE] = pinning(self.cfg.queue_config(QUEUE))
-            self.write_pin_teams([])
-            rc, err = self.pinned(*flags)
+            # Coordinator's config.toml is updated live to allow default; submitter's local config denies it.
+            home_cfg = self.home / "config.toml"
+            before = home_cfg.stat().st_mtime_ns
+            self.write_pin_teams(["default"])
+            nxt = max(time.time_ns(), before + 10**9)
+            os.utime(home_cfg, ns=(nxt, nxt))
+            client_cfg.write_text(
+                client_cfg.read_text(encoding="utf-8").replace('pin_teams = ["default"]', "pin_teams = []"),
+                encoding="utf-8",
+            )
+            rc, err = remote_pinned()
             self.assertEqual(rc, 0, err)
             self.assertEqual(self.stored()["manifest"]["pin"]["host"], "mac2")
 
