@@ -324,7 +324,7 @@ eval(pick(/^const TERM_CONTROLS = .*$/m).replace("const", "var") + "\n"
 // A terminal card's buttons: Start, Stop, Restart and Reset, Reset with a tooltip saying what it does.
 assert.deepEqual(Object.keys(TERM_CONTROLS), ["start", "stop", "restart", "reset", "remove"]);
 assert.match(TERM_CONTROLS.reset, /reset prompt/);
-const c = { topic: "t", name: "Ada", busy: false, fresh: { checked: true }, rowStart: new Button("Start"), buttons: {} };
+const c = { topic: "t", name: "Ada", busy: false, rowStart: new Button("Start"), buttons: {} };
 for (const a of Object.keys(TERM_CONTROLS)) c.buttons[a] = new Button(a[0].toUpperCase() + a.slice(1));
 // The first click asks for a confirm, as Stop and Restart do; unconfirmed, the button comes back.
 await termControl(c, "reset");
@@ -335,17 +335,19 @@ assert.deepEqual([c.buttons.reset.textContent, c.buttons.reset.classList.contain
 reply = { name: "Ada", started: true };
 await termControl(c, "reset");
 await termControl(c, "reset");
-assert.deepEqual(posted, [["term/t/Ada/control", { action: "reset", fresh: false }]]);
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "reset" }]]);
+assert.equal("fresh" in posted[0][1], false);
 assert.deepEqual(notes.slice(-2), [["reset…", false], ["started (reset: a new conversation with the reset prompt)", false]]);
 assert.deepEqual([c.buttons.reset.textContent, c.busy, [...Object.values(c.buttons), c.rowStart].some(b => b.disabled)], ["Reset", false, false]);
-// The others as before: Start without a confirm, fresh with Start and Restart only.
+// Start and Restart resume without sending fresh.
 posted.length = 0;
 await termControl(c, "start");
-assert.deepEqual(posted, [["term/t/Ada/control", { action: "start", fresh: true }]]);
-assert.deepEqual([termControlBody("stop", true), termControlBody("restart", true)], [{ action: "stop", fresh: false }, { action: "restart", fresh: true }]);
-assert.deepEqual([termControlDone("restart", false, {}), termControlDone("stop", false, { stopped: false, why: "not running" })],
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "start" }]]);
+assert.equal("fresh" in posted[0][1], false);
+assert.deepEqual([termControlBody("stop"), termControlBody("restart")], [{ action: "stop" }, { action: "restart" }]);
+assert.deepEqual([termControlDone("restart", {}), termControlDone("stop", { stopped: false, why: "not running" })],
                  ["started (resuming)", "not running"]);
-// Removal confirms the member's name, uses the same control route as Start, and carries no force option.
+// Removal confirms the member's name, uses the same control route as Start, and carries no force or fresh option.
 posted.length = 0; reply = { name: "Ada" };
 await termControl(c, "remove", c.buttons.remove);
 assert.deepEqual([posted, c.buttons.remove.textContent, c.buttons.remove.classList.contains("armed")], [[], "confirm remove Ada", true]);
@@ -353,9 +355,10 @@ timers.pop()();
 assert.deepEqual([c.buttons.remove.textContent, c.buttons.remove.classList.contains("armed")], ["Remove", false]);
 await termControl(c, "remove", c.buttons.remove);
 await termControl(c, "remove", c.buttons.remove);
-assert.deepEqual(posted, [["term/t/Ada/control", { action: "remove", fresh: false }]]);
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "remove" }]]);
 assert.equal("force" in posted[0][1], false);
-assert.equal(termControlDone("remove", false, reply), "removed Ada");
+assert.equal("fresh" in posted[0][1], false);
+assert.equal(termControlDone("remove", reply), "removed Ada");
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 

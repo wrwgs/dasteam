@@ -623,14 +623,17 @@ const lastToast = () => byId.toast.children.at(-1);
   await disP;
   assert.equal(lastToast().classList.contains("done"), true);
 
-  // 5. termControl: busy on clicked button + sibling buttons disabled -> done flash + termNote + toast.
+  // 5. termControl: busy on clicked button + sibling buttons disabled -> done flash + termNote + toast (no fresh in payload).
   const startBtn = new Node("button"), stopBtn = new Node("button");
-  const tc = { topic: "t1", name: "Ada", busy: false, fresh: { checked: false }, buttons: { start: startBtn, stop: stopBtn }, rowStart: new Node("button"), rowRemove: new Node("button") };
+  const tc = { topic: "t1", name: "Ada", busy: false, buttons: { start: startBtn, stop: stopBtn }, rowStart: new Node("button"), rowRemove: new Node("button") };
   const ctrlP = termControl(tc, "start", startBtn);
   assert.equal(startBtn.disabled, true);
   assert.equal(stopBtn.disabled, true);
   assert.equal(startBtn.getAttribute("aria-busy"), "true");
   assert.equal(startBtn.classList.contains("btn-busy"), true);
+  const ctrlBody = JSON.parse(pendingFetches[0].init.body);
+  assert.deepEqual(ctrlBody, { action: "start" });
+  assert.equal("fresh" in ctrlBody, false);
   pendingFetches.shift().resolve(okResp({ name: "Ada", started: true }));
   await ctrlP;
   assert.equal(startBtn.disabled, false);

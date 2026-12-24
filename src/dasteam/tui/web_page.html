@@ -1009,11 +1009,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
-.tbtns button.tmic { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.tbtns button.tmic { display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; min-height: 22px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 .tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
+.tbtns button.tfiles, .tbtns button.tmdbtn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
+.tbtns button.tmdbtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.tbtns .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
+.tbtns .tbtn-caret { font-size: 9px; line-height: 1; opacity: .75; }
 .tbtns button.armed { border-color: var(--red); color: var(--red); }
 .tbtns button:disabled, .tmember .tstart:disabled { opacity: .5; cursor: default; }
-.tbtns label { font-size: 12px; color: var(--muted); }
 .tbtns button.tpower { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
 .tbtns button.tpower.on { border-color: var(--accent); color: var(--accent); }
 .tbtns button.tpower .tpower-ico { display: block; width: 14px; height: 14px; flex: none; }
@@ -1030,19 +1033,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #powermenu button.pmitem:focus-visible { box-shadow: inset 2px 0 0 var(--accent); }
 #powermenu button.pmitem.armed { color: var(--red); font-weight: 650; background: color-mix(in srgb, var(--red) 12%, transparent); }
 #powermenu button.pmitem:disabled:not(.btn-busy) { opacity: .5; cursor: default; }
-#powermenu .pmsep { border-top: 1px solid var(--line); margin: 4px 0; }
-#powermenu .pmfresh { display: flex; align-items: center; gap: 7px; padding: 6px 12px; font-size: 12.5px;
-  color: var(--text); cursor: pointer; user-select: none; }
-#powermenu .pmfresh:hover { background: var(--hover); }
-#powermenu .pmfresh input { margin: 0; cursor: pointer; }
-#powermenu .pmfresh .pmhint { color: var(--muted); font-size: 11.5px; }
 @media (max-width: 760px) {
   .tbtns button.tpower { min-width: 44px; min-height: 44px; padding: 6px 10px; }
+  .tbtns button.tmic, .tbtns button.tfiles, .tbtns button.tmdbtn { min-width: 44px; min-height: 44px; padding: 6px 10px; }
   #powermenu { font-size: 15px; min-width: 230px; border-radius: 12px; }
   #powermenu .pmhead { font-size: 13.5px; padding: 8px 14px; }
   #powermenu button.pmitem { min-height: 44px; padding: 10px 14px; }
-  #powermenu .pmfresh { min-height: 44px; padding: 10px 14px; font-size: 14.5px; }
-  #powermenu .pmfresh input { width: 18px; height: 18px; }
 }
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
@@ -3726,13 +3722,33 @@ function speechSay(c, text, bad) { c.heard.textContent = text || ""; c.heard.cla
 // The button as on (red, listening) or off.
 function speechShow(b, on) {
   b.className = on ? "tmic listening" : "tmic";
+  if (b.setAttribute) b.setAttribute("aria-pressed", on ? "true" : "false");
   b.title = on ? "click to turn off: the text heard is pasted into the terminal (no Enter)"
                    : "click to turn on and speak; click again to turn off and paste the text into the terminal (no Enter)";
 }
 // The card's button: a click (the pointer, or Space or Enter on the focused button) turns it on or off.
 function speechMic(c) {
   const { why } = speechSupport();
-  const b = el("button", { type: "button", class: "tmic", text: "Mic", onclick: () => speechToggle(c) });
+  let glyph;
+  if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
+    const ns = "http://www.w3.org/2000/svg";
+    glyph = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ class: "tbtn-ico", width: "14", height: "14", viewBox: "0 0 16 16", fill: "none",
+      stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
+      glyph.setAttribute(k, v);
+    const add = (tag, attrs) => {
+      const n = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      glyph.append(n);
+    };
+    add("rect", { x: "5.5", y: "1.75", width: "5", height: "7.5", rx: "2.5" });
+    add("path", { d: "M3.25 7.5a4.75 4.75 0 0 0 9.5 0" });
+    add("line", { x1: "8", y1: "12.25", x2: "8", y2: "14.5" });
+    add("line", { x1: "5.5", y1: "14.5", x2: "10.5", y2: "14.5" });
+  } else {
+    glyph = el("span", { class: "tbtn-ico", "aria-hidden": "true" });
+  }
+  const b = el("button", { type: "button", class: "tmic", "aria-label": "Mic", onclick: () => speechToggle(c) }, glyph);
   speechShow(b, false);
   if (why) { b.title = why; b.disabled = true; }
   return b;
@@ -3844,9 +3860,9 @@ async function termGet(path, params) {
   if (!r.ok) throw new Error(res.error || r.statusText);
   return res;
 }
-// The lifecycle controls of a terminal card (docs/managed.md), each with its tooltip; `fresh`
-// is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
-const TERM_CONTROLS = { start: "start the member's CLI (resumes unless fresh)", stop: "ask the member's CLI to exit", restart: "stop and start the member's CLI (resumes unless fresh)", reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
+// The lifecycle controls of a terminal card (docs/managed.md), each with its tooltip; Start and
+// Restart resume the conversation, and Reset ends the CLI and starts a new conversation with the reset prompt.
+const TERM_CONTROLS = { start: "start the member's CLI (resumes the conversation)", stop: "ask the member's CLI to exit", restart: "stop and start the member's CLI (resumes the conversation)", reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
 const POWER_ACTIONS = ["start", "stop", "restart", "reset"];
 const powerMenu = { box: document.getElementById("powermenu"), card: null };
 // Where the power menu of w×h goes for its trigger button rect in a viewport of vw×vh: right-aligned
@@ -3863,7 +3879,7 @@ function powerMenuPlace(anchorRect, w, h, vw, vh) {
   return [left, top];
 }
 function powerMenuFocusables() {
-  return [...powerMenu.box.querySelectorAll("button:not([disabled]), input:not([disabled])")];
+  return [...powerMenu.box.querySelectorAll("button:not([disabled])")];
 }
 function openPowerMenu(c, opts = {}) {
   if (!c || !powerMenu.box) return;
@@ -3875,8 +3891,6 @@ function openPowerMenu(c, opts = {}) {
   b.replaceChildren(
     el("div", { class: "pmhead", text: headText }),
     ...POWER_ACTIONS.map(a => c.buttons && c.buttons[a]).filter(Boolean),
-    el("div", { class: "pmsep", role: "separator" }),
-    c.freshLabel || null,
   );
   powerMenu.card = c;
   b.setAttribute("aria-label", `Power controls for ${c.name}`);
@@ -3958,13 +3972,13 @@ document.addEventListener("click", () => closePowerMenu(false));
 window.addEventListener("scroll", ev => { if (powerMenu.card && ev.target !== powerMenu.box && !powerMenu.box.contains(ev.target)) closePowerMenu(false); }, true);
 window.addEventListener("resize", () => closePowerMenu(false));
 // What a control asks of the server, and what the card says once it is done (`res`, the answer).
-function termControlBody(action, fresh) {
-  return { action, fresh: (action === "start" || action === "restart") && fresh };
+function termControlBody(action) {
+  return { action };
 }
-function termControlDone(action, fresh, res) {
+function termControlDone(action, res) {
   if (action === "remove") return `removed ${res.name}`;
   if (action === "stop") return res.stopped ? "stopped" : res.why || "";
-  return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : `started (${fresh ? "fresh" : "resuming"})`;
+  return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : "started (resuming)";
 }
 // A lifecycle button (`b`: a power-menu action, Remove, or the roster entry's Start/Remove).
 async function termControl(c, action, b = c.buttons[action]) {
@@ -3990,7 +4004,7 @@ async function termControl(c, action, b = c.buttons[action]) {
     return;
   }
   disarm(b, action);
-  const all = [...Object.values(c.buttons || {}), c.powerBtn, c.fresh, c.rowStart, c.rowRemove].filter(Boolean);
+  const all = [...Object.values(c.buttons || {}), c.powerBtn, c.rowStart, c.rowRemove].filter(Boolean);
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   const mirrorPower = Boolean(c.powerBtn && b !== c.powerBtn && ["start", "stop", "restart", "reset"].includes(action));
   c.busy = true;
@@ -4002,10 +4016,9 @@ async function termControl(c, action, b = c.buttons[action]) {
   let succeeded = false;
   try {
     await run(b, async () => {
-      const fresh = c.fresh.checked;
       const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
-                                 termControlBody(action, fresh));
-      const done = termControlDone(action, fresh, res);
+                                 termControlBody(action));
+      const done = termControlDone(action, res);
       termNote(c, done);
       succeeded = true;
       return done;
@@ -5799,9 +5812,22 @@ function termCard(topic, name) {
   c.rowRemove = el("button", { type: "button", class: "tstart", text: "Remove", title: "remove the member; confirmation names them",
                                onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
   if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
-  c.fresh = el("input", { type: "checkbox", title: "Start and Restart resume the conversation unless fresh" });
-  c.freshLabel = el("label", { class: "pmfresh", title: "Start and Restart resume the conversation unless fresh (Reset always starts a new conversation with the reset prompt)" },
-    c.fresh, el("span", {}, "fresh ", el("span", { class: "pmhint", text: "(Start / Restart)" })));
+  const cardGlyph = shapes => {
+    if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
+      return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
+    }
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ class: "tbtn-ico", width: "14", height: "14", viewBox: "0 0 16 16", fill: "none",
+      stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
+      svg.setAttribute(k, v);
+    for (const [tag, attrs] of shapes) {
+      const n = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      svg.append(n);
+    }
+    return svg;
+  };
   let powerGlyph;
   if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
     const ns = "http://www.w3.org/2000/svg";
@@ -5835,10 +5861,22 @@ function termCard(topic, name) {
       }
     },
   }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
-  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", { btn: c.filesBtn }) });
-  c.mdBtn = el("button", { type: "button", class: "tmdbtn", text: ".md ▾", "aria-haspopup": "menu", "aria-expanded": "false",
+  const filesGlyph = cardGlyph([
+    ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
+    ["path", { d: "M9.5 2v3.25h3.25" }],
+    ["line", { x1: "5.5", y1: "8.25", x2: "10.5", y2: "8.25" }],
+    ["line", { x1: "5.5", y1: "11", x2: "9.25", y2: "11" }],
+  ]);
+  c.filesBtn = el("button", { type: "button", class: "tfiles", "aria-label": "Files", title: "browse the member's working directory",
+    onclick: () => openDir(c, "", { btn: c.filesBtn }) }, filesGlyph);
+  const mdGlyph = cardGlyph([
+    ["path", { d: "M11.1 2.4a1.5 1.5 0 0 1 2.12 2.12L6.22 11.52 2.96 12.66 4.1 9.4Z" }],
+    ["path", { d: "M9.5 4l2.12 2.12" }],
+  ]);
+  c.mdBtn = el("button", { type: "button", class: "tmdbtn", "aria-label": ".md files", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
-    onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } });
+    onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } },
+    mdGlyph, el("span", { class: "tbtn-caret", "aria-hidden": "true", text: "▾" }));
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
   c.heard = el("div", { class: "tnote tspeech" });
