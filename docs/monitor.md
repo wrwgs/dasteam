@@ -40,6 +40,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `store_ports` | a host's connections to a remote store server pass half its ephemeral ports; checked every 15 s by `dasteam serve` on that host, not by the monitor, and told late when the store cannot be reached meanwhile. On macOS it sees the sockets of its own user only | machine-wide |
 | `queue_hold` | the queue was held (`queue hold`) | machine-wide |
 | `service_restarted`, `local_server_stopped` | a managed service was restarted; a local server was stopped at its cap or idle | machine-wide; the server's owner |
+| `bridge_name_collision` | two live hosts share a host name (`DASTEAM_HOST_NAME` or hostname) and collide on `bridge:<host>` (the second is refused so the active bridge is not overwritten; resolves once collisions stop) | machine-wide |
 | `codex_wake_failed` | a Codex wake could not be delivered | the team's managers |
 | `lake_cache_over_cap` | a Lake cache stays over its cap with only linked entries left | machine-wide |
 | `github_unavailable`, `github_quota_low` | GitHub requests fail; the token's quota runs low | machine-wide |

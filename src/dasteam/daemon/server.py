@@ -447,6 +447,8 @@ def _make_handler(
             except NotFound as e:
                 self._send_json(404, {"error": str(e), "error_type": "not_found"})
             except Conflict as e:
+                if at.get("method") == "report_service":
+                    broker.publish({"method": "create_alert", "t": now_ts()})
                 self._send_json(409, {"error": str(e), "error_type": "conflict"})
             except UsageError as e:
                 self._send_json(400, {"error": str(e), "error_type": "usage"})

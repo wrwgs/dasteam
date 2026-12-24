@@ -17,7 +17,7 @@ from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
-from ..file_links import dashboard_base_url, linkify_terminal_refs, machine_name, stamp_local_paths
+from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
 from ..store.client import open_store
@@ -72,7 +72,7 @@ _STAMP_BRIEF_FIELDS = ("goal", "done", "checks", "tree")
 
 
 def _stamp_text(config: DasteamConfig, text: str) -> str:
-    return stamp_local_paths(text, machine_name(config)) if text else text
+    return stamp_local_paths(text, link_host()) if text else text
 
 
 def _stamp_opt(config: DasteamConfig, text: str | None) -> str | None:
@@ -82,7 +82,7 @@ def _stamp_opt(config: DasteamConfig, text: str | None) -> str | None:
 def _stamp_brief(config: DasteamConfig, brief: dict[str, str]) -> dict[str, str]:
     if not brief:
         return brief
-    host = machine_name(config)
+    host = link_host()
     return {k: (stamp_local_paths(v, host) if k in _STAMP_BRIEF_FIELDS and v else v) for k, v in brief.items()}
 
 
