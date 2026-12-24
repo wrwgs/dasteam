@@ -133,7 +133,7 @@ class TestRmGuard(unittest.TestCase):
             install_cli_integrations(["claude", "codex"], home_dir=home)
             entries = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
             self.assertEqual(entries[0], mine)
-            self.assertEqual(len(entries), 2)
+            self.assertEqual(len(entries), 3)  # and the sub-agent guard (test_subagent_guard)
             handler = entries[1]["hooks"][0]
             self.assertEqual((entries[1]["matcher"], handler["if"]), ("Bash", "Bash(rm *)"))
             self.assertTrue(handler["command"].endswith("hook pre-tool-use claude"), handler)

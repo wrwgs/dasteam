@@ -24,6 +24,7 @@ from typing import Any
 
 from ..util import UsageError, atomic_write_text
 from .base import SUPPORTED_CLIS
+from .subagent_guard import LAUNCH_TOOLS, guard_command
 
 LAUNCHERS: dict[str, tuple[str, str]] = {
     "dasteam": ("dasteam.cli", "main"),
@@ -274,6 +275,11 @@ def _install_hooks_json(
                                   condition="Bash(rm *)")
         statuses.append(guard)
         actions.append(f"{cli} PreToolUse hook {guard} in {hooks_p}")
+    if cli in LAUNCH_TOOLS:
+        guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="subagent-guard",
+                                  hook_cmd=guard_command(bin_cmd, cli), matcher="*")
+        statuses.append(guard)
+        actions.append(f"{cli} sub-agent guard {guard} in {hooks_p}")
     if any(st != "unchanged" for st in statuses) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"{cli} Stop hook {status} in {hooks_p}")

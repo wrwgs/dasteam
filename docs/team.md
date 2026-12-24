@@ -76,6 +76,22 @@ Accept the channel at startup, join, and arm the usual `msg wait`. If the whole 
 
 **The rm guard.** Claude Code stops to ask the user about an `rm` on a relative path after a `cd`, because it cannot tell what that removes, and an unattended member then waits. For team members and their sub-agents, the PreToolUse hook `dasteam hook pre-tool-use claude` refuses such a command first and says how to rewrite it: `rm` alone, with absolute paths. It only refuses; about every other command it says nothing, so Claude Code's permission rules apply unchanged. It fails open, starts only for commands with an `rm`, and `DASTEAM_RM_GUARD=off` disables it. `msg brief` states the same rule.
 
+**The sub-agent guard.** A PreToolUse hook on every tool call (`dasteam hook subagent-guard <cli>`) makes the brief and the registration of a [sub-agent](#sub-agents) a condition instead of advice:
+
+- *At the launch*, a member's call of the tool that starts a sub-agent is refused unless its prompt begins with ``You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.`` and that open task belongs to that sub-agent and has goal, done-criterion and cap. Text after the line passes: the task is the brief, extra context is fine.
+- *In the sub-agent*, every call is refused until it is registered with such a task, except `msg brief` and `msg join`, loading a skill or a tool definition, and handing back its answer. A sub-agent that is resumed after it ended has lost its registration and its open tasks (they went to its parent), so it needs a task again.
+
+It only refuses, and says what to do instead. The CLIs' own helpers (`HELPER_TYPES`) pass. It fails open, and `DASTEAM_SUBAGENT_GUARD=off` disables it; `msg` and `queue` refuse the sub-agent all the same. For a member's own calls the hook's shell line ends without starting dasteam.
+
+What each CLI cannot block:
+
+| CLI | At the launch | In the sub-agent | `msg` and `queue` | Not blocked |
+|---|---|---|---|---|
+| Claude Code | yes | yes | yes | sub-agents that something other than the Agent tool starts (a workflow) are stopped in the sub-agent, not at the launch |
+| Codex, agy, Grok Build | no | no | yes | a sub-agent reads and edits files without a brief; Codex's is reported when it does not register (`subagent_unregistered`), agy and Grok Build do not show theirs |
+
+On every CLI, a sub-agent that names itself as its parent (`--as`, `--who`) to `msg` and `queue` is not told apart from it.
+
 ## Wake classes and routing
 
 - **Burst coalescing.** `msg wait` debounces a burst (`--debounce 2`, at most `--max-debounce 5` seconds) into one wake.
@@ -146,6 +162,7 @@ msg send --team frontend --to Odin --kind question "Is the IR frozen?" # an arch
 | Stop hook | `~/.claude/settings.json` | `~/.gemini/config/hooks.json` | `~/.codex/hooks.json` | `$GROK_HOME/hooks/dasteam.json` |
 | SubagentStart/Stop hooks | yes | no | yes | no |
 | PreToolUse hook (rm guard) | yes | no | no | no |
+| PreToolUse hook (sub-agent guard) | yes | no | no | no |
 | Install | `dasteam install --cli claude` | `--cli agy` | `--cli codex` | `--cli grok` |
 
 `dasteam install` writes through configuration symlinks, so a shared `~/.claude/settings.json` or `~/.codex/hooks.json` stays shared. Grok may load the installed Claude hooks through its compatibility layer; those handlers exit at once when called from a Grok hook process.
