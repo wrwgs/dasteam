@@ -1928,8 +1928,13 @@ def _tick_model_line(model: Mapping[str, Any], dispatcher_host: str | None) -> s
     who = f" on {dispatcher_host}" if dispatcher_host else ""
     setting = model.get("setting")
     if model.get("predictor") == "model":
-        steps = f" ({int(model['steps']):,} steps)" if "steps" in model else ""
-        return f"last tick{who}: model planning{steps}"
+        parts = []
+        if model.get("memory_predictor") == "history":
+            parts.append("history memory")
+        if "steps" in model:
+            parts.append(f"{int(model['steps']):,} steps")
+        extra = f" ({', '.join(parts)})" if parts else ""
+        return f"last tick{who}: model planning{extra}"
     if setting == "model":
         why = f" ({model['reason']})" if model.get("reason") else ""
         return f"last tick{who}: model configured, default planning{why}"

@@ -37,6 +37,7 @@ STATES = {
     "not-ready": ("NOT READY", "The model is set to decide, but its weights are not usable, so the default estimator decides."),
     "off": ("OFF", "The model is off; the default estimator decides."),
 }
+ACTIVE_HISTORY_MEMORY = "The model decides CPU and time estimates; history decides memory."
 
 
 def verdict(share: float | None) -> str:
@@ -186,7 +187,9 @@ def panel(info: Mapping[str, Any] | None, summary: Mapping[str, Any] | None, hou
     summary = summary or {}
     st = state(info)
     badge, sentence = STATES[st]
-    if st == "not-ready" and "steps" in info and info.get("reason"):
+    if st == "active" and info.get("memory_predictor") == "history":
+        sentence = ACTIVE_HISTORY_MEMORY
+    elif st == "not-ready" and "steps" in info and info.get("reason"):
         sentence = f"The model is set to decide, but the default estimator decides ({info['reason']})."
     born = (status or {}).get("born")
     since = live_since if live_since is not None else born
@@ -216,8 +219,10 @@ def panel(info: Mapping[str, Any] | None, summary: Mapping[str, Any] | None, hou
                 "title": f"{word.capitalize()}: {sentence} Share of runs within the model's high estimate (target {pct(TARGET)}), "
                          f"{WINDOW_NAMES[win].lower()}: peak memory, CPU, remaining time. Click for the Model card.",
                 "verdicts": [r["model"]["verdict"] for r in rows]}
-    details = [["predictor setting", str(info.get("setting", "–"))], ["in force", str(info.get("predictor", "–"))],
-               ["machines", "one model per machine" if info.get("per_machine") else "one model for all machines"]]
+    details = [["predictor setting", str(info.get("setting", "–"))], ["in force", str(info.get("predictor", "–"))]]
+    if info.get("memory_predictor"):
+        details.append(["memory predictor", str(info["memory_predictor"])])
+    details.append(["machines", "one model per machine" if info.get("per_machine") else "one model for all machines"])
     if "steps" in info:
         details += [["weights steps", f"{int(info['steps']):,}"],
                     ["weights written", fmt_ago(now - float(info["written_at"]))]]
