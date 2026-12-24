@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
 """A `queue-apply` row follows the shard it applies, but is not a run of it: it has its own profile
 and no workload key, and a stored row that carries the writer's key is not filed under it
 (`History._exact_keys` asks what `History.memory_key` asks)."""
