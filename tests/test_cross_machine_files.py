@@ -1261,7 +1261,7 @@ eval(
   + pick(/^const fileAnyChanged = .*$/m) + "\n"
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
-     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "openFile", "openMachineFile", "renderFile", "fileCanLeave", "fileEditReason",
