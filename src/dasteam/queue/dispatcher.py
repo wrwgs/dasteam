@@ -139,6 +139,15 @@ SOURCE_SWEEP_S = 3600.0
 # after it was held, even while its submitter still has jobs in the queue.
 RESULT_BATCH_S = 300.0
 
+# The time between two ticks of `queue serve` when nothing wakes it (its `interval_s`).
+TICK_INTERVAL_S = 5.0
+
+# A tick debits a running shard at most this many intervals of fair share (`Dispatcher._debit_s`).
+# A tick that follows a full rest, its own work included, comes well within two. A longer gap is
+# one in which the dispatcher did not run (a machine asleep, the clock set): it is not charged to
+# whoever has a shard running at its end.
+MAX_DEBIT_INTERVALS = 2
+
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
 
@@ -269,6 +278,9 @@ class TickState:
     preempted_keys: set[tuple[str, str]] = field(default_factory=set)
     # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
     credits: dict[str, list[float]] = field(default_factory=dict)
+    # The fair share each running shard is debited this tick, in seconds, before its CPU overrun:
+    # the time since the last debit (`Dispatcher._debit_s`).
+    debit_s: float = TICK_INTERVAL_S
     # Set by `_plan_and_start`: the same jobs read again after reconcile, those the plan saw (less the
     # shards withheld), its result, each online worker's capabilities, the estimates' statistics,
     # and the number of shards started.
@@ -407,6 +419,10 @@ class Dispatcher:
         self._wake_write: int | None = None
         self._bell: Bell | None = None  # rung by the worker of this host (`bell`)
         self._credit = ShardCredit()
+        # The time of the last tick whose debits were stored, None before the first, and the time
+        # between ticks (`serve`): what a tick debits (`_debit_s`).
+        self._debited_at: float | None = None
+        self._interval_s = TICK_INTERVAL_S
         self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
         self._idle_since: dict[tuple[str, str], float] = {}
@@ -1902,6 +1918,14 @@ class Dispatcher:
         ends["publish"] = time.monotonic_ns()
         return self._summaries(st, started_ns, ends)
 
+    def _debit_s(self, now: float) -> float:
+        """The fair share a tick at `now` debits each running shard, in seconds: the time since the
+        last tick that debited (a bell brings ticks far closer than the interval), at most
+        `MAX_DEBIT_INTERVALS` intervals. The first tick debits one interval."""
+        if self._debited_at is None:
+            return self._interval_s
+        return min(max(0.0, now - self._debited_at), MAX_DEBIT_INTERVALS * self._interval_s)
+
     def _tick_inputs(self, drain: bool) -> TickState:
         """The tick's inputs: its time, the history, the accounts, the hold, the active jobs, the
         workers and their commands (kills carried over from the last one); and a sweep of the git
@@ -1939,7 +1963,8 @@ class Dispatcher:
         tree_jobs: dict[str, set[str]] = {w: set() for w in online_workers}
         return TickState(now=now, drain=drain, history=history, accounts=accounts, hold_allow=hold_allow, jobs=jobs,
                          worker_states=worker_states, online_workers=online_workers, prev_cmds=prev_cmds,
-                         next_runs=next_runs, next_kills=next_kills, next_acks=next_acks, tree_jobs=tree_jobs)
+                         next_runs=next_runs, next_kills=next_kills, next_acks=next_acks, tree_jobs=tree_jobs,
+                         debit_s=self._debit_s(now))
 
     def _reconcile(self, st: TickState) -> None:
         """1. Reconcile running shards, receipts, cancellations, and runaway caps (the workers): each
@@ -2355,7 +2380,7 @@ class Dispatcher:
             team=jr.job.get("team", "default"),
             prio=effective_prio(jr.job),
             who=jr.job["who"],
-            shard_s=5.0 * overrun,
+            shard_s=st.debit_s * overrun,
             now=st.now,
         )
         st.remote_kill_targets[sr.key] = (sr.wname, sr.tok, jr.job, sr.spec)
@@ -2979,6 +3004,7 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", st.accounts.to_dict())
+        self._debited_at = st.now
         tick_summary: dict[str, Any] = {
             "t": st.now,
             "running_shards": len(st.running_views) + st.started_n,
@@ -3023,7 +3049,8 @@ class Dispatcher:
             self._host_waits_logged = got
             self._host_waits_ticks = 0
 
-    def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False) -> int:
+    def serve(self, *, interval_s: float = TICK_INTERVAL_S, once: bool = False, drain: bool = False) -> int:
+        self._interval_s = interval_s
         self._acquire_lock()
 
         def _on_sig(_s: int, _f: Any) -> None:
