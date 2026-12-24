@@ -41,7 +41,7 @@ from ..util import (
     wait_slice_s,
 )
 from . import attempt_files, blocked, cache_prune, capabilities, checks, results, source
-from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
+from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, TICK_JOBS, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
     REMOTE_IGNORED,
@@ -1969,7 +1969,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         status = switch.status(now)
         info = switch.info(now)
         pred, _ = switch.plan_predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
-        rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
+        rows = _running_needs(store.tick_jobs(queue_name=queue_name, limit=TICK_JOBS), pred, now,
                               names, queue_name)
     finally:
         switch.close()

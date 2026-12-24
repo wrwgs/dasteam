@@ -1,10 +1,13 @@
 """The jobs a dispatcher's tick works on (`LocalStore.tick_jobs`): every running job, however many
-jobs are active, and the oldest active ones. A tick once took the newest 200 active jobs: a burst
+jobs are active, every job to cancel, and the first active ones by class, then age. A tick once took the newest 200 active jobs: a burst
 of submits pushed the older running jobs out of it, and it had their shards killed as orphans
 (#5503)."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -12,6 +15,7 @@ from pathlib import Path
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_cmd_key
 from dasteam.store.db import LocalStore
@@ -40,17 +44,17 @@ class TestTickJobs(unittest.TestCase):
         for s in self.servers:
             s.tick()
 
-    def submit(self, job_id: str, sids: list[str]) -> None:
+    def submit(self, job_id: str, sids: list[str], prio: str = "medium", approval: str | None = None) -> None:
         shards = [{"id": sid, "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5, "expected_s": 60, "after": []}
                   for sid in sids]
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=self.cfg.queue_config(QUEUE))
-        self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="alice", team="default", prio="medium", label=job_id,
-                              manifest=with_commit(manifest, self.ws))
+        self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="alice", team="default", prio=prio, label=job_id,
+                              manifest=with_commit(manifest, self.ws), approval=approval)
 
-    def burst(self) -> None:
+    def burst(self, prio: str = "medium") -> None:
         for i in range(BURST):
-            self.submit(f"n{i}", [f"n{i}-0"])
+            self.submit(f"n{i}", [f"n{i}-0"], prio)
 
     def round(self) -> None:
         self.c.tick()
@@ -111,21 +115,68 @@ class TestTickJobs(unittest.TestCase):
         self.c.tick()
         self.assertEqual(self.kills(), ended | {"stray"})
 
-    def test_the_oldest_jobs_are_planned(self) -> None:
+    def started(self) -> set[str]:
+        return {e["job"] for e in self.c.events("start")}
+
+    def test_the_oldest_jobs_of_a_class_are_planned(self) -> None:
         self.burst()
         self.c.tick()
-        started = {e["job"] for e in self.c.events("start")}
-        self.assertTrue(started)
-        self.assertLessEqual({f"n{i}" for i in range(5)}, started)
-        self.assertFalse(started & {f"n{i}" for i in range(200, BURST)})
+        self.assertTrue(self.started())
+        self.assertLessEqual({f"n{i}" for i in range(5)}, self.started())
+        self.assertFalse(self.started() & {f"n{i}" for i in range(200, BURST)})
 
-    def test_the_running_jobs_and_the_oldest_newest_first(self) -> None:
-        for i in range(6):
-            self.submit(f"n{i}", ["a"])
+    def new_job_in_burst(self, burst: str, prio: str) -> None:
+        """A new job of class `prio` starts in the first tick after a burst of class `burst`."""
+        self.burst(burst)
+        self.submit("new", ["new-0"], prio)
+        self.c.tick()
+        self.assertIn("new", self.started())
+
+    def test_a_new_high_job_is_planned_before_a_burst_of_medium(self) -> None:
+        self.new_job_in_burst("medium", "high")
+
+    def test_a_new_medium_job_is_planned_before_a_burst_of_low(self) -> None:
+        self.new_job_in_burst("low", "medium")
+
+    def test_a_cancel_beyond_the_planned_jobs_ends_in_the_tick(self) -> None:
+        self.burst()
+        self.submit("part", ["part-0", "part-1"])
+        self.store.request_cancel(f"n{BURST - 1}")
+        self.store.request_cancel("part", "part-0")
+        self.c.tick()
+        self.assertEqual(self.store.get_job(f"n{BURST - 1}")["state"], "cancelled")
+        part = self.store.get_job("part")
+        self.assertEqual((part["state"], [sh["state"] for sh in part["shards"]]), ("queued", ["cancelled", "ready"]))
+        # Done with its cancel, it waits its turn again.
+        self.assertNotIn("part", [j["id"] for j in self.store.tick_jobs(queue_name=QUEUE, limit=200)])
+
+    def test_the_predictor_lists_the_running_shards_in_a_burst(self) -> None:
+        self.run_24()
+        self.burst()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli.run_cli(["--home", str(self.cfg.home), "--queue", QUEUE, "predictor", "--json"]), 0)
+        got = {(r["job"], r["shard"]) for r in json.loads(out.getvalue())["running"]}
+        self.assertEqual(got, {(j, f"{j}-{i}") for j in RUNNING for i in range(6)})
+
+    def test_which_jobs_newest_first(self) -> None:
+        for i, (prio, approval) in enumerate([("medium", None), ("low", None), ("medium", None), ("low", None),
+                                              ("high", "pending"), ("low", None), ("medium", None), ("high", "approved")]):
+            self.submit(f"n{i}", ["a"], prio, approval)
         self.store.update_job_state(job_id="n0", state="done")
-        self.store.update_job_state(job_id="n4", state="running")
-        self.assertEqual([j["id"] for j in self.store.tick_jobs(queue_name=QUEUE, limit=2)], ["n4", "n2", "n1"])
-        self.assertEqual(self.store.tick_jobs(queue_name="other", limit=2), [])
+        self.store.update_job_state(job_id="n1", state="running")
+        self.store.request_cancel("n5")
+
+        def ids(limit: int, queue: str = QUEUE) -> list[str]:
+            return [j["id"] for j in self.store.tick_jobs(queue_name=queue, limit=limit)]
+
+        # The running one, the one to cancel, and by class, then age: n7; n2, n4 (unapproved), n6; n1, n3, n5.
+        self.assertEqual(ids(0), ["n5", "n1"])
+        self.assertEqual(ids(1), ["n7", "n5", "n1"])
+        self.assertEqual(ids(3), ["n7", "n5", "n4", "n2", "n1"])
+        self.assertEqual(ids(5), ["n7", "n6", "n5", "n4", "n2", "n1"])
+        self.assertEqual(ids(6), ["n7", "n6", "n5", "n4", "n3", "n2", "n1"])
+        self.assertEqual(ids(9, "other"), [])
 
 
 if __name__ == "__main__":

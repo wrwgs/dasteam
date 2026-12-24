@@ -14,6 +14,7 @@ from ..queue import source
 from ..queue.bell import dispatcher_bell, ring
 from ..queue.eventlog import QueueEventLog
 from ..queue.manifest import KeptManifest, pin_refused_team
+from ..queue.scheduler import PRIO_RANK, effective_prio
 from ..util import (
     atomic_write_bytes,
     Conflict,
@@ -383,19 +384,22 @@ class QueueMixin:
             return out
 
     def tick_jobs(self, *, queue_name: str, limit: int) -> list[dict[str, Any]]:
-        """The jobs a dispatcher's tick works on, newest first: every running job (one that has
-        started a shard), however many, and of all the queue's active jobs the oldest `limit`, by
-        `rowid`, the order they were submitted in. The tick decides from them which units on the
-        workers belong to no job, so no job with a unit may be missing; and a job once among the
-        oldest stays there until it ends, so in a steady queue these are `limit` jobs. The ids come
-        from the index on (queue, state); then the rows of these jobs only are read."""
+        """The jobs a dispatcher's tick works on, newest first (by `rowid`, the order they were
+        submitted in): every running job (one that has started a shard), however many; every job
+        with a cancel the tick has yet to act on; and of all the queue's active jobs the first
+        `limit` by the class they are scheduled in (`effective_prio`), then the oldest. The tick
+        decides from them which units on the workers belong to no job, so no job with a unit may be
+        missing. Costs one read of each active job's row, and the whole of these jobs only."""
         with self._tx(write=False) as conn:
-            ids = conn.execute(
-                "SELECT rowid AS n, id FROM jobs WHERE queue_name = ? AND state = 'running' UNION "
-                "SELECT n, id FROM (SELECT rowid AS n, id FROM jobs WHERE queue_name = ? "
-                "AND state IN ('queued', 'running') ORDER BY rowid LIMIT ?) ORDER BY n DESC",
-                (queue_name, queue_name, int(limit))).fetchall()
-            return [j for r in ids if (j := self.get_job(r["id"]))]
+            rows = [dict(r) for r in conn.execute(
+                "SELECT rowid AS n, id, state, prio, approval, cancel_requested OR EXISTS ("
+                "SELECT 1 FROM json_each(jobs.cancel_shards_json) c JOIN shards s ON s.job_id = jobs.id "
+                "AND s.shard_id = c.value WHERE s.state IN ('pending', 'ready')) AS to_cancel "
+                "FROM jobs WHERE queue_name = ? AND state IN ('queued', 'running') ORDER BY rowid DESC",
+                (queue_name,)).fetchall()]
+            first = sorted(rows, key=lambda r: (PRIO_RANK[effective_prio(r)], r["n"]))[:int(limit)]
+            ids = {r["id"] for r in first} | {r["id"] for r in rows if r["state"] == "running" or r["to_cancel"]}
+            return [j for r in rows if r["id"] in ids and (j := self.get_job(r["id"]))]
 
     def claim_result_apply(self, job_id: str, shard_id: str, *, owner: str,
                            take_over: str | None = None) -> dict[str, Any] | None:

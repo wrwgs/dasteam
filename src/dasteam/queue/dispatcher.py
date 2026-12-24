@@ -138,8 +138,9 @@ RESULT_BATCH_S = 300.0
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
 
-# The active jobs a tick works on beside the running ones: the oldest this many (`tick_jobs`). A
-# job beyond them waits, its shards unplanned, until older ones have ended.
+# The active jobs a tick works on beside the running ones and those to cancel: this many, by
+# class, then the oldest (`tick_jobs`). A job beyond them waits, its shards unplanned. The limit
+# bounds the tick: each job costs about 0.7 ms and each waiting shard at least 0.25 ms.
 TICK_JOBS = 200
 
 # `queue serve` rests at least this long between ticks.
@@ -230,8 +231,8 @@ class TickState:
     accounts: Accounts
     # The jobs a hold lets start (the queue's `hold`), None without a hold: for the plan.
     hold_allow: set[str] | None
-    # The jobs reconcile reconciles, as they were at the tick's start: every running job, and the
-    # oldest active ones up to `TICK_JOBS`. A unit of none of them is an orphan.
+    # The jobs reconcile reconciles, as they were at the tick's start (`tick_jobs`): every running
+    # job, those to cancel, and the first `TICK_JOBS` active ones. A unit of none of them is an orphan.
     jobs: list[dict[str, Any]]
     # Every worker's state, those online (`_load_workers`), and each worker's last command.
     worker_states: dict[str, dict[str, Any]]
