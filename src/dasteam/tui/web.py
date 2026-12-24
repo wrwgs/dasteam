@@ -483,6 +483,11 @@ class Dashboard:
             raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam up serve` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
+    @staticmethod
+    def bridge_path(topic: str, path: str) -> str:
+        """`path` on the bridge of a host, which serves all its teams on one address, for `topic`."""
+        return f"{path}{'&' if '?' in path else '?'}team={urllib.parse.quote(topic, safe='')}"
+
     def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
         """Relay a JSON request to the team's bridge and return its status and answer."""
         status, _ctype, raw = self.bridge_request(topic, path, body, timeout)
@@ -510,7 +515,7 @@ class Dashboard:
         if headers:
             req_headers.update(headers)
         try:
-            conn.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body).encode(),
+            conn.request("GET" if body is None else "POST", self.bridge_path(topic, path), body=None if body is None else json.dumps(body).encode(),
                          headers=req_headers)
             resp = conn.getresponse()
             return resp.status, resp.headers, resp.read()
@@ -733,7 +738,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 cols, rows = 80, 24
             try:
                 url, token = dash.bridge(topic)
-                upstream = websocket.connect(url, f"{target}?cols={cols}&rows={rows}",
+                upstream = websocket.connect(url, dash.bridge_path(topic, f"{target}?cols={cols}&rows={rows}"),
                                              headers={"Authorization": f"Bearer {token}"})
             except (NotFound, Conflict) as e:
                 self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)

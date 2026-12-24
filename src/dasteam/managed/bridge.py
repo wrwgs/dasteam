@@ -1,6 +1,7 @@
-"""`dasteam managed serve`: the terminal bridge of a managed team's host.
+"""`dasteam managed serve`: the terminal bridge of a host with managed teams.
 
-It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
+One process on one port serves every managed team of the host (`HostBridge`), each through a `Bridge`
+of its own; a request is for the team whose bridge token it carries, and names it (`?team=T`). It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
@@ -8,7 +9,7 @@ images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer
 subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
 STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
-never starts the tmux server: it holds only tmux clients, so restarting it detaches viewers and
+never starts a tmux server: it holds only tmux clients, so restarting it detaches viewers and
 nothing else. Every request carries the team's bridge token (`Authorization: Bearer ...`).
 """
 
@@ -42,7 +43,7 @@ from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_
 from ..config import DasteamConfig, load_config
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
 from . import websocket
-from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
+from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
@@ -74,7 +75,7 @@ FILE_PATH = r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)"
 
 
 def lock_name(host: str) -> str:
-    """One bridge per host: it serves that host's tmux server."""
+    """One bridge per host: it serves the tmux servers of all its managed teams."""
     return f"managed-{host}.lock"
 
 
@@ -252,6 +253,8 @@ class _PaneTracker:
 
 
 class Bridge:
+    """What the host's bridge does for one managed team: the one `managed` is on."""
+
     def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
                  interval_s: float = STATE_INTERVAL_S, screen_interval_s: float = SCREEN_INTERVAL_S,
                  classifier: Callable[[str, str], ScreenState | None] = classify_screen) -> None:
@@ -306,10 +309,15 @@ class Bridge:
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def refresh(self) -> None:
-        """Read the host's team again (it may be created, re-created or destroyed meanwhile) and
-        record where this bridge listens in it; and the configuration, when it changed."""
+        """Read the team again (it may be created, re-created or destroyed meanwhile) and record
+        where this bridge listens in it; and the configuration, when it changed."""
         self.reload_config()
-        team = self.store.managed_team(host=self.mg.host)
+        if self.mg.topic is None:
+            team = self.store.managed_team(host=self.mg.host)
+        else:
+            team = self.store.managed_team(topic=self.mg.topic)
+            if team is not None and team["host"] != self.mg.host:
+                team = None
         if team is not None and self.url and team.get("bridge_url") != self.url:
             team = self.store.update_managed_team(host=self.mg.host, topic=team["topic"], bridge_url=self.url)
         if team is not None:
@@ -423,6 +431,15 @@ class Bridge:
             return False
         given = (header or "").removeprefix("Bearer ").strip()
         return bool(given) and secrets.compare_digest(given, str(team["bridge_token"]))
+
+    def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
+        """This team's bridge when the request carries its token and names no other team."""
+        if not self.authorized(authorization) or (topic and topic.lower() != (self.team or {}).get("topic")):
+            return None
+        return self
+
+    def serves_a_team(self) -> bool:
+        return self.team is not None
 
     def control_lock(self, name: str) -> threading.Lock:
         with self._controls_lock:
@@ -800,6 +817,83 @@ class Bridge:
             os.close(master)
 
 
+class HostBridge:
+    """The bridge of a host: a `Bridge` per managed team there, all on one address. The teams are
+    read again every `interval_s`, so one created or destroyed meanwhile is served or dropped. Each
+    team's state is published by a thread of its own: a tmux server that does not answer delays its
+    team only."""
+
+    def __init__(self, store: Any, config: DasteamConfig, *, host: str | None = None,
+                 interval_s: float = STATE_INTERVAL_S, managed: Callable[[str], Managed] | None = None) -> None:
+        self.store = store
+        self.config = config
+        self.host = host or managed_host(os.environ)
+        self._managed = managed or (lambda topic: Managed(store, config, topic=topic, host=self.host))
+        self.interval_s = interval_s
+        self.url: str | None = None
+        self.stop = threading.Event()
+        self.started = now_ts()
+        self.code = code_files()
+        self._file_save_lock = threading.Lock()  # one for all teams: their members can share a directory
+        self._lock = threading.Lock()
+        self.bridges: dict[str, Bridge] = {}
+        self._publishers: dict[str, threading.Thread] = {}
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Serve the host's managed teams as they are now."""
+        topics = [t["topic"] for t in self.store.list_managed_teams() if t["host"] == self.host]
+        with self._lock:
+            for topic in topics:
+                bridge = self.bridges.get(topic)
+                if bridge is None:
+                    bridge = Bridge(self.store, self.config, managed=self._managed(topic), interval_s=self.interval_s)
+                    # The process's own, whenever the team was made.
+                    bridge.started, bridge.code = self.started, self.code
+                    bridge._file_save_lock = self._file_save_lock
+                    self.bridges[topic] = bridge
+                if bridge.url != self.url:
+                    bridge.url = self.url
+                    bridge.refresh()
+            for gone in [t for t in self.bridges if t not in topics]:
+                self.bridges.pop(gone).stop.set()
+                self._publishers.pop(gone, None)
+
+    def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
+        """The team a request is for: the one whose token it carries, which is the one it names (a
+        dashboard from before teams shared a host names none)."""
+        with self._lock:
+            bridges = list(self.bridges.values())
+        return next((b for b in bridges if b.for_request(authorization, topic) is not None), None)
+
+    def serves_a_team(self) -> bool:
+        with self._lock:
+            return any(b.serves_a_team() for b in self.bridges.values())
+
+    def run_publisher(self) -> None:
+        """Until `stop`: keep up with the host's teams, with a publisher running for each."""
+        while not self.stop.is_set():
+            try:
+                self.refresh()
+            except StoreBusy:
+                pass
+            except Exception as e:  # never let one bad tick end the bridge
+                print(f"dasteam managed serve: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            with self._lock:
+                for topic, bridge in self.bridges.items():
+                    if topic not in self._publishers:
+                        thread = threading.Thread(target=bridge.run_publisher, name=f"managed-state-{topic}", daemon=True)
+                        self._publishers[topic] = thread
+                        thread.start()
+            self.stop.wait(self.interval_s)
+        with self._lock:
+            for bridge in self.bridges.values():
+                bridge.stop.set()
+            publishers = list(self._publishers.values())
+        for thread in publishers:
+            thread.join(5)
+
+
 def read_for_bridge(kind: str, cwd: str, path: str) -> dict[str, Any]:
     """`dasteam managed read`: what another host's bridge shows of a file here (`Bridge._remote_read`)."""
     p = Bridge._member_path(Path(cwd), path)
@@ -815,7 +909,7 @@ def read_for_bridge(kind: str, cwd: str, path: str) -> dict[str, Any]:
             "edit_error": "files of a member on another host are shown read-only"}
 
 
-def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
+def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "dasteam-bridge"
         protocol_version = "HTTP/1.1"
@@ -841,19 +935,22 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 self.send_header("ETag", etag)
             self.end_headers()
 
-        def _authorized(self) -> bool:
-            if bridge.team is None:
+        def _bridge(self) -> Bridge | None:
+            """The bridge of the team the request is for; None when it was refused here."""
+            if not served.serves_a_team():
                 self.close_connection = True
-                self._json({"error": f"{bridge.mg.host} has no managed team"}, 503)
-                return False
-            if not bridge.authorized(self.headers.get("Authorization")):
+                self._json({"error": "this host has no managed team"}, 503)
+                return None
+            topic = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("team") or [None])[0]
+            bridge = served.for_request(self.headers.get("Authorization"), topic)
+            if bridge is None:
                 self.close_connection = True
                 self._json({"error": "bridge token required"}, 403)
-                return False
-            return True
+            return bridge
 
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
-            if not self._authorized():
+            bridge = self._bridge()
+            if bridge is None:
                 return
             path, _, query = self.path.partition("?")
             if path == "/state":
@@ -925,7 +1022,8 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802 (http.server API)
             self.close_connection = True
-            if not self._authorized():
+            bridge = self._bridge()
+            if bridge is None:
                 return
             path = self.path.split("?", 1)[0]
             save = re.fullmatch(FILE_PATH, path)
@@ -965,7 +1063,7 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def make_server(bridge: Bridge, listen: str) -> ThreadingHTTPServer:
+def make_server(bridge: Bridge | HostBridge, listen: str) -> ThreadingHTTPServer:
     host, port = parse_listen(listen)
     server = ThreadingHTTPServer((host, port), make_handler(bridge))
     server.daemon_threads = True
@@ -976,20 +1074,20 @@ def make_server(bridge: Bridge, listen: str) -> ThreadingHTTPServer:
 
 
 def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None) -> int:
-    bridge = Bridge(store, config)
+    bridge = HostBridge(store, config)
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
     publisher.start()
-    team = bridge.team["topic"] if bridge.team else "none yet"
+    teams = ", ".join(bridge.bridges) or "none yet"
     try:
         serve_until_signalled(
-            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True), stop=stop,
+            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (teams: {teams})", flush=True), stop=stop,
         )
     finally:
         bridge.stop.set()
         server.server_close()
-        publisher.join(5)
+        publisher.join(10)
     return 0
 
 
-__all__ = ["Bridge", "DEFAULT_LISTEN", "SCREEN_INTERVAL_S", "UNRESPONSIVE_LOOKS", "configured_listen", "lock_name", "make_server", "serve_bridge"]
+__all__ = ["Bridge", "DEFAULT_LISTEN", "HostBridge", "SCREEN_INTERVAL_S", "UNRESPONSIVE_LOOKS", "configured_listen", "lock_name", "make_server", "serve_bridge"]

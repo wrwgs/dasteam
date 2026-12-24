@@ -17,7 +17,7 @@ from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
-from ..managed.team import state_name as managed_state_name
+from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
 from ..store.alerts import AlertRouter
@@ -817,8 +817,7 @@ class TeamMonitor:
         keys: set[str] = set()
         unknown: set[str] = set()
         for team in self.store.list_managed_teams():
-            name = managed_state_name(team["host"])
-            state = next((r for r in self.store.current_services(prefix=name) if r.get("name") == name), None)
+            state = published_state(self.store, team)
             if state is None:
                 unknown.add(team["topic"])
                 continue
@@ -844,7 +843,7 @@ class TeamMonitor:
         self, fired: list[dict[str, Any]], everyone: list[dict[str, Any]]
     ) -> tuple[set[str], set[str]]:
         """Managed teams: act on pane states published by each host's bridge (`screens` in
-        `managed:<host>:state`, docs/managed.md, "Pane watching").
+        `managed:<host>:<topic>:state`, docs/managed.md, "Pane watching").
 
         Each state must hold for at least `PANE_MIN_LOOKS` (2) consecutive looks so a prompt
         answered within two minutes raises nothing. `permission`, `limit` and `login` alert the
@@ -874,8 +873,7 @@ class TeamMonitor:
         for team in self.store.list_managed_teams():
             topic = str(team["topic"])
             host = str(team["host"])
-            name = managed_state_name(host)
-            state = next((r for r in self.store.current_services(prefix=name) if r.get("name") == name), None)
+            state = published_state(self.store, team)
             if state is None or not isinstance(state.get("screens"), dict):
                 unknown.add(topic)
                 continue
