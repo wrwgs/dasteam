@@ -62,6 +62,7 @@ from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import derive, write_sets_overlap
 from .mem_spread import W_ALL, Fit, MemSpread, rows_version, run_id
+from .workload_model import model_profile
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -264,7 +265,9 @@ class History:
         return got[1]
 
     def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
-        workload = row.get("key_workload") if self.cfg.workload_identity else None
+        """The keys a run is filed under: its command, and its workload when `memory_key` would key
+        a shard of its profile (its family's, `model_profile`) by it: one condition for both."""
+        workload = row.get("key_workload") if self.cfg.workload_enabled(model_profile(row)) else None
         return (row["key_exact"], workload) if workload else (row["key_exact"],)
 
     def memory_key(self, spec: dict[str, Any]) -> str:
@@ -1066,7 +1069,8 @@ def apply_spec(base: dict[str, Any], workspace: str, host: str) -> dict[str, Any
             "apply": True, "cmd": ["dasteam-apply", base["id"]], "cwd": workspace, "cores": 1,
             "expected_s": 2.0, "timeout_s": None, "long": None, "requires": [], "pools": {}, "mem_gib": 0.25,
             "mem_cap_gib": None, "idempotent": True,
-            "key_exact": APPLY_KEY, "key_family": APPLY_KEY, "profile": APPLY_KEY, "workload": None}
+            "key_exact": APPLY_KEY, "key_family": APPLY_KEY, "profile": APPLY_KEY, "workload": None,
+            "key_workload": None}
 
 
 def result_writers(job: dict[str, Any]) -> dict[str, list[str]]:
