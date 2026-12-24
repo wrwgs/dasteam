@@ -81,15 +81,17 @@ Accept the channel at startup, join, and arm the usual `msg wait`. If the whole 
 - *At the launch*, a member's call of the tool that starts a sub-agent is refused unless its prompt begins with ``You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.`` and that open task belongs to that sub-agent and has goal, done-criterion and cap. Text after the line passes: the task is the brief, extra context is fine. Codex's spawn tool with a `task_name` may show hooks its message only encrypted; there `<Parent>.<task_name>` must have such a task.
 - *In the sub-agent*, every call is refused until it is registered with such a task, except `msg brief` and `msg join`, loading a skill or a tool definition, and handing back its answer. A sub-agent that is resumed after it ended has lost its registration and its open tasks (they went to its parent), so it needs a task again.
 
-It only refuses, and says what to do instead. The CLIs' own helpers (`HELPER_TYPES`) pass. It fails open, and `DASTEAM_SUBAGENT_GUARD=off` disables it; `msg` and `queue` refuse the sub-agent all the same. For a member's own calls the hook's shell line ends without starting dasteam.
+It only refuses, and says what to do instead. The CLIs' own helpers (`HELPER_TYPES`) pass. It fails open, also when the store has not answered after 2 seconds, and `DASTEAM_SUBAGENT_GUARD=off` disables it; `msg` and `queue` refuse the sub-agent all the same. For a member's own calls the hook's shell line ends without starting dasteam.
 
 What each CLI cannot block:
 
 | CLI | At the launch | In the sub-agent | `msg` and `queue` | Not blocked |
 |---|---|---|---|---|
 | Claude Code | yes | yes | yes | sub-agents that something other than the Agent tool starts (a workflow) are stopped in the sub-agent, not at the launch |
-| Codex | yes | yes | yes | calls Codex runs no hooks for: its hosted tools such as web search, and input to a shell session that is already open; a sub-agent's text answer. Codex skips a new or changed hook until the user trusts it (`/hooks`, or the prompt at the next start): until then only `msg` and `queue` refuse |
+| Codex | yes | yes | yes | calls Codex runs no hooks for: its hosted tools such as web search, input to a shell session that is already open, and a code-mode script itself (the tools the script calls are checked one by one); a sub-agent's text answer. All of it, while the user has not trusted the hooks (below): then only `msg` and `queue` refuse |
 | agy, Grok Build | no | no | yes | the launch, and the files a sub-agent reads and edits without a brief: dasteam has only a Stop hook there, and the monitor does not see their sub-agents either |
+
+**Codex hook trust** (seen on Codex 0.172). Codex skips a new or changed hook, dasteam's Stop and SubagentStart/SubagentStop hooks included, until the user trusts it. The terminal UI asks at its start ("Hooks need review"), and `/hooks` does so later; `codex exec` skips the hooks without a word. The trust is stored in `$CODEX_HOME/config.toml` by the path of the hooks file and a hash of each hook, so every home, and every hook whose definition changes, needs it again; a dasteam update that leaves the hook's command alone does not. `dasteam hook trust codex` lists dasteam's hooks with their state and exits 1 when Codex skips any. A sub-agent that got no "Team mailbox" notice at its start is a sign of the same. Only the user trusts hooks.
 
 On every CLI, a sub-agent that names itself as its parent (`--as`, `--who`) to `msg` and `queue` is not told apart from it.
 

@@ -13,11 +13,14 @@ import os
 import socket
 import stat
 import struct
+import subprocess
+import threading
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
 from .. import __version__
+from ..util import ServiceUnavailable
 
 MAX_WAKE_PROMPT_BYTES = 1000
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -178,3 +181,38 @@ def thread_status(thread_id: str, *, socket_path: Path | None = None, timeout_s:
     res = wake_codex_thread(thread_id=thread_id, prompt="", socket_path=socket_path, check_only=True,
                             timeout_s=timeout_s)
     return res.get("status")
+
+
+def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
+    """Dasteam's hooks as Codex finds them for a session in `cwd` (`$CODEX_HOME` and the project), each
+    with its `event`, its `source` file and its `state`. Codex runs only those `trusted` or `managed` and
+    skips the others: `untrusted` (new), `modified` since the user trusted it, or `disabled`. The answer
+    comes from a short-lived `codex app-server`; it changes no trust."""
+    requests = (
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "dasteam", "version": __version__}}},
+        {"method": "initialized"},
+        {"id": 2, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
+    )
+    reply: dict[str, Any] = {}
+    try:
+        with subprocess.Popen(["codex", "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) as proc:
+            assert proc.stdin and proc.stdout
+            limit = threading.Timer(timeout_s, proc.kill)
+            limit.start()
+            try:
+                proc.stdin.write("".join(json.dumps(r) + "\n" for r in requests))
+                proc.stdin.flush()  # left open: the server ends with its input
+                reply = next((r for r in map(json.loads, proc.stdout) if r.get("id") == 2), {})
+            finally:
+                limit.cancel()
+                proc.kill()
+    except (OSError, ValueError) as e:
+        raise ServiceUnavailable(f"cannot ask Codex for its hooks: {e}") from e
+    if "result" not in reply:
+        why = (reply.get("error") or {}).get("message") or "no answer from `codex app-server`"
+        raise ServiceUnavailable(f"cannot ask Codex for its hooks: {why}")
+    return [{"event": h["eventName"], "source": h["sourcePath"],
+             "state": h["trustStatus"] if h["enabled"] else "disabled"}
+            for entry in reply["result"]["data"] for h in entry["hooks"]
+            if "dasteam" in (cmd := h.get("command") or "") and " hook " in cmd]

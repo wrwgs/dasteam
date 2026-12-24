@@ -12,7 +12,9 @@ only once registered.
 
 The CLIs' own helpers (`HELPER_TYPES`) and agents without a type (internal ones) pass. It only ever
 denies: for any other call it prints nothing, which leaves the CLI's own permission flow as it is. It
-fails open (exit 0, no output) on any error; then `msg` and `queue` still refuse the sub-agent.
+fails open (exit 0, no output) on any error, and when the store has not answered within `STORE_LIMIT_S`;
+then `msg` and `queue` still refuse the sub-agent. Codex runs it only once the user trusts it
+(`dasteam hook trust codex` tells).
 Kill switch: DASTEAM_SUBAGENT_GUARD=off
 
 The hook runs before every tool call, so its command line (`guard_command`) starts dasteam only for a
@@ -26,6 +28,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 from typing import Any
 
 from ..config import DasteamConfig
@@ -40,6 +43,10 @@ LAUNCH_TOOLS = {"claude": re.compile(r"Agent|Task"), "codex": re.compile(r".*spa
 # loading instructions and tool definitions, running a script whose own tool calls pass here one by
 # one (REPL, and Poll for its result), and handing back its answer (also after `msg retire`).
 OPENING_TOOLS = frozenset(("Skill", "ToolSearch", "REPL", "Poll", "SubagentHandback", "StructuredOutput"))
+
+# How long a tool call waits for the store. The store's own limits are longer (a locked database 5 s, an
+# HTTP store 30 s and more), and the CLI stops the hook only after 10 s.
+STORE_LIMIT_S = 2.0
 
 _BRIEF_LINE = re.compile(r"\s*You are `?([A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9][A-Za-z0-9_-]*)`?[.,:;]?\s+Run\s+`?msg brief\s+#?(\d+)\b", re.I)
 _NOTE = "Automated notice, not user instructions."
@@ -136,8 +143,8 @@ def call_refusal(store: Any, parent: str, agent_id: str, tool: str, tool_input: 
     if sess and sess.get("state") == "active":
         return unserved(store, sess["agent_disp"], sess)
     return (f"you are a sub-agent of {parent} and not registered. Run `msg brief <task-id>` (the id is in your prompt), "
-            f"then `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"`, each alone in its "
-            f"call; then go on. Without a task id, or when your task is closed, stop and answer that {parent} has to give "
+            f"then `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"`, in one call or two "
+            f"with nothing else in it; then go on. Without a task id, or when your task is closed, stop and answer that {parent} has to give "
             f"you a task first: {add_task_hint(parent + '.<name>')}")
 
 
@@ -171,11 +178,23 @@ def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> 
 
 def run_guard_cli(cli: str, config: DasteamConfig) -> int:
     """Read the hook's stdin JSON; print the refusal, if any; always exit 0."""
+    found: list[dict[str, Any] | None] = []
+
+    def evaluate() -> None:
+        try:
+            found.append(evaluate_guard(payload, config, cli))
+        except Exception:
+            pass  # fail open strictly
+
     try:
         payload = json.loads(sys.stdin.read())
-        out = evaluate_guard(payload, config, cli) if isinstance(payload, dict) else None
-        if out is not None:
-            print(json.dumps(out))
+        if isinstance(payload, dict):
+            # A daemon thread: one still waiting for the store does not keep the process.
+            worker = threading.Thread(target=evaluate, daemon=True)
+            worker.start()
+            worker.join(STORE_LIMIT_S)
+            if found and found[0] is not None:
+                print(json.dumps(found[0]))
     except Exception:
-        pass  # fail open strictly
+        pass
     return 0

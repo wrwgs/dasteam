@@ -6,10 +6,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +31,7 @@ REGISTERS = (
     "msg --as Priam.scout brief 12", "msg --json brief 12", "/opt/x/bin/msg join --as Priam.scout 2>&1",
     "cd /a && msg brief 12", "DASTEAM_AS=Priam.scout msg brief 12 2>/dev/null; msg join \\\n --as Priam.scout",
     "msg brief 12\nmsg join --status 'two\nlines'",
+    "msg brief 12 && msg join --as Priam.scout --subagent-id a-1 --status 'read'",
 )
 OTHERS = (
     "ls", "", None, 7, "cd /a", "msg send --to Priam x", "msg", "msg --as brief send x", "msg brief 12; ls",
@@ -180,7 +185,9 @@ class TestSubagentGuard(unittest.TestCase):
         call = {"cli": "codex", "session_id": "c-sid", "agent_type": "default"}
         for tool, tool_input in (("Bash", {"command": "ls"}), ("apply_patch", {"command": "x"})):
             self.assertIn("msg join --as Hector.<name> --subagent-id a-1", self.inside(tool, tool_input, **call))
-        for command in ("msg brief 1", "bash -lc 'msg brief 1'"):
+        chained = "msg brief 1 && msg join --as Hector.scout --subagent-id a-1 --status 'x'"
+        self.assertIn("in one call or two", self.inside("Bash", {"command": "ls"}, **call))
+        for command in ("msg brief 1", "bash -lc 'msg brief 1'", chained, f'bash -lc "{chained}"'):
             self.assertEqual(self.inside("Bash", {"command": command}, **call), "")
         self.assertIn("not registered", self.inside("Bash", {"command": "bash -lc 'msg brief 1; ls'"}, **call))
 
@@ -194,6 +201,34 @@ class TestSubagentGuard(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DASTEAM_SUBAGENT_GUARD": "off"}):
             self.assertEqual(self.launch("Find it."), "")
             self.assertEqual(self.inside("Bash", {"command": "ls"}), "")
+
+    def timed(self, *args: str) -> tuple[str, float]:
+        """What the hook's own process prints about a launch without a brief, and how long it took."""
+        launch = {"session_id": "p-sid", "tool_name": "Agent", "tool_input": {"prompt": "Find it."}}
+        begin = time.monotonic()
+        res = subprocess.run([sys.executable, str(BIN), *args, "hook", "subagent-guard", "claude"],
+                             input=json.dumps(launch), capture_output=True, text=True, timeout=60)
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        return res.stdout, time.monotonic() - begin
+
+    def test_a_store_that_does_not_answer_lets_the_call_pass_within_the_limit(self) -> None:
+        self.assertIn("deny", self.timed("--home", str(self.home))[0])  # the control: a store that answers
+        with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts, never replies; its own limit is 30 s
+            out, took = self.timed("--url", f"http://127.0.0.1:{silent.getsockname()[1]}")
+        self.assertEqual(out, "")
+        self.assertGreater(took, 1.9)
+        self.assertLess(took, 8)
+
+    def test_a_locked_database_lets_the_call_pass_within_the_limit(self) -> None:
+        self.store.close()
+        lock = sqlite3.connect(self.home / "state.db", isolation_level=None)
+        self.addCleanup(lock.close)
+        lock.execute("PRAGMA locking_mode=EXCLUSIVE")
+        lock.execute("BEGIN EXCLUSIVE")
+        with mock.patch("dasteam.adapters.subagent_guard.STORE_LIMIT_S", 0.5):
+            begin = time.monotonic()
+            self.assertEqual(self.launch("Find it."), "")
+            self.assertLess(time.monotonic() - begin, 4)  # the database's own limit is 5 s
 
     def shell(self, command: str, payload: dict[str, object]) -> str:
         res = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30)
@@ -223,6 +258,47 @@ class TestSubagentGuard(unittest.TestCase):
                 self.assertEqual(entry["matcher"], "*")
         for cli in ("claude", "codex"):
             self.assertIn(f"{cli} sub-agent guard unchanged", "\n".join(actions))
+        self.assertIn("`dasteam hook trust codex`", "\n".join(actions))
+        self.assertNotIn("hook trust", "\n".join(install_cli_integrations(["claude"], home_dir=home)))
+
+    def trust(self, answer: str, *args: str) -> tuple[int, str, str]:
+        """`dasteam hook trust codex` against a `codex` whose app-server prints `answer` to the third request."""
+        bin_dir = self.tmp / "codex-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "answer").write_text(answer + "\n", encoding="utf-8")
+        codex = bin_dir / "codex"
+        codex.write_text(f"#!/bin/sh\nread a; echo '{{\"id\":1,\"result\":{{}}}}'; read b; read c\n"
+                         f"case \"$1$c\" in app-server*hooks/list*) cat '{bin_dir}/answer';; esac\n", encoding="utf-8")
+        codex.chmod(0o755)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:/usr/bin:/bin"}), redirect_stdout(out), redirect_stderr(err):
+            code = run_cli([*args, "hook", "trust", "codex"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_hook_trust_tells_which_hooks_codex_skips(self) -> None:
+        def answer(**states: str) -> str:
+            hooks = [{"eventName": event, "sourcePath": "/h/hooks.json", "command": f"/d/bin/dasteam hook {event} codex",
+                      "enabled": state != "off", "trustStatus": "trusted" if state == "off" else state}
+                     for event, state in states.items()]
+            other = {"eventName": "stop", "sourcePath": "/h/hooks.json", "command": "beep", "enabled": True,
+                     "trustStatus": "untrusted"}  # not dasteam's: not listed
+            return json.dumps({"id": 2, "result": {"data": [{"cwd": "/", "hooks": [*hooks, other]}]}})
+
+        code, out, _ = self.trust(answer(stop="trusted", preToolUse="managed"))
+        self.assertEqual((code, out), (0, "stop: trusted (/h/hooks.json)\npreToolUse: managed (/h/hooks.json)\n"))
+        code, out, _ = self.trust(answer(stop="trusted", preToolUse="untrusted", subagentStart="modified", subagentStop="off"))
+        self.assertEqual(code, 1)
+        self.assertIn("preToolUse: untrusted", out)
+        self.assertIn("subagentStop: disabled", out)
+        self.assertIn("Codex skips 3 of 4", out)
+        code, out, _ = self.trust(answer())
+        self.assertEqual((code, "no dasteam hooks" in out), (1, True))
+        code, out, _ = self.trust(answer(stop="modified"), "--json")
+        self.assertEqual((code, json.loads(out)[0]["state"]), (1, "modified"))
+        for bad in ("", json.dumps({"id": 2, "error": {"message": "unknown method"}})):
+            code, out, err = self.trust(bad)
+            self.assertEqual((code, out), (69, ""))
+            self.assertIn("cannot ask Codex for its hooks", err)
 
 
 if __name__ == "__main__":
