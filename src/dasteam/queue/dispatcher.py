@@ -159,6 +159,12 @@ TICK_JOBS = 200
 # `queue serve` rests at least this long between ticks.
 MIN_REST_S = 0.5
 
+# After a tick that changed a row only the next tick acts on (`Dispatcher._tick_again`) the next
+# one follows at once, without the rest: at most this many in a row, so that rows that keep
+# changing (two rules that undo each other) cost this many ticks per rest and never a busy loop.
+# A chain needs one per row, and the end of the row itself wakes the dispatcher.
+MAX_IMMEDIATE_TICKS = 8
+
 # Admission ignores a busy flag (`last_tick.busy`) from a tick older than this: with the
 # dispatcher down, a stale flag must not refuse every submission.
 BUSY_STALE_S = 60.0
@@ -438,6 +444,11 @@ class Dispatcher:
         self._host_waits_logged: dict[str, Any] | None = None
         self._host_waits_ticks = HOST_WAITS_EVERY_TICKS
         self._stop = False
+        # Whether this tick changed a row that only the next tick acts on: made ready or asked for
+        # after the plan, or ended after the job's DAG was advanced. Nobody rings for the
+        # dispatcher's own writes, so `serve` then ticks again at once. Set where a row changes,
+        # never by a row that merely waits.
+        self._tick_again = False
         # Admission control state (`last_tick.busy`, see `_admission`); read from the last tick
         # published before this dispatcher started, so a restart keeps the episode and the counts.
         self._busy: dict[str, Any] | None = None
@@ -1184,6 +1195,7 @@ class Dispatcher:
                                   **({"via": f"fetch:{src}"} if src is not None else {}))
             if shards or builds:
                 self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
+                self._tick_again = True  # the next plan starts them
 
     def _fail_unbuildable(self, jobs_by_id: dict[str, dict[str, Any]], keys: list[tuple[str, str]],
                           now: float) -> None:
@@ -1202,6 +1214,7 @@ class Dispatcher:
             self.store.update_job_state(job_id=job_id, shards=[{
                 "shard_id": sid, "state": "failed", "ended_at": now, "blocked_why": "host-build-failed"}],
                 build_hosts=builds)
+            self._tick_again = True  # the shards after it, and its job's end
 
     def _end_instances(self, job: dict[str, Any], now: float) -> list[dict[str, Any]]:
         """Once every shard of the job's own has ended, its instance rows (builds run again on a
@@ -1218,6 +1231,7 @@ class Dispatcher:
                 if sh["shard_id"] not in (job.get("cancel_shards") or []):
                     self.store.request_cancel(job["id"], sh["shard_id"])
                     job.setdefault("cancel_shards", []).append(sh["shard_id"])
+                    self._tick_again = True  # it is stopped there, and the job ends
                 continue
             sh["state"], sh["ended_at"] = "cancelled", now
             updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
@@ -1263,6 +1277,7 @@ class Dispatcher:
                                   host=instance_host(sid))
             if shards:
                 self.store.update_job_state(job_id=job["id"], shards=shards, build_hosts=builds)
+                self._tick_again = True  # the next plan places the rest without them
 
     def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
                    tree: str | None = None, *, via: str | None | bool = False,
@@ -1420,12 +1435,14 @@ class Dispatcher:
         instances, updates = [], []
         for sh in list(job["shards"]):
             res = sh.get("result")
-            if (sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit")
-                    or sh["shard_id"] in unstored):
-                continue  # only a done writer's stored result is applied (`_take_result`)
+            if sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit"):
+                continue  # only a done writer's result is applied (`_take_result`)
             ap = res.get("apply")
             if ap and not (ap.get("state") == "applying" and is_apply_of(ap.get("owner"), sh["shard_id"])):
                 continue  # it has its outcome, or `queue apply` holds it
+            if sh["shard_id"] in unstored:
+                self._tick_again = True  # stored at the end of this pass, claimed in the next
+                continue
             aid = str(ap["owner"]) if ap else None
             if aid is None:
                 host = self._apply_host(job, online_workers)
@@ -1568,6 +1585,7 @@ class Dispatcher:
                                    "blocked_why": None, "tree": "host"})
                     self.events.event("build_shared", now, job=job["id"], who=job["who"], shard=sid, host=host,
                                       key=keys[sid])
+                    self._tick_again = True  # the shards after it: the DAG was advanced before
                     continue
                 other = next((j for (c, k, _h), j in sorted(building.items()) if c == jk.lease_of(sid) and k == keys[sid]
                               and j != job["id"]), None)
@@ -1728,20 +1746,21 @@ class Dispatcher:
             print(f"queue: result of {what} not delivered: {e}", file=sys.stderr, flush=True)
             return False
 
-    def _flush_held_results(self, jobs: list[dict[str, Any]], now: float) -> None:
-        """Mail the held results (see `_notify_job_terminal`) of each submitter with no job in
-        `jobs` (this tick's, with their new states) still queued or running, or whose oldest is
-        RESULT_BATCH_S old: one mail per recipient and team, one line per job. A lone result
-        keeps the format of a single result. Held results outlive a dispatcher restart."""
+    def _flush_held_results(self, now: float) -> None:
+        """Mail the held results (see `_notify_job_terminal`) of each submitter with no job still
+        queued or running in the queue (`who_active`: of all its jobs in the store, not only this
+        tick's), or whose oldest is RESULT_BATCH_S old: one mail per recipient and team, one line
+        per job. A lone result keeps the format of a single result. Held results outlive a
+        dispatcher restart. A store that does not name `who_active` (an older store server) holds each result
+        until RESULT_BATCH_S, as for an active submitter."""
         held = self.store.held_queue_results(queue_name=self.queue_name)
         if not held:
             return
-        active = {str(j["who"]).lower() for j in jobs if j["state"] in ("queued", "running")}
         by_who: dict[str, list[dict[str, Any]]] = {}
         for h in held:
             by_who.setdefault(str(h["who"]).lower(), []).append(h)
-        for who, rows in by_who.items():
-            if who in active and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
+        for rows in by_who.values():
+            if rows[0].get("who_active", True) and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
                 continue
             by_dest: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for r in rows:
@@ -1931,6 +1950,7 @@ class Dispatcher:
         workers and their commands (kills carried over from the last one); and a sweep of the git
         server, when due."""
         now = now_ts()
+        self._tick_again = False
         self._keys_of = {}  # each job's keys, once this tick (`_job_keys`)
         self._write_lease()
         history = self._current_history(now)
@@ -1973,7 +1993,7 @@ class Dispatcher:
         running_seen = 0
         for job in st.jobs:
             running_seen += self._reconcile_job(st, job)
-        self._flush_held_results(st.jobs, st.now)
+        self._flush_held_results(st.now)
         # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
         running_keys = {(j["id"], sh["shard_id"]) for j in st.jobs for sh in j["shards"] if sh["state"] == "running"}
         self._credit.retain(running_keys)
@@ -2548,6 +2568,8 @@ class Dispatcher:
                          or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) not in st.online_workers))):
                 sh["state"], sh["ended_at"] = "cancelled", st.now
                 jr.shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": st.now})
+                if PACK_MARK in sh["shard_id"]:
+                    self._tick_again = True  # the fetch that waits for it: the DAG was advanced before
         # The build runs that ended or went back to wait this tick (`build_hosts`).
         ended: dict[str, str] = {}
         for u in jr.shard_updates:
@@ -3065,6 +3087,7 @@ class Dispatcher:
         except ValueError:
             pass
 
+        immediate = 0  # the ticks since the last rest that followed at once (`_tick_again`)
         try:
             while not self._stop:
                 try:
@@ -3072,6 +3095,7 @@ class Dispatcher:
                 except StoreBusy as e:
                     if once:
                         raise
+                    immediate = 0
                     # Transient; a retried tick reconciles like a dispatcher restart.
                     print(f"queue serve: store busy, retrying next tick: {e}", file=sys.stderr, flush=True)
                     time.sleep(max(0.5, interval_s))
@@ -3080,6 +3104,10 @@ class Dispatcher:
                     return 0
                 if drain and summary["running_shards"] == 0:
                     return 0
+                if self._tick_again and immediate < MAX_IMMEDIATE_TICKS:
+                    immediate += 1
+                    continue
+                immediate = 0
                 self._rest(interval_s)
             return 0
         finally:

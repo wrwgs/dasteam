@@ -103,7 +103,7 @@ On every CLI, a sub-agent that names itself as its parent (`--as`, `--who`) to `
 - **No double reads.** A wake prints the bodies inline when the batch is at most 2 KB and 3 messages; above that, one headline each, read selectively with `msg read`. A body over `inline_body_limit` (4 KB) is stored as an artifact with a preview, path and SHA-256.
 - **Acknowledgements are not mail.** `msg ack` records receipt and moves a linked `assigned` task to `acked` without waking anyone. `msg send` refuses acknowledgement mail (`--kind ack`, or a short body that opens with Ack, Received, Thanks, Noted, ... and asks nothing); `--force "<reason>"` overrides and leads the body with the reason.
 - **Routing by need.** A low-traffic member (an architect, or one marked with `msg quiet`) gets no `note` and no `--cc`, and a broadcast passes it by, unless `--force "<reason>"`. Kinds `request` and `task` carry a task (`--task`, or `--new-task TITLE`). `msg standby` is passive mail. `msg send` notes on stderr when every recipient already has a message the body cites.
-- **Senders.** A session that has not joined a topic cannot post into it, `--force` or not; session-less identities (the queue, the monitor, scripts) are exempt.
+- **Senders.** A session that has not joined a topic cannot post into it, and a joined member addressing a recipient active only in another team without `--team` is refused (storing nothing, pointing to `--team`), `--force` or not; session-less identities (the queue, the monitor, scripts) are exempt.
 
 ## Status that stays true
 

@@ -1072,7 +1072,7 @@ class TestDiscipline(unittest.TestCase):
         self.store.update_job_state(job_id=job["id"], state=state, started_at=now_ts() - 5, ended_at=now_ts(),
                                     shards=[{"shard_id": s["shard_id"], "state": state} for s in job["shards"]])
         disp._notify_job_terminal(self.store.get_job(job["id"]), state)
-        disp._flush_held_results(self.store.list_jobs(active_only=True), now_ts())
+        disp._flush_held_results(now_ts())
 
     def queue_mail(self, agent: str) -> list[dict]:
         return [m for m in self.store.check_inbox(agent=agent, topics=["team-t"])["messages"] if m["sender"].startswith("queue.")]
@@ -1103,7 +1103,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(self.queue_mail("Hector"), [])
         self.sql("UPDATE queue_held_results SET held_at = held_at - ?", RESULT_BATCH_S + 1)
         Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name=j1["queue_name"]) \
-            ._flush_held_results(self.store.list_jobs(active_only=True), now_ts())
+            ._flush_held_results(now_ts())
         [single] = self.queue_mail("Hector")
         self.assertEqual((single["subject"], single["job_id"]), (f"[queue done] {j4['id']} gate4 (1/1)", j4["id"]))
         self.assertTrue(single["body"].startswith(f"queue job {j4['id']} (gate4): done 1/1 in "))

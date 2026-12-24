@@ -109,6 +109,8 @@ def build_parser() -> StrictMetaParser:
     pm.add_argument("--mem-alert-gib", type=float, default=6.0)
     pm.add_argument("--listener-grace", type=float, default=120.0)
     pm.add_argument("--dispatcher-grace", type=float, default=60.0)
+    pm.add_argument("--store-grace", type=float, default=None,
+                    help="seconds a store may be unreachable before alerting the owner (default: [monitor] store_grace_s, else 120; 0: off)")
     pm.add_argument("--interval", type=float, default=30.0)
     pm.add_argument("--stall-minutes", type=float, default=5.0, help="alert on a running shard idle (~0 CPU) this long; 0: off")
     pm.add_argument("--subagent-idle-minutes", type=float, default=60.0, help="remove a sub-agent with no activity this long; 0: off")
@@ -411,6 +413,7 @@ def _run(args: argparse.Namespace) -> int:
             mem_alert_gib=args.mem_alert_gib,
             listener_grace_s=args.listener_grace,
             dispatcher_grace_s=args.dispatcher_grace,
+            store_grace_s=args.store_grace,
             stall_s=max(0.0, args.stall_minutes) * 60.0,
             subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
             member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,
