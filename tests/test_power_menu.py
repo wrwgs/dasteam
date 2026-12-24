@@ -1,4 +1,4 @@
-"""Terminal card power-button drop-down (Start / Stop / Restart / Reset + fresh) in `web_page.html`."""
+"""Terminal card power-button drop-down (Start / Stop / Restart / Reset, no fresh) & card icon glyphs in `web_page.html`."""
 
 from __future__ import annotations
 
@@ -25,15 +25,19 @@ class TestPowerMenuMarkupAndCSS(unittest.TestCase):
         self.assertRegex(self.css, r"#powermenu\s*\{[^}]*position:\s*fixed")
         self.assertIn("#powermenu.on", self.css)
         self.assertIn(".tbtns button.tpower", self.css)
+        self.assertIn(".tbtns button.tfiles", self.css)
+        self.assertIn(".tbtns button.tmdbtn", self.css)
+        self.assertIn(".tbtns .tbtn-ico", self.css)
         self.assertIn("#powermenu button.pmitem.armed", self.css)
-        self.assertIn("#powermenu .pmfresh", self.css)
+        self.assertNotIn("#powermenu .pmfresh", self.css)
 
     def test_power_menu_touch_targets_on_narrow_viewports(self) -> None:
         narrow_blocks = re.findall(r"@media\s*\(max-width:\s*760px\)\s*\{(.*?)\n\}", self.css, re.DOTALL)
         narrow_css = "\n".join(narrow_blocks)
         self.assertRegex(narrow_css, r"\.tbtns button\.tpower\s*\{[^}]*min-height:\s*44px")
+        self.assertRegex(narrow_css, r"\.tbtns button\.tmic[^\{]*\{[^}]*min-height:\s*44px")
         self.assertRegex(narrow_css, r"#powermenu button\.pmitem\s*\{[^}]*min-height:\s*44px")
-        self.assertRegex(narrow_css, r"#powermenu \.pmfresh\s*\{[^}]*min-height:\s*44px")
+        self.assertNotIn("#powermenu .pmfresh", narrow_css)
 
 
 JS_POWER_MENU_TEST = r"""
@@ -235,7 +239,7 @@ eval([
 ].join("\n"));
 
 (async () => {
-  // 1. Header has single power-glyph button; no separate Start/Stop/Restart/Reset buttons or header fresh checkbox.
+  // 1. Header has single power-glyph button + inline SVG glyphs for Files and .md; no separate Start/Stop/Restart/Reset buttons or fresh checkbox.
   const c = termCard("teamA", "Ada");
   c.sess = ["running", "running"];
   const headerNodes = c.box.children[0].all();
@@ -251,11 +255,57 @@ eval([
     assert.ok(c.buttons[a].getAttribute("aria-label"), `${a} menu item has aria-label`);
     assert.equal(c.buttons[a].getAttribute("role"), "menuitem");
   }
-  assert.equal(headerNodes.includes(c.fresh), false, "fresh checkbox must not sit directly in card header");
+  assert.equal(c.fresh, undefined, "card must not create a fresh checkbox");
+  assert.equal(c.freshLabel, undefined, "card must not create a fresh label");
+  assert.equal(headerNodes.some(n => n.tag === "input"), false, "no checkbox or input in card header");
   assert.ok(headerNodes.includes(c.buttons.remove), "remove stays in header (hidden while awake)");
   assert.equal(c.buttons.remove.hidden, true);
 
-  // 2. Opening drop-down shows all 4 actions + fresh checkbox inside #powermenu, updates aria-expanded.
+  // Files and .md buttons render crisp 16x16 inline SVG glyphs matching power style (no text label for Files; caret only for .md).
+  const checkGlyph = (svg, name) => {
+    assert.ok(svg, `${name} renders inline <svg> glyph`);
+    assert.equal(svg.getAttribute("viewBox"), "0 0 16 16", `${name} viewBox`);
+    assert.equal(svg.getAttribute("width"), "14", `${name} width matches powerGlyph`);
+    assert.equal(svg.getAttribute("height"), "14", `${name} height matches powerGlyph`);
+    assert.equal(svg.getAttribute("stroke"), "currentColor", `${name} stroke`);
+    assert.equal(svg.getAttribute("fill"), "none", `${name} fill`);
+    assert.equal(svg.getAttribute("stroke-width"), "1.6", `${name} stroke-width`);
+    assert.equal(svg.getAttribute("stroke-linecap"), "round", `${name} stroke-linecap`);
+    assert.equal(svg.getAttribute("stroke-linejoin"), "round", `${name} stroke-linejoin`);
+    assert.equal(svg.getAttribute("aria-hidden"), "true", `${name} aria-hidden`);
+    assert.ok(svg.children.length >= 2, `${name} svg has vector primitives`);
+  };
+  assert.ok(headerNodes.includes(c.filesBtn), "filesBtn sits in .tcard header");
+  assert.equal(c.filesBtn.getAttribute("aria-label"), "Files");
+  assert.equal(c.filesBtn.title, "browse the member's working directory");
+  assert.equal(c.filesBtn.textContent.trim(), "", "Files button has no text label");
+  checkGlyph(c.filesBtn.all().find(n => n.tag === "svg"), "Files");
+
+  assert.ok(headerNodes.includes(c.mdBtn), "mdBtn sits in .tcard header");
+  assert.equal(c.mdBtn.getAttribute("aria-label"), ".md files");
+  assert.equal(c.mdBtn.title, "Markdown files written or read by this member and its sub-agents");
+  assert.equal(c.mdBtn.getAttribute("aria-haspopup"), "menu");
+  assert.equal(c.mdBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(c.mdBtn.textContent.trim(), "▾", ".md button keeps caret only (no .md text label)");
+  checkGlyph(c.mdBtn.all().find(n => n.tag === "svg"), ".md");
+
+  // Files and .md buttons preserve #6599 runBtn busy/disabled/done/fail states without removing their SVG glyphs.
+  for (const [label, btn] of [["Files", c.filesBtn], [".md", c.mdBtn]]) {
+    let finish;
+    const p = runBtn(btn, () => new Promise(r => { finish = r; }), { done: () => `${label} ok` });
+    assert.equal(btn.disabled, true, `${label} disabled while busy`);
+    assert.equal(btn.getAttribute("aria-busy"), "true", `${label} aria-busy while busy`);
+    assert.equal(btn.classList.contains("btn-busy"), true, `${label} .btn-busy while busy`);
+    assert.ok(btn.all().some(n => n.tag === "svg"), `${label} keeps SVG glyph while busy`);
+    finish();
+    await p;
+    assert.equal(btn.disabled, false, `${label} re-enabled after done`);
+    assert.equal(btn.getAttribute("aria-busy"), null, `${label} aria-busy cleared`);
+    assert.equal(btn.classList.contains("btn-done"), true, `${label} flashes .btn-done`);
+    assert.ok(btn.all().some(n => n.tag === "svg"), `${label} keeps SVG glyph after done`);
+  }
+
+  // 2. Opening drop-down shows all 4 actions and NO checkbox inside #powermenu, updates aria-expanded.
   c.powerBtn.dispatch("click", { detail: 1 });
   assert.equal(powerMenu.card, c);
   assert.equal(byId.powermenu.classList.contains("on"), true);
@@ -265,7 +315,11 @@ eval([
   for (const a of ["start", "stop", "restart", "reset"]) {
     assert.ok(menuNodes.includes(c.buttons[a]), `${a} is inside open power menu`);
   }
-  assert.ok(menuNodes.includes(c.fresh), "fresh checkbox is inside open power menu");
+  assert.equal(
+    menuNodes.some(n => n.tag === "input" || n.getAttribute("type") === "checkbox" || n.classList.contains("pmfresh")),
+    false,
+    "#powermenu must contain no fresh checkbox",
+  );
   assert.equal(document.activeElement, c.buttons.start, "opening focuses first enabled menu item");
 
   // 3. Keyboard navigation: ArrowDown, ArrowUp, Home, End, Escape with focus restoration.
@@ -274,11 +328,11 @@ eval([
   byId.powermenu.dispatch("keydown", { key: "ArrowDown" });
   assert.equal(document.activeElement, c.buttons.restart);
   byId.powermenu.dispatch("keydown", { key: "End" });
-  assert.equal(document.activeElement, c.fresh);
+  assert.equal(document.activeElement, c.buttons.reset);
   byId.powermenu.dispatch("keydown", { key: "ArrowDown" });
   assert.equal(document.activeElement, c.buttons.start, "ArrowDown wraps to first item");
   byId.powermenu.dispatch("keydown", { key: "ArrowUp" });
-  assert.equal(document.activeElement, c.fresh, "ArrowUp wraps to last item");
+  assert.equal(document.activeElement, c.buttons.reset, "ArrowUp wraps to last item");
   byId.powermenu.dispatch("keydown", { key: "Home" });
   assert.equal(document.activeElement, c.buttons.start);
   byId.powermenu.dispatch("keydown", { key: "Escape" });
@@ -287,10 +341,10 @@ eval([
   assert.equal(c.powerBtn.getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, c.powerBtn, "Escape restores focus to power button");
 
-  // ArrowUp on trigger opens and focuses last item (fresh checkbox).
+  // ArrowUp on trigger opens and focuses last item (Reset).
   c.powerBtn.dispatch("keydown", { key: "ArrowUp" });
   assert.equal(powerMenu.card, c);
-  assert.equal(document.activeElement, c.fresh);
+  assert.equal(document.activeElement, c.buttons.reset);
 
   // Tab past last item closes menu and restores focus.
   byId.powermenu.dispatch("keydown", { key: "Tab", shiftKey: false });
@@ -315,22 +369,34 @@ eval([
   assert.equal(c.buttons.reset.classList.contains("armed"), false, "closing menu disarms armed action");
   assert.equal(c.buttons.reset.textContent, "Reset");
 
-  // 5. fresh semantics + disabled-while-busy + #6599 shared runBtn feedback + focus restoration on success.
+  // 5. Start and Restart never send fresh + disabled-while-busy + #6599 shared runBtn feedback + focus restoration on success.
   c.powerBtn.dispatch("click", { detail: 1 });
-  c.fresh.checked = true;
+  const startP = termControl(c, "start", c.buttons.start);
+  assert.equal(pendingFetches.length, 1);
+  assert.equal(pendingFetches[0].url, "term/teamA/Ada/control");
+  const startBody = JSON.parse(pendingFetches[0].init.body);
+  assert.deepEqual(startBody, { action: "start" });
+  assert.equal("fresh" in startBody, false, "Start must not send fresh");
+  pendingFetches.shift().resolve(okResp({ name: "Ada", started: true }));
+  await startP;
+  assert.equal(powerMenu.card, null, "menu closes on Start success");
+  assert.ok(byId.toast.children.at(-1).textContent.includes("Ada: started (resuming)"));
+
+  c.powerBtn.dispatch("click", { detail: 1 });
   await termControl(c, "restart", c.buttons.restart);  // arm
   const restartP = termControl(c, "restart", c.buttons.restart);  // confirm
   assert.equal(pendingFetches.length, 1);
   assert.equal(pendingFetches[0].url, "term/teamA/Ada/control");
-  assert.deepEqual(JSON.parse(pendingFetches[0].init.body), { action: "restart", fresh: true });
-  // Busy state across clicked item, siblings, fresh checkbox, and trigger power button.
+  const restartBody = JSON.parse(pendingFetches[0].init.body);
+  assert.deepEqual(restartBody, { action: "restart" });
+  assert.equal("fresh" in restartBody, false, "Restart must not send fresh");
+  // Busy state across clicked item, siblings, and trigger power button.
   assert.equal(c.buttons.restart.disabled, true);
   assert.equal(c.buttons.restart.getAttribute("aria-busy"), "true");
   assert.equal(c.buttons.restart.classList.contains("btn-busy"), true);
   assert.equal(c.buttons.start.disabled, true);
   assert.equal(c.buttons.stop.disabled, true);
   assert.equal(c.buttons.reset.disabled, true);
-  assert.equal(c.fresh.disabled, true);
   assert.equal(c.powerBtn.disabled, true);
   assert.equal(c.powerBtn.getAttribute("aria-busy"), "true");
   assert.equal(c.powerBtn.classList.contains("btn-busy"), true);
@@ -342,16 +408,17 @@ eval([
   assert.equal(c.powerBtn.getAttribute("aria-busy"), null);
   assert.equal(c.powerBtn.classList.contains("btn-busy"), false);
   assert.equal(c.powerBtn.classList.contains("btn-done"), true, "power button flashes done");
-  assert.equal(c.fresh.disabled, false);
   assert.equal(powerMenu.card, null, "menu closes on success");
   assert.equal(c.powerBtn.getAttribute("aria-expanded"), "false");
-  assert.ok(byId.toast.children.at(-1).textContent.includes("Ada: started (fresh)"));
+  assert.ok(byId.toast.children.at(-1).textContent.includes("Ada: started (resuming)"));
 
-  // Reset ignores fresh=true (always sends fresh: false) and handles failure with .btn-fail + error toast.
+  // Reset sends no fresh and handles failure with .btn-fail + error toast.
   c.powerBtn.dispatch("click", { detail: 1 });
   await termControl(c, "reset", c.buttons.reset);  // arm
   const resetFailP = termControl(c, "reset", c.buttons.reset);  // confirm
-  assert.deepEqual(JSON.parse(pendingFetches[0].init.body), { action: "reset", fresh: false });
+  const resetBody = JSON.parse(pendingFetches[0].init.body);
+  assert.deepEqual(resetBody, { action: "reset" });
+  assert.equal("fresh" in resetBody, false, "Reset must not send fresh");
   pendingFetches.shift().resolve(errResp(503, "bridge offline"));
   await resetFailP;
   assert.equal(c.powerBtn.classList.contains("btn-fail"), true, "power button flashes fail on error");

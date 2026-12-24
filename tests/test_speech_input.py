@@ -25,7 +25,9 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => (page.match(new RegExp("^function " + name + "\\(.*?^}", "ms")) || [""])[0];
 class Node {
-  constructor(tag) { this.tag = tag; this.children = []; this.textContent = ""; this.className = ""; this.title = ""; this.on = {}; this.disabled = false; }
+  constructor(tag) { this.tag = String(tag).toLowerCase(); this.children = []; this.textContent = ""; this.className = ""; this.title = ""; this.on = {}; this.disabled = false; this.attrs = {}; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); if (k === "title") this.title = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
   append(...kids) { this.children.push(...kids); }
   addEventListener(kind, f) { this.on[kind] = f; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
@@ -33,7 +35,11 @@ class Node {
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
   n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
-  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) n.on[k.slice(2)] = v;
+    else if (k !== "class" && k !== "text" && k !== "title") n.setAttribute(k, v);
+  }
   n.append(...kids.flat().filter(k => k != null && typeof k === "object")); return n;
 };
 // The recogniser as a browser has it: it records what the page sets and calls.
@@ -61,7 +67,7 @@ const termClearHeldCopy = () => {}, termDrop = () => {}, termNote = () => {}, te
 const ui = {};
 // What applySettings reads and writes besides the speech language.
 const root = { dataset: {}, style: { setProperty() {} } };
-const document = { documentElement: root, getElementById: () => ({ hidden: false }) };
+const document = { documentElement: root, getElementById: () => ({ hidden: false }), createElementNS: (_ns, tag) => new Node(tag) };
 let applied = "", appearanceTouched = true, ownTopic = true, activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {}, memo = {};
 // The page's window-level speech listeners, if it has any, are installed on the fake window.
@@ -103,6 +109,42 @@ assert.notEqual(a.mic, b.mic);
 assert.notEqual(a.heard, b.heard);
 assert.equal(a.mic.disabled, false);
 assert.match(a.mic.title, /click to turn on/);
+""")
+
+    def test_mic_button_renders_inline_svg_glyph_with_accessible_label_and_states(self) -> None:
+        node(r"""
+const a = card("Ada");
+assert.equal(a.mic.getAttribute("aria-label"), "Mic");
+assert.equal(a.mic.textContent.trim(), "", "Mic button renders SVG glyph without text label");
+const svg = a.mic.all().find(n => n.tag === "svg");
+assert.ok(svg, "Mic button contains inline <svg>");
+assert.equal(svg.getAttribute("viewBox"), "0 0 16 16");
+assert.equal(svg.getAttribute("width"), "14");
+assert.equal(svg.getAttribute("height"), "14");
+assert.equal(svg.getAttribute("stroke"), "currentColor");
+assert.equal(svg.getAttribute("fill"), "none");
+assert.equal(svg.getAttribute("stroke-width"), "1.6");
+assert.equal(svg.getAttribute("stroke-linecap"), "round");
+assert.equal(svg.getAttribute("stroke-linejoin"), "round");
+assert.equal(svg.getAttribute("aria-hidden"), "true");
+assert.ok(svg.children.length >= 3, "microphone SVG has capsule, cradle and stand primitives");
+// Active recording state keeps SVG glyph, aria-label, listening class, and aria-pressed.
+assert.equal(a.mic.getAttribute("aria-pressed"), "false");
+click(a);
+assert.equal(a.mic.className, "tmic listening");
+assert.equal(a.mic.getAttribute("aria-pressed"), "true");
+assert.equal(a.mic.getAttribute("aria-label"), "Mic");
+assert.ok(a.mic.all().includes(svg), "SVG glyph remains intact while listening");
+click(a); recs[0].end();
+assert.equal(a.mic.className, "tmic");
+assert.equal(a.mic.getAttribute("aria-pressed"), "false");
+// Unsupported browser keeps SVG glyph, disabled state, aria-label, and reason title.
+delete window.SpeechRecognition; delete window.webkitSpeechRecognition;
+const disabled = card("Zed");
+assert.equal(disabled.mic.disabled, true);
+assert.equal(disabled.mic.getAttribute("aria-label"), "Mic");
+assert.match(disabled.mic.title, /Chrome or Safari/);
+assert.ok(disabled.mic.all().some(n => n.tag === "svg"), "disabled Mic button still renders inline <svg>");
 """)
 
     def test_the_recogniser_is_set_up_for_interim_results_and_the_setting_language(self) -> None:

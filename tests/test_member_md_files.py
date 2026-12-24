@@ -928,6 +928,7 @@ const mdmenuNode = new Node("div", "mdmenu");
 const document = {
   getElementById: id => id === "mdmenu" ? mdmenuNode : new Node("div", id),
   createElement: tag => new Node(tag),
+  createElementNS: (_ns, tag) => new Node(tag),
   addEventListener: () => {},
   activeElement: null,
 };
@@ -985,6 +986,28 @@ eval(
   assert.ok(page.includes('id="mdmenu"'), "web_page.html must declare #mdmenu");
   const c = termCard("team-t", "Saturn");
   assert.ok(c.mdBtn, "terminal card must expose mdBtn");
+  assert.equal(c.mdBtn.getAttribute("aria-label"), ".md files");
+  assert.equal(c.mdBtn.title, "Markdown files written or read by this member and its sub-agents");
+  assert.equal(c.mdBtn.getAttribute("aria-haspopup"), "menu");
+  assert.equal(c.mdBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(c.mdBtn.all().map(n => n.textContent).join("").trim(), "▾", ".md button shows caret only without .md text");
+  const mdSvg = c.mdBtn.all().find(n => n.tag === "svg");
+  assert.ok(mdSvg, ".md button renders inline writing-pencil <svg>");
+  assert.equal(mdSvg.getAttribute("viewBox"), "0 0 16 16");
+  assert.equal(mdSvg.getAttribute("stroke"), "currentColor");
+  assert.equal(mdSvg.getAttribute("fill"), "none");
+  assert.equal(mdSvg.getAttribute("aria-hidden"), "true");
+
+  assert.ok(c.filesBtn, "terminal card must expose filesBtn");
+  assert.equal(c.filesBtn.getAttribute("aria-label"), "Files");
+  assert.equal(c.filesBtn.title, "browse the member's working directory");
+  assert.equal(c.filesBtn.all().map(n => n.textContent).join("").trim(), "", "Files button has no text label");
+  const filesSvg = c.filesBtn.all().find(n => n.tag === "svg");
+  assert.ok(filesSvg, "Files button renders inline document <svg>");
+  assert.equal(filesSvg.getAttribute("viewBox"), "0 0 16 16");
+  assert.equal(filesSvg.getAttribute("stroke"), "currentColor");
+  assert.equal(filesSvg.getAttribute("fill"), "none");
+  assert.equal(filesSvg.getAttribute("aria-hidden"), "true");
 
   // Default filter is 'written': excludes only-read.md, sorts descending by last_write_at.
   c.mdBtn.click();
