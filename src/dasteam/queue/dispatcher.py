@@ -2379,6 +2379,7 @@ class Dispatcher:
                 timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                 idempotent=bool(sr.spec.get("idempotent")),
                 worker=sr.wname,
+                key_family=sr.spec.get("key_family") or None,
                 **_mapped_fields(
                     sr.est, jr.job["id"],
                     resident=float(sr.u["mapped_v1_gib"]) if sr.u.get("mapped_v1_gib") is not None else 0.0,
@@ -2420,6 +2421,7 @@ class Dispatcher:
                 timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                 idempotent=bool(sr.spec.get("idempotent")),
                 worker=sr.wname,
+                key_family=sr.spec.get("key_family") or None,
                 **_mapped_fields(sr.est, jr.job["id"], resident=0.0),
             )
         )
@@ -2494,6 +2496,7 @@ class Dispatcher:
                     timeout_s=speed.planning_timeout_s(sr.sh, sr.spec),
                     idempotent=bool(sr.spec.get("idempotent")),
                     worker=sr.wname,
+                    key_family=sr.spec.get("key_family") or None,
                     **_mapped_fields(sr.est, jr.job["id"], resident=0.0),
                 )
             )

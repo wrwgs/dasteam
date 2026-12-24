@@ -129,7 +129,8 @@ class QueueConfig:
     mem_pending_factor: float = 1.0
     # The share of runs allowed past their memory reservation: each shard reserves its command's
     # peak quantile at `1 - mem_exceed_target` (`queue/mem_spread.py`), and admission adds the
-    # tails above the typical peaks in quadrature with factor 1. Replaces `mem_tail_k`.
+    # tails above the typical peaks with factor 1: linearly within a key family, in quadrature
+    # across families. Replaces `mem_tail_k`.
     mem_exceed_target: float = 0.02
     # An explicit cap overrides automatic cgroup-aware pacing (0 = unlimited).
     max_starts_per_tick: int | None = None

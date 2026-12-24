@@ -8,6 +8,7 @@ Core invariants:
 - Online measured memory distribution learning (typical median + upper tail); a declared `mem_gib`
   can only lower the reservation
 - Statistical memory admission: expected growth adds linearly, tail variance adds in quadrature
+  across key families and linearly within one (shards of a family peak together)
 - Hierarchical weighted fair-share (team -> priority class [6:3:1] -> member) with overrun penalty
 - Starvation aging, priority-scoped aged holds (never blocking higher priority), EASY shadow-time
   backfilling on unclamped deficits, and per-tick start pacing
@@ -1490,6 +1491,7 @@ def committed_mem_gib(
     items: list[tuple[float, ...]],
     *,
     pending_factor: float = 1.0,
+    families: Iterable[str | None] | None = None,
 ) -> tuple[float, float, float]:
     """Statistical uncommitted memory reservation for a set of shards `(mem_gib, typical_gib, bound_gib)`
     or `(mem_gib, typical_gib, bound_gib, mean_gib)`.
@@ -1501,28 +1503,38 @@ def committed_mem_gib(
 
     Uncommitted expected growth (`typical - mem`) adds linearly scaled by `pending_factor`
     (peak-to-mean concurrency duty cycle; `1.0` = simultaneous peaks, `< 1.0` under cgroups +
-    graceful preemption); tail uncertainty (`bound - max(mem, typical)`) adds in quadrature,
-    never exceeding the deterministic linear sum so a single shard is never charged more than
-    its own `bound_gib`. Each bound is its shard's peak at one quantile (`1 - mem_exceed_target`,
-    `mem_spread.py`), so for independent shards the quadrature of the tails is the sum's tail at
-    that quantile: the tails add with factor 1.
+    graceful preemption); tail uncertainty (`bound - max(mem, typical)`) adds in quadrature across
+    key families and linearly within one, never exceeding the deterministic linear sum so a single
+    shard is never charged more than its own `bound_gib`. Each bound is its shard's peak at one
+    quantile (`1 - mem_exceed_target`, `mem_spread.py`), so for independent shards the quadrature
+    of the tails is the sum's tail at that quantile: the tails add with factor 1. Shards of one
+    key family are not independent: they run the same command on the same fixtures, in the same
+    phase, and peak together, so their tails add linearly (`families`: the key family of each
+    item, None or empty for a shard that is its own family, whose tail is in the quadrature alone).
 
     Returns `(total_committed, typical_pending, tail_pending)`.
     """
     pf = max(0.0, pending_factor)
     linear = typ_sum = tail_sq = 0.0
-    for item in items:
-        lin_i, typ_i, tail_sq_i = _mem_terms(item, pf)
+    by_family: dict[str, float] = {}
+    if families is None:
+        families = [None] * len(items)
+    for item, family in zip(items, families, strict=True):
+        lin_i, typ_i, tail_i = _mem_terms(item, pf)
         linear += lin_i
         typ_sum += typ_i
-        tail_sq += tail_sq_i
+        if family:
+            by_family[family] = by_family.get(family, 0.0) + tail_i
+        else:
+            tail_sq += tail_i * tail_i
+    tail_sq += sum(t * t for t in by_family.values())
     total = _mem_total(linear, typ_sum, tail_sq)
     return total, typ_sum, max(0.0, total - typ_sum)
 
 
 def _mem_terms(item: tuple[float, ...], pf: float) -> tuple[float, float, float]:
     """One shard's terms of `committed_mem_gib` (its linear bound, its expected growth and its
-    squared tail), which add over shards."""
+    tail), which add over shards: the tail in quadrature across key families."""
     mem, typical, bound = item[0], item[1], item[2]
     mean = item[3] if len(item) > 3 else None
     eff_bound = max(bound, typical)
@@ -1533,7 +1545,7 @@ def _mem_terms(item: tuple[float, ...], pf: float) -> tuple[float, float, float]
         level = typical
         typ = pf * max(0.0, typical - mem)
     tail = max(0.0, eff_bound - max(mem, level))
-    return max(0.0, eff_bound - mem), typ, tail * tail
+    return max(0.0, eff_bound - mem), typ, tail
 
 
 def _mem_total(linear: float, typ_sum: float, tail_sq: float) -> float:
@@ -1550,6 +1562,7 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
         [r.mem_item for r in running],
         ((r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running),
         cfg.mem_pending_factor,
+        [r.key_family for r in running],
     )
     known = [r for r in running if r.mean_gib is not None]
     return {
@@ -1949,6 +1962,9 @@ class RunningShardView:
     checkout_key: str | None = None
     # The cores of the estimate it started with, None: those it counts for.
     admitted_cores: float | None = None
+    # Its key family: with the others of it on the host, its tail adds linearly (`committed_mem_gib`).
+    # None: its own family.
+    key_family: str | None = None
 
     @property
     def eff_typical_gib(self) -> float:
@@ -2041,6 +2057,11 @@ class CandidateShard:
             None if est is None else est.combined_bound_gib,
             None if est is None else est.combined_mean_gib,
         )
+
+    @property
+    def key_family(self) -> str | None:
+        """Its key family (`RunningShardView.key_family`), None when its spec has none."""
+        return self.spec.get("key_family") or None
 
     def est_on(self, worker: str | None) -> PlanEstimate:
         """Its estimate on `worker`."""
@@ -2195,12 +2216,13 @@ def host_commitment(
     items: list[tuple[float, ...]],
     parts: Any,
     pending_factor: float,
+    families: Sequence[str | None] | None = None,
 ) -> tuple[float, float, float]:
     """`(committed, typical pending, tail pending)` from `_smaller_commitment`.
 
     The pending pair is the side the host committed. The tree charge is in
     `committed` only, as `mapped_tree_charge` adds it, and is not scaled by
-    `pending_factor`."""
+    `pending_factor`. `families`: the key family of each item (`committed_mem_gib`)."""
     stage2_items: list[tuple[float, ...]] = []
     today_items: list[tuple[float, ...]] = []
     split = False
@@ -2209,11 +2231,11 @@ def host_commitment(
         stage2_items.append(stage2)
         today_items.append(today)
         split = split or item_split
-    stage2, stage2_typ, stage2_tail = committed_mem_gib(stage2_items, pending_factor=pending_factor)
+    stage2, stage2_typ, stage2_tail = committed_mem_gib(stage2_items, pending_factor=pending_factor, families=families)
     stage2 += mapped_tree_charge(parts)
     if not split:
         return stage2, stage2_typ, stage2_tail
-    today, today_typ, today_tail = committed_mem_gib(today_items, pending_factor=pending_factor)
+    today, today_typ, today_tail = committed_mem_gib(today_items, pending_factor=pending_factor, families=families)
     if stage2 < today:
         return stage2, stage2_typ, stage2_tail
     return today, today_typ, today_tail
@@ -2223,9 +2245,81 @@ def _committed_with_charge(
     items: list[tuple[float, ...]],
     parts: Any,
     pending_factor: float,
+    families: Sequence[str | None] | None = None,
 ) -> float:
     """`host_commitment`'s committed memory."""
-    return host_commitment(items, parts, pending_factor)[0]
+    return host_commitment(items, parts, pending_factor, families)[0]
+
+
+# The tails of a key family on a host: `(held, today)`, the summed tails of its shards' reservations
+# admission holds and of their combined ones (`_item_sides`); equal where no shard is split.
+FamilyTails = tuple[float, float]
+
+
+def _merged_tails(
+    have: Mapping[str, FamilyTails], other: Mapping[str, FamilyTails],
+) -> tuple[Mapping[str, FamilyTails], float, float]:
+    """The tails of two loads on one host, `(tail per family, growth of the squared held tails,
+    growth of the squared today tails)`: a family in both adds its tails linearly, so each square
+    grows by the cross term `2 * have * other`. `plus` does the common case, one shard's family, in line."""
+    if not other:
+        return have, 0.0, 0.0
+    if not have:
+        return other, 0.0, 0.0
+    small, large = (other, have) if len(other) <= len(have) else (have, other)
+    merged = dict(large)
+    cross = today_cross = 0.0
+    for family, (tail, today) in small.items():
+        held = merged.get(family)
+        if held is None:
+            merged[family] = (tail, today)
+        else:
+            merged[family] = (held[0] + tail, held[1] + today)
+            cross += 2.0 * held[0] * tail
+            today_cross += 2.0 * held[1] * today
+    return merged, cross, today_cross
+
+
+def _merged_mapped(
+    have: Mapping[str, tuple[float, float]], other: Mapping[str, tuple[float, float]],
+) -> Mapping[str, tuple[float, float]]:
+    """Each checkout's largest expected and resident size over two loads (`mapped_tree_charge`);
+    `have` itself when `other` raises none."""
+    for checkout, (expected, resident) in other.items():
+        held = have.get(checkout)
+        if held is None or expected > held[0] or resident > held[1]:
+            have = {**have, checkout: (expected, resident) if held is None
+                    else (max(expected, held[0]), max(resident, held[1]))}
+    return have
+
+
+def _tails_cross(have: Mapping[str, FamilyTails], other: Mapping[str, FamilyTails]) -> tuple[float, float]:
+    """What the squared tails, held and today, grow by when two loads share a host: twice the
+    product of the tails of each key family in both (`_merged_tails`)."""
+    if not have or not other:
+        return 0.0, 0.0
+    small, large = (other, have) if len(other) <= len(have) else (have, other)
+    cross = today_cross = 0.0
+    for family, (tail, today) in small.items():
+        held = large.get(family)
+        if held is not None:
+            cross += 2.0 * held[0] * tail
+            today_cross += 2.0 * held[1] * today
+    return cross, today_cross
+
+
+def _commitment(
+    linear: float, typical: float, tail_sq: float, today_linear: float, today_typical: float,
+    today_tail_sq: float, mapped: Mapping[str, tuple[float, float]], split: bool,
+) -> float:
+    """What the host commits for a load's sums (`host_commitment`): the private reservations
+    with the tree charge, or the combined ones where they are smaller."""
+    held = _mem_total(linear, typical, tail_sq)
+    held += sum(max(0.0, expected - resident) for expected, resident in mapped.values())
+    return _smaller_commitment(_mem_total(today_linear, today_typical, today_tail_sq), held, split=split)
+
+
+_new_tuple = tuple.__new__
 
 
 class _MemLoad(NamedTuple):
@@ -2233,7 +2327,10 @@ class _MemLoad(NamedTuple):
     `host_commitment` computes from the whole list, for the checks a tick makes per waiting shard.
     `linear`, `typical` and `tail_sq` are `_mem_terms` summed over the reservations admission
     holds, `today_*` over the combined ones (`_item_sides`); `mapped` is each checkout's largest
-    expected and resident size (`mapped_tree_charge`), shared between loads and never changed."""
+    expected and resident size (`mapped_tree_charge`), shared between loads and never changed.
+    `tail_sq` is the sum of squared tails: of each key family (its shards' tails added linearly,
+    kept in `tails`, shared and never changed) and of each shard that has none (`committed_mem_gib`).
+    Where no shard is split, `today_tail_sq` is `tail_sq`."""
 
     linear: float = 0.0
     typical: float = 0.0
@@ -2243,44 +2340,80 @@ class _MemLoad(NamedTuple):
     today_tail_sq: float = 0.0
     split: bool = False
     mapped: Mapping[str, tuple[float, float]] = MappingProxyType({})
+    tails: Mapping[str, FamilyTails] = MappingProxyType({})
 
     @classmethod
-    def of(cls, items: Iterable[tuple[float, ...]], parts: Iterable[MappedPart], pending_factor: float) -> _MemLoad:
-        """The load of shards given as their memory items and mapped parts, in one order."""
+    def of(cls, items: Iterable[tuple[float, ...]], parts: Iterable[MappedPart], pending_factor: float,
+           families: Iterable[str | None] | None = None) -> _MemLoad:
+        """The load of shards given as their memory items, mapped parts and key families, in one order."""
         load = cls()
-        for item, part in zip(items, parts, strict=True):
-            load = load.plus(cls.one(item, part, pending_factor))
+        if families is None:
+            for item, part in zip(items, parts, strict=True):
+                load = load.plus(cls.one(item, part, pending_factor))
+            return load
+        for item, part, family in zip(items, parts, families, strict=True):
+            load = load.plus(cls.one(item, part, pending_factor, family))
         return load
 
     @classmethod
-    def one(cls, item: tuple[float, ...], part: MappedPart, pending_factor: float) -> _MemLoad:
-        """One shard's load."""
+    def one(cls, item: tuple[float, ...], part: MappedPart, pending_factor: float,
+            family: str | None = None) -> _MemLoad:
+        """One shard's load, `family` its key family (None or empty: its own)."""
         pf = max(0.0, pending_factor)
         held, today, split = _item_sides(item)
-        terms = _mem_terms(held, pf)
+        lin, typ, tail = _mem_terms(held, pf)
+        if split:
+            t_lin, t_typ, t_tail = _mem_terms(today, pf)
+        else:
+            t_lin, t_typ, t_tail = lin, typ, tail
+        tails = {family: (tail, t_tail)} if family and (tail > 0.0 or t_tail > 0.0) else MappingProxyType({})
         checkout, expected, resident = part
         mapped = {checkout: (float(expected), float(resident or 0.0))} if checkout and expected is not None else {}
-        return cls(*terms, *(_mem_terms(today, pf) if split else terms), split, mapped)
+        return cls(lin, typ, tail * tail, t_lin, t_typ, t_tail * t_tail, split, mapped, tails)
 
     def plus(self, other: _MemLoad) -> _MemLoad:
-        """Both loads on one host. O(1), and O(checkouts) when `other` raises a checkout's sizes."""
-        mapped = self.mapped
-        for checkout, (expected, resident) in other.mapped.items():
-            have = mapped.get(checkout)
-            if have is None or expected > have[0] or resident > have[1]:
-                mapped = {**mapped, checkout: (expected, resident) if have is None
-                          else (max(expected, have[0]), max(resident, have[1]))}
-        return _MemLoad(self.linear + other.linear, self.typical + other.typical, self.tail_sq + other.tail_sq,
-                        self.today_linear + other.today_linear, self.today_typical + other.today_typical,
-                        self.today_tail_sq + other.today_tail_sq, self.split or other.split, mapped)
+        """Both loads on one host. O(1), and O(checkouts) when `other` raises a checkout's sizes,
+        O(families) when `other` has a tail of a key family."""
+        mapped = _merged_mapped(self.mapped, other.mapped) if other.mapped else self.mapped
+        tails, added = self.tails, other.tails
+        tail_sq, today_tail_sq = self.tail_sq + other.tail_sq, self.today_tail_sq + other.today_tail_sq
+        if added:  # the shards of a family in both add their tails: each square grows by the cross term
+            if not tails:
+                tails = added
+            elif len(added) == 1:  # a shard's, the common case (`_merged_tails`)
+                (family, (tail, today)), = added.items()
+                held = tails.get(family)
+                if held is None:
+                    tails = {**tails, family: (tail, today)}
+                else:
+                    tails = {**tails, family: (held[0] + tail, held[1] + today)}
+                    tail_sq += 2.0 * held[0] * tail
+                    today_tail_sq += 2.0 * held[1] * today
+            else:
+                tails, cross, today_cross = _merged_tails(tails, added)
+                tail_sq += cross
+                today_tail_sq += today_cross
+        # Not `_MemLoad(...)`: its generated `__new__` costs more than the rest of this method.
+        return _new_tuple(_MemLoad, (self.linear + other.linear, self.typical + other.typical, tail_sq,
+                                     self.today_linear + other.today_linear,
+                                     self.today_typical + other.today_typical, today_tail_sq,
+                                     self.split or other.split, mapped, tails))
 
     @property
     def committed_gib(self) -> float:
         """The memory the host commits for it (`host_commitment`). O(checkouts)."""
-        held = _mem_total(self.linear, self.typical, self.tail_sq)
-        held += sum(max(0.0, expected - resident) for expected, resident in self.mapped.values())
-        return _smaller_commitment(_mem_total(self.today_linear, self.today_typical, self.today_tail_sq), held,
-                                   split=self.split)
+        return _commitment(self.linear, self.typical, self.tail_sq, self.today_linear, self.today_typical,
+                           self.today_tail_sq, self.mapped, self.split)
+
+    def committed_with(self, other: _MemLoad) -> float:
+        """`self.plus(other).committed_gib`, without the sum's maps: what admission asks of each
+        waiting shard on each host, where only the number is kept."""
+        cross, today_cross = _tails_cross(self.tails, other.tails)
+        return _commitment(self.linear + other.linear, self.typical + other.typical,
+                           self.tail_sq + other.tail_sq + cross,
+                           self.today_linear + other.today_linear, self.today_typical + other.today_typical,
+                           self.today_tail_sq + other.today_tail_sq + today_cross,
+                           _merged_mapped(self.mapped, other.mapped), self.split or other.split)
 
     def may_admit_more_than(self, before: _MemLoad) -> bool:
         """Whether a shard `before` refused may fit beside this load, which is `before` and one more
@@ -2324,7 +2457,7 @@ def _check_admission(
                 return "writes"
     if cand_load is None:
         cand_load = load_on(cand, worker, cfg)
-    if load.plus(cand_load).committed_gib > avail_room_gib:
+    if load.committed_with(cand_load) > avail_room_gib:
         if w_count > 0 or avail_room_gib - load.committed_gib < 1.0:
             return "mem"
     if cand.est_on(worker).cores > cpu_avail and w_count > 0:
@@ -2392,6 +2525,7 @@ def _shadow_time(
         parts = [(p.checkout, p.mapped_gib, p.mapped_resident_gib) for p in pending[i:]]
         need_committed = _committed_with_charge(
             [*rem_items, held.item_on(worker)], [*parts, held_mapped], cfg.mem_pending_factor,
+            [*(p.key_family for p in pending[i:]), held.key_family],
         )
         if (
             held.est_on(worker).cores <= cpu
@@ -2442,7 +2576,7 @@ def load_on(cand: CandidateShard, worker: str | None, cfg: QueueConfig) -> _MemL
     got = cand._loads.get(worker)
     if got is None:
         got = cand._loads[worker] = _MemLoad.one(cand.item_on(worker), candidate_mapped(cand, worker=worker),
-                                                 cfg.mem_pending_factor)
+                                                 cfg.mem_pending_factor, cand.key_family)
     return got
 
 
@@ -2516,6 +2650,7 @@ class _WorkEnd:
     mem_item: tuple[float, ...]
     part: tuple[str | None, float | None, float]
     freed_gib: float = 0.0
+    family: str | None = None  # its key family (`_MemLoad.one`)
 
     def __post_init__(self) -> None:
         if not self.freed_gib >= 0.0:
@@ -2554,7 +2689,7 @@ class _MemWalk:
         self.room_gib = room_gib
         self.pf = pending_factor
         ends = sorted(work, key=lambda e: e.at_s)
-        loads = [_MemLoad.one(e.mem_item, e.part, pending_factor) for e in ends]
+        loads = [_MemLoad.one(e.mem_item, e.part, pending_factor, e.family) for e in ends]
         half = self.CHUNK // 2
         self.chunks = [_WalkChunk(ends[i:i + half], loads[i:i + half]).sums() for i in range(0, len(ends), half)]
         self.times = sorted({e.at_s for e in ends})
@@ -2580,7 +2715,7 @@ class _MemWalk:
 
     def add(self, end: _WorkEnd) -> None:
         """Add one end, after those at the same time."""
-        load = _MemLoad.one(end.mem_item, end.part, self.pf)
+        load = _MemLoad.one(end.mem_item, end.part, self.pf, end.family)
         t = bisect.bisect_left(self.times, end.at_s)
         if t == len(self.times) or self.times[t] != end.at_s:
             self.times.insert(t, end.at_s)
@@ -2667,7 +2802,7 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
     cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
-    mem_after = max(0.0, ws.avail_room_gib - ws.load.plus(load_on(cand, ws.name, cfg)).committed_gib)
+    mem_after = max(0.0, ws.avail_room_gib - ws.load.committed_with(load_on(cand, ws.name, cfg)))
     mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
     return (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6))
 
@@ -2772,7 +2907,7 @@ class _Plan:
                 cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
                 avail_room_gib=float(w.avail_room_gib),
                 load=_MemLoad.of((r.mem_item for r in w.running), (r.mapped_part for r in w.running),
-                                 cfg.mem_pending_factor),
+                                 cfg.mem_pending_factor, (r.key_family for r in w.running)),
                 running=list(w.running),
                 running_count=len(w.running),
                 backpressure=w.backpressure,
@@ -3345,7 +3480,7 @@ class _Placement:
         if got is None:
             got = self.memory_walks[w.host] = _MemWalk(
                 w.avail_room_gib,
-                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item, r.mapped_part, r.mem_gib) for r in w.running),
+                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item, r.mapped_part, r.mem_gib, r.key_family) for r in w.running),
                 self.plan.cfg.mem_pending_factor)
         return got
 
@@ -3368,7 +3503,7 @@ class _Placement:
         """Record one chosen placement once, for the candidates placed after it."""
         end_s = start_s + run_s
         if not math.isinf(end_s):
-            self._memory_walk(w).add(_WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name)))
+            self._memory_walk(w).add(_WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name), family=c.key_family))
             bisect.insort(self._core_ends(w), (end_s, c.est_on(w.name).cores))
 
     def _ahead(self, w: _WorkerState) -> float:
