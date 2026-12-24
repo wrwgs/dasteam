@@ -16,12 +16,26 @@ PLAIN_BRAND_ENV = "DASTEAM_PLAIN_BRAND"
 _FALSY = frozenset({"", "0", "false", "no", "off"})
 
 
-def _env_disables_wordmark(env: Mapping[str, str]) -> bool:
-    """True when an environment switch or dumb terminal asks for ASCII fallback."""
-    for key in (PLAIN_BRAND_ENV, "NO_UNICODE"):
-        val = str(env.get(key) or "").strip().lower()
-        if val not in _FALSY:
-            return True
+def config_forces_plain(config: Any = None, env: Mapping[str, str] | None = None) -> bool:
+    """True when `DASTEAM_PLAIN_BRAND` (when non-empty) or `config.plain_brand` asks for plain ASCII.
+
+    An explicit non-empty `DASTEAM_PLAIN_BRAND` takes precedence over `config.plain_brand` so a
+    caller can temporarily override the config file (`DASTEAM_PLAIN_BRAND=0` or `=1`).
+    """
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get(PLAIN_BRAND_ENV) or "").strip().lower()
+    if raw_env:
+        return raw_env not in _FALSY
+    return bool(getattr(config, "plain_brand", False))
+
+
+def _env_disables_wordmark(env: Mapping[str, str], *, config: Any = None) -> bool:
+    """True when config, an environment switch, or a dumb terminal asks for ASCII fallback."""
+    if config_forces_plain(config, env):
+        return True
+    no_unicode = str(env.get("NO_UNICODE") or "").strip().lower()
+    if no_unicode not in _FALSY:
+        return True
     return str(env.get("TERM") or "").strip().lower() == "dumb"
 
 
@@ -33,7 +47,7 @@ def _is_utf8_name(name: str | None) -> bool:
 def _is_utf8_locale(env: Mapping[str, str]) -> bool:
     """True when the effective locale (LC_ALL > LC_CTYPE > LANG, else system default) is UTF-8."""
     for var in ("LC_ALL", "LC_CTYPE", "LANG"):
-        val = env.get(var)
+        val = str(env.get(var) or "").strip()
         if val:
             return _is_utf8_name(val)
     return _is_utf8_name(locale.getpreferredencoding(False))
@@ -43,13 +57,14 @@ def use_wordmark(
     stream: Any = None,
     *,
     plain: bool = False,
+    config: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
     """Whether `stream` should render `WORDMARK` instead of plain `BRAND_NAME`."""
     if plain:
         return False
     env_map = os.environ if env is None else env
-    if _env_disables_wordmark(env_map):
+    if _env_disables_wordmark(env_map, config=config):
         return False
     target = sys.stdout if stream is None else stream
     if not bool(getattr(target, "isatty", lambda: False)()):
@@ -63,7 +78,8 @@ def terminal_brand(
     stream: Any = None,
     *,
     plain: bool = False,
+    config: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Return `WORDMARK` on a UTF-8 TTY unless plain fallback is requested, else `BRAND_NAME`."""
-    return WORDMARK if use_wordmark(stream, plain=plain, env=env) else BRAND_NAME
+    return WORDMARK if use_wordmark(stream, plain=plain, config=config, env=env) else BRAND_NAME
