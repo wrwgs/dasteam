@@ -35,7 +35,7 @@ from dasteam.queue.scheduler import (
     job_terminal_state,
     shard_specs,
 )
-from dasteam.queue.worker import QueueWorker
+from dasteam.queue.worker import BACKPRESSURE_HOLD_TICKS, QueueWorker
 from dasteam.store.db import LocalStore
 
 from cluster import BUSY, Cluster, shard_log
@@ -868,7 +868,8 @@ class TestTwoJobsApplyTheSamePath(_ResultsCase):
             self.tick()
             time.sleep(0.05)
         self.c.load["m3"] = _metrics(8.0, 40.0)
-        self.c.tick_workers()  # m3 has room again
+        for _ in range(BACKPRESSURE_HOLD_TICKS):  # m3 has room again: its backpressure holds this long
+            self.c.tick_workers()
         self.tick()
         self.assertEqual({j: self.row(self.store.get_job(j), rows[j])["state"] for j in rows},
                          {"ja": "running", "jb": "running"})  # at once, on the submitting machine
