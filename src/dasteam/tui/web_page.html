@@ -3186,8 +3186,8 @@ function questionCard(q, s, where) {
       el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
         onclick: () => answerQuestion(q.id, "") })) : el("div", { class: "qacts" },
       el("button", { type: "button", class: "qopt", disabled: st.pending,
-        title: "Dismiss this notice from the dashboard", text: st.pending ? "Dismissing…" : "Dismiss",
-        onclick: () => answerQuestion(q.id, "Dismiss") })),
+        title: "Acknowledge and close this notice", text: st.pending ? "Closing…" : "OK",
+        onclick: () => answerQuestion(q.id, "OK", true) })),
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
 function questionList(qs, s, where) {
@@ -3222,9 +3222,11 @@ function renderQuestions(s) {
 }
 function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
 // An option answers and closes (with the text, if any); no option sends the text as a follow-up.
-async function answerQuestion(id, choice) {
+async function answerQuestion(id, choice, optionless) {
   const st = quest.state.get(id) || {};
   if (!snap?.token || st.pending) return;
+  const q = (snap?.questions || []).find(x => x.id === id);
+  const isNotice = Boolean(optionless || (q && !(q.options || []).length));
   const text = (quest.drafts.get(id) || "").trim();
   if (!choice && !text) { quest.state.set(id, { error: "Choose an option, or write a follow-up." }); memo.questions = null; render(); return; }
   quest.state.set(id, { pending: true }); memo.questions = null; render();
@@ -3232,7 +3234,15 @@ async function answerQuestion(id, choice) {
     const r = await fetch("api/questions/answer", { method: "POST",
       headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, choice, text }) });
     const res = await r.json().catch(() => null);
-    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    if (!r.ok) {
+      if (isNotice && r.status === 409) {
+        quest.drafts.delete(id);
+        quest.state.set(id, { done: true });
+        memo.questions = null; render();
+        return;
+      }
+      throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    }
     quest.drafts.delete(id);
     // Answered or dismissed: gone from the page now (the next snapshot drops it); a follow-up: it stays.
     if (res.state === "answered" || res.state === "withdrawn") quest.state.set(id, { done: true }); else quest.state.delete(id);

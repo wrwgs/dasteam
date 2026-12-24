@@ -441,8 +441,8 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         [q1] = self.store.owner_questions(state="open")
         self.assertEqual((q1["asker"], q1["options"]), ("dasteam.monitor", []))
 
-        # Owner dismisses it while the prompt is still on screen.
-        dismissed = self.store.answer_owner_question(question_id=q1["id"], by="Owner", choice="Dismiss")
+        # Owner acknowledges it with OK while the prompt is still on screen.
+        dismissed = self.store.answer_owner_question(question_id=q1["id"], by="Owner", choice="OK")
         self.assertEqual((dismissed["state"], dismissed["closed_by"]), ("withdrawn", "Owner"))
         self.assertEqual(self.store.owner_questions(state="open"), [])
 
@@ -469,6 +469,13 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self._publish({})
         self._monitor().check_once()
         self.assertEqual(self.store.owner_questions(state="open"), [])
+        # Owner pressing OK (or legacy Dismiss) on the already-withdrawn notice is idempotent and preserves monitor closed_by.
+        thread_before = len(self.store.get_thread(q_today["id"]))
+        late_ok = self.store.answer_owner_question(question_id=q_today["id"], by="Owner", choice="OK")
+        late_dismiss = self.store.answer_owner_question(question_id=q_today["id"], by="Owner", choice="Dismiss")
+        self.assertEqual((late_ok["state"], late_ok["closed_by"]), ("withdrawn", "dasteam.monitor"))
+        self.assertEqual((late_dismiss["state"], late_dismiss["closed_by"]), ("withdrawn", "dasteam.monitor"))
+        self.assertEqual(len(self.store.get_thread(q_today["id"])), thread_before)
         self._publish({"Saturn": {"state": "permission", "since": since1 + 86400.0, "looks": 2, "line": "Run this command? echo again"}})
         self._monitor().check_once()
         [q_again] = self.store.owner_questions(state="open")
@@ -725,27 +732,34 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
             srv.server_close()
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_dashboard_renders_optionless_question_with_dismiss_button_and_closes_on_withdrawn(self) -> None:
+    def test_dashboard_renders_optionless_question_with_ok_button_and_closes_cleanly(self) -> None:
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
 const md = text => [text], age = s => `${s}s`, taskCard = t => t, memo = {}, render = () => {};
-const snap = {token: "tok"};
+const notice = {
+  id: 11, topic: "t", task_id: null, created_at: 100, time: "10:00",
+  text: 'Saturn (agy, host h1) has waited at a permission prompt.\n\nTerminal text (untrusted): "Run this command?"',
+  options: [], asker: "dasteam.monitor", state: "waiting_owner", thread: [],
+};
+const decision = {
+  id: 12, topic: "t", task_id: null, created_at: 101, time: "10:01",
+  text: "Ship it?", options: ["yes", "no"], asker: "Saturn", state: "waiting_owner", thread: [],
+};
+const snap = {token: "tok", questions: [notice, decision]};
 const quest = {drafts: new Map(), choice: new Map(), state: new Map()};
 const calls = [];
+let nextResponse = {ok: true, status: 200, body: {id: 11, state: "withdrawn", choice: null}};
 const fetch = async (url, req) => {
   calls.push([url, JSON.parse(req.body)]);
-  return {ok: true, status: 200, json: async () => ({id: 11, state: "withdrawn", choice: null})};
+  const r = nextResponse;
+  return {ok: r.ok, status: r.status, json: async () => r.body};
 };
 eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\n" +
      page.match(/^async function answerQuestion\(.*?^}/ms)[0] + "\n" +
      "globalThis.questionCard = questionCard; globalThis.answerQuestion = answerQuestion;");
-const card = questionCard(
-  {id: 11, topic: "t", task_id: null, created_at: 100, time: "10:00",
-   text: 'Saturn (agy, host h1) has waited at a permission prompt.\n\nTerminal text (untrusted): "Run this command?"',
-   options: [], asker: "dasteam.monitor", state: "waiting_owner", thread: []},
-  {t: 160, tasks: []}, "panel");
+const card = questionCard(notice, {t: 160, tasks: []}, "panel");
 const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
 const nodes = all(card);
 const buttons = nodes.filter(n => n.tag === "button");
@@ -753,7 +767,7 @@ assert.equal(nodes.filter(n => n.attrs.class === "qacts").length, 1);
 assert.equal(nodes.filter(n => n.tag === "textarea").length, 0);
 assert.equal(buttons.length, 1);
 assert.equal(buttons[0].attrs.class, "qopt");
-assert.equal(buttons[0].attrs.text, "Dismiss");
+assert.equal(buttons[0].attrs.text, "OK");
 assert.equal(buttons[0].attrs.disabled, undefined);
 assert.equal(typeof buttons[0].attrs.onclick, "function");
 quest.state.set(11, {pending: true});
@@ -764,9 +778,25 @@ const pendingCard = questionCard(
 assert.equal(all(pendingCard).find(n => n.tag === "button").attrs.disabled, true);
 quest.state.delete(11);
 (async () => {
+  // 1. Clicking OK on an open or already-withdrawn notice (HTTP 200 withdrawn) closes cleanly.
   await buttons[0].attrs.onclick();
-  assert.deepEqual(calls, [["api/questions/answer", {id: 11, choice: "Dismiss", text: ""}]]);
+  assert.deepEqual(calls, [["api/questions/answer", {id: 11, choice: "OK", text: ""}]]);
   assert.deepEqual(quest.state.get(11), {done: true});
+
+  // 2. Defense-in-depth: HTTP 409 already-withdrawn on an optionless notice still closes with no .qerr.
+  quest.state.delete(11);
+  nextResponse = {ok: false, status: 409, body: {error: "question #11 is already withdrawn"}};
+  await buttons[0].attrs.onclick();
+  assert.deepEqual(quest.state.get(11), {done: true});
+  const after409 = questionCard(notice, {t: 161, tasks: []}, "panel");
+  assert.equal(all(after409).filter(n => n.attrs.class === "qerr").length, 0);
+
+  // 3. Contrast: HTTP 409 on an optioned decision question still surfaces the error banner.
+  nextResponse = {ok: false, status: 409, body: {error: "question #12 is already answered"}};
+  await answerQuestion(12, "yes");
+  assert.equal(quest.state.get(12).error, "Could not send. question #12 is already answered");
+  const errCard = questionCard(decision, {t: 162, tasks: []}, "panel");
+  assert.equal(all(errCard).filter(n => n.attrs.class === "qerr").length, 1);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)

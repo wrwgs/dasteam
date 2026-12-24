@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..util import NotFound, owner_name, UsageError, validate_agent, validate_topic
+from ..util import Conflict, NotFound, owner_name, UsageError, validate_agent, validate_topic
 from .common import (
     OPEN_QUESTION_STATES,
     OWNER_QUESTION_MAX_OPTIONS,
@@ -92,18 +92,21 @@ class QuestionsMixin:
         `route_recipients` routes it: a sub-agent that is gone, to its parent) as kind `decision`,
         a reply to the question, in the transaction that closes it. Text alone is no answer: it is
         a follow-up (`follow_up_owner_question`). An optionless notice (`options == []`) accepts
-        only `"Dismiss"` (case aside), which withdraws it passively without waking the asker.
-        Raises NotFound for no such question, Conflict when it is no longer open. Returns the
-        question."""
+        `"OK"` or legacy `"Dismiss"` (case aside), which withdraws it passively without waking the
+        asker; if it is already closed, returns it idempotently without raising Conflict or adding
+        a duplicate message. Raises NotFound for no such question, Conflict when an optioned
+        question is no longer open. Returns the question."""
         q = self._owner_question(question_id)
         by_disp = self._check_owner(q, by, "answers")
         if not q["options"]:
-            if " ".join((choice or "").split()).lower() == "dismiss":
+            if " ".join((choice or "").split()).lower() in ("ok", "dismiss"):
+                if q["state"] not in OPEN_QUESTION_STATES:
+                    return q
                 note = (text or "").strip()
                 return self.withdraw_owner_question(
                     question_id=question_id, by=by_disp, reason=note or "dismissed by owner"
                 )
-            raise UsageError(f"question #{question_id} has no options; handle it in the terminal or dismiss it")
+            raise UsageError(f"question #{question_id} has no options; handle it in the terminal or acknowledge it with OK")
         match = [o for o in q["options"] if o.lower() == " ".join((choice or "").split()).lower()]
         if not (choice or "").strip():
             raise UsageError(f"answer with an option ({', '.join(q['options'])}); text alone is a follow-up")
@@ -192,20 +195,30 @@ class QuestionsMixin:
     ) -> dict[str, Any]:
         """The asker of open question `question_id`, or its parent (or, for an optionless notice,
         its owner), withdraws it: a passive reply (priority fyi) to the owner, whose body is
-        `reason`, closes it in the same transaction. Raises NotFound for no such question, Conflict
-        when it is no longer open. Returns the question."""
+        `reason`, closes it in the same transaction. For an optionless notice, owner withdrawal when
+        already closed is idempotent (returns the closed question with no Conflict and no duplicate
+        message). Raises NotFound for no such question, Conflict when it is no longer open (for
+        optioned questions or non-owner callers). Returns the question."""
         q = self._owner_question(question_id)
         by_disp = self._check_withdrawer(q, by)
         why = (reason or "").strip()
         if not why:
             raise UsageError(f'say why: msg ask-owner --withdraw {question_id} "<reason>"')
-        self._send(
-            topic=q["topic"], sender=by_disp, to_list=[validate_agent(q["owner"])], cc_list=[], broadcast=False,
-            kind="withdrawn", subject=f"Withdrawn #{question_id}: {why}", body=why, priority="fyi",
-            reply_to=question_id, task_id=None, job_id=None, status=None, session_id=session_id, attachments=None,
-            create_topic=False,
-            question_change={"id": question_id, "state": "withdrawn", "closes": True, "choice": None, "by": by_disp},
-        )
+        owner_closing_notice = not q["options"] and validate_agent(by)[0] == validate_agent(q["owner"])[0]
+        if owner_closing_notice and q["state"] not in OPEN_QUESTION_STATES:
+            return q
+        try:
+            self._send(
+                topic=q["topic"], sender=by_disp, to_list=[validate_agent(q["owner"])], cc_list=[], broadcast=False,
+                kind="withdrawn", subject=f"Withdrawn #{question_id}: {why}", body=why, priority="fyi",
+                reply_to=question_id, task_id=None, job_id=None, status=None, session_id=session_id, attachments=None,
+                create_topic=False,
+                question_change={"id": question_id, "state": "withdrawn", "closes": True, "choice": None, "by": by_disp},
+            )
+        except Conflict:
+            if owner_closing_notice:
+                return self._owner_question(question_id)
+            raise
         return self._owner_question(question_id)
 
     @staticmethod
