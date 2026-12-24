@@ -37,7 +37,7 @@ from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAUL
 from dasteam.managed import websocket
 from dasteam.managed.bridge import FILE_MAX, Bridge, make_server, read_regular_file
 from dasteam.managed.cli import run_managed
-from dasteam.managed.tmux import Tmux, TmuxError
+from dasteam.managed.tmux import SOCKET, Tmux, TmuxError, team_socket
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.platform import process
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
@@ -117,6 +117,14 @@ class Home:
         self.config = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.config)
         self.tmux = Tmux(env=env)
+        self.others: list[Tmux] = []  # the servers of further teams (`second`)
+
+    def second(self, topic: str) -> Managed:
+        """The commands on a further team of the host, on a `Tmux` of its own."""
+        mg = Managed(self.store, self.config, topic=topic, tmux=self.tmux.at(self.tmux.socket), host="h1", env=self.env,
+                     grace_s=5.0, poll_s=0.05)
+        self.others.append(mg.tmux)
+        return mg
 
     def managed(self, host: str = "h1", env: dict[str, str] | None = None) -> Managed:
         return Managed(self.store, self.config, tmux=self.tmux, host=host, env=env or self.env, grace_s=5.0,
@@ -132,8 +140,10 @@ class Home:
 
     def close(self) -> None:
         # Ending the server only hangs its panes up: a CLI that ignores that would outlive the test.
-        running = [p.pid for p in self.tmux.panes().values() if not p.dead and p.pid]
-        self.tmux.kill_server()
+        servers = [self.tmux, *self.others]
+        running = [p.pid for t in servers for p in t.panes().values() if not p.dead and p.pid]
+        for t in servers:
+            t.kill_server()
         for pid in running:  # a pane's process leads its own process group
             with suppress(OSError):
                 os.killpg(pid, signal.SIGKILL)
@@ -166,10 +176,29 @@ class TestStore(unittest.TestCase):
         self.store.update_managed_team(host="h1", reset_template="Again, {name}.")
         self.assertEqual(self.store.rehost_managed_team(old="h1", host="h2")["reset_template"], "Again, {name}.")
 
-    def test_one_team_per_host_and_one_host_per_topic(self) -> None:
+    def test_several_teams_per_host_are_told_apart_by_topic(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="ta")
+        with self.assertRaisesRegex(Conflict, "the tmux socket dasteam on h1 is that of managed team alpha"):
+            self.store.create_managed_team(host="h1", topic="beta", socket="dasteam", bridge_token="tb")
+        self.store.create_managed_team(host="h1", topic="beta", socket="dasteam-beta", bridge_token="tb")
+        self.assertEqual([t["topic"] for t in self.store.list_managed_teams()], ["alpha", "beta"])
+        self.assertEqual(self.store.managed_team(host="h1")["topic"], "alpha")
+        with self.assertRaisesRegex(Conflict, r"h1 has several managed teams \(alpha, beta\)"):
+            self.store.update_managed_team(host="h1", bridge_url="http://127.0.0.1:1")
+        with self.assertRaisesRegex(Conflict, "several managed teams"):
+            self.store.delete_managed_team(host="h1")
+        with self.assertRaisesRegex(Conflict, "is that of managed team alpha"):
+            self.store.update_managed_team(host="h1", topic="beta", socket="dasteam")
+        self.store.update_managed_team(host="h1", topic="beta", bridge_url="http://127.0.0.1:1")
+        self.assertIsNone(self.store.managed_team(topic="alpha")["bridge_url"])
+        for topic, name in (("alpha", "Hermes"), ("beta", "Odin")):
+            self.store.add_managed_member(topic=topic, name=name, cli="claude", role="developer", cwd="/w")
+        self.assertEqual(self.store.delete_managed_team(host="h1", topic="beta")["members_removed"], 1)
+        self.assertEqual([t["topic"] for t in self.store.list_managed_teams()], ["alpha"])
+        self.assertEqual([m["name"] for m in self.store.list_managed_members(topic="alpha")], ["Hermes"])
+
+    def test_one_host_per_topic(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
-        with self.assertRaisesRegex(Conflict, "h1 already has a managed team: alpha"):
-            self.store.create_managed_team(host="h1", topic="beta", socket="dasteam", bridge_token="t")
         with self.assertRaisesRegex(Conflict, "alpha is already managed on h1"):
             self.store.create_managed_team(host="h2", topic="Alpha", socket="dasteam", bridge_token="t")
         with self.assertRaisesRegex(NotFound, "no topic 'gamma'"):
@@ -201,7 +230,7 @@ class TestStore(unittest.TestCase):
         self.store.update_managed_team(host="allegro", bridge_url="http://127.0.0.1:1")
         self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/w")
         self.store.create_managed_team(host="h2", topic="beta", socket="dasteam", bridge_token="t")
-        with self.assertRaisesRegex(Conflict, "h2 already has a managed team: beta"):
+        with self.assertRaisesRegex(Conflict, "the tmux socket dasteam on h2 is that of managed team beta"):
             self.store.rehost_managed_team(old="allegro", host="h2")
         with self.assertRaisesRegex(NotFound, "nowhere has no managed team"):
             self.store.rehost_managed_team(old="nowhere", host="h3")
@@ -321,11 +350,10 @@ class TestManagedTmux(unittest.TestCase):
         self.h.config.machine.name = "allegro"  # shared by every container: not the host
         self.assertEqual(mg.create("alpha")["host"], "dev2")
         self.assertEqual(mg.list()[0]["host"], "dev2")
-        # a second container configured with the same name is the same host: refused
-        self.h.store.create_topic("beta")
+        # a second container configured with the same name is the same host: the team is there already
         twin = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
-        with self.assertRaisesRegex(Conflict, "dev2 already has a managed team: alpha"):
-            twin.create("beta")
+        with self.assertRaisesRegex(Conflict, "alpha is already managed on dev2"):
+            twin.create("alpha")
 
     def test_rehost_runs_where_the_server_runs(self) -> None:
         self.mg.create("alpha")  # keyed h1, as an older dasteam keyed it by [queue] local_name
@@ -339,7 +367,7 @@ class TestManagedTmux(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             with mock.patch("dasteam.managed.cli.Managed", return_value=here):
-                self.assertEqual(run_managed(mock.Mock(managed_cmd="rehost", old="h1", json=False),
+                self.assertEqual(run_managed(mock.Mock(managed_cmd="rehost", old="h1", team=None, json=False),
                                              self.h.store, self.h.config), 0)
         self.assertIn("alpha is managed on dev2 (was h1)", out.getvalue())
         self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "dev2")
@@ -386,7 +414,7 @@ class TestManagedTmux(unittest.TestCase):
         self.assertTrue(team["server_started"])
         self.assertTrue(self.h.tmux.running())
         self.assertEqual(self.h.tmux.run("show", "-wgv", "remain-on-exit").stdout.strip(), "on")
-        with self.assertRaisesRegex(Conflict, "already has a managed team"):
+        with self.assertRaisesRegex(Conflict, "alpha is already managed on h1"):
             self.mg.create("alpha")
         self.add("Hermes", model="opus", args=["--flag"])
         self.add("Ares", cli="codex", prompt="Only for Ares")
@@ -488,6 +516,135 @@ class TestManagedTmux(unittest.TestCase):
         rc, out = run("managed", "destroy")
         self.assertEqual(rc, 64)
         self.assertIn("still run: Hermes", out)
+
+
+class TestTeamSocket(unittest.TestCase):
+    def test_a_socket_per_team_within_a_unix_sockets_length(self) -> None:
+        self.assertEqual(team_socket("Alpha"), "dasteam-alpha")
+        long = ["x" * 119 + end for end in "ab"]
+        names = [team_socket(t) for t in long]
+        self.assertEqual([len(n) for n in names], [len("dasteam-") + 32] * 2)
+        self.assertNotEqual(*names)
+        self.assertNotIn(SOCKET, [team_socket(t) for t in ("dasteam", "a", *long)])
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestTwoTeams(unittest.TestCase):
+    """Two managed teams on one host: a tmux server each, and neither can end the other's."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        for topic in ("alpha", "beta"):
+            self.h.store.create_topic(topic)
+        self.a, self.b = self.h.managed(), self.h.second("beta")
+        self.a.topic = "alpha"
+
+    def both(self) -> None:
+        self.a.create("alpha")
+        self.b.create("beta")
+        self.a.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        self.b.add("Odin", cli="claude", role="developer", cwd=str(self.h.work))
+        for name in ("Hermes", "Odin"):
+            self.h.wait_file(self.h.out / f"claude-{name}.argv")
+
+    def cli(self, *argv: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+        out = io.StringIO()
+        environ = {**self.h.env, "DASTEAM_HOST_NAME": "h1", **(env or {})}
+        with mock.patch.dict(os.environ, environ, clear=True), redirect_stdout(out), redirect_stderr(out):
+            rc = run_cli(["--home", str(self.h.home), "managed", *argv])
+        return rc, out.getvalue()
+
+    def test_destroying_one_team_leaves_the_other_running(self) -> None:
+        self.both()
+        self.assertNotEqual(self.a.tmux.socket_path(), self.b.tmux.socket_path())
+        self.assertEqual((sorted(self.a.tmux.panes()), sorted(self.b.tmux.panes())), (["Hermes"], ["Odin"]))
+        pid = self.b.tmux.panes()["Odin"].pid
+        self.assertEqual(self.a.destroy(force=True)["ended"], ["Hermes"])
+        self.assertFalse(self.a.tmux.running())
+        self.assertEqual((self.b.tmux.panes()["Odin"].dead, self.b.tmux.panes()["Odin"].pid), (False, pid))
+        self.assertEqual([t["topic"] for t in self.h.store.list_managed_teams()], ["beta"])
+
+    def test_a_name_is_in_one_team_of_a_host(self) -> None:
+        self.both()
+        self.h.store.join_session(session_id="S", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname(), cli_pid=self.a.tmux.panes()["Hermes"].pid)
+        with self.assertRaisesRegex(UsageError, "hermes is a member of managed team alpha on h1"):
+            self.b.add("hermes", cli="claude", role="developer", cwd=str(self.h.work), wait_s=0)
+        self.assertFalse(self.a.tmux.panes()["Hermes"].dead)
+
+    def test_every_command_finds_its_team_by_the_one_rule(self) -> None:
+        self.both()
+        rc, out = self.cli("list")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("): running"), 2, out)  # each read from its own server
+        # Several and none named: one line that lists them, and nothing is done, whatever the command.
+        prompt = self.h.work / "p.txt"
+        prompt.write_text("Hi {name}")
+        template = ("template", "set", str(prompt))
+        for argv in (("add", "Zeus", "--cli", "claude", "--role", "developer", "--cwd", str(self.h.work)),
+                     ("start", "Odin"), ("stop", "Odin"), ("restart", "Odin"), ("reset", "Odin"), ("attach", "Odin"),
+                     ("remove", "Odin", "--force"), ("restore",), ("destroy", "--force"), ("template", "show"), template,
+                     ("rehost", "--from", "h1")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.cli(*argv), (
+                    EX_USAGE, "dasteam managed: h1 has several managed teams (alpha, beta): name one with --team\n"))
+        self.assertEqual([p.dead for mg in (self.a, self.b) for p in mg.tmux.panes().values()], [False, False])
+        # The caller's own team: that of its member's session, or of the server its terminal is in.
+        mine = {MANAGED_ENV: "beta/Odin"}
+        self.assertEqual(self.cli(*template, env=mine), (0, "template of beta replaced\n"))
+        shell = {"TMUX": f"{self.a.tmux.socket_path()},1,0"}
+        self.assertEqual(self.cli(*template, env=shell), (0, "template of alpha replaced\n"))
+        self.assertEqual(self.cli(*template, env={"TMUX": "/tmp/other/default,1,0"})[0], EX_USAGE)
+        rc, out = self.cli("stop", "Hermes", env=mine)
+        self.assertEqual((rc, out), (EX_USAGE, "dasteam managed: Hermes is not a member of managed team beta "
+                                               "(it is one of alpha: --team alpha)\n"))
+        # The team named, before the caller's own.
+        self.assertEqual(self.cli("stop", "odin", "--team", "Beta", env=shell), (0, "Odin: stopped\n"))
+        self.assertFalse(self.a.tmux.panes()["Hermes"].dead)
+        self.assertEqual(self.cli("destroy", "--team", "beta", "--force", env=shell), (0, "beta is no longer managed\n"))
+        self.assertTrue(self.a.tmux.running())
+        # The only team.
+        self.assertEqual(self.cli("stop", "Hermes"), (0, "Hermes: stopped\n"))
+
+    def test_restore_all_restores_every_team(self) -> None:
+        self.both()
+        self.a.tmux.kill_server()
+        self.b.tmux.kill_server()
+        self.assertEqual(self.cli("restore")[0], EX_USAGE)
+        self.assertEqual((self.a.tmux.running(), self.b.tmux.running()), (False, False))
+        rc, out = self.cli("restore", "--all")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), ["alpha: server started", "  Hermes: created",
+                                            "beta: server started", "  Odin: created"])
+        self.assertEqual((sorted(self.a.tmux.panes()), sorted(self.b.tmux.panes())), (["Hermes"], ["Odin"]))
+
+    def test_a_server_on_the_old_socket_is_used_until_it_next_starts(self) -> None:
+        # As an older dasteam left it: the team's server runs on the one fixed socket.
+        self.h.store.create_managed_team(host="h1", topic="alpha", socket=SOCKET, bridge_token="t")
+        old = self.h.tmux.at(SOCKET)
+        self.h.others.append(old)
+        old.start_server()
+        self.a.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        env = dict(line.split("=", 1) for line in
+                   self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
+        self.assertEqual(sorted(old.panes()), ["Hermes"])
+        self.assertIsNone(join_refusal(self.h.store, "Hermes", ["alpha"], env))
+        self.b.create("beta")  # a second team starts beside it
+        self.assertEqual(self.a.restore()["members"], [{"name": "Hermes", "action": "running"}])
+        self.assertEqual(self.h.store.managed_team(topic="alpha")["socket"], SOCKET)
+        # Not running as this shell sees it, but its bridge does: it stays where it is.
+        old.kill_server()
+        self.h.store.report_service(name=state_name("h1"), data={"server": True, "sessions": {}}, fresh_s=30.0)
+        with mock.patch.object(Tmux, "start_server", return_value=True):
+            self.a.start_server(self.a.team())
+        self.assertEqual(self.h.store.managed_team(topic="alpha")["socket"], SOCKET)
+        # The server ended: it starts again on the team's own socket.
+        self.h.store.report_service(name=state_name("h1"), data={"server": False, "sessions": {}}, fresh_s=30.0)
+        self.assertEqual(self.a.restore()["members"], [{"name": "Hermes", "action": "created"}])
+        self.assertEqual(self.h.store.managed_team(topic="alpha")["socket"], "dasteam-alpha")
+        self.assertEqual((sorted(self.a.tmux.panes()), old.running()), (["Hermes"], False))
+        self.assertTrue(self.b.tmux.running())
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")

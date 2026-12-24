@@ -5060,7 +5060,7 @@ function addShow(team) {
   };
   term.add = addCard(team, ui.topic ? null : choose);
   document.getElementById("addbody").replaceChildren(term.add.box);
-  setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
+  setText("addhost", `runs \`dasteam managed add --team ${team.topic}\` on ${team.host}`);
 }
 // The managed teams shown (`term.teams`), when the page has the token: those the team filter shows,
 // every managed team in the all-teams view. This keeps one terminal card per member of each, by its
