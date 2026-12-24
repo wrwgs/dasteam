@@ -199,15 +199,19 @@ NOTIFY_METHODS = frozenset({
 class EventBroker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._subs: set[queue.Queue[dict[str, Any]]] = set()
+        self._subs: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._closed = False
 
-    def subscribe(self) -> queue.Queue[dict[str, Any]]:
-        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+    def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=64)
         with self._lock:
-            self._subs.add(q)
+            if self._closed:
+                q.put_nowait(None)
+            else:
+                self._subs.add(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+    def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._lock:
             self._subs.discard(q)
 
@@ -219,6 +223,21 @@ class EventBroker:
                 q.put_nowait(event)
             except queue.Full:
                 pass
+
+    def close(self) -> None:
+        """Signal all active SSE subscribers to end cleanly (e.g. on daemon shutdown)."""
+        with self._lock:
+            self._closed = True
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
 
 
 class _UnixThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -382,6 +401,8 @@ def _make_handler(
                     while True:
                         try:
                             ev = q.get(timeout=15.0)
+                            if ev is None:
+                                break
                             payload = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
                             self.wfile.write(payload)
                             self.wfile.flush()
@@ -497,12 +518,16 @@ def serve_daemon(
     unix_socket: str | Path | None = None,
     token: str | None = None,
 ) -> int:
-    srv, _ = start_daemon(config, host=host, port=port, unix_socket=unix_socket, token=token)
+    srv, broker = start_daemon(config, host=host, port=port, unix_socket=unix_socket, token=token)
     target = f"unix://{unix_socket}" if unix_socket else f"http://{host}:{port}"
     print(f"dasteam daemon listening on {target} (db={config.db_path})", flush=True)
 
     def _shutdown(_sig: int, _frame: Any) -> None:
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        def _stop() -> None:
+            broker.close()
+            srv.shutdown()
+
+        threading.Thread(target=_stop, daemon=True).start()
 
     try:
         signal.signal(signal.SIGTERM, _shutdown)
@@ -516,6 +541,7 @@ def serve_daemon(
     try:
         srv.serve_forever(poll_interval=0.5)
     finally:
+        broker.close()
         stop.set()
         checkpoints.join(timeout=5.0)
         store.close()

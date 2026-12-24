@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -17,7 +19,54 @@ from ..store.common import classify_peer_listeners
 from ..store.db import LocalStore
 from ..platform.local_guard import LocalServerGuard
 from ..platform.process import pipe_read_end_closed
-from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, host_name, now_ts, validate_topic
+from ..util import (
+    StoreBusy,
+    StoreUnavailable,
+    declares_capacity,
+    flatten_one_line,
+    fmt_age,
+    fmt_ts,
+    handle_stop_signals,
+    host_name,
+    now_ts,
+    validate_topic,
+)
+
+# Transient store/transport errors that `msg wait` retries with bounded backoff (store restart,
+# dropped connection, busy SQLite lock). Permanent errors (UsageError, 401/403 RuntimeError,
+# replaced session) are intentionally excluded so they fail fast.
+TRANSIENT_STORE_ERRORS: tuple[type[BaseException], ...] = (
+    StoreUnavailable,
+    StoreBusy,
+    http.client.HTTPException,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+class WaitBackoff:
+    """Bounded exponential backoff and single-line disconnect/reconnect notices for `msg wait`."""
+
+    def __init__(self, *, initial_s: float = 0.25, max_s: float = 5.0) -> None:
+        self.initial_s = max(0.01, float(initial_s))
+        self.max_s = max(self.initial_s, float(max_s))
+        self._delay_s = self.initial_s
+        self.disconnected = False
+
+    def on_error(self, err: BaseException) -> float:
+        if not isinstance(err, StoreBusy) and not self.disconnected:
+            self.disconnected = True
+            detail = flatten_one_line(str(err) or type(err).__name__, max_len=140)
+            print(f"msg wait: store unreachable ({detail}); retrying", file=sys.stderr, flush=True)
+        delay = self._delay_s
+        self._delay_s = min(self.max_s, self._delay_s * 2.0)
+        return delay
+
+    def on_success(self) -> None:
+        if self.disconnected:
+            self.disconnected = False
+            print("msg wait: reconnected to store", file=sys.stderr, flush=True)
+        self._delay_s = self.initial_s
 
 # A status is stale once its member has kept working this long after setting it. Activity is
 # the session's last turn (msg commands, turn ends via the Stop hook); a member idling in a wait
@@ -210,7 +259,8 @@ def _queue_behind(
     pid: int,
     cli_kw: dict[str, Any],
     init_ppid: int,
-    stopped: Callable[[], bool],
+    stop_event: threading.Event,
+    backoff: WaitBackoff,
     start_mono: float,
     timeout_s: float,
     heartbeat_interval_s: float,
@@ -225,14 +275,14 @@ def _queue_behind(
     `joined`: the wait belongs to a joined session, as read before it queued."""
     last_beat = time.monotonic()
     last_stamp: tuple[int, int, int, int] | None = None
-    while not stopped():
+    while not stop_event.is_set():
         try:
             if _is_orphaned(init_ppid):
                 return None, (3, {"messages": [], "passive_pending": 0, "orphaned": True})
             now = time.monotonic()
             if timeout_s > 0 and now - start_mono >= timeout_s:
                 return None, (2, {"messages": [], "passive_pending": 0})
-            beat = now - last_beat >= heartbeat_interval_s
+            beat = now - last_beat >= heartbeat_interval_s or backoff.disconnected
             stamp = _db_wal_stamp(store)
             if beat or stamp is None or stamp != last_stamp:
                 last_stamp = stamp
@@ -245,6 +295,7 @@ def _queue_behind(
                         listener_id=listener_id, agent=agent, topics=topics, mode=mode,
                         session_id=session_id, host=host, pid=pid, require_session=joined, **cli_kw,
                     )
+                    backoff.on_success()
                     if claim["status"] == "claimed":
                         return claim, None
                     if claim["status"] == "gone":
@@ -253,14 +304,27 @@ def _queue_behind(
                         return None, (4, {"messages": [], "passive_pending": 0, "listener": claim["listener"],
                                           "queue_full": True})
                     last_beat = now
+                else:
+                    backoff.on_success()
             rem = timeout_s - (time.monotonic() - start_mono) if timeout_s > 0 else float("inf")
+            if timeout_s > 0 and rem <= 0:
+                return None, (2, {"messages": [], "passive_pending": 0})
             if isinstance(store, RemoteStore):
-                for _ev in store.stream_events(timeout=max(0.5, min(heartbeat_interval_s, rem))):
+                slice_t = min(heartbeat_interval_s, rem) if timeout_s > 0 else heartbeat_interval_s
+                for _ev in store.stream_events(timeout=max(0.05, slice_t)):
                     break
             else:
-                time.sleep(max(0.0, min(poll_interval_s, rem)))
-        except StoreBusy:
-            time.sleep(poll_interval_s)  # transient: the store stayed locked past its busy timeout
+                if stop_event.wait(max(0.0, min(poll_interval_s, rem))):
+                    break
+        except TRANSIENT_STORE_ERRORS as e:
+            delay = backoff.on_error(e)
+            if timeout_s > 0:
+                rem = timeout_s - (time.monotonic() - start_mono)
+                if rem <= 0:
+                    return None, (2, {"messages": [], "passive_pending": 0})
+                delay = min(delay, rem)
+            if stop_event.wait(delay):
+                break
     return None, (130, {"messages": [], "passive_pending": 0})
 
 
@@ -279,6 +343,8 @@ def wait_for_mail(
     heartbeat_interval_s: float = 20.0,
     guard_interval_s: float = 60.0,
     poll_interval_s: float = 1.0,
+    retry_initial_s: float = 0.25,
+    retry_max_s: float = 5.0,
     on_queued: Callable[[dict[str, Any]], None] | None = None,
     cli_pid: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -308,19 +374,8 @@ def wait_for_mail(
     # The listener also guards the local servers (e.g. a language server) its session started.
     guard = LocalServerGuard(store, config.local, session_id=session_id)
 
-    stop_flag = False
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    prev_sigint = signal.getsignal(signal.SIGINT)
-
-    def _on_sig(_signum: int, _frame: Any) -> None:
-        nonlocal stop_flag
-        stop_flag = True
-
-    try:
-        signal.signal(signal.SIGTERM, _on_sig)
-        signal.signal(signal.SIGINT, _on_sig)
-    except ValueError:
-        pass  # non-main thread (e.g., unit tests)
+    stop_event = threading.Event()
+    backoff = WaitBackoff(initial_s=retry_initial_s, max_s=retry_max_s)
 
     start_mono = time.monotonic()  # the timeout counts the time queued behind another listener
     last_hb = start_mono
@@ -329,63 +384,86 @@ def wait_for_mail(
     last_seen_count = 0
     last_change_at: float | None = None
     last_db_stamp: tuple[int, int, int, int] | None = None
+    registered = False
     queued = False
+    needs_reregister = False
 
-    try:
-        # One listener per session (also matching session-less `--as` listeners for the same agent):
-        # a covering live listener keeps it and this wait queues behind it (see `claim_listener`);
-        # narrower listeners are superseded (e.g., direct -> manager/all). Whether the wait is a
-        # joined session's is read before it can queue: once its place in the queue is visible, the
-        # session may be removed before this thread runs on, and that must still end the wait.
-        sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
-        joined = sess is not None and sess.get("state") == "active"
-        claim = store.claim_listener(
-            listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-            session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
-        )
-        if claim["status"] == "full":
-            return 4, {"messages": [], "passive_pending": 0, "listener": claim["listener"], "queue_full": True}
-        if claim["status"] == "queued":
-            queued = True
-            if on_queued is not None:
-                on_queued(claim["listener"])
-            claim, early = _queue_behind(
-                store, agent=agent, topics=topics, mode=mode, session_id=session_id, joined=joined,
-                listener_id=listener_id, host=my_host, pid=my_pid, cli_kw=cli_kw, init_ppid=init_ppid,
-                stopped=lambda: stop_flag, start_mono=start_mono, timeout_s=timeout_s,
-                heartbeat_interval_s=heartbeat_interval_s, poll_interval_s=poll_interval_s,
-            )
-            if early is not None:
-                return early
-            last_hb = time.monotonic()
-        for l in claim["narrower"]:
-            if l.get("host") == my_host and l.get("pid") and int(l["pid"]) != my_pid:
-                try:
-                    os.kill(int(l["pid"]), signal.SIGTERM)
-                except OSError:
-                    pass
-            try:
-                store.unregister_listener(listener_id=l["listener_id"])
-            except Exception:
-                pass
-
-        while not stop_flag:
-            try:
+    with handle_stop_signals(stop_event.set):
+        try:
+            # One listener per session (also matching session-less `--as` listeners for the same agent):
+            # a covering live listener keeps it and this wait queues behind it (see `claim_listener`);
+            # narrower listeners are superseded (e.g., direct -> manager/all). Whether the wait is a
+            # joined session's is read before it can queue: once its place in the queue is visible, the
+            # session may be removed before this thread runs on, and that must still end the wait.
+            while True:
+                if stop_event.is_set():
+                    return 130, {"messages": [], "passive_pending": 0}
                 if _is_orphaned(init_ppid):
                     return 3, {"messages": [], "passive_pending": 0, "orphaned": True}
+                try:
+                    sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
+                    joined = sess is not None and sess.get("state") == "active"
+                    claim = store.claim_listener(
+                        listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                        session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
+                    )
+                    backoff.on_success()
+                    break
+                except TRANSIENT_STORE_ERRORS as e:
+                    delay = backoff.on_error(e)
+                    if timeout_s > 0:
+                        rem = timeout_s - (time.monotonic() - start_mono)
+                        if rem <= 0:
+                            return 2, {"messages": [], "passive_pending": 0}
+                        delay = min(delay, rem)
+                    if stop_event.wait(delay):
+                        return 130, {"messages": [], "passive_pending": 0}
 
-                now_m = time.monotonic()
-                force_probe = False
-                if now_m - last_guard >= guard_interval_s:
-                    _guard_local(guard)
-                    last_guard = now_m
-                if now_m - last_hb >= heartbeat_interval_s:
-                    force_probe = True
-                    if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
-                        # Row is gone: session ended/removed, or we were superseded by a broader
-                        # listener. Do not resurrect if inactive or already covered.
-                        sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
-                        if sess is None or sess.get("state") != "active":
+            if claim["status"] == "full":
+                return 4, {"messages": [], "passive_pending": 0, "listener": claim["listener"], "queue_full": True}
+            if claim["status"] == "queued":
+                queued = True
+                if on_queued is not None:
+                    on_queued(claim["listener"])
+                claim, early = _queue_behind(
+                    store, agent=agent, topics=topics, mode=mode, session_id=session_id, joined=joined,
+                    listener_id=listener_id, host=my_host, pid=my_pid, cli_kw=cli_kw, init_ppid=init_ppid,
+                    stop_event=stop_event, backoff=backoff, start_mono=start_mono, timeout_s=timeout_s,
+                    heartbeat_interval_s=heartbeat_interval_s, poll_interval_s=poll_interval_s,
+                )
+                if early is not None:
+                    return early
+                last_hb = time.monotonic()
+            registered = True
+            for l in claim["narrower"]:
+                if l.get("host") == my_host and l.get("pid") and int(l["pid"]) != my_pid:
+                    try:
+                        os.kill(int(l["pid"]), signal.SIGTERM)
+                    except OSError:
+                        pass
+                try:
+                    store.unregister_listener(listener_id=l["listener_id"])
+                except Exception:
+                    pass
+
+            while not stop_event.is_set():
+                try:
+                    if _is_orphaned(init_ppid):
+                        return 3, {"messages": [], "passive_pending": 0, "orphaned": True}
+
+                    now_m = time.monotonic()
+                    force_probe = False
+                    if now_m - last_guard >= guard_interval_s:
+                        _guard_local(guard)
+                        last_guard = now_m
+                    if needs_reregister:
+                        force_probe = True
+                        sess = (
+                            store.get_session(session_id=session_id, reject_replaced=True)
+                            if session_id
+                            else store.get_session(agent=agent)
+                        )
+                        if joined and (sess is None or sess.get("state") != "active"):
                             return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
                         sup, _ = classify_peer_listeners(
                             store.active_listeners(agent=agent),
@@ -401,95 +479,132 @@ def wait_for_mail(
                             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
                             session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
                         )
-                    last_hb = now_m
-
-                # Skip redundant SQLite reads while idle and neither DB nor WAL file changed
-                # (always probe on first pass, during debounce, on heartbeat, or tight test polls).
-                cur_stamp = _db_wal_stamp(store)
-                should_probe = (
-                    force_probe
-                    or first_seen_at is not None
-                    or last_db_stamp is None
-                    or cur_stamp is None
-                    or cur_stamp != last_db_stamp
-                    or poll_interval_s < 0.25
-                )
-                probe_passive = 0
-                if should_probe:
-                    probe = store.unread(
-                        agent=agent,
-                        topics=topics,
-                        mode=mode,
-                        session_id=session_id,
-                        wake_all=wake_all,
-                    )
-                    # Keep the pre-probe stamp: a commit during the probe must still look new on
-                    # the next pass, rather than be recorded here as though the probe observed it.
-                    last_db_stamp = cur_stamp
-                    probe_passive = int(probe.get("passive_count", 0))
-                    cnt = int(probe.get("actionable_count", 0))
-                    if cnt > 0:
-                        if first_seen_at is None:
-                            first_seen_at = now_m
-                            last_seen_count = cnt
-                            last_change_at = now_m
-                        elif cnt > last_seen_count:
-                            last_seen_count = cnt
-                            last_change_at = now_m
-
-                        settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
-                        capped = (now_m - first_seen_at) >= max_deb
-                        if settled or capped:
-                            batch = store.check_inbox(
-                                agent=agent,
-                                topics=topics,
-                                mode=mode,
-                                session_id=session_id,
-                                wake_all=wake_all,
-                                mark_read=True,
-                                from_listener=True,
+                        last_hb = now_m
+                        needs_reregister = False
+                        backoff.on_success()
+                    elif now_m - last_hb >= heartbeat_interval_s:
+                        force_probe = True
+                        if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
+                            # Row is gone: session ended/removed, or we were superseded by a broader
+                            # listener. Do not resurrect if inactive or already covered.
+                            sess = (
+                                store.get_session(session_id=session_id, reject_replaced=True)
+                                if session_id
+                                else store.get_session(agent=agent)
                             )
-                            return 0, batch
+                            if sess is None or sess.get("state") != "active":
+                                return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
+                            sup, _ = classify_peer_listeners(
+                                store.active_listeners(agent=agent),
+                                listener_id=listener_id,
+                                session_id=session_id,
+                                mode=mode,
+                                topics=topics,
+                                allow_newer_covering=True,
+                            )
+                            if sup is not None:
+                                return 4, {"messages": [], "passive_pending": 0, "listener": sup}
+                            store.register_listener(
+                                listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                                session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
+                            )
+                        last_hb = now_m
+                        backoff.on_success()
 
-                if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
-                    return 2, {"messages": [], "passive_pending": probe_passive}
+                    # Skip redundant SQLite reads while idle and neither DB nor WAL file changed
+                    # (always probe on first pass, during debounce, on heartbeat, or tight test polls).
+                    cur_stamp = _db_wal_stamp(store)
+                    should_probe = (
+                        force_probe
+                        or first_seen_at is not None
+                        or last_db_stamp is None
+                        or cur_stamp is None
+                        or cur_stamp != last_db_stamp
+                        or poll_interval_s < 0.25
+                    )
+                    probe_passive = 0
+                    if should_probe:
+                        probe = store.unread(
+                            agent=agent,
+                            topics=topics,
+                            mode=mode,
+                            session_id=session_id,
+                            wake_all=wake_all,
+                        )
+                        backoff.on_success()
+                        # Keep the pre-probe stamp: a commit during the probe must still look new on
+                        # the next pass, rather than be recorded here as though the probe observed it.
+                        last_db_stamp = cur_stamp
+                        probe_passive = int(probe.get("passive_count", 0))
+                        cnt = int(probe.get("actionable_count", 0))
+                        if cnt > 0:
+                            if first_seen_at is None:
+                                first_seen_at = now_m
+                                last_seen_count = cnt
+                                last_change_at = now_m
+                            elif cnt > last_seen_count:
+                                last_seen_count = cnt
+                                last_change_at = now_m
 
-                sleep_for = poll_interval_s
-                if first_seen_at is not None and deb > 0:
-                    sleep_for = min(0.2, deb)
-                elif timeout_s > 0:
-                    rem = timeout_s - (now_m - start_mono)
-                    if rem <= 0:
+                            settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
+                            capped = (now_m - first_seen_at) >= max_deb
+                            if settled or capped:
+                                batch = store.check_inbox(
+                                    agent=agent,
+                                    topics=topics,
+                                    mode=mode,
+                                    session_id=session_id,
+                                    wake_all=wake_all,
+                                    mark_read=True,
+                                    from_listener=True,
+                                )
+                                return 0, batch
+
+                    if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
                         return 2, {"messages": [], "passive_pending": probe_passive}
-                    sleep_for = min(sleep_for, rem)
 
-                if isinstance(store, RemoteStore) and first_seen_at is None:
-                    # Wait on SSE push up to heartbeat/timeout slice
-                    wait_slice = min(heartbeat_interval_s, timeout_s - (now_m - start_mono)) if timeout_s > 0 else heartbeat_interval_s
-                    for _ev in store.stream_events(timeout=max(0.5, wait_slice)):
+                    sleep_for = poll_interval_s
+                    if first_seen_at is not None and deb > 0:
+                        sleep_for = min(0.2, deb)
+                    elif timeout_s > 0:
+                        rem = timeout_s - (now_m - start_mono)
+                        if rem <= 0:
+                            return 2, {"messages": [], "passive_pending": probe_passive}
+                        sleep_for = min(sleep_for, rem)
+
+                    if isinstance(store, RemoteStore) and first_seen_at is None:
+                        # Wait on SSE push up to heartbeat/timeout slice
+                        wait_slice = min(heartbeat_interval_s, timeout_s - (now_m - start_mono)) if timeout_s > 0 else heartbeat_interval_s
+                        for _ev in store.stream_events(timeout=max(0.05, wait_slice)):
+                            break
+                    else:
+                        if stop_event.wait(sleep_for):
+                            break
+                except TRANSIENT_STORE_ERRORS as e:
+                    # Transient store restart / transport drop or busy lock: back off and retry.
+                    if not isinstance(e, StoreBusy):
+                        needs_reregister = True
+                    delay = backoff.on_error(e)
+                    if timeout_s > 0:
+                        rem = timeout_s - (time.monotonic() - start_mono)
+                        if rem <= 0:
+                            return 2, {"messages": [], "passive_pending": 0}
+                        delay = min(delay, rem)
+                    if stop_event.wait(delay):
                         break
-                else:
-                    time.sleep(sleep_for)
-            except StoreBusy:
-                # Transient: the store stayed locked past its busy timeout.
-                time.sleep(poll_interval_s)
 
-        return 130, {"messages": [], "passive_pending": 0}
-    finally:
-        try:
-            store.unregister_listener(listener_id=listener_id)
-        except Exception:
-            pass
-        if queued:
-            try:
-                store.release_listener_waiter(waiter_id=listener_id)
-            except Exception:
-                pass
-        try:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
-        except ValueError:
-            pass
+            return 130, {"messages": [], "passive_pending": 0}
+        finally:
+            if registered:
+                try:
+                    store.unregister_listener(listener_id=listener_id)
+                except Exception:
+                    pass
+            if queued:
+                try:
+                    store.release_listener_waiter(waiter_id=listener_id)
+                except Exception:
+                    pass
 
 
 def export_topic_markdown(

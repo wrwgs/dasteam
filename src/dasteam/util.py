@@ -114,6 +114,15 @@ class StoreBusy(RuntimeError):
     """
 
 
+class StoreUnavailable(RuntimeError):
+    """Transient transport or availability failure talking to the store server (e.g. restart:
+    RemoteDisconnected, ConnectionRefusedError, reset, timeout, HTTP 502/503/504).
+
+    Subclasses RuntimeError so existing callers catching RuntimeError continue to work;
+    long-running listeners retry with bounded backoff while permanent errors fail fast.
+    """
+
+
 def validate_agent(name: str) -> tuple[str, str]:
     """Validate an agent name and return (canonical_lower, display_name)."""
     name = (name or "").strip()

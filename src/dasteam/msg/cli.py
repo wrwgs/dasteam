@@ -10,6 +10,8 @@ import re
 import select
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +43,7 @@ from ..util import (
     BRIEF_REQUIRED,
     EX_TEMPFAIL,
     declares_capacity,
+    handle_stop_signals,
     parse_duration,
     validate_agent,
     wait_slice_s,
@@ -48,6 +51,8 @@ from ..util import (
 from ..util import emit_json as _emit_json, split_csv as _split_csv
 from ..daemon.github import parse_pr_ref, parse_run_ref, require_poller
 from .service import (
+    TRANSIENT_STORE_ERRORS,
+    WaitBackoff,
     export_topic_markdown,
     format_delivery_batch,
     format_message_full,
@@ -1283,20 +1288,47 @@ def cmd_check(*, args, cmd, config, store, tz) -> int | None:
 
 def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
     """`wait`."""
-    agent, topics, sid, role = _resolve_identity(
-        store, config, args, require_agent=True, require_topic=True
-    )
-    mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
-    sess = store.get_session(session_id=sid) if sid else None
-    _require_wait_flags(sess, status=args.status, free=args.free)
-    if args.status is not None:
-        # Set as `msg status` sets it, before the wait starts: one command instead of two.
-        _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
-    elif args.free is not None:
-        store.declare_free(agent=agent or "", free=args.free, session_id=sid)
+    start_mono = time.monotonic()
+    hint_agent = args.agent or os.environ.get("DASTEAM_AS")
+    startup_slice_s = wait_slice_s(hint_agent, args.slice) if not args.timeout else 0.0
+    startup_limit_s = args.timeout or startup_slice_s
+    stop_event = threading.Event()
+    backoff = WaitBackoff()
+    with handle_stop_signals(stop_event.set):
+        while True:
+            if stop_event.is_set():
+                return 130
+            try:
+                agent, topics, sid, role = _resolve_identity(
+                    store, config, args, require_agent=True, require_topic=True
+                )
+                mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+                sess = store.get_session(session_id=sid) if sid else None
+                _require_wait_flags(sess, status=args.status, free=args.free)
+                if args.status is not None:
+                    # Set as `msg status` sets it, before the wait starts: one command instead of two.
+                    _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
+                elif args.free is not None:
+                    store.declare_free(agent=agent or "", free=args.free, session_id=sid)
+                backoff.on_success()
+                break
+            except TRANSIENT_STORE_ERRORS as e:
+                delay = backoff.on_error(e)
+                if startup_limit_s > 0:
+                    rem = startup_limit_s - (time.monotonic() - start_mono)
+                    if rem <= 0:
+                        if not args.timeout and startup_slice_s:
+                            print("no mail yet: run the same `msg wait` again (nothing else in between)", file=sys.stderr)
+                            return EX_TEMPFAIL
+                        return 2
+                    delay = min(delay, rem)
+                if stop_event.wait(delay):
+                    return 130
     _warn_if_status_stale(store, agent, sid)
     # No timeout asked for: a sub-agent's wait comes back in slices (see `wait_slice_s`).
     slice_s = wait_slice_s(agent, args.slice) if not args.timeout else 0.0
+    total_timeout_s = args.timeout or slice_s
+    rem_timeout_s = max(0.001, total_timeout_s - (time.monotonic() - start_mono)) if total_timeout_s > 0 else 0.0
     rc, res = wait_for_mail(
         store,
         config,
@@ -1305,7 +1337,7 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
         mode=mode,
         session_id=sid,
         wake_all=args.wake_all,
-        timeout_s=args.timeout or slice_s,
+        timeout_s=rem_timeout_s,
         debounce_s=args.debounce,
         max_debounce_s=args.max_debounce,
         on_queued=lambda live: print(
