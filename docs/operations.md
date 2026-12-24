@@ -135,9 +135,15 @@ restart its process or container), the store
 server (`dasteam restart daemon`; in a container, [`scripts/restart-store-container`](#restarting-a-store-container)) where one serves remote clients, whose new calls would
 otherwise reach a server that does not have them, and each worker whose code changed.
 
-**A change of the model's weights format** (its version in `model_weights.py`) makes the old
-weights invalid, so the plan uses the default until new ones are trained and calibrated (`est.src`
-says so in each tick). With the steps above: back up the weights and the trainer's status files
+**Version 8 of the weights format** (the peak memory as a difference to the history's estimate)
+reads version 7 weights, so nothing is retrained. Back up the weights file, stop the trainer before
+moving the checkout, and start it again only once the dispatcher runs the new code: the trainer's
+first write is version 8, which the old code refuses. To return to the old code, restore the backup
+before its trainer and dispatcher start; on a version 8 file its trainer would start afresh.
+
+**A change of the model's weights format** (its version in `model_weights.py`) that the new code
+cannot read across makes the old weights invalid, so the plan uses the default until new
+ones are trained and calibrated (`est.src` says so in each tick). With the steps above: back up the weights and the trainer's status files
 (`queue-<name>-weights.bin`, `queue-<name>-train-status.json`) beside the store and the config,
 since a rollback to the old code needs the old format; stop the trainer (`dasteam down trainer`)
 before moving the checkout; after the move, start the dispatcher and workers and resume the queue

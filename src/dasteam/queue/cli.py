@@ -59,7 +59,7 @@ from .calibration import Calibrator
 from .eventlog import QueueEventLog, outcome_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
-from .outcomes import OutcomeScore, accuracy_lines
+from .outcomes import OutcomeScore, accuracy_lines, memory_line
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
@@ -1998,6 +1998,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
                   f"model|default median absolute error, share at or below the high prediction")
             for line in accuracy_lines(accuracy):
                 print(f"    {line}")
+            print(f"    {memory_line(accuracy, qcfg.memory_predictor)}")
         for r in rows:
             print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
                   f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "

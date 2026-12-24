@@ -275,7 +275,7 @@ class TestRestart(unittest.TestCase):
                 est = start["est"]
                 self.assertEqual((est["src"], est["raw"], est["expected_s"], est["cores"], est["mean"]),
                                  ("default", None, 60.0, 2.0, None))
-                self.assertEqual(sorted(start["predicted"]), ["default", "model", "raw", "steps"])
+                self.assertEqual(sorted(start["predicted"]), ["default", "model", "model_version", "raw", "steps"])
                 # The history of X now says 100 s, 4 cores, a mean of 2 GiB (one run: no mean yet
                 # under 3 runs); X1 keeps what it started with.
                 x1 = h.plans[-1]["running"]["X1"]
@@ -298,7 +298,8 @@ class TestRestart(unittest.TestCase):
                 self.assertEqual(h.store.get_job("j-x")["state"], "done")
                 lines = {x["shard"]: x for x in h.outcome_lines()}
                 self.assertEqual(sorted(lines), ["X0", "X1"])
-                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default")}, start["predicted"])
+                self.assertEqual({k: lines["X1"][k] for k in ("steps", "model", "raw", "default", "model_version")},
+                                 start["predicted"])
                 self.assertEqual((lines["X1"]["attempt"], lines["X1"]["machine"], lines["X1"]["state"]), (1, "w1", "done"))
             finally:
                 h.close()
@@ -312,14 +313,16 @@ class TestRestart(unittest.TestCase):
 BIG, SHORT = "zzbigpeak", "zzshortrun"
 # The model's answer without a marker: memory 0.3 GiB, 1 core, 30 s, peak 1 GiB (typical and high).
 BASE = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 1.0, 1.0)
-MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hidden=2)
+MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hidden=4)
 
 
 def marker_weights(markers: dict[str, dict[int, float]], *, age_s: float = 0.0) -> Callable[[Path], None]:
     """Weights of a model that answers `BASE` for every shard, but for a shard whose command holds
     a marker token (an untagged shard's model token `legacy:<marker>`) the outputs (index of P) its
     entry names: the marker's token row is one-hot on
-    its own hidden unit, which moves only those outputs."""
+    its own hidden unit, which moves only those outputs. The peak is a difference to the
+    history's estimate: the last two hidden units carry that estimate's inputs, and the difference
+    takes them away again, so these answers do not depend on the history."""
     d = MARK_DIMS
     b2 = [math.log1p(v) for v in BASE]
     tokens, w1, w2 = [0.0] * (d.buckets * d.embed), [0.0] * (d.hidden * d.inputs), [0.0] * (d.outputs * d.hidden)
@@ -328,7 +331,13 @@ def marker_weights(markers: dict[str, dict[int, float]], *, age_s: float = 0.0) 
         w1[k * d.inputs + k] = 1.0
         for o, v in outs.items():
             w2[o * d.hidden + k] = math.log1p(v) - b2[o]
-    flat = tokens + [0.0] * (d.profiles * d.embed + d.machines * d.machine_dim) + w1 + [0.0] * d.hidden + w2 + b2
+    w3 = [w for o in (6, 7) for w in w2[o * d.hidden:(o + 1) * d.hidden]]
+    for i in range(2):
+        unit = d.hidden - 2 + i
+        w1[unit * d.inputs + 2 * d.embed + 2 + i] = 1.0  # the default's typical, high peak (`default_inputs`)
+        w3[i * d.hidden + unit] = -1.0
+    flat = (tokens + [0.0] * (d.profiles * d.embed + d.machines * d.machine_dim) + w1 + [0.0] * d.hidden + w2 + b2
+            + w3 + b2[6:])
 
     def write(path: Path) -> None:
         write_weights(path, d, flat, written_at=time.time() - age_s, steps=7)

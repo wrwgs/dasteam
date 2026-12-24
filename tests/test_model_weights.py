@@ -20,7 +20,8 @@ from dasteam.queue.model_weights import (
 )
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate
 from dasteam.queue.scheduler import History
-from dasteam.queue import workload_model
+from dasteam.queue import model_weights, workload_model
+from old_weights import rewrite_as
 
 NOW = 1_000_000.0
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
@@ -70,8 +71,11 @@ def _reference(dims: Dims, p: list[float],
         for r in range(dims.hidden):
             z = blocks["b1"][r] + sum(blocks["w1"][r * dims.inputs + c] * x[c] for c in range(dims.inputs))
             h.append(max(0.0, z))
+        # memory, CPU and remaining time; the peak: the default's typical and high plus a difference
         outs.append([blocks["b2"][o] + sum(blocks["w2"][o * dims.hidden + c] * h[c] for c in range(dims.hidden))
-                     for o in range(dims.outputs)])
+                     for o in range(6)]
+                    + [math.log1p(default[o]) + (blocks["b3"][o] + sum(blocks["w3"][o * dims.hidden + c] * h[c]
+                                                                       for c in range(dims.hidden))) for o in range(2)])
     return outs
 
 
@@ -89,10 +93,10 @@ class TestWeightsFile(unittest.TestCase):
         self.assertEqual((d.buckets, d.embed, d.hidden, d.outputs, d.inputs), (1024, 16, 48, 8, 45))
         self.assertEqual(dict(d.sections())["tokens"], 16384)
         # about 20,000 as planned (the peak output: 2 x (48 + 1) more; the default's estimate: 4 x 48
-        # more; the input size: 3 x 48 more)
-        self.assertEqual(d.param_count, 20072)
+        # more; the input size: 3 x 48 more; the peak's differences to the history: 2 x (48 + 1) more)
+        self.assertEqual((d.param_count, d.param_count_of(7)), (20170, 20072))
         write_weights(self.path, d, [0.0] * d.param_count, written_at=NOW, steps=0)
-        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 20072)
+        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 20170)
 
     def test_forward_pass_follows_the_definition(self) -> None:
         p = _params(TINY, 1)
@@ -113,8 +117,10 @@ class TestWeightsFile(unittest.TestCase):
             for row, raw in zip(pred, w.raw_outputs(shards, "mac1")):
                 vals = [math.expm1(max(0.0, t)) for t in raw]
                 self.assertEqual(len(row), 8)  # memory, CPU, remaining time, peak over the remaining run
-                for i in range(0, 8, 2):
+                for i in range(0, 6, 2):
                     self.assertEqual(row[i:i + 2], (min(vals[i:i + 2]), max(vals[i:i + 2])))
+                for a, b in zip(row[6:], sorted(vals[6:])):  # computed from the estimate itself, not its log
+                    self.assertAlmostEqual(a, b, places=12)
         finally:
             w.close()
 
@@ -188,11 +194,82 @@ class TestWeightsFile(unittest.TestCase):
             ModelWeights(self.path)
         # version 6: the same file without names, the header's last four bytes zero
         write_weights(self.path, dims, p, written_at=NOW, steps=1)
-        self._corrupt(8, struct.pack("<I", 6))
+        kept = rewrite_as(self.path, 6)
         w = ModelWeights(self.path)
         self.addCleanup(w.close)
-        self.assertEqual((w.version, w.machine_rows, w.params()), (6, {}, p))
+        self.assertEqual((w.version, w.machine_rows, w.params()), (6, {}, kept + [0.0] * 2 * (TINY.hidden + 1)))
+        self.assertEqual(kept, p[:len(kept)])
         self.assertEqual(w.machine_vector("a"), (0.0, 0.0))
+
+    # Shards with their default's estimate as `default_estimate` rounds it; the values are ones whose
+    # log1p/expm1 round trip is not exact, so an implementation adding in the log scale fails.
+    ESTIMATED = [((typical, high, 2.0, 40.0), elapsed)
+                 for typical, high in ((0.25, 0.5), (0.61, 1.37), (2.0, 4.0), (7.13, 9.71), (18.0, 33.33), (0.0, 0.0))
+                 for elapsed in (0.0, 47.0)]
+
+    def _no_difference(self, dims: Dims, seed: int) -> list[float]:
+        n = dims.param_count_of(7)
+        return _params(dims, seed)[:n] + [0.0] * (dims.param_count - n)
+
+    def test_without_a_learned_difference_the_peak_is_the_historys_estimate_bit_for_bit(self) -> None:
+        self.assertTrue(any(math.expm1(math.log1p(v)) != v for d, _ in self.ESTIMATED for v in d[:2]))
+        write_weights(self.path, TINY, self._no_difference(TINY, 3), written_at=NOW, steps=1)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        for d, elapsed in self.ESTIMATED:
+            shards = [(["cargo", "build"], "rust", elapsed, d, S), (["lake"], None, 0.0, D, None)]
+            self.assertEqual(w.predict(shards, "mac1")[0][6:], d[:2])
+            self.assertEqual(w.roll(["cargo", "build"], "rust", [["lake"]], "mac1", d, S)[6:], d[:2])
+
+    def test_a_learned_difference_moves_the_peak_by_itself_and_nothing_else(self) -> None:
+        self.assertAlmostEqual(model_weights.from_history(3.0, 0.5), math.expm1(math.log1p(3.0) + 0.5), places=12)
+        self.assertEqual(model_weights.from_history(3.0, -50.0), 0.0)
+        p = self._no_difference(TINY, 3)
+        outs = []
+        for lo, hi in ((0.0, 0.0), (0.25, 0.5)):
+            write_weights(self.path, TINY, p[:-2] + [lo, hi], written_at=NOW, steps=1)
+            w = ModelWeights(self.path)
+            outs.append(w.roll(["cargo"], None, [], "mac1", D, None))
+            w.close()
+        self.assertEqual(outs[0][:6], outs[1][:6])
+        self.assertAlmostEqual(math.log1p(outs[1][6]) - math.log1p(D[0]), 0.25, places=12)
+        self.assertAlmostEqual(math.log1p(outs[1][7]) - math.log1p(D[1]), 0.5, places=12)
+
+    def test_version_7_weights_keep_every_output_but_the_peak_which_starts_at_the_history(self) -> None:
+        dims = replace(TINY, per_machine=True)
+        write_weights(self.path, dims, _params(dims, 5), written_at=NOW, steps=9, machine_rows={"mac1": 1})
+        shards = [(["cargo", "build"], "rust", 12.0, D, S), (["lake"], None, 0.0, (0.61, 1.37, 1.0, 9.0), None)]
+        new = ModelWeights(self.path)
+        predicted, rolled = new.predict(shards, "mac1"), new.roll(["cargo"], None, [["lake"]], "mac1", D, S)
+        new.close()
+        kept = rewrite_as(self.path, 7)
+        old = ModelWeights(self.path)
+        self.addCleanup(old.close)
+        self.assertEqual((old.version, old.steps, old.machine_rows), (7, 9, {"mac1": 1}))
+        self.assertEqual(old.params(), kept + [0.0] * 2 * (dims.hidden + 1))
+        for got, want, shard in zip(old.predict(shards, "mac1"), predicted, shards):
+            self.assertEqual(got, want[:6] + shard[3][:2])
+            self.assertNotEqual(want[6:], shard[3][:2])
+        self.assertEqual(old.roll(["cargo"], None, [["lake"]], "mac1", D, S), rolled[:6] + D[:2])
+
+    def test_a_command_without_history_is_a_difference_to_the_defaults_fallback(self) -> None:
+        # the fallbacks of `History.mem_profile_gib`: 2 and 4 GiB before 20 runs of the queue are
+        # known, then the median and the 90th percentile of its recent runs
+        write_weights(self.path, TINY, self._no_difference(TINY, 3), written_at=NOW, steps=1)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        spec = {"key_exact": "new|cmd", "key_family": "new", "expected_s": 60.0, "cores": 1}
+        others = [{"key_exact": f"p|c{i}", "key_family": f"p{i}", "anon_gib": 1.0 + i, "mean_cores": 1.0, "wall_s": 9.0,
+                   "exit_code": 0} for i in range(20)]
+        switch = PredictorSwitch(QueueConfig(name="qm"), self.path, lambda _line: None)
+        for rows, source in (([], "cold-default"), (others, "global-dist")):
+            history = History(rows)
+            self.assertEqual(history.shard_mem_profile_gib(spec)[2], source)
+            want = default_estimate(history, spec)[:2]
+            got = ModelPredictor(w, history, switch.calibrator, NOW).roll(spec, ("cmd",), "mac1", [])
+            self.assertEqual(got[6:], want)
+            if not rows:
+                self.assertEqual(want, (2.0, 4.0))
 
     def test_the_default_estimate_is_an_input(self) -> None:
         # the same shard with another default's estimate gets another answer (the model learns its
@@ -295,7 +372,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual([tuple(vars(n).values()) for n in pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1")],
                          pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
         self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
-        self.assertIn("model: weights v7 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        self.assertIn("model: weights v8 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile (as its family names it), not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -364,7 +441,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v7 per machine", sw.status(NOW))
+            self.assertIn("v8 per machine", sw.status(NOW))
         finally:
             sw.close()
 

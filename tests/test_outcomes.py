@@ -30,7 +30,7 @@ from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.eventlog import QueueOutcomeLog
 from dasteam.queue.calibration import CAL_LEVEL, CAL_MIN_RUNS, CAL_OUTPUTS, CAL_WINDOW_S, Calibrator, calibrated
-from dasteam.queue.outcomes import OutcomeScore, accuracy_lines
+from dasteam.queue.outcomes import OutcomeRecorder, OutcomeScore, accuracy_lines
 from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
@@ -38,7 +38,9 @@ from dasteam.queue import source
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
-from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery, default_estimate, weights_path
+from dasteam.queue.predictor import (
+    DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate, weights_path,
+)
 from dasteam.queue.estimator import Estimator
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
@@ -216,8 +218,23 @@ class TestOutcomeLog(unittest.TestCase):
                                                                           d.remaining_s, d.remaining_hi_s, d.peak_gib,
                                                                           d.peak_hi_gib)])
                     self.assertEqual(len(x["model"]), 8)
+                    # the model's peak (typical, high) is there next to the history's, and which form it has
+                    self.assertEqual((x["model_version"], x["default"][6:]), (8, [2.0, 4.0]))
+                    self.assertNotEqual(x["raw"][6:], x["default"][6:])
             finally:
                 w.close()
+
+    def test_a_start_read_back_without_a_model_version_is_logged_without_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "queue-qm-outcomes.jsonl"
+            switch = PredictorSwitch(QueueConfig(name="qm"), Path(td) / "none.bin", lambda _line: None)
+            rec = OutcomeRecorder(switch, QueueOutcomeLog(Path(td), "qm"))
+            pred = {"steps": 1, "model": _p(2.0), "raw": _p(2.0), "default": _p(2.0)}
+            for shard, more in (("old", {}), ("new", {"model_version": 8})):
+                rec.hold(("j", shard), 1, "allegro", {**pred, **more})
+                rec.end(("j", shard), 1, state="done", wall_s=1.0, mem_mean_gib=1.0, mem_peak_gib=1.0, cores=1.0, now=5.0)
+            lines = [json.loads(x) for x in log.read_text().splitlines()]
+            self.assertEqual([x["model_version"] for x in lines], [None, 8])
 
     def test_roll_assertions_reject_wrong_and_unprefixed_tokens(self) -> None:
         # Negative control: replacing shard_tokens with either raw unprefixed tokens or unrelated
@@ -566,7 +583,7 @@ class TestAccuracy(unittest.TestCase):
         self.assertIsNone(score.live_since())
 
     def test_shown_by_queue_predictor_the_dashboard_and_top(self) -> None:
-        (self.home / "config.toml").write_text('timezone = "UTC"\n[queues.qm]\n')
+        (self.home / "config.toml").write_text('timezone = "UTC"\n[queues.qm]\nmemory_predictor = "history"\n')
         st = TrainStatus(exclude={"moderato": NOW - 86400.0})
         st.learned("allegro", NOW - 3 * 3600, 0.5, NOW - 3600)
         st.learned("moderato", NOW - 2 * 3600, 0.25, NOW - 60)
@@ -587,6 +604,9 @@ class TestAccuracy(unittest.TestCase):
         self.assertIn("Runs per machine: allegro 1, moderato 1", [x.strip() for x in text])
         details = text.index(next(x for x in text if x.startswith("  details: model (machine-generic; weights absent")))
         self.assertTrue(text[details + 1].strip().startswith("all: hour 3 runs: peak 1.00|2.00G"))
+        memory = next(x.strip() for x in text[details:] if x.strip().startswith("memory: "))
+        self.assertTrue(memory.startswith("memory: shadow, history reserves; model (history + learned difference)|history: "
+                                          "hour median 1.00|2.00G mean "), memory)
 
         cfg = load_config(home=self.home, allow_unsafe_fs=True)
         store = LocalStore(cfg)
