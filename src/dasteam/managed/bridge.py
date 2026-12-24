@@ -54,10 +54,12 @@ DEFAULT_LISTEN = "127.0.0.1:8767"
 BRIDGE_SERVICE_FRESH_S = 300.0
 BRIDGE_CONFLICT_RETRY_S = 30.0
 # Confirmation / fallback look interval for live managed member panes (read-only `capture-pane -p`),
-# debounce settle delay after a tmux control-mode change event, and how many consecutive unchanged
-# unrecognised looks without a live listener count as unresponsive.
+# debounce settle delay after a tmux control-mode change event, per-member minimum interval between
+# event-driven looks, and how many consecutive unchanged unrecognised looks without a live listener
+# count as unresponsive.
 SCREEN_INTERVAL_S = 120.0
 SCREEN_SETTLE_S = 1.0
+SCREEN_MIN_INTERVAL_S = 10.0
 UNRESPONSIVE_LOOKS = 3
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
@@ -505,6 +507,7 @@ class Bridge:
     def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
                  interval_s: float = STATE_INTERVAL_S, screen_interval_s: float = SCREEN_INTERVAL_S,
                  screen_settle_s: float = SCREEN_SETTLE_S,
+                 screen_min_interval_s: float = SCREEN_MIN_INTERVAL_S,
                  classifier: Callable[[str, str], ScreenState | None] = classify_screen,
                  file_only: bool = False, publish_host_service: bool = True) -> None:
         self.store = store
@@ -524,6 +527,7 @@ class Bridge:
         self.interval_s = interval_s
         self.screen_interval_s = float(screen_interval_s)
         self.screen_settle_s = max(0.0, float(screen_settle_s))
+        self.screen_min_interval_s = max(0.0, float(screen_min_interval_s))
         self._classifier = classifier
         self.team: dict[str, Any] | None = None
         self.url: str | None = None
@@ -539,7 +543,12 @@ class Bridge:
         self._watcher: TmuxControlWatcher | None = None
         self._dirty_due: dict[str, tuple[float, float]] = {}
         self._confirm_at: dict[str, float] = {}
+        self._last_event_look: dict[str, float] = {}
         self._known_sessions: set[str] = set()
+        self._cached_members: list[dict[str, Any]] | None = None
+        self._cached_listening: dict[str, bool] | None = None
+        self._cached_roster_topic: str | None = None
+        self._cached_roster_at: float | None = None
         self._last_state_publish: float | None = None
         self.started = now_ts()
         self.code = code_files()  # the code this process runs, as it started
@@ -677,6 +686,22 @@ class Bridge:
         if self._publish_host_service and self.team is not None and not self.stop.is_set():
             self._publish_bridge_service_managed()
 
+    def _clear_roster_cache(self) -> None:
+        self._cached_members = None
+        self._cached_listening = None
+        self._cached_roster_topic = None
+        self._cached_roster_at = None
+
+    def _refresh_roster_cache(self, topic: str, ts: float) -> tuple[list[dict[str, Any]], dict[str, bool]]:
+        members = list(self.store.list_managed_members(topic=topic))
+        roster = self.store.who(topic=topic, include_all=False)
+        listening = {str(r["agent_key"]): bool(r.get("listening")) for r in roster if not r.get("parent")}
+        self._cached_members = members
+        self._cached_listening = listening
+        self._cached_roster_topic = topic
+        self._cached_roster_at = ts
+        return members, listening
+
     def look_screens(
         self,
         *,
@@ -686,9 +711,11 @@ class Bridge:
         """Read live managed member panes read-only (`Tmux.screen`), classify the bottom lines
         on this host, and track consecutive looks (and 3-look unchanged unrecognised screens when
         the member has no live listener). When `only` is given, only those changed or scheduled
-        member keys are read while other live members retain their current state; dead or missing
-        panes are always pruned. Only state, timestamps, look count and one sanitized 120-char
-        line leave the host."""
+        member keys are read while other live members retain their current state, reusing the
+        cached member list and listening roster from the last heartbeat refresh without store
+        calls; dead or missing panes are always pruned. Full looks (`only is None`) always read
+        fresh members and roster and refresh the cache. Only state, timestamps, look count and
+        one sanitized 120-char line leave the host."""
         ts = now_ts() if now is None else float(now)
         target_keys = {k.lower() for k in only} if only is not None else None
         if target_keys is None:
@@ -697,14 +724,24 @@ class Bridge:
             self._screen_state.clear()
             self._confirm_at.clear()
             self._dirty_due.clear()
+            self._last_event_look.clear()
             self._known_sessions.clear()
+            if self.team is None:
+                self._clear_roster_cache()
             self._screens = {}
             return {}
         topic = str(self.team["topic"])
         panes_by_key = {name.lower(): (name, pane) for name, pane in self.mg.tmux.panes().items()}
-        members = self.store.list_managed_members(topic=topic)
-        roster = self.store.who(topic=topic, include_all=False)
-        listening = {str(r["agent_key"]): bool(r.get("listening")) for r in roster if not r.get("parent")}
+        if (
+            target_keys is not None
+            and self._cached_roster_topic == topic
+            and self._cached_members is not None
+            and self._cached_listening is not None
+        ):
+            members = self._cached_members
+            listening = self._cached_listening
+        else:
+            members, listening = self._refresh_roster_cache(topic, ts)
 
         seen: set[str] = set()
         published: dict[str, dict[str, Any]] = {}
@@ -717,6 +754,7 @@ class Bridge:
                 self._screen_state.pop(key, None)
                 self._confirm_at.pop(key, None)
                 self._dirty_due.pop(key, None)
+                self._last_event_look.pop(key, None)
                 continue
             seen.add(key)
             if target_keys is not None and key not in target_keys:
@@ -798,6 +836,9 @@ class Bridge:
         for stale in list(self._dirty_due):
             if stale not in seen:
                 del self._dirty_due[stale]
+        for stale in list(self._last_event_look):
+            if stale not in panes_by_key:
+                del self._last_event_look[stale]
         if target_keys is None:
             self._known_sessions = set(panes_by_key)
         else:
@@ -829,10 +870,18 @@ class Bridge:
     def _schedule_dirty(self, names: set[str] | frozenset[str], ts: float) -> None:
         settle = self.screen_settle_s
         max_settle = max(settle * 4.0, settle)
+        min_interval = self.screen_min_interval_s
         for raw in names:
             if shell_number(raw) is not None:
                 continue
             key = raw.lower()
+            last = self._last_event_look.get(key)
+            window_end = (last + min_interval) if (last is not None and min_interval > 0.0) else None
+            if window_end is not None and ts < window_end:
+                prev = self._dirty_due.get(key)
+                if prev is None or prev[0] > window_end:
+                    self._dirty_due[key] = (window_end, window_end)
+                continue
             prev = self._dirty_due.get(key)
             if prev is None:
                 self._dirty_due[key] = (ts + settle, ts + max_settle)
@@ -840,17 +889,18 @@ class Bridge:
                 _, cap = prev
                 self._dirty_due[key] = (min(ts + settle, cap), cap)
 
-    def _due_screen_keys(self, ts: float) -> set[str]:
-        due: set[str] = set()
+    def _due_screen_keys(self, ts: float) -> tuple[set[str], set[str]]:
+        dirty_due: set[str] = set()
         for key, (due_ts, _cap) in list(self._dirty_due.items()):
             if ts >= due_ts:
-                due.add(key)
+                dirty_due.add(key)
                 del self._dirty_due[key]
+        confirm_due: set[str] = set()
         for key, confirm_ts in list(self._confirm_at.items()):
             if ts >= confirm_ts:
-                due.add(key)
+                confirm_due.add(key)
                 del self._confirm_at[key]
-        return due
+        return dirty_due, confirm_due
 
     def _next_publisher_wait(self) -> float:
         ts = now_ts()
@@ -887,6 +937,7 @@ class Bridge:
                     self._dirty_due.pop(k, None)
                     self._confirm_at.pop(k, None)
                     self._screen_state.pop(k, None)
+                    self._last_event_look.pop(k, None)
                     self._known_sessions.discard(k)
             if watcher.connected:
                 unseen = {s for s in seen if shell_number(s) is None and s.lower() not in self._known_sessions}
@@ -898,15 +949,32 @@ class Bridge:
             self.refresh()
         if self.file_only or self.team is None:
             self._stop_watcher()
+            self._clear_roster_cache()
+            self._last_event_look.clear()
             self._last_state_publish = ts
             return
 
         watcher_active = self._watcher is not None and self._watcher.connected
         prev_screens = dict(self._screens)
         if watcher_active:
-            due_keys = self._due_screen_keys(ts)
+            topic = str(self.team["topic"])
+            if heartbeat_due or structural:
+                roster_stale = (
+                    self._cached_roster_topic != topic
+                    or self._cached_roster_at is None
+                    or structural
+                    or (ts - self._cached_roster_at) >= self.screen_interval_s
+                )
+                if roster_stale:
+                    self._refresh_roster_cache(topic, ts)
+            dirty_due, confirm_due = self._due_screen_keys(ts)
+            due_keys = dirty_due | confirm_due
             if due_keys:
+                previously_known = set(self._known_sessions)
                 self.look_screens(now=ts, only=due_keys)
+                for key in dirty_due:
+                    if key in previously_known and key in self._known_sessions:
+                        self._last_event_look[key] = ts
             elif structural and self._screens:
                 self.look_screens(now=ts, only=set())
         else:
@@ -2122,6 +2190,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
 
 
 __all__ = [
-    "Bridge", "DEFAULT_LISTEN", "HostBridge", "SCREEN_INTERVAL_S", "SCREEN_SETTLE_S", "UNRESPONSIVE_LOOKS",
+    "Bridge", "DEFAULT_LISTEN", "HostBridge", "SCREEN_INTERVAL_S", "SCREEN_MIN_INTERVAL_S",
+    "SCREEN_SETTLE_S", "UNRESPONSIVE_LOOKS",
     "configured_files_listen", "configured_listen", "files_lock_name", "lock_name", "make_server", "serve_bridge",
 ]
