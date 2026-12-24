@@ -29,6 +29,7 @@ from build_churn_harness import (
     scenario_s2b,
     scenario_s3,
     scenario_s4b,
+    scenario_s5,
     scenario_trace,
 )
 from dasteam.queue import scheduler as default_scheduler
@@ -373,6 +374,16 @@ class TestMultiTickReplayControls(unittest.TestCase):
 
         one_tick = run_sim([job], idle_workers, durations, n_ticks=1, start_builds_after_ticks=999)
         self.assertEqual((one_tick["asked"], one_tick["wd_inst"], one_tick["wd_total"]), (0, 3, 3), one_tick)
+
+    def test_s5_started_chain_stickiness_control(self) -> None:
+        # 3-host Cause 2 control: deep chain started on w2 under services_busy/cpu_throttled dips
+        # beside unbuilt idle w1/w3 -> 0 flips off w2, 0 withdrawals, 0 asks on w1/w3.
+        r = scenario_s5()
+        self.assertEqual(r["flips"], 0, r)
+        self.assertEqual((r["wd_inst"], r["wd_pack"], r["wd_total"]), (0, 0, 0), r)
+        self.assertEqual(r["asked_by_host"].get("w1", 0), 0, r)
+        self.assertEqual(r["asked_by_host"].get("w3", 0), 0, r)
+        self.assertGreaterEqual(r["builds_started"], 2, r)
 
 
 if __name__ == "__main__":

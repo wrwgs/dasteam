@@ -3178,8 +3178,12 @@ class _Placement:
     # work of the jobs bound to h, and the shards placed on h earlier in this pass (all jobs, in
     # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`), and
     # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
-    # It finishes at start + its predicted duration there; the least finish wins, an exact tie
-    # the host with more remaining free cores (cpu_avail less cores placed earlier in this pass).
+    # It finishes at start + its predicted duration there; once a job's build chain has started
+    # (`running` or `done`, excluding shared-key rows) on an eligible host that can still finish
+    # it, a shard needing that chain chooses only among `built + started` hosts unless every
+    # started host is lost. The least finish wins; an exact tie goes first to a host with a
+    # `pending` build of the chain, then to the host with more remaining free cores (cpu_avail
+    # less cores placed earlier in this pass).
     # Nothing of it is kept: an unstarted shard is placed again next tick, a started one never moves.
     # Admission's own facts bound the start from below: a shard waits until no running shard writes
     # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
@@ -3458,8 +3462,20 @@ class _Placement:
             return None
         return src, max(0.0, float(packed_in)), fetch_s
 
-    def _best(self, hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
-        return min(hosts, key=lambda w: (finish[w.host], -(w.cpu_avail - self.placed_cores.get(w.host, 0.0))))
+    def _best(
+        self,
+        hosts: list[_WorkerState],
+        finish: dict[str, float],
+        pending_hosts: set[str] | frozenset[str] = frozenset(),
+    ) -> _WorkerState:
+        return min(
+            hosts,
+            key=lambda w: (
+                finish[w.host],
+                0 if w.host in pending_hosts else 1,
+                -(w.cpu_avail - self.placed_cores.get(w.host, 0.0)),
+            ),
+        )
 
     def _ask(self, c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
@@ -3535,7 +3551,29 @@ class _Placement:
                 self.plan.res.blocked_reasons[key] = "host-build-failed"
                 unplaceable.add(key)
                 continue
-            best = self._best(hosts, {h: v[0] + v[1] for h, v in options.items()})
+            need = self._builds_before(c.job_id, c.shard_id)
+            pick_from = hosts
+            pending_hosts: set[str] = set()
+            if need:
+                built: list[_WorkerState] = []
+                started: list[_WorkerState] = []
+                for w in hosts:
+                    states = [(b, (self.host_builds(c.job_id, b, w.host) or (None,))[0]) for b in need]
+                    if any(st == "pending" for _, st in states):
+                        pending_hosts.add(w.host)
+                    if math.isinf(options[w.host][0] + options[w.host][1]):
+                        continue
+                    if all(st == "done" for _, st in states):
+                        built.append(w)
+                    elif any(
+                        st in ("running", "done")
+                        and (self.build_rows.get((c.job_id, b, w.host)) or {}).get("via") != "key"
+                        for b, st in states
+                    ):
+                        started.append(w)
+                if started:
+                    pick_from = built + started
+            best = self._best(pick_from, {h: v[0] + v[1] for h, v in options.items()}, pending_hosts)
             start_s, run_s, ready_s, missing = options[best.host]
             self._add_ahead(best, c)
             self._record_end(best, c, start_s, run_s)
