@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The interpreter a test may run under a name of its own (a symlink or `exec -a`).
 
 A macOS framework build's `bin/python3` is a launcher that executes `Python.app`'s binary under that

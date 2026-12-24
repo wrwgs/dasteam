@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Who acts, for `msg` and `queue` alike (one order).
 
 1. The command's flag (`msg --as`, `queue --who`).

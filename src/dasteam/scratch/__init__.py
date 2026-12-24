@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Scratch trees: the directories agents create under `[scratch] root` (checkouts, builds,
 evidence). Each is named after its owner: the entry's name is the owner's agent name, or starts
 with it followed by `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`); among

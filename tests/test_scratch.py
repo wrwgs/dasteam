@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Scratch trees: owned by name, held once when a sub-agent ends with some left, named when a
 member retires, and reported to whoever answers for them once their owner has ended."""
 

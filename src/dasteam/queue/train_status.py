@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The trainer's status file `<home>/queue-<name>-train-status.json`: what the current weights
 learned from, for the dashboard's Model card and `queue predictor`.
 

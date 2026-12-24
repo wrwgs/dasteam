@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A member whose CLI stopped on a failure: detection from its transcript, the `member_down`
 alert and roster mark, and `msg takeover`."""
 

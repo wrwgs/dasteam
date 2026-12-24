@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A sized report of the scratch trees under `[scratch] root` (see `dasteam.scratch` for owners):
 what each tree holds, what removing it alone frees, its git state and a verdict. Nothing here
 removes, moves or renames anything; git runs with `--no-optional-locks`.

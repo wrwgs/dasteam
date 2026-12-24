@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The git server (`queue/source.py`): submit by commit through a temporary index, the size limit
 for untracked files, and refs per job and their sweep."""
 

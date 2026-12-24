@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A job's checkout and build keys are taken once per job in a plan (`scheduler.job_keys`): each
 walks the job's manifest, so taking them per shard costs a job of n shards n*n per tick. And a
 server that holds a build's outputs as another job's build of the same key (a row `via` `key`) is

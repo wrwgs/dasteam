@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A manager declares its free slots like a member (architects, which run no sub-agents, do not):
 `msg wait` and `msg check --status` ask for `--free`, its sub-agents move its slots, its spare
 capacity alert goes to that manager (never to an architect: it is routine), and the managers' Stop

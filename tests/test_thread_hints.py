@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A shard gets the runtime thread-pool hints from its declared cores unless its manifest sets them."""
 
 from __future__ import annotations

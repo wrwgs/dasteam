@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`scripts/restart-store-container`: restart the container of a store server without leaving its
 published port connected to itself (docs/operations.md, "Restarting a store container").
 

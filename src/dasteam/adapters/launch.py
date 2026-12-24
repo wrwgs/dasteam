@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """How each agent CLI is started in a managed member's session (`dasteam managed run`).
 
 An adapter knows its CLI's command line for a first prompt and for resuming a conversation

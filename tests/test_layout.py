@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The dashboard's cards (docs/dashboard.md, "Layout"): the user's columns of cards, one saved record per browser.
 A card has a minimum size; a move goes anywhere and removes the columns it leaves empty, a column
 added with the button stays until the next move ends; a card shown for the first time goes to the

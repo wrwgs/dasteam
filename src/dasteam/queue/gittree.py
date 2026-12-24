@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Git for the queue: its one git command (`git`), a repository's garbage collection by its owner
 (`gc_auto`), and the tree of a Git checkout as it is (docs/scheduling.md, "Archive transfer";
 docs/deployment.md, "Git server and checkouts").

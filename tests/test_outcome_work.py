@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Measured quantities: `outcome.json`'s `quantities` reach the receipt, the `end` event and the
 series line as `work`, for every attempt that left them; the core checks their shape only."""
 import json

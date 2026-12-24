@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Levels by model and reasoning effort: the level table, the effort a session reports or declares,
 and the level `msg who` shows."""
 

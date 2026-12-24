@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The command lines the operating pages show parse: every `dasteam`, `queue` and `msg` line in a
 code block of the pages in `PAGES` is accepted by its command's parser (its
 subcommand and flags exist; values are not run)."""

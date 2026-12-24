@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """GitHub pull request watches: polling with ETags, events, delivery, monitor and CLI."""
 
 from __future__ import annotations

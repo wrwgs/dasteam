@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A job may be pinned to one host (`queue submit --pin HOST --pin-reason WHY`, or `pin` and
 `pin_reason` at the top of a manifest), for a trial, a diagnosis or a manager's stopgap: its shards are placed only
 on that host, by the filter that places a shard only where its `requires` are

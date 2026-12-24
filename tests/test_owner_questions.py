@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Questions for the owner: the record (store), `msg ask-owner`, and the dashboard panel and answer."""
 
 from __future__ import annotations

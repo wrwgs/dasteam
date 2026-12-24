@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The predictor: what a set of shards will need on a machine over the next minutes.
 
 A queue's `predictor` setting picks the implementation: `default` answers from the measured

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Checks at submission (queue.toml submit rules, high priority approval, `long` against history,
 serial and overlapping submissions, recurring commands without a profile, mangled commands) and
 hints in a finished job's result."""

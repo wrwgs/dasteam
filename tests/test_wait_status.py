@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`msg wait --status` and `msg check --status`: one command sets the status, as `msg status`
 does, and arms the listener or reads the mail (Codex, woken by `dasteam watch`, runs `msg check`)."""
 

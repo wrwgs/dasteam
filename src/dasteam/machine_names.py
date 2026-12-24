@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Machine names across time: the dated rename table and the coordinator of each queue.
 
 A machine name (`[machine] name`, a worker's name) is not an identity across time: `dasteam

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The machine chips of the dashboard's queue header and their cards: what the snapshot carries
 for each host (local and remote, online and offline), the last hour of load each card draws
 (`MachineSeries`, a bounded ring buffer in the web process), and the page's chip and card."""

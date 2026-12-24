@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A worker shows a unit alive while its runner runs, after the unit's processes have ended: the
 runner returns the shard's result and writes the receipt only after the command (under its
 checkout's lock, behind the job's other shards), and a unit shown dead then was given up as lost

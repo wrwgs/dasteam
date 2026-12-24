@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The work of one plan at a large backlog, counted and not timed: calls made and history rows read.
 
 The planner was made fast several times and grew slow again each time on a path no test counted: the

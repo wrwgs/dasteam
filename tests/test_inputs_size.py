@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A shard's named `inputs`: validated in the manifest, their count and size taken once at submit
 and stored with the shard, and written by the dispatcher into the run's series line and run
 record; records and lines written before the fields existed stay readable."""

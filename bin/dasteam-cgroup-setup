@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 # Set up cgroup v2 for the dasteam queue on Linux (a host, or a container with writable cgroups):
 #
 #   dasteam-cgroup-setup            # as the user who runs the dispatcher

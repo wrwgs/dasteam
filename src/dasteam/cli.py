@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam` meta-CLI: the daemons (up, down, restart, status, serve), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
 
 from __future__ import annotations

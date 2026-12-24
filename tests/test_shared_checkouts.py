@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A build runs once per build key per build server (docs/scheduling.md, "Build outputs per machine"): a
 checkout is of one source identity, and every job of that identity on a server runs in it, so a
 second job's build of the same key does not run there; a job whose writers return results changes

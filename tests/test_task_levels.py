@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Tasks by level: `msg task add --level` (managers and architects), shown in the task board and
 the brief; a free slot fits a task of its level or below; the capacity alert names the free levels
 and the manager's staffing notice the open tasks no free slot can take."""

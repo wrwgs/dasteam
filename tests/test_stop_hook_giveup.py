@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The Stop hook's give-up covers the unread mail it was about, never a missing listener; a stale
 status alone forces no turn, before or after a give-up."""
 
