@@ -29,6 +29,7 @@ from typing import Any
 
 from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
+from ..file_links import MACHINE_RE
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, RAW_CSP
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
@@ -56,6 +57,7 @@ STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; 
           "markdown-it.js": "text/javascript; charset=utf-8", "purify.js": "text/javascript; charset=utf-8",
           "highlight.js": "text/javascript; charset=utf-8"}
 TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
+FILE_MACHINE_RE = re.compile(r"/(file|raw)/([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 # A team's plain shells (docs/managed.md): `/term/<topic>/shells` opens one, `.../shells/<N>` is its
 # terminal and `.../shells/<N>/close` ends it; relayed to the bridge's `/shells` routes.
 SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
@@ -529,6 +531,46 @@ class Dashboard:
         status, resp_headers, raw = self.bridge_http(topic, path, body, timeout)
         return status, resp_headers.get("Content-Type") or "", raw
 
+    def machine_bridge(self, machine: str) -> tuple[str, str]:
+        """Where `machine`'s file bridge listens and its bearer token, from `bridge:<machine>` or managed team."""
+        if not MACHINE_RE.fullmatch(machine):
+            raise UsageError(f"invalid machine name {machine!r}")
+        svc_name = f"bridge:{machine}"
+        for svc in self.store.current_services(prefix=svc_name):
+            if svc.get("name") == svc_name and svc.get("url") and svc.get("token"):
+                return str(svc["url"]), str(svc["token"])
+        try:
+            team = self.store.managed_team(host=machine)
+        except UnknownMethod:
+            team = None
+        if team is not None and team.get("bridge_url") and team.get("bridge_token"):
+            return str(team["bridge_url"]), str(team["bridge_token"])
+        raise Conflict(f"Machine {machine} is offline (no file bridge reachable — start `dasteam up serve` there)")
+
+    def machine_http(
+        self,
+        machine: str,
+        path: str,
+        timeout: float,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        """One read-only GET request to `machine`'s file bridge: status, headers and body."""
+        url, token = self.machine_bridge(machine)
+        host, _, port = url.removeprefix("http://").rpartition(":")
+        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
+        req_headers = {"Authorization": f"Bearer {token}"}
+        if headers:
+            req_headers.update(headers)
+        try:
+            conn.request("GET", path, headers=req_headers)
+            resp = conn.getresponse()
+            return resp.status, resp.headers, resp.read()
+        except OSError as e:
+            raise Conflict(f"Machine {machine} is offline (file bridge does not answer: {e})") from e
+        finally:
+            conn.close()
+
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
 
@@ -807,6 +849,50 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     except (NotFound, Conflict) as e:
                         self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
                         return
+                    if code != 200 or not ctype.startswith("image/"):
+                        self._send(code if code != 200 else 502, body, "application/json")
+                        return
+                    self.send_response(200)
+                    for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                                 ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m := FILE_MACHINE_RE.fullmatch(path):
+                    kind, machine = m.group(1), m.group(2)
+                    params = urllib.parse.parse_qs(query)
+                    given = self.headers.get("X-Dasteam-Token") or (
+                        (params.get("token") or [""])[0] if kind == "raw" else ""
+                    )
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
+                    where = f"/host/{kind}?{q}"
+                    try:
+                        if kind == "file":
+                            inm = self.headers.get("If-None-Match")
+                            hdrs = {"If-None-Match": inm} if inm else None
+                            code, resp_hdrs, raw = dash.machine_http(machine, where, timeout=30.0, headers=hdrs)
+                            etag = resp_hdrs.get("ETag")
+                            if code == 304:
+                                self._not_modified(etag)
+                                return
+                            try:
+                                res = json.loads(raw or b"null")
+                            except ValueError:
+                                self._json({"error": f"bridge answered {code}"}, 502)
+                                return
+                            self._json(res, code, etag=etag)
+                            return
+                        code, resp_hdrs, body = dash.machine_http(machine, where, timeout=30.0)
+                    except Conflict as e:
+                        self._json({"error": str(e)}, 503)
+                        return
+                    except UsageError as e:
+                        self._json({"error": str(e)}, 400)
+                        return
+                    ctype = resp_hdrs.get("Content-Type") or ""
                     if code != 200 or not ctype.startswith("image/"):
                         self._send(code if code != 200 else 502, body, "application/json")
                         return

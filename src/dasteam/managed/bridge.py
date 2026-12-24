@@ -41,12 +41,15 @@ from typing import Any
 
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
+from ..file_links import machine_name
 from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, owner_name, serve_until_signalled
 from . import websocket
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
+BRIDGE_SERVICE_FRESH_S = 300.0
+HOST_FILE_EDIT_ERROR = "Open from a member's terminal card to edit"
 # How often the bridge reads each live managed member pane (read-only `capture-pane -p`), and
 # how many consecutive unchanged unrecognised looks without a live listener count as unresponsive.
 SCREEN_INTERVAL_S = 120.0
@@ -79,6 +82,11 @@ def lock_name(host: str) -> str:
     return f"managed-{host}.lock"
 
 
+def files_lock_name(host: str) -> str:
+    """One file-only bridge per host when no managed team runs there."""
+    return f"files-{host}.lock"
+
+
 def parse_listen(spec: str, source: str = "[managed] listen") -> tuple[str, int]:
     """The address and port `spec` names; `source` is where it was given, for the error."""
     m = re.fullmatch(r"(?:\[([^\]]+)\]|([^:]*)):(\d+)|(\d+)", spec.strip())
@@ -107,6 +115,15 @@ def configured_listen(managed: Mapping[str, Any], host: str) -> str:
             parse_listen(str(value), source)
             return str(value)
     return DEFAULT_LISTEN
+
+
+def configured_files_listen(files: Mapping[str, Any], managed: Mapping[str, Any], host: str) -> str:
+    """Where a file-only bridge listens: `[files] listen`, else `configured_listen(managed, host)`."""
+    value = files.get("listen")
+    if value is not None and str(value) != "":
+        parse_listen(str(value), "[files] listen")
+        return str(value)
+    return configured_listen(managed, host)
 
 
 def code_files() -> dict[str, tuple[int, int]]:
@@ -255,12 +272,22 @@ class _PaneTracker:
 class Bridge:
     """What the host's bridge does for one managed team: the one `managed` is on."""
 
+    file_only: bool = False
+    _file_token: str | None = None
+    _server: ThreadingHTTPServer | None = None
+    _publish_host_service: bool = True
+
     def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
                  interval_s: float = STATE_INTERVAL_S, screen_interval_s: float = SCREEN_INTERVAL_S,
-                 classifier: Callable[[str, str], ScreenState | None] = classify_screen) -> None:
+                 classifier: Callable[[str, str], ScreenState | None] = classify_screen,
+                 file_only: bool = False, publish_host_service: bool = True) -> None:
         self.store = store
         self.config = config
         self.mg = managed or Managed(store, config)
+        self.file_only = bool(file_only)
+        self._publish_host_service = bool(publish_host_service)
+        self._file_token: str | None = secrets.token_urlsafe(24)
+        self._server: ThreadingHTTPServer | None = None
         self.interval_s = interval_s
         self.screen_interval_s = float(screen_interval_s)
         self._classifier = classifier
@@ -286,10 +313,10 @@ class Bridge:
             return None
 
     def reload_config(self) -> None:
-        """Read `[managed]` and `[scratch]` again when config.toml changed, so that an add checks
-        its execution host against the SSH hosts configured now and file editing follows the
-        configured scratch root. A file that does not load (half written) keeps the configuration
-        in use."""
+        """Read `[managed]`, `[scratch]`, `[files]` and `[machine]` again when config.toml changed,
+        so that an add checks its execution host against the SSH hosts configured now and file
+        access follows the configured roots. A file that does not load (half written) keeps the
+        configuration in use."""
         mtime = self._config_mtime()
         if mtime == self.config_mtime:
             return
@@ -301,6 +328,8 @@ class Bridge:
         self.config_mtime = mtime
         self.config.managed = current.managed
         self.config.scratch_root = current.scratch_root
+        self.config.files = current.files
+        self.config.machine = current.machine
 
     def code_state(self) -> dict[str, Any]:
         """Whether the code this bridge runs is still its checkout's: `current` is false once a
@@ -308,10 +337,60 @@ class Bridge:
         (`dasteam restart serve`) to serve the dashboard of the new code."""
         return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
+    def bridge_token(self) -> str | None:
+        if self._file_token:
+            return self._file_token
+        return str(self.team["bridge_token"]) if self.team is not None else None
+
+    def publish_bridge_service(self, *, fresh_s: float = BRIDGE_SERVICE_FRESH_S) -> None:
+        """Publish this machine's file-bridge endpoint (`bridge:<machine>`) to the shared store."""
+        token = self.bridge_token()
+        if not self.url or not token:
+            return
+        machine = machine_name(self.config)
+        self.store.report_service(
+            name=f"bridge:{machine}",
+            data={
+                "host": machine,
+                "url": self.url,
+                "token": token,
+                "managed": (not self.file_only and self.team is not None),
+                "started": self.started,
+                "code": self.code_state(),
+            },
+            fresh_s=fresh_s,
+        )
+
+    def clear_bridge_service(self) -> None:
+        """Expire `bridge:<machine>` immediately on clean shutdown so dashboards see it offline."""
+        if not self.url:
+            return
+        machine = machine_name(self.config)
+        try:
+            self.store.report_service(
+                name=f"bridge:{machine}",
+                data={"host": machine, "url": "", "token": "", "managed": False, "offline": True},
+                fresh_s=-1.0,
+            )
+        except Exception:
+            pass
+
     def refresh(self) -> None:
         """Read the team again (it may be created, re-created or destroyed meanwhile) and record
         where this bridge listens in it; and the configuration, when it changed."""
         self.reload_config()
+        if self.file_only:
+            team = self.store.managed_team(host=self.mg.host)
+            if team is not None and self.config.managed.get("enabled", True) is not False:
+                # A managed team was created on this host: yield so the managed bridge takes the port.
+                self.stop.set()
+                if self._server is not None:
+                    threading.Thread(target=self._server.shutdown, daemon=True).start()
+                return
+            self.team = None
+            if self._publish_host_service and not self.stop.is_set():
+                self.publish_bridge_service()
+            return
         if self.mg.topic is None:
             team = self.store.managed_team(host=self.mg.host)
         else:
@@ -323,6 +402,8 @@ class Bridge:
         if team is not None:
             self.mg.bind(team)  # its server may have moved to the team's own socket
         self.team = team
+        if self._publish_host_service and self.team is not None and not self.stop.is_set():
+            self.publish_bridge_service()
 
     def look_screens(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:
         """Read each live managed member pane read-only (`Tmux.screen`), classify the bottom lines
@@ -409,7 +490,7 @@ class Bridge:
 
     def publish(self) -> None:
         self.refresh()
-        if self.team is not None:
+        if not self.file_only and self.team is not None:
             ts = now_ts()
             if self._last_screen_look is None or (ts - self._last_screen_look) >= self.screen_interval_s:
                 self.look_screens(now=ts)
@@ -432,6 +513,16 @@ class Bridge:
         given = (header or "").removeprefix("Bearer ").strip()
         return bool(given) and secrets.compare_digest(given, str(team["bridge_token"]))
 
+    def authorized_host(self, header: str | None) -> bool:
+        """Whether `header` authorizes host-level `/host/file`, `/host/raw`, or file-only `/state`:
+        accepts this bridge's dedicated `_file_token` or a managed team's `bridge_token`."""
+        given = (header or "").removeprefix("Bearer ").strip()
+        if not given:
+            return False
+        if self._file_token and secrets.compare_digest(given, self._file_token):
+            return True
+        return not self.file_only and self.authorized(header)
+
     def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
         """This team's bridge when the request carries its token and names no other team."""
         if not self.authorized(authorization) or (topic and topic.lower() != (self.team or {}).get("topic")):
@@ -439,7 +530,7 @@ class Bridge:
         return self
 
     def serves_a_team(self) -> bool:
-        return self.team is not None
+        return not self.file_only and self.team is not None
 
     def control_lock(self, name: str) -> threading.Lock:
         with self._controls_lock:
@@ -750,6 +841,32 @@ class Bridge:
             raise UsageError(f"{p} is larger than {RAW_MAX >> 20} MiB")
         return data
 
+    def _host_read_roots(self) -> list[Path]:
+        """Resolved real directories readable via host-level `/host/file` and `/host/raw`:
+        local managed members' cwds across all managed teams on this host, `[scratch] root`,
+        `[machine] checkouts`, and `[files] roots`."""
+        extra = (str(self.team["topic"]),) if self.team is not None else ()
+        return _collect_host_read_roots(
+            self.store, self.config, self.mg.host, file_only=self.file_only, extra_topics=extra,
+        )
+
+    def _host_readable_path(self, path: str) -> Path:
+        """Resolve `path` strictly and verify its real path lies strictly inside `_host_read_roots()`."""
+        return _resolve_host_readable_path(self.config, self._host_read_roots(), path)
+
+    @staticmethod
+    def _read_real_file(target: Path, limit: int) -> tuple[os.stat_result, bytes]:
+        """Read a strictly resolved real file without following symlinks on any component."""
+        return _read_real_file(target, limit)
+
+    def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+        return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+
+    def host_raw(self, path: str) -> tuple[str, bytes]:
+        """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
+        return _host_raw(self.config, self._host_read_roots(), path)
+
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
         master, slave = pty.openpty()
@@ -817,11 +934,162 @@ class Bridge:
             os.close(master)
 
 
+def _collect_host_read_roots(
+    store: Any,
+    config: DasteamConfig,
+    host: str,
+    *,
+    file_only: bool = False,
+    extra_topics: tuple[str, ...] = (),
+) -> list[Path]:
+    """Resolved real directories readable via host-level `/host/file` and `/host/raw`:
+    local managed members' cwds across all managed teams on `host`, `[scratch] root`,
+    `[machine] checkouts`, and `[files] roots`."""
+    candidates: list[Path] = []
+    if not file_only:
+        topics: list[str] = []
+        for t in store.list_managed_teams():
+            if t.get("host") == host and t.get("topic"):
+                topic = str(t["topic"])
+                if topic not in topics:
+                    topics.append(topic)
+        for topic in extra_topics:
+            if topic and topic not in topics:
+                topics.append(topic)
+        for topic in topics:
+            for m in store.list_managed_members(topic=topic):
+                if not m.get("host") and m.get("cwd"):
+                    candidates.append(Path(str(m["cwd"])).expanduser())
+    if config.scratch_root is not None and config.scratch_root.is_absolute():
+        candidates.append(config.scratch_root)
+    if config.machine.checkouts:
+        candidates.append(Path(config.machine.checkouts).expanduser())
+    for entry in (config.files.get("roots") or []):
+        if isinstance(entry, str) and entry.strip():
+            candidates.append(Path(entry.strip()).expanduser())
+    roots: list[Path] = []
+    for cand in candidates:
+        if not cand.is_absolute():
+            continue
+        try:
+            resolved = cand.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_dir() and resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _resolve_host_readable_path(config: DasteamConfig, roots: list[Path], path: str) -> Path:
+    """Resolve `path` strictly and verify its real path lies strictly inside `roots`."""
+    if not path:
+        raise UsageError("a file path is required")
+    if "\0" in path:
+        raise UsageError("invalid path")
+    p = Path(path)
+    if not p.is_absolute():
+        raise UsageError("an absolute file path is required")
+    machine = machine_name(config)
+
+    def out_of_scope() -> PermissionError:
+        return PermissionError(
+            f"{p} is outside the allowed read roots on {machine} "
+            f"(add its directory to [files] roots in config.toml)"
+        )
+
+    def in_roots(candidate: Path) -> bool:
+        return any(candidate.is_relative_to(r) for r in roots)
+
+    try:
+        target = p.resolve(strict=True)
+    except RuntimeError as e:
+        raise UsageError(f"cannot resolve {p}: {e}") from e
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise UsageError(f"cannot resolve {p}: {e.strerror}") from e
+        try:
+            approx = p.resolve(strict=False)
+        except (OSError, RuntimeError) as e2:
+            raise UsageError(f"cannot resolve {p}: {e2}") from e2
+        if not in_roots(approx):
+            raise out_of_scope() from e
+        if isinstance(e, FileNotFoundError):
+            raise NotFound(f"{p}: {e.strerror}") from e
+        raise UsageError(f"{p}: {e.strerror}") from e
+
+    if not in_roots(target):
+        raise out_of_scope()
+    if any(target == r for r in roots):
+        raise UsageError(f"{p} is not a file")
+    return target
+
+
+def _read_real_file(target: Path, limit: int) -> tuple[os.stat_result, bytes]:
+    """Read a strictly resolved real file without following symlinks on any component."""
+    parent_fd: int | None = None
+    try:
+        parent_fd = open_directory(target.parent)
+        return read_regular_file(target, limit, parent_fd=parent_fd)
+    except FileNotFoundError as e:
+        raise NotFound(f"{target}: {e.strerror}") from e
+    except OSError as e:
+        if e.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise UsageError(f"{target}: {e.strerror}") from e
+        raise NotFound(f"{target}: {e.strerror}") from e
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _host_file_response(
+    config: DasteamConfig,
+    roots: list[Path],
+    path: str,
+    *,
+    if_none_match: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+    target = _resolve_host_readable_path(config, roots, path)
+    st, data = _read_real_file(target, FILE_MAX)
+    if b"\0" in data[:8192]:
+        raise UsageError(f"{target} is not a text file")
+    size = st.st_size
+    truncated = len(data) > FILE_MAX
+    preview = data[:FILE_MAX]
+    digest = hashlib.sha256(preview).hexdigest()
+    etag = _file_etag(target, size, truncated, digest, HOST_FILE_EDIT_ERROR)
+    if _etag_matches(if_none_match, etag):
+        return etag, None
+    return etag, {
+        "path": str(target),
+        "size": size,
+        "truncated": truncated,
+        "text": preview.decode("utf-8", "replace"),
+        "edit_error": HOST_FILE_EDIT_ERROR,
+    }
+
+
+def _host_raw(config: DasteamConfig, roots: list[Path], path: str) -> tuple[str, bytes]:
+    """Host-level read-only image bytes for `/host/raw`, confined to `roots`."""
+    target = _resolve_host_readable_path(config, roots, path)
+    ctype = RAW_TYPES.get(target.suffix.lower())
+    if ctype is None:
+        raise UsageError(f"{target} is not an image ({', '.join(sorted(RAW_TYPES))})")
+    st, data = _read_real_file(target, RAW_MAX)
+    if st.st_size > RAW_MAX or len(data) > RAW_MAX:
+        raise UsageError(f"{target} is larger than {RAW_MAX >> 20} MiB")
+    return ctype, data
+
+
 class HostBridge:
     """The bridge of a host: a `Bridge` per managed team there, all on one address. The teams are
     read again every `interval_s`, so one created or destroyed meanwhile is served or dropped. Each
     team's state is published by a thread of its own: a tmux server that does not answer delays its
     team only."""
+
+    file_only: bool = False
+    _file_token: str | None = None
+    _server: ThreadingHTTPServer | None = None
 
     def __init__(self, store: Any, config: DasteamConfig, *, host: str | None = None,
                  interval_s: float = STATE_INTERVAL_S, managed: Callable[[str], Managed] | None = None) -> None:
@@ -831,23 +1099,87 @@ class HostBridge:
         self._managed = managed or (lambda topic: Managed(store, config, topic=topic, host=self.host))
         self.interval_s = interval_s
         self.url: str | None = None
+        self._file_token: str | None = secrets.token_urlsafe(24)
+        self._server: ThreadingHTTPServer | None = None
         self.stop = threading.Event()
         self.started = now_ts()
         self.code = code_files()
+        self.config_mtime = self._config_mtime()
         self._file_save_lock = threading.Lock()  # one for all teams: their members can share a directory
         self._lock = threading.Lock()
         self.bridges: dict[str, Bridge] = {}
         self._publishers: dict[str, threading.Thread] = {}
         self.refresh()
 
+    def _config_mtime(self) -> int | None:
+        try:
+            return (self.config.home / "config.toml").stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_config(self) -> None:
+        """Read `[managed]`, `[scratch]`, `[files]` and `[machine]` again when config.toml changed."""
+        mtime = self._config_mtime()
+        if mtime == self.config_mtime:
+            return
+        try:
+            current = load_config(home=self.config.home, allow_unsafe_fs=self.config.allow_unsafe_fs)
+        except Exception as e:
+            print(f"dasteam managed serve: config.toml: {e}", file=sys.stderr, flush=True)
+            return
+        self.config_mtime = mtime
+        self.config.managed = current.managed
+        self.config.scratch_root = current.scratch_root
+        self.config.files = current.files
+        self.config.machine = current.machine
+
+    def code_state(self) -> dict[str, Any]:
+        return {"current": code_files().items() >= self.code.items(), "started": self.started}
+
+    def publish_bridge_service(self, *, fresh_s: float = BRIDGE_SERVICE_FRESH_S) -> None:
+        """Publish this host's file-bridge endpoint (`bridge:<machine>`) to the shared store."""
+        if not self.url or not self._file_token:
+            return
+        machine = machine_name(self.config)
+        self.store.report_service(
+            name=f"bridge:{machine}",
+            data={
+                "host": machine,
+                "url": self.url,
+                "token": self._file_token,
+                "managed": self.serves_a_team(),
+                "started": self.started,
+                "code": self.code_state(),
+            },
+            fresh_s=fresh_s,
+        )
+
+    def clear_bridge_service(self) -> None:
+        """Expire `bridge:<machine>` immediately on clean shutdown so dashboards see it offline."""
+        if not self.url:
+            return
+        machine = machine_name(self.config)
+        try:
+            self.store.report_service(
+                name=f"bridge:{machine}",
+                data={"host": machine, "url": "", "token": "", "managed": False, "offline": True},
+                fresh_s=-1.0,
+            )
+        except Exception:
+            pass
+
     def refresh(self) -> None:
         """Serve the host's managed teams as they are now."""
+        self.reload_config()
         topics = [t["topic"] for t in self.store.list_managed_teams() if t["host"] == self.host]
         with self._lock:
             for topic in topics:
                 bridge = self.bridges.get(topic)
                 if bridge is None:
-                    bridge = Bridge(self.store, self.config, managed=self._managed(topic), interval_s=self.interval_s)
+                    bridge = Bridge(
+                        self.store, self.config, managed=self._managed(topic),
+                        interval_s=self.interval_s, publish_host_service=False,
+                    )
                     # The process's own, whenever the team was made.
                     bridge.started, bridge.code = self.started, self.code
                     bridge._file_save_lock = self._file_save_lock
@@ -858,6 +1190,37 @@ class HostBridge:
             for gone in [t for t in self.bridges if t not in topics]:
                 self.bridges.pop(gone).stop.set()
                 self._publishers.pop(gone, None)
+        if self.url and not self.stop.is_set():
+            self.publish_bridge_service()
+
+    def authorized_host(self, header: str | None) -> bool:
+        """Whether `header` authorizes host-level `/host/file` or `/host/raw`: accepts this
+        host bridge's dedicated `_file_token` or any managed team's `bridge_token` here."""
+        given = (header or "").removeprefix("Bearer ").strip()
+        if not given:
+            return False
+        if self._file_token and secrets.compare_digest(given, self._file_token):
+            return True
+        with self._lock:
+            bridges = list(self.bridges.values())
+        return any(b.authorized(header) for b in bridges)
+
+    def _host_read_roots(self) -> list[Path]:
+        """Resolved real directories readable via host-level `/host/file` and `/host/raw`
+        across all managed teams served by this host."""
+        with self._lock:
+            known = tuple(self.bridges)
+        return _collect_host_read_roots(
+            self.store, self.config, self.host, file_only=False, extra_topics=known,
+        )
+
+    def host_file_response(self, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """Host-level read-only text preview and ETag; payload is None when `if_none_match` matches."""
+        return _host_file_response(self.config, self._host_read_roots(), path, if_none_match=if_none_match)
+
+    def host_raw(self, path: str) -> tuple[str, bytes]:
+        """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
+        return _host_raw(self.config, self._host_read_roots(), path)
 
     def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
         """The team a request is for: the one whose token it carries, which is the one it names (a
@@ -935,9 +1298,16 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 self.send_header("ETag", etag)
             self.end_headers()
 
+        def _host_authorized(self) -> bool:
+            if not served.authorized_host(self.headers.get("Authorization")):
+                self.close_connection = True
+                self._json({"error": "bridge token required"}, 403)
+                return False
+            return True
+
         def _bridge(self) -> Bridge | None:
             """The bridge of the team the request is for; None when it was refused here."""
-            if not served.serves_a_team():
+            if getattr(served, "file_only", False) or not served.serves_a_team():
                 self.close_connection = True
                 self._json({"error": "this host has no managed team"}, 503)
                 return None
@@ -949,10 +1319,43 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             return bridge
 
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
+            path, _, query = self.path.partition("?")
+            if path in ("/host/file", "/host/raw"):
+                if not self._host_authorized():
+                    return
+                want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
+                try:
+                    if path == "/host/file":
+                        etag, payload = served.host_file_response(
+                            want, if_none_match=self.headers.get("If-None-Match"),
+                        )
+                        if payload is None:
+                            self._not_modified(etag)
+                        else:
+                            self._json(payload, etag=etag)
+                    else:
+                        ctype, data = served.host_raw(want)
+                        self.send_response(200)
+                        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                                     ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.wfile.write(data)
+                except PermissionError as e:
+                    self._json({"error": str(e)}, 403)
+                except NotFound as e:
+                    self._json({"error": str(e)}, 404)
+                except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
+                return
+            if path == "/state" and getattr(served, "file_only", False):
+                if not self._host_authorized():
+                    return
+                self._json({"host": machine_name(served.config), "file_only": True, "code": served.code_state()})
+                return
             bridge = self._bridge()
             if bridge is None:
                 return
-            path, _, query = self.path.partition("?")
             if path == "/state":
                 self._json(bridge.mg.local_state())
                 return
@@ -1068,26 +1471,32 @@ def make_server(bridge: Bridge | HostBridge, listen: str) -> ThreadingHTTPServer
     server = ThreadingHTTPServer((host, port), make_handler(bridge))
     server.daemon_threads = True
     name = f"[{host}]" if ":" in host else host
+    bridge._server = server
     bridge.url = f"http://{name}:{server.server_address[1]}"
     bridge.refresh()
     return server
 
 
-def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None) -> int:
-    bridge = HostBridge(store, config)
+def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None,
+                 file_only: bool = False) -> int:
+    bridge: Bridge | HostBridge = Bridge(store, config, file_only=True) if file_only else HostBridge(store, config)
     server = make_server(bridge, listen)
-    publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
+    publisher = threading.Thread(target=bridge.run_publisher, name="files-state" if file_only else "managed-state", daemon=True)
     publisher.start()
-    teams = ", ".join(bridge.bridges) or "none yet"
+    who = "file-only" if file_only else f"teams: {', '.join(bridge.bridges) or 'none yet'}"
     try:
         serve_until_signalled(
-            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (teams: {teams})", flush=True), stop=stop,
+            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} ({who})", flush=True), stop=stop,
         )
     finally:
         bridge.stop.set()
+        bridge.clear_bridge_service()
         server.server_close()
         publisher.join(10)
     return 0
 
 
-__all__ = ["Bridge", "DEFAULT_LISTEN", "HostBridge", "SCREEN_INTERVAL_S", "UNRESPONSIVE_LOOKS", "configured_listen", "lock_name", "make_server", "serve_bridge"]
+__all__ = [
+    "Bridge", "DEFAULT_LISTEN", "HostBridge", "SCREEN_INTERVAL_S", "UNRESPONSIVE_LOOKS",
+    "configured_files_listen", "configured_listen", "files_lock_name", "lock_name", "make_server", "serve_bridge",
+]
