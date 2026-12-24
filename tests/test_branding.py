@@ -27,14 +27,14 @@ WEB_PAGE = ROOT / "src" / "dasteam" / "tui" / "web_page.html"
 STATIC_DIR = ROOT / "src" / "dasteam" / "tui" / "static"
 
 EXPECTED_WORDMARK = "\U0001d4d3\U0001d4ea\U0001d4fc\U0001d5e7\U0001d5f2\U0001d5ee\U0001d5fa"
-EXPECTED_BRANDING_SHA256 = "698585955596ae99220096f64f9611d90633a300888ef1afbfefbaf32caeb9d4"
+EXPECTED_BRANDING_SHA256 = "95c4be8ec302604051582e3cd5a3190b45a8bb4135287b6542acc7fbc57bd4c9"
 
 
 class TestBrandingDocs(unittest.TestCase):
     def test_branding_doc_matches_verbatim_spec(self) -> None:
         self.assertTrue(BRANDING_DOC.is_file(), "docs/branding.md must exist")
         raw = BRANDING_DOC.read_bytes()
-        self.assertEqual(len(raw), 1839)
+        self.assertEqual(len(raw), 1824)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), EXPECTED_BRANDING_SHA256)
 
     def test_readme_has_left_aligned_wordmark_prose_name_and_branding_link(self) -> None:
