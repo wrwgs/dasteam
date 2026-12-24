@@ -34,7 +34,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
-| `machine_speed_changed` | a worker measured its machine's single-thread speed at its start more than 15% off the stored one (its timeout factor moves; [queue.md](queue.md#timeouts-per-machine)) | machine-wide |
+| `machine_speed_changed` | a machine's single-thread time, the minimum of its measurements of 7 days, moved by more than 15%: a faster measurement, the old minimum's expiry or other hardware (its timeout factor moves; [queue.md](queue.md#timeouts-per-machine)) | machine-wide |
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |

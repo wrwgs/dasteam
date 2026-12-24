@@ -4,17 +4,20 @@ A shard's timeout (its manifest's `timeout_s`, a recipe's, the ceiling `max_shar
 limit of its checkout's preparation `tree_prepare_timeout_s`) is written in seconds of one machine,
 the queue's `timeout_reference`, and scaled on each machine by its factor: how much slower its
 single thread is than the reference's, never below 1 (a faster machine does not shorten a
-timeout).
+timeout) and never above `FACTOR_MAX`.
 
-The speed is measured, never configured: each worker runs `measure` once at its start, on a
-thread of its own (`SpeedProbe`), and publishes the minimum of `BENCH_RUNS` runs of a fixed
-stdlib workload in CPU seconds of that thread (`bench_s`, with the time it was taken,
-`bench_at`): the fastest the machine did, since load only ever adds; a new value replaces the old only at the next start. The dispatcher keeps each
-machine's latest value in the store (`SpeedTable`, queue meta `META_KEY`), so the factor is
-defined while the reference's worker is offline; `rename-machine` carries a machine's entry to
-its new name and `forget-machine` drops it. A measured speed that moved by more than
-`ALERT_CHANGE` against the stored one raises one alert (`ALERT_KIND`, an event alert that
-resolves itself, `daemon.monitor.EVENT_ALERT_TTL_MIN`).
+The speed is measured, never configured: each worker runs `measure` at its start and every
+`REMEASURE_S` while it runs, idle or busy, on a thread of its own (`SpeedProbe`), and publishes
+the minimum of `BENCH_RUNS` runs of a fixed stdlib workload in CPU seconds of that thread
+(`bench_s`, with the time it was taken, `bench_at`, and the hardware it was taken on,
+`bench_identity`). Load only ever adds (a busy sibling thread of the core inflates even CPU
+seconds, and all runs of one measurement alike), so a machine's speed is the minimum of its
+measurements of the last `WINDOW_S`. The dispatcher keeps it in the store (`SpeedTable`, queue
+meta `META_KEY`), so the factor is defined while the reference's worker is offline; a change of
+the hardware starts the machine's window anew; `rename-machine` carries a machine's entry to its
+new name and `forget-machine` drops it. A minimum that moved by more than `ALERT_CHANGE` raises
+one alert (`ALERT_KIND`, an event alert that resolves itself,
+`daemon.monitor.EVENT_ALERT_TTL_MIN`).
 
 The effective timeout is fixed when a shard is placed on a machine (`AttemptTimeout`), recorded
 on the attempt (`shards.attempt_timeout`) and carried in its run spec; `queue show` prints it and a
@@ -22,8 +25,11 @@ timeout's kill names both numbers (`words`). No reference named, or none measure
 everywhere.
 
 Work: `measure` is five runs of about 0.22 s of CPU each on alo-dev2 (four parts, `PARTS`, of
-about 50 ms each there), under 3 s in all on the slowest machine; everything else is O(m) in the
-m machines of the table.
+about 50 ms each there), under 3 s in all on the slowest machine, once per `REMEASURE_S`; a
+worker's tick that falls into it shares the interpreter lock with it. A machine's entry holds the
+measurements that can still become the minimum (`with_measurement`): about ln n of the window's n
+when load varies at random, and never more than n (336). Everything else is O(m) in the m
+machines of the table.
 """
 
 from __future__ import annotations
@@ -33,12 +39,17 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
+
+from ..platform.metrics import machine_identity
 
 META_KEY = "machine_speed"
 BENCH_RUNS = 5
+REMEASURE_S = 1800.0  # a running worker measures again this long after its last measurement
+WINDOW_S = 7 * 86400.0  # a machine's speed is the minimum of its measurements of this long
+FACTOR_MAX = 3.0  # no timeout is stretched further, however slow a machine measures
 ALERT_KIND = "machine_speed_changed"
-ALERT_CHANGE = 0.15  # a measured speed that moved by more than this share against the stored one alerts
+ALERT_CHANGE = 0.15  # a machine's speed that moved by more than this share against the stored one alerts
 
 
 _LCG_A, _LCG_C, _LCG_M = 1103515245, 12345, 0x7FFFFFFF
@@ -101,72 +112,115 @@ def run_parts(inputs: Mapping[str, Any] | None = None) -> dict[str, float]:
 
 def measure(runs: int = BENCH_RUNS) -> float:
     """The minimum of `runs` runs of the workload (every part), in CPU seconds of this thread: the
-    speed of the machine unloaded, since load only ever adds to a run."""
+    fastest the machine did now, since load only ever adds to a run."""
     inputs = _inputs()
     return min(sum(run_parts(inputs).values()) for _ in range(runs))
 
 
-class SpeedProbe:
-    """`measure` once, on a thread of its own (started by `start`), so a worker's start and its
-    heartbeat do not wait for it; `result` is `(bench_s, bench_at)` once it is done, else None."""
+class Measurement(NamedTuple):
+    """One `measure`: its result, when it was taken and on what hardware (`machine_identity`)."""
 
-    def __init__(self, measure_fn: Any = measure) -> None:
+    bench_s: float
+    at: float
+    identity: str | None
+
+
+class SpeedProbe:
+    """`measure` at `start` and again every `interval_s` until `stop`, on a thread of its own, so
+    neither a worker's start nor its heartbeat waits for it; `result` is the last `Measurement`,
+    None until the first is done. `rest(interval_s)` waits between two measurements and returns
+    True once stopped."""
+
+    def __init__(self, measure_fn: Callable[[], float] = measure, *, interval_s: float = REMEASURE_S,
+                 clock: Callable[[], float] = time.time, rest: Callable[[float], bool] | None = None) -> None:
         self._measure = measure_fn
-        self._result: tuple[float, float] | None = None
+        self._interval_s = interval_s
+        self._clock = clock
+        self._stopped = threading.Event()
+        self._rest = self._stopped.wait if rest is None else rest
+        self._measured = threading.Event()
+        self._result: Measurement | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread is not None:
             return
-
-        def _run() -> None:
-            bench = float(self._measure())
-            self._result = (round(bench, 4), round(time.time(), 3))
-
-        self._thread = threading.Thread(target=_run, name="speed-probe", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="speed-probe", daemon=True)
         self._thread.start()
 
-    def result(self) -> tuple[float, float] | None:
+    def _run(self) -> None:
+        while True:
+            bench = float(self._measure())
+            self._result = Measurement(round(bench, 4), round(self._clock(), 3), machine_identity())
+            self._measured.set()
+            if self._rest(self._interval_s):
+                return
+
+    def stop(self) -> None:
+        """No further measurement; one under way ends by itself."""
+        self._stopped.set()
+
+    def result(self) -> Measurement | None:
         return self._result
 
-    def wait(self, timeout_s: float | None = None) -> tuple[float, float] | None:
-        if self._thread is not None:
-            self._thread.join(timeout_s)
+    def wait(self, timeout_s: float | None = None) -> Measurement | None:
+        """The last measurement, waiting for the first."""
+        self._measured.wait(timeout_s)
         return self._result
+
+
+def ratio_of(bench_s: float | None, ref_bench_s: float | None) -> float | None:
+    """A machine's single-thread time against the reference's; None when either is unknown."""
+    if not bench_s or not ref_bench_s or bench_s <= 0 or ref_bench_s <= 0:
+        return None
+    return float(bench_s) / float(ref_bench_s)
 
 
 def factor_of(bench_s: float | None, ref_bench_s: float | None) -> float:
-    """A machine's timeout factor: its speed against the reference's, never below 1; 1 when either
-    is unknown."""
-    if not bench_s or not ref_bench_s or bench_s <= 0 or ref_bench_s <= 0:
-        return 1.0
-    return max(1.0, float(bench_s) / float(ref_bench_s))
+    """A machine's timeout factor: `ratio_of`, never below 1 nor above `FACTOR_MAX`; 1 when either
+    speed is unknown."""
+    ratio = ratio_of(bench_s, ref_bench_s)
+    return 1.0 if ratio is None else min(FACTOR_MAX, max(1.0, ratio))
 
 
 @dataclass(frozen=True)
 class SpeedTable:
-    """The store's record of each machine's latest measured speed (queue meta `META_KEY`):
-    `{"machines": {<machine>: {"bench_s": s, "at": epoch}}, "reference": <machine> | null}`, the
-    reference being the dispatcher's `timeout_reference` as it last wrote the record (what
-    `queue workers` shows on any machine)."""
+    """The store's record of each machine's speed (queue meta `META_KEY`): `{"machines": {<machine>:
+    <entry>}, "reference": <machine> | null}`, the reference being the dispatcher's
+    `timeout_reference` as it last wrote the record (what `queue workers` shows on any machine).
 
-    machines: Mapping[str, Mapping[str, float]]
+    An entry is `{"bench_s": s, "at": epoch, "later": [[at, s], ...], "identity": hardware}`: the
+    minimum of the machine's measurements of the last `WINDOW_S` and when it was taken; the later
+    measurements that become the minimum when the ones before them expire, by time and so by rising
+    `bench_s` (absent when there is none); the hardware they were taken on (absent when unknown).
+    An entry of the first two fields alone, from before the window, is a window of one
+    measurement."""
+
+    machines: Mapping[str, Mapping[str, Any]]
     reference: str | None = None
 
     @classmethod
     def from_record(cls, rec: Any) -> SpeedTable:
-        out: dict[str, dict[str, float]] = {}
+        out: dict[str, dict[str, Any]] = {}
         ref = None
         if isinstance(rec, Mapping):
             for name, e in (rec.get("machines") or {}).items():
                 try:
-                    bench, at = float(e["bench_s"]), float(e["at"])
-                except (KeyError, TypeError, ValueError):
+                    window = [(float(e["at"]), float(e["bench_s"]))]
+                    window += [(float(at), float(bench)) for at, bench in e.get("later") or ()]
+                    identity = e.get("identity")
+                except (AttributeError, KeyError, TypeError, ValueError):
                     continue
-                if bench > 0:
-                    out[str(name)] = {"bench_s": bench, "at": at}
+                if window[0][1] > 0:
+                    out[str(name)] = cls._entry(window, None if identity is None else str(identity))
             ref = str(rec["reference"]) if rec.get("reference") else None
         return cls(out, ref)
+
+    @staticmethod
+    def _entry(window: list[tuple[float, float]], identity: str | None) -> dict[str, Any]:
+        (at, bench), *later = window
+        return {"bench_s": bench, "at": at, **({"later": [list(m) for m in later]} if later else {}),
+                **({"identity": identity} if identity is not None else {})}
 
     def to_record(self) -> dict[str, Any]:
         return {"machines": {m: dict(e) for m, e in sorted(self.machines.items())}, "reference": self.reference}
@@ -175,14 +229,38 @@ class SpeedTable:
         e = self.machines.get(machine) if machine else None
         return None if e is None else float(e["bench_s"])
 
+    def ratio(self, machine: str, reference: str | None) -> float | None:
+        """`machine`'s single-thread time against `reference`'s (`ratio_of`)."""
+        return ratio_of(self.bench(machine), self.bench(reference))
+
     def factor(self, machine: str, reference: str | None) -> float:
         """`machine`'s factor against `reference` (`factor_of`); 1 without a reference."""
-        if not reference:
-            return 1.0
         return factor_of(self.bench(machine), self.bench(reference))
 
-    def with_entry(self, machine: str, bench_s: float, at: float) -> SpeedTable:
-        return SpeedTable({**self.machines, machine: {"bench_s": float(bench_s), "at": float(at)}}, self.reference)
+    def with_measurement(self, machine: str, new: Measurement) -> SpeedTable:
+        """The table with `new` in `machine`'s window; `self` when it is no news (`new` is not
+        later than the window's last measurement).
+
+        The window is the queue of a sliding minimum: `new` removes every measurement not below
+        it, since it outlives them all, and then those older than `WINDOW_S` before it leave at
+        the front; the front is the exact minimum of the window. Measurements expire against
+        `new`, not the clock, so a machine that is offline keeps its speed. Both identities known
+        and different: other hardware, a new window."""
+        e = self.machines.get(machine)
+        window: list[tuple[float, float]] = []
+        identity = new.identity
+        if e is not None:
+            window = [(e["at"], e["bench_s"]), *((at, bench) for at, bench in e.get("later", ()))]
+            if new.at <= window[-1][0]:
+                return self
+            known = e.get("identity")
+            if identity is None:  # a worker from before the identity
+                identity = known
+            elif known is not None and known != identity:
+                window = []
+        window = [m for m in window if m[1] < new.bench_s and m[0] >= new.at - WINDOW_S]
+        window.append((float(new.at), float(new.bench_s)))
+        return SpeedTable({**self.machines, machine: self._entry(window, identity)}, self.reference)
 
 
 @dataclass(frozen=True)

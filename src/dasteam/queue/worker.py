@@ -271,8 +271,9 @@ class QueueWorker:
         # host's config), run once on the prober's thread when this worker first sees them, and
         # again only when they change; their result is published in the state (`capabilities`).
         self._prober = Prober()
-        # This machine's single-thread speed (`speed.py`), measured once per start (`serve`) on a
-        # thread of its own and published in the state (`bench_s`, `bench_at`) once it is done.
+        # This machine's single-thread speed (`speed.py`), measured at the start of `serve` and
+        # every 30 min until its end on a thread of its own; the last measurement is published in
+        # the state (`bench_s`, `bench_at`, `bench_identity`).
         self._speed = SpeedProbe()
 
     def _acquire_lock(self) -> None:
@@ -1147,7 +1148,7 @@ class QueueWorker:
                 state["capabilities"] = probed.to_dict()
         speed = self._speed.result()
         if speed is not None:  # its timeout factor's input (`speed.py`); absent until measured
-            state["bench_s"], state["bench_at"] = speed
+            state["bench_s"], state["bench_at"], state["bench_identity"] = speed
         self._receipts_published.intersection_update(self._receipts)
         publish_at = now_ts()
         for tok, rec in self._receipts.items():
@@ -1341,5 +1342,6 @@ class QueueWorker:
                     except Exception:
                         pass
         finally:
+            self._speed.stop()
             keep_awake.stop()
             self._release_lock()

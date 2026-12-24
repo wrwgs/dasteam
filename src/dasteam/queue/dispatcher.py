@@ -422,7 +422,7 @@ class Dispatcher:
         # gets in its command and runs; what was last published in the queue's `capabilities` key.
         self._probes: dict[str, str] = dict(config.capabilities)
         self._caps_published: dict[str, Any] | None = None
-        # Each machine's latest measured speed (`speed.SpeedTable`, the queue's `machine_speed`
+        # Each machine's measured speed (`speed.SpeedTable`, the queue's `machine_speed`
         # key), read every tick (`_record_speeds`): the input of its timeout factor.
         self._speeds = speed.SpeedTable({})
 
@@ -435,25 +435,30 @@ class Dispatcher:
             self._caps_published = value
 
     def _record_speeds(self, worker_states: dict[str, dict[str, Any]]) -> None:
-        """Read the stored speed table and record in it each worker's speed measured since
-        (`bench_s` taken at `bench_at`, once per worker start): a value replaces the stored one
-        only when it was measured later. A speed that moved by more than `speed.ALERT_CHANGE`
-        against the stored one raises one alert (`speed.ALERT_KIND`, per machine)."""
+        """Read the stored speed table and record in it each worker's measurement taken since
+        (`bench_s` at `bench_at` on `bench_identity`): a machine's speed is the minimum of its
+        window (`speed.SpeedTable.with_measurement`). A minimum that moved by more than
+        `speed.ALERT_CHANGE` (a faster measurement, the old minimum's expiry, other hardware)
+        raises one alert (`speed.ALERT_KIND`, per machine); a slower measurement moves nothing."""
         table = speed.SpeedTable.from_record(self.store.get_queue_meta(self.queue_name, speed.META_KEY))
         ref = self.qcfg.timeout_reference
         changed = table.reference != ref  # the record names the reference this dispatcher scales by
         table = dataclasses.replace(table, reference=ref)
         for wname, st in sorted(worker_states.items()):
             try:
-                bench, at = float(st["bench_s"]), float(st["bench_at"])
+                identity = st.get("bench_identity")
+                new = speed.Measurement(float(st["bench_s"]), float(st["bench_at"]),
+                                        None if identity is None else str(identity))
             except (KeyError, TypeError, ValueError):
                 continue  # not measured yet, or a worker from before the measurement
-            old = table.machines.get(wname)
-            if bench <= 0 or (old is not None and at <= float(old["at"])):
+            if new.bench_s <= 0:
                 continue
-            new_table = table.with_entry(wname, bench, at)
-            if old is not None and abs(bench / float(old["bench_s"]) - 1.0) > speed.ALERT_CHANGE:
-                moved = (bench / float(old["bench_s"]) - 1.0) * 100.0
+            new_table = table.with_measurement(wname, new)
+            if new_table is table:
+                continue
+            old_bench, bench = table.bench(wname), new_table.bench(wname)
+            if old_bench is not None and abs(bench / old_bench - 1.0) > speed.ALERT_CHANGE:
+                moved = (bench / old_bench - 1.0) * 100.0
                 if ref and wname == ref:
                     effect = "it is the timeout reference: every machine's timeout factor moves with it"
                 else:
@@ -461,8 +466,8 @@ class Dispatcher:
                               + (f" against {ref}" if ref else " (no timeout_reference: factor 1)"))
                 self.store.create_alert(
                     kind=speed.ALERT_KIND, dedup_key=f"{speed.ALERT_KIND}:{self.queue_name}:{wname}",
-                    detail=(f"machine {wname}: single-thread speed moved {moved:+.0f}% at its worker's start "
-                            f"(bench {float(old['bench_s']):.3f} s -> {bench:.3f} s); {effect}"),
+                    detail=(f"machine {wname}: single-thread time, the minimum of 7 days, moved {moved:+.0f}% "
+                            f"(bench {old_bench:.3f} s -> {bench:.3f} s); {effect}"),
                 )
             table, changed = new_table, True
         if changed:
