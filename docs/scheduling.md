@@ -28,6 +28,8 @@ The dispatcher (`queue serve`) is the queue's single scheduler and its only writ
 
 Shards that write the same path, or an ancestor or descendant of it, never run together in one job's tree on one machine (its checkout there, or its submitter's workspace for its apply rows). Writes of different jobs, or of one job on different machines, are in different trees and never exclude each other; two writers of one job whose declared writes overlap are refused at submit unless `after` orders them.
 
+A tick works on every running job (one that has started a shard) and on the oldest active jobs, by submission, up to 200: a unit on a worker that belongs to none of them is an orphan and is killed, so no running job is ever left out, however many are queued. A job beyond the oldest 200 waits, whatever its class, until older ones have ended.
+
 The dispatcher keeps the history of finished runs from tick to tick and reads only the runs recorded since its last tick; it rebuilds from the whole 7-day window only when a row was deleted or changed, the table's last id went back, a run was recorded out of order, or the clock went back.
 
 ## Placement

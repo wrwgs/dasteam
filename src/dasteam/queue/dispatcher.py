@@ -138,6 +138,10 @@ RESULT_BATCH_S = 300.0
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
 
+# The active jobs a tick works on beside the running ones: the oldest this many (`tick_jobs`). A
+# job beyond them waits, its shards unplanned, until older ones have ended.
+TICK_JOBS = 200
+
 # `queue serve` rests at least this long between ticks.
 MIN_REST_S = 0.5
 
@@ -226,7 +230,8 @@ class TickState:
     accounts: Accounts
     # The jobs a hold lets start (the queue's `hold`), None without a hold: for the plan.
     hold_allow: set[str] | None
-    # The active jobs at the tick's start: what reconcile reconciles.
+    # The jobs reconcile reconciles, as they were at the tick's start: every running job, and the
+    # oldest active ones up to `TICK_JOBS`. A unit of none of them is an orphan.
     jobs: list[dict[str, Any]]
     # Every worker's state, those online (`_load_workers`), and each worker's last command.
     worker_states: dict[str, dict[str, Any]]
@@ -259,7 +264,7 @@ class TickState:
     preempted_keys: set[tuple[str, str]] = field(default_factory=set)
     # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
     credits: dict[str, list[float]] = field(default_factory=dict)
-    # Set by `_plan_and_start`: the active jobs after reconcile, those the plan saw (less the
+    # Set by `_plan_and_start`: the same jobs read again after reconcile, those the plan saw (less the
     # shards withheld), its result, each online worker's capabilities, the estimates' statistics,
     # and the number of shards started.
     active_jobs: list[dict[str, Any]] = field(default_factory=list)
@@ -1906,7 +1911,7 @@ class Dispatcher:
         if hold_meta and hold_meta.get("active"):
             hold_allow = set(hold_meta.get("allow") or [])
 
-        jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        jobs = self.store.tick_jobs(queue_name=self.queue_name, limit=TICK_JOBS)
         self._sweep_sources(now)
         worker_states, online_workers, prev_cmds = self._load_workers(now)
         self._record_speeds(worker_states)
@@ -2741,7 +2746,7 @@ class Dispatcher:
                 )
             )
 
-        st.active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        st.active_jobs = self.store.tick_jobs(queue_name=self.queue_name, limit=TICK_JOBS)
         self._note_held(st.active_jobs, st.worker_states)
         same_key_held = self._shared_builds(st.active_jobs, st.online_workers, st.now)
         st.plan_jobs = st.active_jobs

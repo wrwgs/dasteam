@@ -146,6 +146,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "queue_has_commit",
     "get_job",
     "list_jobs",
+    "tick_jobs",
     "active_queue_names",
     "authorize_queue_hold",
     "request_cancel",

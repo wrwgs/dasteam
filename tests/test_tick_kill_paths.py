@@ -14,7 +14,8 @@ run from this checkout, so the test needs no copy of the old code. Record again 
 deliberate change of what these ticks do, and review the diff. Recorded again with this
 checkout's code for the timeouts per machine (#6201): each tick reads the speed table
 (`machine_speed`) and the shard rows have the column `attempt_timeout`; with both taken out the
-traces were those of 21e8661."""
+traces were those of 21e8661. And for #5503: each tick reads its jobs with `tick_jobs` instead of
+`list_jobs`, the same jobs; nothing else changed."""
 
 from __future__ import annotations
 
