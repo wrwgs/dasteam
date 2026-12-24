@@ -68,7 +68,7 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 
 | When | Do | Never |
 |---|---|---|
-| Writing the launch prompt | The one line above, first in the prompt: Claude Code refuses a launch without it, and the sub-agent's calls until it has joined (its own helpers, such as Explore, pass) | Join, wait or retire instructions of your own; "load the skills" (the brief tells it to, and which) |
+| Writing the launch prompt | The one line above, first in the prompt: Claude Code and Codex refuse a launch without it, and the sub-agent's calls until it has joined (their own helpers, such as Explore, pass). Codex with a `task_name`: `<name>` | Join, wait or retire instructions of your own; "load the skills" (the brief tells it to, and which) |
 | It registered | Nothing | A go-ahead or confirmation mail |
 | It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
 | It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |

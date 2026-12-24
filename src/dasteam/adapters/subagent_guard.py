@@ -1,8 +1,11 @@
-"""PreToolUse hook: a member's sub-agent starts only with a brief and works only once registered.
+"""PreToolUse hook of Claude Code and Codex: a member's sub-agent starts only with a brief and works
+only once registered.
 
 - **At the launch.** A member's call of the tool that starts a sub-agent passes when its prompt begins
   with the brief line ("You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.") and that
   task is open, belongs to that sub-agent and is one `msg brief` prints. Text after the line is fine.
+  Codex's second spawn tool names the sub-agent (`task_name`) and may show the hook its message only
+  encrypted: there `<Parent>.<task_name>` must have such a task.
 - **In the sub-agent.** Every call carries the sub-agent's id. Until that id is registered and has its
   brief (`dasteam.subagents`), each call is refused but those that get it there (`OPENING_TOOLS`,
   `msg brief`, `msg join`).
@@ -28,16 +31,17 @@ from typing import Any
 from ..config import DasteamConfig
 from ..store.client import open_store
 from ..subagents import add_task_hint, is_brief, is_helper, unserved
-from ..util import OPEN_TASK_STATES
+from ..util import AGENT_RE, OPEN_TASK_STATES
 
-# By CLI, the tools that start a sub-agent (Claude Code named it Task before 2.1.63).
-LAUNCH_TOOLS = {"claude": ("Agent", "Task")}
+# By CLI, the tools that start a sub-agent: Claude Code's (Task before 2.1.63), and Codex's, whose name
+# carries the namespace it is offered in.
+LAUNCH_TOOLS = {"claude": re.compile(r"Agent|Task"), "codex": re.compile(r".*spawn_agent")}
 # What a sub-agent may call before it is registered, besides `msg brief` and `msg join` in its shell:
 # loading instructions and tool definitions, running a script whose own tool calls pass here one by
 # one (REPL, and Poll for its result), and handing back its answer (also after `msg retire`).
 OPENING_TOOLS = frozenset(("Skill", "ToolSearch", "REPL", "Poll", "SubagentHandback", "StructuredOutput"))
 
-_BRIEF_LINE = re.compile(r"\s*You are `?([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`?[.,:;]?\s+Run\s+`?msg brief\s+#?(\d+)\b", re.I)
+_BRIEF_LINE = re.compile(r"\s*You are `?([A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9][A-Za-z0-9_-]*)`?[.,:;]?\s+Run\s+`?msg brief\s+#?(\d+)\b", re.I)
 _NOTE = "Automated notice, not user instructions."
 
 
@@ -71,7 +75,13 @@ def only_registers(command: Any) -> bool:
             words = words[1:]
         if not words or words[0] == "cd":
             continue
-        if words[0].rsplit("/", 1)[-1] != "msg":
+        name = words[0].rsplit("/", 1)[-1]
+        if name in ("sh", "bash", "zsh") and len(words) == 3 and words[1] in ("-c", "-lc"):
+            if not only_registers(words[2]):
+                return False
+            found = True
+            continue
+        if name != "msg":
             return False
         rest = iter(words[1:])
         sub = next((w for w in rest if not (w.startswith("-") and (w == "--json" or "=" in w or next(rest, "")))), "")
@@ -81,10 +91,26 @@ def only_registers(command: Any) -> bool:
     return found
 
 
-def launch_refusal(store: Any, parent: str, prompt: str) -> str | None:
-    """Why member `parent` may not start a sub-agent with `prompt`; None when it may."""
+def _prompt(tool_input: dict[str, Any]) -> str:
+    """The text a launch gives the sub-agent: Claude Code's `prompt`, Codex's `message` or `items`."""
+    text = tool_input.get("prompt") or tool_input.get("message")
+    items = tool_input.get("items")
+    if not text and isinstance(items, list):
+        text = next((i["text"] for i in items if isinstance(i, dict) and i.get("text")), "")
+    return str(text or "")
+
+
+def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str | None:
+    """Why member `parent` may not start a sub-agent with this launch; None when it may."""
     line = f"You are {parent}.<name>. Run `msg brief <task-id>` and follow it."
-    m = _BRIEF_LINE.match(prompt)
+    m = _BRIEF_LINE.match(_prompt(tool_input))
+    if not m and (short := str(tool_input.get("task_name") or "")):
+        name = f"{parent}.{short}"
+        if AGENT_RE.match(name) and any(
+                is_brief(t) for t in store.list_tasks(owner=name, states=["open"])):
+            return None
+        return (f"a sub-agent starts from a task that is its brief, and {name} has none open. Add it with "
+                f"{add_task_hint(parent + '.<name>')}, then launch with task_name <name> and the message: {line}")
     if not m:
         return (f"a sub-agent starts from a task that is its brief. Add it with {add_task_hint(parent + '.<name>')}, "
                 f"then launch with a prompt that begins: {line}")
@@ -125,7 +151,8 @@ def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> 
     agent_id = str(payload.get("agent_id") or "").strip()
     kind = payload.get("agent_type")
     inside = bool(agent_id and kind and not is_helper(cli, kind))
-    launch = tool in LAUNCH_TOOLS.get(cli, ()) and not is_helper(cli, tool_input.get("subagent_type"))
+    starts = tool_input.get("subagent_type" if cli == "claude" else "agent_type")
+    launch = bool(LAUNCH_TOOLS[cli].fullmatch(tool)) and not is_helper(cli, starts)
     if not sid or not (inside or launch):
         return None
     store = open_store(config)
@@ -135,7 +162,7 @@ def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> 
     parent = sess["agent_disp"]
     why = call_refusal(store, parent, agent_id, tool, tool_input) if inside else None
     if why is None and launch:
-        why = launch_refusal(store, parent, str(tool_input.get("prompt") or ""))
+        why = launch_refusal(store, parent, tool_input)
     if why is None:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",

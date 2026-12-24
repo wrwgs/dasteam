@@ -78,7 +78,7 @@ Accept the channel at startup, join, and arm the usual `msg wait`. If the whole 
 
 **The sub-agent guard.** A PreToolUse hook on every tool call (`dasteam hook subagent-guard <cli>`) makes the brief and the registration of a [sub-agent](#sub-agents) a condition instead of advice:
 
-- *At the launch*, a member's call of the tool that starts a sub-agent is refused unless its prompt begins with ``You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.`` and that open task belongs to that sub-agent and has goal, done-criterion and cap. Text after the line passes: the task is the brief, extra context is fine.
+- *At the launch*, a member's call of the tool that starts a sub-agent is refused unless its prompt begins with ``You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.`` and that open task belongs to that sub-agent and has goal, done-criterion and cap. Text after the line passes: the task is the brief, extra context is fine. Codex's spawn tool with a `task_name` may show hooks its message only encrypted; there `<Parent>.<task_name>` must have such a task.
 - *In the sub-agent*, every call is refused until it is registered with such a task, except `msg brief` and `msg join`, loading a skill or a tool definition, and handing back its answer. A sub-agent that is resumed after it ended has lost its registration and its open tasks (they went to its parent), so it needs a task again.
 
 It only refuses, and says what to do instead. The CLIs' own helpers (`HELPER_TYPES`) pass. It fails open, and `DASTEAM_SUBAGENT_GUARD=off` disables it; `msg` and `queue` refuse the sub-agent all the same. For a member's own calls the hook's shell line ends without starting dasteam.
@@ -88,7 +88,8 @@ What each CLI cannot block:
 | CLI | At the launch | In the sub-agent | `msg` and `queue` | Not blocked |
 |---|---|---|---|---|
 | Claude Code | yes | yes | yes | sub-agents that something other than the Agent tool starts (a workflow) are stopped in the sub-agent, not at the launch |
-| Codex, agy, Grok Build | no | no | yes | a sub-agent reads and edits files without a brief; Codex's is reported when it does not register (`subagent_unregistered`), agy and Grok Build do not show theirs |
+| Codex | yes | yes | yes | calls Codex runs no hooks for: its hosted tools such as web search, and input to a shell session that is already open; a sub-agent's text answer. Codex skips a new or changed hook until the user trusts it (`/hooks`, or the prompt at the next start): until then only `msg` and `queue` refuse |
+| agy, Grok Build | no | no | yes | the launch, and the files a sub-agent reads and edits without a brief: dasteam has only a Stop hook there, and the monitor does not see their sub-agents either |
 
 On every CLI, a sub-agent that names itself as its parent (`--as`, `--who`) to `msg` and `queue` is not told apart from it.
 
@@ -162,7 +163,7 @@ msg send --team frontend --to Odin --kind question "Is the IR frozen?" # an arch
 | Stop hook | `~/.claude/settings.json` | `~/.gemini/config/hooks.json` | `~/.codex/hooks.json` | `$GROK_HOME/hooks/dasteam.json` |
 | SubagentStart/Stop hooks | yes | no | yes | no |
 | PreToolUse hook (rm guard) | yes | no | no | no |
-| PreToolUse hook (sub-agent guard) | yes | no | no | no |
+| PreToolUse hook (sub-agent guard) | yes | no | yes | no |
 | Install | `dasteam install --cli claude` | `--cli agy` | `--cli codex` | `--cli grok` |
 
 `dasteam install` writes through configuration symlinks, so a shared `~/.claude/settings.json` or `~/.codex/hooks.json` stays shared. Grok may load the installed Claude hooks through its compatibility layer; those handlers exit at once when called from a Grok hook process.
