@@ -334,7 +334,7 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
     + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
-       "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
+       "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
        "fileResolve", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
        "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice",
        "filePollNow", "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash",
@@ -613,6 +613,58 @@ class TestMultiFileCards(unittest.TestCase):
   assert.equal(api.fileCards.size, 5, "clicking file in explorer opens its own file card");
   assert.ok(api.fileCards.has("file:term:t/Ada:/w/sub/b.txt"));
   assert.ok(api.fileCards.has("file:dir:t/Ada"), "explorer card stays open");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_machine_link_card_files_button_and_mode_glyph(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const env = makeEnv(), { api, remoteFiles, remoteDirs, fetchLog } = env;
+  api.setSnap({ token: "tok1" });
+  remoteFiles.set("/file/box-a?/r/w/doc.md", { text: "# Doc\n", etag: '"d1"' });
+  remoteFiles.set("/file/box-a?/r/w/a.txt", { text: "a\n", etag: '"a1"' });
+  remoteDirs.set("list/box-a?/r/w", { path: "/r/w", root: "/r/w", entries: [{ name: "sub", dir: true }, { name: "a.txt", dir: false, size: 2 }] });
+  remoteDirs.set("list/box-a?/r/w/sub", { path: "/r/w/sub", root: "/r/w", entries: [] });
+
+  const fc = await api.openMachineFile("box-a", "/r/w/doc.md", null);
+  // Source/rendered is a glyph whose name is the view a click opens.
+  const label = b => b.getAttribute("aria-label");
+  const glyphOnly = b => b.all().some(n => n.classes.has("tbtn-ico")) && !b.textContent.trim();
+  assert.deepEqual([fc.els.mode.hidden, label(fc.els.mode), glyphOnly(fc.els.mode)], [false, "Source", true]);
+  assert.match(fc.els.mode.title || fc.els.mode.getAttribute("title"), /^Source/);
+  fc.els.mode.click();
+  await flush();
+  assert.deepEqual([fc.mode, label(fc.els.mode), glyphOnly(fc.els.mode)], ["source", "Rendered", true]);
+
+  // Files lists the file's directory on that host.
+  assert.deepEqual([fc.els.files.hidden, label(fc.els.files), glyphOnly(fc.els.files)], [false, "Files", true]);
+  fc.els.files.click();
+  await flush();
+  const dir = api.fileCards.get("file:dir:host:box-a");
+  assert.ok(dir, "one explorer card per host");
+  assert.deepEqual(fetchLog.at(-1), { route: "list/box-a", path: "/r/w", kind: "list" });
+
+  // At the read root there is no way up: no "..", and only the root itself is a link.
+  const entry = name => dir.els.body.all().find(n => n.tag === "button" && n.all().some(x => x.textContent === name));
+  const links = () => dir.els.path.all().filter(n => n.tag === "a").map(n => n.textContent);
+  assert.equal(entry(".."), undefined);
+  assert.deepEqual(links(), ["w"]);
+  entry("sub").click();
+  await flush();
+  assert.equal(dir.path, "/r/w/sub");
+  assert.deepEqual(links(), ["w", "sub"]);
+  entry("..").click();
+  await flush();
+  assert.equal(dir.path, "/r/w");
+
+  // A file opens from the same host, in its own card.
+  entry("a.txt").click();
+  await flush();
+  assert.equal(api.fileCards.get("file:host:box-a:/r/w/a.txt")?.text, "a\n");
+
+  // The explorer is restored after a reload.
+  const saved = api.fileLoadSavedCards().find(s => s.kind === "dir");
+  assert.deepEqual([saved.key, saved.source, saved.path], ["file:dir:host:box-a", { machine: "box-a" }, "/r/w"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 

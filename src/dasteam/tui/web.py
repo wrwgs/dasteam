@@ -58,7 +58,7 @@ STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; 
           "markdown-it.js": "text/javascript; charset=utf-8", "purify.js": "text/javascript; charset=utf-8",
           "highlight.js": "text/javascript; charset=utf-8"}
 TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
-FILE_MACHINE_RE = re.compile(r"/(file|raw)/([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+FILE_MACHINE_RE = re.compile(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 # A team's plain shells (docs/managed.md): `/term/<topic>/shells` opens one, `.../shells/<N>` is its
 # terminal and `.../shells/<N>/close` ends it; relayed to the bridge's `/shells` routes.
 SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
@@ -1112,6 +1112,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         return
                     except UsageError as e:
                         self._json({"error": str(e)}, 400)
+                        return
+                    if kind == "list":
+                        self._send(code, body, "application/json")
                         return
                     ctype = resp_hdrs.get("Content-Type") or ""
                     if code != 200 or not ctype.startswith("image/"):
