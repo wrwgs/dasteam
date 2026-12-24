@@ -834,12 +834,12 @@ class TeamMonitor:
                 target.add((str(topic), str(r["agent_key"])))
         retired_in_topic = ended_in_topic - active_in_topic
 
-        open_by_key: dict[tuple[str, str], dict[str, Any]] = {
-            (str(q["topic"]), str(q["subject"])): q
-            for q in self.store.owner_questions(state="open")
-            if q.get("asker_key") == "dasteam.monitor" and not q.get("options")
-        }
+        open_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for q in self.store.owner_questions(state="open", asker="dasteam.monitor"):
+            if q.get("asker_key") == "dasteam.monitor" and not q.get("options"):
+                open_by_key.setdefault((str(q["topic"]), str(q["subject"])), []).append(q)
         active_q_keys: set[tuple[str, str]] = set()
+        pending_q: list[tuple[tuple[str, str], float, str]] = []
 
         for team in self.store.list_managed_teams():
             topic = str(team["topic"])
@@ -935,28 +935,62 @@ class TeamMonitor:
                     qkey = (topic, safe_subj)
                     active_q_keys.add(qkey)
                     if qkey not in open_by_key:
-                        try:
-                            open_by_key[qkey] = self.store.ask_owner(
-                                topic=topic,
-                                sender="dasteam.monitor",
-                                text=q_text,
-                                options=[],
-                                subject=safe_subj,
-                            )
-                        except UsageError:
-                            pass  # no [web] as owner configured: manager alert still fired
+                        pending_q.append((qkey, since, q_text))
 
-        for qkey, q in list(open_by_key.items()):
+        if pending_q:
+            # Never re-file a prompt episode the owner already dismissed from the dashboard.
+            # Filter by monitor asker, topics, subjects, recent `created_at`, and `latest=True`
+            # so historical closed questions (>200 rows) cannot hide a recent dismissal, while
+            # monitor withdrawals (`closed_by == "dasteam.monitor"`) or older days at the same
+            # HH:MM never suppress a new prompt.
+            dismissed: dict[tuple[str, str], float] = {}
+            for q in self.store.owner_questions(
+                state="withdrawn",
+                topics=sorted({qkey[0] for qkey, _, _ in pending_q}),
+                asker="dasteam.monitor",
+                subjects=sorted({qkey[1] for qkey, _, _ in pending_q}),
+                since=min(since for _, since, _ in pending_q) - 60.0,
+                latest=True,
+                limit=max(200, len(pending_q) * 4),
+            ):
+                if q.get("options"):
+                    continue
+                closed_by = str(q.get("closed_by") or "").strip().lower()
+                if not closed_by or closed_by == "dasteam.monitor":
+                    continue
+                k = (str(q["topic"]), str(q["subject"]))
+                created = float(q.get("created_at") or 0.0)
+                if k not in dismissed or created > dismissed[k]:
+                    dismissed[k] = created
+            for qkey, since, q_text in pending_q:
+                if qkey in open_by_key:
+                    continue
+                if qkey in dismissed and dismissed[qkey] >= since - 60.0:
+                    continue
+                try:
+                    created_q = self.store.ask_owner(
+                        topic=qkey[0],
+                        sender="dasteam.monitor",
+                        text=q_text,
+                        options=[],
+                        subject=qkey[1],
+                    )
+                    open_by_key.setdefault(qkey, []).append(created_q)
+                except UsageError:
+                    pass  # no [web] as owner configured: manager alert still fired
+
+        for qkey, qs in list(open_by_key.items()):
             if qkey[0] in unknown or qkey in active_q_keys:
                 continue
-            try:
-                self.store.withdraw_owner_question(
-                    question_id=int(q["id"]),
-                    by="dasteam.monitor",
-                    reason="pane prompt cleared",
-                )
-            except Exception as e:
-                print(f"dasteam monitor: could not withdraw question #{q['id']}: {e}", file=sys.stderr, flush=True)
+            for q in qs:
+                try:
+                    self.store.withdraw_owner_question(
+                        question_id=int(q["id"]),
+                        by="dasteam.monitor",
+                        reason="pane prompt cleared",
+                    )
+                except Exception as e:
+                    print(f"dasteam monitor: could not withdraw question #{q['id']}: {e}", file=sys.stderr, flush=True)
 
         return keys, unknown
 

@@ -409,7 +409,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self.assertIn("dasteam managed attach Saturn", q["text"])
         self.assertIn('Terminal text (untrusted): "Run this command? echo hi"', q["text"])
 
-        # Optionless monitor question cannot be answered, followed up, or discussed on the dashboard.
+        # Optionless monitor question cannot be answered with a non-dismiss option, followed up, or discussed.
         with self.assertRaises(UsageError):
             self.store.answer_owner_question(question_id=q["id"], by="Owner", choice="yes")
         with self.assertRaises(UsageError):
@@ -424,6 +424,195 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self.assertEqual(self.store.owner_questions(state="open"), [])
         [closed] = self.store.owner_questions(state="all")
         self.assertEqual((closed["state"], closed["closed_by"]), ("withdrawn", "dasteam.monitor"))
+
+    def test_owner_dismissed_prompt_is_not_refiled_across_restarts_and_over_200_history(self) -> None:
+        # Seed >200 older closed questions (both monitor and member) so any ASC LIMIT 200 query drops recent ones.
+        for i in range(205):
+            sender = "dasteam.monitor" if i % 2 == 0 else "Mars"
+            opts: list[str] = [] if sender == "dasteam.monitor" else ["yes", "no"]
+            old = self.store.ask_owner(topic="t", sender=sender, text=f"Old notice #{i}", options=opts)
+            self.store.withdraw_owner_question(question_id=old["id"], by=sender, reason="old")
+
+        # File a permission prompt question.
+        since1 = 1700000000.0
+        self._publish({"Saturn": {"state": "permission", "since": since1, "looks": 2, "line": "Run this command? echo 1"}})
+        mon = self._monitor()
+        mon.check_once()
+        [q1] = self.store.owner_questions(state="open")
+        self.assertEqual((q1["asker"], q1["options"]), ("dasteam.monitor", []))
+
+        # Owner dismisses it while the prompt is still on screen.
+        dismissed = self.store.answer_owner_question(question_id=q1["id"], by="Owner", choice="Dismiss")
+        self.assertEqual((dismissed["state"], dismissed["closed_by"]), ("withdrawn", "Owner"))
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+
+        # Next monitor pass, updated line on same since, dismissed alert, and fresh TeamMonitor restart: NEVER re-filed.
+        self._publish({"Saturn": {"state": "permission", "since": since1, "looks": 3, "line": "Run this command? echo 1 (amended)"}})
+        mon.check_once()
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+        for a in self.store.list_alerts(open_only=True):
+            if a["kind"] == "managed_pane_permission":
+                self.store.dismiss_alert(alert_id=a["id"])
+        self._monitor().check_once()  # fresh instance (simulates monitor restart)
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+
+        # Yesterday's dismissal at the same HH:MM (+86400s) MUST NOT suppress today's prompt.
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE messages SET created_at = ? WHERE id = ?", (since1 + 120.0, q1["id"]))
+        self._publish({"Saturn": {"state": "permission", "since": since1 + 86400.0, "looks": 2, "line": "Run this command? echo today"}})
+        self._monitor().check_once()
+        [q_today] = self.store.owner_questions(state="open")
+        self.assertNotEqual(q_today["id"], q1["id"])
+        self.assertEqual(q_today["subject"], q1["subject"])  # same HH:MM subject, new day
+
+        # Monitor withdraws q_today when prompt clears -> monitor withdrawal MUST NOT block a later prompt with same subject.
+        self._publish({})
+        self._monitor().check_once()
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+        self._publish({"Saturn": {"state": "permission", "since": since1 + 86400.0, "looks": 2, "line": "Run this command? echo again"}})
+        self._monitor().check_once()
+        [q_again] = self.store.owner_questions(state="open")
+        self.assertNotEqual(q_again["id"], q_today["id"])
+
+        # A brand-new prompt with a later since also files normally after dismissing q_again.
+        self.store.answer_owner_question(question_id=q_again["id"], by="Owner", choice="dismiss")
+        self._publish({"Saturn": {"state": "permission", "since": since1 + 86700.0, "looks": 2, "line": "Run this command? echo new"}})
+        self._monitor().check_once()
+        [q_new] = self.store.owner_questions(state="open")
+        self.assertNotIn(q_new["id"], (q1["id"], q_today["id"], q_again["id"]))
+
+    def test_withdrawal_on_clear_exit_retire_remove_multihost_and_remote_store(self) -> None:
+        # 1. End-to-end Bridge -> Monitor withdrawal when prompt clears on pane.
+        tmux = mock.Mock(spec=Tmux)
+        tmux.socket = "dasteam"
+        tmux.running.return_value = True
+        tmux.panes.return_value = {"Saturn": Pane("Saturn", False, None, 101, 1.0, 0)}
+        screen_text = {"Saturn": _fixture("agy_permission_command.txt")}
+        tmux.screen.side_effect = lambda name: screen_text.get(name)
+        mg = Managed(self.store, self.cfg, tmux=tmux, host="h1")
+        bridge = Bridge(self.store, self.cfg, managed=mg, screen_interval_s=120.0)
+        with mock.patch("dasteam.managed.bridge.now_ts", return_value=1700000000.0):
+            bridge.publish()
+        with mock.patch("dasteam.managed.bridge.now_ts", return_value=1700000120.0):
+            bridge.publish()
+        self._monitor().check_once()
+        [q_clear] = self.store.owner_questions(state="open")
+
+        screen_text["Saturn"] = _fixture("agy_idle.txt")
+        with mock.patch("dasteam.managed.bridge.now_ts", return_value=1700000240.0):
+            bridge.publish()
+        self._monitor().check_once()
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+        self.assertEqual(self.store.owner_questions(state="all", ids=[q_clear["id"]])[0]["closed_by"], "dasteam.monitor")
+
+        # 2. Withdrawal when pane exits (even before next 120s screen look).
+        self._publish({"Saturn": {"state": "permission", "since": 1700001000.0, "looks": 2, "line": "Run?"}}, running=True)
+        self._monitor().check_once()
+        [q_exit] = self.store.owner_questions(state="open")
+        self._publish({"Saturn": {"state": "permission", "since": 1700001000.0, "looks": 2, "line": "Run?"}}, running=False)
+        self._monitor().check_once()
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+        self.assertEqual(self.store.owner_questions(state="all", ids=[q_exit["id"]])[0]["closed_by"], "dasteam.monitor")
+
+        # 3. Withdrawal when member retires while prompt is still reported.
+        self._publish({"Saturn": {"state": "permission", "since": 1700002000.0, "looks": 2, "line": "Run?"}}, running=True)
+        self._monitor().check_once()
+        [q_retire] = self.store.owner_questions(state="open")
+        self.store.leave_session(session_id="s", done_status="done")
+        self._monitor().check_once()
+        self.assertEqual(self.store.owner_questions(state="open"), [])
+        self.assertEqual(self.store.owner_questions(state="all", ids=[q_retire["id"]])[0]["closed_by"], "dasteam.monitor")
+
+        # 4. Multi-host / SSH-execution-host member + another team whose host is offline + member removal.
+        self.store.create_topic("t2")
+        self.store.join_session(session_id="m2", agent="Hera", topics=["t2"], role="manager", status="managing")
+        self.store.create_managed_team(host="h2", topic="t2", socket="dasteam", bridge_token="tok2")
+        self.store.add_managed_member(topic="t", name="Artemis", cli="claude", role="developer", cwd="/work", host="dev3")
+        self.store.add_managed_member(topic="t2", name="Zeus", cli="claude", role="developer", cwd="/work")
+        self.store.join_session(session_id="a", agent="Artemis", topics=["t"], role="developer", cli="claude")
+        self.store.join_session(session_id="z", agent="Zeus", topics=["t2"], role="developer", cli="claude")
+        self.store.report_service(
+            name=state_name("h1"),
+            data={
+                "host": "h1", "t": 1700003120.0, "server": True,
+                "sessions": {"Artemis": {"session": "Artemis", "running": True, "exit_status": None, "pid": 201, "activity": 1.0, "attached": 0}},
+                "screens": {"Artemis": {"state": "permission", "since": 1700003000.0, "looks": 2, "line": "Do you want to proceed?"}},
+            },
+            fresh_s=300.0,
+        )
+        self.store.report_service(
+            name=state_name("h2"),
+            data={
+                "host": "h2", "t": 1700003120.0, "server": True,
+                "sessions": {"Zeus": {"session": "Zeus", "running": True, "exit_status": None, "pid": 202, "activity": 1.0, "attached": 0}},
+                "screens": {"Zeus": {"state": "login", "since": 1700003000.0, "looks": 2, "line": "Select login method:"}},
+            },
+            fresh_s=300.0,
+        )
+        self._monitor().check_once()
+        open_qs = {q["topic"]: q for q in self.store.owner_questions(state="open")}
+        self.assertEqual(set(open_qs), {"t", "t2"})
+
+        # Mark h2 offline (expire its service heartbeat) and remove Artemis from t -> t withdraws, t2 stays open!
+        self.store.report_service(name=state_name("h2"), data={}, fresh_s=-1.0)
+        self.store.remove_managed_member(topic="t", name="Artemis")
+        self._monitor().check_once()
+        remaining = self.store.owner_questions(state="open")
+        self.assertEqual([q["topic"] for q in remaining], ["t2"])
+        self.assertEqual(self.store.owner_questions(state="all", ids=[open_qs["t"]["id"]])[0]["closed_by"], "dasteam.monitor")
+
+        # 5. End-to-end RemoteStore (daemon RPC): file, dismiss without re-file, and withdraw on clear.
+        self.store.add_managed_member(topic="t", name="Apollo", cli="claude", role="developer", cwd="/work")
+        self.store.join_session(session_id="ap", agent="Apollo", topics=["t"], role="developer", cli="claude")
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        try:
+            remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
+            rmon = TeamMonitor(remote, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
+            remote.report_service(
+                name=state_name("h1"),
+                data={
+                    "host": "h1", "t": 1700004120.0, "server": True,
+                    "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
+                    "screens": {"Apollo": {"state": "permission", "since": 1700004000.0, "looks": 2, "line": "Do you want to proceed?"}},
+                },
+                fresh_s=300.0,
+            )
+            rmon.check_once()
+            [rq1] = remote.owner_questions(state="open", topics=["t"])
+            # Owner dismisses via RPC -> subsequent monitor pass does NOT re-file.
+            d = remote.answer_owner_question(question_id=rq1["id"], by="Owner", choice="Dismiss")
+            self.assertEqual((d["state"], d["closed_by"]), ("withdrawn", "Owner"))
+            rmon.check_once()
+            self.assertEqual(remote.owner_questions(state="open", topics=["t"]), [])
+
+            # New episode -> monitor files and withdraws via RPC once cleared.
+            remote.report_service(
+                name=state_name("h1"),
+                data={
+                    "host": "h1", "t": 1700004420.0, "server": True,
+                    "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
+                    "screens": {"Apollo": {"state": "limit", "since": 1700004300.0, "looks": 2, "line": "Limit reached"}},
+                },
+                fresh_s=300.0,
+            )
+            rmon.check_once()
+            [rq2] = remote.owner_questions(state="open", topics=["t"])
+            remote.report_service(
+                name=state_name("h1"),
+                data={
+                    "host": "h1", "t": 1700004540.0, "server": True,
+                    "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
+                    "screens": {},
+                },
+                fresh_s=300.0,
+            )
+            rmon.check_once()
+            self.assertEqual(remote.owner_questions(state="open", topics=["t"]), [])
+            self.assertEqual(remote.owner_questions(state="all", ids=[rq2["id"]])[0]["closed_by"], "dasteam.monitor")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_limit_and_login_raise_alert_and_owner_question_and_auto_clear(self) -> None:
         # limit with reset_at
@@ -536,23 +725,49 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
             srv.server_close()
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_dashboard_renders_optionless_question_without_action_controls(self) -> None:
+    def test_dashboard_renders_optionless_question_with_dismiss_button_and_closes_on_withdrawn(self) -> None:
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
 const md = text => [text], age = s => `${s}s`, taskCard = t => t, memo = {}, render = () => {};
+const snap = {token: "tok"};
 const quest = {drafts: new Map(), choice: new Map(), state: new Map()};
-const card = eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\nquestionCard")(
+const calls = [];
+const fetch = async (url, req) => {
+  calls.push([url, JSON.parse(req.body)]);
+  return {ok: true, status: 200, json: async () => ({id: 11, state: "withdrawn", choice: null})};
+};
+eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\n" +
+     page.match(/^async function answerQuestion\(.*?^}/ms)[0] + "\n" +
+     "globalThis.questionCard = questionCard; globalThis.answerQuestion = answerQuestion;");
+const card = questionCard(
   {id: 11, topic: "t", task_id: null, created_at: 100, time: "10:00",
    text: 'Saturn (agy, host h1) has waited at a permission prompt.\n\nTerminal text (untrusted): "Run this command?"',
    options: [], asker: "dasteam.monitor", state: "waiting_owner", thread: []},
   {t: 160, tasks: []}, "panel");
 const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
 const nodes = all(card);
-assert.equal(nodes.filter(n => n.tag === "button").length, 0);
+const buttons = nodes.filter(n => n.tag === "button");
+assert.equal(nodes.filter(n => n.attrs.class === "qacts").length, 1);
 assert.equal(nodes.filter(n => n.tag === "textarea").length, 0);
-assert.equal(nodes.filter(n => n.attrs.class === "qacts").length, 0);
+assert.equal(buttons.length, 1);
+assert.equal(buttons[0].attrs.class, "qopt");
+assert.equal(buttons[0].attrs.text, "Dismiss");
+assert.equal(buttons[0].attrs.disabled, undefined);
+assert.equal(typeof buttons[0].attrs.onclick, "function");
+quest.state.set(11, {pending: true});
+const pendingCard = questionCard(
+  {id: 11, topic: "t", task_id: null, created_at: 100, time: "10:00",
+   text: 'Saturn waiting', options: [], asker: "dasteam.monitor", state: "waiting_owner", thread: []},
+  {t: 160, tasks: []}, "panel");
+assert.equal(all(pendingCard).find(n => n.tag === "button").attrs.disabled, true);
+quest.state.delete(11);
+(async () => {
+  await buttons[0].attrs.onclick();
+  assert.deepEqual(calls, [["api/questions/answer", {id: 11, choice: "Dismiss", text: ""}]]);
+  assert.deepEqual(quest.state.get(11), {done: true});
+})().catch(e => { console.error(e); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 

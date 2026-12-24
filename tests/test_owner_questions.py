@@ -205,6 +205,67 @@ class TestOwnerQuestionStore(unittest.TestCase):
         with self.assertRaises(UsageError):
             self.store.owner_questions(state="pending")
 
+    def test_optionless_question_owner_dismiss_and_refusals(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Hector waiting at permission prompt",
+                                 options=[], subject="Hector (claude, host dev3) waiting at a permission prompt since 17:05 PST")
+        priam_before = self.store.unread(agent="Priam", topics=["t1"])["actionable_count"]
+        hector_before = self.store.unread(agent="Hector", topics=["t1"])["actionable_count"]
+        mon_before = self.store.unread(agent="dasteam.monitor", topics=["t1"])["actionable_count"]
+
+        # Non-owner cannot dismiss or withdraw an optionless question.
+        for by in ("Priam", "Hector", "Other"):
+            with self.subTest(by=by):
+                with self.assertRaises(UsageError):
+                    self.store.answer_owner_question(question_id=q["id"], by=by, choice="Dismiss")
+                with self.assertRaises(UsageError):
+                    self.store.withdraw_owner_question(question_id=q["id"], by=by, reason="nope")
+
+        # Owner cannot answer with non-dismiss choice, follow up, or discuss an optionless question.
+        with self.assertRaises(UsageError):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
+        with self.assertRaises(UsageError):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="", text="note")
+        with self.assertRaises(UsageError):
+            self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="why?")
+        with self.assertRaises(UsageError):
+            self.store.discuss_owner_question(question_id=q["id"], by="Wolf")
+
+        # Owner dismisses via answer_owner_question(choice="Dismiss") -> closes as withdrawn, passive fyi to owner only.
+        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="Dismiss")
+        self.assertEqual((res["state"], res["choice"], res["closed_by"], res["reason"]),
+                         ("withdrawn", None, "Wolf", "dismissed by owner"))
+        [reply] = self.store.read_messages([res["reply_id"]])
+        self.assertEqual((reply["kind"], reply["priority"], reply["sender_disp"], reply["to"], reply["reply_to"]),
+                         ("withdrawn", "fyi", "Wolf", ["Wolf"], q["id"]))
+        self.assertEqual(self.store.unread(agent="Priam", topics=["t1"])["actionable_count"], priam_before)
+        self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], hector_before)
+        self.assertEqual(self.store.unread(agent="dasteam.monitor", topics=["t1"])["actionable_count"], mon_before)
+
+        # Second dismiss raises Conflict.
+        with self.assertRaises(Conflict):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="dismiss")
+
+        # Owner can also withdraw an optionless question directly, while optioned questions still refuse owner withdraw.
+        q2 = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Limit reached", options=[])
+        w2 = self.store.withdraw_owner_question(question_id=q2["id"], by="Wolf", reason="handled")
+        self.assertEqual((w2["state"], w2["closed_by"], w2["reason"]), ("withdrawn", "Wolf", "handled"))
+        q_opts = self.store.ask_owner(topic="t1", sender="Hector", text="Approve?")
+        with self.assertRaises(UsageError):
+            self.store.withdraw_owner_question(question_id=q_opts["id"], by="Wolf", reason="nope")
+
+    def test_owner_questions_latest_and_filters_beyond_200(self) -> None:
+        ids = []
+        for i in range(210):
+            q = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text=f"Notice {i}",
+                                     options=[], subject=f"Notice #{i}")
+            self.store.withdraw_owner_question(question_id=q["id"], by="Wolf", reason="dismissed")
+            ids.append(q["id"])
+        latest_all = self.store.owner_questions(state="withdrawn", asker="dasteam.monitor", latest=True, limit=5)
+        self.assertEqual([x["id"] for x in latest_all], ids[-5:])
+        by_subj = self.store.owner_questions(state="withdrawn", asker="dasteam.monitor",
+                                             subjects=["Notice #209"], latest=True, limit=200)
+        self.assertEqual([x["id"] for x in by_subj], [ids[-1]])
+
     def test_a_plain_message_is_no_question(self) -> None:
         m = self.store.send_message(topic="t1", sender="Hector", to=["Wolf"], kind="question", body="Ship it?")
         with self.assertRaises(NotFound):
@@ -475,6 +536,27 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         self.assertIn(message["id"], [m["id"] for m in unread["messages"]])
         self.wait_for(lambda s: not s["questions"])
         self.assertEqual(self.post({"id": q["id"]}, token, path=path)[0], 409)
+
+    def test_optionless_question_dismiss_from_page(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        q = self.store.ask_owner(topic="t1", sender="dasteam.monitor",
+                                 text="Hector waiting at a permission prompt", options=[],
+                                 subject="Hector (claude, host dev3) waiting at a permission prompt since 17:05 PST")
+        snap = self.wait_for(lambda s: s["questions"])
+        [shown] = snap["questions"]
+        self.assertEqual((shown["id"], shown["options"]), (q["id"], []))
+        token = snap["token"]
+        # Non-dismiss answer, follow-up, and discuss are rejected.
+        self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, token)[0], 400)
+        self.assertEqual(self.post({"id": q["id"], "text": "follow up"}, token)[0], 400)
+        self.assertEqual(self.post({"id": q["id"]}, token, path="/api/questions/discuss")[0], 400)
+        # Dismiss closes the question as withdrawn without waking agents and clears the snapshot.
+        hector_before = self.store.unread(agent="Hector", topics=["t1"])["actionable_count"]
+        status, res = self.post({"id": q["id"], "choice": "Dismiss", "text": ""}, token)
+        self.assertEqual((status, res["state"], res["choice"]), (200, "withdrawn", None))
+        self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], hector_before)
+        self.wait_for(lambda s: not s["questions"])
+        self.assertEqual(self.post({"id": q["id"], "choice": "Dismiss"}, token)[0], 409)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_question_mail_is_not_unread_mail(self) -> None:

@@ -3184,7 +3184,10 @@ function questionCard(q, s, where) {
         title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: () => discussQuestion(q.id) }),
       text,
       el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
-        onclick: () => answerQuestion(q.id, "") })) : null,
+        onclick: () => answerQuestion(q.id, "") })) : el("div", { class: "qacts" },
+      el("button", { type: "button", class: "qopt", disabled: st.pending,
+        title: "Dismiss this notice from the dashboard", text: st.pending ? "Dismissing…" : "Dismiss",
+        onclick: () => answerQuestion(q.id, "Dismiss") })),
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
 function questionList(qs, s, where) {
@@ -3231,8 +3234,8 @@ async function answerQuestion(id, choice) {
     const res = await r.json().catch(() => null);
     if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
     quest.drafts.delete(id);
-    // Answered: gone from the page now (the next snapshot drops it); a follow-up: it stays.
-    if (res.state === "answered") quest.state.set(id, { done: true }); else quest.state.delete(id);
+    // Answered or dismissed: gone from the page now (the next snapshot drops it); a follow-up: it stays.
+    if (res.state === "answered" || res.state === "withdrawn") quest.state.set(id, { done: true }); else quest.state.delete(id);
   } catch (e) { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); }
   memo.questions = null; render();
 }
