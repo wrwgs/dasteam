@@ -58,6 +58,7 @@ def parse_capabilities(raw: Any) -> dict[str, str]:
 
 # The values of a queue's `predictor` setting.
 PREDICTORS = ("default", "model")
+SHARD_CPU_CAP_FLOOR = 2.0  # cores: the least `shard_cpu_cap_factor` leaves any shard
 # Queue settings that were removed, with what replaced them: a config that still sets one is not an
 # error (the parser ignores keys it does not know), but the dispatcher names it at its start.
 REMOVED_QUEUE_KEYS = {
@@ -112,6 +113,11 @@ class QueueConfig:
     # Hard kernel CPU core limit for all the queue's shards together (`cpu.max` in cgroup v2);
     # admission also caps cpu_budget to it so bursty threads cannot starve the host. None: no limit.
     cpu_limit_cores: float | None = None
+    # Hard kernel CPU limit of each shard by itself (`cpu.max` of its cgroup, cgroup v2 only): its
+    # declared cores times this factor, at least `SHARD_CPU_CAP_FLOOR` cores (`shard_cpu_cap`). Like
+    # the two limits above, a worker reads it from its own machine's config, so it is set per
+    # machine. 0: no limit of a shard's own.
+    shard_cpu_cap_factor: float = 0.0
     # Cushion kept below `mem_limit_gib` (also sets cgroup `memory.high = mem_limit_gib - cushion`).
     mem_cgroup_reserve_gib: float = 2.0
     # Multiplier on uncommitted expected growth (`typical - mem`) in statistical admission
@@ -256,6 +262,14 @@ class QueueConfig:
         if self.max_starts_per_tick is not None:
             return self.max_starts_per_tick
         return 4 if queue_mem_room_gib is None else 0
+
+    def shard_cpu_cap(self, declared_cores: float) -> float | None:
+        """The CPU limit in cores of a shard that declares `declared_cores`, or None where
+        `shard_cpu_cap_factor` is off. By the declaration, not by the cores it was admitted with:
+        an estimate below what a command uses would starve it."""
+        if self.shard_cpu_cap_factor <= 0:
+            return None
+        return max(SHARD_CPU_CAP_FLOOR, float(declared_cores) * self.shard_cpu_cap_factor)
 
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
@@ -697,6 +711,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.mem_limit_gib = float(raw["mem_limit_gib"]) if raw["mem_limit_gib"] else None
     if "cpu_limit_cores" in raw:
         qc.cpu_limit_cores = float(raw["cpu_limit_cores"]) if raw["cpu_limit_cores"] else None
+    if "shard_cpu_cap_factor" in raw:
+        factor = raw["shard_cpu_cap_factor"]
+        if type(factor) not in (int, float) or not math.isfinite(factor) or factor < 0:
+            raise ValueError(f"queues.{name}.shard_cpu_cap_factor must be a finite number >= 0 (0: off), not {factor!r}")
+        qc.shard_cpu_cap_factor = float(factor)
     if "busy_core_h" in raw:
         qc.busy_core_h = max(0.0, float(raw["busy_core_h"] or 0.0))
     if "room_core_h" in raw:

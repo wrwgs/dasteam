@@ -2247,7 +2247,7 @@ class Dispatcher:
             "end", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
             prio=effective_prio(jr.job),
             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
-            **{k: rec[k] for k in CPU_CONTENTION_KEYS if type(rec.get(k)) is int},
+            **{k: rec[k] for k in CPU_CONTENTION_KEYS if type(rec.get(k)) is int}, cap_cores=rec.get("cap_cores"),
             mean_cores=round(mean_cores, 2), cores=sr.spec["cores"], peak_gib=round(peak_gib, 2),
             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
             bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), oom_killed=oom_killed,

@@ -17,7 +17,8 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   shard as a recurring command without a `profile` (see `checks.profile_hint`).
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
   cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
-  oom_killed flag, set against what was expected and reserved.
+  oom_killed flag, set against what was expected and reserved; the unit's CPU counters, and
+  `cap_cores`, its own CPU limit in cores (`shard_cpu_cap_factor`; null: none).
 - `build_closure`: once all of a job's build shards succeed, their first-start to last-end
   elapsed seconds, sum of shard wall seconds, count, and the host of their final attempts when
   they all ran on one host (`host`, null when they ran on several; `single_host` records which).

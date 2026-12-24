@@ -92,6 +92,9 @@ checkout_limit = 4
 
 The queue's limits and scheduling settings (`[queues.<q>]`), `[capabilities]`, `git_root` and
 `pin_teams` are the coordinator's: the dispatcher sends a worker what it needs with its commands.
+The exception is what the worker enforces on its own machine: the kernel's caps (`cpu_limit_cores`,
+`shard_cpu_cap_factor`, `mem_limit_gib`) are read from this file's `[queues.<q>]`
+([queue.md](queue.md#queue-settings)).
 
 ## Archive transfer over ssh
 

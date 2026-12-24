@@ -767,6 +767,9 @@ def run_attempt(token_path: str | Path) -> int:
             "peak_at_s": None if peak_at_s is None else round(peak_at_s, 2),
             "cpu_s": round(cpu_s, 3),
             **cpu_contention,
+            # The unit's own CPU limit in cores (its `cpu.max`), which `nr_throttled` and
+            # `throttled_us` are measured against; null: it had none.
+            "cap_cores": unit.get("cap_cores"),
             "ended_at": now_ts(),
         }
         if spec.get("tree"):
