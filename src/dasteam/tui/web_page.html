@@ -1014,6 +1014,36 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns button.armed { border-color: var(--red); color: var(--red); }
 .tbtns button:disabled, .tmember .tstart:disabled { opacity: .5; cursor: default; }
 .tbtns label { font-size: 12px; color: var(--muted); }
+.tbtns button.tpower { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
+.tbtns button.tpower.on { border-color: var(--accent); color: var(--accent); }
+.tbtns button.tpower .tpower-ico { display: block; width: 14px; height: 14px; flex: none; }
+.tbtns button.tpower .tpower-caret { font-size: 9px; line-height: 1; opacity: .75; }
+#powermenu { position: fixed; z-index: 6; display: none; min-width: 196px; max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px); overflow: auto; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 4px 0; box-shadow: 0 6px 24px rgb(0 0 0 / .22); font-size: 13px; }
+#powermenu.on { display: block; }
+#powermenu .pmhead { padding: 4px 12px 6px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line);
+  margin-bottom: 2px; overflow-wrap: anywhere; }
+#powermenu button.pmitem { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  border: 0; background: none; color: var(--text); font: inherit; text-align: left; padding: 6px 12px; cursor: pointer; border-radius: 0; }
+#powermenu button.pmitem:hover:not(:disabled), #powermenu button.pmitem:focus-visible { background: var(--hover); outline: none; }
+#powermenu button.pmitem:focus-visible { box-shadow: inset 2px 0 0 var(--accent); }
+#powermenu button.pmitem.armed { color: var(--red); font-weight: 650; background: color-mix(in srgb, var(--red) 12%, transparent); }
+#powermenu button.pmitem:disabled:not(.btn-busy) { opacity: .5; cursor: default; }
+#powermenu .pmsep { border-top: 1px solid var(--line); margin: 4px 0; }
+#powermenu .pmfresh { display: flex; align-items: center; gap: 7px; padding: 6px 12px; font-size: 12.5px;
+  color: var(--text); cursor: pointer; user-select: none; }
+#powermenu .pmfresh:hover { background: var(--hover); }
+#powermenu .pmfresh input { margin: 0; cursor: pointer; }
+#powermenu .pmfresh .pmhint { color: var(--muted); font-size: 11.5px; }
+@media (max-width: 760px) {
+  .tbtns button.tpower { min-width: 44px; min-height: 44px; padding: 6px 10px; }
+  #powermenu { font-size: 15px; min-width: 230px; border-radius: 12px; }
+  #powermenu .pmhead { font-size: 13.5px; padding: 8px 14px; }
+  #powermenu button.pmitem { min-height: 44px; padding: 10px 14px; }
+  #powermenu .pmfresh { min-height: 44px; padding: 10px 14px; font-size: 14.5px; }
+  #powermenu .pmfresh input { width: 18px; height: 18px; }
+}
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
 .tspeech { font-style: italic; }
@@ -1190,6 +1220,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <div id="card"></div>
 <div id="jobmenu" role="menu" aria-label="job"></div>
 <div id="mdmenu" role="menu" aria-label="member markdown files"></div>
+<div id="powermenu" role="menu" aria-label="member power controls"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
@@ -2530,6 +2561,7 @@ function jobMenuPlace(x, y, w, h, vw, vh) {
 function openJobMenu(j, x, y) {
   if (!jobMenuOffered(j, snap)) return false;
   hideCard();
+  if (typeof closePowerMenu === "function") closePowerMenu(false);
   Object.assign(jobMenu, { id: j.id, x, y, confirm: false, pending: false, activeKey: null, error: "" });
   fillJobMenu(true);
   return true;
@@ -3441,6 +3473,7 @@ document.addEventListener("keydown", e => {
     if (!dsheet.hidden) closeDetail();
     else if (card.key?.startsWith("machine:")) hideCard();
     else if (jobMenu.id !== null) closeJobMenu();
+    else if (powerMenu.card !== null) closePowerMenu(true);
     else if (fileCloseFocused()) {}
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
@@ -3811,9 +3844,119 @@ async function termGet(path, params) {
   if (!r.ok) throw new Error(res.error || r.statusText);
   return res;
 }
-// The lifecycle controls of a terminal card (docs/managed.md), each with its button's tooltip; `fresh`
+// The lifecycle controls of a terminal card (docs/managed.md), each with its tooltip; `fresh`
 // is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
-const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
+const TERM_CONTROLS = { start: "start the member's CLI (resumes unless fresh)", stop: "ask the member's CLI to exit", restart: "stop and start the member's CLI (resumes unless fresh)", reset: "stop the CLI, then a new conversation with the team's reset prompt", remove: "remove the member's session and registration; confirmation names the member" };
+const POWER_ACTIONS = ["start", "stop", "restart", "reset"];
+const powerMenu = { box: document.getElementById("powermenu"), card: null };
+// Where the power menu of w×h goes for its trigger button rect in a viewport of vw×vh: right-aligned
+// under the trigger, flipping above when room runs out below, and always inside an 8px margin.
+function powerMenuPlace(anchorRect, w, h, vw, vh) {
+  const m = 8, gap = 4;
+  const left = Math.max(m, Math.min(anchorRect.right - w, vw - w - m));
+  const below = anchorRect.bottom + gap;
+  const above = anchorRect.top - gap - h;
+  let top;
+  if (below + h <= vh - m) top = Math.max(m, below);
+  else if (above >= m) top = above;
+  else top = Math.max(m, Math.min(below, vh - h - m));
+  return [left, top];
+}
+function powerMenuFocusables() {
+  return [...powerMenu.box.querySelectorAll("button:not([disabled]), input:not([disabled])")];
+}
+function openPowerMenu(c, opts = {}) {
+  if (!c || !powerMenu.box) return;
+  if (typeof hideCard === "function") hideCard();
+  if (typeof closeJobMenu === "function") closeJobMenu();
+  if (powerMenu.card && powerMenu.card !== c) closePowerMenu(false);
+  const b = powerMenu.box;
+  const headText = c.sess && c.sess[0] ? `${c.name} · ${c.sess[0]}` : c.name;
+  b.replaceChildren(
+    el("div", { class: "pmhead", text: headText }),
+    ...POWER_ACTIONS.map(a => c.buttons && c.buttons[a]).filter(Boolean),
+    el("div", { class: "pmsep", role: "separator" }),
+    c.freshLabel || null,
+  );
+  powerMenu.card = c;
+  b.setAttribute("aria-label", `Power controls for ${c.name}`);
+  b.classList.add("on");
+  if (c.powerBtn) {
+    c.powerBtn.setAttribute("aria-expanded", "true");
+    c.powerBtn.classList.add("on");
+    const [left, top] = powerMenuPlace(c.powerBtn.getBoundingClientRect(), b.offsetWidth, b.offsetHeight, window.innerWidth, window.innerHeight);
+    b.style.left = left + "px";
+    b.style.top = top + "px";
+  }
+  const items = powerMenuFocusables();
+  if (items.length) {
+    const target = opts.focus === "last" ? items[items.length - 1] : items[0];
+    target.focus({ preventScroll: true });
+  }
+}
+function closePowerMenu(restoreFocus = false) {
+  if (!powerMenu.card || !powerMenu.box) return;
+  const c = powerMenu.card;
+  const hadFocus = powerMenu.box.contains(document.activeElement);
+  for (const a of POWER_ACTIONS) {
+    const btn = c.buttons && c.buttons[a];
+    if (btn && btn.classList && btn.classList.contains("armed")) {
+      if (btn._armTimer != null && typeof clearTimeout === "function") { clearTimeout(btn._armTimer); btn._armTimer = null; }
+      btn.classList.remove("armed");
+      const label = a[0].toUpperCase() + a.slice(1);
+      btn.textContent = label;
+      if (btn.setAttribute) {
+        const tip = typeof TERM_CONTROLS !== "undefined" ? TERM_CONTROLS[a] : null;
+        btn.setAttribute("aria-label", tip ? `${label}: ${tip}` : label);
+      }
+    }
+  }
+  powerMenu.card = null;
+  powerMenu.box.classList.remove("on");
+  powerMenu.box.replaceChildren();
+  if (c.powerBtn) {
+    c.powerBtn.setAttribute("aria-expanded", "false");
+    c.powerBtn.classList.remove("on");
+    const bodyFocused = !document.activeElement || document.activeElement === document.body;
+    if (restoreFocus && (hadFocus || bodyFocused) && !c.powerBtn.disabled && c.powerBtn.isConnected !== false) {
+      c.powerBtn.focus({ preventScroll: true });
+    }
+  }
+}
+function togglePowerMenu(c, opts = {}) {
+  if (powerMenu.card === c) closePowerMenu(true);
+  else openPowerMenu(c, opts);
+}
+powerMenu.box.addEventListener("click", ev => ev.stopPropagation());
+powerMenu.box.addEventListener("keydown", ev => {
+  if (ev.key === "Escape") {
+    ev.preventDefault(); ev.stopPropagation();
+    closePowerMenu(true);
+    return;
+  }
+  const items = powerMenuFocusables(), n = items.length;
+  if (!n) return;
+  const i = items.indexOf(document.activeElement);
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const down = ev.key === "ArrowDown";
+    items[i < 0 ? (down ? 0 : n - 1) : (i + (down ? 1 : n - 1)) % n].focus({ preventScroll: true });
+  } else if (ev.key === "Home") {
+    ev.preventDefault();
+    items[0].focus({ preventScroll: true });
+  } else if (ev.key === "End") {
+    ev.preventDefault();
+    items[n - 1].focus({ preventScroll: true });
+  } else if (ev.key === "Tab") {
+    if ((ev.shiftKey && i <= 0) || (!ev.shiftKey && i === n - 1)) {
+      ev.preventDefault();
+      closePowerMenu(true);
+    }
+  }
+});
+document.addEventListener("click", () => closePowerMenu(false));
+window.addEventListener("scroll", ev => { if (powerMenu.card && ev.target !== powerMenu.box && !powerMenu.box.contains(ev.target)) closePowerMenu(false); }, true);
+window.addEventListener("resize", () => closePowerMenu(false));
 // What a control asks of the server, and what the card says once it is done (`res`, the answer).
 function termControlBody(action, fresh) {
   return { action, fresh: (action === "start" || action === "restart") && fresh };
@@ -3823,19 +3966,40 @@ function termControlDone(action, fresh, res) {
   if (action === "stop") return res.stopped ? "stopped" : res.why || "";
   return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : `started (${fresh ? "fresh" : "resuming"})`;
 }
-// A lifecycle button (`b`: the card's, or the roster entry's Start).
+// A lifecycle button (`b`: a power-menu action, Remove, or the roster entry's Start/Remove).
 async function termControl(c, action, b = c.buttons[action]) {
   if (c.busy) return;
-  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart, Reset and Remove ask once more in the card
-    b.classList.add("armed"); b.textContent = action === "remove" ? `confirm remove ${c.name}` : `confirm ${action}`;
-    setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
+  const label = a => a[0].toUpperCase() + a.slice(1);
+  const disarm = (btn, a) => {
+    if (!btn) return;
+    if (btn._armTimer != null && typeof clearTimeout === "function") { clearTimeout(btn._armTimer); btn._armTimer = null; }
+    btn.classList.remove("armed");
+    btn.textContent = label(a);
+    if (btn.setAttribute) {
+      const tip = typeof TERM_CONTROLS !== "undefined" ? TERM_CONTROLS[a] : null;
+      btn.setAttribute("aria-label", tip ? `${label(a)}: ${tip}` : label(a));
+    }
+  };
+  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart, Reset and Remove ask once more
+    for (const [k, other] of Object.entries(c.buttons || {})) if (other && other !== b && other.classList.contains("armed")) disarm(other, k);
+    b.classList.add("armed");
+    const prompt = action === "remove" ? `confirm remove ${c.name}` : `confirm ${action}`;
+    b.textContent = prompt;
+    if (b.setAttribute) b.setAttribute("aria-label", prompt);
+    b._armTimer = setTimeout(() => disarm(b, action), 5000);
     return;
   }
-  b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
-  const all = [...Object.values(c.buttons), c.rowStart, c.rowRemove].filter(Boolean);
+  disarm(b, action);
+  const all = [...Object.values(c.buttons || {}), c.powerBtn, c.fresh, c.rowStart, c.rowRemove].filter(Boolean);
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  const mirrorPower = Boolean(c.powerBtn && b !== c.powerBtn && ["start", "stop", "restart", "reset"].includes(action));
   c.busy = true;
+  if (mirrorPower) {
+    if (c.powerBtn.setAttribute) c.powerBtn.setAttribute("aria-busy", "true");
+    if (c.powerBtn.classList) { c.powerBtn.classList.remove("btn-done", "btn-fail"); c.powerBtn.classList.add("btn-busy"); }
+  }
   termNote(c, `${action}…`);
+  let succeeded = false;
   try {
     await run(b, async () => {
       const fresh = c.fresh.checked;
@@ -3843,6 +4007,7 @@ async function termControl(c, action, b = c.buttons[action]) {
                                  termControlBody(action, fresh));
       const done = termControlDone(action, fresh, res);
       termNote(c, done);
+      succeeded = true;
       return done;
     }, {
       group: all,
@@ -3851,6 +4016,14 @@ async function termControl(c, action, b = c.buttons[action]) {
     });
   } finally {
     c.busy = false;
+    if (mirrorPower) {
+      if (c.powerBtn.removeAttribute) c.powerBtn.removeAttribute("aria-busy");
+      if (c.powerBtn.classList) c.powerBtn.classList.remove("btn-busy");
+      if (typeof btnFlash === "function") btnFlash(c.powerBtn, succeeded ? "done" : "fail");
+    }
+  }
+  if (succeeded && typeof powerMenu !== "undefined" && powerMenu.card === c && typeof closePowerMenu === "function") {
+    closePowerMenu(true);
   }
 }
 // A terminal takes the active pair's terminal palette and resolved day/night mode. Solarized and Nord use their
@@ -5584,14 +5757,61 @@ function termCard(topic, name) {
                runHost: el("span", { class: "runhost faint", title: "where its CLI runs" }), sess: el("span", { class: "tsess" }),
                act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
-  for (const [a, title] of Object.entries(TERM_CONTROLS))
-    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), title, onclick: () => termControl(c, a) });
+  for (const [a, title] of Object.entries(TERM_CONTROLS)) {
+    const label = a[0].toUpperCase() + a.slice(1);
+    const isPower = a !== "remove";
+    c.buttons[a] = el("button", {
+      type: "button",
+      class: isPower ? "pmitem" : null,
+      role: isPower ? "menuitem" : null,
+      "data-action": a,
+      text: label,
+      title,
+      "aria-label": title ? `${label}: ${title}` : label,
+      onclick: () => termControl(c, a),
+    });
+  }
   c.rowStart = el("button", { type: "button", class: "tstart", text: "Start", title: "start the member's CLI",
                               onclick: ev => { ev.stopPropagation(); termControl(c, "start", c.rowStart); } });
   c.rowRemove = el("button", { type: "button", class: "tstart", text: "Remove", title: "remove the member; confirmation names them",
                                onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
   if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
-  c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
+  c.fresh = el("input", { type: "checkbox", title: "Start and Restart resume the conversation unless fresh" });
+  c.freshLabel = el("label", { class: "pmfresh", title: "Start and Restart resume the conversation unless fresh (Reset always starts a new conversation with the reset prompt)" },
+    c.fresh, el("span", {}, "fresh ", el("span", { class: "pmhint", text: "(Start / Restart)" })));
+  let powerGlyph;
+  if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
+    const ns = "http://www.w3.org/2000/svg";
+    powerGlyph = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ class: "tpower-ico", width: "14", height: "14", viewBox: "0 0 24 24", fill: "none",
+      stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
+      powerGlyph.setAttribute(k, v);
+    const arc = document.createElementNS(ns, "path"); arc.setAttribute("d", "M18.36 6.64a9 9 0 1 1-12.73 0");
+    const stem = document.createElementNS(ns, "line");
+    for (const [k, v] of Object.entries({ x1: "12", y1: "2", x2: "12", y2: "12" })) stem.setAttribute(k, v);
+    powerGlyph.append(arc, stem);
+  } else {
+    powerGlyph = el("span", { class: "tpower-ico", "aria-hidden": "true", text: "⏻" });
+  }
+  c.powerBtn = el("button", {
+    type: "button",
+    class: "tpower",
+    title: "Power controls: Start, Stop, Restart, Reset",
+    "aria-label": `Power controls for ${name} (Start, Stop, Restart, Reset)`,
+    "aria-haspopup": "menu",
+    "aria-expanded": "false",
+    "aria-controls": "powermenu",
+    onclick: ev => { ev.stopPropagation(); if (typeof togglePowerMenu === "function") togglePowerMenu(c, { focus: "first" }); },
+    onkeydown: ev => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault(); ev.stopPropagation();
+        if (typeof openPowerMenu === "function") openPowerMenu(c, { focus: ev.key === "ArrowUp" ? "last" : "first" });
+      } else if (ev.key === "Escape" && typeof powerMenu !== "undefined" && powerMenu.card === c && typeof closePowerMenu === "function") {
+        ev.preventDefault(); ev.stopPropagation();
+        closePowerMenu(true);
+      }
+    },
+  }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
   c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", { btn: c.filesBtn }) });
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", text: ".md ▾", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
@@ -5603,8 +5823,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.mdBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset, c.buttons.remove,
-        el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
+      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.mdBtn, c.powerBtn, c.buttons.remove),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
@@ -5779,6 +5998,7 @@ function termLink(c, ev) {
 function termDetach(c) {
   c.open = false;
   if (typeof closeMdMenu === "function" && typeof mdMenu !== "undefined" && mdMenu.card === c) closeMdMenu();
+  if (typeof powerMenu !== "undefined" && powerMenu.card === c && typeof closePowerMenu === "function") closePowerMenu(false);
   speechCancel(c);
   termClearHeldCopy(c);
   clearInterval(c.tick);
@@ -6036,6 +6256,10 @@ function termSync(s) {
       f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";
       c.sess = sessionText(m);
       f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
+      if (typeof powerMenu !== "undefined" && powerMenu.card === c && powerMenu.box && powerMenu.box.querySelector) {
+        const head = powerMenu.box.querySelector(".pmhead");
+        if (head) head.textContent = c.sess[0] ? `${c.name} · ${c.sess[0]}` : c.name;
+      }
       f.team.textContent = ui.topic ? "" : t.topic;
       c.asleep = memberAsleep(m);
       if (c.buttons.remove) c.buttons.remove.hidden = !c.asleep;
