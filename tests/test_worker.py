@@ -48,7 +48,7 @@ from dasteam.queue.worker import (
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect as collect_snapshot
-from dasteam.tui.top import Style, render_frame
+from dasteam.tui.top import Style, _delivered_text, render_frame
 from dasteam.util import now_ts
 from test_git_source import submit_commit, worker_config
 from cluster import COORDINATOR
@@ -843,7 +843,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     disp = Dispatcher(store1, cfg1, queue_name="default")
                     disp._acquire_lock()
                     self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
-                    self.assertIn("delivered 0 s / 5 min (+", frame)
+                    # Whatever this run delivered: the "unrated" part depends on how long the shards took.
+                    self.assertIn(_delivered_text(snap["queue"]["delivered"]), frame)
             finally:
                 if worker._trash_thread is not None:
                     worker._trash_thread.join(30.0)
