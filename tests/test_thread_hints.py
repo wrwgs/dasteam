@@ -15,21 +15,21 @@ def shard_env(cores: int, env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 class TestThreadHints(unittest.TestCase):
-    def test_lean_and_make_take_the_declared_cores(self) -> None:
+    def test_make_takes_the_declared_cores(self) -> None:
         for cores in (1, 4, 8):
             env = shard_env(cores)
-            self.assertEqual(env["LEAN_NUM_THREADS"], str(cores))
+            # Not LEAN_NUM_THREADS: with one Lean thread the verifier waits on tasks that need it.
+            self.assertNotIn("LEAN_NUM_THREADS", env)
             self.assertEqual(env["MAKEFLAGS"], f"-j{cores}")
             self.assertEqual(env["RAYON_NUM_THREADS"], str(cores))  # as the other hints
             self.assertEqual(env["QUEUE_JOBS"], str(cores))
 
     def test_a_manifest_value_is_kept_and_the_other_hint_is_still_set(self) -> None:
         env = shard_env(4, {"LEAN_NUM_THREADS": "2"})
-        self.assertEqual(env["LEAN_NUM_THREADS"], "2")
+        self.assertEqual(env["LEAN_NUM_THREADS"], "2")  # a manifest value is passed on
         self.assertEqual(env["MAKEFLAGS"], "-j4")
         env = shard_env(4, {"MAKEFLAGS": "-j16 -s"})
         self.assertEqual(env["MAKEFLAGS"], "-j16 -s")
-        self.assertEqual(env["LEAN_NUM_THREADS"], "4")
         self.assertEqual(env["CARGO_BUILD_JOBS"], "4")
 
 

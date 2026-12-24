@@ -125,7 +125,6 @@ DEFAULT_THREAD_ENV_VARS = {
     "NUMEXPR_NUM_THREADS": "{n}",
     "TOKIO_WORKER_THREADS": "{n}",
     "GOMAXPROCS": "{n}",
-    "LEAN_NUM_THREADS": "{n}",  # the Lean runtime's task pool: otherwise every hardware thread
     "MAKEFLAGS": "-j{n}",
 }
 
