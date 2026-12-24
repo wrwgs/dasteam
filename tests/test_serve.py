@@ -242,7 +242,7 @@ class TestTakeover(ServeCase):
 
 class TestServeProcess(ServeCase):
     def test_sigterm_stops_every_role_and_releases_every_lock(self) -> None:
-        cfg = self.config(f'[web]\nlisten = "127.0.0.1:{free_port()}"\n')
+        cfg = self.config(f'[web]\nlisten = "127.0.0.1:{free_port()}"\n[files]\nlisten = "127.0.0.1:{free_port()}"\n')
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONPATH"] = str(ROOT / "src")
         proc = subprocess.Popen([sys.executable, "-m", "dasteam.cli", "--home", str(self.home), "serve"],

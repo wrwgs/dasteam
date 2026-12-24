@@ -507,8 +507,11 @@ class DasteamConfig:
     brief_cards: list[Path] = field(default_factory=list)
     # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam serve` needs no flags.
     monitor: dict[str, Any] = field(default_factory=dict)
-    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam serve` runs (`dasteam top --http`).
+    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam serve` runs (`dasteam top --http`),
+    # and optional `url = "https://..."` for cross-machine file links.
     web: dict[str, Any] = field(default_factory=dict)
+    # `[files]`: host-level read-only file bridge settings (`enabled`, `listen`, `roots`).
+    files: dict[str, Any] = field(default_factory=dict)
     # `[daemon]`: `listen = "HOST:PORT"` makes `dasteam up` run the store server (`dasteam daemon`)
     # for this home; none by default.
     daemon: dict[str, Any] = field(default_factory=dict)
@@ -755,6 +758,40 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     return qc
 
 
+def _files_cfg(raw: Any) -> dict[str, Any]:
+    """`[files]`: optional `enabled` (bool), `listen` (HOST:PORT), and `roots` (list of directories)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("[files] must be a table")
+    out = dict(raw)
+    if "roots" in out:
+        roots = out["roots"]
+        if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
+            raise ValueError("[files] roots must be a list of non-empty directory paths")
+        out["roots"] = [r.strip() for r in roots]
+    if "enabled" in out and not isinstance(out["enabled"], bool):
+        raise ValueError(f"[files] enabled must be true or false, not {out['enabled']!r}")
+    if "listen" in out:
+        listen = out["listen"]
+        if not isinstance(listen, str) or not listen.strip():
+            raise ValueError(f"[files] listen must be a non-empty HOST:PORT or PORT string, not {listen!r}")
+    return out
+
+
+def _web_cfg(raw: Any) -> dict[str, Any]:
+    """`[web]`: dashboard settings; validates `url` when present."""
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    if "url" in out:
+        url = out["url"]
+        if not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()):
+            raise ValueError(f"[web] url must be an http:// or https:// URL string, not {url!r}")
+        out["url"] = url.strip()
+    return out
+
+
 def load_config(
     *,
     home: str | Path | None = None,
@@ -831,7 +868,8 @@ def load_config(
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
         if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
-        web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
+        web=_web_cfg(merged.get("web")),
+        files=_files_cfg(merged.get("files")),
         daemon=dict(merged["daemon"]) if isinstance(merged.get("daemon"), dict) else {},
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
         levels=LevelTable.from_config(merged.get("levels")),

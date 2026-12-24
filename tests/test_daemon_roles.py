@@ -94,11 +94,11 @@ class TestCtrl(unittest.TestCase):
         rc, out = self.run_ctrl("up", "web")
         self.assertEqual(rc, 64)
         self.assertIn("web runs inside `serve`: use `dasteam up serve`", out)
-        # serve, its monitor and recovery, the dispatcher: no web, no bridge (no managed team)
+        # serve, its monitor, recovery and file-only bridge, the dispatcher: no web, no managed bridge
         self.assertEqual(self.run_ctrl("status")[1].splitlines(),
                          ["serve: not running", "monitor: not running", "recovery: not running",
-                          "dispatcher: not running"])
-        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
+                          "files: not running", "dispatcher: not running"])
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n[files]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         rc, out = self.run_ctrl("up", "serve")
         try:

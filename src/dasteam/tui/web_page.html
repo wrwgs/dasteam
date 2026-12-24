@@ -2887,18 +2887,89 @@ function mdList(items, start) {
   }
   return { node: list, end: i };
 }
-const MD_INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]+?)\*\*|__(?=\S)([\s\S]+?)__|\*(?=[^\s*])([^*]+?)\*|(?<![\w])_(?=\S)([^_]+?)_(?![\w])|~~(?=\S)([\s\S]+?)~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+const FILE_MACHINE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+function parseFileRef(text) {
+  if (typeof text !== "string" || !text || /[\0\r\n]/.test(text)) return null;
+  const colon = text.indexOf(":");
+  if (colon <= 0) return null;
+  const machine = text.slice(0, colon);
+  if (!FILE_MACHINE_RE.test(machine)) return null;
+  const rest = text.slice(colon + 1);
+  const hashIdx = rest.indexOf("#");
+  const path = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+  const frag = hashIdx >= 0 ? rest.slice(hashIdx + 1) : null;
+  if (!path.startsWith("/") || path.startsWith("//")) return null;
+  let line = null;
+  if (frag !== null) {
+    const lm = /^L([1-9][0-9]*)$/.exec(frag);
+    if (!lm) return null;
+    line = Number(lm[1]);
+  }
+  return { machine, path, line };
+}
+function formatFileHash(machine, path, line = null) {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return `#file=${machine}:${encoded}` + (line ? `#L${line}` : "");
+}
+function parseFileHash(fragment) {
+  if (typeof fragment !== "string" || !fragment || /[\0\r\n]/.test(fragment)) return null;
+  const s = fragment.startsWith("#") ? fragment.slice(1) : fragment;
+  if (!s.startsWith("file=")) return null;
+  const body = s.slice(5);
+  const colon = body.indexOf(":");
+  if (colon <= 0) return null;
+  const machine = body.slice(0, colon);
+  if (!FILE_MACHINE_RE.test(machine)) return null;
+  const rest = body.slice(colon + 1);
+  const hashIdx = rest.indexOf("#");
+  const rawPath = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+  const frag = hashIdx >= 0 ? rest.slice(hashIdx + 1) : null;
+  let line = null;
+  if (frag !== null) {
+    const lm = /^L([1-9][0-9]*)$/.exec(frag);
+    if (!lm) return null;
+    line = Number(lm[1]);
+  }
+  let path;
+  try { path = decodeURIComponent(rawPath); } catch (e) { return null; }
+  if (!path.startsWith("/") || path.startsWith("//") || /[\0\r\n]/.test(path)) return null;
+  return { machine, path, line };
+}
+const MD_INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]+?)\*\*|__(?=\S)([\s\S]+?)__|\*(?=[^\s*])([^*]+?)\*|(?<![\w])_(?=\S)([^_]+?)_(?![\w])|~~(?=\S)([\s\S]+?)~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])|\[([^\]]+)\]\((#file=[A-Za-z0-9][A-Za-z0-9._-]{0,63}:\/(?!\/)[^\s)]+|[A-Za-z0-9][A-Za-z0-9._-]{0,63}:\/(?!\/)[^\s)]+)\)|(?<![A-Za-z0-9._:/-])([A-Za-z0-9][A-Za-z0-9._-]{0,63}):(\/(?!\/)[^\s<>()'"`]*[^\s<>().,;:!?'"`])/g;
 function mdInline(text) {
   const out = [];
   let at = 0;
+  const fileLink = (ref, label) => el("a", {
+    href: typeof formatFileHash === "function" ? formatFileHash(ref.machine, ref.path, ref.line) : `#file=${ref.machine}:${ref.path}`,
+    class: "flink",
+    onclick: ev => { ev.preventDefault(); if (typeof openMachineFile === "function") openMachineFile(ref.machine, ref.path, ref.line); },
+  }, label);
+  const urlFileRef = url => {
+    const idx = url.indexOf("#file=");
+    return idx >= 0 && typeof parseFileHash === "function" ? parseFileHash(url.slice(idx)) : null;
+  };
   for (const m of text.matchAll(MD_INLINE)) {
     if (m.index > at) out.push(text.slice(at, m.index));
     if (m[1]) out.push(el("code", { text: m[2] }));
     else if (m[3] || m[4]) out.push(el("strong", {}, mdInline(m[3] || m[4])));
     else if (m[5] || m[6]) out.push(el("em", {}, mdInline(m[5] || m[6])));
     else if (m[7]) out.push(el("s", {}, mdInline(m[7])));
-    else if (m[8]) out.push(el("a", { href: prHref(m[9]), target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
-    else out.push(el("a", { href: prHref(m[10]), target: "_blank", rel: "noopener noreferrer", text: m[10] }));
+    else if (m[8]) {
+      const ref = urlFileRef(m[9]);
+      out.push(ref ? fileLink(ref, mdInline(m[8])) : el("a", { href: prHref(m[9]), target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
+    } else if (m[10]) {
+      const ref = urlFileRef(m[10]);
+      out.push(ref ? fileLink(ref, m[10]) : el("a", { href: prHref(m[10]), target: "_blank", rel: "noopener noreferrer", text: m[10] }));
+    } else if (m[11]) {
+      const target = m[12];
+      const ref = target.startsWith("#file=")
+        ? (typeof parseFileHash === "function" ? parseFileHash(target) : null)
+        : (typeof parseFileRef === "function" ? parseFileRef(target) : null);
+      out.push(ref ? fileLink(ref, mdInline(m[11])) : m[0]);
+    } else {
+      const ref = typeof parseFileRef === "function" ? parseFileRef(`${m[13]}:${m[14]}`) : null;
+      out.push(ref ? fileLink(ref, m[0]) : m[0]);
+    }
     at = m.index + m[0].length;
   }
   if (at < text.length) out.push(text.slice(at));
@@ -3697,8 +3768,9 @@ const FILE_POLL_MS = 2500;
 const fileView = {
   open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, etag: null,
   at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false, diskNotice: "",
+  pendingHash: null, lastHash: null,
 };
-const fileHere = () => fileView.kind === "dir" ? { kind: "dir", path: fileView.path } : { kind: "file", path: fileView.path, at: fileView.at, mode: fileView.mode };
+const fileHere = () => fileView.kind === "dir" ? { kind: "dir", card: fileView.card, path: fileView.path } : { kind: "file", card: fileView.card, path: fileView.path, at: fileView.at, mode: fileView.mode };
 function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, or a fresh start
   if (!fileCanLeave()) return null;
   filePollStop();
@@ -3796,7 +3868,7 @@ function layoutHeight(id) {
 function layoutUpdate() {
   if (!snap) return;
   // The file card opens next to the terminal card it was opened from (fileGo).
-  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
+  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, fileView.card && fileView.card.id ? { file: fileView.card.id } : {}));
   const shown = layoutShown(layoutState.rec);
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
     : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
@@ -3974,7 +4046,7 @@ function fileResolve(rel) {
   }
   return "/" + out.join("/");
 }
-const fileRoute = (c, kind) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
+const fileRoute = (c, kind) => c && c.machine ? `${kind}/${encodeURIComponent(c.machine)}` : `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
 const fileUrl = (c, kind, params) => fileRoute(c, kind) + "?" + new URLSearchParams(params);
 async function fileFetch(c, path, etag = null) {
   const headers = { "X-Dasteam-Token": snap.token };
@@ -4110,6 +4182,9 @@ async function filePollNow() {
       } else {
         fileSetDiskNotice(e.status === 404 ? "removed on disk" : "unavailable on disk");
       }
+    } else if (e && card && card.machine && !edit) {
+      if (e.status === 503 || e.status === 409) fileSetDiskNotice("machine offline");
+      else if (e.status === 403) fileSetDiskNotice("outside allowed roots");
     }
   } finally {
     v.polling = false;
@@ -4126,7 +4201,7 @@ function fileVisibilityChanged() {
 async function openFile(c, path, at, opts = {}) {
   const seq = fileGo(c, opts);
   if (seq === null) return;
-  setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
+  setText("filepath", c && c.machine ? `${c.machine}:${path}` : path); setText("fileinfo", "loading…"); replace("filebody");
   try {
     const got = await fileFetch(c, path);
     if (seq !== fileView.seq) return;
@@ -4139,6 +4214,29 @@ async function openFile(c, path, at, opts = {}) {
     if (seq !== fileView.seq) return;
     setText("fileinfo", "");
     replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+  }
+}
+function openMachineFile(machine, path, at = null, opts = {}) {
+  if (typeof closeDetail === "function" && typeof dsheet !== "undefined" && dsheet && !dsheet.hidden) closeDetail();
+  if (typeof activePopup !== "undefined" && activePopup && typeof setPopup === "function") setPopup(null);
+  if (!opts.fromHash && typeof location !== "undefined") {
+    const nextHash = formatFileHash(machine, path, at);
+    if (location.hash !== nextHash) { fileView.lastHash = nextHash; location.hash = nextHash; }
+  }
+  return openFile({ machine }, path, at, opts);
+}
+function checkFileHash(fromEvent = false) {
+  if (typeof location === "undefined") return;
+  if (fromEvent && fileView.lastHash && location.hash === fileView.lastHash) { fileView.lastHash = null; return; }
+  const parsed = parseFileHash(location.hash);
+  if (!parsed) { fileView.pendingHash = null; return; }
+  if (!fromEvent && !fileView.pendingHash && fileView.lastHash === location.hash) return;
+  if (snap && snap.token) {
+    fileView.pendingHash = null;
+    fileView.lastHash = location.hash;
+    openMachineFile(parsed.machine, parsed.path, parsed.line, { fromHash: true });
+  } else {
+    fileView.pendingHash = parsed;
   }
 }
 // The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
@@ -4191,10 +4289,10 @@ function renderDir() {
 async function renderFile(anchor, opts = {}) {
   const v = fileView, seq = v.seq, md = isMarkdown(v.path), keepScroll = Boolean(opts && opts.keepScroll);
   fileEditControls();
-  document.getElementById("filefiles").hidden = false;
+  document.getElementById("filefiles").hidden = Boolean(v.card && v.card.machine);
   const lines = v.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  setText("filepath", v.path);
+  setText("filepath", v.card && v.card.machine ? `${v.card.machine}:${v.path}` : v.path);
   setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
                       + (v.at ? ` · line ${v.at}` : "") + (v.diskNotice ? ` · ${v.diskNotice}` : ""));
   document.getElementById("fileback").hidden = !v.history.length;
@@ -4378,8 +4476,9 @@ document.getElementById("filemode").addEventListener("click", () => {
 });
 document.getElementById("fileback").addEventListener("click", () => {
   const prev = fileView.history.at(-1);
-  if (prev && prev.kind === "dir") openDir(fileView.card, prev.path, { back: true });
-  else if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
+  const src = prev && prev.card ? prev.card : fileView.card;
+  if (prev && prev.kind === "dir") openDir(src, prev.path, { back: true });
+  else if (prev) openFile(src, prev.path, prev.at, { back: true, mode: prev.mode });
 });
 document.getElementById("filefiles").addEventListener("click", () => openDir(fileView.card, fileDir(fileView.path), { push: true }));
 // highlight.js loads with the first file shown in a language it knows, markdown-it and DOMPurify
@@ -4441,20 +4540,87 @@ function mdMark(state) {
     }
     if (t.type === "inline" && i >= 2 && toks[i - 2].type === "list_item_open" && t.children.length && t.children[0].type === "text") {
       const m = /^\[([ xX])\]\s+/.exec(t.children[0].content);
-      if (!m) return;
-      t.children[0].content = t.children[0].content.slice(m[0].length);
-      const box = new state.Token("html_inline", "", 0);
-      box.content = `<input type="checkbox" disabled${m[1] === " " ? "" : " checked"}> `;
-      t.children.unshift(box);
+      if (m) {
+        t.children[0].content = t.children[0].content.slice(m[0].length);
+        const box = new state.Token("html_inline", "", 0);
+        box.content = `<input type="checkbox" disabled${m[1] === " " ? "" : " checked"}> `;
+        t.children.unshift(box);
+      }
     }
+    if (t.type === "inline" && t.children && typeof mdLinkifyInline === "function") mdLinkifyInline(state, t);
   });
+}
+const MD_PROSE_LINK_RE = /https?:\/\/[^\s<>()]+|mailto:[^\s<>()]+|file:\/\/[^\s<>()]+|(?<![A-Za-z0-9._:/-])([A-Za-z0-9][A-Za-z0-9._-]{0,63}):(\/(?!\/)[^\s<>()'"`]*[^\s<>().,;:!?'"`])|(?<![A-Za-z0-9._:/@-])((?:~\/|\.{1,2}\/|\/)[A-Za-z0-9._/@~+-]*[A-Za-z0-9_/-]|[A-Za-z0-9._-]+\/[A-Za-z0-9._/@~+-]*[A-Za-z0-9_/-])(?:#L([1-9][0-9]*)|:([1-9][0-9]*)(?::[1-9][0-9]*)?)?/g;
+function mdIsProsePath(raw, hasLine) {
+  if (!raw || raw.startsWith("//")) return false;
+  if (/^(?:~\/|\.{1,2}\/)/.test(raw)) return true;
+  if (raw.startsWith("/")) return raw.slice(1).includes("/") || /\.[A-Za-z0-9]{1,10}$/.test(raw);
+  return Boolean(hasLine) || raw.split("/").length >= 3 || /\.[A-Za-z0-9]{1,10}$/.test(raw);
+}
+function mdLinkifyInline(state, token) {
+  const out = [];
+  let linkDepth = 0;
+  for (const child of token.children) {
+    if (child.type === "link_open") {
+      linkDepth++;
+      const href = child.attrGet("href");
+      const ref = href ? parseFileRef(href) : null;
+      if (ref) {
+        child.attrSet("href", formatFileHash(ref.machine, ref.path, ref.line));
+        child.attrJoin("class", "flink");
+      }
+      out.push(child);
+      continue;
+    }
+    if (child.type === "link_close") { linkDepth = Math.max(0, linkDepth - 1); out.push(child); continue; }
+    if (child.type !== "text" || linkDepth > 0 || !child.content) { out.push(child); continue; }
+    const text = child.content;
+    let at = 0;
+    for (const m of text.matchAll(MD_PROSE_LINK_RE)) {
+      if (!m[1] && !m[3]) continue;  // skip http/https/mailto/file URLs
+      let href = null, cls = "";
+      if (m[1]) {
+        const ref = parseFileRef(`${m[1]}:${m[2]}`);
+        if (!ref) continue;
+        href = formatFileHash(ref.machine, ref.path, ref.line);
+        cls = "flink";
+      } else if (m[3]) {
+        const line = m[4] || m[5] || null;
+        if (!mdIsProsePath(m[3], line)) continue;
+        href = m[3] + (line ? `#L${line}` : "");
+      }
+      if (m.index > at) {
+        const pre = new state.Token("text", "", 0);
+        pre.content = text.slice(at, m.index);
+        out.push(pre);
+      }
+      const open = new state.Token("link_open", "a", 1);
+      open.attrSet("href", href);
+      if (cls) open.attrSet("class", cls);
+      const label = new state.Token("text", "", 0);
+      label.content = m[0];
+      const close = new state.Token("link_close", "a", -1);
+      out.push(open, label, close);
+      at = m.index + m[0].length;
+    }
+    if (at === 0) out.push(child);
+    else if (at < text.length) {
+      const tail = new state.Token("text", "", 0);
+      tail.content = text.slice(at);
+      out.push(tail);
+    }
+  }
+  token.children = out;
 }
 function mdRender(md, text) {
   const view = el("div", { class: "mdview" });
   view.innerHTML = DOMPurify.sanitize(md.render(text));  // a document may hold HTML: never script
   for (const img of view.querySelectorAll("img[src]")) {
     const src = img.getAttribute("src");
-    if (!/^(https?:|data:)/i.test(src)) img.src = fileUrl(fileView.card, "raw", { token: snap.token, path: fileResolve(decodeURIComponent(src)) });
+    if (/^(https?:|data:)/i.test(src)) continue;
+    const ref = typeof parseFileRef === "function" ? parseFileRef(src) : null;
+    if (ref) img.src = fileUrl({ machine: ref.machine }, "raw", { token: snap.token, path: ref.path });
+    else img.src = fileUrl(fileView.card, "raw", { token: snap.token, path: fileResolve(decodeURIComponent(src)) });
   }
   view.addEventListener("click", mdClick);
   return view;
@@ -4464,13 +4630,35 @@ function mdClick(ev) {
   if (!a) return;
   ev.preventDefault();
   const href = a.getAttribute("href");
+  if (href.startsWith("#file=")) {
+    const parsed = parseFileHash(href);
+    if (parsed) return void openMachineFile(parsed.machine, parsed.path, parsed.line, { push: true });
+  }
   if (href.startsWith("#")) return mdAnchor(href.slice(1));
-  if (/^(https?|mailto):/i.test(href)) return void window.open(href, "_blank", "noopener");
+  if (/^https?:/i.test(href)) {
+    const idx = href.indexOf("#file=");
+    if (idx >= 0) {
+      const parsed = parseFileHash(href.slice(idx));
+      if (parsed) {
+        try {
+          if (typeof location !== "undefined" && new URL(href).origin === location.origin) {
+            return void openMachineFile(parsed.machine, parsed.path, parsed.line, { push: true });
+          }
+        } catch (e) {}
+      }
+    }
+    return void window.open(href, "_blank", "noopener");
+  }
+  if (/^mailto:/i.test(href)) return void window.open(href, "_blank", "noopener");
+  const ref = parseFileRef(href);
+  if (ref) return void openMachineFile(ref.machine, ref.path, ref.line, { push: true });
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;  // another scheme: nothing to open
   const [p, frag = ""] = href.split("#", 2);
   const line = /^L(\d+)/.exec(frag);
-  openFile(fileView.card, fileResolve(decodeURIComponent(p.split("?")[0])), line ? Number(line[1]) : null,
-           { push: true, anchor: line ? null : frag });
+  const resolved = fileResolve(decodeURIComponent(p.split("?")[0]));
+  const opts = { push: true, anchor: line ? null : frag };
+  if (fileView.card && fileView.card.machine) openMachineFile(fileView.card.machine, resolved, line ? Number(line[1]) : null, opts);
+  else openFile(fileView.card, resolved, line ? Number(line[1]) : null, opts);
 }
 function mdAnchor(name) {
   const target = document.getElementById("md-" + decodeURIComponent(name).toLowerCase());
@@ -5170,6 +5358,7 @@ function accept(s) {
   hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
   for (const k in hist) if (hist[k].length > HIST) hist[k].shift();
   render();
+  if (fileView.pendingHash && snap && snap.token) checkFileHash(false);
 }
 
 let activeES = null;
@@ -5204,6 +5393,8 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("focus", termActivityChanged);
 window.addEventListener("blur", termActivityChanged);
 window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
+window.addEventListener("hashchange", () => checkFileHash(true));
+checkFileHash(false);
 connect();
 </script>
 </body>

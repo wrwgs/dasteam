@@ -47,7 +47,7 @@ from typing import Any
 
 from ..adapters.base import without_agent_identity
 from ..config import DasteamConfig
-from ..managed.bridge import configured_listen, serve_bridge
+from ..managed.bridge import configured_files_listen, configured_listen, files_lock_name, serve_bridge
 from ..managed.bridge import lock_name as bridge_lock_name
 from ..managed.team import managed_host
 from ..platform import keepawake, singleton
@@ -94,7 +94,7 @@ class Role:
     per_store: bool = False  # one per store: it runs on the store's host, never on one whose store is remote
 
 
-INNER = ("monitor", "recovery", "web", "managed")
+INNER = ("monitor", "recovery", "web", "managed", "files")
 
 
 ROLES: dict[str, Role] = {r.name: r for r in (
@@ -124,6 +124,15 @@ ROLES: dict[str, Role] = {r.name: r for r in (
                             else f"managed: no managed team on {managed_host(os.environ)}"),
          body=lambda store, c, stop: serve_bridge(
              store, c.config, configured_listen(c.config.managed, managed_host(os.environ)), stop=stop)),
+    Role("files", False,
+         lock=lambda c: c.config.home / files_lock_name(managed_host(os.environ)),  # one per host without a managed bridge
+         wanted=lambda c: c.files_bridge_here(),
+         refusal=lambda c: ("files: disabled by `enabled = false` under [files] in config.toml"
+                            if c.config.files.get("enabled", True) is False
+                            else f"files: served by the managed bridge on {managed_host(os.environ)}"),
+         body=lambda store, c, stop: serve_bridge(
+             store, c.config, configured_files_listen(c.config.files, c.config.managed, managed_host(os.environ)),
+             stop=stop, file_only=True)),
     Role("dispatcher", True,
          lock=lambda c: c.config.home / f"dispatcher-{c.queue}.lock",
          command=lambda c: ["queue", "--queue", c.queue, "serve"],
@@ -201,6 +210,12 @@ class Control:
         finally:
             if isinstance(store, LocalStore):
                 store.close()
+
+    def files_bridge_here(self) -> bool:
+        """Whether this host should run the file-only bridge (no managed bridge running here)."""
+        if self.config.files.get("enabled", True) is False:
+            return False
+        return not self.bridges_here()
 
     def elsewhere(self, role: Role) -> bool:
         """Whether `role` is one per store and this host's store is remote: it runs on the store's host."""

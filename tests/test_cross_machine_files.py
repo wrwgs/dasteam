@@ -1,0 +1,928 @@
+"""Cross-machine file links, host-level confined file bridge, dashboard proxy, and live file card."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from dasteam.config import load_config
+from dasteam.daemon import roles, serve
+from dasteam.daemon.server import start_daemon
+from dasteam.managed.bridge import RAW_CSP, Bridge, HostBridge, make_server
+from dasteam.platform import singleton
+from dasteam.store.client import RemoteStore
+from dasteam.store.db import LocalStore
+from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
+
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0bIDATx\x9cc`\x00\x00"
+    b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_until(check, timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+class TestFileLinksHelper(unittest.TestCase):
+    def test_format_and_parse_file_ref_and_url(self) -> None:
+        from dasteam.file_links import (
+            MACHINE_RE,
+            dashboard_base_url,
+            format_file_ref,
+            format_file_url,
+            machine_name,
+            parse_file_hash,
+            parse_file_ref,
+        )
+
+        self.assertIsNotNone(MACHINE_RE.fullmatch("allegro"))
+        self.assertIsNotNone(MACHINE_RE.fullmatch("box-1.local_2"))
+        self.assertIsNone(MACHINE_RE.fullmatch("-bad"))
+        self.assertIsNone(MACHINE_RE.fullmatch("bad/name"))
+
+        self.assertEqual(format_file_ref("allegro", "/tmp/a.md"), "allegro:/tmp/a.md")
+        self.assertEqual(format_file_ref("allegro", "/tmp/a.md", 42), "allegro:/tmp/a.md#L42")
+        self.assertEqual(parse_file_ref("allegro:/tmp/a.md"), ("allegro", "/tmp/a.md", None))
+        self.assertEqual(parse_file_ref("allegro:/tmp/a.md#L42"), ("allegro", "/tmp/a.md", 42))
+
+        for bad in (
+            "",
+            "https://example.com/a",
+            "http://example.com/a",
+            "file:///tmp/a.md",
+            "mailto:user@example.com",
+            "allegro:relative/path.md",
+            "allegro://double/slash",
+            "allegro:/tmp/a.md#L0",
+            "allegro:/tmp/a.md#L-5",
+            "allegro:/tmp/a.md#heading",
+            "allegro:/tmp/a\x00b.md",
+            "-bad:/tmp/a.md",
+            "12:34",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_file_ref(bad))
+
+        for bad_args in (
+            ("-bad", "/tmp/a.md", None),
+            ("allegro", "rel/a.md", None),
+            ("allegro", "//a.md", None),
+            ("allegro", "/tmp/a.md", 0),
+            ("allegro", "/tmp/a.md", True),
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    format_file_ref(*bad_args)
+
+        url = format_file_url("https://dash.example.ts.net/", "allegro", "/tmp/my file #1?x%2.md", 17)
+        self.assertEqual(
+            url,
+            "https://dash.example.ts.net/#file=allegro:/tmp/my%20file%20%231%3Fx%252.md#L17",
+        )
+        frag = url.split("#", 1)[1]
+        self.assertEqual(parse_file_hash("#" + frag), ("allegro", "/tmp/my file #1?x%2.md", 17))
+        self.assertEqual(parse_file_hash(frag), ("allegro", "/tmp/my file #1?x%2.md", 17))
+        self.assertIsNone(parse_file_hash("#other=allegro:/tmp/a.md"))
+        self.assertIsNone(parse_file_hash("#file=http://example.com/a"))
+        self.assertIsNone(parse_file_hash("#file=allegro:/tmp/a.md#L0"))
+
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / "config.toml").write_text(
+                '[machine]\nname = "build-01"\n[web]\nurl = "https://dash.ts.net/"\nlisten = "127.0.0.1:9999"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            self.assertEqual(machine_name(cfg), "build-01")
+            self.assertEqual(dashboard_base_url(cfg), "https://dash.ts.net")
+
+            (home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:9876"\n', encoding="utf-8")
+            cfg2 = load_config(home=home, allow_unsafe_fs=True)
+            self.assertEqual(dashboard_base_url(cfg2), "http://localhost:9876")
+
+
+class TestFilesConfig(unittest.TestCase):
+    def test_files_and_web_url_config_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / "config.toml").write_text(
+                '[files]\nenabled = true\nlisten = "127.0.0.1:8768"\nroots = ["/tmp/docs", "~/notes"]\n'
+                '[web]\nurl = "https://box.tailnet.ts.net"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            self.assertEqual(cfg.files["roots"], ["/tmp/docs", "~/notes"])
+            self.assertEqual(cfg.files["enabled"], True)
+            self.assertEqual(cfg.web["url"], "https://box.tailnet.ts.net")
+
+            for bad_toml in (
+                '[files]\nroots = "/tmp/not-a-list"\n',
+                '[files]\nroots = [""]\n',
+                '[files]\nroots = [123]\n',
+                '[files]\nenabled = "yes"\n',
+                '[web]\nurl = 123\n',
+                '[web]\nurl = "ftp://bad.example"\n',
+            ):
+                with self.subTest(bad_toml=bad_toml):
+                    (home / "config.toml").write_text(bad_toml, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_config(home=home, allow_unsafe_fs=True)
+
+
+class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
+    """End-to-end cross-machine file serving across two separate homes/machines via a shared store."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+        self.store_home = self.root / "store-home"
+        self.home_a = self.root / "machine-a-home"
+        self.home_b = self.root / "machine-b-home"
+        self.home_w = self.root / "worker-w-home"
+        for p in (self.store_home, self.home_a, self.home_b, self.home_w):
+            p.mkdir()
+
+        # Directories on Machine A:
+        self.member_cwd = self.root / "member-cwd"
+        self.scratch_dir = self.root / "scratch-a"
+        self.checkouts_dir = self.root / "checkouts-a"
+        self.extra_root = self.root / "extra-root"
+        self.outside_dir = self.root / "outside-secret"
+        for p in (self.member_cwd, self.scratch_dir, self.checkouts_dir, self.extra_root, self.outside_dir):
+            p.mkdir()
+
+        (self.member_cwd / "plan.md").write_text("# Plan v1\n\nline 2\n", encoding="utf-8")
+        (self.member_cwd / "sibling.md").write_text("# Sibling\n\nline two\n", encoding="utf-8")
+        (self.member_cwd / "sub").mkdir()
+        (self.member_cwd / "sub" / "other.md").write_text("from sub dir\n", encoding="utf-8")
+        (self.member_cwd / "shot.png").write_bytes(PNG_1X1)
+        (self.member_cwd / "bin.dat").write_bytes(b"\x00\x01\x02binary")
+        (self.scratch_dir / "notes.txt").write_text("scratch notes\n", encoding="utf-8")
+        (self.checkouts_dir / "build.log").write_text("build ok\n", encoding="utf-8")
+        (self.extra_root / "extra.md").write_text("from extra root\n", encoding="utf-8")
+        (self.outside_dir / "secret.txt").write_text("top secret\n", encoding="utf-8")
+        (self.member_cwd / "escape-link.txt").symlink_to(self.outside_dir / "secret.txt")
+        (self.member_cwd / "broken-escape.txt").symlink_to(self.outside_dir / "does-not-exist.txt")
+
+        # Shared store daemon:
+        self.store_srv, _ = start_daemon(
+            load_config(home=self.store_home, allow_unsafe_fs=True),
+            host="127.0.0.1",
+            port=0,
+            token="store-tok",
+        )
+        self.store_thread = threading.Thread(
+            target=self.store_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.store_thread.start()
+        self.addCleanup(self._stop_server, self.store_srv, self.store_thread)
+        self.store_url = f"http://127.0.0.1:{self.store_srv.server_address[1]}"
+
+        # Machine A config (managed team host):
+        self.cfg_a_path = self.home_a / "config.toml"
+        self.cfg_a_path.write_text(
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            f'[machine]\nname = "machine-a"\ncheckouts = "{self.checkouts_dir}"\n'
+            f'[scratch]\nroot = "{self.scratch_dir}"\n',
+            encoding="utf-8",
+        )
+        self.cfg_a = load_config(home=self.home_a, allow_unsafe_fs=True)
+        self.store_a = RemoteStore(self.cfg_a, self.store_url)
+
+        # Register managed team + local member on machine-a:
+        self.store_a.create_topic(name="alpha")
+        self.store_a.create_managed_team(
+            host="machine-a", topic="alpha", socket="dasteam-test-a", bridge_token="bridge-a-tok"
+        )
+        self.store_a.add_managed_member(
+            topic="alpha", name="Ada", cli="claude", role="developer", cwd=str(self.member_cwd)
+        )
+
+        # Start Machine A's managed bridge (with host="machine-a"):
+        with mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "machine-a"}):
+            self.bridge_a = Bridge(self.store_a, self.cfg_a)
+            self.bridge_a_srv = make_server(self.bridge_a, "127.0.0.1:0")
+        self.bridge_a_thread = threading.Thread(
+            target=self.bridge_a_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.bridge_a_thread.start()
+        self.addCleanup(self._stop_server, self.bridge_a_srv, self.bridge_a_thread)
+
+        # Machine B config (dashboard host, completely separate home & machine name):
+        (self.home_b / "config.toml").write_text(
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            '[machine]\nname = "machine-b"\n[web]\nlisten = "127.0.0.1:0"\n',
+            encoding="utf-8",
+        )
+        self.cfg_b = load_config(home=self.home_b, allow_unsafe_fs=True)
+        self.store_b = RemoteStore(self.cfg_b, self.store_url)
+        self.dash_b = Dashboard(self.store_b, self.cfg_b, interval_s=0.5)
+        self.dash_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash_b, LOCAL_HOSTS))
+        self.dash_srv.daemon_threads = True
+        self.dash_port = self.dash_srv.server_address[1]
+        self.dash_thread = threading.Thread(
+            target=self.dash_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.dash_thread.start()
+        self.addCleanup(self._stop_server, self.dash_srv, self.dash_thread)
+        self.addCleanup(self.dash_b.close)
+
+    @staticmethod
+    def _stop_server(srv: ThreadingHTTPServer, thread: threading.Thread) -> None:
+        if thread.is_alive():
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5.0)
+
+    def dash_get(
+        self, path: str, *, headers: dict[str, str] | None = None, with_token: bool = True
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.dash_port, timeout=5)
+        hdrs = {"Host": f"localhost:{self.dash_port}"}
+        if with_token:
+            hdrs["X-Dasteam-Token"] = self.dash_b.token
+        if headers:
+            hdrs.update(headers)
+        try:
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.headers, resp.read()
+        finally:
+            conn.close()
+
+    def test_cross_machine_read_allowed_roots_and_raw_image(self) -> None:
+        # 1. Read from member cwd, scratch_root, and machine.checkouts on machine-a via dashboard on machine-b:
+        for file_path, expected in (
+            (self.member_cwd / "plan.md", "# Plan v1\n\nline 2\n"),
+            (self.scratch_dir / "notes.txt", "scratch notes\n"),
+            (self.checkouts_dir / "build.log", "build ok\n"),
+        ):
+            q = urllib.parse.urlencode({"path": str(file_path)})
+            code, hdrs, body = self.dash_get(f"/file/machine-a?{q}")
+            self.assertEqual(code, 200, (file_path, body))
+            data = json.loads(body)
+            self.assertEqual(data["text"], expected)
+            self.assertEqual(data["path"], str(file_path))
+            self.assertIn("edit_error", data)
+            self.assertNotIn("version", data)
+            self.assertTrue(hdrs.get("ETag"))
+
+        # 2. Raw image read via ?token= (as <img src> sends it):
+        q = urllib.parse.urlencode({"path": str(self.member_cwd / "shot.png"), "token": self.dash_b.token})
+        code, hdrs, body = self.dash_get(f"/raw/machine-a?{q}", with_token=False)
+        self.assertEqual(code, 200)
+        self.assertEqual(body, PNG_1X1)
+        self.assertEqual(hdrs.get("Content-Type"), "image/png")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hdrs.get("Content-Security-Policy"), RAW_CSP)
+
+        # 3. Missing/wrong dashboard token is rejected with 403:
+        q = urllib.parse.urlencode({"path": str(self.member_cwd / "plan.md")})
+        code, _, _ = self.dash_get(f"/file/machine-a?{q}", with_token=False)
+        self.assertEqual(code, 403)
+
+    def test_live_etag_304_and_200_on_disk_change(self) -> None:
+        target = self.member_cwd / "plan.md"
+        q = urllib.parse.urlencode({"path": str(target)})
+        code1, hdrs1, body1 = self.dash_get(f"/file/machine-a?{q}")
+        self.assertEqual(code1, 200)
+        etag1 = hdrs1.get("ETag")
+        self.assertTrue(etag1)
+        self.assertEqual(json.loads(body1)["text"], "# Plan v1\n\nline 2\n")
+
+        # Unchanged -> 304 with empty body and same ETag:
+        code2, hdrs2, body2 = self.dash_get(f"/file/machine-a?{q}", headers={"If-None-Match": etag1})
+        self.assertEqual(code2, 304)
+        self.assertEqual(body2, b"")
+        self.assertEqual(hdrs2.get("ETag"), etag1)
+
+        # Change on disk -> 200 with new ETag and updated text:
+        target.write_text("# Plan v2\n\nupdated!\n", encoding="utf-8")
+        code3, hdrs3, body3 = self.dash_get(f"/file/machine-a?{q}", headers={"If-None-Match": etag1})
+        self.assertEqual(code3, 200)
+        etag3 = hdrs3.get("ETag")
+        self.assertTrue(etag3)
+        self.assertNotEqual(etag3, etag1)
+        self.assertEqual(json.loads(body3)["text"], "# Plan v2\n\nupdated!\n")
+
+    def test_out_of_scope_symlink_escape_refused_and_files_roots_allows(self) -> None:
+        # Outside allowed roots, symlink escape, non-existent outside root, broken symlink escaping root -> 403 naming [files] roots:
+        for blocked in (
+            self.outside_dir / "secret.txt",
+            self.member_cwd / "escape-link.txt",
+            self.outside_dir / "missing.txt",
+            self.member_cwd / "broken-escape.txt",
+            self.extra_root / "extra.md",
+        ):
+            with self.subTest(blocked=blocked):
+                q = urllib.parse.urlencode({"path": str(blocked)})
+                code, _, body = self.dash_get(f"/file/machine-a?{q}")
+                self.assertEqual(code, 403, body)
+                err = json.loads(body)["error"]
+                self.assertIn("[files] roots", err)
+
+        # Non-existent path INSIDE an allowed root -> 404 (not 403):
+        q_missing = urllib.parse.urlencode({"path": str(self.member_cwd / "no-such.txt")})
+        code, _, _ = self.dash_get(f"/file/machine-a?{q_missing}")
+        self.assertEqual(code, 404)
+
+        # Relative path, root directory itself, binary file -> 400:
+        for bad_req in ("relative.txt", str(self.member_cwd), str(self.member_cwd / "bin.dat")):
+            q_bad = urllib.parse.urlencode({"path": bad_req})
+            code, _, _ = self.dash_get(f"/file/machine-a?{q_bad}")
+            self.assertEqual(code, 400, bad_req)
+
+        # Existing /file/<NAME> on managed bridge still keeps its existing behavior unchanged (can read outside roots):
+        res = self.bridge_a.file("Ada", str(self.outside_dir / "secret.txt"))
+        self.assertEqual(res["text"], "top secret\n")
+
+        # Add extra_root to [files] roots and reload config -> now allowed (200):
+        self.cfg_a_path.write_text(
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            f'[machine]\nname = "machine-a"\ncheckouts = "{self.checkouts_dir}"\n'
+            f'[scratch]\nroot = "{self.scratch_dir}"\n'
+            f'[files]\nroots = ["{self.extra_root}"]\n',
+            encoding="utf-8",
+        )
+        os.utime(self.cfg_a_path, (time.time() + 5, time.time() + 5))
+        self.bridge_a.reload_config()
+        q_extra = urllib.parse.urlencode({"path": str(self.extra_root / "extra.md")})
+        code, _, body = self.dash_get(f"/file/machine-a?{q_extra}")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["text"], "from extra root\n")
+
+    def test_file_only_bridge_in_dasteam_serve_without_managed_team_or_tmux(self) -> None:
+        # Worker machine with NO managed team: `dasteam serve` runs the `files` inner role (never touches tmux).
+        worker_root = self.root / "worker-files"
+        worker_root.mkdir()
+        (worker_root / "report.md").write_text("# Worker report\n", encoding="utf-8")
+        worker_port = free_port()
+        (self.home_w / "config.toml").write_text(
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            f'[machine]\nname = "worker-w"\n'
+            f'[web]\nenabled = false\n'
+            f'[files]\nlisten = "127.0.0.1:{worker_port}"\nroots = ["{worker_root}"]\n',
+            encoding="utf-8",
+        )
+        cfg_w = load_config(home=self.home_w, allow_unsafe_fs=True)
+
+        stop = threading.Event()
+        with mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "worker-w"}), \
+             mock.patch.object(serve, "POLL_S", 0.05), \
+             mock.patch("dasteam.managed.tmux.Tmux.running", side_effect=AssertionError("file-only must never touch tmux")), \
+             mock.patch("dasteam.managed.tmux.Tmux.panes", side_effect=AssertionError("file-only must never touch tmux")):
+            t = threading.Thread(
+                target=serve.serve,
+                args=(cfg_w,),
+                kwargs={"stop": stop, "roles": [roles.ROLES["files"]]},
+                daemon=True,
+            )
+            t.start()
+            self.addCleanup(lambda: (stop.set(), t.join(timeout=10.0)))
+
+            # Wait until bridge:worker-w is registered in the shared store:
+            self.assertTrue(
+                wait_until(
+                    lambda: any(
+                        s.get("name") == "bridge:worker-w" and s.get("url")
+                        for s in self.store_b.current_services(prefix="bridge:worker-w")
+                    )
+                )
+            )
+            [svc] = [s for s in self.store_b.current_services(prefix="bridge:worker-w") if s.get("name") == "bridge:worker-w"]
+            self.assertFalse(svc["managed"])
+
+            # Dashboard on machine-b reads the worker's file through worker-w's file-only bridge:
+            q = urllib.parse.urlencode({"path": str(worker_root / "report.md")})
+            code, _, body = self.dash_get(f"/file/worker-w?{q}")
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body)["text"], "# Worker report\n")
+
+            # Direct managed route on file-only bridge returns 503:
+            conn = http.client.HTTPConnection("127.0.0.1", worker_port, timeout=5)
+            try:
+                conn.request("GET", "/dirs", headers={"Authorization": f"Bearer {svc['token']}"})
+                r = conn.getresponse()
+                err_body = json.loads(r.read())
+                self.assertEqual(r.status, 503)
+                self.assertIn("no managed team", err_body["error"])
+            finally:
+                conn.close()
+
+            # Stopping `serve` clears the service so machine-b immediately sees worker-w as offline (503):
+            stop.set()
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
+            self.assertIsNone(singleton.holder(roles.Control(cfg_w, "default").lock_path("files")))
+
+        code_off, _, body_off = self.dash_get(f"/file/worker-w?{q}")
+        self.assertEqual(code_off, 503, body_off)
+        self.assertIn("offline", json.loads(body_off)["error"].lower())
+
+    def test_offline_machine_returns_clear_error(self) -> None:
+        q = urllib.parse.urlencode({"path": "/tmp/any.txt"})
+        code, _, body = self.dash_get(f"/file/offline-box?{q}")
+        self.assertEqual(code, 503, body)
+        err = json.loads(body)["error"]
+        self.assertIn("offline-box", err)
+        self.assertIn("offline", err.lower())
+
+        # Registered service pointing at an unreachable closed port also returns clear 503:
+        dead_port = free_port()
+        self.store_b.report_service(
+            name="bridge:dead-box",
+            data={"host": "dead-box", "url": f"http://127.0.0.1:{dead_port}", "token": "t", "managed": False},
+            fresh_s=300.0,
+        )
+        code2, _, body2 = self.dash_get(f"/file/dead-box?{q}")
+        self.assertEqual(code2, 503, body2)
+        err2 = json.loads(body2)["error"]
+        self.assertIn("dead-box", err2)
+        self.assertIn("offline", err2.lower())
+
+    def test_multi_team_host_bridge_read_roots_and_auth(self) -> None:
+        """A HostBridge serving two managed teams publishes bridge:<machine> with its own _file_token,
+        collects _host_read_roots across BOTH teams (skipping remote-execution-host members), accepts
+        _file_token or any team token on /host/file without ?team=, and keeps team routes isolated."""
+        home_m = self.root / "multi-team-home"
+        home_m.mkdir()
+        cwd_t1 = self.root / "team1-cwd"
+        cwd_t2 = self.root / "team2-cwd"
+        cwd_remote = self.root / "remote-member-cwd"
+        for p in (cwd_t1, cwd_t2, cwd_remote):
+            p.mkdir()
+        (cwd_t1 / "from-t1.md").write_text("from team one\n", encoding="utf-8")
+        (cwd_t2 / "from-t2.md").write_text("from team two\n", encoding="utf-8")
+        (cwd_remote / "remote-only.md").write_text("remote member cwd\n", encoding="utf-8")
+
+        (home_m / "config.toml").write_text(
+            f'url = "{self.store_url}"\ndaemon_token = "store-tok"\n'
+            '[machine]\nname = "multi-host"\n',
+            encoding="utf-8",
+        )
+        cfg_m = load_config(home=home_m, allow_unsafe_fs=True)
+        store_m = RemoteStore(cfg_m, self.store_url)
+        store_m.create_topic(name="team1")
+        store_m.create_topic(name="team2")
+        store_m.create_managed_team(
+            host="multi-host", topic="team1", socket="dasteam-team1", bridge_token="tok-team1"
+        )
+        store_m.create_managed_team(
+            host="multi-host", topic="team2", socket="dasteam-team2", bridge_token="tok-team2"
+        )
+        store_m.add_managed_member(
+            topic="team1", name="T1Local", cli="claude", role="developer", cwd=str(cwd_t1)
+        )
+        store_m.add_managed_member(
+            topic="team2", name="T2Local", cli="claude", role="developer", cwd=str(cwd_t2)
+        )
+        store_m.add_managed_member(
+            topic="team2", name="T2Remote", cli="claude", role="developer", cwd=str(cwd_remote), host="other-exec-box"
+        )
+
+        hb = HostBridge(store_m, cfg_m, host="multi-host")
+        srv = make_server(hb, "127.0.0.1:0")
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        self.addCleanup(self._stop_server, srv, t)
+        self.addCleanup(hb.clear_bridge_service)
+
+        # 1. bridge:multi-host is published with HostBridge's dedicated _file_token (distinct from team tokens):
+        [svc] = [s for s in self.store_b.current_services(prefix="bridge:multi-host") if s.get("name") == "bridge:multi-host"]
+        self.assertEqual(svc["url"], hb.url)
+        self.assertEqual(svc["token"], hb._file_token)
+        self.assertNotIn(svc["token"], ("tok-team1", "tok-team2"))
+        self.assertTrue(svc["managed"])
+
+        # 2. _host_read_roots covers local members from BOTH teams and skips remote-execution-host members:
+        roots = hb._host_read_roots()
+        self.assertIn(cwd_t1.resolve(), roots)
+        self.assertIn(cwd_t2.resolve(), roots)
+        self.assertNotIn(cwd_remote.resolve(), roots)
+
+        # 3. Dashboard on machine-b reads files from BOTH teams through bridge:multi-host (no ?team= needed):
+        for target, expected in (
+            (cwd_t1 / "from-t1.md", "from team one\n"),
+            (cwd_t2 / "from-t2.md", "from team two\n"),
+        ):
+            q = urllib.parse.urlencode({"path": str(target)})
+            code, _, body = self.dash_get(f"/file/multi-host?{q}")
+            self.assertEqual(code, 200, (target, body))
+            self.assertEqual(json.loads(body)["text"], expected)
+
+        # Remote-execution-host member's cwd is NOT readable via /host/file:
+        q_rem = urllib.parse.urlencode({"path": str(cwd_remote / "remote-only.md")})
+        code_rem, _, _ = self.dash_get(f"/file/multi-host?{q_rem}")
+        self.assertEqual(code_rem, 403)
+
+        # 4. Direct bridge auth: /host/file accepts _file_token or any team token (without ?team=), rejects wrong token;
+        # team-scoped /dirs rejects _file_token and mismatched ?team= token:
+        port = srv.server_address[1]
+
+        def raw_get(req_path: str, token: str | None) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+            try:
+                conn.request("GET", req_path, headers=hdrs)
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status
+            finally:
+                conn.close()
+
+        q1 = urllib.parse.urlencode({"path": str(cwd_t1 / "from-t1.md")})
+        self.assertEqual(raw_get(f"/host/file?{q1}", hb._file_token), 200)
+        self.assertEqual(raw_get(f"/host/file?{q1}", "tok-team1"), 200)
+        self.assertEqual(raw_get(f"/host/file?{q1}", "tok-team2"), 200)
+        self.assertEqual(raw_get(f"/host/file?{q1}", "wrong-token"), 403)
+        self.assertEqual(raw_get(f"/host/file?{q1}", None), 403)
+
+        q_dir = urllib.parse.urlencode({"path": str(cwd_t1), "team": "team1"})
+        self.assertEqual(raw_get(f"/dirs?{q_dir}", "tok-team1"), 200)
+        self.assertEqual(raw_get(f"/dirs?{q_dir}", "tok-team2"), 403)
+        self.assertEqual(raw_get(f"/dirs?{q_dir}", hb._file_token), 403)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_markdown_on_machine_a_relative_links_and_image_opened_from_machine_b(self) -> None:
+        """Venus #90148: an .md on machine A with relative links, prose paths, relative image, and
+        a cross-machine link, opened from machine B's dashboard, resolves relative/absolute targets
+        and images on machine A and only cross-machine links on the named other machine."""
+        md_doc = self.member_cwd / "doc.md"
+        md_doc.write_text(
+            "# Doc on A\n\n"
+            "See [sibling](sibling.md#L2) and [scratch](" + str(self.scratch_dir / "notes.txt") + ").\n\n"
+            "Also plain prose sub/other.md and worker-w:/w/report.md#L1, not light/dark or `sub/ignored.md`.\n\n"
+            "Cross-machine link: [remote](worker-w:/w/report.md#L5).\n\n"
+            "![shot](shot.png)\n",
+            encoding="utf-8",
+        )
+        # 1. Fetch doc.md from machine-a via machine-b's dashboard:
+        q = urllib.parse.urlencode({"path": str(md_doc)})
+        code, _, body = self.dash_get(f"/file/machine-a?{q}")
+        self.assertEqual(code, 200, body)
+        doc_payload = json.loads(body)
+
+        # 2. Run the dashboard's real markdown-it + mdMark + mdLinkifyInline + mdClick + fileUrl in Node:
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs"), path = require("node:path");
+const page = fs.readFileSync(process.argv[1], "utf8");
+const stat = path.join(path.dirname(process.argv[1]), "static");
+const docPath = process.argv[2];
+const docText = process.argv[3];
+const token = process.argv[4];
+const scratchNote = process.argv[5];
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+global.window = global;
+const markdownit = require(path.join(stat, "markdown-it.js"));
+const snap = { token };
+const fileView = { card: { machine: "machine-a" }, path: docPath };
+const calls = [];
+const openMachineFile = (machine, p, line, opts) => calls.push({ machine, path: p, line, opts });
+const openFile = (c, p, line, opts) => calls.push({ card: c, path: p, line, opts });
+const mdAnchor = a => calls.push({ anchor: a });
+eval(
+  pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
+  + fn("parseFileRef") + "\n"
+  + fn("formatFileHash") + "\n"
+  + fn("parseFileHash") + "\n"
+  + pick(/^const fileDir = .*$/m) + "\n"
+  + fn("fileResolve") + "\n"
+  + pick(/^const fileRoute = .*$/m) + "\n"
+  + pick(/^const fileUrl = .*$/m) + "\n"
+  + pick(/^const MD_PROSE_LINK_RE = .*$/m) + "\n"
+  + fn("mdIsProsePath") + "\n"
+  + fn("mdLinkifyInline") + "\n"
+  + fn("mdMark") + "\n"
+  + fn("mdClick")
+  + "\nglobalThis.M = { mdMark, mdClick, fileUrl, fileResolve };"
+);
+
+const md = markdownit({ html: true, linkify: true });
+md.core.ruler.push("dasteam", M.mdMark);
+const html = md.render(docText);
+
+// Verify prose slashes and code spans are NOT linkified:
+assert.ok(!html.includes('href="light/dark"'), html);
+assert.ok(!html.includes('href="sub/ignored.md"'), html);
+assert.ok(html.includes('<code>sub/ignored.md</code>'), html);
+
+// Extract every <a href="..."> produced by markdown-it + mdMark + mdLinkifyInline:
+const hrefs = [...html.matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(m => m[1]);
+assert.equal(hrefs.length, 5, JSON.stringify(hrefs));
+for (const href of hrefs) {
+  M.mdClick({
+    target: { closest: () => ({ getAttribute: () => href }) },
+    preventDefault() {},
+  });
+}
+
+// Compute the image URL the same way mdRender does:
+const imgSrc = html.match(/<img\b[^>]*src="([^"]+)"/)[1];
+const imgUrl = M.fileUrl(fileView.card, "raw", { token: snap.token, path: M.fileResolve(decodeURIComponent(imgSrc)) });
+process.stdout.write(JSON.stringify({ calls, imgUrl }));
+"""
+        res = subprocess.run(
+            ["node", "-e", script, str(PAGE), doc_payload["path"], doc_payload["text"], self.dash_b.token, str(self.scratch_dir / "notes.txt")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        calls = out["calls"]
+        self.assertEqual(
+            [(c["machine"], c["path"], c["line"]) for c in calls],
+            [
+                ("machine-a", str(self.member_cwd / "sibling.md"), 2),
+                ("machine-a", str(self.scratch_dir / "notes.txt"), None),
+                ("machine-a", str(self.member_cwd / "sub" / "other.md"), None),
+                ("worker-w", "/w/report.md", 1),
+                ("worker-w", "/w/report.md", 5),
+            ],
+        )
+
+        # 3. Follow the resolved links and image URL directly against machine-b's live dashboard!
+        for target_path, expected in (
+            (calls[0]["path"], "# Sibling\n\nline two\n"),
+            (calls[1]["path"], "scratch notes\n"),
+            (calls[2]["path"], "from sub dir\n"),
+        ):
+            q_t = urllib.parse.urlencode({"path": target_path})
+            c_t, _, b_t = self.dash_get(f"/file/machine-a?{q_t}")
+            self.assertEqual(c_t, 200, (target_path, b_t))
+            self.assertEqual(json.loads(b_t)["text"], expected)
+
+        img_url = "/" + out["imgUrl"].lstrip("/")
+        c_img, h_img, b_img = self.dash_get(img_url, with_token=False)
+        self.assertEqual(c_img, 200, (img_url, b_img))
+        self.assertEqual(h_img.get("Content-Type"), "image/png")
+        self.assertEqual(b_img, PNG_1X1)
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestCrossMachineFilePageJS(unittest.TestCase):
+    def test_parse_file_hash_and_md_inline_links(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+
+const opened = [];
+const openMachineFile = (machine, path, line) => opened.push([machine, path, line]);
+const snap = { ui: { pr_links: "github" } };
+const el = (tag, attrs = {}, ...kids) => ({
+  tag, attrs,
+  kids: kids.flat().filter(k => k != null),
+  text: attrs.text !== undefined ? attrs.text : kids.flat().filter(k => typeof k === "string").join(""),
+});
+eval(
+  pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
+  + fn("parseFileRef") + "\n"
+  + fn("formatFileHash") + "\n"
+  + fn("parseFileHash") + "\n"
+  + fn("prHref") + "\n"
+  + pick(/^const MD_INLINE = .*?^}/ms)
+  + "\nglobalThis.H = { parseFileRef, formatFileHash, parseFileHash, mdInline };"
+);
+
+// 1. parseFileHash & formatFileHash parity with Python:
+assert.deepEqual(H.parseFileHash("#file=allegro:/Users/wrw/plan.md#L42"), { machine: "allegro", path: "/Users/wrw/plan.md", line: 42 });
+const encoded = H.formatFileHash("allegro", "/tmp/my file #1?x%2.md", 9);
+assert.equal(encoded, "#file=allegro:/tmp/my%20file%20%231%3Fx%252.md#L9");
+assert.deepEqual(H.parseFileHash(encoded), { machine: "allegro", path: "/tmp/my file #1?x%2.md", line: 9 });
+for (const bad of ["", "#other=allegro:/a", "#file=http://a/b", "#file=allegro://a", "#file=allegro:/a#L0", "#file=-bad:/a"]) {
+  assert.equal(H.parseFileHash(bad), null, bad);
+}
+
+// 2. mdInline bare <machine>:<path>[#L<n>]:
+const bare = H.mdInline("See allegro:/Users/wrw/plan.md#L42 and box-1:/var/log/a.txt.");
+const links = bare.filter(n => typeof n === "object" && n.tag === "a");
+assert.equal(links.length, 2);
+assert.equal(links[0].attrs.class, "flink");
+assert.equal(links[0].attrs.href, "#file=allegro:/Users/wrw/plan.md#L42");
+links[0].attrs.onclick({ preventDefault() {} });
+links[1].attrs.onclick({ preventDefault() {} });
+assert.deepEqual(opened, [["allegro", "/Users/wrw/plan.md", 42], ["box-1", "/var/log/a.txt", null]]);
+
+// 3. mdInline [label](<machine>:<path>) and [label](https://.../#file=...):
+opened.length = 0;
+const md1 = H.mdInline("Open [the plan](allegro:/w/plan.md#L10) or [remote](https://dash.ts.net/#file=worker-1:/w/out.log#L7).");
+const mdLinks = md1.filter(n => typeof n === "object" && n.tag === "a");
+assert.equal(mdLinks.length, 2);
+assert.equal(mdLinks[0].attrs.href, "#file=allegro:/w/plan.md#L10");
+assert.equal(mdLinks[1].attrs.href, "#file=worker-1:/w/out.log#L7");
+mdLinks[0].attrs.onclick({ preventDefault() {} });
+mdLinks[1].attrs.onclick({ preventDefault() {} });
+assert.deepEqual(opened, [["allegro", "/w/plan.md", 10], ["worker-1", "/w/out.log", 7]]);
+
+// 4. No false positives on URL schemes, timestamps, relative paths, or code spans:
+const safe = H.mdInline("Check https://example.com/a, file:///tmp/a, mailto:a@b, 12:34, foo/bar:/baz, and `allegro:/code/a.py`.");
+const fileLinks = safe.filter(n => typeof n === "object" && n.tag === "a" && n.attrs.class === "flink");
+assert.deepEqual(fileLinks, []);
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    def test_unified_file_card_machine_source_live_rerender_offline_and_hash(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+
+class Node {
+  constructor(tag, id = "") {
+    this.tag = tag; this.id = id; this.hidden = false; this.disabled = false; this.readOnly = false;
+    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = "";
+    this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.on = {};
+    this.classes = new Set();
+    const classes = this.classes;
+    this.classList = { toggle(k, on) { on ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k) };
+  }
+  replaceChildren(...kids) { this.children = kids.flat().filter(x => x != null); }
+  scrollIntoView() {}
+}
+const nodes = {};
+const getNode = id => nodes[id] || (nodes[id] = new Node("div", id));
+const document = { getElementById: getNode, visibilityState: "visible" };
+const location = { hash: "" };
+const winListeners = {};
+const window = {
+  confirm: () => true,
+  addEventListener: (k, f) => { winListeners[k] = f; },
+};
+let detailClosed = 0, popupClosed = 0;
+const dsheet = { hidden: false };
+let activePopup = "messages";
+const closeDetail = () => { detailClosed++; dsheet.hidden = true; };
+const setPopup = v => { if (v === null) popupClosed++; activePopup = v; };
+const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
+let bodyReplaces = 0;
+const replace = (id, ...kids) => { if (id === "filebody") bodyReplaces++; getNode(id).replaceChildren(...kids); };
+const el = (tag, attrs = {}, ...kids) => {
+  const n = new Node(tag); n.className = attrs.class || ""; n.textContent = attrs.text || "";
+  n.replaceChildren(...kids.flat().filter(k => k != null && typeof k === "object"));
+  return n;
+};
+let snap = null;
+const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({ render: t => t });
+const mdRender = (_lib, text) => el("div", { class: "mdview", text: "MD:" + text });
+const mdAnchor = () => {}, mdJump = () => {};
+const layoutApply = () => {}, layoutLeave = r => r, layoutUpdate = () => {};
+
+let nextTimer = 0;
+const timers = new Map();
+const setTimeout = (f, ms) => { const id = ++nextTimer; timers.set(id, { f, ms }); return id; };
+const clearTimeout = id => { timers.delete(id); };
+const fireTimer = async () => {
+  assert.equal(timers.size, 1);
+  const [[id, t]] = [...timers.entries()];
+  timers.delete(id);
+  await t.f();
+};
+
+const remoteFiles = new Map();
+const fetchLog = [];
+const fetch = async (url, init = {}) => {
+  const headers = init.headers || {};
+  const u = new URL("http://localhost/" + url);
+  const key = u.pathname + "?" + u.searchParams.get("path");
+  const inm = headers["If-None-Match"] || null;
+  fetchLog.push({ pathname: u.pathname, path: u.searchParams.get("path"), inm, token: headers["X-Dasteam-Token"] });
+  const entry = remoteFiles.get(key);
+  if (!entry) {
+    return { ok: false, status: 503, statusText: "Service Unavailable", headers: { get: () => null },
+             json: async () => ({ error: "Machine offline-box is offline (no file bridge reachable)" }) };
+  }
+  if (entry.error) {
+    return { ok: false, status: entry.status, statusText: "Error", headers: { get: () => null },
+             json: async () => ({ error: entry.error }) };
+  }
+  if (inm && entry.etag === inm) {
+    return { ok: false, status: 304, statusText: "Not Modified",
+             headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+             json: async () => { throw new Error("304 has no body"); } };
+  }
+  return { ok: true, status: 200, statusText: "OK",
+           headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
+           json: async () => ({ path: u.searchParams.get("path"), size: entry.text.length, truncated: false,
+                                text: entry.text, edit_error: "Open from a member's terminal card to edit" }) };
+};
+
+eval(
+  pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
+  + fn("parseFileRef") + "\n"
+  + fn("formatFileHash") + "\n"
+  + fn("parseFileHash") + "\n"
+  + pick(/^const FILE_POLL_MS = .*$/m) + "\n"
+  + pick(/^const fileView = \{.*?^\};/ms) + "\n"
+  + pick(/^const fileHere = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const fileDir = .*$/m) + "\n"
+  + pick(/^const fileRoute = .*$/m) + "\n"
+  + pick(/^const fileChanged = .*$/m) + "\n"
+  + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
+  + ["fileGo", "setFileOpen", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "filePollSchedule", "fileConflictActions", "fileSetDiskNotice", "filePollNow", "fileVisibilityChanged",
+     "openFile", "openMachineFile", "checkFileHash", "renderFile", "fileCanLeave", "fileEditReason",
+     "fileEditControls"].map(fn).join("\n")
+  + "\nglobalThis.U = { fileView, fileRoute, openMachineFile, checkFileHash, setFileOpen };"
+);
+
+(async () => {
+  // 1. Route selection: machine source vs terminal source.
+  assert.equal(U.fileRoute({ machine: "worker-a" }, "file"), "file/worker-a");
+  assert.equal(U.fileRoute({ machine: "worker-a" }, "raw"), "raw/worker-a");
+  assert.equal(U.fileRoute({ topic: "t", name: "Ada" }, "file"), "term/t/Ada/file");
+
+  // 2. Startup #file= hash defers until snap.token arrives, then opens cleanly:
+  remoteFiles.set("/file/worker-a?/w/notes.md", { text: "# V1\n", etag: '"e1"' });
+  location.hash = "#file=worker-a:/w/notes.md#L3";
+  U.checkFileHash(false);
+  assert.equal(fetchLog.length, 0, "must wait for snap.token before fetching");
+  snap = { token: "tok1" };
+  U.checkFileHash(false);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(U.fileView.open, true);
+  assert.equal(texts.filepath, "worker-a:/w/notes.md");
+  assert.equal(getNode("filefiles").hidden, true, "Files button stays hidden for machine-only source");
+  assert.equal(getNode("fileedit").hidden, true);
+  assert.equal(getNode("filebody").children[0].textContent, "MD:# V1\n");
+  assert.equal(detailClosed, 1, "opening machine file closes open detail popup");
+  assert.equal(popupClosed, 1, "opening machine file closes active popup");
+
+  // 3. Live ETag polling: 304 keeps DOM; 200 re-renders in place keeping scroll; 503 shows machine offline without wiping content:
+  getNode("filebody").scrollTop = 180;
+  getNode("filebody").scrollLeft = 10;
+  const before304 = bodyReplaces;
+  await fireTimer();
+  assert.equal(fetchLog.at(-1).inm, '"e1"');
+  assert.equal(bodyReplaces, before304);
+
+  remoteFiles.set("/file/worker-a?/w/notes.md", { text: "# V2\nmore\n", etag: '"e2"' });
+  await fireTimer();
+  assert.equal(getNode("filebody").children[0].textContent, "MD:# V2\nmore\n");
+  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [180, 10]);
+
+  remoteFiles.set("/file/worker-a?/w/notes.md", { error: "Machine worker-a is offline", status: 503 });
+  await fireTimer();
+  assert.equal(getNode("filebody").children[0].textContent, "MD:# V2\nmore\n", "offline poll must not wipe content");
+  assert.match(texts.fileinfo, /machine offline/);
+
+  // 4. Opening a file on an offline machine shows clear error inside the open file card:
+  await U.openMachineFile("offline-box", "/tmp/x.txt", null);
+  assert.equal(U.fileView.open, true);
+  assert.equal(texts.filepath, "offline-box:/tmp/x.txt");
+  assert.match(getNode("filebody").children[0].textContent, /offline-box is offline/i);
+
+  U.setFileOpen(false);
+  assert.equal(timers.size, 0);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

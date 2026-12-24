@@ -6,6 +6,7 @@ The team, the queue and the machine on one live page, without waking an agent. `
 
 - [The web page](#the-web-page)
 - [Layout](#layout)
+- [Cross-machine file links](#cross-machine-file-links)
 - [Settings (`[web]`)](#settings-web)
 - [Speech input in a terminal card](#speech-input-in-a-terminal-card)
 - [Remote access and security](#remote-access-and-security)
@@ -140,6 +141,30 @@ A record of another form is not used: the browser starts from the default.
 
 A page at most 760 px wide has one column, as cards in the page's flow at their natural height: the Team roster, and under it the open terminal cards, full width, with no sizing and no dragging. The other cards open as popups behind the header's buttons, and the file card is a bottom sheet. The phone neither changes nor uses the saved arrangement.
 
+## Cross-machine file links
+
+Files on any machine running `dasteam serve` open in the dashboard's file card by their canonical form `<machine>:<absolute path>` (with an optional `#L<line>` jump) or by URL `<dashboard>/#file=<machine>:<encoded path>[#L<line>]`. Links written as `<machine>:/abs/path[#L<n>]` in messages, tasks, questions, or rendered Markdown open the file card directly (closing an open detail popup) and update `#file=...` in the browser address bar. Inside a rendered Markdown file, ordinary relative or absolute links and images resolve on the machine of the file that contains them (plain paths in prose are linkified the same way); only a link to another machine names `<machine>:/abs/path[#L<n>]`.
+
+**Host-level file bridge.** On a host with a managed team, its existing `managed` bridge serves `/host/file` and `/host/raw` alongside its managed routes. On any other machine (such as a build worker without a managed team), `dasteam serve` runs the same bridge in read-only file-only mode (the `files` inner role, never touching tmux; opt out with `[files] enabled = false`), listening on `[files] listen`, else `[managed.hosts.<host>] listen`, else `[managed] listen`, else `127.0.0.1:8767`. Every bridge registers `bridge:<machine>` in the shared store and clears it on clean shutdown. The dashboard proxies `GET /file/<machine>?path=...` and `GET /raw/<machine>?path=...` to that machine's bridge (requiring the page's token) and reports a clear error in the file card if the machine is offline.
+
+**Read scope.** Host-level `/host/file` and `/host/raw` are strictly read-only and confined to resolved real paths inside:
+
+- the working directories (`cwd`) of local managed members on that host,
+- `[scratch] root`,
+- `[machine] checkouts`, and
+- every directory listed in `[files] roots`.
+
+Symlinks that resolve outside these roots, and non-existent paths outside them, are refused (`403`) with an error naming `[files] roots`. A member's own `/file/<NAME>` route and in-card editing from a terminal card keep their existing behavior unchanged.
+
+**Live re-render.** While the page is visible, a file opened from any machine polls every few seconds with `ETag` / `If-None-Match` (`304 Not Modified` when unchanged), re-renders in place on disk changes while keeping scroll position and line highlight, pauses while hidden, and keeps loaded content with a subtle status notice if the file disappears or the machine goes offline.
+
+```toml
+[files]
+# enabled = true            # set false to disable the file-only bridge on hosts without a managed team
+# listen = "127.0.0.1:8767" # overrides [managed] listen for file-only mode
+# roots = ["~/notes", "/var/log/project"]  # extra directories readable through `/host/file` and `/host/raw`
+```
+
 ## Settings (`[web]`)
 
 All optional, in `config.toml`; `listen` and `enabled` need `dasteam restart serve`, the rest apply live. A bad value keeps its default and is reported once.
@@ -148,6 +173,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam restart ser
 [web]
 # enabled = false           # `dasteam up` then leaves the page out
 # listen = "127.0.0.1:8765"
+# url = "https://box.tailnet.ts.net"  # public base URL for cross-machine `#file=` links; unset: derived from `listen`
 # interval = 1              # seconds between pushes (at least 0.25)
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # the Appearance Mode until a browser picks one: light | dark | system
