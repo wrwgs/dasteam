@@ -37,10 +37,10 @@ class TestBrandingDocs(unittest.TestCase):
         self.assertEqual(len(raw), 1839)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), EXPECTED_BRANDING_SHA256)
 
-    def test_readme_has_centered_wordmark_prose_name_and_branding_link(self) -> None:
+    def test_readme_has_left_aligned_wordmark_prose_name_and_branding_link(self) -> None:
         text = README.read_text(encoding="utf-8")
         lines = text.splitlines()
-        self.assertEqual(lines[0], f'<h1 align="center">{EXPECTED_WORDMARK}</h1>')
+        self.assertEqual(lines[0], f"<h1>{EXPECTED_WORDMARK}</h1>")
         first_para = next(ln.strip() for ln in lines[1:] if ln.strip())
         self.assertIn("DasTeam", first_para)
         self.assertNotIn(EXPECTED_WORDMARK, first_para)

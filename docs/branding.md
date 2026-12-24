@@ -19,7 +19,7 @@ The logo consists entirely of seven Unicode characters, allowing the same visual
 
 ## Implementation
 ### GitHub README
-<h1 align="center">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
+<h1>𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
 
 ### Terminal
 Use the literal Unicode string in the TUI header, startup screen, and other appropriate branding locations. Inherit the terminal foreground color. Provide DasTeam as a fallback.
