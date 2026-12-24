@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..queue import source
+from ..queue.bell import dispatcher_bell, ring
 from ..queue.eventlog import QueueEventLog
 from ..queue.manifest import KeptManifest, pin_refused_team
 from ..util import (
@@ -135,6 +136,10 @@ class QueueMixin:
                     """,
                     (job_id, sh["id"], st, ts if st == "ready" else None),
                 )
+        # The job is committed: ring the dispatcher's bell, as a worker does for a receipt, so its
+        # rest ends now and not at its next tick. Every submit path (the CLI's own store, a store
+        # server's) ends here. Where nobody listens, the next tick finds the job.
+        ring(dispatcher_bell(self.config.home, queue_name))
         return self.get_job(job_id) or {}
 
     def approve_job(self, *, job_id: str, by: str, approve: bool = True, cancel: bool = True,

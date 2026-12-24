@@ -19,7 +19,7 @@ manifests and results are in [queue.md](queue.md); the build servers themselves 
 
 ## The scheduler
 
-The dispatcher (`queue serve`) is the queue's single scheduler and its only writer of queue state. It places shards and runs none: every shard runs on a worker (`queue worker`), the coordinator's machine's included ([workers.md](workers.md#what-a-worker-is)). Each tick (every 5 s, and sooner when a shard ends) runs a pure plan in four stages:
+The dispatcher (`queue serve`) is the queue's single scheduler and its only writer of queue state. It places shards and runs none: every shard runs on a worker (`queue worker`), the coordinator's machine's included ([workers.md](workers.md#what-a-worker-is)). Each tick (every 5 s, and sooner when a shard ends or a job is submitted) runs a pure plan in four stages:
 
 1. **Job cap.** A higher class drains first at the job cap, which is off unless `job_cap` is set.
 2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes in the same landing tree, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
