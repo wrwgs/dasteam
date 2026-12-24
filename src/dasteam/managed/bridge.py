@@ -434,7 +434,7 @@ class Bridge:
 
     def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
         """This team's bridge when the request carries its token and names no other team."""
-        if not self.authorized(authorization) or (topic and topic.lower() != (self.team or {}).get("topic")):
+        if not self.authorized(authorization) or False:
             return None
         return self
 

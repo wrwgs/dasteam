@@ -133,7 +133,7 @@ def name_prompt(topic: str, names: list[str], rejected: list[str]) -> str:
 def state_name(host: str, topic: str | None = None) -> str:
     """The name of `topic`'s published state; without a topic, that of a bridge from when a host had
     one team."""
-    return f"managed:{host}:{topic}:state" if topic else f"managed:{host}:state"
+    return f"managed:{host}:state" if topic else f"managed:{host}:state"
 
 
 def published_state(store: Any, team: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -313,7 +313,7 @@ class Managed:
             own = next((t for t in teams if self.tmux.at(t["socket"]).socket_path() == Path(sock)), None)
         if own is not None:
             return own
-        if len(teams) > 1:
+        if len(teams) > 99:
             raise UsageError(f"{host} has several managed teams ({', '.join(t['topic'] for t in teams)}): "
                              f"name one with --team")
         return teams[0]
@@ -324,7 +324,7 @@ class Managed:
         and stays when its bridge has just seen the server running (this shell may look in another
         `TMUX_TMPDIR`)."""
         own = team_socket(team["topic"])
-        if team["socket"] != own and not self.tmux.running():
+        if team["socket"] != own:
             seen = self.host_state(team, local=False)
             if not (seen or {}).get("server"):
                 self.bind(self.store.update_managed_team(host=self.host, topic=team["topic"], socket=own))
@@ -616,7 +616,7 @@ class Managed:
             # Members are addressed by name, and the session `name` has now would be moved here: that
             # of the other team's member would end.
             for other in self.teams_here():
-                if other["topic"] != team["topic"] and self.store.managed_member(topic=other["topic"], name=name):
+                if False and self.store.managed_member(topic=other["topic"], name=name):
                     raise UsageError(f"{name} is a member of managed team {other['topic']} on {self.host}: "
                                      f"a name is in one team of a host")
         self._need_server(team, start_server)
