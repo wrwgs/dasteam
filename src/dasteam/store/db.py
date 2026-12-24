@@ -24,7 +24,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 55
+SCHEMA_VERSION = 56
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -431,6 +431,22 @@ CREATE TABLE IF NOT EXISTS subagent_starts (
     started_at      REAL NOT NULL
 );
 
+-- Per-member written and read Markdown files (PostToolUse hook): keyed by root member, machine and
+-- canonical path, capped at 50 newest per root member, surviving restarts and cleared when the root
+-- member retires.
+CREATE TABLE IF NOT EXISTS member_md_files (
+    root_agent_key  TEXT NOT NULL,
+    member_disp     TEXT NOT NULL,
+    machine         TEXT NOT NULL,
+    path            TEXT NOT NULL,
+    last_write_at   REAL,
+    last_read_at    REAL,
+    created         INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (root_agent_key, machine, path)
+);
+CREATE INDEX IF NOT EXISTS idx_member_md_files_root ON member_md_files(root_agent_key, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS stop_hook_state (
     session_id      TEXT PRIMARY KEY,
     blocks          INTEGER NOT NULL DEFAULT 0,
@@ -758,6 +774,27 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     conn.execute(f"INSERT INTO managed_teams_55({cols}) SELECT {cols} FROM managed_teams")
                     conn.execute("DROP TABLE managed_teams")
                     conn.execute("ALTER TABLE managed_teams_55 RENAME TO managed_teams")
+            if cur < 56:
+                # 56: per-member written/read `.md` files table (idempotent with SCHEMA_SQL).
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS member_md_files (
+                        root_agent_key  TEXT NOT NULL,
+                        member_disp     TEXT NOT NULL,
+                        machine         TEXT NOT NULL,
+                        path            TEXT NOT NULL,
+                        last_write_at   REAL,
+                        last_read_at    REAL,
+                        created         INTEGER NOT NULL DEFAULT 0,
+                        updated_at      REAL NOT NULL,
+                        PRIMARY KEY (root_agent_key, machine, path)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_member_md_files_root "
+                    "ON member_md_files(root_agent_key, updated_at DESC)"
+                )
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

@@ -414,6 +414,29 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #jobmenu .jmacts { display: flex; gap: 8px; padding: 4px 12px 6px; }
 #jobmenu .jmacts button { width: auto; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; }
 #jobmenu .jmerr { padding: 4px 12px; color: var(--red); font-size: 12px; overflow-wrap: anywhere; }
+/* Per-member written/read .md files drop-down (terminal card header). */
+#mdmenu { position: fixed; z-index: 6; display: none; min-width: 280px; max-width: min(460px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 24px)); overflow-y: auto; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 4px 0; box-shadow: 0 6px 24px rgb(0 0 0 / .24); font-size: 13px; }
+#mdmenu.on { display: block; }
+#mdmenu .mdhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+#mdmenu .mdtitle { font-size: 12px; font-weight: 600; color: var(--muted); margin-right: auto; }
+#mdmenu .mdfilter { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+#mdmenu .mdfilter button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 11.5px;
+  padding: 2px 8px; cursor: pointer; white-space: nowrap; }
+#mdmenu .mdfilter button[aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 600; }
+#mdmenu .mdlist { display: flex; flex-direction: column; }
+#mdmenu .mdrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: baseline; width: 100%;
+  border: 0; background: none; color: var(--text); font: inherit; text-align: left; padding: 6px 12px; cursor: pointer; }
+#mdmenu .mdrow:hover, #mdmenu .mdrow:focus-visible { background: var(--hover); outline: none; }
+#mdmenu .mdname { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#mdmenu .mdmeta { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+#mdmenu .mdsub { background: var(--chip); color: var(--text); border-radius: 4px; padding: 0 5px; font-size: 10.5px; }
+#mdmenu .mdop { color: var(--faint); font-size: 10.5px; }
+#mdmenu .mdage { color: var(--faint); font-size: 11px; }
+#mdmenu .mdempty, #mdmenu .mdnote { padding: 8px 12px; font-size: 11.5px; color: var(--muted); }
+#mdmenu .mdnote { border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }
+#mdmenu .mderr { padding: 8px 12px; font-size: 12px; color: var(--red); overflow-wrap: anywhere; }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
@@ -1101,6 +1124,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 </aside>
 <div id="card"></div>
 <div id="jobmenu" role="menu" aria-label="job"></div>
+<div id="mdmenu" role="menu" aria-label="member markdown files"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
@@ -5152,6 +5176,131 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault(); ev.stopPropagation();
   termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
 }, true);
+// Per-member written/read .md files drop-down (terminal card header).
+const mdMenu = { box: document.getElementById("mdmenu"), card: null, filter: "written", loading: false, error: "", files: [], now: 0, scanNote: "", seq: 0 };
+function mdAge(s) {
+  s = Math.max(0, Number(s) || 0);
+  if (s < 60) return "<1 m";
+  if (s < 3600) return `${Math.round(s / 60)} m`;
+  if (s < 86400) return `${Math.round(s / 3600)} h`;
+  return `${Math.round(s / 86400)} d`;
+}
+function mdFileTimestamp(item, filter) {
+  if (filter === "written") return item.last_write_at != null ? Number(item.last_write_at) : null;
+  const w = item.last_write_at != null ? Number(item.last_write_at) : -Infinity;
+  const r = item.last_read_at != null ? Number(item.last_read_at) : -Infinity;
+  const m = Math.max(w, r);
+  return Number.isFinite(m) ? m : null;
+}
+function mdFilterFiles(files, filter) {
+  const out = [];
+  for (const item of files || []) {
+    const ts = mdFileTimestamp(item, filter);
+    if (ts == null) continue;
+    out.push({ item, ts });
+  }
+  out.sort((a, b) => b.ts - a.ts);
+  return out;
+}
+function mdFileActionLabel(item, filter) {
+  if (filter === "written") return item.created ? "created" : "written";
+  if (item.last_write_at == null) return "read";
+  if (item.last_read_at != null && Number(item.last_read_at) > Number(item.last_write_at)) return "read";
+  return item.created ? "created" : "written";
+}
+function mdShortPath(p) {
+  const parts = String(p || "").split("/").filter(Boolean);
+  if (parts.length <= 2) return String(p || "");
+  return "…/" + parts.slice(-2).join("/");
+}
+function mdMenuItems(c, st, onFilter, onOpen) {
+  const head = el("div", { class: "mdhead" },
+    el("span", { class: "mdtitle", text: `${c.name} · .md files` }),
+    el("span", { class: "mdfilter", role: "group", "aria-label": "filter markdown files" },
+      el("button", { type: "button", "data-filter": "written", "aria-pressed": String(st.filter === "written"),
+        text: "written", onclick: ev => { ev.stopPropagation(); onFilter("written"); } }),
+      el("button", { type: "button", "data-filter": "all", "aria-pressed": String(st.filter === "all"),
+        text: "read or written", onclick: ev => { ev.stopPropagation(); onFilter("all"); } })));
+  if (st.loading) return [head, el("div", { class: "mdempty", text: "Loading…" })];
+  if (st.error) return [head, el("div", { class: "mderr", role: "alert", text: st.error })];
+  const entries = mdFilterFiles(st.files, st.filter);
+  const now = st.now || (Date.now() / 1000);
+  const body = entries.length
+    ? el("div", { class: "mdlist" }, ...entries.map(({ item, ts }) => {
+        const ref = `${item.machine}:${item.path}`;
+        const op = mdFileActionLabel(item, st.filter);
+        return el("button", { type: "button", role: "menuitem", class: "mdrow", title: ref,
+          onclick: ev => { ev.stopPropagation(); onOpen(item); } },
+          el("span", { class: "mdname", text: mdShortPath(item.path) }),
+          el("span", { class: "mdmeta" },
+            item.subagent ? el("span", { class: "mdsub", text: item.subagent }) : null,
+            el("span", { class: "mdop", text: op }),
+            el("span", { class: "mdage num", text: mdAge(now - ts) })));
+      }))
+    : el("div", { class: "mdempty", text: st.filter === "written" ? "No written .md files recorded yet." : "No read or written .md files recorded yet." });
+  const note = st.scanNote ? el("div", { class: "mdnote", text: st.scanNote }) : null;
+  return [head, body, note];
+}
+function renderMdMenu() {
+  const c = mdMenu.card, b = mdMenu.box;
+  if (!c || !b) return;
+  b.replaceChildren(...mdMenuItems(c, mdMenu,
+    next => { mdMenu.filter = next; renderMdMenu(); },
+    item => { closeMdMenu(); openMachineFile(item.machine, item.path, null, { opener: c.id }); }).filter(n => n != null));
+  b.classList.add("on");
+  if (c.mdBtn) {
+    c.mdBtn.setAttribute("aria-expanded", "true");
+    if (typeof c.mdBtn.getBoundingClientRect === "function") {
+      const r = c.mdBtn.getBoundingClientRect();
+      const [left, top] = jobMenuPlace(r.left, r.bottom + 4, b.offsetWidth || 320, b.offsetHeight || 220,
+                                       window.innerWidth || 1200, window.innerHeight || 800);
+      b.style.left = left + "px"; b.style.top = top + "px";
+    }
+  }
+}
+function closeMdMenu() {
+  if (!mdMenu.card && !mdMenu.box.classList.contains("on")) return;
+  if (mdMenu.card && mdMenu.card.mdBtn) mdMenu.card.mdBtn.setAttribute("aria-expanded", "false");
+  mdMenu.card = null;
+  mdMenu.seq++;
+  mdMenu.box.classList.remove("on");
+  mdMenu.box.replaceChildren();
+}
+async function openMdMenu(c) {
+  if (typeof hideCard === "function") hideCard();
+  if (typeof closeJobMenu === "function") closeJobMenu();
+  const seq = ++mdMenu.seq;
+  Object.assign(mdMenu, { card: c, filter: "written", loading: true, error: "", files: [], now: 0, scanNote: "" });
+  renderMdMenu();
+  try {
+    const res = await termGet(`${c.path}/md-files`, {});
+    if (seq !== mdMenu.seq || mdMenu.card !== c) return;
+    mdMenu.loading = false;
+    mdMenu.files = Array.isArray(res.files) ? res.files : [];
+    mdMenu.now = Number(res.now || Date.now() / 1000);
+    mdMenu.scanNote = String(res.scan_note || "");
+    renderMdMenu();
+  } catch (e) {
+    if (seq !== mdMenu.seq || mdMenu.card !== c) return;
+    mdMenu.loading = false;
+    mdMenu.error = String(e.message || e);
+    renderMdMenu();
+  }
+}
+function toggleMdMenu(c) {
+  if (mdMenu.card === c && mdMenu.box.classList.contains("on")) closeMdMenu();
+  else openMdMenu(c);
+}
+document.addEventListener("click", ev => {
+  if (!mdMenu.card || !mdMenu.box.classList.contains("on")) return;
+  if (mdMenu.box.contains(ev.target)) return;
+  if (mdMenu.card.mdBtn && mdMenu.card.mdBtn.contains && mdMenu.card.mdBtn.contains(ev.target)) return;
+  closeMdMenu();
+});
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Escape" && mdMenu.card && mdMenu.box.classList.contains("on")) { ev.preventDefault(); closeMdMenu(); }
+});
+window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
 // A member's terminal card (docs/dashboard.md, "Layout"): its header has the member's name, its team in the
 // all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
@@ -5173,6 +5322,9 @@ function termCard(topic, name) {
   if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
   c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
+  c.mdBtn = el("button", { type: "button", class: "tmdbtn", text: ".md ▾", "aria-haspopup": "menu", "aria-expanded": "false",
+    title: "Markdown files written or read by this member and its sub-agents",
+    onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } });
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
   c.heard = el("div", { class: "tnote tspeech" });
@@ -5180,7 +5332,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset, c.buttons.remove,
+      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.mdBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset, c.buttons.remove,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
@@ -5343,6 +5495,7 @@ function termLink(c, ev) {
 }
 function termDetach(c) {
   c.open = false;
+  if (typeof closeMdMenu === "function" && typeof mdMenu !== "undefined" && mdMenu.card === c) closeMdMenu();
   speechCancel(c);
   termClearHeldCopy(c);
   clearInterval(c.tick);

@@ -12,6 +12,7 @@ from pathlib import Path
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import wake_codex_thread
 from .adapters.install import install_cli_integrations
+from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
 from .adapters.rm_guard import run_rm_guard_cli
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_guard import LAUNCH_TOOLS, run_guard_cli
@@ -127,6 +128,8 @@ def build_parser() -> StrictMetaParser:
     phr.add_argument("cli", choices=("claude",))
     phg = ph_sub.add_parser("subagent-guard", help="PreToolUse hook handler (a sub-agent has a brief and registers first)")
     phg.add_argument("cli", choices=tuple(LAUNCH_TOOLS))
+    phm = ph_sub.add_parser("md-files", help="PostToolUse hook handler (record .md files written or read)")
+    phm.add_argument("cli", choices=MD_HOOK_CLIS)
 
     # load (portable 1-line non-queue sizing helper)
     pl = sub.add_parser("load", help="portable 1-line host load & non-queue concurrency recommendation")
@@ -212,6 +215,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return run_rm_guard_cli(config)
         if args.hook_cmd == "subagent-guard":
             return run_guard_cli(args.cli, config)
+        if args.hook_cmd == "md-files":
+            return run_md_files_hook_cli(args.cli, config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
         scratch_cli.note_alias("dasteam tree gc")
