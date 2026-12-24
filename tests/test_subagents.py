@@ -51,6 +51,10 @@ class TestSubagents(unittest.TestCase):
             rc = msg_cli(["--home", str(self.home), *argv])
         return rc, out.getvalue(), err.getvalue()
 
+    def _brief(self, name: str) -> None:
+        self.store.add_task(topic="team-t", title="work", owner=name, assigner="Priam",
+                            brief={"goal": "g", "done": "d", "cap": "1h"})
+
     def test_join_needs_active_parent_and_inherits_topics(self) -> None:
         with self.assertRaises(UsageError):
             self.store.join_session(session_id="x", agent="Nobody.sub", topics=[])
@@ -82,6 +86,7 @@ class TestSubagents(unittest.TestCase):
         # The parent's session is untouched.
         self.assertEqual(self.store.get_session(session_id="p-sid")["agent_disp"], "Priam")
 
+        self._brief("Priam.scout")
         rc, _, _ = self._msg("--as", "Priam.scout", "send", "--to", "Hector", "found it")
         self.assertEqual(rc, 0)
         got = self.store.check_inbox(agent="Hector", topics=["team-t"])
@@ -89,7 +94,7 @@ class TestSubagents(unittest.TestCase):
 
         # Retiring the sub-agent removes it and leaves the parent active.
         rc, out, _ = self._msg("--as", "Priam.scout", "retire", "done")
-        self.assertEqual((rc, out.strip()), (0, "left (removed)"))
+        self.assertEqual((rc, out.strip()), (0, "left (removed); tasks #1 -> Priam"))
         self.assertIsNone(self.store.get_session(session_id="agent-7"))
         self.assertEqual(self.store.get_session(session_id="p-sid")["state"], "active")
 
@@ -140,6 +145,7 @@ class TestSubagents(unittest.TestCase):
         # Setting the status again clears both, also through `msg send --status`.
         self.assertEqual(self._msg("--as", "Priam.slow", "status", "building")[0], 0)
         self.assertNotIn("[>=", self._msg("who", "--topic", "team-t")[1])
+        self._brief("Priam.slow")
         rc, _, err = self._msg("--as", "Priam.slow", "send", "--to", "Hector", "--status", "waiting", "result: 3 failures")
         self.assertEqual(rc, 0)
         self.assertNotIn("your status is", err)

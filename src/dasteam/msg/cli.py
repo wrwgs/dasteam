@@ -20,6 +20,7 @@ from ..config import DasteamConfig, load_config
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
 from ..store.client import open_store
+from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
 from ..util import (
@@ -1029,6 +1030,8 @@ def cmd_send(*, args, cmd, config, store, tz) -> int | None:
     agent, topics, sid, _ = _resolve_identity(
         store, config, args, require_agent=True, require_topic=True
     )
+    if agent and "." in agent and (why := unserved(store, agent, store.get_session(agent=agent))):
+        raise UsageError(why)
     topic = _one_topic(topics, "sending")
     if args.urgent and args.fyi:
         raise UsageError("cannot combine --urgent and --fyi")

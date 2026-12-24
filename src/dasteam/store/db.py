@@ -24,7 +24,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 53
+SCHEMA_VERSION = 54
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -421,6 +421,16 @@ CREATE TABLE IF NOT EXISTS listener_waiters (
 );
 CREATE INDEX IF NOT EXISTS idx_listener_waiters_agent ON listener_waiters(agent);
 
+-- Sub-agents a CLI started for a member (its SubagentStart hook) that have not registered yet, by
+-- the CLI's sub-agent id. Registering or ending removes the row.
+CREATE TABLE IF NOT EXISTS subagent_starts (
+    agent_id        TEXT PRIMARY KEY,
+    parent_session  TEXT NOT NULL,
+    cli             TEXT NOT NULL,
+    agent_type      TEXT NOT NULL,
+    started_at      REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS stop_hook_state (
     session_id      TEXT PRIMARY KEY,
     blocks          INTEGER NOT NULL DEFAULT 0,
@@ -732,6 +742,7 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
                 if "cpu_contended" not in hcols:
                     conn.execute("ALTER TABLE shard_history ADD COLUMN cpu_contended INTEGER")
+            # 54: the table `subagent_starts`, created by the schema script.
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

@@ -24,6 +24,7 @@ from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.common import LIVE_STATES
 from ..store.db import LocalStore
+from ..subagents import add_task_hint
 from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
 from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
 
@@ -97,6 +98,7 @@ class TeamMonitor:
         unresponsive_deliveries: int = 3,
         task_stuck_s: float = 4 * 3600.0,
         scratch_grace_s: float = 1800.0,
+        subagent_join_s: float = 300.0,
     ) -> None:
         self.store = store
         self.config = config
@@ -127,6 +129,7 @@ class TeamMonitor:
         self.unresponsive_deliveries = int(unresponsive_deliveries)  # 0: no member_unresponsive alerts
         self.task_stuck_s = float(task_stuck_s)  # 0: no task_stuck alerts
         self.scratch_grace_s = float(scratch_grace_s)
+        self.subagent_join_s = float(subagent_join_s)  # how long a started sub-agent has to register
         self._orphan_since: dict[str, float] = {}  # scratch tree -> when it was first seen orphaned
         try:
             self.escalate_s = float(config.monitor.get("escalate_minutes", 30)) * 60.0
@@ -470,6 +473,31 @@ class TeamMonitor:
                     except Exception as e:
                         print(f"dasteam monitor: could not tell {parent} about {sub['agent']}: {e}", file=sys.stderr, flush=True)
 
+        # 3c1. Sub-agents a member's CLI started (its SubagentStart hook) that have not registered:
+        # nobody on the team sees their work. Tells the parent and its team's managers.
+        unregistered_keys: set[str] = set()
+        for sub in self.store.unregistered_subagents():
+            age = ts - float(sub["started_at"])
+            if age < self.subagent_join_s:
+                continue
+            dedup = f"subagent_unregistered:{sub['agent_id']}"
+            unregistered_keys.add(dedup)
+            fired.append(
+                self._emit_alert(
+                    kind="subagent_unregistered",
+                    dedup_key=dedup,
+                    detail=(
+                        f"{sub['parent']} runs a sub-agent that has not registered for {int(age // 60)}m "
+                        f"({sub['cli']} {sub['agent_type']}, id {sub['agent_id']}). {sub['parent']}: stop it, or give it a "
+                        f"task ({add_task_hint(sub['parent'] + '.<name>')}) and tell it to run `msg brief <task-id>`."
+                    ),
+                    teams=sub["topics"],
+                    agent=str(sub["parent"]).lower(),
+                    owner=sub["parent"],
+                    managers=True,
+                )
+            )
+
         # 3c2. Members down: a member's CLI stopped on a failure it does not recover from by
         # itself (a usage limit, an expired login, the API unavailable), read from the end of its
         # transcript (`session_outage`) and recorded on its session for the roster. Tells the
@@ -690,6 +718,8 @@ class TeamMonitor:
             elif akind == "shard_stalled" and open_a.get("dedup_key") not in stalled_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "subagent_unregistered" and open_a.get("dedup_key") not in unregistered_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_capacity" and open_a.get("dedup_key") not in capacity_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])

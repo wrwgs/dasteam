@@ -20,6 +20,7 @@ from ..machine_names import MachineNames, display_names, read_names
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
+from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
 from ..util import (
@@ -496,6 +497,8 @@ def _submit_manifest(
     the brief names the pin's host by its current name)."""
     names = display_names(store, "queue") if args.wait else None
     who = _resolve_who(store, args.who)
+    if "." in who and (why := unserved(store, who, store.get_session(agent=who))):
+        raise UsageError(f"{why}; the job is not queued")
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
     if args.allow is not None and not args.allow.strip():

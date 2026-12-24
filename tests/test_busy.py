@@ -133,6 +133,8 @@ class _BusyCase(unittest.TestCase):
 
     def join_subagent(self, name: str = "Hector.step") -> None:
         self.store.join_session(session_id="h-sub", agent=name, topics=[], status="testing")
+        self.store.add_task(topic="t", title="run the suite", owner=name, assigner="Hector",
+                            brief={"goal": "g", "done": "d", "cap": "1h"})
 
     def detect_as_root_or_subagent(self) -> None:
         """A real captured pair: root and child shells share both values and all variable names."""
