@@ -233,6 +233,11 @@ class Dashboard:
         self.wake = threading.Event()  # refresh after a write, or stop
         self.producer: threading.Thread | None = None  # the thread running `run()`, from `start()`
         self.token = secrets.token_urlsafe(24)  # the page's proof for writes; see the module doc
+        # The page and its files as this process started: read later, they could be those of an
+        # updated checkout, whose requests the code running here does not know.
+        self.page = page()
+        self.page_version = page_version(self.page)
+        self.static = {name: static(name) for name in STATIC}
         self.series = MachineSeries(time.time())  # the machine cards' last hour, since this process started
 
     def _config_mtime(self) -> float | None:
@@ -273,7 +278,7 @@ class Dashboard:
             snap["timezone"] = self.config.timezone
             snap["ui"] = {**self.ui, "errors": self.ui_errors}
             snap["clock"] = fmt_ts(snap["t"], self.config.timezone, include_date=False)
-            snap["page"] = page_version()  # an open page reloads itself when this changes
+            snap["page"] = self.page_version  # an open page reloads itself when this changes (a restart on new code)
             snap["token"] = self.token
             snap["can_clear_alerts"] = True
             snap["managed"] = self.managed_teams()
@@ -553,9 +558,9 @@ def static(name: str) -> bytes:
     return resources.files(__package__).joinpath("static", name).read_bytes()
 
 
-def page_version() -> str:
-    """A digest of the page as served now (it is read from the checkout on every request)."""
-    return hashlib.sha256(page()).hexdigest()[:16]
+def page_version(html: bytes) -> str:
+    """A digest of the page `html`."""
+    return hashlib.sha256(html).hexdigest()[:16]
 
 
 _MANIFEST = json.dumps({
@@ -847,9 +852,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._terminal(m.group(1).lower(), f"/shells/{m.group(2)}", query)
                 elif path.startswith("/static/") and path[len("/static/"):] in STATIC:
                     name = path[len("/static/"):]
-                    self._send(200, static(name), STATIC[name])
+                    self._send(200, dash.static[name], STATIC[name])
                 elif path in ("/", "/index.html"):
-                    self._send(200, page(), "text/html; charset=utf-8")
+                    self._send(200, dash.page, "text/html; charset=utf-8")
                 elif path == "/manifest.webmanifest":
                     self._send(200, _MANIFEST, "application/manifest+json; charset=utf-8")
                 elif path == "/icon.svg":

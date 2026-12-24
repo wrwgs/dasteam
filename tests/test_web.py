@@ -620,6 +620,23 @@ assert.equal(cssColor("--term"), "#ccd4df");
                 self.assertIn("idx_messages_task", plan)
                 self.assertNotIn("SCAN messages", plan)
 
+    def test_a_running_server_keeps_its_page_when_the_checkout_moves(self) -> None:
+        """The page and its files are those of the code that answers them, until a restart: the
+        page of a newer checkout sent an old server an answer it refused (#6571)."""
+        paths = ("/", "/static/xterm.js")
+        before = [self.get(p) for p in paths]
+        self.dash.refresh()
+        version = json.loads(self.dash.payload)["page"]
+        with mock.patch("dasteam.tui.web.page", return_value=b"a newer page"), \
+                mock.patch("dasteam.tui.web.static", return_value=b"a newer file"):
+            self.assertEqual([self.get(p) for p in paths], before)
+            self.dash.refresh()
+            self.assertEqual(json.loads(self.dash.payload)["page"], version)
+            restarted = Dashboard(self.store, self.cfg)
+            restarted.refresh()
+        self.assertEqual(restarted.page, b"a newer page")
+        self.assertNotEqual(json.loads(restarted.payload)["page"], version)  # open pages reload
+
     def test_page_snapshot_message_and_events(self) -> None:
         status, page = self.get("/")
         self.assertEqual(status, 200)
@@ -629,7 +646,7 @@ assert.equal(cssColor("--term"), "#ccd4df");
         status, body = self.get("/api/snapshot")
         self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))
         from dasteam.tui.web import page_version
-        self.assertEqual(json.loads(body)["page"], page_version())  # an open page reloads when it changes
+        self.assertEqual(json.loads(body)["page"], page_version(page))  # an open page reloads when it changes
         status, body = self.get(f"/api/message/{self.msg['id']}")
         self.assertEqual((status, json.loads(body)["body"]), (200, self.long))
         self.assertEqual(self.get("/api/message/999")[0], 404)

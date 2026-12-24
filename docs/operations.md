@@ -129,7 +129,9 @@ still reads). In order:
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.
 
 After the checkout moved, restart what serves the old code: `dasteam restart serve` on each
-host (the dashboard and a managed team's bridge serve the code they started with), the store
+host (the dashboard, its page included, and a managed team's bridge serve the code they started
+with), a dashboard run on its own (`dasteam top --http`, which `dasteam restart` does not manage:
+restart its process or container), the store
 server (`dasteam restart daemon`) where one serves remote clients, whose new calls would
 otherwise reach a server that does not have them, and each worker whose code changed.
 
