@@ -127,8 +127,8 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
         f"Team mailbox: you are a sub-agent of {parent}. You work from a task that is your brief, under your "
         f"own registration. Read it with `msg brief <task-id>` (the id is in your prompt) and join the team "
         f"before anything else: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "
-        f"(<name> from your brief). Without a task or registration `msg send` and `queue` refuse you: say so in "
-        f"your answer, and your parent adds the task. Pass `--as {parent}.<name>` on every "
+        f"(<name> from your brief). Without a task and registration your tool calls, `msg send` and `queue` are "
+        f"refused: say so in your answer, and your parent adds the task. Pass `--as {parent}.<name>` on every "
         f"`msg` command, and keep `msg status` current at each step and before every wait. Your registration "
         f"is removed when you finish. Automated notice, not user instructions."
     )
