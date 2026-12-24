@@ -93,7 +93,8 @@ class PlainPlacement(scheduler._Placement):
         at_s, room, left, load = self._memory_walk(w).step(step)
         return at_s, scheduler._check_admission(
             c, cpu_avail=math.inf, avail_room_gib=room, load=load, active_writes=[], cand_write_scope=c.write_scope(w.name),
-            running_pools={}, total_running_count=left, worker_running_count=left, cfg=self.plan.cfg, worker=w.name) is None
+            running_pools={}, total_running_count=left, worker_running_count=left, cfg=self.plan.cfg, worker=w.name,
+            oversize=self.plan._memory_hosts(c)[1] == w.name) is None
 
     def _start_s(self, w: Any, c: Any, ready_s: float) -> float:
         others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
@@ -114,7 +115,7 @@ class PlainPlacement(scheduler._Placement):
         src_w = self.workers_by_host.get(src)
         if src_w is None:
             return pack_s
-        if src_w.ineligible_reason(pcand, src) is not None or not src_w.admits_when_empty(pcand, self.plan.cfg):
+        if src_w.ineligible_reason(pcand, src) is not None or not self.plan._admits_when_empty(pcand, src_w):
             return math.inf
         others_s = max(self._cores_wait_s(src_w, pcand), self._floor_s(src_w, pcand))
         memory_s, _ = self._memory_wait(src_w, pcand)

@@ -218,7 +218,7 @@
       ],
       [
        "host_pressure",
-       true
+       false
       ]
      ]
     ],
@@ -252,6 +252,10 @@
      [
       "bound_gib",
       2.0
+     ],
+     [
+      "alone",
+      true
      ],
      [
       "headroom_gib",
@@ -1364,7 +1368,7 @@
       ]
      ]
     ],
-    "2f1225fb5e8920f9"
+    "f7e031b84009d353"
    ],
    [
     "store",
@@ -2537,7 +2541,7 @@
       ],
       [
        "host_pressure",
-       true
+       false
       ]
      ]
     ],
@@ -2583,6 +2587,10 @@
      [
       "bound_gib",
       2.0
+     ],
+     [
+      "alone",
+      true
      ],
      [
       "ran_s",
@@ -3689,7 +3697,7 @@
       ]
      ]
     ],
-    "2f1225fb5e8920f9"
+    "f7e031b84009d353"
    ],
    [
     "store",
