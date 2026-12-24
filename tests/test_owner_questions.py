@@ -216,11 +216,13 @@ class TestOwnerQuestionStore(unittest.TestCase):
         for by in ("Priam", "Hector", "Other"):
             with self.subTest(by=by):
                 with self.assertRaises(UsageError):
+                    self.store.answer_owner_question(question_id=q["id"], by=by, choice="OK")
+                with self.assertRaises(UsageError):
                     self.store.answer_owner_question(question_id=q["id"], by=by, choice="Dismiss")
                 with self.assertRaises(UsageError):
                     self.store.withdraw_owner_question(question_id=q["id"], by=by, reason="nope")
 
-        # Owner cannot answer with non-dismiss choice, follow up, or discuss an optionless question.
+        # Owner cannot answer with non-OK/non-dismiss choice, follow up, or discuss an optionless question.
         with self.assertRaises(UsageError):
             self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
         with self.assertRaises(UsageError):
@@ -230,8 +232,8 @@ class TestOwnerQuestionStore(unittest.TestCase):
         with self.assertRaises(UsageError):
             self.store.discuss_owner_question(question_id=q["id"], by="Wolf")
 
-        # Owner dismisses via answer_owner_question(choice="Dismiss") -> closes as withdrawn, passive fyi to owner only.
-        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="Dismiss")
+        # Owner closes via answer_owner_question(choice="OK") -> closes as withdrawn, passive fyi to owner only.
+        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="OK")
         self.assertEqual((res["state"], res["choice"], res["closed_by"], res["reason"]),
                          ("withdrawn", None, "Wolf", "dismissed by owner"))
         [reply] = self.store.read_messages([res["reply_id"]])
@@ -241,17 +243,50 @@ class TestOwnerQuestionStore(unittest.TestCase):
         self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], hector_before)
         self.assertEqual(self.store.unread(agent="dasteam.monitor", topics=["t1"])["actionable_count"], mon_before)
 
-        # Second dismiss raises Conflict.
+        # Pressing OK / Dismiss twice in a row is idempotent (no Conflict, no duplicate withdrawal message).
+        again_ok = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="ok")
+        again_dismiss = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="dismiss")
+        again_withdraw = self.store.withdraw_owner_question(question_id=q["id"], by="Wolf", reason="late")
+        self.assertEqual((again_ok["state"], again_ok["closed_by"], again_ok["reply_id"]),
+                         ("withdrawn", "Wolf", res["reply_id"]))
+        self.assertEqual((again_dismiss["state"], again_dismiss["closed_by"], again_dismiss["reply_id"]),
+                         ("withdrawn", "Wolf", res["reply_id"]))
+        self.assertEqual((again_withdraw["state"], again_withdraw["closed_by"], again_withdraw["reply_id"]),
+                         ("withdrawn", "Wolf", res["reply_id"]))
+        self.assertEqual(len(self.store.get_thread(q["id"])), 2)
+        # Non-owner still refused even after close; asker re-withdraw still raises Conflict.
+        with self.assertRaises(UsageError):
+            self.store.answer_owner_question(question_id=q["id"], by="Priam", choice="OK")
         with self.assertRaises(Conflict):
-            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="dismiss")
+            self.store.withdraw_owner_question(question_id=q["id"], by="dasteam.monitor", reason="dup")
 
-        # Owner can also withdraw an optionless question directly, while optioned questions still refuse owner withdraw.
+        # Already withdrawn by monitor: owner clicking OK or legacy Dismiss is idempotent (no error, no duplicate mail).
+        q_mon = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Prompt cleared", options=[])
+        mon_w = self.store.withdraw_owner_question(question_id=q_mon["id"], by="dasteam.monitor", reason="pane prompt cleared")
+        ok_after_mon = self.store.answer_owner_question(question_id=q_mon["id"], by="Wolf", choice="OK")
+        dismiss_after_mon = self.store.answer_owner_question(question_id=q_mon["id"], by="Wolf", choice="Dismiss")
+        self.assertEqual((ok_after_mon["state"], ok_after_mon["closed_by"], ok_after_mon["reply_id"]),
+                         ("withdrawn", "dasteam.monitor", mon_w["reply_id"]))
+        self.assertEqual((dismiss_after_mon["state"], dismiss_after_mon["closed_by"], dismiss_after_mon["reply_id"]),
+                         ("withdrawn", "dasteam.monitor", mon_w["reply_id"]))
+        self.assertEqual(len(self.store.get_thread(q_mon["id"])), 2)
+
+        # Legacy choice="Dismiss" still closes an open optionless notice (already-open browser tabs).
+        q_legacy = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Legacy tab", options=[])
+        leg = self.store.answer_owner_question(question_id=q_legacy["id"], by="Wolf", choice="Dismiss")
+        self.assertEqual((leg["state"], leg["closed_by"]), ("withdrawn", "Wolf"))
+
+        # Owner can also withdraw an optionless question directly, while optioned questions still refuse owner withdraw
+        # and still raise Conflict when answered after close (even if an option is named "OK").
         q2 = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Limit reached", options=[])
         w2 = self.store.withdraw_owner_question(question_id=q2["id"], by="Wolf", reason="handled")
         self.assertEqual((w2["state"], w2["closed_by"], w2["reason"]), ("withdrawn", "Wolf", "handled"))
-        q_opts = self.store.ask_owner(topic="t1", sender="Hector", text="Approve?")
+        q_opts = self.store.ask_owner(topic="t1", sender="Hector", text="Approve?", options=["OK", "Cancel"])
         with self.assertRaises(UsageError):
             self.store.withdraw_owner_question(question_id=q_opts["id"], by="Wolf", reason="nope")
+        self.store.answer_owner_question(question_id=q_opts["id"], by="Wolf", choice="OK")
+        with self.assertRaises(Conflict):
+            self.store.answer_owner_question(question_id=q_opts["id"], by="Wolf", choice="OK")
 
     def test_owner_questions_latest_and_filters_beyond_200(self) -> None:
         ids = []
@@ -550,13 +585,32 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, token)[0], 400)
         self.assertEqual(self.post({"id": q["id"], "text": "follow up"}, token)[0], 400)
         self.assertEqual(self.post({"id": q["id"]}, token, path="/api/questions/discuss")[0], 400)
-        # Dismiss closes the question as withdrawn without waking agents and clears the snapshot.
+        # OK closes the question as withdrawn without waking agents and clears the snapshot.
         hector_before = self.store.unread(agent="Hector", topics=["t1"])["actionable_count"]
-        status, res = self.post({"id": q["id"], "choice": "Dismiss", "text": ""}, token)
+        status, res = self.post({"id": q["id"], "choice": "OK", "text": ""}, token)
         self.assertEqual((status, res["state"], res["choice"]), (200, "withdrawn", None))
         self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], hector_before)
         self.wait_for(lambda s: not s["questions"])
-        self.assertEqual(self.post({"id": q["id"], "choice": "Dismiss"}, token)[0], 409)
+        # Repeat OK and legacy Dismiss are idempotent HTTP 200 with zero duplicate messages.
+        thread_len = len(self.store.get_thread(q["id"]))
+        self.assertEqual(self.post({"id": q["id"], "choice": "OK"}, token)[0], 200)
+        self.assertEqual(self.post({"id": q["id"], "choice": "Dismiss"}, token)[0], 200)
+        self.assertEqual(len(self.store.get_thread(q["id"])), thread_len)
+
+        # Monitor-withdrawn optionless notice: late OK and legacy Dismiss return HTTP 200 cleanly.
+        q_mon = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text="Cleared", options=[])
+        self.store.withdraw_owner_question(question_id=q_mon["id"], by="dasteam.monitor", reason="pane prompt cleared")
+        mon_thread_len = len(self.store.get_thread(q_mon["id"]))
+        st_ok, body_ok = self.post({"id": q_mon["id"], "choice": "OK"}, token)
+        st_dis, body_dis = self.post({"id": q_mon["id"], "choice": "Dismiss"}, token)
+        self.assertEqual((st_ok, body_ok["state"]), (200, "withdrawn"))
+        self.assertEqual((st_dis, body_dis["state"]), (200, "withdrawn"))
+        self.assertEqual(len(self.store.get_thread(q_mon["id"])), mon_thread_len)
+
+        # Optioned decision question with an "OK" option STILL returns 409 once closed.
+        q_dec = self.store.ask_owner(topic="t1", sender="Hector", text="Proceed?", options=["OK", "Cancel"])
+        self.assertEqual(self.post({"id": q_dec["id"], "choice": "OK"}, token)[0], 200)
+        self.assertEqual(self.post({"id": q_dec["id"], "choice": "OK"}, token)[0], 409)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_question_mail_is_not_unread_mail(self) -> None:
