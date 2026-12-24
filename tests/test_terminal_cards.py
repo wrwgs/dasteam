@@ -821,7 +821,7 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const opened = [];
 const openFile = (c, path, at) => opened.push([path, at]);
-eval(pick(/^const TERM_PATH_RE = .*$/m) + pick(/^const termIsPath = .*$/m) + pick(/^function termFileLinks\(c\) \{.*?^\}/ms));
+eval(pick(/^const TERM_PATH_RE = .*$/m) + pick(/^const termIsPath = .*$/m) + pick(/^function termRowContinues\(buf, cols, i\) \{.*?^\}/ms) + pick(/^function termJoinedRows\(buf, cols, y\) \{.*?^\}/ms) + pick(/^function termFileLinks\(c\) \{.*?^\}/ms));
 function links(text) {
   const c = { xt: { buffer: { active: { getLine: () => ({ translateToString: () => text }) } } } };
   let got; termFileLinks(c).provideLinks(3, l => { got = l || []; });
@@ -847,6 +847,22 @@ card.overLink = null;
 assert.equal(press("mousedown").stopped, false);
 // Not paths: URLs (the web-links add-on's), times, host:port, numbers, abbreviations.
 assert.deepEqual(links("https://github.com/wrwgs/dasteam/pull/147 at 12:17:14 on localhost:8767, v1.2, e.g. this"), []);
+// A long path that runs onto further rows is one link on each of them, hard-wrapped (a CLI breaks it
+// and indents) or soft-wrapped by the terminal.
+function rows(cols, texts, wrapped = []) {
+  const lines = texts.map((t, i) => ({ isWrapped: wrapped.includes(i), translateToString: () => t }));
+  const c = { xt: { cols, buffer: { active: { getLine: i => lines[i] } } } };
+  return y => { let got; termFileLinks(c).provideLinks(y, l => { got = l || []; });
+                return got.map(l => [l.text, l.range.start.x, l.range.start.y, l.range.end.x, l.range.end.y]); };
+}
+const whole = "/w/scratch/slab561/verex/examples/slab/upstream/lib.rs";
+const cut = rows(40, ["  " + whole.slice(0, 38), "  " + whole.slice(38)]);
+for (const y of [1, 2]) assert.deepEqual(cut(y), [[whole, 3, 1, whole.length - 38 + 2, 2]]);
+const soft = rows(38, [whole.slice(0, 38), whole.slice(38)], [1]);
+for (const y of [1, 2]) assert.deepEqual(soft(y), [[whole, 1, 1, whole.length - 38, 2]]);
+// Not joined: a row that is not full, and a complete file name at the edge before prose.
+assert.deepEqual(rows(80, ["see /w/a/upstre", "am"])(1), [["/w/a/upstre", 5, 1, 15, 1]]);
+assert.deepEqual(rows(20, ["edited /w/a/file.rs", "and more"])(1), [["/w/a/file.rs", 8, 1, 19, 1]]);
 """, str(PAGE)], check=True)
 
     def test_markdown_marks_lines_anchors_tasks_and_highlights(self) -> None:
