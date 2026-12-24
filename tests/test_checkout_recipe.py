@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Jobs share a checkout on a build server only when they have one source identity and one build
 recipe (docs/scheduling.md, "Build outputs per machine"): a build of another recipe replaces the
 outputs under the shards that read them. A job that holds a checkout keeps it until it ends."""

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`queue train-init` (skipped without PyTorch): the first training on a queue's logs, read-only,
 with the runs it may learn from, the loss over time in the trainer's log, and the weights."""
 

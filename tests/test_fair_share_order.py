@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The fair-share loop checks a shard refused in a tick again at its end and after a start that may
 have made room, not after each start (`_Plan._fair_share`). Reference: the loop that ranked and checked every waiting shard again after
 each start. Both plan the same seeded random clusters, and must start the same shards on the same

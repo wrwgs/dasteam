@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The estimates the dispatcher plans and starts shards with (`Estimator`).
 
 Two predictors, the default and the learned model, the model behind its `PredictorSwitch` and

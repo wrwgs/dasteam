@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Pruning of a Lake artifact cache (`LAKE_CACHE_DIR`) under a size cap.
 
 Layout (Lake v4.36, `Lake/Config/Cache.lean`): `artifacts/<content hash>.<ext>`, the built

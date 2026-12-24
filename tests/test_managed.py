@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Managed teams (docs/managed.md): the store's registrations, the first prompt, the CLI command
 lines, join enforcement, and the commands against a real tmux on a private socket."""
 

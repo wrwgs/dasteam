@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Cross-platform & shared-prefix installer (`dasteam install`).
 
 Supports a single shared installation point (`--prefix` / `$DASTEAM_PREFIX`) across

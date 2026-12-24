@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """No machine of a cluster reads another's disk (docs/scheduling.md, "Archive transfer"): no network-filesystem helper
 is left in dasteam, nor the mirror of network directories (`dasteam mirror`), the writable trees
 made from it (`dasteam tree sync`), the NFS sampling or the translation of mounted paths

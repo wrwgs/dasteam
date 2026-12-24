@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Free slots by level: `--free L7=1,L6=2` (a plain number refused, `0` valid), stored per level,
 a plain count stored before dropped with one notice, and sub-agents taking and returning slots
 at their level under the declared limit and the WIP limit."""

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """GitHub watches mail members on pull request changes and workflow run completion.
 
 `msg run watch` delivers the terminal conclusion even on the first poll.

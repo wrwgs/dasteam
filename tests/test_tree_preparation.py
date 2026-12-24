@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The preparation of a run's checkout (`runner`, `checkouts`): its time is apart from the
 command's timeout and the shard's ceiling, and a preparation over its limit leaves the tree
 unusable. The checkouts' table is held locked for a while, so that the preparation waits."""

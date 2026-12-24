@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The store server checkpoints the WAL on a thread of its own, and a commit does not run one while it
 does (`store/checkpoint.py`)."""
 

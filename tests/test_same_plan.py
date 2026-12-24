@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The planner decides what its plain form decides (#6742).
 
 Placing a backlog was made cheaper three times without a change of any decision: what an estimate

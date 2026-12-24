@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Alerts: their immediate, documented recipient routing (`AlertRouter`), and the store's alert,
 stop-hook state and GitHub watch tables (`AlertsMixin`, a mixin of `LocalStore`)."""
 

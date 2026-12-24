@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Who acts, for `msg` and `queue` (`dasteam.identity`): one order, as a table.
 
 The order: the command's flag (`msg --as`, `queue --who`) > `QUEUE_WHO` (queue only) > the CLI

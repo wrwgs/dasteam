@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`scripts/create-workspace` and `scripts/create-docker-workspace` (docs/workspace.md,
 docs/docker-workspace.md): what a repository argument means, the workspace the first one makes and
 keeps, and the Docker commands the second one runs."""

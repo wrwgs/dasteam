@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Machine names across time (`dasteam.machine_names`): the dated rename table in the store, its
 readers (run records from the logs, the outcome log's scores, the trainer's log, the run-data
 file's stamp, the worker label shown), `dasteam rename-machine` and `dasteam forget-machine`.

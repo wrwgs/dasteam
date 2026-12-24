@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Each event that consumes an attempt's receipt (`end`, and `kill`, `preempt`, `tree_unusable`
 where one does) logs `times`: when the runner saw the command exit, ended its reap and wrote the
 receipt; on a worker, when the worker read the receipt and first published it; and when the

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Checkpoints of the store's WAL, run by the store server on a thread of its own.
 
 SQLite lets the commit that fills the WAL past a limit run the checkpoint, so that commit waits

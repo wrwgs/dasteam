@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`queue train-init`: the first training of a queue's model on its history.
 
 Builds the run records from the event and series logs (archive, previous and current files)

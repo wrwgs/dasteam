@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Checks at submission and hints at completion: a project's `[[submit.rule]]` table, `long`
 declarations against history, serial submissions, recurring commands without a `profile`, and
 what a finished job's shards used against what they declared."""

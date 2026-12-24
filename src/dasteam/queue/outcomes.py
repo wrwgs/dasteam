@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The outcome log: the model's and the default's predictions beside each outcome.
 
 Whenever valid weights exist, whatever predictor is in force, the dispatcher has both predictors

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The queue's git repositories over HTTP (`dasteam daemon`, `/git/`; docs/deployment.md, "Git server
 and checkouts").
 

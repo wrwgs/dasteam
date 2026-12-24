@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`listener_dead` of a manager reaches someone who can act: the owner and the team's other
 managers, never an architect (it is routine); only when nobody else is there, the manager, who
 reads it when it listens again."""

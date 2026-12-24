@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`queue train-serve`: one trainer per queue, stepping as runs finish and writing the weights
 (and, with them, the trainer's status file: `queue.train_status`).
 

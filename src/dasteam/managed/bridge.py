@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam managed serve`: the terminal bridge of a host with managed teams.
 
 One process on one port serves every managed team of the host (`HostBridge`), each through a `Bridge`

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Headless Chromium checks for the Appearance popup (opt-in browser tool path)."""
 
 from __future__ import annotations

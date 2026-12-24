@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Review controls for the worker's path rewrite into a checkout (#2416, written for host trees): a
 run placed in a checkout must never keep a path into the home workspace, since a build there would
 then read or write the workspace that the home build is building. Either every such path is mapped

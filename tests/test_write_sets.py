@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Two declared write sets overlap when a path of one is, or lies below, a path of the other
 (`manifest.write_sets_overlap`), at a cost in the sum of their sizes."""
 

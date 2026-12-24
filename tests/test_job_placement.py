@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Placement through the dispatcher's real ticks with a fake remote worker that has host trees
 (docs/scheduling.md, "Placement"). Each ready shard is placed on its own, on the host of its earliest
 predicted finish (its start there by the work ahead of it over the host's cores, or later when the

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """A writing shard's results: its declared writes as a commit on the queue's git server, and the
 apply of that commit to the submitter's workspace (docs/queue.md, "Writes and results back").
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`dasteam top --http [HOST:]PORT`: the dashboard as a web page, pushed live.
 
 One thread gathers a snapshot (`snapshot.collect`) every interval; each open page receives it

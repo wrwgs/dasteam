@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The tick's paths that kill, against a recorded golden: memory-pressure eviction (kill and
 preempt), cancel, runaway cap kill, and a worker gone stale (lost shards, run again or failed);
 and a machine that takes only shards requiring one of its `[machine] only` capabilities.

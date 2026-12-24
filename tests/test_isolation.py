@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """No test reads the host's own configuration (`tests/__init__.py`): a host whose
 `~/.config/dasteam/config.toml` names a `[machine] remote` or a `url` changes no test. No test
 reaches the tmux server of the host's managed team: checked with a stand-in `tmux`, never a real one."""

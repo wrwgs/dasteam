@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Configuration discovery and the unsafe-FS (virtiofs/NFS) guard of the store."""
 
 from __future__ import annotations

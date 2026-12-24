@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """`queue train-eval`: how a training setting predicts the later hours of a queue's history.
 
 Read-only and in memory, as `queue train-init` builds its runs (`rundata.records_from_logs`; the

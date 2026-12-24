@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """Pruning of the Lake caches under a cap: least recently used unlinked artifacts first, linked ones
 never, every 10 minutes off the owner's loop, and one alert while the cap cannot be met; by the
 monitor (the dispatcher host's caches) and by a worker (its own --cache-dir)."""

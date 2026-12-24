@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
 """The learned shard model's weights file and its forward pass in plain Python (stdlib only).
 
 The model (see the queue model plan): `f(shard, elapsed, machine, neighbours)` gives two
