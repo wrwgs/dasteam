@@ -950,13 +950,26 @@ class History:
 # ------------------------------------------------------------------
 
 class Accounts:
-    """30-minute rolling window accounting for team -> class [6:3:1] -> member fair shares."""
+    """30-minute rolling window accounting for team -> class [6:3:1] -> member fair shares.
+
+    `entries` holds one entry per team, class, submitter and `BUCKET_S` of clock: the sum of what the
+    ticks in the bucket debited, `t` the bucket's start. The row is stored every tick, so its size is
+    bounded by the time and the submitters, not by the ticks or the shards that run. An entry leaves
+    when its bucket's start is out of the window: a debit counts for 1790 to 1800 s. Entries of one
+    shard and tick each, as older dispatchers stored them, are read as they are."""
 
     WINDOW_S = 1800.0
+    BUCKET_S = 10.0
+    # The most entries stored, the newest: a guard on the size of the stored row. The window's 180
+    # buckets reach it with 28 submitters (counted once per class) that run in every bucket.
+    MAX_ENTRIES = 5000
 
     def __init__(self, entries: list[dict[str, Any]] | None = None, aged_dispatches: int = 0) -> None:
         self.entries: list[dict[str, Any]] = list(entries or [])
         self.aged_dispatches = int(aged_dispatches)
+        # The entries by (t, team, class, submitter), those read from the store too: a debit adds to
+        # its bucket's entry, whichever tick or dispatcher made it.
+        self._by_key = {(e["t"], e["team"], e["prio"], e["who"]): e for e in self.entries}
 
     def prune(self, now: float) -> None:
         cutoff = now - self.WINDOW_S
@@ -965,7 +978,13 @@ class Accounts:
     def debit(self, *, team: str, prio: str, who: str, shard_s: float, now: float) -> None:
         if shard_s <= 0:
             return
-        self.entries.append({"t": now, "team": team, "prio": prio, "who": who.lower(), "s": float(shard_s)})
+        start = now // self.BUCKET_S * self.BUCKET_S
+        key = (start, team, prio, who.lower())
+        entry = self._by_key.get(key)
+        if entry is None:
+            entry = self._by_key[key] = {"t": start, "team": team, "prio": prio, "who": who.lower(), "s": 0.0}
+            self.entries.append(entry)
+        entry["s"] += float(shard_s)
 
     def totals(self, now: float) -> dict[str, dict[str, float]]:
         self.prune(now)
@@ -1002,7 +1021,7 @@ class Accounts:
         return (round(t_usage, 6), round(c_usage, 6), round(m_usage, 6))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"entries": self.entries[-5000:], "aged_dispatches": self.aged_dispatches}
+        return {"entries": self.entries[-self.MAX_ENTRIES:], "aged_dispatches": self.aged_dispatches}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> Accounts:
