@@ -1717,7 +1717,8 @@ class Dispatcher:
         queued or running in the queue (`who_active`: of all its jobs in the store, not only this
         tick's), or whose oldest is RESULT_BATCH_S old: one mail per recipient and team, one line
         per job. A lone result keeps the format of a single result. Held results outlive a
-        dispatcher restart."""
+        dispatcher restart. A store that does not name `who_active` (an older store server) holds each result
+        until RESULT_BATCH_S, as for an active submitter."""
         held = self.store.held_queue_results(queue_name=self.queue_name)
         if not held:
             return
@@ -1725,7 +1726,7 @@ class Dispatcher:
         for h in held:
             by_who.setdefault(str(h["who"]).lower(), []).append(h)
         for rows in by_who.values():
-            if rows[0]["who_active"] and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
+            if rows[0].get("who_active", True) and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
                 continue
             by_dest: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for r in rows:

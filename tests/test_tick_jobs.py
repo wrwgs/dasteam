@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
@@ -198,6 +199,16 @@ class TestTickJobs(unittest.TestCase):
         self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S - 1)
         self.assertEqual(self.bobs_mail(), [])
         self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S)
+        self.assertEqual(self.bobs_mail(), ["[queue done] first first (1/1)"])
+
+    def test_a_store_without_who_active_holds_a_result_until_it_is_old(self) -> None:
+        self.hold_a_result_in_a_burst()
+        [held] = self.store.held_queue_results(queue_name=QUEUE)
+        older = [{k: v for k, v in held.items() if k != "who_active"}]
+        with mock.patch.object(self.c.disp.store, "held_queue_results", return_value=older):
+            self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S - 1)
+            self.assertEqual(self.bobs_mail(), [])
+            self.c.disp._flush_held_results(held["held_at"] + RESULT_BATCH_S)
         self.assertEqual(self.bobs_mail(), ["[queue done] first first (1/1)"])
 
     def test_which_jobs_newest_first(self) -> None:
