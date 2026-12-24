@@ -21,7 +21,7 @@ on the attempt (`shards.attempt_timeout`) and carried in its run spec; `queue sh
 timeout's kill names both numbers (`words`). No reference named, or none measured yet: factor 1
 everywhere.
 
-Work: `measure` is five runs of about 0.22 s of CPU each on allegro (four parts, `PARTS`, of
+Work: `measure` is five runs of about 0.22 s of CPU each on alo-dev2 (four parts, `PARTS`, of
 about 50 ms each there), under 3 s in all on the slowest machine; everything else is O(m) in the
 m machines of the table.
 """

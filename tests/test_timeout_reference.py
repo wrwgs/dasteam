@@ -64,6 +64,36 @@ class FactorTests(unittest.TestCase):
         self.assertEqual(table.factor("slow", "unmeasured"), 1.0)  # a reference never measured
         self.assertEqual(table.factor("new", REF), 1.0)  # a machine not measured yet
 
+    def test_the_factors_of_our_machines_against_alo_dev2(self) -> None:
+        """The config line that names the reference, and the speeds the workers measured: each
+        machine's factor and the timeout of a 300 s shard placed there. A machine faster than the
+        reference keeps the written timeout, and so does every machine without the line."""
+        measured = {"alo-dev2": 0.2248, "adagio": 0.3527, "mto-dev5": 0.2621, "faster": 0.1800}
+        workers = {m: {"bench_s": b, "bench_at": 10.0} for m, b in measured.items()}
+
+        def placed(line: str) -> dict[str, speed.AttemptTimeout]:
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td) / "home"
+                home.mkdir()
+                (home / "config.toml").write_text(f"[queues.default]\n{line}\n", encoding="utf-8")
+                cfg = load_config(home=home, allow_unsafe_fs=True)
+                store = LocalStore(cfg)
+                try:
+                    disp = Dispatcher(store, cfg, queue_name="default")
+                    disp._record_speeds(workers)
+                    return {m: disp._attempt_timeout({"timeout_s": 300.0}, m) for m in measured}
+                finally:
+                    store.close()
+
+        on = placed('timeout_reference = "alo-dev2"')
+        self.assertEqual({m: t.factor for m, t in on.items()},
+                         {"alo-dev2": 1.0, "adagio": 1.569, "mto-dev5": 1.1659, "faster": 1.0})
+        self.assertEqual({m: t.effective_s for m, t in on.items()},
+                         {"alo-dev2": 300.0, "adagio": 470.7, "mto-dev5": 349.8, "faster": 300.0})
+        self.assertAlmostEqual(speed.factor_of(measured["adagio"], measured["alo-dev2"]), 1.56895, places=5)
+        self.assertEqual(speed.factor_of(measured["faster"], measured["alo-dev2"]), 1.0)
+        self.assertEqual({t.effective_s for t in placed("").values()}, {300.0})
+
     def test_attempt_timeout_words_and_planning(self) -> None:
         t = speed.AttemptTimeout.place("adagio", 900.0, 900.0, 600.0, 1.47, "moderato")
         self.assertEqual(t.words(), "timeout 900 s x1.47 = 1323 s on adagio")
