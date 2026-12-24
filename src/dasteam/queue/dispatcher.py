@@ -2237,13 +2237,16 @@ class Dispatcher:
             self._lost_since.pop(sr.key, None)
             return
 
-        is_queue_oom = (
+        cancelled = jr.cancel_all or sr.sid in jr.cancel_shards
+        timed_out = bool(rec.get("timed_out", False))
+        host_oom = (
             oom_killed
             and not unit_oom
             and rc != 0
             and peak_gib < sr.cap_gib * 0.9
-            and not (jr.cancel_all or sr.sid in jr.cancel_shards)
+            and not cancelled
         )
+        is_queue_oom = host_oom and not timed_out
         if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
             self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
             st.worker_preempted.add(sr.wname)
@@ -2281,6 +2284,16 @@ class Dispatcher:
             self._lost_since.pop(sr.key, None)
             return
 
+        final_sh_state = "cancelled" if cancelled else ("done" if rc == 0 else "failed")
+        oom_fail = oom_killed and final_sh_state == "failed" and not timed_out
+        reported_rc = MEMORY_KILL_EXIT if oom_fail else rc
+        if oom_fail:
+            detail = (
+                f"worker {sr.wname} cgroup OOM killed {jr.job['id']}/{sr.sid} ({peak_gib:.1f}G, cap {sr.cap_gib:.1f}G)"
+                if is_queue_oom else
+                f"shard {jr.job['id']}/{sr.sid} on worker {sr.wname} killed by kernel OOM: {peak_gib:.1f}G (cap {sr.cap_gib:.1f}G)"
+            )
+            self.store.create_alert(kind="mem_kill", detail=detail)
         self._record_shard_history(sr.spec,
             anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
             mean_gib=rec.get("mean_gib"),
@@ -2289,11 +2302,8 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
-            host_pressure=is_queue_oom,
+            host_pressure=host_oom,
             cpu_contended=self._was_contended(sr),
-        )
-        final_sh_state = (
-            "cancelled" if (jr.cancel_all or sr.sid in jr.cancel_shards) else ("done" if rc == 0 else "failed")
         )
         if "source_ident" in rec and sr.spec.get("kind") == "build":
             self._run_sources[(jr.job["id"], sr.sid)] = rec.get("source_ident")
@@ -2302,7 +2312,7 @@ class Dispatcher:
         self.events.event(
             "end", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
             prio=effective_prio(jr.job),
-            state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
+            state=final_sh_state, exit=reported_rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
             **{k: rec[k] for k in CPU_CONTENTION_KEYS if type(rec.get(k)) is int}, cap_cores=rec.get("cap_cores"),
             mean_cores=round(mean_cores, 2), cores=sr.spec["cores"], peak_gib=round(peak_gib, 2),
             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
@@ -2315,14 +2325,14 @@ class Dispatcher:
             **self._workload_fields(sr.spec),
             **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
             # A timeout's kill: the timeout it had there (`speed.AttemptTimeout`), both numbers.
-            **({"timeout": sr.sh.get("attempt_timeout")} if rec.get("timed_out") else {}),
+            **({"timeout": sr.sh.get("attempt_timeout")} if timed_out else {}),
         )
         self.estimator.on_end((jr.job["id"], sr.sid), sr.att_n, state=final_sh_state, wall_s=wall_s,
                           mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=st.now)
-        self._log_series(st.now, jr.job, sr.sh, sr.spec, sr.att_n, rec, worker=sr.wname, rc=rc, state=final_sh_state,
-                         wall_s=wall_s, peak_gib=peak_gib)
+        self._log_series(st.now, jr.job, sr.sh, sr.spec, sr.att_n, rec, worker=sr.wname, rc=reported_rc,
+                         state=final_sh_state, wall_s=wall_s, peak_gib=peak_gib)
         sr.sh["state"] = final_sh_state
-        sr.sh["exit_code"] = rc
+        sr.sh["exit_code"] = reported_rc
         sr.sh["peak_gib"] = peak_gib
         sr.sh["cpu_s"] = cpu_s
         sr.sh["wall_s"] = wall_s
@@ -2330,7 +2340,7 @@ class Dispatcher:
         jr.shard_updates.append({
             "shard_id": sr.sid,
             "state": final_sh_state,
-            "exit_code": rc,
+            "exit_code": reported_rc,
             "peak_gib": peak_gib,
             "cpu_s": cpu_s,
             "wall_s": wall_s,

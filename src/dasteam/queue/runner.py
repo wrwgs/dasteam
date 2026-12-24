@@ -738,6 +738,13 @@ def run_attempt(token_path: str | Path) -> int:
         unit_oom, oom_killed = backend.unit_oom_events(unit)
         backend.cleanup_unit(unit)
         reap_end_at = now_ts()
+        if oom_killed and exit_code != 0 and not timed_out:
+            cap_s = f", cap {float(spec['cap_gib']):.2f} GiB" if spec.get("cap_gib") is not None else ""
+            scope = "shard cgroup memory cap" if unit_oom else "cgroup"
+            _log_line(
+                log_path,
+                f"dasteam oom: killed by kernel OOM ({scope}; peak {peak_gib:.2f} GiB{cap_s}, exit {exit_code})",
+            )
 
         sampled_s = last_sample - start_mono
         outcome: dict[str, Any] = {}
