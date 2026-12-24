@@ -169,4 +169,4 @@ msg send --team frontend --to Odin --kind question "Is the IR frozen?" # an arch
 | PreToolUse hook (sub-agent guard) | yes | yes | yes | no |
 | Install | `dasteam install --cli claude` | `--cli agy` | `--cli codex` | `--cli grok` |
 
-`dasteam install` writes through configuration symlinks, so a shared `~/.claude/settings.json` or `~/.codex/hooks.json` stays shared. Grok may load the installed Claude hooks through its compatibility layer; those handlers exit at once when called from a Grok hook process.
+`dasteam install` writes through configuration symlinks, so a shared `~/.claude/settings.json` or `~/.codex/hooks.json` stays shared. After `dasteam install --cli agy`, running `agy` sessions need a restart to load new or changed hooks (`agy` reads `hooks.json` at session start). Grok may load the installed Claude hooks through its compatibility layer; those handlers exit at once when called from a Grok hook process.
