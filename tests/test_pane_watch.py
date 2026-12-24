@@ -187,7 +187,7 @@ class TestUntrustedScreenText(unittest.TestCase):
 
         # Publish two consecutive looks via host state and run monitor.
         self.store.report_service(
-            name=state_name("h1"),
+            name=state_name("h1", "t"),
             data={
                 "host": "h1",
                 "t": 1700000240.0,
@@ -327,21 +327,21 @@ class TestBridgePaneWatcher(unittest.TestCase):
         with mock.patch("dasteam.managed.bridge.now_ts", return_value=1010.0):
             bridge.publish()
         self.assertEqual(self.tmux.screen.call_count, calls_after_first)
-        [svc] = self.store.current_services(prefix=state_name("h1"))
+        [svc] = self.store.current_services(prefix=state_name("h1", "t"))
         self.assertEqual(svc["screens"]["Saturn"]["looks"], 1)
 
         # 120s later: re-reads screens -> looks=2.
         with mock.patch("dasteam.managed.bridge.now_ts", return_value=1120.0):
             bridge.publish()
         self.assertEqual(self.tmux.screen.call_count, calls_after_first + 2)
-        [svc] = self.store.current_services(prefix=state_name("h1"))
+        [svc] = self.store.current_services(prefix=state_name("h1", "t"))
         self.assertEqual(svc["screens"]["Saturn"]["looks"], 2)
 
         # Pane dies before next 120s tick -> immediately pruned from published screens.
         self.tmux.panes.return_value = self._panes(saturn_dead=True)
         with mock.patch("dasteam.managed.bridge.now_ts", return_value=1125.0):
             bridge.publish()
-        [svc] = self.store.current_services(prefix=state_name("h1"))
+        [svc] = self.store.current_services(prefix=state_name("h1", "t"))
         self.assertEqual(svc["screens"], {})
 
 
@@ -377,7 +377,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         }
         if screens is not None:
             data["screens"] = screens
-        self.store.report_service(name=state_name("h1"), data=data, fresh_s=300.0)
+        self.store.report_service(name=state_name("h1", "t"), data=data, fresh_s=300.0)
 
     def test_permission_two_look_gating_no_options_and_auto_clear(self) -> None:
         # 1 look -> nothing raised (prompt answered within 2 min raises nothing).
@@ -532,7 +532,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self.store.join_session(session_id="a", agent="Artemis", topics=["t"], role="developer", cli="claude")
         self.store.join_session(session_id="z", agent="Zeus", topics=["t2"], role="developer", cli="claude")
         self.store.report_service(
-            name=state_name("h1"),
+            name=state_name("h1", "t"),
             data={
                 "host": "h1", "t": 1700003120.0, "server": True,
                 "sessions": {"Artemis": {"session": "Artemis", "running": True, "exit_status": None, "pid": 201, "activity": 1.0, "attached": 0}},
@@ -541,7 +541,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
             fresh_s=300.0,
         )
         self.store.report_service(
-            name=state_name("h2"),
+            name=state_name("h2", "t2"),
             data={
                 "host": "h2", "t": 1700003120.0, "server": True,
                 "sessions": {"Zeus": {"session": "Zeus", "running": True, "exit_status": None, "pid": 202, "activity": 1.0, "attached": 0}},
@@ -554,7 +554,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self.assertEqual(set(open_qs), {"t", "t2"})
 
         # Mark h2 offline (expire its service heartbeat) and remove Artemis from t -> t withdraws, t2 stays open!
-        self.store.report_service(name=state_name("h2"), data={}, fresh_s=-1.0)
+        self.store.report_service(name=state_name("h2", "t2"), data={}, fresh_s=-1.0)
         self.store.remove_managed_member(topic="t", name="Artemis")
         self._monitor().check_once()
         remaining = self.store.owner_questions(state="open")
@@ -570,7 +570,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
             remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
             rmon = TeamMonitor(remote, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
             remote.report_service(
-                name=state_name("h1"),
+                name=state_name("h1", "t"),
                 data={
                     "host": "h1", "t": 1700004120.0, "server": True,
                     "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
@@ -588,7 +588,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
 
             # New episode -> monitor files and withdraws via RPC once cleared.
             remote.report_service(
-                name=state_name("h1"),
+                name=state_name("h1", "t"),
                 data={
                     "host": "h1", "t": 1700004420.0, "server": True,
                     "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
@@ -599,7 +599,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
             rmon.check_once()
             [rq2] = remote.owner_questions(state="open", topics=["t"])
             remote.report_service(
-                name=state_name("h1"),
+                name=state_name("h1", "t"),
                 data={
                     "host": "h1", "t": 1700004540.0, "server": True,
                     "sessions": {"Apollo": {"session": "Apollo", "running": True, "exit_status": None, "pid": 301, "activity": 1.0, "attached": 0}},
@@ -673,7 +673,7 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         # Retired member -> skipped.
         self.store.leave_session(session_id="s", done_status="[DONE] finished")
         self.store.report_service(
-            name=state_name("h1"),
+            name=state_name("h1", "t"),
             data={
                 "host": "h1",
                 "t": 1700000240.0,
