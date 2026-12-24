@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import urllib.parse
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .util import host_name
@@ -14,6 +16,25 @@ if TYPE_CHECKING:
 MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _LINE_FRAG_RE = re.compile(r"^L([1-9][0-9]*)$")
 _DEFAULT_WEB_LISTEN = "127.0.0.1:8765"
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_TRAILING_PUNCT = ".,;:!?)]}>\"'"
+_STAMP_INLINE_RE = re.compile(
+    r"(?P<code>(`+)[^`\n]+?\2)"
+    r"|(?P<mdlink>(?P<mdprefix>\[[^\]\n]+\]\()(?P<mdtarget>[^)\s\n]+)\))"
+    r"|(?P<fileurl>(?<![A-Za-z0-9._~:/\\=$}%#+-])file:///(?!/)[^\s<>\"'`]+)"
+    r"|(?P<url>[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+|mailto:[^\s<>\"'`]+)"
+    r"|(?P<stamped>[A-Za-z0-9][A-Za-z0-9._-]{0,63}:/(?!/)[^\s<>\"'`]+)"
+    r"|(?P<bare>(?<![A-Za-z0-9._~:/\\=$}%#+-])/(?!/)[^\s<>\"'`]+)"
+)
+_OSC8_OR_CSI_RE = re.compile(
+    r"(\033\]8;[^\033\007]*(?:\033\\|\007).*?\033\]8;;(?:\033\\|\007)|\033\[[0-9;]*m)",
+    re.DOTALL,
+)
+_TERM_REF_RE = re.compile(
+    r"(?P<url>[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`\033]+)"
+    r"|(?P<ref>(?<![A-Za-z0-9._~:/\\=-])[A-Za-z0-9][A-Za-z0-9._-]{0,63}:/(?!/)[^\s<>\"'`\033]+)"
+)
 
 
 def machine_name(config: DasteamConfig) -> str:
@@ -105,12 +126,147 @@ def dashboard_base_url(config: DasteamConfig) -> str:
     return page_url(*parse_listen(listen)).rstrip("/")
 
 
+def _split_local_path_line(token: str) -> tuple[str, int | None] | None:
+    if not token or "\0" in token or "\r" in token or "\n" in token:
+        return None
+    path, has_hash, frag = token.partition("#")
+    if not path.startswith("/") or path.startswith("//") or path == "/" or path.endswith("/"):
+        return None
+    if has_hash:
+        m = _LINE_FRAG_RE.fullmatch(frag)
+        if not m:
+            return None
+        return path, int(m.group(1))
+    return path, None
+
+
+def _safe_is_file(path: str, is_file: Callable[[str], bool]) -> bool:
+    try:
+        return bool(is_file(path))
+    except OSError:
+        return False
+
+
+def _stamp_candidate(
+    raw: str, machine: str, is_file: Callable[[str], bool], *, peel_trailing: bool
+) -> str | None:
+    cand = raw
+    trailing = ""
+    while cand:
+        parsed = _split_local_path_line(cand)
+        if parsed is not None:
+            path, line = parsed
+            if _safe_is_file(path, is_file):
+                return format_file_ref(machine, path, line) + trailing
+        if not peel_trailing or cand[-1] not in _TRAILING_PUNCT:
+            return None
+        trailing = cand[-1] + trailing
+        cand = cand[:-1]
+    return None
+
+
+def _stamp_inline(line: str, machine: str, is_file: Callable[[str], bool]) -> str:
+    def _replace(m: re.Match[str]) -> str:
+        if m.group("code") or m.group("url") or m.group("stamped"):
+            return m.group(0)
+        if m.group("mdlink"):
+            target = m.group("mdtarget")
+            if target.startswith("file:///") and not target.startswith("file:////"):
+                stamped = _stamp_candidate(target[len("file://"):], machine, is_file, peel_trailing=False)
+            elif target.startswith("/") and not target.startswith("//"):
+                stamped = _stamp_candidate(target, machine, is_file, peel_trailing=False)
+            else:
+                return m.group(0)
+            return f"{m.group('mdprefix')}{stamped})" if stamped is not None else m.group(0)
+        if m.group("fileurl"):
+            stamped = _stamp_candidate(m.group("fileurl")[len("file://"):], machine, is_file, peel_trailing=True)
+            return stamped if stamped is not None else m.group(0)
+        stamped = _stamp_candidate(m.group("bare"), machine, is_file, peel_trailing=True)
+        return stamped if stamped is not None else m.group(0)
+
+    return _STAMP_INLINE_RE.sub(_replace, line)
+
+
+def stamp_local_paths(
+    text: str, machine: str, *, is_file: Callable[[str], bool] = os.path.isfile
+) -> str:
+    """Stamp existing local absolute file paths in `text` with `<machine>:` (outside code blocks/spans)."""
+    if not text or not isinstance(machine, str) or not MACHINE_RE.fullmatch(machine):
+        return text
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if fence_char:
+            out.append(line)
+            m_close = _FENCE_CLOSE_RE.match(stripped)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_open = _FENCE_OPEN_RE.match(stripped)
+        if m_open:
+            marker, info = m_open.group(1), m_open.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out.append(line)
+                continue
+        out.append(_stamp_inline(line, machine, is_file))
+    return "".join(out)
+
+
+def _trim_ref_trailing(raw: str) -> tuple[str, str]:
+    cand = raw
+    trailing = ""
+    while cand and cand[-1] in _TRAILING_PUNCT:
+        ch = cand[-1]
+        if ch == ")" and cand.count("(") >= cand.count(")"):
+            break
+        if ch == "]" and cand.count("[") >= cand.count("]"):
+            break
+        if ch == "}" and cand.count("{") >= cand.count("}"):
+            break
+        trailing = ch + trailing
+        cand = cand[:-1]
+    return cand, trailing
+
+
+def _linkify_plain_chunk(chunk: str, dashboard_url: str) -> str:
+    def _replace(m: re.Match[str]) -> str:
+        if m.group("url"):
+            return m.group(0)
+        cand, trailing = _trim_ref_trailing(m.group("ref"))
+        parsed = parse_file_ref(cand)
+        if parsed is None:
+            return m.group(0)
+        machine, path, line = parsed
+        url = format_file_url(dashboard_url, machine, path, line)
+        return f"\033]8;;{url}\033\\{cand}\033]8;;\033\\{trailing}"
+
+    return _TERM_REF_RE.sub(_replace, chunk)
+
+
+def linkify_terminal_refs(text: str, dashboard_url: str, *, enabled: bool) -> str:
+    """Wrap `<machine>:/abs/path[#L<n>]` tokens as OSC 8 dashboard hyperlinks when `enabled` is True."""
+    if not enabled or not text or not isinstance(dashboard_url, str) or not dashboard_url.strip():
+        return text
+    parts = _OSC8_OR_CSI_RE.split(text)
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = _linkify_plain_chunk(parts[i], dashboard_url)
+    return "".join(parts)
+
+
 __all__ = [
     "MACHINE_RE",
     "dashboard_base_url",
     "format_file_ref",
     "format_file_url",
+    "linkify_terminal_refs",
     "machine_name",
     "parse_file_hash",
     "parse_file_ref",
+    "stamp_local_paths",
 ]

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import DasteamConfig
+from ..file_links import dashboard_base_url, linkify_terminal_refs
 from ..msg.service import capacity_tag
 from ..platform.metrics import HostMetrics, HostSampler
 from ..queue.model_status import top_line
@@ -379,6 +380,8 @@ def render_frame(
     style: Style | None = None,
 ) -> str:
     st = style or Style()
+    dash_url = dashboard_base_url(config) if st.links else ""
+    link_refs = (lambda s: linkify_terminal_refs(s, dash_url, enabled=True)) if st.links else (lambda s: s)
     term = shutil.get_terminal_size(fallback=(110, 36))
     w, h = term.columns, term.lines
     # Name columns fit their content, up to a share of the terminal width.
@@ -443,7 +446,7 @@ def render_frame(
             wtag = _job_worker_tag(j, st)
             lines.append(
                 f"  {cpu_s:>{cpu_w}} {st.prio(j)} {run_str:<{run_w}} {sh_s:<{shards_w}} "
-                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{j['label']}"
+                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{link_refs(str(j['label']))}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:
         lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")
@@ -477,7 +480,7 @@ def render_frame(
             agent_s = _cut(name, name_w)
             lines.append(
                 f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
-                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{st.down(r.get('down_text'))}{capacity_tag(r)}{r['status']}".rstrip()
+                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{st.down(r.get('down_text'))}{capacity_tag(r)}{link_refs(str(r['status']))}".rstrip()
             )
 
     # Open alerts
@@ -485,14 +488,14 @@ def render_frame(
         lines.append("")
         lines.append(st.title(f"ALERTS ({len(alerts)} open):"))
         for a in alerts[: rows["alerts"]]:
-            lines.append(f"  {st.alert()}#{a['id']} [{a['kind']}] {a['detail']}")
+            lines.append(f"  {st.alert()}#{a['id']} [{a['kind']}] {link_refs(str(a['detail']))}")
 
     # Recent messages (oldest first from the store): the newest that fit, newest on top
     shown_msgs = list(reversed(msgs[-rows["messages"]:])) if rows["messages"] else []
     lines.append("")
     lines.append(st.title(f"RECENT MESSAGES ({len(shown_msgs)}):"))
     for msg in shown_msgs:
-        lines.append("  " + msg["headline"])
+        lines.append("  " + link_refs(str(msg["headline"])))
 
     clipped = [_cut(ln, w) for ln in lines[: max(10, h - 1)]]
     return "\n".join(clipped)

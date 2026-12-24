@@ -336,11 +336,11 @@ class Dashboard:
             return self.version, self.sections
 
     def message(self, msg_id: int) -> dict[str, Any] | None:
-        rows = self.store.read_messages([msg_id])
+        rows = self.store.read_messages(ids=[msg_id])
         if not rows:
             return None
         m = rows[0]
-        thread = [_popup_message(x) for x in self.store.get_thread(msg_id)]
+        thread = [_popup_message(x) for x in self.store.get_thread(message_id=msg_id)]
         return {**_popup_message(m), "artifacts": m.get("artifacts") or [], "acks": m.get("acks") or [],
                 "thread": [x for x in thread if x["id"] != m["id"]]}
 
@@ -374,7 +374,7 @@ class Dashboard:
         if len(text.encode()) > SEND_MAX:
             raise UsageError(f"message too long (at most {SEND_MAX // 1024} KiB)")
         if reply_to is not None:
-            rows = self.store.read_messages([reply_to])
+            rows = self.store.read_messages(ids=[reply_to])
             if not rows:
                 raise UsageError(f"no message #{reply_to}")
             parent = rows[0]
@@ -577,7 +577,7 @@ class Dashboard:
             conn.close()
 
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
-        return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
+        return [{k: v for k, v in m.items()} for m in self.store.get_thread(message_id=msg_id)]
 
 
 def _popup_message(m: dict[str, Any]) -> dict[str, Any]:
