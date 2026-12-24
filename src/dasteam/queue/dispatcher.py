@@ -114,16 +114,20 @@ def _mapped_fields(
     return {"checkout": checkout, "mapped_gib": mapped, "mapped_resident_gib": res}
 
 
-DEFAULT_THREAD_ENV_VARS = (
-    "RAYON_NUM_THREADS",
-    "CARGO_BUILD_JOBS",
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "TOKIO_WORKER_THREADS",
-    "GOMAXPROCS",
-)
+# The runtime thread-pool hints a shard gets from its declared cores: the variable and its value's
+# form (`{n}` is the declared cores), as the variable's reader takes it. A shard's own `env` wins.
+DEFAULT_THREAD_ENV_VARS = {
+    "RAYON_NUM_THREADS": "{n}",
+    "CARGO_BUILD_JOBS": "{n}",
+    "OMP_NUM_THREADS": "{n}",
+    "OPENBLAS_NUM_THREADS": "{n}",
+    "MKL_NUM_THREADS": "{n}",
+    "NUMEXPR_NUM_THREADS": "{n}",
+    "TOKIO_WORKER_THREADS": "{n}",
+    "GOMAXPROCS": "{n}",
+    "LEAN_NUM_THREADS": "{n}",  # the Lean runtime's task pool: otherwise every hardware thread
+    "MAKEFLAGS": "-j{n}",
+}
 
 # How often the dispatcher deletes the git server's refs of ended jobs (`source.sweep`).
 SOURCE_SWEEP_S = 3600.0
@@ -848,8 +852,8 @@ class Dispatcher:
         jobs_s = str(cand.spec["cores"])
         # Default runtime thread-pool hints from declared cores so shards do not spawn
         # full-host thread pools (explicit shard `env` overrides always win).
-        for var in DEFAULT_THREAD_ENV_VARS:
-            shard_env.setdefault(var, jobs_s)
+        for var, form in DEFAULT_THREAD_ENV_VARS.items():
+            shard_env.setdefault(var, form.format(n=jobs_s))
         shard_env.update({
             "QUEUE_ID": job["id"],
             "QUEUE_SHARD": cand.shard_id,
