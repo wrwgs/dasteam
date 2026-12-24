@@ -69,7 +69,7 @@ eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_M
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "cardGlyph", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
@@ -919,7 +919,7 @@ const el = (tag, attrs = {}, ...kids) => {
 const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => makeNode("div");
 const fileStartEdit = () => {}, fileSave = () => {}, fileEndEdit = () => {}, fileToggleMode = () => {}, fileGoBack = () => {}, openDir = () => {}, fileCardClose = () => {}, fileCardMarkActive = () => {};
 eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
-     + fn("createFileCard") + "\n" + fn("fileUpdateInfo") + "\n"
+     + fn("cardGlyph") + "\n" + fn("createFileCard") + "\n" + fn("fileUpdateInfo") + "\n"
      + fn("fileEditReason") + "\n" + fn("fileEditControls") + "\n" + fn("renderFile")
      + "\nglobalThis.F = { createFileCard, fileEditReason, fileEditControls, renderFile };");
 
@@ -1130,7 +1130,7 @@ eval(
   + pick(/^const fileAnyChanged = .*$/m) + "\n"
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
-     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls",

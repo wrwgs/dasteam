@@ -567,6 +567,16 @@ class TestHostKeyedBridgesStampingAndLegacyResolution(unittest.TestCase):
         code_same, _, body_same = self.dash_get(f"/file/shared-worker?{q_both}")
         self.assertEqual(code_same, 200, body_same)
 
+        q_dir = urllib.parse.urlencode({"path": str(self.root_common)})
+        code_dir, _, body_dir = self.dash_get(f"/list/shared-worker?{q_dir}")
+        self.assertEqual(code_dir, 200, body_dir)
+        self.assertIn("both.md", [e["name"] for e in json.loads(body_dir)["entries"]])
+        list_b = bridge_b.host_list
+        bridge_b.host_list = lambda path: ("a separate copy", list_b(path)[1])
+        code_dir, _, body_dir = self.dash_get(f"/list/shared-worker?{q_dir}")
+        self.assertEqual(code_dir, 409, body_dir)
+        self.assertIn(f"node-a:{self.root_common}", json.loads(body_dir)["error"])
+
         # (e) >1 bridges have DIFFERENT files at the path -> 409 ambiguous listing BOTH candidate host names:
         bridge_b.host_file_identity = lambda path: "a separate copy"
         code_amb, _, body_amb = self.dash_get(f"/file/shared-worker?{q_both}")

@@ -233,6 +233,7 @@ eval([
   fn("closePowerMenu"),
   fn("togglePowerMenu"),
   fn("termControl"),
+  fn("cardGlyph"),
   fn("termCard"),
   fn("termDetach"),
   pick(/^powerMenu\.box\.addEventListener\("keydown",.*?^\}\);/ms),

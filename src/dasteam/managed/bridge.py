@@ -6,7 +6,7 @@ pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lif
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
 images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and those a
-cross-machine link names (`/host/file`: read or save; `/host/raw`), lists host
+cross-machine link names (`/host/file`: read or save; `/host/raw`; `/host/list`: a directory), lists host
 subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
 STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
@@ -1383,6 +1383,10 @@ class Bridge:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
         return _host_raw(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
+    def host_list(self, path: str) -> tuple[str, dict[str, Any]]:
+        """Host-level directory listing for `/host/list`, confined to `_host_read_roots()`."""
+        return _host_list(self.config, self._host_read_roots(), path, host_label=self.mg.host)
+
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
         master, slave = pty.openpty()
@@ -1497,9 +1501,10 @@ def _collect_host_read_roots(
 
 
 def _resolve_host_readable_path(
-    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
+    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None, allow_root: bool = False
 ) -> Path:
-    """Resolve `path` strictly and verify its real path lies strictly inside `roots`."""
+    """Resolve `path` strictly and verify its real path lies strictly inside `roots` (or, with
+    `allow_root`, is one of them)."""
     if not path:
         raise UsageError("a file path is required")
     if "\0" in path:
@@ -1537,7 +1542,7 @@ def _resolve_host_readable_path(
 
     if not in_roots(target):
         raise out_of_scope()
-    if any(target == r for r in roots):
+    if not allow_root and any(target == r for r in roots):
         raise UsageError(f"{p} is not a file")
     return target
 
@@ -1598,6 +1603,47 @@ def _host_file_identity(config: DasteamConfig, roots: list[Path], path: str, *, 
     """Which file `path` is here: hosts that share the disk answer the same, separate copies do not."""
     target = _resolve_host_readable_path(config, roots, path, host_label=host_label)
     return hashlib.sha256(repr(file_signature(target.stat())).encode()).hexdigest()
+
+
+def _host_list(
+    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
+) -> tuple[str, dict[str, Any]]:
+    """The identity and entries of a directory for `/host/list`, confined to `roots`. A symbolic
+    link is listed as what it names when that lies inside `roots`, and left out otherwise. `root` is
+    the topmost directory above it that may be listed too."""
+    target = _resolve_host_readable_path(config, roots, path, host_label=host_label, allow_root=True)
+    entries: list[dict[str, Any]] = []
+    fd: int | None = None
+    try:
+        fd = open_directory(target)
+        here = os.fstat(fd)
+        with os.scandir(fd) as found:
+            for e in found:
+                try:
+                    if e.is_symlink():
+                        real = (target / e.name).resolve(strict=True)
+                        if not any(real.is_relative_to(r) for r in roots):
+                            continue
+                        st = real.lstat()
+                    else:
+                        st = e.stat(follow_symlinks=False)
+                except (OSError, RuntimeError):  # a broken or looping link, or one removed meanwhile
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                entries.append({"name": e.name, "dir": is_dir, "size": None if is_dir else st.st_size})
+    except OSError as e:
+        if e.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise UsageError(f"{target} is not a directory") from e
+        raise NotFound(f"{target}: {e.strerror}") from e
+    finally:
+        if fd is not None:
+            os.close(fd)
+    entries.sort(key=lambda x: (not x["dir"], x["name"].casefold()))
+    root = min((r for r in roots if target.is_relative_to(r)), key=lambda r: len(r.parts))
+    # Not the times: an entry written between two hosts' answers would make one directory look like two.
+    identity = hashlib.sha256(repr((here.st_dev, here.st_ino)).encode()).hexdigest()
+    return identity, {"path": str(target), "root": str(root), "entries": entries[:LIST_MAX],
+                      "truncated": len(entries) > LIST_MAX}
 
 
 def _check_host_editable(config: DasteamConfig, target: Path) -> None:
@@ -1881,6 +1927,10 @@ class HostBridge:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
         return _host_raw(self.config, self._host_read_roots(), path, host_label=self.host)
 
+    def host_list(self, path: str) -> tuple[str, dict[str, Any]]:
+        """Host-level directory listing for `/host/list`, confined to `_host_read_roots()`."""
+        return _host_list(self.config, self._host_read_roots(), path, host_label=self.host)
+
     def for_request(self, authorization: str | None, topic: str | None) -> Bridge | None:
         """The team a request is for: the one whose token it carries, which is the one it names (a
         dashboard from before teams shared a host names none)."""
@@ -1990,7 +2040,7 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
             path, _, query = self.path.partition("?")
-            if path in ("/host/file", "/host/raw"):
+            if path in ("/host/file", "/host/raw", "/host/list"):
                 if not self._host_authorized():
                     return
                 want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
@@ -2004,6 +2054,9 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                             self._not_modified(etag, identity=identity)
                         else:
                             self._json(payload, etag=etag, identity=identity)
+                    elif path == "/host/list":
+                        identity, listing = served.host_list(want)
+                        self._json(listing, identity=identity)
                     else:
                         ctype, data = served.host_raw(want)
                         identity = served.host_file_identity(want)

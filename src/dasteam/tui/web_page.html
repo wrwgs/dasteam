@@ -916,6 +916,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 :is(.fcard, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
 .fcard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
+.fcard :is(.filemode, .filefiles):not([hidden]) { display: inline-flex; align-items: center; justify-content: center; min-height: 22px; }
 .fcard .fbtn:hover:not(:disabled) { border-color: var(--accent); }
 .fcard .fbtn:disabled { color: var(--muted); cursor: default; }
 .fcard .fileinfo { margin-right: auto; font-weight: 400; }
@@ -4231,8 +4232,46 @@ function termFileLinks(c) {
     },
   };
 }
+// The glyphs of the cards' header buttons, by name; each button's title and aria-label say what it does.
+function cardGlyph(name) {
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
+    return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
+  }
+  const shapes = {
+    files: [
+      ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
+      ["path", { d: "M9.5 2v3.25h3.25" }],
+      ["line", { x1: "5.5", y1: "8.25", x2: "10.5", y2: "8.25" }],
+      ["line", { x1: "5.5", y1: "11", x2: "9.25", y2: "11" }],
+    ],
+    md: [
+      ["path", { d: "M11.1 2.4a1.5 1.5 0 0 1 2.12 2.12L6.22 11.52 2.96 12.66 4.1 9.4Z" }],
+      ["path", { d: "M9.5 4l2.12 2.12" }],
+    ],
+    source: [  // </>
+      ["path", { d: "M4.75 4.5L1.25 8l3.5 3.5" }],
+      ["path", { d: "M11.25 4.5L14.75 8l-3.5 3.5" }],
+      ["line", { x1: "9.25", y1: "3", x2: "6.75", y2: "13" }],
+    ],
+    rendered: [  // an eye
+      ["path", { d: "M1.25 8S3.75 3.5 8 3.5 14.75 8 14.75 8 12.25 12.5 8 12.5 1.25 8 1.25 8Z" }],
+      ["circle", { cx: "8", cy: "8", r: "2" }],
+    ],
+  }[name];
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ class: "tbtn-ico", width: "14", height: "14", viewBox: "0 0 16 16", fill: "none",
+    stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
+    svg.setAttribute(k, v);
+  for (const [tag, attrs] of shapes) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    svg.append(n);
+  }
+  return svg;
+}
 // File cards (`.fcard`, one per open file or directory explorer): each card reads either from a
-// host's confined file bridge (`/file/<machine>`) or a managed member's terminal bridge
+// host's confined file bridge (`/file/<machine>`, `/list/<machine>`) or a managed member's terminal bridge
 // (`/term/<topic>/<NAME>/file`), polls live independently on ETag while visible, closes only on
 // its own × (or Esc while focused), and survives page reloads via `localStorage`.
 const FILE_POLL_MS = 2500;
@@ -4257,6 +4296,7 @@ function fileNormalizePath(p) {
   return out.join("/");
 }
 function fileCardKey(source, path, kind = "file") {
+  if (source && source.machine && kind === "dir") return `file:dir:host:${source.machine}`;
   if (source && source.machine) return `file:host:${source.machine}:${fileNormalizePath(path)}`;
   const topic = source ? source.topic : "";
   const name = source ? source.name : "";
@@ -4304,9 +4344,9 @@ function fileLoadSavedCards() {
     if (typeof src.machine === "string" && FILE_MACHINE_RE.test(src.machine)) source = { machine: src.machine };
     else if (typeof src.topic === "string" && src.topic && typeof src.name === "string" && src.name) source = { topic: src.topic, name: src.name };
     if (!source) continue;
-    const kind = item.kind === "dir" && !source.machine ? "dir" : "file";
+    const kind = item.kind === "dir" ? "dir" : "file";
     const path = typeof item.path === "string" ? item.path : "";
-    if (kind === "file" && !path) continue;
+    if ((kind === "file" || source.machine) && !path) continue;
     const key = fileCardKey(source, path, kind);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -4363,7 +4403,7 @@ function createFileCard(key, source, kind, opener = null) {
     info: el("span", { class: "faint fileinfo" }),
     dirty: el("span", { class: "filedirty", role: "status", text: "Unsaved changes" }),
     mode: el("button", { type: "button", class: "fbtn filemode" }),
-    files: el("button", { type: "button", class: "fbtn filefiles", title: "the file's directory", text: "Files" }),
+    files: el("button", { type: "button", class: "fbtn filefiles", "aria-label": "Files", title: "Files: the file's directory" }, cardGlyph("files")),
     edit: el("button", { type: "button", class: "fbtn fileedit", text: "Edit" }),
     editReason: el("span", { class: "fileeditreason" }),
     save: el("button", { type: "button", class: "fbtn filesave", "aria-keyshortcuts": "Control+S Meta+S", text: "Save" }),
@@ -4389,7 +4429,7 @@ function createFileCard(key, source, kind, opener = null) {
   });
   els.mode.addEventListener("click", () => fileToggleMode(fc));
   els.back.addEventListener("click", () => fileGoBack(fc));
-  els.files.addEventListener("click", () => { if (fc.card && !fc.card.machine) openDir(fc.card, fileDir(fc.path), { opener: fc.id, btn: els.files }); });
+  els.files.addEventListener("click", () => { if (fc.card) openDir(fc.card, fileDir(fc.path), { opener: fc.id, btn: els.files }); });
   els.close.addEventListener("click", () => fileCardClose(fc));
   box.addEventListener("keydown", e => {
     if (!fc.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
@@ -5002,7 +5042,7 @@ function fileRestoreCards() {
   return promises;
 }
 // The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
-// member's working directory; a directory opens in place in the explorer card, a file opens in its
+// member's working directory, or on the host of a machine link (`/list/<machine>`, within its read roots); a directory opens in place in the explorer card, a file opens in its
 // own independent file card.
 async function openDir(c, path, opts = {}) {
   const key = fileCardKey(c, path, "dir");
@@ -5058,11 +5098,15 @@ function fileSize(n) {
 }
 function renderDir(fc) {
   const c = fc.card, parts = fc.path.split("/").filter(Boolean);
-  // The path as a breadcrumb: each part opens that directory in place.
-  const crumbs = [el("a", { href: "#", text: "/", onclick: ev => { ev.preventDefault(); openDir(c, "/", { push: true }); } })];
+  // The path as a breadcrumb: each part opens that directory in place, but those above a host's read
+  // root (`res.root`), which it does not list.
+  const root = fc.res.root ? fc.res.root.split("/").filter(Boolean).length : 0;
+  const crumb = (text, to, depth) => depth < root ? text
+    : el("a", { href: "#", text, onclick: ev => { ev.preventDefault(); openDir(c, to, { push: true }); } });
+  const crumbs = [c.machine ? `${c.machine}:` : "", crumb("/", "/", 0)];
   parts.forEach((part, i) => {
     const to = "/" + parts.slice(0, i + 1).join("/");
-    crumbs.push(el("a", { href: "#", text: part, onclick: ev => { ev.preventDefault(); openDir(c, to, { push: true }); } }), i < parts.length - 1 ? "/" : "");
+    crumbs.push(crumb(part, to, i + 1), i < parts.length - 1 ? "/" : "");
   });
   fc.els.path.replaceChildren(...crumbs);
   fc.els.info.textContent = `${fc.res.entries.length} entries` + (fc.res.truncated ? " (more not shown)" : "");
@@ -5070,12 +5114,17 @@ function renderDir(fc) {
   fc.els.back.hidden = !fc.history.length;
   fc.els.mode.hidden = true;
   fc.els.files.hidden = true;
-  const up = parts.length ? el("button", { type: "button", class: "fent dir", onclick: ev => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true, btn: ev?.currentTarget }) },
+  const up = parts.length > root ? el("button", { type: "button", class: "fent dir", onclick: ev => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true, btn: ev?.currentTarget }) },
                                el("span", { class: "fico", text: "↰" }), el("span", { class: "fname", text: ".." }), el("span")) : null;
   fc.els.body.replaceChildren(el("div", { class: "flist" }, up, fc.res.entries.map(e => {
     const to = fileJoin(fc.path, e.name);
     return el("button", { type: "button", class: "fent" + (e.dir ? " dir" : "") + (e.name.startsWith(".") ? " hid" : ""),
-                          onclick: ev => e.dir ? openDir(c, to, { push: true, btn: ev?.currentTarget }) : openFile(c, to, null, { opener: fc.id, btn: ev?.currentTarget }) },
+                          onclick: ev => {
+                            const btn = ev?.currentTarget;
+                            if (e.dir) openDir(c, to, { push: true, btn });
+                            else if (c.machine) openMachineFile(c.machine, to, null, { opener: fc.id, btn });
+                            else openFile(c, to, null, { opener: fc.id, btn });
+                          } },
               el("span", { class: "fico", text: e.dir ? "▸" : "" }), el("span", { class: "fname", text: e.name }),
               el("span", { class: "fsize", text: e.dir ? "" : fileSize(e.size) }));
   })));
@@ -5084,14 +5133,17 @@ function renderDir(fc) {
 async function renderFile(fc, anchor = null, opts = {}) {
   const seq = fc.seq, md = isMarkdown(fc.path), keepScroll = Boolean(opts && opts.keepScroll);
   fileEditControls(fc);
-  fc.els.files.hidden = Boolean(fc.card && fc.card.machine);
+  fc.els.files.hidden = false;
   const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   fc.els.path.textContent = fc.card && fc.card.machine ? `${fc.card.machine}:${fc.path}` : fc.path;
   fileUpdateInfo(fc);
   fc.els.back.hidden = !fc.history.length;
   fc.els.mode.hidden = !md;
-  fc.els.mode.textContent = fc.mode === "rendered" ? "Source" : "Rendered";
+  const toSource = fc.mode === "rendered";  // the button shows, and names, the view a click opens
+  fc.els.mode.title = toSource ? "Source: show the file's text" : "Rendered: show the formatted document";
+  fc.els.mode.setAttribute("aria-label", toSource ? "Source" : "Rendered");
+  fc.els.mode.replaceChildren(cardGlyph(toSource ? "source" : "rendered"));
   const body = fc.els.body;
   if (md && fc.mode === "rendered") {
     let lib;
@@ -5812,22 +5864,6 @@ function termCard(topic, name) {
   c.rowRemove = el("button", { type: "button", class: "tstart", text: "Remove", title: "remove the member; confirmation names them",
                                onclick: ev => { ev.stopPropagation(); termControl(c, "remove", c.rowRemove); } });
   if (c.buttons.remove) c.buttons.remove.hidden = true;  // only an exited card may remove, just as only an asleep row has Remove
-  const cardGlyph = shapes => {
-    if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
-      return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
-    }
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    for (const [k, v] of Object.entries({ class: "tbtn-ico", width: "14", height: "14", viewBox: "0 0 16 16", fill: "none",
-      stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
-      svg.setAttribute(k, v);
-    for (const [tag, attrs] of shapes) {
-      const n = document.createElementNS(ns, tag);
-      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-      svg.append(n);
-    }
-    return svg;
-  };
   let powerGlyph;
   if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
     const ns = "http://www.w3.org/2000/svg";
@@ -5861,22 +5897,12 @@ function termCard(topic, name) {
       }
     },
   }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
-  const filesGlyph = cardGlyph([
-    ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
-    ["path", { d: "M9.5 2v3.25h3.25" }],
-    ["line", { x1: "5.5", y1: "8.25", x2: "10.5", y2: "8.25" }],
-    ["line", { x1: "5.5", y1: "11", x2: "9.25", y2: "11" }],
-  ]);
   c.filesBtn = el("button", { type: "button", class: "tfiles", "aria-label": "Files", title: "browse the member's working directory",
-    onclick: () => openDir(c, "", { btn: c.filesBtn }) }, filesGlyph);
-  const mdGlyph = cardGlyph([
-    ["path", { d: "M11.1 2.4a1.5 1.5 0 0 1 2.12 2.12L6.22 11.52 2.96 12.66 4.1 9.4Z" }],
-    ["path", { d: "M9.5 4l2.12 2.12" }],
-  ]);
+    onclick: () => openDir(c, "", { btn: c.filesBtn }) }, cardGlyph("files"));
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", "aria-label": ".md files", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
     onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } },
-    mdGlyph, el("span", { class: "tbtn-caret", "aria-hidden": "true", text: "▾" }));
+    cardGlyph("md"), el("span", { class: "tbtn-caret", "aria-hidden": "true", text: "▾" }));
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
   c.heard = el("div", { class: "tnote tspeech" });

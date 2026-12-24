@@ -380,6 +380,55 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(json.loads(body)["text"], "from extra root\n")
 
+    def test_directory_listing_stays_inside_the_read_roots(self) -> None:
+        def listing(path: Path | str, **kw: bool) -> tuple[int, dict]:
+            code, _, body = self.dash_get("/list/machine-a?" + urllib.parse.urlencode({"path": str(path)}), **kw)
+            return code, json.loads(body)
+
+        (self.member_cwd / "in-link").symlink_to(self.member_cwd / "sub")
+        (self.member_cwd / "out-dir").symlink_to(self.outside_dir)
+        (self.member_cwd / "loop").symlink_to(self.member_cwd / "loop")
+
+        # A read root itself: directories first; links out of the roots, broken and looping ones are left out.
+        code, res = listing(self.member_cwd)
+        self.assertEqual(code, 200, res)
+        self.assertEqual((res["path"], res["root"], res["truncated"]), (str(self.member_cwd), str(self.member_cwd), False))
+        self.assertEqual([(e["name"], e["dir"]) for e in res["entries"]],
+                         [("in-link", True), ("sub", True), ("bin.dat", False), ("plan.md", False),
+                          ("shot.png", False), ("sibling.md", False)])
+        self.assertEqual(res["entries"][2]["size"], 9)
+
+        # A directory below it, also through a link, answers its real path; what it lists opens.
+        for path in (self.member_cwd / "sub", self.member_cwd / "in-link"):
+            code, res = listing(path)
+            self.assertEqual((code, res["path"], [e["name"] for e in res["entries"]]),
+                             (200, str(self.member_cwd / "sub"), ["other.md"]))
+        code, _, _ = self.dash_get("/file/machine-a?" + urllib.parse.urlencode({"path": res["path"] + "/other.md"}))
+        self.assertEqual(code, 200)
+
+        # Outside the roots: refused, however it is named, and whether or not it exists.
+        for blocked in (self.outside_dir, self.root, "/", self.member_cwd / "out-dir", self.outside_dir / "missing",
+                        f"{self.member_cwd}/../{self.outside_dir.name}", f"{self.member_cwd}/.."):
+            with self.subTest(blocked=str(blocked)):
+                code, res = listing(blocked)
+                self.assertEqual(code, 403, res)
+                self.assertIn("[files] roots", res["error"])
+                self.assertNotIn("entries", res)
+
+        self.assertEqual(listing(self.member_cwd / "plan.md")[0], 400)
+        self.assertEqual(listing("relative")[0], 400)
+        self.assertEqual(listing(self.member_cwd / "missing")[0], 404)
+
+        # The page's token at the dashboard, and the bridge's own token at the bridge.
+        self.assertEqual(listing(self.member_cwd, with_token=False)[0], 403)
+        conn = http.client.HTTPConnection("127.0.0.1", self.bridge_a_srv.server_address[1], timeout=5)
+        try:
+            conn.request("GET", "/host/list?" + urllib.parse.urlencode({"path": str(self.member_cwd)}),
+                         headers={"Authorization": "Bearer wrong"})
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()
+
     def dash_save(self, machine: str, path: Path, text: str, version: str) -> tuple[int, http.client.HTTPMessage, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.dash_port, timeout=5)
         try:
@@ -997,7 +1046,7 @@ eval(
   + pick(/^const fileAnyChanged = .*$/m) + "\n"
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
-     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash", "renderFile",
@@ -1024,7 +1073,7 @@ eval(
   const fc1 = U.fileCards.get("file:host:worker-a:/w/notes.md");
   assert.ok(fc1 && fc1.open);
   assert.equal(fc1.els.path.textContent, "worker-a:/w/notes.md");
-  assert.equal(fc1.els.files.hidden, true, "Files button stays hidden for machine-only source");
+  assert.equal(fc1.els.files.hidden, false, "a machine link's card has the Files button");
   assert.equal(fc1.els.edit.hidden, true);
   assert.equal(fc1.els.body.children[0].textContent, "MD:# V1\n");
   assert.equal(detailClosed, 1, "opening machine file closes open detail popup");

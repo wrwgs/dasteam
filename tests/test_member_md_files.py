@@ -979,7 +979,7 @@ const termGet = async (route, params) => {
 eval(
   pick(/^const mdMenu = .*$/m).replace("const ", "var ") + "\n" +
   ["mdAge", "mdFileTimestamp", "mdFilterFiles", "mdFileActionLabel", "mdShortPath",
-   "mdMenuItems", "renderMdMenu", "closeMdMenu", "openMdMenu", "toggleMdMenu", "termCard"].map(fn).join("\n")
+   "mdMenuItems", "renderMdMenu", "closeMdMenu", "openMdMenu", "toggleMdMenu", "cardGlyph", "termCard"].map(fn).join("\n")
 );
 
 (async () => {
