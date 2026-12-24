@@ -15,8 +15,9 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,21 @@ _PANE_FORMAT = "\t".join((
     "#{session_name}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_pid}", "#{window_activity}",
     "#{session_attached}", "#{pane_dead_signal}", "#{pid}",
 ))
+# Non-control client count lookup (`list-clients`): excludes bridge control-mode clients from `Pane.attached`.
+_CLIENT_FORMAT = "#{client_session}\t#{client_control_mode}"
+# Server-wide subscription format evaluated by a read-only tmux control-mode client (`refresh-client -B`).
+# Reports changes across attached and unattached sessions without raw terminal byte flooding.
+_CONTROL_SUB_NAME = "all"
+_CONTROL_SUB_FORMAT = (
+    "#{S:#{session_name}=#{pane_id}|#{pane_dead}|#{pane_dead_status}|"
+    "#{window_activity}|#{history_size}|#{cursor_x}|#{cursor_y};}"
+)
+_CONTROL_SUB_CMD = (
+    f"refresh-client -B '{_CONTROL_SUB_NAME}::{_CONTROL_SUB_FORMAT}'\n"
+    f"display-message -p '{_CONTROL_SUB_FORMAT}'\n"
+)
+_CONTROL_FAIL_BACKOFF_S = 10.0
+_CONTROL_EMPTY_BACKOFF_S = 0.5
 
 
 class TmuxError(RuntimeError):
@@ -193,6 +209,20 @@ class Tmux:
             act = _int(parts[4])
             out[parts[0]] = Pane(parts[0], parts[1] == "1", _int(parts[2]) if parts[1] == "1" else None,
                                  _int(parts[3]), float(act) if act else None, _int(parts[5]) or 0)
+        if any(pane.attached > 0 for pane in out.values()):
+            cp = self.run("list-clients", "-F", _CLIENT_FORMAT, check=False)
+            if cp.returncode == 0:
+                clines = cp.stdout.splitlines()
+                if not clines or all(len(line.split("\t")) == 2 for line in clines):
+                    non_ctrl: dict[str, int] = {}
+                    for cline in clines:
+                        sname, is_ctrl = cline.split("\t")
+                        if is_ctrl != "1":
+                            non_ctrl[sname] = non_ctrl.get(sname, 0) + 1
+                    for sname, pane in list(out.items()):
+                        attached = non_ctrl.get(sname, 0)
+                        if pane.attached != attached:
+                            out[sname] = Pane(pane.session, pane.dead, pane.status, pane.pid, pane.activity, attached)
         return out
 
     def session_name(self, name: str) -> str | None:
@@ -236,3 +266,279 @@ class Tmux:
         None when the pane cannot be read. Never sends keys."""
         p = self.run("capture-pane", "-p", "-t", f"={name}:", check=False)
         return p.stdout if p.returncode == 0 else None
+
+
+def _parse_subscription_snapshot(payload: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in payload.split(";"):
+        if not item:
+            continue
+        name, sep, sig = item.partition("=")
+        if sep and name:
+            out[name] = sig
+    return out
+
+
+class TmuxControlWatcher:
+    """One read-only tmux control-mode client (`-C attach-session -r -f read-only,ignore-size,no-output`)
+    subscribed to server-wide pane state (`refresh-client -B`). Tracks per-session pane signature
+    changes across attached and unattached sessions, never affects window sizing, never streams raw
+    pane output bytes, and never sends keys."""
+
+    def __init__(
+        self,
+        tmux: Tmux,
+        *,
+        on_event: Callable[[], None] | None = None,
+        fail_backoff_s: float = _CONTROL_FAIL_BACKOFF_S,
+    ) -> None:
+        self.tmux = tmux
+        self.socket_path = tmux.socket_path()
+        self._on_event = on_event
+        self._fail_backoff_s = float(fail_backoff_s)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+        self._subscribed = False
+        self._ever_subscribed_this_conn = False
+        self._retry_after = 0.0
+        self._last_snapshot: dict[str, str] | None = None
+        self._seen_sessions: set[str] = set()
+        self._pending_changed: set[str] = set()
+        self._pending_removed: set[str] = set()
+        self._pending_structural = False
+
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            return self._subscribed and self._proc is not None and self._proc.poll() is None
+
+    def ensure_connected(self) -> bool:
+        """Start the control-mode client unless one is already running or backed off."""
+        if self._stop.is_set() or not self.socket_path.exists():
+            return False
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self._subscribed
+            old_thread = self._thread
+            self._thread = None
+            if time.monotonic() < self._retry_after:
+                return False
+        if old_thread is not None:
+            old_thread.join(timeout=1.0)
+        if self._stop.is_set():
+            return False
+
+        env = {k: v for k, v in self.tmux.env.items() if k != "TMUX"}
+        argv = self.tmux.argv("-C", "attach-session", "-r", "-f", "read-only,ignore-size,no-output")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError:
+            with self._lock:
+                self._retry_after = time.monotonic() + self._fail_backoff_s
+            return False
+
+        with self._lock:
+            if not self._stop.is_set():
+                self._proc = proc
+                self._subscribed = False
+                self._ever_subscribed_this_conn = False
+                thread = threading.Thread(
+                    target=self._reader_loop,
+                    args=(proc,),
+                    name=f"tmux-control-{self.tmux.socket}",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+                return False
+
+        self._terminate_proc(proc)
+        self._close_proc_pipes(proc)
+        return False
+
+    def drain(self) -> tuple[frozenset[str], frozenset[str], bool, frozenset[str]]:
+        """Return and clear pending `(changed, removed, structural)` plus the latest known sessions."""
+        with self._lock:
+            changed = frozenset(self._pending_changed)
+            removed = frozenset(self._pending_removed)
+            structural = self._pending_structural
+            seen = frozenset(self._seen_sessions)
+            self._pending_changed.clear()
+            self._pending_removed.clear()
+            self._pending_structural = False
+        return changed, removed, structural, seen
+
+    def _handle_snapshot(self, current: dict[str, str]) -> None:
+        with self._lock:
+            prev = self._last_snapshot
+            first_ever = prev is None
+            if prev is None:
+                changed: set[str] = set()
+                removed: set[str] = set()
+                structural = False
+            else:
+                changed = {s for s, sig in current.items() if prev.get(s) != sig}
+                removed = set(prev) - set(current)
+                structural = bool(removed) or any(s not in prev for s in current)
+                if not structural:
+                    for s in changed:
+                        old_dead = (prev[s].split("|")[1:2] or [""])[0]
+                        new_dead = (current[s].split("|")[1:2] or [""])[0]
+                        if old_dead != new_dead:
+                            structural = True
+                            break
+            self._last_snapshot = current
+            self._subscribed = True
+            self._ever_subscribed_this_conn = True
+            self._seen_sessions = set(current)
+            if changed:
+                self._pending_changed.update(changed)
+            if removed:
+                self._pending_removed.update(removed)
+            if structural:
+                self._pending_structural = True
+            notify = first_ever or bool(changed or removed or structural)
+        if notify and self._on_event is not None:
+            self._on_event()
+
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        in_block = False
+        block_flags = ""
+        block_lines: list[str] = []
+        cmd_blocks_done = 0
+        sub_error = False
+        empty_server_error = False
+        prefix = f"%subscription-changed {_CONTROL_SUB_NAME} "
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(_CONTROL_SUB_CMD)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                return
+
+            for raw_line in proc.stdout:
+                if self._stop.is_set():
+                    break
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith("%begin "):
+                    parts = line.split()
+                    in_block = True
+                    block_flags = parts[3] if len(parts) >= 4 else ""
+                    block_lines.clear()
+                    continue
+                if line.startswith("%end "):
+                    in_block = False
+                    if block_flags == "1":
+                        cmd_blocks_done += 1
+                        if cmd_blocks_done == 2 and not self._subscribed:
+                            payload = "\n".join(block_lines).strip()
+                            self._handle_snapshot(_parse_subscription_snapshot(payload))
+                    block_lines.clear()
+                    block_flags = ""
+                    continue
+                if line.startswith("%error "):
+                    in_block = False
+                    if any("no sessions" in bl.lower() for bl in block_lines):
+                        empty_server_error = True
+                    block_lines.clear()
+                    block_flags = ""
+                    if not self._subscribed:
+                        sub_error = True
+                        break
+                    continue
+                if in_block:
+                    block_lines.append(line)
+                    continue
+                if line.startswith("%exit"):
+                    break
+                if line.startswith("%sessions-changed"):
+                    with self._lock:
+                        self._pending_structural = True
+                    if self._on_event is not None:
+                        self._on_event()
+                    continue
+                if line.startswith(prefix):
+                    idx = line.find(" : ")
+                    if idx != -1:
+                        payload = line[idx + 3:]
+                    elif line.endswith(" :"):
+                        payload = ""
+                    else:
+                        continue
+                    self._handle_snapshot(_parse_subscription_snapshot(payload))
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._terminate_proc(proc)
+            self._close_proc_pipes(proc)
+            with self._lock:
+                was_subscribed = self._ever_subscribed_this_conn
+                if self._proc is proc:
+                    self._proc = None
+                self._subscribed = False
+                if was_subscribed:
+                    self._last_snapshot = {}
+                    self._seen_sessions.clear()
+                    self._pending_structural = True
+                elif not self._stop.is_set():
+                    delay = _CONTROL_EMPTY_BACKOFF_S if empty_server_error else (
+                        self._fail_backoff_s if sub_error else _CONTROL_FAIL_BACKOFF_S
+                    )
+                    self._retry_after = time.monotonic() + delay
+            if not self._stop.is_set() and was_subscribed and self._on_event is not None:
+                self._on_event()
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+        if proc.stdin is not None:
+            with suppress(OSError, ValueError):
+                proc.stdin.close()
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        proc.kill()
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=2.0)
+
+    @staticmethod
+    def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with suppress(OSError, ValueError):
+                    pipe.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            proc = self._proc
+            thread = self._thread
+        if proc is not None:
+            self._terminate_proc(proc)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        with self._lock:
+            self._proc = None
+            self._thread = None
+            self._subscribed = False
