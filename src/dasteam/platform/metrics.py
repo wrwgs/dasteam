@@ -163,6 +163,36 @@ def platform_id() -> str:
     return f"{platform.system()}-{platform.machine()}"
 
 
+def cpu_model() -> str | None:
+    """The CPU's model name (`/proc/cpuinfo` on Linux, `machdep.cpu.brand_string` on macOS); None
+    where the system names none (Linux on arm64)."""
+    if sys.platform == "linux":
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    key, _, value = line.partition(":")
+                    if key.strip() == "model name":
+                        return value.strip() or None
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        try:
+            buf = ctypes.create_string_buffer(256)
+            size = ctypes.c_size_t(ctypes.sizeof(buf))
+            if _darwin_libsystem().sysctlbyname(b"machdep.cpu.brand_string", buf, ctypes.byref(size), None, 0) == 0:
+                return buf.value.decode("utf-8", errors="replace").strip() or None
+        except (OSError, AttributeError):
+            return None
+    return None
+
+
+def machine_identity() -> str:
+    """The hardware a speed was measured on: platform, logical CPUs and, where known, the CPU model
+    (`Linux-x86_64, 32 CPUs, <model>`)."""
+    model = cpu_model()
+    return f"{platform_id()}, {os.cpu_count() or 1} CPUs" + (f", {model}" if model else "")
+
+
 def boot_id() -> str:
     if sys.platform == "linux":
         p = Path("/proc/sys/kernel/random/boot_id")

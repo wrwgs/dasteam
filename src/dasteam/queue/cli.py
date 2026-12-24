@@ -1729,9 +1729,11 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             "capabilities": val.get("capabilities"),
             "only": val.get("only") or [],  # it takes only shards that require one of these
             "secret_env": val.get("secret_env"),  # how many variables it keeps from its shards as secrets
-            # Its single-thread speed measured at its start, and its timeout factor (`speed.py`).
-            "bench_s": val.get("bench_s"),
+            # Its single-thread speed (the stored minimum; before the dispatcher stored one, what
+            # its worker measured), its timeout factor and that factor before its bounds (`speed.py`).
+            "bench_s": speeds.bench(parts[1]) or val.get("bench_s"),
             "timeout_factor": round(speeds.factor(parts[1], reference), 3),
+            "bench_ratio": None if (ratio := speeds.ratio(parts[1], reference)) is None else round(ratio, 3),
         })
         if val.get("cache_prune"):
             items[-1]["cache_prune"] = val["cache_prune"]
@@ -1761,7 +1763,9 @@ def cmd_workers(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         only = f" only={','.join(it['only'])}" if it["only"] else ""
         plat = f" {it['platform']}" if it.get("platform") else ""
         sec = f" secret-env={it['secret_env']}" if it.get("secret_env") is not None else ""  # None: an older worker
-        bench = (f" bench={float(it['bench_s']):.3f}s x{it['timeout_factor']:.2f}" if it.get("bench_s")
+        capped = (f" (cap; bench is {it['bench_ratio']:.1f}x)"
+                  if (it["bench_ratio"] or 0.0) > it["timeout_factor"] else "")
+        bench = (f" bench={float(it['bench_s']):.3f}s x{it['timeout_factor']:.2f}{capped}" if it.get("bench_s")
                  else " bench=measuring")
         print(
             f"{it['name']:<14} {st:<12}{code}{plat}{bench} run={it['running']} "

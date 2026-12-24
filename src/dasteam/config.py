@@ -145,7 +145,7 @@ class QueueConfig:
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     tree_prepare_timeout_s: float = 600.0  # separate limit for a run's checkout preparation on a worker
     # The machine whose seconds the queue's timeouts are written in (`queue/speed.py`): each
-    # machine scales them by its measured speed against this one's, never below 1. None: no
+    # machine scales them by its measured speed against this one's, never below 1 nor above 3. None: no
     # scaling (factor 1 everywhere).
     timeout_reference: str | None = None
     # The git server (`queue/source.py`): the directory of the bare repositories on the

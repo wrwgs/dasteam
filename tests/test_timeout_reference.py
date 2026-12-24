@@ -1,20 +1,22 @@
 """Timeouts in seconds of the queue's reference machine (`queue/speed.py`, docs/queue.md
 "Timeouts per machine"): each machine scales them by its measured single-thread speed against the
-reference's, never below 1; the effective timeout is fixed at placement and recorded on the
-attempt; the stored speeds keep the factor defined while the reference is offline and follow a
-machine through `rename-machine`; no reference named is today's behaviour."""
+reference's, never below 1 nor above 3; a machine's speed is the minimum of its measurements of 7
+days on the same hardware, taken every 30 minutes; the effective timeout is fixed at placement and
+recorded on the attempt; the stored speeds keep the factor defined while the reference is offline
+and follow a machine through `rename-machine`; no reference named is today's behaviour."""
 
 from __future__ import annotations
 
 import dataclasses
 import io
 import json
+import random
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +24,7 @@ from typing import Any
 
 from dasteam.config import QueueConfig, load_config, _merge_queue_cfg
 from dasteam.daemon.monitor import EVENT_ALERT_TTL_MIN
+from dasteam.platform import metrics
 from dasteam.queue import cli as queue_cli, speed
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
@@ -35,18 +38,22 @@ from cluster import COORDINATOR, Cluster
 from test_git_source import submit_commit
 
 REF = "refhost"  # the reference machine: never online in these tests, only stored
+DAY = 86400.0
 
 
 class _Measured:
     """A worker's speed probe that has measured `bench_s` at `at` (`speed.SpeedProbe`)."""
 
     def __init__(self, bench_s: float, at: float) -> None:
-        self._r = (bench_s, at)
+        self._r = speed.Measurement(bench_s, at, "this machine")
 
     def start(self) -> None:
         pass
 
-    def result(self) -> tuple[float, float]:
+    def stop(self) -> None:
+        pass
+
+    def result(self) -> speed.Measurement:
         return self._r
 
 
@@ -63,6 +70,14 @@ class FactorTests(unittest.TestCase):
         self.assertEqual(table.factor("slow", None), 1.0)  # no reference: today's behaviour
         self.assertEqual(table.factor("slow", "unmeasured"), 1.0)  # a reference never measured
         self.assertEqual(table.factor("new", REF), 1.0)  # a machine not measured yet
+
+    def test_factor_is_capped_at_three(self) -> None:
+        self.assertEqual(speed.factor_of(1.0, 0.2), 3.0)
+        self.assertEqual(speed.factor_of(0.62, 0.2), 3.0)
+        self.assertAlmostEqual(speed.factor_of(0.58, 0.2), 2.9)
+        self.assertEqual(speed.factor_of(0.04, 0.2), 1.0)  # five times faster: still 1
+        table = speed.SpeedTable({REF: {"bench_s": 0.2, "at": 1.0}, "slow": {"bench_s": 1.0, "at": 1.0}})
+        self.assertEqual((table.factor("slow", REF), table.ratio("slow", REF)), (3.0, 5.0))
 
     def test_the_factors_of_our_machines_against_alo_dev2(self) -> None:
         """The config line that names the reference, and the speeds the workers measured: each
@@ -126,11 +141,129 @@ class FactorTests(unittest.TestCase):
         probe = speed.SpeedProbe()
         probe.start()
         got = probe.wait(30.0)
+        probe.stop()
         self.assertIsNotNone(got)
-        bench, at = got
+        bench, at, _ = got
         self.assertGreater(bench, 0.0)
         self.assertLess(time.monotonic() - t0, 3.0 * 3)  # under 3 s on our machines; slack for a loaded host
         self.assertAlmostEqual(at, time.time(), delta=60.0)
+
+
+class ProbeTests(unittest.TestCase):
+    """The worker's probe measures at its start and every 30 minutes until it is stopped."""
+
+    def test_measures_again_every_half_hour_until_stopped(self) -> None:
+        now = [1000.0]
+        benches = iter([0.455, 0.353, 0.401])
+        rested: list[float] = []
+        seen: list[speed.Measurement | None] = []
+
+        def rest(interval_s: float) -> bool:  # the wait between two measurements, on a fake clock
+            seen.append(probe.result())
+            rested.append(interval_s)
+            now[0] += interval_s
+            return len(rested) == 3  # stopped during the third wait
+
+        probe = speed.SpeedProbe(lambda: next(benches), clock=lambda: now[0], rest=rest)
+        self.assertIsNone(probe.result())
+        probe.start()
+        probe._thread.join(30.0)
+        self.assertFalse(probe._thread.is_alive())
+        self.assertEqual(rested, [1800.0] * 3)
+        self.assertEqual([(m.bench_s, m.at) for m in seen], [(0.455, 1000.0), (0.353, 2800.0), (0.401, 4600.0)])
+        self.assertEqual({m.identity for m in seen}, {metrics.machine_identity()})
+
+    def test_stop_ends_the_wait(self) -> None:
+        probe = speed.SpeedProbe(lambda: 0.3)  # its own wait, of 30 minutes
+        probe.start()
+        self.assertEqual(probe.wait(30.0).bench_s, 0.3)
+        self.assertTrue(probe._thread.is_alive())
+        probe.stop()
+        probe._thread.join(30.0)
+        self.assertFalse(probe._thread.is_alive())
+
+    def test_the_worker_stops_its_probe_and_publishes_the_hardware(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            cfg.queues["testq"] = QueueConfig(name="testq", git_root=str(Path(td) / "git"))
+            store = LocalStore(cfg)
+            try:
+                with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                    worker = c.workers[COORDINATOR]
+                    worker._speed = speed.SpeedProbe(lambda: 0.3)
+                    worker._speed.start()
+                    worker._speed.wait(30.0)
+                    published = []
+                    tick = worker.tick
+                    with mock.patch.object(worker, "tick", lambda: published.append(tick())), \
+                            redirect_stderr(io.StringIO()):
+                        worker.serve(once=True)
+                    self.assertEqual((published[0]["bench_s"], published[0].get("bench_identity")),
+                                     (0.3, metrics.machine_identity()))
+                    worker._speed._thread.join(30.0)
+                    self.assertFalse(worker._speed._thread.is_alive())
+            finally:
+                store.close()
+
+    def test_identity_names_platform_cpus_and_model(self) -> None:
+        with mock.patch.object(metrics, "platform_id", lambda: "Linux-x86_64"), \
+                mock.patch.object(metrics.os, "cpu_count", lambda: 32):
+            with mock.patch.object(metrics, "cpu_model", lambda: "A CPU"):
+                self.assertEqual(metrics.machine_identity(), "Linux-x86_64, 32 CPUs, A CPU")
+            with mock.patch.object(metrics, "cpu_model", lambda: None):  # Linux on arm64 names none
+                self.assertEqual(metrics.machine_identity(), "Linux-x86_64, 32 CPUs")
+
+
+class WindowTests(unittest.TestCase):
+    """A machine's speed is the minimum of its measurements of the last 7 days."""
+
+    def _table(self, *measured: tuple[float, float], identity: str | None = "hw") -> speed.SpeedTable:
+        """The table after `measured` (days, bench_s) of the machine `m`, through its stored form."""
+        table = speed.SpeedTable({})
+        for day, bench in measured:
+            table = table.with_measurement("m", speed.Measurement(bench, day * DAY, identity))
+            table = speed.SpeedTable.from_record(json.loads(json.dumps(table.to_record())))
+        return table
+
+    def test_only_a_faster_measurement_moves_it(self) -> None:
+        self.assertEqual(self._table((1.0, 0.353), (1.5, 0.455)).bench("m"), 0.353)
+        self.assertEqual(self._table((1.0, 0.455), (1.5, 0.353)).bench("m"), 0.353)
+
+    def test_a_minimum_expires_after_seven_days(self) -> None:
+        early = ((0.0, 0.30), (3.0, 0.36), (4.0, 0.34), (5.0, 0.40))
+        self.assertEqual(self._table(*early, (7.0, 0.45)).bench("m"), 0.30)  # exactly 7 days old: still in it
+        self.assertEqual(self._table(*early, (8.0, 0.45)).bench("m"), 0.34)  # the best of the last 7 days
+        self.assertEqual(self._table(*early, (30.0, 0.45)).bench("m"), 0.45)
+
+    def test_it_is_the_exact_minimum_of_the_window(self) -> None:
+        rng = random.Random(6282)
+        half_hour = 1800.0
+        table, taken, longest = speed.SpeedTable({}), [], 0
+        for i in range(1000):  # three weeks, one measurement per 30 minutes
+            at, bench = i * half_hour, round(0.35 + rng.random() * 0.1, 4)
+            taken.append((at, bench))
+            table = table.with_measurement("m", speed.Measurement(bench, at, "hw"))
+            self.assertEqual(table.bench("m"), min(b for t, b in taken if t >= at - 7 * DAY))
+            longest = max(longest, 1 + len(table.machines["m"].get("later", ())))
+        self.assertLess(longest, 30)  # of the 337 measurements in the window
+
+    def test_other_hardware_starts_anew(self) -> None:
+        table = self._table((1.0, 0.30), (1.1, 0.35))
+        same = table.with_measurement("m", speed.Measurement(0.45, 1.2 * DAY, "hw"))
+        self.assertEqual(same.bench("m"), 0.30)
+        other = table.with_measurement("m", speed.Measurement(0.45, 1.2 * DAY, "other hw"))
+        self.assertEqual(dict(other.machines["m"]), {"bench_s": 0.45, "at": 1.2 * DAY, "identity": "other hw"})
+        # A worker from before the identity publishes none: that is no change of the hardware.
+        unknown = table.with_measurement("m", speed.Measurement(0.45, 1.2 * DAY, None))
+        self.assertEqual((unknown.bench("m"), unknown.machines["m"]["identity"]), (0.30, "hw"))
+
+    def test_an_entry_from_before_the_window_is_a_window_of_one(self) -> None:
+        old = {"machines": {"m": {"bench_s": 0.30, "at": 1.0 * DAY}}, "reference": REF}
+        table = speed.SpeedTable.from_record(old)
+        self.assertEqual(table.to_record(), old)
+        higher = table.with_measurement("m", speed.Measurement(0.45, 2.0 * DAY, "hw"))
+        self.assertEqual((higher.bench("m"), higher.machines["m"]["identity"]), (0.30, "hw"))
+        self.assertEqual(higher.with_measurement("m", speed.Measurement(0.46, 8.5 * DAY, "hw")).bench("m"), 0.45)
 
 
 class ConfigTests(unittest.TestCase):
@@ -191,6 +324,21 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((got["worker_keys_deleted"], got["speed_of"]), ([], ["default", "other"]))
         self.assertNotIn("moderato", self._speeds().machines)
 
+    def test_rename_carries_the_window_and_the_hardware(self) -> None:
+        entry = {"bench_s": 0.36, "at": 5.0, "later": [[6.0, 0.4], [7.0, 0.45]], "identity": "hw"}
+        self.store.set_queue_meta(queue_name="default", key=speed.META_KEY,
+                                  value=speed.SpeedTable({"adagio": entry}).to_record())
+        self.store.set_queue_meta(queue_name="default", key=worker_state_key("adagio"), value={"t": 0.0})
+        conn = self.store._connect()
+        try:  # its worker stopped long ago
+            conn.execute("UPDATE queue_meta SET updated_at = updated_at - 600 WHERE key LIKE 'worker:%'")
+        finally:
+            conn.close()
+        self.store.rename_machine(old="adagio", new="largo", at=100.0)
+        self.assertEqual(dict(self._speeds().machines), {"largo": entry})
+        self.store.forget_machine(name="largo")
+        self.assertEqual(dict(self._speeds().machines), {})
+
     def test_migration_52_to_53_adds_attempt_timeout(self) -> None:
         self.store.close()
         conn = sqlite3.connect(self.cfg.db_path)
@@ -205,7 +353,7 @@ class StoreTests(unittest.TestCase):
 
 
 class RecordSpeedsTests(unittest.TestCase):
-    """The dispatcher keeps each machine's latest speed in the store and alerts once on a change."""
+    """The dispatcher keeps each machine's speed in the store and alerts once when it moves."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -224,25 +372,66 @@ class RecordSpeedsTests(unittest.TestCase):
     def _alerts(self) -> list[dict[str, Any]]:
         return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == speed.ALERT_KIND]
 
-    def test_newer_measurement_replaces_and_a_large_change_alerts_once(self) -> None:
+    def _record(self, bench: float, day: float, identity: str = "hw") -> None:
+        self.disp._record_speeds({"adagio": {"bench_s": bench, "bench_at": day * DAY, "bench_identity": identity},
+                                  "old": {"t": 1.0}})
+
+    def test_the_minimum_is_stored_and_a_large_move_of_it_alerts_once(self) -> None:
         self.store.set_queue_meta(queue_name="default", key=speed.META_KEY, value=speed.SpeedTable(
             {REF: {"bench_s": 0.2, "at": 1.0}}).to_record())
-        self.disp._record_speeds({"adagio": {"bench_s": 0.3, "bench_at": 10.0}, "old": {"t": 1.0}})
-        self.assertAlmostEqual(self.disp._speeds.factor("adagio", REF), 1.5)
+        self._record(0.40, 1.0)  # a start under load
+        self.assertAlmostEqual(self.disp._speeds.factor("adagio", REF), 2.0)
         self.assertEqual(self._speeds_stored().reference, REF)  # `queue workers` shows it on any machine
         self.assertEqual(self._alerts(), [])  # a first measurement is no change
-        self.disp._record_speeds({"adagio": {"bench_s": 0.33, "bench_at": 20.0}})  # +10%: recorded, no alert
-        self.assertEqual(self.disp._speeds.bench("adagio"), 0.33)
-        self.assertEqual(self._alerts(), [])
-        self.disp._record_speeds({"adagio": {"bench_s": 0.40, "bench_at": 30.0}})  # +21%
+        self._record(0.60, 1.1)  # +50%: load, not the machine
+        self.assertEqual((self.disp._speeds.bench("adagio"), self._alerts()), (0.40, []))
+        self._record(0.36, 1.2)  # -10%: recorded, no alert
+        self.assertEqual((self.disp._speeds.bench("adagio"), self._alerts()), (0.36, []))
+        self._record(0.30, 1.3)  # -17%
         [alert] = self._alerts()
-        self.assertIn("machine adagio: single-thread speed moved +21%", alert["detail"])
-        self.assertIn("timeout factor x1.65 -> x2.00 against refhost", alert["detail"])
-        self.disp._record_speeds({"adagio": {"bench_s": 0.40, "bench_at": 30.0}})  # the same state again
-        self.disp._record_speeds({"adagio": {"bench_s": 0.2, "bench_at": 25.0}})  # measured earlier: ignored
-        self.assertEqual(len(self._alerts()), 1)
-        self.assertEqual(self.disp._speeds.bench("adagio"), 0.40)
+        self.assertIn("machine adagio: single-thread time, the minimum of 7 days, moved -17% "
+                      "(bench 0.360 s -> 0.300 s)", alert["detail"])
+        self.assertIn("timeout factor x1.80 -> x1.50 against refhost", alert["detail"])
+        self._record(0.30, 1.3)  # the same state again
+        self._record(0.10, 1.25)  # measured earlier: ignored
+        self._record(0.60, 1.4)
+        [again] = self._alerts()
+        self.assertEqual((again["id"], again["detail"]), (alert["id"], alert["detail"]))
+        self.assertEqual(self._speeds_stored().bench("adagio"), 0.30)
         self.assertIn(speed.ALERT_KIND, EVENT_ALERT_TTL_MIN)  # it resolves itself
+
+    def test_other_hardware_replaces_the_minimum_and_alerts(self) -> None:
+        self._record(0.30, 1.0)
+        self._record(0.40, 1.05)
+        self.assertEqual((self._speeds_stored().bench("adagio"), self._alerts()), (0.30, []))
+        self._record(0.40, 1.1, identity="other hw")
+        self.assertEqual(self._speeds_stored().bench("adagio"), 0.40)
+        [alert] = self._alerts()
+        self.assertIn("moved +33%", alert["detail"])
+
+    def test_an_expired_minimum_gives_way_to_the_best_of_the_last_seven_days(self) -> None:
+        for day, bench, stored in ((0.0, 0.30, 0.30), (4.0, 0.34, 0.30), (7.0, 0.45, 0.30), (8.0, 0.45, 0.34)):
+            self._record(bench, day)
+            self.assertEqual(self._speeds_stored().bench("adagio"), stored)
+
+    def _workers(self) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            queue_cli.cmd_workers(args=SimpleNamespace(json=False), bg=None, config=self.cfg, qcfg=QueueConfig(),
+                                  queue_name="default", store=self.store)
+        return out.getvalue()
+
+    def test_queue_workers_shows_the_minimum_and_a_capped_factor(self) -> None:
+        self.store.set_queue_meta(queue_name="default", key=speed.META_KEY, value=speed.SpeedTable(
+            {REF: {"bench_s": 0.2, "at": 1.0}}).to_record())
+        for at, bench, shown in ((10.0, 1.0, "bench=1.000s x3.00 (cap; bench is 5.0x)"),
+                                 (20.0, 0.3, "bench=0.300s x1.50 run="),
+                                 (30.0, 0.4, "bench=0.300s x1.50 run=")):  # the minimum, not the last
+            state = {"t": time.time(), "bench_s": bench, "bench_at": at, "bench_identity": "hw"}
+            self.store.set_queue_meta(queue_name="default", key=worker_state_key("adagio"), value=state)
+            self.disp._record_speeds({"adagio": state})
+            self.assertIn(shown, self._workers())
+        self.assertEqual(self.disp._attempt_timeout({"timeout_s": 100.0}, "adagio").effective_s, 150.0)
 
     def test_queue_workers_shows_bench_and_factor(self) -> None:
         self.store.set_queue_meta(queue_name="default", key=speed.META_KEY, value=speed.SpeedTable(
@@ -250,12 +439,9 @@ class RecordSpeedsTests(unittest.TestCase):
         state = {"t": time.time(), "bench_s": 0.3, "bench_at": 10.0}
         self.store.set_queue_meta(queue_name="default", key=worker_state_key("adagio"), value=state)
         self.disp._record_speeds({"adagio": state})
-        out = io.StringIO()
-        with redirect_stdout(out):
-            queue_cli.cmd_workers(args=SimpleNamespace(json=False), bg=None, config=self.cfg, qcfg=QueueConfig(),
-                                  queue_name="default", store=self.store)
-        self.assertIn("timeouts in seconds of refhost (bench 0.200s)", out.getvalue())
-        self.assertIn("bench=0.300s x1.50", out.getvalue())
+        shown = self._workers()
+        self.assertIn("timeouts in seconds of refhost (bench 0.200s)", shown)
+        self.assertIn("bench=0.300s x1.50", shown)
 
     def test_reference_offline_keeps_its_stored_speed(self) -> None:
         self.disp._record_speeds({REF: {"bench_s": 0.2, "bench_at": 1.0}, "adagio": {"bench_s": 0.3, "bench_at": 1.0}})
