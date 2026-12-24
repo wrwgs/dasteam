@@ -692,36 +692,38 @@ const server = http.createServer((req, res) => {
       await page.locator(".tcard .xterm-cursor-pointer").waitFor({ state: "attached", timeout: 5000 });
       check(await page.locator(".tcard .xterm-cursor-pointer").count() > 0, `${text} shows xterm's hover pointer`);
       await page.mouse.down(); await page.mouse.up();
-      await page.waitForFunction(() => fileView.open && fileView.kind === "file" && fileView.path === "/workspace/documents/note.txt"
-                                    && document.querySelectorAll("#filebody .fl").length === 3);
+      await page.waitForFunction(() => [...fileCards.values()].some(fc => fc.open && fc.kind === "file" && fc.path === "/workspace/documents/note.txt")
+                                    && document.querySelectorAll(".fcard .filebody .fl").length === 3);
     };
+    const noteCard = page.locator('.fcard[data-file-card$=":/workspace/documents/note.txt"]');
     await write("read documents/note.txt:2:3 now\r\n");
     await clickLink("documents/note.txt:2:3");
-    check(await page.locator("#fileinfo").textContent() === "3 lines · line 2", "a terminal path opens at its line");
-    check(await page.locator("#filebody .fl.hit").getAttribute("data-n") === "2" && await page.locator("#filebody .fl.hit").textContent() === "beta\n",
+    check(await noteCard.locator(".fileinfo").textContent() === "3 lines · line 2", "a terminal path opens at its line");
+    check(await noteCard.locator(".filebody .fl.hit").getAttribute("data-n") === "2" && await noteCard.locator(".filebody .fl.hit").textContent() === "beta\n",
           "the target source line is highlighted in the real file view");
     const relative = requests.filter(r => r.kind === "file" && r.path === "documents/note.txt");
     check(relative.length === 1 && relative[0].token === "browser-token", "the path link preserves its relative path and page token in the file request");
-    await page.click("#fileclose");
-    await page.waitForFunction(() => !fileView.open);
+    await noteCard.locator(".fileclose").click();
+    await page.waitForFunction(() => fileCards.size === 0);
 
     const absoluteBefore = requests.filter(r => r.kind === "file" && r.path === "/workspace/documents/note.txt").length;
     await write("\u001b]8;;file:///workspace/documents/note.txt\u0007linked note\u001b]8;;\u0007\r\n");
     await clickLink("linked note");
-    check(await page.locator("#filebody .fl").count() === 3, "a file:// OSC 8 hyperlink opens the same real file view");
+    check(await noteCard.locator(".filebody .fl").count() === 3, "a file:// OSC 8 hyperlink opens the same real file view");
     const absolute = requests.filter(r => r.kind === "file" && r.path === "/workspace/documents/note.txt");
     check(absolute.length === absoluteBefore + 1 && absolute[absolute.length - 1].token === "browser-token",
           "the file:// link requests its absolute path with the page token");
 
-    const edit = page.locator("textarea.fedit");
-    const openEntry = name => page.locator("#filebody .fent").filter({ hasText: name }).click();
-    const startEdit = () => page.click("#fileedit");
-    const closeEditor = () => page.click("#fileclose");
+    const dirCard = page.locator('.fcard[data-file-card^="file:dir:"]');
+    const edit = noteCard.locator("textarea.fedit");
+    const openEntry = name => dirCard.locator(".filebody .fent").filter({ hasText: name }).click();
+    const startEdit = (card = noteCard) => card.locator(".fileedit").click();
+    const closeEditor = (card = noteCard) => card.locator(".fileclose").click();
     await startEdit();
     check(await edit.inputValue() === note.text, "Edit starts with the original text, including its final newline");
-    check(await page.locator("#filesave").isDisabled(), "Save is disabled before an edit");
+    check(await noteCard.locator(".filesave").isDisabled(), "Save is disabled before an edit");
     await edit.fill("saved text\nwithout a final newline");
-    check(await page.locator("#filedirty").isVisible(), "editing marks unsaved changes");
+    check(await noteCard.locator(".filedirty").isVisible(), "editing marks unsaved changes");
     let prompt = "";
     const replyToPrompt = (accept) => page.once("dialog", dialog => {
       prompt = dialog.message();
@@ -732,75 +734,68 @@ const server = http.createServer((req, res) => {
     check(prompt.includes("unsaved changes") && await edit.inputValue() === "saved text\nwithout a final newline",
           "cancelling Close keeps the source and the draft");
     replyToPrompt(false);
-    const navigationRequests = requests.length;
-    await page.click("#filefiles");
-    check(requests.length === navigationRequests && await edit.isVisible(), "cancelling file navigation keeps the draft");
-    replyToPrompt(false);
     await page.evaluate(() => location.reload());
     check(await edit.isVisible(), "cancelling browser reload keeps the draft");
     await edit.press("Control+s");
-    await page.locator("#fileedit").waitFor();
+    await noteCard.locator(".fileedit").waitFor();
     check(requests.at(-1).kind === "save" && requests.at(-1).token === "browser-token"
           && requests.at(-1).path === "/workspace/documents/note.txt" && requests.at(-1).version === "first"
           && note.text === "saved text\nwithout a final newline", "Ctrl-S sends the path, version and editor bytes with the dashboard token");
-    await page.click("#filefiles");
+    await noteCard.locator(".filefiles").click();
+    await dirCard.waitFor();
+    await noteCard.locator(".fileclose").click();
     await openEntry("note.txt");
     await startEdit();
     check(await edit.inputValue() === note.text, "reopening the file fetches the saved text");
     await edit.fill("draft");
     note = { text: "changed elsewhere\n", version: "external" };
-    await page.click("#filesave");
-    await page.getByRole("button", { name: "Reload file" }).waitFor();
+    await noteCard.locator(".filesave").click();
+    await noteCard.getByRole("button", { name: "Reload file" }).waitFor();
     check(requests.at(-1).version === "first-next", "the next save uses the updated version");
-    check(await edit.inputValue() === "draft" && await page.getByText("The file changed on disk.", { exact: false }).isVisible()
-          && await page.locator("#filesave").isDisabled() && note.text === "changed elsewhere\n",
+    check(await edit.inputValue() === "draft" && await noteCard.getByText("The file changed on disk.", { exact: false }).isVisible()
+          && await noteCard.locator(".filesave").isDisabled() && note.text === "changed elsewhere\n",
           "409 explains the conflict, keeps the draft and prevents overwriting");
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-    await page.getByRole("button", { name: "Copy changes" }).click();
+    await noteCard.getByRole("button", { name: "Copy changes" }).click();
     check(await page.evaluate(() => navigator.clipboard.readText()) === "draft", "conflict copy writes the draft to the clipboard");
-    await page.getByText("Changes copied.", { exact: false }).waitFor();
+    await noteCard.getByText("Changes copied.", { exact: false }).waitFor();
     await edit.fill("newer draft");
-    const conflictMessage = page.getByText("The file changed on disk.", { exact: false });
+    const conflictMessage = noteCard.getByText("The file changed on disk.", { exact: false });
     check(await conflictMessage.isVisible(), "typing clears the notice for a completed copy");
     await page.evaluate(() => {
       navigator.clipboard.writeText = text => new Promise(resolve => {
         window.finishCopy = () => { resolve(); return text; };
       });
     });
-    await page.getByRole("button", { name: "Copy changes" }).click();
+    await noteCard.getByRole("button", { name: "Copy changes" }).click();
     await edit.fill("latest draft");
     check(await page.evaluate(() => window.finishCopy()) === "newer draft", "pending copy uses the draft at the time of the click");
-    check(await conflictMessage.isVisible() && await page.getByRole("button", { name: "Copy changes" }).isVisible()
-          && await page.getByRole("button", { name: "Reload file" }).isVisible(), "pending copy cannot report success for a newer draft or remove conflict actions");
-    const backEntries = await page.evaluate(() => fileView.history.length);
-    replyToPrompt(false);
-    await page.click("#fileback");
-    check(await edit.isVisible() && await page.evaluate(() => fileView.history.length) === backEntries, "cancelling Back keeps the history and draft");
+    check(await conflictMessage.isVisible() && await noteCard.getByRole("button", { name: "Copy changes" }).isVisible()
+          && await noteCard.getByRole("button", { name: "Reload file" }).isVisible(), "pending copy cannot report success for a newer draft or remove conflict actions");
     replyToPrompt(true);
-    await page.getByRole("button", { name: "Reload file" }).click();
-    await page.locator("#fileedit").waitFor();
-    check(await page.getByText("changed elsewhere", { exact: true }).isVisible(), "conflict reload shows the current saved file");
+    await noteCard.getByRole("button", { name: "Reload file" }).click();
+    await noteCard.locator(".fileedit").waitFor();
+    check(await noteCard.getByText("changed elsewhere", { exact: true }).isVisible(), "conflict reload shows the current saved file");
     await startEdit();
     await edit.fill("new uncommitted wording");
-    await page.click("#filediscard");
-    check(await page.getByText("changed elsewhere", { exact: true }).isVisible(), "Discard restores the saved view");
+    await noteCard.locator(".filediscard").click();
+    check(await noteCard.getByText("changed elsewhere", { exact: true }).isVisible(), "Discard restores the saved view");
 
-    await page.click("#filefiles");
     await openEntry("large.txt");
-    await page.getByText("file preview", { exact: true }).waitFor();
-    const reason = page.locator("#fileeditreason");
-    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
+    const largeCard = page.locator('.fcard[data-file-card$=":/workspace/documents/large.txt"]');
+    await largeCard.getByText("file preview", { exact: true }).waitFor();
+    const reason = largeCard.locator(".fileeditreason");
+    check(await largeCard.locator(".fileedit").isHidden() && await reason.isVisible()
           && (await reason.textContent()).includes("File is too large to edit")
-          && !(await page.locator("#fileinfo").textContent()).includes("File is too large to edit"),
+          && !(await largeCard.locator(".fileinfo").textContent()).includes("File is too large to edit"),
           "truncated files hide Edit and show the reason where Edit would be");
-    const largeBoxes = await page.evaluate(() => {
-      const elById = id => document.getElementById(id);
-      const box = id => elById(id).getBoundingClientRect();
+    const largeBoxes = await largeCard.evaluate(sec => {
+      const box = sel => sec.querySelector(sel).getBoundingClientRect();
       return {
-        adjacent: elById("fileedit").nextElementSibling === elById("fileeditreason")
-          && elById("fileeditreason").parentElement === elById("fileedit").parentElement,
-        files: box("filefiles"), reason: box("fileeditreason"), close: box("fileclose"),
-        header: document.querySelector("#sec-file > h2").getBoundingClientRect(),
+        adjacent: sec.querySelector(".fileedit").nextElementSibling === sec.querySelector(".fileeditreason")
+          && sec.querySelector(".fileeditreason").parentElement === sec.querySelector(".fileedit").parentElement,
+        files: box(".filefiles"), reason: box(".fileeditreason"), close: box(".fileclose"),
+        header: sec.querySelector("h2").getBoundingClientRect(),
       };
     });
     const visuallyAfter = (a, b) => b.top >= a.bottom - 1 || b.left >= a.right - 1;
@@ -808,45 +803,47 @@ const server = http.createServer((req, res) => {
           && visuallyAfter(largeBoxes.files, largeBoxes.reason) && visuallyAfter(largeBoxes.reason, largeBoxes.close)
           && largeBoxes.reason.right <= largeBoxes.header.right + 1,
           "the non-editable reason sits in the Edit button slot between Files and Close inside the header");
-    await page.click("#filefiles");
     await openEntry("outside.md");
-    await page.getByRole("heading", { name: "Outside", exact: true }).waitFor();
-    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
-          && (await reason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
+    const outsideCard = page.locator('.fcard[data-file-card$=":/workspace/documents/outside.md"]');
+    await outsideCard.getByRole("heading", { name: "Outside", exact: true }).waitFor();
+    const outReason = outsideCard.locator(".fileeditreason");
+    check(await outsideCard.locator(".fileedit").isHidden() && await outReason.isVisible()
+          && (await outReason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
           "outside Markdown files show the non-editable reason where Edit would be in rendered view");
-    await page.click("#filemode");
-    check(await page.locator("#fileedit").isHidden() && await reason.isVisible()
-          && (await reason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
+    await outsideCard.locator(".filemode").click();
+    check(await outsideCard.locator(".fileedit").isHidden() && await outReason.isVisible()
+          && (await outReason.textContent()) === "Read-only: outside the member's working directory or scratch folder",
           "outside Markdown files keep the non-editable reason visible in source view");
-    await page.click("#filefiles");
     await openEntry("guide.md");
-    await page.getByRole("heading", { name: "Guide", exact: true }).waitFor();
-    check(await page.locator("#fileedit").isHidden() && await reason.isHidden(), "rendered Markdown has no Edit button and no false reason");
-    await page.click("#filemode");
-    await startEdit();
-    check(await page.locator("#filesave").isDisabled(), "opening CRLF source does not mark it edited");
+    const guideCard = page.locator('.fcard[data-file-card$=":/workspace/documents/guide.md"]');
+    await guideCard.getByRole("heading", { name: "Guide", exact: true }).waitFor();
+    check(await guideCard.locator(".fileedit").isHidden() && await guideCard.locator(".fileeditreason").isHidden(), "rendered Markdown has no Edit button and no false reason");
+    await guideCard.locator(".filemode").click();
+    await startEdit(guideCard);
+    const guideEdit = guideCard.locator("textarea.fedit");
+    check(await guideCard.locator(".filesave").isDisabled(), "opening CRLF source does not mark it edited");
     const draft = "# Guide\n\nEdit documentation in the source view.\n\n"
       + "This line wraps in the editor when the card is narrow. ".repeat(9) + "\n";
-    await edit.fill(draft);
+    await guideEdit.fill(draft);
     const shots = process.env.DASTEAM_TEST_FILE_EDIT_SCREENSHOTS;
     const checkWidth = async (width, height, name) => {
       await page.setViewportSize({ width, height });
       if (shots) await page.screenshot({ path: path.join(shots, `file-edit-${name}.png`) });
-      check(await edit.evaluate(e => e.clientWidth === e.parentElement.clientWidth && e.scrollWidth === e.clientWidth),
+      check(await guideEdit.evaluate(e => e.clientWidth === e.parentElement.clientWidth && e.scrollWidth === e.clientWidth),
             `${name} editor fills the card and wraps long lines`);
       if (name === "phone") {
-        const layout = await page.evaluate(() => {
+        const layout = await guideCard.evaluate(sec => {
           window.scrollTo(1000, scrollY);
-          const card = document.getElementById("sec-file").getBoundingClientRect();
+          const card = sec.getBoundingClientRect();
           return { scrollX, left: card.left, right: card.right, viewport: document.documentElement.clientWidth };
         });
         check(layout.scrollX === 0 && layout.left >= 0 && layout.right <= layout.viewport,
               `phone page cannot scroll horizontally and the card fits the viewport: ${JSON.stringify(layout)}`);
       }
-      for (const id of ["#filesave", "#filediscard"]) {
-        const box = await page.locator(id).boundingBox();
+      for (const sel of [".filesave", ".filediscard"]) {
+        const box = await guideCard.locator(sel).boundingBox();
         check(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height,
-              `${name} ${id} is reachable in the header`);
+              `${name} ${sel} is reachable in the header`);
       }
     };
     await checkWidth(1440, 900, "desktop");

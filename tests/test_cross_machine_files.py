@@ -609,11 +609,11 @@ const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", 
 global.window = global;
 const markdownit = require(path.join(stat, "markdown-it.js"));
 const snap = { token };
-const fileView = { card: { machine: "machine-a" }, path: docPath };
+const fcDoc = { id: "file:host:machine-a:" + docPath, card: { machine: "machine-a" }, path: docPath };
 const calls = [];
 const openMachineFile = (machine, p, line, opts) => calls.push({ machine, path: p, line, opts });
 const openFile = (c, p, line, opts) => calls.push({ card: c, path: p, line, opts });
-const mdAnchor = a => calls.push({ anchor: a });
+const mdAnchor = (_fc, a) => calls.push({ anchor: a });
 eval(
   pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
   + fn("parseFileRef") + "\n"
@@ -647,12 +647,12 @@ for (const href of hrefs) {
   M.mdClick({
     target: { closest: () => ({ getAttribute: () => href }) },
     preventDefault() {},
-  });
+  }, fcDoc);
 }
 
 // Compute the image URL the same way mdRender does:
 const imgSrc = html.match(/<img\b[^>]*src="([^"]+)"/)[1];
-const imgUrl = M.fileUrl(fileView.card, "raw", { token: snap.token, path: M.fileResolve(decodeURIComponent(imgSrc)) });
+const imgUrl = M.fileUrl(fcDoc.card, "raw", { token: snap.token, path: M.fileResolve(decodeURIComponent(imgSrc), fcDoc.path) });
 process.stdout.write(JSON.stringify({ calls, imgUrl }));
 """
         res = subprocess.run(
@@ -774,18 +774,27 @@ const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", 
 class Node {
   constructor(tag, id = "") {
     this.tag = tag; this.id = id; this.hidden = false; this.disabled = false; this.readOnly = false;
-    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = "";
-    this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.on = {};
+    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = ""; this.className = "";
+    this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.on = {}; this.attrs = {}; this.dataset = {};
     this.classes = new Set();
     const classes = this.classes;
-    this.classList = { toggle(k, on) { on ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k) };
+    this.classList = { toggle(k, on) { on ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k), add: k => classes.add(k), remove: k => classes.delete(k) };
   }
-  replaceChildren(...kids) { this.children = kids.flat().filter(x => x != null); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v); }
+  replaceChildren(...kids) {
+    if (this.classes.has("filebody")) bodyReplaces.set(this, (bodyReplaces.get(this) || 0) + 1);
+    this.children = kids.flat().filter(x => x != null);
+  }
+  addEventListener(k, f) { (this.on[k] ||= []).push(f); }
   scrollIntoView() {}
+  focus() {}
+  remove() {}
+  querySelectorAll() { return []; }
 }
-const nodes = {};
-const getNode = id => nodes[id] || (nodes[id] = new Node("div", id));
-const document = { getElementById: getNode, visibilityState: "visible" };
+const bodyReplaces = new Map();
+const stored = {};
+const localStorage = { getItem: k => stored[k] ?? null, setItem: (k, v) => { stored[k] = String(v); } };
+const document = { activeElement: null, visibilityState: "visible" };
 const location = { hash: "" };
 const winListeners = {};
 const window = {
@@ -797,28 +806,33 @@ const dsheet = { hidden: false };
 let activePopup = "messages";
 const closeDetail = () => { detailClosed++; dsheet.hidden = true; };
 const setPopup = v => { if (v === null) popupClosed++; activePopup = v; };
-const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
-let bodyReplaces = 0;
-const replace = (id, ...kids) => { if (id === "filebody") bodyReplaces++; getNode(id).replaceChildren(...kids); };
 const el = (tag, attrs = {}, ...kids) => {
-  const n = new Node(tag); n.className = attrs.class || ""; n.textContent = attrs.text || "";
-  n.replaceChildren(...kids.flat().filter(k => k != null && typeof k === "object"));
+  const n = new Node(tag); n.className = attrs.class || "";
+  for (const c of n.className.split(/\s+/).filter(Boolean)) n.classes.add(c);
+  n.textContent = attrs.text || "";
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k !== "class" && k !== "text") n.setAttribute(k, v);
+  }
+  n.children = kids.flat().filter(k => k != null && typeof k === "object");
   return n;
 };
 let snap = null;
 const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({ render: t => t });
 const mdRender = (_lib, text) => el("div", { class: "mdview", text: "MD:" + text });
 const mdAnchor = () => {}, mdJump = () => {};
-const layoutApply = () => {}, layoutLeave = r => r, layoutUpdate = () => {};
+const layoutApply = () => {}, layoutLeave = r => r, layoutRename = r => r, layoutUpdate = () => {};
+const term = { cards: new Map() };
 
 let nextTimer = 0;
 const timers = new Map();
 const setTimeout = (f, ms) => { const id = ++nextTimer; timers.set(id, { f, ms }); return id; };
 const clearTimeout = id => { timers.delete(id); };
-const fireTimer = async () => {
-  assert.equal(timers.size, 1);
-  const [[id, t]] = [...timers.entries()];
-  timers.delete(id);
+const fireTimer = async id => {
+  const targetId = id ?? [...timers.keys()][0];
+  assert.ok(timers.has(targetId));
+  const t = timers.get(targetId);
+  timers.delete(targetId);
   await t.f();
 };
 
@@ -856,18 +870,22 @@ eval(
   + fn("formatFileHash") + "\n"
   + fn("parseFileHash") + "\n"
   + pick(/^const FILE_POLL_MS = .*$/m) + "\n"
-  + pick(/^const fileView = \{.*?^\};/ms) + "\n"
-  + pick(/^const fileHere = .*$/m) + "\n"
+  + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
+  + pick(/^const fileCards = .*$/m) + "\n"
+  + pick(/^const fileState = .*$/m) + "\n"
   + pick(/^const isMarkdown = .*$/m) + "\n"
   + pick(/^const fileDir = .*$/m) + "\n"
   + pick(/^const fileRoute = .*$/m) + "\n"
   + pick(/^const fileChanged = .*$/m) + "\n"
+  + pick(/^const fileAnyChanged = .*$/m) + "\n"
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
-  + ["fileGo", "setFileOpen", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
-     "filePollSchedule", "fileConflictActions", "fileSetDiskNotice", "filePollNow", "fileVisibilityChanged",
-     "openFile", "openMachineFile", "checkFileHash", "renderFile", "fileCanLeave", "fileEditReason",
-     "fileEditControls"].map(fn).join("\n")
-  + "\nglobalThis.U = { fileView, fileRoute, openMachineFile, checkFileHash, setFileOpen };"
+  + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
+     "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash", "renderFile",
+     "fileCanLeave", "fileEditReason", "fileEditControls"].map(fn).join("\n")
+  + "\nglobalThis.U = { fileCards, fileRoute, openMachineFile, checkFileHash, fileCardClose };"
 );
 
 (async () => {
@@ -885,39 +903,42 @@ eval(
   U.checkFileHash(false);
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
-  assert.equal(U.fileView.open, true);
-  assert.equal(texts.filepath, "worker-a:/w/notes.md");
-  assert.equal(getNode("filefiles").hidden, true, "Files button stays hidden for machine-only source");
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("filebody").children[0].textContent, "MD:# V1\n");
+  const fc1 = U.fileCards.get("file:host:worker-a:/w/notes.md");
+  assert.ok(fc1 && fc1.open);
+  assert.equal(fc1.els.path.textContent, "worker-a:/w/notes.md");
+  assert.equal(fc1.els.files.hidden, true, "Files button stays hidden for machine-only source");
+  assert.equal(fc1.els.edit.hidden, true);
+  assert.equal(fc1.els.body.children[0].textContent, "MD:# V1\n");
   assert.equal(detailClosed, 1, "opening machine file closes open detail popup");
   assert.equal(popupClosed, 1, "opening machine file closes active popup");
 
   // 3. Live ETag polling: 304 keeps DOM; 200 re-renders in place keeping scroll; 503 shows machine offline without wiping content:
-  getNode("filebody").scrollTop = 180;
-  getNode("filebody").scrollLeft = 10;
-  const before304 = bodyReplaces;
-  await fireTimer();
+  fc1.els.body.scrollTop = 180;
+  fc1.els.body.scrollLeft = 10;
+  const before304 = bodyReplaces.get(fc1.els.body) || 0;
+  await fireTimer(fc1.pollTimer);
   assert.equal(fetchLog.at(-1).inm, '"e1"');
-  assert.equal(bodyReplaces, before304);
+  assert.equal(bodyReplaces.get(fc1.els.body), before304);
 
   remoteFiles.set("/file/worker-a?/w/notes.md", { text: "# V2\nmore\n", etag: '"e2"' });
-  await fireTimer();
-  assert.equal(getNode("filebody").children[0].textContent, "MD:# V2\nmore\n");
-  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [180, 10]);
+  await fireTimer(fc1.pollTimer);
+  assert.equal(fc1.els.body.children[0].textContent, "MD:# V2\nmore\n");
+  assert.deepEqual([fc1.els.body.scrollTop, fc1.els.body.scrollLeft], [180, 10]);
 
   remoteFiles.set("/file/worker-a?/w/notes.md", { error: "Machine worker-a is offline", status: 503 });
-  await fireTimer();
-  assert.equal(getNode("filebody").children[0].textContent, "MD:# V2\nmore\n", "offline poll must not wipe content");
-  assert.match(texts.fileinfo, /machine offline/);
+  await fireTimer(fc1.pollTimer);
+  assert.equal(fc1.els.body.children[0].textContent, "MD:# V2\nmore\n", "offline poll must not wipe content");
+  assert.match(fc1.els.info.textContent, /machine offline/);
 
-  // 4. Opening a file on an offline machine shows clear error inside the open file card:
-  await U.openMachineFile("offline-box", "/tmp/x.txt", null);
-  assert.equal(U.fileView.open, true);
-  assert.equal(texts.filepath, "offline-box:/tmp/x.txt");
-  assert.match(getNode("filebody").children[0].textContent, /offline-box is offline/i);
+  // 4. Opening a file on an offline machine shows clear error inside its own open file card (leaving card 1 open):
+  const fcOff = await U.openMachineFile("offline-box", "/tmp/x.txt", null);
+  assert.equal(fcOff.open, true);
+  assert.equal(U.fileCards.size, 2);
+  assert.equal(fcOff.els.path.textContent, "offline-box:/tmp/x.txt");
+  assert.match(fcOff.els.body.children[0].textContent, /offline-box is offline/i);
 
-  U.setFileOpen(false);
+  U.fileCardClose(fc1);
+  U.fileCardClose(fcOff);
   assert.equal(timers.size, 0);
 })().catch(e => { console.error(e); process.exit(1); });
 """

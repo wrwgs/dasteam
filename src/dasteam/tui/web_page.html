@@ -662,11 +662,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
-  /* The file card is a bottom sheet. */
-  #sec-file { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
+  /* File cards open as bottom sheets on a phone; the active one sits on top. */
+  .fcard { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
-  #sec-file .x { font-size: 24px; min-width: 36px; min-height: 36px; }
-  #sec-file .fbtn { min-height: 36px; }
+  .fcard.ffocus { z-index: 5; }
+  .fcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  .fcard .fbtn { min-height: 36px; }
   #modelcard h3 { font-size: 12.5px; }
   .mwin button { font-size: 14.5px; padding: 6px 14px; }
   .mlink, #modelcard .mctl { font-size: 14px; }
@@ -750,7 +751,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     top: auto; max-height: calc(100dvh - max(48px, env(safe-area-inset-top, 0px))); }
   #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
-  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-file) > .cbody {
+  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, .fcard) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
@@ -883,29 +884,30 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-/* A file a terminal names (a path in its output or a file:// link): at its line, in the
-   file card, placed and sized like the other cards (docs/dashboard.md, "Layout"). */
-#sec-file { outline: none; }
-#sec-file > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
-#filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
-:is(#sec-file, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
-#sec-file .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
+/* File cards (`.fcard`, one per open file or directory explorer): placed and sized like
+   terminal cards (docs/dashboard.md, "Layout"). */
+.fcard { outline: none; }
+.fcard:focus-visible, .fcard.ffocus { border-color: var(--accent); }
+.fcard > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
+.fcard .filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
+:is(.fcard, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.fcard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
-#sec-file .fbtn:hover:not(:disabled) { border-color: var(--accent); }
-#sec-file .fbtn:disabled { color: var(--muted); cursor: default; }
-#sec-file #fileinfo { margin-right: auto; font-weight: 400; }
-#fileeditreason { font-size: 12px; font-weight: 500; color: var(--muted); border: 1px dashed var(--line);
+.fcard .fbtn:hover:not(:disabled) { border-color: var(--accent); }
+.fcard .fbtn:disabled { color: var(--muted); cursor: default; }
+.fcard .fileinfo { margin-right: auto; font-weight: 400; }
+.fcard .fileeditreason { font-size: 12px; font-weight: 500; color: var(--muted); border: 1px dashed var(--line);
   border-radius: 6px; padding: 2px 8px; overflow-wrap: anywhere; max-width: 100%; box-sizing: border-box; }
-#fileactions:not([hidden]) { display: inline-flex; gap: 6px; }
-#filedirty { color: var(--text); font-weight: 500; }
-#sec-file.editing #filebody { display: flex; flex-direction: column; }
+.fcard .fileactions:not([hidden]) { display: inline-flex; gap: 6px; }
+.fcard .filedirty { color: var(--text); font-weight: 500; }
+.fcard.editing .filebody { display: flex; flex-direction: column; }
 .fedit { display: block; box-sizing: border-box; width: 100%; flex: 1 1 auto; min-height: 12rem; resize: none;
   border: 0; padding: 10px 14px; background: var(--bg); color: var(--text); outline-offset: -2px;
   font: 14px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .fedit:focus { outline: 2px solid var(--accent); }
 .feditstatus { padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .feditstatus .fbtn { margin: 4px 8px 0 0; }
-#filepath a { color: var(--accent); text-decoration: none; } #filepath a:hover { text-decoration: underline; }
+.fcard .filepath a { color: var(--accent); text-decoration: none; } .fcard .filepath a:hover { text-decoration: underline; }
 /* The file explorer. */
 .flist { display: flex; flex-direction: column; padding: 4px 0; }
 .fent { display: grid; grid-template-columns: 1.4em minmax(0, 1fr) auto; gap: 6px; align-items: baseline; border: 0; background: none;
@@ -949,7 +951,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 :is(.mdview, .fsrc) .hljs-emphasis { font-style: italic; } :is(.mdview, .fsrc) .hljs-strong { font-weight: bold; }
 :is(.mdview, .fsrc) .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
 :is(.mdview, .fsrc) .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
-#filebody .tnote { padding: 10px 14px; }
+.fcard .filebody .tnote { padding: 10px 14px; }
 .fsrc { margin: 0; padding: 6px 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; counter-reset: none; }
 .fsrc .fl { display: block; padding-right: 14px; white-space: pre; }
 .fsrc .fl::before { content: attr(data-n); display: inline-block; width: 5.5ch; margin-right: 12px; padding-right: 6px;
@@ -1071,17 +1073,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-file" aria-label="file" tabindex="-1"><h2>
-  <button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button>
-  <span id="filepath"></span><span class="faint" id="fileinfo"></span>
-  <span id="filedirty" role="status" hidden>Unsaved changes</span>
-  <button type="button" class="fbtn" id="filemode" hidden></button>
-  <button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button>
-  <button type="button" class="fbtn" id="fileedit" hidden>Edit</button>
-  <span id="fileeditreason" hidden></span>
-  <span id="fileactions" hidden><button type="button" class="fbtn" id="filesave" aria-keyshortcuts="Control+S Meta+S">Save</button><button type="button" class="fbtn" id="filediscard">Discard</button></span>
-  <button type="button" class="x" id="fileclose" title="close (Esc)">×</button>
-</h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 </div>
 <div id="layoutline" hidden></div>
 <aside id="modelcard" aria-label="the model's status">
@@ -1244,11 +1235,11 @@ function applySettings(cfg) {
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
 const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
-const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
+const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : id];
 // A card whose body fills its height (a terminal, a file view) has no content height of its own.
-const cardFills = id => String(id).startsWith("term:") || id === "file";
-// A tab's own card: one that a tab shows by itself, not the browser (the file card, `fileView`).
-const cardOwn = id => id === "file";
+const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:");
+// A tab's own card: one that a tab shows by itself, not the browser (file cards, `fileCards`).
+const cardOwn = id => id === "file" || String(id).startsWith("file:");
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
@@ -1310,7 +1301,13 @@ function layoutShow(rec, id, height, opener, onPage = () => true) {
   let col = null, at = null;
   if (by) {
     const [i, j] = by, side = i + 1 < rec.cols.length ? i + 1 : i - 1;
-    [col, at] = j === 0 && side >= 0 ? [rec.cols[side], 0] : [rec.cols[i], j + 1];
+    if (j === 0 && side >= 0) {
+      col = rec.cols[side];
+      for (at = 0; at < col.cards.length && col.cards[at].id.startsWith("file:"); at++);
+    } else {
+      col = rec.cols[i];
+      for (at = j + 1; at < col.cards.length && col.cards[at].id.startsWith("file:"); at++);
+    }
   } else if (p) {
     col = rec.cols.find(c => c.id === p.col) || null;
     at = col ? Math.min(p.at, col.cards.length) : null;
@@ -1348,6 +1345,26 @@ function layoutLeave(rec, id) {
   rec = layoutCopy(rec);
   layoutHide(rec, id);
   return layoutTidy(rec, false);
+}
+// Re-key a placed or remembered card (e.g. a terminal's relative path resolved to its canonical path).
+function layoutRename(rec, oldId, newId) {
+  if (oldId === newId) return rec;
+  rec = layoutCopy(rec);
+  const remembered = rec.places[newId] || null;
+  for (const c of rec.cols) {
+    for (const x of c.cards) {
+      if (x.id === oldId) {
+        x.id = newId;
+        if (x.h == null && remembered && remembered.h != null) x.h = remembered.h;
+      }
+    }
+  }
+  if (remembered) delete rec.places[newId];
+  if (rec.places[oldId]) {
+    if (!rec.places[newId]) rec.places[newId] = rec.places[oldId];
+    delete rec.places[oldId];
+  }
+  return rec;
 }
 // Whether the page shows a column: one with a card shown, or one added with "+ Column" (kept); a
 // column holding only open terminal cards not shown waits off the page, as they do.
@@ -1834,7 +1851,6 @@ for (const b of document.querySelectorAll("[data-open-popup]")) {
 // The header's model chip opens the Model card (a popup, `data-open-popup`); its × closes it.
 document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
 document.getElementById("addclose").addEventListener("click", () => setPopup(null));
-document.getElementById("fileclose").addEventListener("click", () => setFileOpen(false));
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
@@ -3194,7 +3210,7 @@ document.addEventListener("keydown", e => {
     if (!dsheet.hidden) closeDetail();
     else if (card.key?.startsWith("machine:")) hideCard();
     else if (jobMenu.id !== null) closeJobMenu();
-    else if (fileView.open && document.getElementById("sec-file").contains(document.activeElement)) setFileOpen(false);
+    else if (fileCloseFocused()) {}
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
@@ -3769,47 +3785,232 @@ function termFileLinks(c) {
     },
   };
 }
-// The file card: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
-// relative path is taken from the member's working directory. Versioned source can be edited.
-// A Markdown file shows rendered (with a Source view): its links open in the card (Back returns),
-// its images come from the same host (`/raw`), and a line number lands on the block holding it.
-// It shows a file or, as the file explorer, a directory (`kind`); Back walks both.
+// File cards (`.fcard`, one per open file or directory explorer): each card reads either from a
+// host's confined file bridge (`/file/<machine>`) or a managed member's terminal bridge
+// (`/term/<topic>/<NAME>/file`), polls live independently on ETag while visible, closes only on
+// its own × (or Esc while focused), and survives page reloads via `localStorage`.
 const FILE_POLL_MS = 2500;
-const fileView = {
-  open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, etag: null,
-  at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false, diskNotice: "",
-  pendingHash: null, lastHash: null,
-};
-const fileHere = () => fileView.kind === "dir" ? { kind: "dir", card: fileView.card, path: fileView.path } : { kind: "file", card: fileView.card, path: fileView.path, at: fileView.at, mode: fileView.mode };
-function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, or a fresh start
-  if (!fileCanLeave()) return null;
-  filePollStop();
-  if (opts.back) fileView.history.pop();
-  else if (opts.push && fileView.path) fileView.history.push(fileHere());
-  else fileView.history = [];
-  Object.assign(fileView, { card: c, res: null, etag: null, edit: null, diskNotice: "" });
-  fileEditControls();
-  for (const id of ["filemode", "filefiles"]) document.getElementById(id).hidden = true;
-  document.getElementById("fileback").hidden = !fileView.history.length;
-  setFileOpen(true);
-  return ++fileView.seq;
-}
-// The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
-// be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
-function setFileOpen(on) {
-  if (!on) {
-    if (!fileCanLeave()) return;
-    filePollStop();
-    Object.assign(fileView, { edit: null, res: null, etag: null, diskNotice: "", seq: fileView.seq + 1 });
-    fileEditControls();
-    replace("filebody");
+const FILE_CARDS_STORAGE_KEY = "dasteam-file-cards";
+const fileCards = new Map();
+const fileState = { activeId: null, pendingHash: null, lastHash: null, restored: false, restoring: false };
+function fileNormalizePath(p) {
+  if (!p) return "";
+  const home = p === "~" || p.startsWith("~/");
+  const abs = p.startsWith("/");
+  const rest = home ? p.slice(2) : abs ? p.slice(1) : p;
+  const out = [];
+  for (const part of rest.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (out.length && out[out.length - 1] !== "..") out.pop();
+      else if (!abs && !home) out.push("..");
+    } else out.push(part);
   }
-  // Closed, or opened anew: out of the arrangement, its place kept; opened, it comes in next to its
-  // opener (layoutUpdate). A link followed in the open card leaves it where it is.
-  if (on !== fileView.open) layoutApply(r => layoutLeave(r, "file"));
-  fileView.open = on;
-  layoutUpdate();  // the card is placed or leaves
-  if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
+  if (home) return out.length ? "~/" + out.join("/") : "~";
+  if (abs) return "/" + out.join("/");
+  return out.join("/");
+}
+function fileCardKey(source, path, kind = "file") {
+  if (source && source.machine) return `file:host:${source.machine}:${fileNormalizePath(path)}`;
+  const topic = source ? source.topic : "";
+  const name = source ? source.name : "";
+  if (kind === "dir") return `file:dir:${topic}/${name}`;
+  return `file:term:${topic}/${name}:${fileNormalizePath(path)}`;
+}
+function fileSourceSpec(c) {
+  if (c && c.machine) return { machine: c.machine };
+  if (c && c.topic && c.name) return { topic: c.topic, name: c.name };
+  return null;
+}
+function fileSerializeCards() {
+  const out = [];
+  for (const fc of fileCards.values()) {
+    const source = fileSourceSpec(fc.card);
+    if (!source) continue;
+    out.push({
+      key: fc.id,
+      source,
+      kind: fc.kind,
+      path: fc.path || fc.rawPath || "",
+      at: fc.at ?? null,
+      mode: fc.mode || "source",
+    });
+  }
+  return out;
+}
+function filePersist() {
+  if (fileState.restoring) return;
+  try { localStorage.setItem(FILE_CARDS_STORAGE_KEY, JSON.stringify(fileSerializeCards())); } catch (e) {}
+}
+function fileLoadSavedCards() {
+  let raw = null;
+  try { raw = localStorage.getItem(FILE_CARDS_STORAGE_KEY); } catch (e) { return []; }
+  if (!raw) return [];
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch (e) { return []; }
+  if (!Array.isArray(parsed)) return [];
+  const out = [], seen = new Set();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const src = item.source;
+    if (!src || typeof src !== "object") continue;
+    let source = null;
+    if (typeof src.machine === "string" && FILE_MACHINE_RE.test(src.machine)) source = { machine: src.machine };
+    else if (typeof src.topic === "string" && src.topic && typeof src.name === "string" && src.name) source = { topic: src.topic, name: src.name };
+    if (!source) continue;
+    const kind = item.kind === "dir" && !source.machine ? "dir" : "file";
+    const path = typeof item.path === "string" ? item.path : "";
+    if (kind === "file" && !path) continue;
+    const key = fileCardKey(source, path, kind);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const at = Number.isInteger(item.at) && item.at > 0 ? item.at : null;
+    const mode = item.mode === "rendered" || item.mode === "source" ? item.mode : null;
+    out.push({ key, source, kind, path, at, mode });
+  }
+  return out;
+}
+function fileResolveSource(src) {
+  if (!src || src.machine) return src;
+  if (typeof term !== "undefined" && term && term.cards && typeof termId === "function") {
+    const live = term.cards.get(termId(src.topic, src.name.toLowerCase()));
+    if (live) return live;
+  }
+  return { topic: src.topic, name: src.name };
+}
+function fileCardMarkActive(fc) {
+  fileState.activeId = fc ? fc.id : null;
+  for (const other of fileCards.values()) {
+    if (other.box && other.box.classList) other.box.classList.toggle("ffocus", other === fc);
+  }
+}
+function fileFocusCard(fc) {
+  if (!fc || !fc.box) return;
+  fileCardMarkActive(fc);
+  if (typeof fc.box.scrollIntoView === "function") fc.box.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const target = fc.edit && fc.edit.editor ? fc.edit.editor : fc.box;
+  if (target && typeof target.focus === "function") {
+    try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+  }
+}
+function fileApplyLine(fc, at, anchor = null) {
+  if (!fc || fc.kind !== "file" || fc.edit) return;
+  fc.at = at ?? null;
+  if (!fc.res) return;
+  const md = isMarkdown(fc.path);
+  if (md && fc.mode === "rendered") {
+    for (const e of fc.els.body.querySelectorAll(".hit")) e.classList.remove("hit");
+    if (anchor) mdAnchor(fc, anchor);
+    else if (fc.at) mdJump(fc.els.body, fc.at);
+  } else {
+    const fls = fc.els.body.querySelectorAll(".fl");
+    fls.forEach((lineEl, i) => lineEl.classList.toggle("hit", i + 1 === fc.at));
+    const hit = fc.at && fls[Math.min(fc.at, fls.length) - 1];
+    if (hit) hit.scrollIntoView({ block: "center" });
+  }
+  fileUpdateInfo(fc);
+}
+function createFileCard(key, source, kind, opener = null) {
+  const els = {
+    back: el("button", { type: "button", class: "fbtn fileback", title: "back to the previous directory", text: "‹ Back" }),
+    path: el("span", { class: "filepath" }),
+    info: el("span", { class: "faint fileinfo" }),
+    dirty: el("span", { class: "filedirty", role: "status", text: "Unsaved changes" }),
+    mode: el("button", { type: "button", class: "fbtn filemode" }),
+    files: el("button", { type: "button", class: "fbtn filefiles", title: "the file's directory", text: "Files" }),
+    edit: el("button", { type: "button", class: "fbtn fileedit", text: "Edit" }),
+    editReason: el("span", { class: "fileeditreason" }),
+    save: el("button", { type: "button", class: "fbtn filesave", "aria-keyshortcuts": "Control+S Meta+S", text: "Save" }),
+    discard: el("button", { type: "button", class: "fbtn filediscard", text: "Discard" }),
+    close: el("button", { type: "button", class: "x fileclose", title: "close (Esc)", text: "×" }),
+    body: el("div", { class: "cbody filebody" }),
+  };
+  els.actions = el("span", { class: "fileactions" }, els.save, els.discard);
+  for (const node of [els.back, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions]) node.hidden = true;
+  const h2 = el("h2", {}, els.back, els.path, els.info, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions, els.close);
+  const grip = el("div", { class: "hgrip", title: "drag to size the card" });
+  const box = el("section", { class: "fcard", "data-file-card": key, "aria-label": kind === "dir" ? "files" : "file", tabindex: "-1" }, h2, els.body, grip);
+  const fc = {
+    id: key, open: true, card: source, opener, seq: 0, kind, path: "", rawPath: "", text: "", res: null,
+    etag: null, at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false,
+    diskNotice: "", box, els,
+  };
+  els.edit.addEventListener("click", () => fileStartEdit(fc));
+  els.save.addEventListener("click", () => fileSave(fc));
+  els.discard.addEventListener("click", () => {
+    const edit = fc.edit;
+    fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag);
+  });
+  els.mode.addEventListener("click", () => fileToggleMode(fc));
+  els.back.addEventListener("click", () => fileGoBack(fc));
+  els.files.addEventListener("click", () => { if (fc.card && !fc.card.machine) openDir(fc.card, fileDir(fc.path), { opener: fc.id }); });
+  els.close.addEventListener("click", () => fileCardClose(fc));
+  box.addEventListener("keydown", e => {
+    if (!fc.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
+    e.preventDefault();
+    fileSave(fc);
+  });
+  box.addEventListener("focusin", () => fileCardMarkActive(fc));
+  box.addEventListener("pointerdown", () => fileCardMarkActive(fc));
+  return fc;
+}
+function fileCardClose(fc, opts = {}) {
+  if (!fc || !fc.open) return false;
+  if (!opts.silent && !fileCanLeave(fc)) return false;
+  filePollStop(fc);
+  const id = fc.id;
+  Object.assign(fc, { open: false, edit: null, res: null, etag: null, diskNotice: "", seq: fc.seq + 1 });
+  fileCards.delete(id);
+  if (fileState.activeId === id) {
+    const next = fileCards.size ? [...fileCards.values()].at(-1) : null;
+    fileCardMarkActive(next);
+  }
+  filePersist();
+  layoutApply(r => layoutLeave(r, id));
+  layoutUpdate();
+  if (fc.box && typeof fc.box.remove === "function") fc.box.remove();
+  if (!opts.silent && fc.card && fc.card.xt && typeof term !== "undefined" && term && term.cards && term.cards.get(fc.card.id)?.open) {
+    fc.card.xt.focus();
+  }
+  return true;
+}
+function fileCloseFocused() {
+  const active = document.activeElement;
+  if (!active) return false;
+  for (const fc of fileCards.values()) {
+    if (fc.open && fc.box && fc.box.contains(active)) {
+      fileCardClose(fc);
+      return true;
+    }
+  }
+  return false;
+}
+function fileFindOpen(source, path, kind = "file") {
+  const key = fileCardKey(source, path, kind);
+  const direct = fileCards.get(key);
+  if (direct) return direct;
+  if (kind === "file" && source && !source.machine) {
+    const norm = fileNormalizePath(path);
+    for (const fc of fileCards.values()) {
+      if (fc.kind === "file" && fc.card && !fc.card.machine && fc.card.topic === source.topic && fc.card.name === source.name
+          && (fc.rawPath === path || fc.path === norm)) return fc;
+    }
+  }
+  return null;
+}
+function fileRekeyCard(fc, newKey) {
+  const oldId = fc.id;
+  if (oldId === newKey) return;
+  const entries = [...fileCards.entries()];
+  fileCards.clear();
+  for (const [k, v] of entries) fileCards.set(k === oldId ? newKey : k, v);
+  fc.id = newKey;
+  if (fc.box) {
+    fc.box.setAttribute("data-file-card", newKey);
+    fc.box._cardId = newKey;
+  }
+  if (fileState.activeId === oldId) fileState.activeId = newKey;
+  layoutApply(r => layoutRename(r, oldId, newKey));
 }
 
 // The cards on the page (docs/dashboard.md, "Layout"). `layoutUpdate` brings the browser's record to the cards
@@ -3837,11 +4038,12 @@ function layoutView() {
   Object.assign(layoutState, { key, rec: layoutLoad(text), saved: text });
 }
 // The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
-// managed teams shown, and the file card while it is open.
+// managed teams shown, and every open file card (`.fcard`).
 function layoutShown(rec) {
   const open = new Set(rec.open);
-  return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
-          ...(fileView.open ? ["file"] : [])];
+  return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)),
+          ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
+          ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : [])];
 }
 // The record of the view shown, the default one for a view that has none.
 function layoutRec() {
@@ -3877,8 +4079,10 @@ function layoutHeight(id) {
 }
 function layoutUpdate() {
   if (!snap) return;
-  // The file card opens next to the terminal card it was opened from (fileGo).
-  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, fileView.card && fileView.card.id ? { file: fileView.card.id } : {}));
+  // Each new file card opens next to the terminal or file card it was opened from.
+  const openers = {};
+  if (typeof fileCards !== "undefined") for (const [id, fc] of fileCards) if (fc.opener) openers[id] = fc.opener;
+  layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, openers));
   const shown = layoutShown(layoutState.rec);
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
     : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
@@ -3908,11 +4112,17 @@ function layoutColumn(id) {
                el("div", { class: "colempty", text: "drop a card here" }));
   return Object.assign(w, { _col: id, _grip: w.children[0], _box: w.children[1], _empty: w.children[2] });
 }
-// A card's element: a section of the page, or a terminal card of a managed team shown.
+// A card's element: a section of the page, a terminal card, or an open file card.
 function cardNode(id) {
-  if (!id.startsWith("term:")) return document.getElementById("sec-" + id);
-  const c = term.cards.get(id);
-  return c ? c.box : null;
+  if (id.startsWith("term:")) {
+    const c = term.cards.get(id);
+    return c ? c.box : null;
+  }
+  if (id.startsWith("file:")) {
+    const fc = typeof fileCards !== "undefined" ? fileCards.get(id) : null;
+    return fc ? fc.box : null;
+  }
+  return document.getElementById("sec-" + id);
 }
 // The plan on the page: `cols`, each with its id, width and cards ({ id, h }); `phone`. Each card
 // moves only when its column or its place in it changed; a card no longer placed waits in the hidden
@@ -4047,10 +4257,10 @@ document.getElementById("layoutreset").addEventListener("click", () => layoutCha
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
 const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
-function fileResolve(rel) {
+function fileResolve(rel, basePath = "") {
   if (/^~|^\//.test(rel)) return rel;
   const out = [];
-  for (const part of (fileDir(fileView.path) + "/" + rel).split("/")) {
+  for (const part of (fileDir(basePath) + "/" + rel).split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") out.pop(); else out.push(part);
   }
@@ -4072,60 +4282,61 @@ function fileSameResponse(a, b) {
   return Boolean(a && b && a.text === b.text && a.size === b.size && Boolean(a.truncated) === Boolean(b.truncated)
                  && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null));
 }
-function fileShouldPoll() {
-  return Boolean(fileView.open && fileView.kind === "file" && fileView.card && fileView.res
+function fileShouldPoll(fc) {
+  return Boolean(fc && fc.open && fc.kind === "file" && fc.card && fc.res
                  && snap && snap.token && document.visibilityState === "visible");
 }
-function filePollStop() {
-  if (fileView.pollTimer != null) { clearTimeout(fileView.pollTimer); fileView.pollTimer = null; }
+function filePollStop(fc) {
+  if (fc && fc.pollTimer != null) { clearTimeout(fc.pollTimer); fc.pollTimer = null; }
 }
-function filePollSchedule() {
-  filePollStop();
-  if (!fileShouldPoll() || fileView.polling || fileView.edit?.busy) return;
-  fileView.pollTimer = setTimeout(() => {
-    fileView.pollTimer = null;
-    return filePollNow();
+function filePollSchedule(fc) {
+  filePollStop(fc);
+  if (!fileShouldPoll(fc) || fc.polling || fc.edit?.busy) return;
+  fc.pollTimer = setTimeout(() => {
+    fc.pollTimer = null;
+    return filePollNow(fc);
   }, FILE_POLL_MS);
 }
-function fileConflictActions(edit) {
+function fileConflictActions(fc, edit) {
   return [
-    el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(true) }),
-    el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) }),
+    el("button", { type: "button", class: "fbtn", text: "Reload file", onclick: () => fileSave(fc, true) }),
+    el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(fc, edit) }),
   ];
 }
-function fileSetDiskNotice(notice) {
-  const v = fileView;
-  if (v.diskNotice === notice) return;
-  v.diskNotice = notice;
-  if (v.kind !== "file" || !v.res) return;
-  const lines = v.text.split("\n");
+function fileUpdateInfo(fc) {
+  if (!fc || fc.kind !== "file" || !fc.res) return;
+  const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}`
-    + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
-    + (v.at ? ` · line ${v.at}` : "")
-    + (v.diskNotice ? ` · ${v.diskNotice}` : ""));
+  fc.els.info.textContent = `${lines.length} ${lines.length === 1 ? "line" : "lines"}`
+    + (fc.res.truncated ? ` (the first MiB of ${(fc.res.size / 1048576).toFixed(1)} MiB)` : "")
+    + (fc.at ? ` · line ${fc.at}` : "")
+    + (fc.diskNotice ? ` · ${fc.diskNotice}` : "");
 }
-async function filePollNow() {
-  const v = fileView;
-  if (v.polling || !fileShouldPoll() || v.edit?.busy) return;
-  const seq = v.seq, card = v.card, path = v.path, edit = v.edit;
-  const etag = edit ? (edit.diskEtag ?? v.etag) : v.etag;
-  v.polling = true;
+function fileSetDiskNotice(fc, notice) {
+  if (!fc || fc.diskNotice === notice) return;
+  fc.diskNotice = notice;
+  fileUpdateInfo(fc);
+}
+async function filePollNow(fc) {
+  if (!fc || fc.polling || !fileShouldPoll(fc) || fc.edit?.busy) return;
+  const seq = fc.seq, card = fc.card, path = fc.path, edit = fc.edit;
+  const etag = edit ? (edit.diskEtag ?? fc.etag) : fc.etag;
+  fc.polling = true;
   try {
     const got = await fileFetch(card, path, etag);
-    if (seq !== v.seq || !v.open || v.kind !== "file" || v.edit !== edit || edit?.busy) return;
+    if (seq !== fc.seq || !fc.open || fc.kind !== "file" || fc.edit !== edit || edit?.busy) return;
     if (got.notModified) {
       if (edit) {
         edit.diskEtag = got.etag;
         if (edit.diskMissing) {
           edit.diskMissing = false;
-          if (edit.conflict) fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(edit));
+          if (edit.conflict) fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(fc, edit));
           else { edit.status.replaceChildren(); edit.status.hidden = true; }
-          fileEditControls();
+          fileEditControls(fc);
         }
       } else {
-        v.etag = got.etag;
-        fileSetDiskNotice("");
+        fc.etag = got.etag;
+        fileSetDiskNotice(fc, "");
       }
       return;
     }
@@ -4134,28 +4345,28 @@ async function filePollNow() {
       edit.diskEtag = got.etag;
       const wasMissing = edit.diskMissing;
       edit.diskMissing = false;
-      if (fileSameResponse(v.res, res)) {
+      if (fileSameResponse(fc.res, res)) {
         // Disk matches the editor's base version again (e.g. reverted): clear any disk-changed notice.
         edit.diskRes = null;
         if (edit.conflict || wasMissing || !edit.status.hidden) {
           edit.conflict = false;
           edit.status.replaceChildren();
           edit.status.hidden = true;
-          fileEditControls();
+          fileEditControls(fc);
         }
         return;
       }
-      if (!fileChanged() && !edit.conflict && res.version && !res.truncated) {
+      if (!fileChanged(fc) && !edit.conflict && res.version && !res.truncated) {
         // Untouched edit mode: update editor and base version cleanly, keeping scroll and focus.
         const scrollTop = edit.editor.scrollTop;
         edit.editor.value = res.text;
         edit.original = edit.editor.value;
         edit.crlf = res.text.includes("\r\n") && !/[\r\n]/.test(res.text.replaceAll("\r\n", ""));
         edit.diskRes = null;
-        Object.assign(v, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
+        Object.assign(fc, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
         if (wasMissing) { edit.status.replaceChildren(); edit.status.hidden = true; }
         edit.editor.scrollTop = scrollTop;
-        fileEditControls();
+        fileEditControls(fc);
         return;
       }
       // Unsaved edits (or file became read-only/conflicted): never overwrite the editor; show changed-on-disk.
@@ -4163,334 +4374,412 @@ async function filePollNow() {
       const wasConflict = edit.conflict;
       edit.conflict = true;
       if (!wasConflict || wasMissing || edit.status.hidden) {
-        fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(edit));
+        fileEditStatus(edit, FILE_CONFLICT_MESSAGE, fileConflictActions(fc, edit));
       }
-      fileEditControls();
+      fileEditControls(fc);
       return;
     }
     // View mode (rendered or source).
-    if (fileSameResponse(v.res, res)) {
-      v.etag = got.etag;
-      fileSetDiskNotice("");
+    if (fileSameResponse(fc.res, res)) {
+      fc.etag = got.etag;
+      fileSetDiskNotice(fc, "");
       return;
     }
-    Object.assign(v, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
-    await renderFile(null, { keepScroll: true });
+    Object.assign(fc, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
+    await renderFile(fc, null, { keepScroll: true });
   } catch (e) {
-    if (seq !== v.seq || !v.open || v.kind !== "file" || v.edit !== edit || edit?.busy) return;
+    if (seq !== fc.seq || !fc.open || fc.kind !== "file" || fc.edit !== edit || edit?.busy) return;
     if (e && (e.status === 404 || e.status === 400)) {
       if (edit) {
         edit.diskMissing = true;
         const msg = e.status === 404
-          ? (fileChanged() ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
+          ? (fileChanged(fc) ? "The file was removed on disk. Your unsaved changes are still here." : "The file was removed on disk.")
           : String(e.message || e);
-        const actions = fileChanged()
-          ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(edit) })]
+        const actions = fileChanged(fc)
+          ? [el("button", { type: "button", class: "fbtn", text: "Copy changes", onclick: () => fileCopyEdit(fc, edit) })]
           : [];
         fileEditStatus(edit, msg, actions);
-        fileEditControls();
+        fileEditControls(fc);
       } else {
-        fileSetDiskNotice(e.status === 404 ? "removed on disk" : "unavailable on disk");
+        fileSetDiskNotice(fc, e.status === 404 ? "removed on disk" : "unavailable on disk");
       }
     } else if (e && card && card.machine && !edit) {
-      if (e.status === 503 || e.status === 409) fileSetDiskNotice("machine offline");
-      else if (e.status === 403) fileSetDiskNotice("outside allowed roots");
+      if (e.status === 503 || e.status === 409) fileSetDiskNotice(fc, "machine offline");
+      else if (e.status === 403) fileSetDiskNotice(fc, "outside allowed roots");
     }
   } finally {
-    v.polling = false;
-    filePollSchedule();
+    fc.polling = false;
+    filePollSchedule(fc);
   }
 }
 function fileVisibilityChanged() {
   if (document.visibilityState === "visible") {
-    if (fileShouldPoll() && !fileView.polling && !fileView.edit?.busy) filePollNow();
+    for (const fc of fileCards.values()) {
+      if (fileShouldPoll(fc) && !fc.polling && !fc.edit?.busy) filePollNow(fc);
+    }
   } else {
-    filePollStop();
+    for (const fc of fileCards.values()) filePollStop(fc);
   }
 }
-async function openFile(c, path, at, opts = {}) {
-  const seq = fileGo(c, opts);
-  if (seq === null) return;
-  setText("filepath", c && c.machine ? `${c.machine}:${path}` : path); setText("fileinfo", "loading…"); replace("filebody");
+async function openFile(c, path, at = null, opts = {}) {
+  const existing = fileFindOpen(c, path, "file");
+  if (existing) {
+    if (!existing.edit && (at != null || opts.anchor)) {
+      fileApplyLine(existing, at, opts.anchor || null);
+      filePersist();
+    }
+    fileFocusCard(existing);
+    return existing;
+  }
+  const key = fileCardKey(c, path, "file");
+  const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
+  const fc = createFileCard(key, c, "file", opener);
+  fc.rawPath = path;
+  fc.path = fileNormalizePath(path);
+  fc.at = at ?? null;
+  fc.mode = opts.mode || (isMarkdown(fc.path) ? "rendered" : "source");
+  fileCards.set(key, fc);
+  if (!opts.restoring) fileCardMarkActive(fc);
+  filePersist();
+  layoutUpdate();
+  fc.els.path.textContent = c && c.machine ? `${c.machine}:${path}` : path;
+  fc.els.info.textContent = "loading…";
+  fc.els.body.replaceChildren();
+  const seq = ++fc.seq;
   try {
     const got = await fileFetch(c, path);
-    if (seq !== fileView.seq) return;
+    if (seq !== fc.seq || !fc.open) return fc;
     const res = got.res;
-    Object.assign(fileView, { kind: "file", path: res.path, text: res.text, res, etag: got.etag, diskNotice: "", at,
-                              mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
-    await renderFile(opts.anchor);
-    if (seq === fileView.seq) filePollSchedule();
+    const canonicalKey = fileCardKey(c, res.path, "file");
+    if (canonicalKey !== fc.id) {
+      const dup = fileCards.get(canonicalKey);
+      if (dup && dup !== fc) {
+        fileCardClose(fc, { silent: true });
+        if (!dup.edit && (at != null || opts.anchor)) {
+          fileApplyLine(dup, at, opts.anchor || null);
+          filePersist();
+        }
+        fileFocusCard(dup);
+        return dup;
+      }
+      fileRekeyCard(fc, canonicalKey);
+    }
+    Object.assign(fc, {
+      kind: "file", path: res.path, text: res.text, res, etag: got.etag, diskNotice: "", at: at ?? null,
+      mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source"),
+    });
+    filePersist();
+    await renderFile(fc, opts.anchor || null);
+    if (seq === fc.seq && fc.open) filePollSchedule(fc);
   } catch (e) {
-    if (seq !== fileView.seq) return;
-    setText("fileinfo", "");
-    replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+    if (seq !== fc.seq || !fc.open) return fc;
+    fc.els.info.textContent = "";
+    fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
   }
+  return fc;
 }
 function openMachineFile(machine, path, at = null, opts = {}) {
-  if (typeof closeDetail === "function" && typeof dsheet !== "undefined" && dsheet && !dsheet.hidden) closeDetail();
-  if (typeof activePopup !== "undefined" && activePopup && typeof setPopup === "function") setPopup(null);
-  if (!opts.fromHash && typeof location !== "undefined") {
-    const nextHash = formatFileHash(machine, path, at);
-    if (location.hash !== nextHash) { fileView.lastHash = nextHash; location.hash = nextHash; }
+  if (!opts.restoring) {
+    if (typeof closeDetail === "function" && typeof dsheet !== "undefined" && dsheet && !dsheet.hidden) closeDetail();
+    if (typeof activePopup !== "undefined" && activePopup && typeof setPopup === "function") setPopup(null);
+    if (!opts.fromHash && typeof location !== "undefined") {
+      const nextHash = formatFileHash(machine, path, at);
+      if (location.hash !== nextHash) { fileState.lastHash = nextHash; location.hash = nextHash; }
+    }
   }
   return openFile({ machine }, path, at, opts);
 }
 function checkFileHash(fromEvent = false) {
   if (typeof location === "undefined") return;
-  if (fromEvent && fileView.lastHash && location.hash === fileView.lastHash) { fileView.lastHash = null; return; }
+  if (fromEvent && fileState.lastHash && location.hash === fileState.lastHash) { fileState.lastHash = null; return; }
   const parsed = parseFileHash(location.hash);
-  if (!parsed) { fileView.pendingHash = null; return; }
-  if (!fromEvent && !fileView.pendingHash && fileView.lastHash === location.hash) return;
+  if (!parsed) { fileState.pendingHash = null; return; }
+  if (!fromEvent && !fileState.pendingHash && fileState.lastHash === location.hash) return;
   if (snap && snap.token) {
-    fileView.pendingHash = null;
-    fileView.lastHash = location.hash;
+    fileState.pendingHash = null;
+    fileState.lastHash = location.hash;
     openMachineFile(parsed.machine, parsed.path, parsed.line, { fromHash: true });
   } else {
-    fileView.pendingHash = parsed;
+    fileState.pendingHash = parsed;
   }
 }
+function fileRestoreCards() {
+  if (fileState.restored || !snap || !snap.token) return [];
+  fileState.restored = true;
+  const saved = fileLoadSavedCards();
+  if (!saved.length) return [];
+  fileState.restoring = true;
+  const promises = [];
+  try {
+    for (const item of saved) {
+      if (item.kind === "dir") {
+        promises.push(openDir(fileResolveSource(item.source), item.path, { restoring: true }));
+      } else if (item.source.machine) {
+        promises.push(openMachineFile(item.source.machine, item.path, item.at, { fromHash: true, mode: item.mode || undefined, restoring: true }));
+      } else {
+        promises.push(openFile(fileResolveSource(item.source), item.path, item.at, { mode: item.mode || undefined, restoring: true }));
+      }
+    }
+  } finally {
+    fileState.restoring = false;
+  }
+  return promises;
+}
 // The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
-// member's working directory; a directory opens in place, a file in the card.
+// member's working directory; a directory opens in place in the explorer card, a file opens in its
+// own independent file card.
 async function openDir(c, path, opts = {}) {
-  const seq = fileGo(c, opts);
-  if (seq === null) return;
-  setText("filepath", path || "…"); setText("fileinfo", "loading…"); replace("filebody");
+  const key = fileCardKey(c, path, "dir");
+  let fc = fileCards.get(key);
+  if (fc) {
+    const norm = path ? fileNormalizePath(path) : "";
+    if (!opts.back && !opts.push && norm && fc.path === norm && fc.res) {
+      fileFocusCard(fc);
+      return fc;
+    }
+    if (opts.back) fc.history.pop();
+    else if ((opts.push || (norm && fc.path && fc.path !== norm)) && fc.path) fc.history.push({ kind: "dir", card: fc.card, path: fc.path });
+    else if (!opts.push && !opts.back) fc.history = [];
+    fc.card = c;
+    fc.res = null;
+    fc.els.back.hidden = !fc.history.length;
+    if (!opts.restoring) fileFocusCard(fc);
+  } else {
+    const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
+    fc = createFileCard(key, c, "dir", opener);
+    fc.path = path ? fileNormalizePath(path) : "";
+    fileCards.set(key, fc);
+    if (!opts.restoring) fileCardMarkActive(fc);
+    filePersist();
+    layoutUpdate();
+  }
+  const seq = ++fc.seq;
+  fc.els.path.textContent = path || "…";
+  fc.els.info.textContent = "loading…";
+  fc.els.body.replaceChildren();
   try {
     const res = await termGet(fileRoute(c, "list"), { path });
-    if (seq !== fileView.seq) return;
-    Object.assign(fileView, { kind: "dir", path: res.path, res });
-    renderDir();
+    if (seq !== fc.seq || !fc.open) return fc;
+    Object.assign(fc, { kind: "dir", path: res.path, res });
+    filePersist();
+    renderDir(fc);
   } catch (e) {
-    if (seq !== fileView.seq) return;
-    setText("fileinfo", "");
-    replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+    if (seq !== fc.seq || !fc.open) return fc;
+    fc.els.info.textContent = "";
+    fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
   }
+  return fc;
 }
 const fileJoin = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
 function fileSize(n) {
   if (n == null) return "";
   return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 }
-function renderDir() {
-  const v = fileView, c = v.card, parts = v.path.split("/").filter(Boolean);
-  // The path as a breadcrumb: each part opens that directory.
+function renderDir(fc) {
+  const c = fc.card, parts = fc.path.split("/").filter(Boolean);
+  // The path as a breadcrumb: each part opens that directory in place.
   const crumbs = [el("a", { href: "#", text: "/", onclick: ev => { ev.preventDefault(); openDir(c, "/", { push: true }); } })];
   parts.forEach((part, i) => {
     const to = "/" + parts.slice(0, i + 1).join("/");
     crumbs.push(el("a", { href: "#", text: part, onclick: ev => { ev.preventDefault(); openDir(c, to, { push: true }); } }), i < parts.length - 1 ? "/" : "");
   });
-  replace("filepath", crumbs);
-  setText("fileinfo", `${v.res.entries.length} entries` + (v.res.truncated ? " (more not shown)" : ""));
-  fileEditControls();
-  document.getElementById("fileback").hidden = !v.history.length;
-  document.getElementById("filemode").hidden = true;
-  document.getElementById("filefiles").hidden = true;
+  fc.els.path.replaceChildren(...crumbs);
+  fc.els.info.textContent = `${fc.res.entries.length} entries` + (fc.res.truncated ? " (more not shown)" : "");
+  fileEditControls(fc);
+  fc.els.back.hidden = !fc.history.length;
+  fc.els.mode.hidden = true;
+  fc.els.files.hidden = true;
   const up = parts.length ? el("button", { type: "button", class: "fent dir", onclick: () => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true }) },
                                el("span", { class: "fico", text: "↰" }), el("span", { class: "fname", text: ".." }), el("span")) : null;
-  replace("filebody", el("div", { class: "flist" }, up, v.res.entries.map(e => {
-    const to = fileJoin(v.path, e.name);
+  fc.els.body.replaceChildren(el("div", { class: "flist" }, up, fc.res.entries.map(e => {
+    const to = fileJoin(fc.path, e.name);
     return el("button", { type: "button", class: "fent" + (e.dir ? " dir" : "") + (e.name.startsWith(".") ? " hid" : ""),
-                          onclick: () => e.dir ? openDir(c, to, { push: true }) : openFile(c, to, null, { push: true }) },
+                          onclick: () => e.dir ? openDir(c, to, { push: true }) : openFile(c, to, null, { opener: fc.id }) },
               el("span", { class: "fico", text: e.dir ? "▸" : "" }), el("span", { class: "fname", text: e.name }),
               el("span", { class: "fsize", text: e.dir ? "" : fileSize(e.size) }));
   })));
-  document.getElementById("filebody").scrollTop = 0;
+  fc.els.body.scrollTop = 0;
 }
-async function renderFile(anchor, opts = {}) {
-  const v = fileView, seq = v.seq, md = isMarkdown(v.path), keepScroll = Boolean(opts && opts.keepScroll);
-  fileEditControls();
-  document.getElementById("filefiles").hidden = Boolean(v.card && v.card.machine);
-  const lines = v.text.split("\n");
+async function renderFile(fc, anchor = null, opts = {}) {
+  const seq = fc.seq, md = isMarkdown(fc.path), keepScroll = Boolean(opts && opts.keepScroll);
+  fileEditControls(fc);
+  fc.els.files.hidden = Boolean(fc.card && fc.card.machine);
+  const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  setText("filepath", v.card && v.card.machine ? `${v.card.machine}:${v.path}` : v.path);
-  setText("fileinfo", `${lines.length} ${lines.length === 1 ? "line" : "lines"}` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
-                      + (v.at ? ` · line ${v.at}` : "") + (v.diskNotice ? ` · ${v.diskNotice}` : ""));
-  document.getElementById("fileback").hidden = !v.history.length;
-  const modeBtn = document.getElementById("filemode");
-  modeBtn.hidden = !md; modeBtn.textContent = v.mode === "rendered" ? "Source" : "Rendered";
-  const body = document.getElementById("filebody");
-  if (md && v.mode === "rendered") {
+  fc.els.path.textContent = fc.card && fc.card.machine ? `${fc.card.machine}:${fc.path}` : fc.path;
+  fileUpdateInfo(fc);
+  fc.els.back.hidden = !fc.history.length;
+  fc.els.mode.hidden = !md;
+  fc.els.mode.textContent = fc.mode === "rendered" ? "Source" : "Rendered";
+  const body = fc.els.body;
+  if (md && fc.mode === "rendered") {
     let lib;
     try { lib = await loadMarkdown(); } catch (e) {
-      if (seq === v.seq) replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+      if (seq === fc.seq) body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
       return;
     }
-    if (seq !== v.seq) return;
+    if (seq !== fc.seq) return;
     const keepTop = body.scrollTop, keepLeft = body.scrollLeft;
-    const view = mdRender(lib, v.text);
-    replace("filebody", view);
+    const view = mdRender(lib, fc.text, fc);
+    body.replaceChildren(view);
     if (keepScroll) { body.scrollTop = keepTop; body.scrollLeft = keepLeft; }
-    else if (anchor) mdAnchor(anchor); else if (v.at) mdJump(view, v.at); else body.scrollTop = 0;
+    else if (anchor) mdAnchor(fc, anchor); else if (fc.at) mdJump(view, fc.at); else body.scrollTop = 0;
     return;
   }
   // The line view is highlighted by the file's language (its extension or name), up to HL_MAX.
   let html = null;
-  if (v.text.length <= HL_MAX && fileLangHint(v.path)) {
+  if (fc.text.length <= HL_MAX && fileLangHint(fc.path)) {
     try {
       const hl = await loadHighlight();
-      if (seq !== v.seq) return;
-      const lang = fileLang(hl, v.path);
-      if (lang) html = hlSplit(hl.highlight(v.text, { language: lang, ignoreIllegals: true }).value).slice(0, lines.length);
+      if (seq !== fc.seq) return;
+      const lang = fileLang(hl, fc.path);
+      if (lang) html = hlSplit(hl.highlight(fc.text, { language: lang, ignoreIllegals: true }).value).slice(0, lines.length);
     } catch (e) { html = null; }  // shown plain
   }
-  if (seq !== v.seq) return;
+  if (seq !== fc.seq) return;
   const keepTop = body.scrollTop, keepLeft = body.scrollLeft;
   const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => {
-    const line = el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1 });
+    const line = el("span", { class: "fl" + (i + 1 === fc.at ? " hit" : ""), "data-n": i + 1 });
     if (html) line.innerHTML = html[i] + "\n"; else line.textContent = t + "\n";  // highlight.js escapes the text
     return line;
   }));
-  replace("filebody", pre);
+  body.replaceChildren(pre);
   if (keepScroll) { body.scrollTop = keepTop; body.scrollLeft = keepLeft; return; }
-  const hit = v.at && pre.children[Math.min(v.at, lines.length) - 1];
+  const hit = fc.at && pre.children[Math.min(fc.at, lines.length) - 1];
   if (hit) hit.scrollIntoView({ block: "center" }); else body.scrollTop = 0;
 }
-const fileChanged = () => Boolean(fileView.edit && fileView.edit.editor.value !== fileView.edit.original);
+const fileChanged = fc => Boolean(fc && fc.edit && fc.edit.editor.value !== fc.edit.original);
+const fileAnyChanged = () => [...fileCards.values()].some(fc => fileChanged(fc));
 const FILE_CONFLICT_MESSAGE = "The file changed on disk. Your unsaved changes are still here.";
-function fileCanLeave() {
-  return !fileView.edit?.busy && (!fileChanged() || window.confirm("Discard your unsaved changes?"));
+function fileCanLeave(fc) {
+  return !fc?.edit?.busy && (!fileChanged(fc) || window.confirm("Discard your unsaved changes?"));
 }
 window.addEventListener("beforeunload", e => {
-  if (!fileChanged()) return;
+  if (!fileAnyChanged()) return;
   e.preventDefault();
   e.returnValue = true;
 });
-function fileEditReason(v) {
-  if (v.kind !== "file" || v.edit || !v.res) return "";
-  const raw = v.res.edit_error || (v.res.truncated ? "File is too large to edit" : "");
+function fileEditReason(fc) {
+  if (fc.kind !== "file" || fc.edit || !fc.res) return "";
+  const raw = fc.res.edit_error || (fc.res.truncated ? "File is too large to edit" : "");
   if (!raw) return "";
-  return v.path && raw.startsWith(v.path + " ")
-    ? "Read-only: " + raw.slice(v.path.length + 1).replace(/^is /, "")
+  return fc.path && raw.startsWith(fc.path + " ")
+    ? "Read-only: " + raw.slice(fc.path.length + 1).replace(/^is /, "")
     : raw;
 }
-function fileEditControls() {
-  const v = fileView, edit = v.edit, changed = fileChanged();
-  const reason = fileEditReason(v);
-  document.getElementById("sec-file").classList.toggle("editing", Boolean(edit));
-  document.getElementById("fileedit").hidden = Boolean(edit) || v.kind !== "file" || v.mode !== "source" || !v.res?.version || v.res.truncated;
-  const reasonEl = document.getElementById("fileeditreason");
-  reasonEl.textContent = reason;
-  reasonEl.title = v.res?.edit_error || reason;
-  reasonEl.hidden = !reason;
-  document.getElementById("fileactions").hidden = !edit;
-  document.getElementById("filedirty").hidden = !changed;
-  document.getElementById("filesave").disabled = !changed || Boolean(edit?.busy || edit?.conflict || edit?.diskMissing);
-  document.getElementById("filediscard").disabled = Boolean(edit?.busy);
+function fileEditControls(fc) {
+  const edit = fc.edit, changed = fileChanged(fc);
+  const reason = fileEditReason(fc);
+  fc.box.classList.toggle("editing", Boolean(edit));
+  fc.els.edit.hidden = Boolean(edit) || fc.kind !== "file" || fc.mode !== "source" || !fc.res?.version || fc.res.truncated;
+  fc.els.editReason.textContent = reason;
+  fc.els.editReason.title = fc.res?.edit_error || reason;
+  fc.els.editReason.hidden = !reason;
+  fc.els.actions.hidden = !edit;
+  fc.els.dirty.hidden = !changed;
+  fc.els.save.disabled = !changed || Boolean(edit?.busy || edit?.conflict || edit?.diskMissing);
+  fc.els.discard.disabled = Boolean(edit?.busy);
 }
-function fileStartEdit() {
-  const v = fileView;
+function fileStartEdit(fc) {
   const editor = el("textarea", { class: "fedit", "aria-label": "File source", wrap: "soft", rows: 14,
                                   spellcheck: "false", autocapitalize: "off", oninput: () => {
-    const edit = v.edit;
+    const edit = fc.edit;
     // A copy notice (including a pending clipboard operation) describes an older draft.
     if (edit.conflict && !edit.diskMissing) edit.status.firstChild.replaceWith(el("div", { role: "status", text: FILE_CONFLICT_MESSAGE }));
-    fileEditControls();
+    fileEditControls(fc);
   } });
-  editor.value = v.text;
+  editor.value = fc.text;
   const status = el("div", { class: "feditstatus", hidden: true });
   // A textarea exposes LF. Keep CRLF on save when the original uses it throughout.
-  const crlf = v.text.includes("\r\n") && !/[\r\n]/.test(v.text.replaceAll("\r\n", ""));
-  v.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false, diskMissing: false, diskRes: null, diskEtag: v.etag };
-  ++v.seq;  // A completed highlight or poll request must not replace the editor.
-  replace("filebody", status, editor);
-  fileEditControls();
+  const crlf = fc.text.includes("\r\n") && !/[\r\n]/.test(fc.text.replaceAll("\r\n", ""));
+  fc.edit = { editor, original: editor.value, crlf, status, busy: false, conflict: false, diskMissing: false, diskRes: null, diskEtag: fc.etag };
+  ++fc.seq;  // A completed highlight or poll request must not replace the editor.
+  fc.els.body.replaceChildren(status, editor);
+  fileEditControls(fc);
   editor.focus();
-  filePollSchedule();
+  filePollSchedule(fc);
 }
-function fileEndEdit(res = fileView.res, etag = fileView.etag) {
-  Object.assign(fileView, { edit: null, res, etag, path: res.path, text: res.text, diskNotice: "" });
-  ++fileView.seq;
-  renderFile();
-  filePollSchedule();
-  (document.getElementById("fileedit").hidden ? document.getElementById("sec-file")
-                                           : document.getElementById("fileedit")).focus();
+function fileEndEdit(fc, res = fc.res, etag = fc.etag) {
+  Object.assign(fc, { edit: null, res, etag, path: res.path, text: res.text, diskNotice: "" });
+  ++fc.seq;
+  renderFile(fc);
+  filePollSchedule(fc);
+  (fc.els.edit.hidden ? fc.box : fc.els.edit).focus();
 }
 function fileEditStatus(edit, message, actions = []) {
   edit.status.replaceChildren(el("div", { role: "status", text: message }), ...actions);
   edit.status.hidden = false;
 }
-async function fileCopyEdit(edit) {
+async function fileCopyEdit(fc, edit) {
   const status = edit.status.firstChild;
   try {
     await navigator.clipboard.writeText(edit.editor.value);
     status.textContent = "Changes copied. Reload to see the file on disk.";
   } catch (e) {
-    if (fileView.edit !== edit || status !== edit.status.firstChild) return;
+    if (fc.edit !== edit || status !== edit.status.firstChild) return;
     edit.editor.focus();
     edit.editor.select();
     status.textContent = "Changes selected. Use your device’s copy command.";
   }
 }
-async function fileSave(reload = false) {
-  const v = fileView, edit = v.edit;
-  if (!edit || edit.busy || (reload ? !fileCanLeave() : !fileChanged() || edit.conflict || edit.diskMissing)) return;
-  const route = fileRoute(v.card, "file"), path = v.path;
+async function fileSave(fc, reload = false) {
+  const edit = fc.edit;
+  if (!edit || edit.busy || (reload ? !fileCanLeave(fc) : !fileChanged(fc) || edit.conflict || edit.diskMissing)) return;
+  const route = fileRoute(fc.card, "file"), path = fc.path;
   let text = edit.editor.value;
   if (edit.crlf) text = text.replaceAll("\n", "\r\n");
-  filePollStop();
+  filePollStop(fc);
   edit.busy = true;
   edit.editor.readOnly = true;
   fileEditStatus(edit, reload ? "Reloading…" : "Saving…");
-  fileEditControls();
+  fileEditControls(fc);
   try {
     let res, etag = null;
     if (reload) {
-      const got = await fileFetch(v.card, path);
+      const got = await fileFetch(fc.card, path);
       res = got.res; etag = got.etag;
     } else {
       const r = await fetch(route, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
-        body: JSON.stringify({ path, text, version: v.res.version }),
+        body: JSON.stringify({ path, text, version: fc.res.version }),
       });
       res = await r.json().catch(() => ({}));
       if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
       etag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
     }
-    fileEndEdit(res, etag);
+    fileEndEdit(fc, res, etag);
   } catch (e) {
     if (e.status === 409) { edit.conflict = true; edit.diskEtag = null; }
-    const actions = edit.conflict ? fileConflictActions(edit) : [];
+    const actions = edit.conflict ? fileConflictActions(fc, edit) : [];
     const message = e.status === 409 ? FILE_CONFLICT_MESSAGE : String(e.message || e);
     fileEditStatus(edit, message, actions);
     edit.busy = false;
     edit.editor.readOnly = false;
-    fileEditControls();
-    filePollSchedule();
+    fileEditControls(fc);
+    filePollSchedule(fc);
   }
 }
-document.getElementById("fileedit").addEventListener("click", fileStartEdit);
-document.getElementById("filesave").addEventListener("click", () => fileSave());
-document.getElementById("filediscard").addEventListener("click", () => {
-  const edit = fileView.edit;
-  fileEndEdit(edit?.diskRes || fileView.res, edit?.diskRes ? edit.diskEtag : fileView.etag);
-});
-document.getElementById("sec-file").addEventListener("keydown", e => {
-  if (!fileView.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
-  e.preventDefault();
-  fileSave();
-});
-document.getElementById("filemode").addEventListener("click", () => {
-  if (!fileCanLeave()) return;
-  const edit = fileView.edit;
+function fileToggleMode(fc) {
+  if (!fileCanLeave(fc)) return;
+  const edit = fc.edit;
   if (edit) {
-    replace("filebody");
-    if (edit.diskRes) Object.assign(fileView, { res: edit.diskRes, etag: edit.diskEtag, path: edit.diskRes.path, text: edit.diskRes.text });
+    fc.els.body.replaceChildren();
+    if (edit.diskRes) Object.assign(fc, { res: edit.diskRes, etag: edit.diskEtag, path: edit.diskRes.path, text: edit.diskRes.text });
   }
-  fileView.edit = null;
-  fileView.diskNotice = "";
-  ++fileView.seq;
-  fileView.mode = fileView.mode === "rendered" ? "source" : "rendered";
-  renderFile();
-  filePollSchedule();
-});
-document.getElementById("fileback").addEventListener("click", () => {
-  const prev = fileView.history.at(-1);
-  const src = prev && prev.card ? prev.card : fileView.card;
-  if (prev && prev.kind === "dir") openDir(src, prev.path, { back: true });
-  else if (prev) openFile(src, prev.path, prev.at, { back: true, mode: prev.mode });
-});
-document.getElementById("filefiles").addEventListener("click", () => openDir(fileView.card, fileDir(fileView.path), { push: true }));
+  fc.edit = null;
+  fc.diskNotice = "";
+  ++fc.seq;
+  fc.mode = fc.mode === "rendered" ? "source" : "rendered";
+  filePersist();
+  renderFile(fc);
+  filePollSchedule(fc);
+}
+function fileGoBack(fc) {
+  if (!fc || fc.kind !== "dir" || !fc.history.length) return;
+  const prev = fc.history.at(-1);
+  if (prev) openDir(prev.card || fc.card, prev.path, { back: true });
+}
 // highlight.js loads with the first file shown in a language it knows, markdown-it and DOMPurify
 // with the first Markdown file.
 const HL_MAX = 512 * 1024;  // characters of a file highlighted; a larger one shows plain
@@ -4622,7 +4911,7 @@ function mdLinkifyInline(state, token) {
   }
   token.children = out;
 }
-function mdRender(md, text) {
+function mdRender(md, text, fc) {
   const view = el("div", { class: "mdview" });
   view.innerHTML = DOMPurify.sanitize(md.render(text));  // a document may hold HTML: never script
   for (const img of view.querySelectorAll("img[src]")) {
@@ -4630,21 +4919,22 @@ function mdRender(md, text) {
     if (/^(https?:|data:)/i.test(src)) continue;
     const ref = typeof parseFileRef === "function" ? parseFileRef(src) : null;
     if (ref) img.src = fileUrl({ machine: ref.machine }, "raw", { token: snap.token, path: ref.path });
-    else img.src = fileUrl(fileView.card, "raw", { token: snap.token, path: fileResolve(decodeURIComponent(src)) });
+    else img.src = fileUrl(fc.card, "raw", { token: snap.token, path: fileResolve(decodeURIComponent(src), fc.path) });
   }
-  view.addEventListener("click", mdClick);
+  view.addEventListener("click", ev => mdClick(ev, fc));
   return view;
 }
-function mdClick(ev) {
+function mdClick(ev, fc) {
   const a = ev.target.closest("a[href]");
   if (!a) return;
   ev.preventDefault();
   const href = a.getAttribute("href");
+  const opener = fc && fc.id ? fc.id : null;
   if (href.startsWith("#file=")) {
     const parsed = parseFileHash(href);
-    if (parsed) return void openMachineFile(parsed.machine, parsed.path, parsed.line, { push: true });
+    if (parsed) return void openMachineFile(parsed.machine, parsed.path, parsed.line, { opener });
   }
-  if (href.startsWith("#")) return mdAnchor(href.slice(1));
+  if (href.startsWith("#")) return mdAnchor(fc, href.slice(1));
   if (/^https?:/i.test(href)) {
     const idx = href.indexOf("#file=");
     if (idx >= 0) {
@@ -4652,7 +4942,7 @@ function mdClick(ev) {
       if (parsed) {
         try {
           if (typeof location !== "undefined" && new URL(href).origin === location.origin) {
-            return void openMachineFile(parsed.machine, parsed.path, parsed.line, { push: true });
+            return void openMachineFile(parsed.machine, parsed.path, parsed.line, { opener });
           }
         } catch (e) {}
       }
@@ -4661,17 +4951,21 @@ function mdClick(ev) {
   }
   if (/^mailto:/i.test(href)) return void window.open(href, "_blank", "noopener");
   const ref = parseFileRef(href);
-  if (ref) return void openMachineFile(ref.machine, ref.path, ref.line, { push: true });
+  if (ref) return void openMachineFile(ref.machine, ref.path, ref.line, { opener });
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;  // another scheme: nothing to open
   const [p, frag = ""] = href.split("#", 2);
   const line = /^L(\d+)/.exec(frag);
-  const resolved = fileResolve(decodeURIComponent(p.split("?")[0]));
-  const opts = { push: true, anchor: line ? null : frag };
-  if (fileView.card && fileView.card.machine) openMachineFile(fileView.card.machine, resolved, line ? Number(line[1]) : null, opts);
-  else openFile(fileView.card, resolved, line ? Number(line[1]) : null, opts);
+  const resolved = fileResolve(decodeURIComponent(p.split("?")[0]), fc ? fc.path : "");
+  const opts = { opener, anchor: line ? null : frag };
+  if (fc && fc.card && fc.card.machine) openMachineFile(fc.card.machine, resolved, line ? Number(line[1]) : null, opts);
+  else if (fc && fc.card) openFile(fc.card, resolved, line ? Number(line[1]) : null, opts);
 }
-function mdAnchor(name) {
-  const target = document.getElementById("md-" + decodeURIComponent(name).toLowerCase());
+function mdAnchor(fc, name) {
+  const want = "md-" + decodeURIComponent(name).toLowerCase();
+  const root = fc && fc.els ? fc.els.body : null;
+  const target = root && typeof root.querySelectorAll === "function"
+    ? [...root.querySelectorAll("[id]")].find(e => e.id === want)
+    : (typeof document !== "undefined" && document.getElementById ? document.getElementById(want) : null);
   if (target) target.scrollIntoView({ block: "start" });
 }
 function mdJump(view, at) {
@@ -5368,7 +5662,8 @@ function accept(s) {
   hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
   for (const k in hist) if (hist[k].length > HIST) hist[k].shift();
   render();
-  if (fileView.pendingHash && snap && snap.token) checkFileHash(false);
+  if (!fileState.restored && snap && snap.token) fileRestoreCards();
+  if (fileState.pendingHash && snap && snap.token) checkFileHash(false);
 }
 
 let activeES = null;

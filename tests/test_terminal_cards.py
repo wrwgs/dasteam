@@ -877,13 +877,12 @@ const ml = hlSplit(hljs.highlight("/* a\nb */ x", { language: "javascript" }).va
 assert.deepEqual(ml, ['<span class="hljs-comment">/* a</span>', '<span class="hljs-comment">b */</span> x']);
 assert.equal(lines.length, 3);
 // A link in a document is taken from the document's directory.
-const fileView = { path: "/w/docs/design/a.md" };
-eval(pick(/^const fileDir = .*$/m) + pick(/^function fileResolve\(rel\) \{.*?^\}/ms));
-assert.equal(fileResolve("b.md"), "/w/docs/design/b.md");
-assert.equal(fileResolve("../queue.md"), "/w/docs/queue.md");
-assert.equal(fileResolve("./img/x.png"), "/w/docs/design/img/x.png");
-assert.equal(fileResolve("/etc/hosts"), "/etc/hosts");
-assert.equal(fileResolve("~/notes.md"), "~/notes.md");
+eval(pick(/^const fileDir = .*$/m) + pick(/^function fileResolve\([^)]*\) \{.*?^\}/ms));
+assert.equal(fileResolve("b.md", "/w/docs/design/a.md"), "/w/docs/design/b.md");
+assert.equal(fileResolve("../queue.md", "/w/docs/design/a.md"), "/w/docs/queue.md");
+assert.equal(fileResolve("./img/x.png", "/w/docs/design/a.md"), "/w/docs/design/img/x.png");
+assert.equal(fileResolve("/etc/hosts", "/w/docs/design/a.md"), "/etc/hosts");
+assert.equal(fileResolve("~/notes.md", "/w/docs/design/a.md"), "~/notes.md");
 """, str(PAGE)], check=True)
 
     def test_file_edit_reason_shown_where_edit_would_be(self) -> None:
@@ -893,97 +892,101 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
 
-// The reason sits in the file header right beside Edit, not inside #fileinfo.
-const header = pick(/<section id="sec-file"[^>]*><h2>.*?<\/h2>/ms);
-const filesIdx = header.indexOf('id="filefiles"');
-const editIdx = header.indexOf('id="fileedit"');
-const reasonIdx = header.indexOf('id="fileeditreason"');
-const actionsIdx = header.indexOf('id="fileactions"');
-const closeIdx = header.indexOf('id="fileclose"');
-assert.ok(filesIdx > 0 && editIdx > filesIdx && reasonIdx > editIdx && actionsIdx > reasonIdx && closeIdx > actionsIdx,
-          "fileeditreason must sit in the Edit button slot of #sec-file > h2");
-
-const nodes = {};
-const makeNode = id => ({
-  id, hidden: false, disabled: false, textContent: "", title: "", scrollTop: 0, children: [],
-  classes: new Set(),
-  classList: { toggle(k, on) { on ? this.classes.add(k) : this.classes.delete(k); } },
-});
-const getNode = id => {
-  if (!nodes[id]) {
-    const n = makeNode(id);
-    n.classList.classes = n.classes;
-    nodes[id] = n;
-  }
-  return nodes[id];
+// The reason sits in the file card header right beside Edit, not inside .fileinfo.
+const makeNode = (tag = "div") => {
+  const classes = new Set();
+  return {
+    tag, hidden: false, disabled: false, textContent: "", title: "", scrollTop: 0, scrollLeft: 0, children: [],
+    classes, attrs: {}, dataset: {}, on: {},
+    classList: { toggle(k, on) { on ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k) },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener(k, f) { (this.on[k] ||= []).push(f); },
+    replaceChildren(...kids) { this.children = kids.flat().filter(x => x != null); },
+    scrollIntoView() {}, focus() {},
+  };
 };
-const document = { getElementById: getNode };
-const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
-const replace = () => {};
-const el = (tag, attrs, ...kids) => ({ tag, attrs, kids: kids.flat(), children: kids.flat(), scrollIntoView() {} });
-const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => ({});
-let fileView = { open: true, card: null, seq: 1, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [], edit: null };
+const el = (tag, attrs = {}, ...kids) => {
+  const n = makeNode(tag);
+  n.className = attrs.class || "";
+  for (const c of n.className.split(/\s+/).filter(Boolean)) n.classes.add(c);
+  if (attrs.text !== undefined) n.textContent = String(attrs.text);
+  n.children = kids.flat().filter(k => k != null);
+  return n;
+};
+const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => makeNode("div");
+const fileStartEdit = () => {}, fileSave = () => {}, fileEndEdit = () => {}, fileToggleMode = () => {}, fileGoBack = () => {}, openDir = () => {}, fileCardClose = () => {}, fileCardMarkActive = () => {};
 eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
+     + fn("createFileCard") + "\n" + fn("fileUpdateInfo") + "\n"
      + fn("fileEditReason") + "\n" + fn("fileEditControls") + "\n" + fn("renderFile")
-     + "\nglobalThis.F = { fileEditReason, fileEditControls, renderFile, setView: v => Object.assign(fileView, v) };");
+     + "\nglobalThis.F = { createFileCard, fileEditReason, fileEditControls, renderFile };");
+
+const fc = F.createFileCard("file:term:t/Ada:/w/note.txt", { topic: "t", name: "Ada" }, "file");
+const h2Kids = fc.box.children[0].children;
+const filesIdx = h2Kids.indexOf(fc.els.files);
+const editIdx = h2Kids.indexOf(fc.els.edit);
+const reasonIdx = h2Kids.indexOf(fc.els.editReason);
+const actionsIdx = h2Kids.indexOf(fc.els.actions);
+const closeIdx = h2Kids.indexOf(fc.els.close);
+assert.ok(filesIdx > 0 && editIdx > filesIdx && reasonIdx === editIdx + 1 && actionsIdx > reasonIdx && closeIdx > actionsIdx,
+          "fileeditreason must sit in the Edit button slot of .fcard > h2");
 
 (async () => {
   // 1. Editable source file: Edit is shown, reason is hidden.
-  F.setView({ kind: "file", path: "/w/note.txt", text: "a\nb\n", mode: "source", edit: null, at: null,
-              res: { path: "/w/note.txt", text: "a\nb\n", size: 4, truncated: false, version: "v1" } });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, false);
-  assert.equal(getNode("fileeditreason").hidden, true);
-  assert.equal(getNode("fileeditreason").textContent, "");
+  Object.assign(fc, { kind: "file", path: "/w/note.txt", text: "a\nb\n", mode: "source", edit: null, at: null,
+                      res: { path: "/w/note.txt", text: "a\nb\n", size: 4, truncated: false, version: "v1" } });
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, false);
+  assert.equal(fc.els.editReason.hidden, true);
+  assert.equal(fc.els.editReason.textContent, "");
 
-  // 2. Uneditable file outside cwd and scratch: Edit hidden, reason visible where Edit would be, not in #fileinfo.
+  // 2. Uneditable file outside cwd and scratch: Edit hidden, reason visible where Edit would be, not in .fileinfo.
   const err = "/etc/hosts is outside the member's working directory or scratch folder";
-  F.setView({ kind: "file", path: "/etc/hosts", text: "127.0.0.1 localhost\n", mode: "source", edit: null, at: 1,
-              res: { path: "/etc/hosts", text: "127.0.0.1 localhost\n", size: 20, truncated: false, edit_error: err } });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("fileeditreason").hidden, false);
-  assert.equal(getNode("fileeditreason").textContent, "Read-only: outside the member's working directory or scratch folder");
-  assert.equal(getNode("fileeditreason").title, err);
-  assert.equal(texts.fileinfo, "1 line · line 1");
-  assert.ok(!texts.fileinfo.includes("outside"), "edit_error must not be buried/duplicated in #fileinfo");
+  Object.assign(fc, { kind: "file", path: "/etc/hosts", text: "127.0.0.1 localhost\n", mode: "source", edit: null, at: 1,
+                      res: { path: "/etc/hosts", text: "127.0.0.1 localhost\n", size: 20, truncated: false, edit_error: err } });
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, true);
+  assert.equal(fc.els.editReason.hidden, false);
+  assert.equal(fc.els.editReason.textContent, "Read-only: outside the member's working directory or scratch folder");
+  assert.equal(fc.els.editReason.title, err);
+  assert.equal(fc.els.info.textContent, "1 line · line 1");
+  assert.ok(!fc.els.info.textContent.includes("outside"), "edit_error must not be buried/duplicated in .fileinfo");
 
   // 3. Uneditable Markdown file shows the reason in rendered mode too, and still in source mode.
   const mdErr = "/other/plan.md is outside the member's working directory or scratch folder";
-  F.setView({ kind: "file", path: "/other/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
-              res: { path: "/other/plan.md", text: "# Plan\n", size: 7, truncated: false, edit_error: mdErr } });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("fileeditreason").hidden, false);
-  assert.equal(getNode("fileeditreason").textContent, "Read-only: outside the member's working directory or scratch folder");
-  F.setView({ mode: "source" });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("fileeditreason").hidden, false);
+  Object.assign(fc, { kind: "file", path: "/other/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
+                      res: { path: "/other/plan.md", text: "# Plan\n", size: 7, truncated: false, edit_error: mdErr } });
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, true);
+  assert.equal(fc.els.editReason.hidden, false);
+  assert.equal(fc.els.editReason.textContent, "Read-only: outside the member's working directory or scratch folder");
+  fc.mode = "source";
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, true);
+  assert.equal(fc.els.editReason.hidden, false);
 
   // 4. Editable Markdown file: no false reason in rendered mode, Edit visible in source mode.
-  F.setView({ kind: "file", path: "/scratch/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
-              res: { path: "/scratch/plan.md", text: "# Plan\n", size: 7, truncated: false, version: "v2" } });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("fileeditreason").hidden, true);
-  F.setView({ mode: "source" });
-  await F.renderFile();
-  assert.equal(getNode("fileedit").hidden, false);
-  assert.equal(getNode("fileeditreason").hidden, true);
+  Object.assign(fc, { kind: "file", path: "/scratch/plan.md", text: "# Plan\n", mode: "rendered", edit: null, at: null,
+                      res: { path: "/scratch/plan.md", text: "# Plan\n", size: 7, truncated: false, version: "v2" } });
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, true);
+  assert.equal(fc.els.editReason.hidden, true);
+  fc.mode = "source";
+  await F.renderFile(fc);
+  assert.equal(fc.els.edit.hidden, false);
+  assert.equal(fc.els.editReason.hidden, true);
 
   // 5. Non-path reason ([web] as unset) stays verbatim.
-  F.setView({ kind: "file", path: "/w/note.txt", text: "hi\n", mode: "source", edit: null, at: null,
-              res: { path: "/w/note.txt", text: "hi\n", size: 3, truncated: false, edit_error: "Set [web] as to edit files" } });
-  await F.renderFile();
-  assert.equal(getNode("fileeditreason").hidden, false);
-  assert.equal(getNode("fileeditreason").textContent, "Set [web] as to edit files");
+  Object.assign(fc, { kind: "file", path: "/w/note.txt", text: "hi\n", mode: "source", edit: null, at: null,
+                      res: { path: "/w/note.txt", text: "hi\n", size: 3, truncated: false, edit_error: "Set [web] as to edit files" } });
+  await F.renderFile(fc);
+  assert.equal(fc.els.editReason.hidden, false);
+  assert.equal(fc.els.editReason.textContent, "Set [web] as to edit files");
 
   // 6. Directory view hides both Edit and reason.
-  F.setView({ kind: "dir", res: { path: "/w", entries: [] } });
-  F.fileEditControls();
-  assert.equal(getNode("fileedit").hidden, true);
-  assert.equal(getNode("fileeditreason").hidden, true);
+  Object.assign(fc, { kind: "dir", res: { path: "/w", entries: [] } });
+  F.fileEditControls(fc);
+  assert.equal(fc.els.edit.hidden, true);
+  assert.equal(fc.els.editReason.hidden, true);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
@@ -1002,8 +1005,9 @@ const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", 
 class Node {
   constructor(tag, id = "") {
     this.tag = tag; this.id = id; this.hidden = false; this.disabled = false; this.readOnly = false;
-    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = "";
+    this.textContent = ""; this.innerHTML = ""; this.title = ""; this.value = ""; this.className = "";
     this.scrollTop = 0; this.scrollLeft = 0; this.children = []; this.on = {}; this.focused = 0;
+    this.attrs = {}; this.dataset = {};
     this.classes = new Set();
     const classes = this.classes;
     this.classList = {
@@ -1014,7 +1018,9 @@ class Node {
     };
   }
   get firstChild() { return this.children[0] || null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
   replaceChildren(...kids) {
+    if (this.classes.has("filebody")) bodyReplaces.set(this, (bodyReplaces.get(this) || 0) + 1);
     this.children = kids.flat().filter(x => x != null);
     for (const k of this.children) k.parentNode = this;
   }
@@ -1023,29 +1029,29 @@ class Node {
     const i = this.parentNode.children.indexOf(this);
     if (i >= 0) { this.parentNode.children[i] = next; next.parentNode = this.parentNode; }
   }
-  addEventListener(k, f) { this.on[k] = f; }
+  addEventListener(k, f) { (this.on[k] ||= []).push(f); }
   focus() { this.focused++; }
   select() {}
+  remove() {}
   scrollIntoView() { this.scrolledIntoView = true; }
+  querySelectorAll() { return []; }
   all() { return [this, ...this.children.flatMap(c => (typeof c === "object" && c.all ? c.all() : []))]; }
 }
-const nodes = {};
-const getNode = id => nodes[id] || (nodes[id] = new Node("div", id));
-const document = { getElementById: getNode, visibilityState: "visible" };
+const bodyReplaces = new Map();
+const stored = {};
+const localStorage = { getItem: k => stored[k] ?? null, setItem: (k, v) => { stored[k] = String(v); } };
+const document = { activeElement: null, visibilityState: "visible" };
 const window = { confirm: () => true, addEventListener: () => {} };
 const navigator = { clipboard: { writeText: async () => {} } };
-const texts = {}, setText = (id, t) => { texts[id] = t; getNode(id).textContent = t; };
-let bodyReplaces = 0;
-const replace = (id, ...kids) => {
-  if (id === "filebody") bodyReplaces++;
-  getNode(id).replaceChildren(...kids);
-};
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
-  n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
+  n.className = attrs.class || "";
+  for (const c of n.className.split(/\s+/).filter(Boolean)) n.classes.add(c);
+  n.textContent = attrs.text || ""; n.title = attrs.title || "";
   if (attrs.hidden) n.hidden = true;
-  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
-  n.replaceChildren(...kids.flat().filter(k => k != null && typeof k === "object"));
+  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+  n.children = kids.flat().filter(k => k != null && typeof k === "object");
+  for (const k of n.children) k.parentNode = n;
   return n;
 };
 const snap = { token: "tok" };
@@ -1053,17 +1059,19 @@ const HL_MAX = 0, fileLangHint = () => null, loadHighlight = async () => ({});
 const loadMarkdown = async () => ({ render: t => t });
 const mdRender = (_lib, text) => el("div", { class: "mdview", text: "MD:" + text });
 const mdAnchor = () => {}, mdJump = () => {};
-const layoutApply = () => {}, layoutLeave = r => r, layoutUpdate = () => {};
+const layoutApply = () => {}, layoutLeave = r => r, layoutRename = r => r, layoutUpdate = () => {};
+const term = { cards: new Map() };
 
 // Controlled timers.
 let nextTimer = 0;
 const timers = new Map();
 const setTimeout = (f, ms) => { const id = ++nextTimer; timers.set(id, { f, ms }); return id; };
 const clearTimeout = id => { timers.delete(id); };
-const fireTimer = async () => {
-  assert.equal(timers.size, 1, "expected exactly one scheduled poll timer");
-  const [[id, t]] = [...timers.entries()];
-  timers.delete(id);
+const fireTimer = async id => {
+  const targetId = id ?? (assert.equal(timers.size, 1, "expected exactly one scheduled poll timer"), [...timers.keys()][0]);
+  const t = timers.get(targetId);
+  assert.ok(t);
+  timers.delete(targetId);
   await t.f();
 };
 
@@ -1109,61 +1117,67 @@ assert.match(page, /document\.addEventListener\("visibilitychange",\s*\(\)\s*=>\
 
 eval(
   pick(/^const FILE_POLL_MS = .*$/m) + "\n"
-  + pick(/^const fileView = \{.*?^\};/ms) + "\n"
-  + pick(/^const fileHere = .*$/m) + "\n"
+  + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
+  + pick(/^const fileCards = .*$/m) + "\n"
+  + pick(/^const fileState = .*$/m) + "\n"
   + pick(/^const isMarkdown = .*$/m) + "\n"
   + pick(/^const fileDir = .*$/m) + "\n"
   + pick(/^const fileRoute = .*$/m) + "\n"
   + pick(/^const fileChanged = .*$/m) + "\n"
+  + pick(/^const fileAnyChanged = .*$/m) + "\n"
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
-  + ["fileGo", "setFileOpen", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
-     "filePollSchedule", "fileConflictActions", "fileSetDiskNotice", "filePollNow", "fileVisibilityChanged",
-     "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls", "fileStartEdit",
-     "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave"].map(fn).join("\n")
-  + "\nglobalThis.V = { FILE_POLL_MS, fileView, openFile, setFileOpen, filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileSave, fileEditControls, fileChanged };"
+  + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
+     "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "createFileCard", "fileCardClose",
+     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
+     "fileVisibilityChanged", "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls",
+     "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave"].map(fn).join("\n")
+  + "\nglobalThis.V = { FILE_POLL_MS, fileCards, openFile, fileCardClose, filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileSave, fileEditControls, fileChanged };"
 );
 
-const card = { topic: "demo", name: "Ada", xt: { focus() {} } };
+const card = { topic: "demo", name: "Ada", id: "term:demo/ada", open: true, xt: { focus() {} } };
 
 (async () => {
   // 1. Rendered Markdown: unchanged poll sends If-None-Match -> 304 (no DOM replace); disk change updates in place & keeps scroll.
   disk.set("/w/doc.md", { text: "# One\n\nline 2\n", version: "v1", etag: '"e1"' });
-  await V.openFile(card, "/w/doc.md", null);
-  assert.equal(V.fileView.mode, "rendered");
-  assert.equal(getNode("filebody").children[0].textContent, "MD:# One\n\nline 2\n");
+  const fcDoc = await V.openFile(card, "/w/doc.md", null);
+  assert.equal(fcDoc.mode, "rendered");
+  assert.equal(fcDoc.els.body.children[0].textContent, "MD:# One\n\nline 2\n");
   assert.equal(timers.size, 1);
   assert.ok(V.FILE_POLL_MS >= 1000 && V.FILE_POLL_MS <= 5000, "poll interval should be a few seconds");
 
-  getNode("filebody").scrollTop = 320;
-  getNode("filebody").scrollLeft = 12;
-  const replacesBefore304 = bodyReplaces;
-  await fireTimer();
+  fcDoc.els.body.scrollTop = 320;
+  fcDoc.els.body.scrollLeft = 12;
+  const replacesBefore304 = bodyReplaces.get(fcDoc.els.body) || 0;
+  await fireTimer(fcDoc.pollTimer);
   assert.equal(fetchLog.at(-1).inm, '"e1"', "poll must send If-None-Match");
-  assert.equal(bodyReplaces, replacesBefore304, "304 unchanged must not re-render DOM");
-  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [320, 12]);
+  assert.equal(bodyReplaces.get(fcDoc.els.body), replacesBefore304, "304 unchanged must not re-render DOM");
+  assert.deepEqual([fcDoc.els.body.scrollTop, fcDoc.els.body.scrollLeft], [320, 12]);
 
   disk.set("/w/doc.md", { text: "# Two\n\nupdated\nmore\n", version: "v2", etag: '"e2"' });
-  await fireTimer();
-  assert.equal(getNode("filebody").children[0].textContent, "MD:# Two\n\nupdated\nmore\n");
-  assert.equal(V.fileView.res.version, "v2");
-  assert.equal(texts.fileinfo, "4 lines");
-  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [320, 12],
+  await fireTimer(fcDoc.pollTimer);
+  assert.equal(fcDoc.els.body.children[0].textContent, "MD:# Two\n\nupdated\nmore\n");
+  assert.equal(fcDoc.res.version, "v2");
+  assert.equal(fcDoc.els.info.textContent, "4 lines");
+  assert.deepEqual([fcDoc.els.body.scrollTop, fcDoc.els.body.scrollLeft], [320, 12],
                    "rendered refresh must preserve scrollTop and scrollLeft");
+  V.fileCardClose(fcDoc);
+  assert.equal(timers.size, 0);
 
   // 2. Source mode on a read-only plain text file (no `version`): auto-refreshes and preserves scroll.
   disk.set("/outside/log.txt", { text: "a\nb\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro1"' });
-  await V.openFile(card, "/outside/log.txt", null);
-  assert.equal(V.fileView.mode, "source");
-  getNode("filebody").scrollTop = 210;
-  getNode("filebody").scrollLeft = 45;
-  const roReplaces = bodyReplaces;
-  await fireTimer();
-  assert.equal(bodyReplaces, roReplaces, "read-only unchanged 304 must not re-render");
+  const fcLog = await V.openFile(card, "/outside/log.txt", null);
+  assert.equal(fcLog.mode, "source");
+  fcLog.els.body.scrollTop = 210;
+  fcLog.els.body.scrollLeft = 45;
+  const roReplaces = bodyReplaces.get(fcLog.els.body) || 0;
+  await fireTimer(fcLog.pollTimer);
+  assert.equal(bodyReplaces.get(fcLog.els.body), roReplaces, "read-only unchanged 304 must not re-render");
   disk.set("/outside/log.txt", { text: "a\nb\nc\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro2"' });
-  await fireTimer();
-  assert.equal(texts.fileinfo, "3 lines");
-  assert.equal(getNode("filebody").children[0].children.map(n => n.textContent).join(""), "a\nb\nc\n");
-  assert.deepEqual([getNode("filebody").scrollTop, getNode("filebody").scrollLeft], [210, 45],
+  await fireTimer(fcLog.pollTimer);
+  assert.equal(fcLog.els.info.textContent, "3 lines");
+  assert.equal(fcLog.els.body.children[0].children.map(n => n.textContent).join(""), "a\nb\nc\n");
+  assert.deepEqual([fcLog.els.body.scrollTop, fcLog.els.body.scrollLeft], [210, 45],
                    "source refresh must preserve scrollTop and scrollLeft");
 
   // 3. Hidden page pauses polling immediately; becoming visible triggers an immediate check.
@@ -1172,7 +1186,7 @@ const card = { topic: "demo", name: "Ada", xt: { focus() {} } };
   V.fileVisibilityChanged();
   assert.equal(timers.size, 0, "hidden page must stop polling timer");
   const fetchesWhileHidden = fetchLog.length;
-  await V.filePollNow();
+  await V.filePollNow(fcLog);
   assert.equal(fetchLog.length, fetchesWhileHidden, "hidden page must not poll");
 
   disk.set("/outside/log.txt", { text: "a\nb\nc\nd\n", edit_error: "/outside/log.txt is outside the member's working directory", etag: '"ro3"' });
@@ -1181,112 +1195,114 @@ const card = { topic: "demo", name: "Ada", xt: { focus() {} } };
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   assert.equal(fetchLog.length, fetchesWhileHidden + 1, "becoming visible must check immediately");
-  assert.equal(texts.fileinfo, "4 lines");
+  assert.equal(fcLog.els.info.textContent, "4 lines");
   assert.equal(timers.size, 1, "chained timer must resume when visible");
 
-  // 4. Stale in-flight poll ignored when user switches files; no overlapping polls.
+  // 4. Stale in-flight poll ignored when card closes; no overlapping polls.
   let release;
   holdFetch = new Promise(r => { release = r; });
-  const slowPoll = fireTimer();
-  assert.equal(V.fileView.polling, true);
+  const slowPoll = fireTimer(fcLog.pollTimer);
+  assert.equal(fcLog.polling, true);
   const countDuringPoll = fetchLog.length;
-  await V.filePollNow();  // must not overlap
+  await V.filePollNow(fcLog);  // must not overlap
   assert.equal(fetchLog.length, countDuringPoll, "concurrent poll must not overlap");
+  V.fileCardClose(fcLog);
   disk.set("/w/other.txt", { text: "other\n", version: "o1", etag: '"oe1"' });
-  await V.openFile(card, "/w/other.txt", null);
+  const fcOther = await V.openFile(card, "/w/other.txt", null);
   disk.set("/outside/log.txt", { text: "stale-overwrite\n", etag: '"ro4"' });
   release();
   await slowPoll;
-  assert.equal(V.fileView.path, "/w/other.txt", "stale poll must not overwrite switched file");
-  assert.equal(V.fileView.text, "other\n");
+  assert.equal(fcOther.path, "/w/other.txt");
+  assert.equal(fcOther.text, "other\n");
+  assert.equal(V.fileCards.has(fcLog.id), false, "closed card must not revive from stale poll");
 
   // 5. Clean edit mode (untouched): refreshes editor & version cleanly, preserves scroll, stays not-dirty.
-  V.fileStartEdit();
-  const edit = V.fileView.edit;
+  V.fileStartEdit(fcOther);
+  const edit = fcOther.edit;
   edit.editor.scrollTop = 77;
   disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit.editor.value, "other-v2\n");
-  assert.equal(V.fileView.res.version, "o2");
-  assert.equal(V.fileChanged(), false);
+  assert.equal(fcOther.res.version, "o2");
+  assert.equal(V.fileChanged(fcOther), false);
   assert.equal(edit.editor.scrollTop, 77);
   assert.equal(edit.status.hidden, true);
 
   // 6. Unsaved edits: NEVER overwrite; show disk-changed notice + actions; revert clears; Discard loads latest disk copy.
   edit.editor.value = "my unsaved draft\n";
-  V.fileEditControls();
-  assert.equal(V.fileChanged(), true);
-  assert.equal(getNode("filesave").disabled, false);
+  V.fileEditControls(fcOther);
+  assert.equal(V.fileChanged(fcOther), true);
+  assert.equal(fcOther.els.save.disabled, false);
 
   disk.set("/w/other.txt", { text: "disk-v3\n", version: "o3", etag: '"oe3"' });
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit.editor.value, "my unsaved draft\n", "unsaved edits must NEVER be overwritten");
   assert.equal(edit.conflict, true);
   assert.equal(edit.status.hidden, false);
   assert.match(edit.status.firstChild.textContent, /changed on disk/i);
   assert.deepEqual(edit.status.children.slice(1).map(b => b.textContent), ["Reload file", "Copy changes"]);
-  assert.equal(getNode("filesave").disabled, true);
-  assert.equal(getNode("filedirty").hidden, false);
+  assert.equal(fcOther.els.save.disabled, true);
+  assert.equal(fcOther.els.dirty.hidden, false);
 
   // Unchanged poll while conflicted sends the latest disk ETag (304) and does not churn status.
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(fetchLog.at(-1).inm, '"oe3"');
   assert.equal(edit.editor.value, "my unsaved draft\n");
 
   // Disk reverts back to the user's base version (o2): notice clears and Save re-enables, draft intact.
   disk.set("/w/other.txt", { text: "other-v2\n", version: "o2", etag: '"oe2"' });
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit.editor.value, "my unsaved draft\n");
   assert.equal(edit.conflict, false);
   assert.equal(edit.status.hidden, true);
-  assert.equal(getNode("filesave").disabled, false);
+  assert.equal(fcOther.els.save.disabled, false);
 
   // Disk changes again to v4; Discard loads fresh v4 instead of stale v2.
   disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit.conflict, true);
   assert.equal(edit.editor.value, "my unsaved draft\n");
-  V.fileEndEdit(edit.diskRes || V.fileView.res, edit.diskRes ? edit.diskEtag : V.fileView.etag);
-  assert.equal(V.fileView.text, "disk-v4\n");
-  assert.equal(V.fileView.res.version, "o4");
-  assert.equal(V.fileView.etag, '"oe4"');
+  V.fileEndEdit(fcOther, edit.diskRes || fcOther.res, edit.diskRes ? edit.diskEtag : fcOther.etag);
+  assert.equal(fcOther.text, "disk-v4\n");
+  assert.equal(fcOther.res.version, "o4");
+  assert.equal(fcOther.etag, '"oe4"');
 
   // 7. Error & deletion resilience: transient 503 keeps content; 404 keeps content with subtle notice and clears on return.
   nextError = { status: 503, message: "store busy" };
-  await fireTimer();
-  assert.equal(V.fileView.text, "disk-v4\n");
-  assert.equal(texts.fileinfo, "1 line");
+  await fireTimer(fcOther.pollTimer);
+  assert.equal(fcOther.text, "disk-v4\n");
+  assert.equal(fcOther.els.info.textContent, "1 line");
   assert.equal(timers.size, 1);
 
   disk.delete("/w/other.txt");
-  await fireTimer();
-  assert.equal(V.fileView.text, "disk-v4\n", "404 must not wipe displayed file");
-  assert.match(texts.fileinfo, /removed on disk/);
+  await fireTimer(fcOther.pollTimer);
+  assert.equal(fcOther.text, "disk-v4\n", "404 must not wipe displayed file");
+  assert.match(fcOther.els.info.textContent, /removed on disk/);
 
   disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
-  await fireTimer();
-  assert.equal(texts.fileinfo, "1 line", "notice clears when file returns");
+  await fireTimer(fcOther.pollTimer);
+  assert.equal(fcOther.els.info.textContent, "1 line", "notice clears when file returns");
 
   // 8. 404 while editing with unsaved edits keeps draft, shows removed notice + Copy changes, and clears if file returns.
-  V.fileStartEdit();
-  const edit2 = V.fileView.edit;
+  V.fileStartEdit(fcOther);
+  const edit2 = fcOther.edit;
   edit2.editor.value = "draft while deleted\n";
-  V.fileEditControls();
+  V.fileEditControls(fcOther);
   disk.delete("/w/other.txt");
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit2.editor.value, "draft while deleted\n", "404 during edit must never lose draft");
   assert.equal(edit2.status.hidden, false);
   assert.match(edit2.status.firstChild.textContent, /removed on disk/i);
   assert.deepEqual(edit2.status.children.slice(1).map(b => b.textContent), ["Copy changes"]);
-  assert.equal(getNode("filesave").disabled, true);
+  assert.equal(fcOther.els.save.disabled, true);
   disk.set("/w/other.txt", { text: "disk-v4\n", version: "o4", etag: '"oe4"' });
-  await fireTimer();
+  await fireTimer(fcOther.pollTimer);
   assert.equal(edit2.status.hidden, true);
-  assert.equal(getNode("filesave").disabled, false);
-  V.fileEndEdit();
+  assert.equal(fcOther.els.save.disabled, false);
+  V.fileEndEdit(fcOther);
 
   // Closing the file card stops polling completely.
-  V.setFileOpen(false);
+  V.fileCardClose(fcOther);
   assert.equal(timers.size, 0, "closing file card must stop polling");
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
