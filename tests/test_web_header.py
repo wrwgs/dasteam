@@ -74,7 +74,18 @@ class TestWebHeader(unittest.TestCase):
 
     def test_the_page_is_named_dasteam(self) -> None:
         self.assertIn("<title>dasteam</title>", self.html)
-        self.assertIn('<h1 aria-label="DasTeam">𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>', self.html)
+        hdr = re.search(r"<header>(.*?)</header>", self.html, re.DOTALL)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        h1 = re.search(r"<h1\b[^>]*>(.*?)</h1>", hdr.group(1), re.DOTALL)
+        self.assertIsNotNone(h1)
+        assert h1 is not None
+        self.assertIn("<svg", h1.group(1))
+        self.assertIn('role="img"', h1.group(1))
+        self.assertIn('aria-label="DasTeam"', h1.group(1))
+        self.assertIn("<path ", h1.group(1))
+        self.assertNotIn("<text", h1.group(1))
+        self.assertNotIn("𝓓𝓪𝓼𝗧𝗲𝗮𝗺", h1.group(1))
         self.assertNotIn("dasteam top", self.html)
 
     def test_no_text_search(self) -> None:

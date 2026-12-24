@@ -1,4 +1,10 @@
-<h1>𝓓𝓪𝓼𝗧𝗲𝗮𝗺</h1>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dasteam-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/dasteam-wordmark-light.svg">
+    <img alt="DasTeam" src="docs/assets/dasteam-wordmark-light.svg" height="36">
+  </picture>
+</h1>
 
 **DasTeam** is a team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
 
