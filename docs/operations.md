@@ -132,7 +132,7 @@ After the checkout moved, restart what serves the old code: `dasteam restart ser
 host (the dashboard, its page included, and a managed team's bridge serve the code they started
 with), a dashboard run on its own (`dasteam top --http`, which `dasteam restart` does not manage:
 restart its process or container), the store
-server (`dasteam restart daemon`) where one serves remote clients, whose new calls would
+server (`dasteam restart daemon`; in a container, [`scripts/restart-store-container`](#restarting-a-store-container)) where one serves remote clients, whose new calls would
 otherwise reach a server that does not have them, and each worker whose code changed.
 
 **A change of the model's weights format** (its version in `model_weights.py`) makes the old
@@ -165,6 +165,18 @@ with a dasteam from before the floor, which migrates it, then with the current o
 and moves only by a deploy's `git switch --detach`, so a tool that moves a branch cannot put
 unreleased code under every `queue` and `msg` call. A `reference-transaction` hook in its
 `.git/hooks` can log each committed move of `HEAD` or a branch made from inside it.
+
+### Restarting a store container
+
+Restart a store server that runs in a container with a published
+port by `scripts/restart-store-container NAME`, on the container's host, not by `docker restart`.
+On a VM-based Docker host (seen on OrbStack 2.2.5), the port forward made during a fast restart can
+take the published address as its target instead of the container's. Each connection then opens the
+next one to the same listener, until the host has no ports left and nothing there reaches the store.
+The script stops the container, waits until the address refuses connections, starts it, checks that
+the server answers and that the sockets do not grow, and repeats this up to three times. By hand, the
+cure is the same: `docker stop`, wait, `docker start`. The `store_ports` alert
+([monitor.md](monitor.md#alerts)) reports such a pile-up.
 
 ## Reboots and drains
 
