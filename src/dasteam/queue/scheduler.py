@@ -950,13 +950,26 @@ class History:
 # ------------------------------------------------------------------
 
 class Accounts:
-    """30-minute rolling window accounting for team -> class [6:3:1] -> member fair shares."""
+    """30-minute rolling window accounting for team -> class [6:3:1] -> member fair shares.
+
+    `entries` holds one entry per tick, class and submitter: the sum of what the tick debited the
+    submitter's running shards of that class. The window so holds at most ticks x submitters
+    entries, however many shards run. Stored entries of one shard each (as older dispatchers wrote
+    them) have the same form: they are read as they are and leave with the window."""
 
     WINDOW_S = 1800.0
+    # The most entries stored, the newest: a guard on the size of the stored row that ordinary work
+    # must not reach, since the window forgets its oldest use there. The busiest 30 minutes measured
+    # had 1626 ticks, and 9 submitters at most ran in one tick: 14634 entries if all had run in all
+    # (they made 4462).
+    MAX_ENTRIES = 20_000
 
     def __init__(self, entries: list[dict[str, Any]] | None = None, aged_dispatches: int = 0) -> None:
         self.entries: list[dict[str, Any]] = list(entries or [])
         self.aged_dispatches = int(aged_dispatches)
+        # The entries made here, by (time, team, class, submitter): a later debit of the same tick
+        # adds to its entry. Entries that were read are not among them and never change.
+        self._made: dict[tuple[float, str, str, str], dict[str, Any]] = {}
 
     def prune(self, now: float) -> None:
         cutoff = now - self.WINDOW_S
@@ -965,7 +978,12 @@ class Accounts:
     def debit(self, *, team: str, prio: str, who: str, shard_s: float, now: float) -> None:
         if shard_s <= 0:
             return
-        self.entries.append({"t": now, "team": team, "prio": prio, "who": who.lower(), "s": float(shard_s)})
+        key = (now, team, prio, who.lower())
+        entry = self._made.get(key)
+        if entry is None:
+            entry = self._made[key] = {"t": now, "team": team, "prio": prio, "who": who.lower(), "s": 0.0}
+            self.entries.append(entry)
+        entry["s"] += float(shard_s)
 
     def totals(self, now: float) -> dict[str, dict[str, float]]:
         self.prune(now)
@@ -1002,7 +1020,7 @@ class Accounts:
         return (round(t_usage, 6), round(c_usage, 6), round(m_usage, 6))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"entries": self.entries[-5000:], "aged_dispatches": self.aged_dispatches}
+        return {"entries": self.entries[-self.MAX_ENTRIES:], "aged_dispatches": self.aged_dispatches}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> Accounts:
