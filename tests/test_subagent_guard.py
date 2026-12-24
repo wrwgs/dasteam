@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -28,7 +29,10 @@ from dasteam.adapters.subagent_hook import evaluate_subagent_start
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
+from dasteam.daemon.server import start_daemon
+from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
+from dasteam.util import UsageError
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "dasteam"
 BRIEF = {"goal": "g", "done": "d", "cap": "1h"}
@@ -514,10 +518,14 @@ class TestSubagentGuard(unittest.TestCase):
             [entry] = data["dasteam-subagent"]["PreToolUse"]
             self.assertEqual(entry["matcher"], "*")
             self.assertIn("hook subagent-guard agy", entry["hooks"][0]["command"])
+            [post_entry] = data["dasteam-subagent"]["PostToolUse"]
+            self.assertEqual(post_entry["matcher"], "manage_subagents")
+            self.assertTrue(post_entry["hooks"][0]["command"].endswith("hook subagent-stop agy"))
         joined = "\n".join(actions)
         self.assertIn("agy Stop hook unchanged", joined)
         self.assertIn("agy sub-agent guard unchanged", joined)
         self.assertIn("agy SessionStart hook unchanged", joined)
+        self.assertIn("agy PostToolUse subagent-stop hook unchanged", joined)
 
         # Project install (.agents/hooks.json) wires the same hooks.
         proj = self.tmp / "proj"
@@ -526,6 +534,147 @@ class TestSubagentGuard(unittest.TestCase):
         pdata = json.loads((proj / ".agents" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("dasteam-subagent", pdata)
         self.assertEqual(pdata["dasteam-subagent"]["PreToolUse"][0]["matcher"], "*")
+        self.assertEqual(pdata["dasteam-subagent"]["PostToolUse"][0]["matcher"], "manage_subagents")
+        self.assertTrue(pdata["dasteam-subagent"]["PostToolUse"][0]["hooks"][0]["command"].endswith("hook subagent-stop agy"))
+
+    def _agy_post_manage(self, conv: str, args: dict[str, object], *, tool: str = "manage_subagents",
+                         error: str = "", url: str | None = None) -> tuple[int, str]:
+        payload: dict[str, object] = {
+            "conversationId": conv,
+            "hookEventName": "PostToolUse",
+            "toolCall": {"id": "call_m", "name": tool, "args": args},
+        }
+        if error:
+            payload["error"] = error
+        out = io.StringIO()
+        base = ["--url", url] if url else ["--home", str(self.home)]
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stdout(out):
+            rc = run_cli([*base, "hook", "subagent-stop", "agy"])
+        return rc, out.getvalue().strip()
+
+    def test_agy_manage_subagents_kill_clears_start_row_and_resolves_alert(self) -> None:
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        cfg.monitor["disk_alert_gib"] = 0
+        self.store.join_session(session_id="m-sid", agent="Nestor", topics=["team-t"], role="manager")
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        self.store.join_session(session_id="h-sid", agent="Hector", topics=["team-t"], cli="agy")
+
+        for child, parent in (("sub-k1", "a-sid"), ("sub-k2", "a-sid"), ("sub-k3", "a-sid"), ("sub-h1", "h-sid")):
+            art = self._agy_art(child=child, parent=parent, type_name="self")
+            self.assertIsNotNone(evaluate_subagent_start(
+                {"conversationId": child, "hookEventName": "SessionStart", "lastUserInput": "",
+                 "artifactDirectoryPath": str(art)},
+                cfg, cli="agy",
+            ))
+
+        mon = TeamMonitor(self.store, cfg, manager="Nestor", topic="team-t", mem_alert_gib=0.0,
+                          listener_grace_s=1e9, subagent_join_s=0.0)
+        mon.check_once()
+        open_keys = {a["dedup_key"] for a in self.store.list_alerts(open_only=True) if a["kind"] == "subagent_unregistered"}
+        self.assertEqual(open_keys, {
+            "subagent_unregistered:sub-k1",
+            "subagent_unregistered:sub-k2",
+            "subagent_unregistered:sub-k3",
+            "subagent_unregistered:sub-h1",
+        })
+
+        # Action="list", error responses, other tools, and DASTEAM_SUBAGENT_HOOK=off are no-ops.
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "list"}), (0, "{}"))
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-k1"]}, error="failed"), (0, "{}"))
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-k1"]}, tool="run_command"), (0, "{}"))
+        with mock.patch.dict(os.environ, {"DASTEAM_SUBAGENT_HOOK": "off"}):
+            self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-k1"]}), (0, "{}"))
+        # Cross-parent kill must not clear another parent's start row.
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-h1"]}), (0, "{}"))
+        self.assertEqual(
+            {u["agent_id"] for u in self.store.unregistered_subagents()},
+            {"sub-k1", "sub-k2", "sub-k3", "sub-h1"},
+        )
+
+        # Action="kill" clears only the named sub-agent and lets the monitor auto-resolve its alert.
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-k1"]}), (0, "{}"))
+        self.assertEqual(
+            {u["agent_id"] for u in self.store.unregistered_subagents()},
+            {"sub-k2", "sub-k3", "sub-h1"},
+        )
+        mon.check_once()
+        open_keys = {a["dedup_key"] for a in self.store.list_alerts(open_only=True) if a["kind"] == "subagent_unregistered"}
+        self.assertEqual(open_keys, {
+            "subagent_unregistered:sub-k2",
+            "subagent_unregistered:sub-k3",
+            "subagent_unregistered:sub-h1",
+        })
+
+        # Action="kill_all" clears all remaining start rows for Aeneas, leaving Hector's untouched.
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill_all"}), (0, "{}"))
+        self.assertEqual([u["agent_id"] for u in self.store.unregistered_subagents()], ["sub-h1"])
+        mon.check_once()
+        open_keys = {a["dedup_key"] for a in self.store.list_alerts(open_only=True) if a["kind"] == "subagent_unregistered"}
+        self.assertEqual(open_keys, {"subagent_unregistered:sub-h1"})
+
+        # Fail-open on malformed stdin and UsageError when subagent_ended receives neither selector.
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("{")), redirect_stdout(out):
+            self.assertEqual(run_cli(["--home", str(self.home), "hook", "subagent-stop", "agy"]), 0)
+        with self.assertRaises(UsageError):
+            self.store.subagent_ended()
+
+    def test_agy_manage_subagents_kill_removes_registered_subagents(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        self.store.join_session(session_id="h-sid", agent="Hector", topics=["team-t"], cli="agy")
+        self.store.join_session(session_id="sub-direct", agent="Aeneas.direct", topics=[], cli="agy")
+        self.store.join_session(session_id="sub-legacy/leg", agent="Aeneas.leg", topics=[], cli="agy")
+        self.store.join_session(session_id="sub-keep", agent="Aeneas.keep", topics=[], cli="agy")
+        self.store.join_session(session_id="sub-other", agent="Hector.other", topics=[], cli="agy")
+        t1 = self.task("Aeneas.direct")
+        t2 = self.task("Aeneas.leg")
+
+        # Kill direct + legacy; attempting to kill parent itself or another parent's sub-agent is ignored.
+        self.assertEqual(
+            self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["sub-direct", "sub-legacy", "a-sid", "sub-other"]}),
+            (0, "{}"),
+        )
+        self.assertIsNone(self.store.get_session(session_id="sub-direct"))
+        self.assertIsNone(self.store.get_session(session_id="sub-legacy/leg"))
+        self.assertEqual(self.store.get_task(task_id=t1)["owner_disp"], "Aeneas")
+        self.assertEqual(self.store.get_task(task_id=t2)["owner_disp"], "Aeneas")
+        self.assertIsNotNone(self.store.get_session(session_id="sub-keep"))
+        self.assertEqual(self.store.get_session(session_id="a-sid")["state"], "active")
+        self.assertIsNotNone(self.store.get_session(session_id="sub-other"))
+
+        # kill_all removes Aeneas's remaining agy sub-agent without touching Aeneas or Hector.other.
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill_all"}), (0, "{}"))
+        self.assertIsNone(self.store.get_session(session_id="sub-keep"))
+        self.assertEqual(self.store.get_session(session_id="a-sid")["state"], "active")
+        self.assertIsNotNone(self.store.get_session(session_id="sub-other"))
+
+    def test_agy_manage_subagents_remote_store_parity(self) -> None:
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        srv, broker = start_daemon(cfg, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def stop_srv() -> None:
+            broker.close()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5.0)
+
+        self.addCleanup(stop_srv)
+        url = f"http://127.0.0.1:{port}"
+        remote = RemoteStore(cfg, url)
+        remote.join_session(session_id="a-sid", agent="Aeneas", topics=["team-t"], cli="agy")
+        remote.join_session(session_id="h-sid", agent="Hector", topics=["team-t"], cli="agy")
+        remote.subagent_started(agent_id="r-1", parent_session="a-sid", cli="agy", agent_type="self")
+        remote.subagent_started(agent_id="r-2", parent_session="a-sid", cli="agy", agent_type="self")
+        remote.subagent_started(agent_id="r-h", parent_session="h-sid", cli="agy", agent_type="self")
+
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill", "ConversationIds": ["r-1"]}, url=url), (0, "{}"))
+        self.assertEqual({u["agent_id"] for u in remote.unregistered_subagents()}, {"r-2", "r-h"})
+
+        self.assertEqual(self._agy_post_manage("a-sid", {"Action": "kill_all"}, url=url), (0, "{}"))
+        self.assertEqual([u["agent_id"] for u in remote.unregistered_subagents()], ["r-h"])
 
 
 if __name__ == "__main__":

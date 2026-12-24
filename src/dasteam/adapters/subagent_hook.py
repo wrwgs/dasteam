@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""SubagentStart / SubagentStop hooks (Claude Code, Codex) and SessionStart hook (agy): sub-agent registration.
+"""SubagentStart / SubagentStop hooks (Claude Code, Codex) and SessionStart / PostToolUse hooks (agy): sub-agent registration.
 
 A sub-agent runs inside its parent's CLI session (Claude Code, Codex) or in its own conversation
 linked to its parent (agy), so the mailbox keys a sub-agent's session by the CLI's sub-agent id
@@ -15,7 +15,9 @@ linked to its parent (agy), so the mailbox keys a sub-agent's session by the CLI
   the roster even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
   sub-agent that leaves scratch trees behind is first held once to clean up (`dasteam.scratch`).
   agy has no SubagentStop event (its Stop fires after every turn), so registered agy sub-agents
-  leave via `msg retire`, parent leave, or the monitor's idle sweep.
+  leave via `msg retire`, parent leave, the monitor's idle sweep, or the parent's `PostToolUse`
+  hook on `manage_subagents` (`kill` / `kill_all`), which also clears pending `subagent_starts` rows
+  because agy does not fire `Stop` on a killed child.
 
 All fail open (exit 0 on any error) and honor DASTEAM_SUBAGENT_HOOK=off.
 """
@@ -27,6 +29,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +39,16 @@ from .. import scratch
 from ..config import DasteamConfig
 from ..levels import clean_effort
 from ..store.client import open_store
+from ..store.db import LocalStore
 from ..subagents import is_helper
 
 
 # The CLIs whose SubagentStart notice gives a sub-agent its id and whose SubagentStop removes the
 # registration keyed by it. Their sub-agents join with that id (`msg join --subagent-id`).
 SUBAGENT_HOOK_CLIS = ("claude", "codex")
+
+# How long a hook call waits for the store before failing open.
+STORE_LIMIT_S = 2.0
 
 
 def keyed_by_subagent_id(session: dict[str, Any]) -> bool:
@@ -234,14 +241,18 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
         if is_helper(cli, agent_type):
             return None
         store = open_store(config)
-        sess = store.get_session(session_id=sid)
-        if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
-            return None
-        parent = sess["agent_disp"]
         try:
-            store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=agent_type)
-        except Exception:
-            pass  # the notice matters more (e.g. a daemon of an older version)
+            sess = store.get_session(session_id=sid)
+            if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
+                return None
+            parent = sess["agent_disp"]
+            try:
+                store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=agent_type)
+            except Exception:
+                pass  # the notice matters more (e.g. a daemon of an older version)
+        finally:
+            if isinstance(store, LocalStore):
+                store.close()
         model, effort = _agy_start_model_effort(payload)
         model_s = _format_model_flags(model, effort)
         notice = (
@@ -261,14 +272,18 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
     if is_helper(cli, payload["agent_type"]):
         return None
     store = open_store(config)
-    sess = store.get_session(session_id=sid)
-    if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
-        return None
-    parent = sess["agent_disp"]
     try:
-        store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=str(payload["agent_type"]))
-    except Exception:
-        pass  # the notice matters more (e.g. a daemon of an older version)
+        sess = store.get_session(session_id=sid)
+        if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
+            return None
+        parent = sess["agent_disp"]
+        try:
+            store.subagent_started(agent_id=agent_id, parent_session=sid, cli=cli, agent_type=str(payload["agent_type"]))
+        except Exception:
+            pass  # the notice matters more (e.g. a daemon of an older version)
+    finally:
+        if isinstance(store, LocalStore):
+            store.close()
     if cli == "codex":
         model, effort = _codex_start_model_effort(payload, agent_id, sess)
     else:
@@ -287,46 +302,131 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig, cli:
     return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": notice}}
 
 
-def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
-    """Delete the finished sub-agent's session, if it registered one. Once per sub-agent, while
-    scratch trees it owns are left (see `dasteam.scratch`), hold it instead: the returned block
-    asks it to remove them or name them in its report."""
+def _agy_tool_args(tc: dict[str, Any]) -> dict[str, Any]:
+    raw = tc.get("args")
+    if raw is None:
+        raw = tc.get("argumentsJson") or tc.get("arguments_json")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _evaluate_agy_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> None:
+    """Clean up `subagent_starts` rows (and any registered sub-agent sessions) when an agy parent
+    kills sub-agents via `manage_subagents(Action="kill"|"kill_all")` (`PostToolUse`)."""
+    if str(payload.get("error") or "").strip():
+        return
+    parent_sid = _agy_field(payload, "conversationId", "conversation_id")
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else (
+        payload.get("tool_call") if isinstance(payload.get("tool_call"), dict) else {}
+    )
+    if not parent_sid or str(tc.get("name") or "").strip() != "manage_subagents":
+        return
+    args = _agy_tool_args(tc)
+    action = str(args.get("Action") or args.get("action") or "").strip().lower()
+    if action not in ("kill", "kill_all"):
+        return
+    ids: list[str] = []
+    if action == "kill":
+        raw_ids = args.get("ConversationIds") or args.get("conversationIds") or args.get("conversation_ids")
+        if not isinstance(raw_ids, list):
+            return
+        ids = list(dict.fromkeys(s.strip() for s in raw_ids if isinstance(s, str) and s.strip()))
+        if not ids:
+            return
+
+    store = open_store(config)
+    try:
+        parent_sess = store.get_session(session_id=parent_sid)
+        if not parent_sess or parent_sess.get("state") != "active" or parent_sess.get("parent_agent"):
+            return
+        parent_key = str(parent_sess["agent"])
+        if action == "kill_all":
+            store.subagent_ended(parent_session=parent_sid)
+            for sub in store.subagent_sessions(parent=parent_sess["agent_disp"]):
+                if sub.get("cli") == "agy" and sub.get("parent_session") == parent_sid:
+                    store.leave_session(session_id=sub["session_id"])
+            return
+        for cid in ids:
+            store.subagent_ended(agent_id=cid, parent_session=parent_sid)
+            sess = store.get_session(session_id=cid)
+            if sess and sess.get("parent_agent") == parent_key and sess.get("parent_session") in (None, parent_sid):
+                store.leave_session(session_id=cid)
+            else:
+                for sub in store.conversation_sessions(conversation=cid):
+                    if sub.get("cli") != "agy":
+                        continue
+                    sub_sess = store.get_session(session_id=sub["session_id"])
+                    if (sub_sess and sub_sess.get("parent_agent") == parent_key
+                            and sub_sess.get("parent_session") in (None, parent_sid)):
+                        store.leave_session(session_id=sub["session_id"])
+    finally:
+        if isinstance(store, LocalStore):
+            store.close()
+
+
+def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig, cli: str = "claude") -> dict[str, Any] | None:
+    """Delete the finished sub-agent's session, if it registered one (or, on agy `PostToolUse`
+    for `manage_subagents`, clear killed sub-agents' start rows and sessions). Once per sub-agent
+    on Claude/Codex, while scratch trees it owns are left (see `dasteam.scratch`), hold it instead:
+    the returned block asks it to remove them or name them in its report."""
     if not _enabled():
+        return None
+    if cli == "agy":
+        _evaluate_agy_subagent_stop(payload, config)
         return None
     agent_id = str(payload.get("agent_id") or "").strip()
     if not agent_id:
         return None
     store = open_store(config)
-    sess = store.get_session(session_id=agent_id)
-    if not sess:
-        store.subagent_ended(agent_id=agent_id)
+    try:
+        sess = store.get_session(session_id=agent_id)
+        if not sess:
+            store.subagent_ended(agent_id=agent_id)
+            return None
+        if not sess.get("parent_agent"):
+            return None
+        if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
+            trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
+            if trees:
+                store.set_stop_hook_state(agent_id, 1, 0, 0)  # held once; leaving clears it
+                return {"decision": "block", "reason": scratch.reminder(sess["agent_disp"], config.scratch_root, trees)}
+        store.leave_session(session_id=agent_id)
         return None
-    if not sess.get("parent_agent"):
-        return None
-    if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
-        trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
-        if trees:
-            store.set_stop_hook_state(agent_id, 1, 0, 0)  # held once; leaving clears it
-            return {"decision": "block", "reason": scratch.reminder(sess["agent_disp"], config.scratch_root, trees)}
-    store.leave_session(session_id=agent_id)
-    return None
+    finally:
+        if isinstance(store, LocalStore):
+            store.close()
 
 
 def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
     """Read the hook's stdin JSON; print the hook's output, if any; always exit 0."""
+    found: list[dict[str, Any] | None] = []
+
+    def evaluate() -> None:
+        try:
+            if event == "subagent-start":
+                found.append(evaluate_subagent_start(payload, config, cli))
+            else:
+                found.append(evaluate_subagent_stop(payload, config, cli))
+        except Exception:
+            pass  # fail open strictly
+
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             return 0
-        if event == "subagent-start":
-            out = evaluate_subagent_start(payload, config, cli)
-            if out is not None:
-                print(json.dumps(out))
-        else:
-            out = evaluate_subagent_stop(payload, config)
-            if out is not None:
-                print(json.dumps(out))
+        # A daemon thread: one still waiting for the store does not keep the process.
+        worker = threading.Thread(target=evaluate, daemon=True)
+        worker.start()
+        worker.join(STORE_LIMIT_S)
+        if found and found[0] is not None:
+            print(json.dumps(found[0]))
+        elif event == "subagent-stop" and cli == "agy":
+            print("{}")
     except Exception:
         pass  # fail open strictly
     return 0

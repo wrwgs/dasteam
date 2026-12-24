@@ -1202,10 +1202,21 @@ class SessionsMixin:
                 (agent_id, parent_session, cli, agent_type, ts, agent_id),
             )
 
-    def subagent_ended(self, *, agent_id: str) -> None:
-        """Drop the record of a started sub-agent that never registered."""
+    def subagent_ended(self, *, agent_id: str | None = None, parent_session: str | None = None) -> None:
+        """Drop the record of a started sub-agent that never registered, or all of them for
+        `parent_session` when `agent_id` is omitted."""
+        if not agent_id and not parent_session:
+            raise UsageError("agent_id or parent_session required")
         with self._tx(write=True) as conn:
-            conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (agent_id,))
+            if agent_id and parent_session:
+                conn.execute(
+                    "DELETE FROM subagent_starts WHERE agent_id = ? AND parent_session = ?",
+                    (agent_id, parent_session),
+                )
+            elif agent_id:
+                conn.execute("DELETE FROM subagent_starts WHERE agent_id = ?", (agent_id,))
+            else:
+                conn.execute("DELETE FROM subagent_starts WHERE parent_session = ?", (parent_session,))
 
     def unregistered_subagents(self) -> list[dict[str, Any]]:
         """The sub-agents that live members' CLIs started and that have not registered: `agent_id`,
