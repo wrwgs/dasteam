@@ -138,7 +138,7 @@ class TestRmGuard(unittest.TestCase):
             self.assertEqual((entries[1]["matcher"], handler["if"]), ("Bash", "Bash(rm *)"))
             self.assertTrue(handler["command"].endswith("hook pre-tool-use claude"), handler)
         codex = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertNotIn("PreToolUse", codex)
+        self.assertNotIn("hook pre-tool-use", json.dumps(codex))
 
     def test_a_brief_states_the_shell_rule(self) -> None:
         for n, owner in enumerate(("Priam", "Priam.scout"), 1):

@@ -46,7 +46,7 @@ git clone https://github.com/wrwgs/dasteam.git ~/dasteam
 ~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
 ```
 
-This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, the SubagentStart/SubagentStop hooks for Claude Code and Codex, and Claude Code's PreToolUse hooks that refuse `rm` on a relative path after `cd` and a sub-agent without a brief or registration ([docs/team.md](docs/team.md)). `--cli claude|codex|agy|grok` installs one CLI's integration. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
+This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, the SubagentStart/SubagentStop hooks for Claude Code and Codex, their PreToolUse hook that refuses a sub-agent without a brief or registration ([docs/team.md](docs/team.md)), and Claude Code's that refuses `rm` on a relative path after `cd`. `--cli claude|codex|agy|grok` installs one CLI's integration. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
 
 State lives in `$DASTEAM_HOME` (default `~/.local/share/dasteam/`): the database `state.db`, logs, artifacts and `config.toml`. A user config at `~/.config/dasteam/config.toml` is read first; the home's own `config.toml` overrides it. Everything in it is optional.
 

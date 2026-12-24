@@ -151,6 +151,39 @@ class TestSubagentGuard(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(only_registers(command))
 
+    # Codex ------------------------------------------------------------------------------
+
+    def spawn(self, tool: str = "spawn_agent", **tool_input: object) -> str:
+        return self.refusal(tool, tool_input, cli="codex")
+
+    def test_codex_launches_by_brief(self) -> None:
+        line = f"You are Priam.scout. Run `msg brief {self.task()}` and follow it."
+        self.assertIn("msg task add --to Priam.<name>", self.spawn(message="Find the parser."))
+        self.assertIn("msg task add --to Priam.<name>", self.spawn())
+        self.assertIn("is not Priam.other's", self.spawn(message=line.replace("scout", "other")))
+        self.assertEqual(self.spawn(message=line), "")
+        self.assertEqual(self.spawn(items=[{"type": "text", "text": line}]), "")
+        self.assertEqual(self.spawn(message="Find it.", agent_type="explorer"), "")
+
+    def test_codex_shows_its_second_spawn_tools_message_only_encrypted(self) -> None:
+        for tool in ("spawn_agent", "agentsspawn_agent"):
+            self.assertIn("Priam.scout has none open", self.spawn(tool, task_name="scout", message="gAAAAABn"))
+        self.task(brief=None)
+        self.assertIn("Priam.scout has none open", self.spawn(task_name="scout", message="gAAAAABn"))
+        self.assertIn("has none open", self.spawn(task_name="-x y", message="gAAAAABn"))  # no name of a member
+        self.task()
+        self.assertEqual(self.spawn(task_name="scout", message="gAAAAABn"), "")
+
+    def test_an_unregistered_codex_subagents_calls_are_refused(self) -> None:
+        self.task()
+        self.store.join_session(session_id="c-sid", agent="Hector", topics=["team-t"], cli="codex")
+        call = {"cli": "codex", "session_id": "c-sid", "agent_type": "default"}
+        for tool, tool_input in (("Bash", {"command": "ls"}), ("apply_patch", {"command": "x"})):
+            self.assertIn("msg join --as Hector.<name> --subagent-id a-1", self.inside(tool, tool_input, **call))
+        for command in ("msg brief 1", "bash -lc 'msg brief 1'"):
+            self.assertEqual(self.inside("Bash", {"command": command}, **call), "")
+        self.assertIn("not registered", self.inside("Bash", {"command": "bash -lc 'msg brief 1; ls'"}, **call))
+
     # The hook ----------------------------------------------------------------------------
 
     def test_it_fails_open_and_has_an_off_switch(self) -> None:
@@ -183,11 +216,13 @@ class TestSubagentGuard(unittest.TestCase):
     def test_the_installer_wires_it_for_every_tool(self) -> None:
         home = self.tmp / "user"
         for _ in range(2):  # the second run changes nothing
-            actions = install_cli_integrations(["claude"], home_dir=home)
-            entries = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-            [entry] = [e for e in entries if "subagent-guard" in e["hooks"][0]["command"]]
-            self.assertEqual(entry["matcher"], "*")
-        self.assertIn("sub-agent guard unchanged", "\n".join(actions))
+            actions = install_cli_integrations(["claude", "codex"], home_dir=home)
+            for cli, path in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json")):
+                entries = json.loads((home / path).read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+                [entry] = [e for e in entries if f"hook subagent-guard {cli}" in e["hooks"][0]["command"]]
+                self.assertEqual(entry["matcher"], "*")
+        for cli in ("claude", "codex"):
+            self.assertIn(f"{cli} sub-agent guard unchanged", "\n".join(actions))
 
 
 if __name__ == "__main__":
