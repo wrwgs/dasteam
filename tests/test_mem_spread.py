@@ -39,6 +39,16 @@ def _command(rng: random.Random, key: str, fam: str, n: int, start: int, typ: fl
     return [_row(start + i, key, fam, typ * math.exp(rng.gauss(0.0, 0.05)), typ) for i in range(n)]
 
 
+def _uncapped(h: History, key: str, fam: str) -> float:
+    """The bound `h` gives `key` without the cap of its family's bound (`mem_spread.key_bound`,
+    which `tests/test_key_bound.py` covers): a kill ends a family's bound in a window this short, and
+    with it the cap of every command of the family, which is not the shrinkage this test measures."""
+    typ = h.mem_profile_gib(key, fam)[0]
+    f = h.mem_spread(key, fam)
+    assert f is not None
+    return max(typ, min(mem_spread.reservation_gib(typ, f._replace(cap_gib=None), h.spread.alpha), h.mem_cap_gib(key, fam)))
+
+
 def _spread_only(h: History, key: str, fam: str, typ: float) -> float:
     """The reservation `h` gives a run of `key` planned at `typ` without the command's floor."""
     f = h.mem_spread(key, fam)
@@ -89,7 +99,7 @@ class TestKillWidensTheBound(unittest.TestCase):
         self.assertLess(abs(o1 - o0) / o0, 0.002)
         # the same family: through the family's fit, which the command is shrunk to by N0 of its
         # 40 + N0 runs; the killed command itself moves by more than 10 %
-        d0, d1 = before.mem_profile_gib("p|tool d", "p|tool")[1], after.mem_profile_gib("p|tool d", "p|tool")[1]
+        d0, d1 = _uncapped(before, "p|tool d", "p|tool"), _uncapped(after, "p|tool d", "p|tool")
         self.assertGreaterEqual(d1, d0)
         self.assertLess((d1 - d0) / d0, 0.02)
         self.assertEqual(before.mem_profile_gib("p|tool d", "p|tool")[0], after.mem_profile_gib("p|tool d", "p|tool")[0])
@@ -208,11 +218,12 @@ class TestRankBound(unittest.TestCase):
         h = self._hist(runs)
         with mock.patch.object(mem_spread, "rank_bound", wraps=mem_spread.rank_bound) as bound:
             f = h.mem_spread(self.KEY, self.FAM)
-        bound.assert_called_once()
-        sizes, censored_count, alpha = bound.call_args.args
-        self.assertCountEqual(sizes, [r["anon_gib"] for r in runs])
-        self.assertEqual(censored_count, 0)
-        self.assertEqual(alpha, h.spread.alpha)
+        self.assertEqual(bound.call_count, 2)  # the family's bound that caps the command (`key_bound`), and its own
+        for sizes, censored_count, alpha in (c.args for c in bound.call_args_list):
+            self.assertCountEqual(sizes, [r["anon_gib"] for r in runs])
+            self.assertEqual(censored_count, 0)
+            self.assertEqual(alpha, h.spread.alpha)
+        sizes = bound.call_args.args[0]
         assert f is not None
         self.assertEqual(f.rank_size_gib, max(sizes))
 
@@ -283,13 +294,13 @@ class TestRankBound(unittest.TestCase):
             return real(*a, **k)
         with mock.patch.object(mem_spread, "rank_bound", counting):
             first = h.mem_reservation_gib(self.KEY, self.FAM, 4.0)
-            self.assertEqual(calls[0], 1)
+            self.assertEqual(calls[0], 2)  # the family's bound that caps the command, and its own
             for _ in range(100):
                 self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), first)
-            self.assertEqual(calls[0], 1)  # nothing recorded: no sort, the cached bound
+            self.assertEqual(calls[0], 2)  # nothing recorded: no sort, the cached bounds
             h.advance([_row(h.rows[-1]["id"] + 1, self.KEY, self.FAM, 9.0, 4.0)], 0.0)
             self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), 9.0, places=12)  # the new largest size
-            self.assertEqual(calls[0], 2)
+            self.assertEqual(calls[0], 4)
 
     def test_g_edges_of_the_rank(self) -> None:
         rb = mem_spread.rank_bound

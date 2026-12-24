@@ -18,6 +18,7 @@ from ..queue import source
 from ..queue.bell import dispatcher_bell, ring
 from ..queue.eventlog import QueueEventLog
 from ..queue.manifest import KeptManifest, pin_refused_team
+from ..queue.mem_spread import KILL_HOST, KILL_OWN
 from ..queue.scheduler import PRIO_RANK, effective_prio
 from ..util import (
     atomic_write_bytes,
@@ -680,13 +681,16 @@ class QueueMixin:
         mean_gib: float | None = None,
         typ_gib: float | None = None,
         censored: bool = False,
+        host_pressure: bool = False,
         key_workload: str | None = None,
         work_done: bool | None = None,
         memory_v1: dict[str, Any] | None = None,
         cpu_contended: bool | None = None,
     ) -> None:
         """One run of a shard: its peak (`anon_gib`; for a run ended by a memory path, `censored`,
-        its size at the kill), the typical peak admission planned it with (`typ_gib`; None when
+        its size at the kill; `host_pressure`: the kill was for the pressure of its host, not at its
+        own limit, which the column `censored` records as `KILL_HOST` rather than `KILL_OWN`), the
+        typical peak admission planned it with (`typ_gib`; None when
         unknown), whether its machine's CPU was contended while it ran (`cpu_contended`; None when
         unknown) and its other measurements."""
         ts = recorded_at if recorded_at is not None else now_ts()
@@ -701,7 +705,7 @@ class QueueMixin:
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
-                 1 if censored else 0, key_workload,
+                 (KILL_HOST if host_pressure else KILL_OWN) if censored else 0, key_workload,
                  int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
                  (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
                  (memory_v1 or {}).get("source"), None if cpu_contended is None else int(cpu_contended)),

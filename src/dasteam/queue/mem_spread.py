@@ -75,12 +75,27 @@ with 5 to 48 earlier ones passed their private bound at 2.2 % with it and at 2.1
 combined one at 0.6 % and 0.3 %, at 0.75 and 0.62 of the memory reserved. With fewer than
 `FEW_MIN` runs the t alone is past the target (3.3 % private), and this bound would add to it.
 
+Cap by the command or family. A key of a command (a tag of its runs) with fewer than `FEW_MIN`
+runs, or a kill in its window, has no bound of few runs, and the t reserves what its prior says,
+up to the cap (61 to 220 GiB for tags of 3 runs, or of 30 with one kill, in a command whose runs
+never passed 7.5 GiB). Where its command (else its family) has an order-statistic bound
+(`key_bound`), the reservation of a key with none of its own is at most that bound, unless the
+key's own sizes exceed it or it has a kill that widens (Kills): then it is not capped. A key with
+no run takes it too.
+
+Kills. The column `censored` of a run says why a memory path ended it: `KILL_OWN` at the shard's
+own limit, or a cause the row does not tell (every row recorded before the cause was), and
+`KILL_HOST` for the pressure of its host. The first leaves the peak above what it reached unknown,
+so it widens the key, past the bound of its command or family too. The second says nothing of the
+key: it is no run of it unless it reached more than that bound (`kill_widens`).
+
 Reservation. Where the command's order-statistic bound is defined, `bound = max(typ, size_r)`,
 `size_r` its bound of the sizes: no scaling from the typical and no floor (the floor, the
 `floor(alpha * n) + 1`-th largest size, is never above it). Otherwise `bound = max(typ, floor,
 expm1(log1p(typ) + max(0, loc + q * scale)))`, `q` the t quantile at `1 - alpha` (the smallest
 buffer at which the fitted model puts a run's chance of passing its reservation at `alpha`), and at
-most the bound of few runs where the command has one (which is never below the floor). GiB
+most the bound of few runs where the command has one (which is never below the floor), and at
+most the bound of its command or family where one caps it. GiB
 in and out. The caller caps it at the shard's cap (a reservation beyond the cap protects nothing).
 A kill (censored score) moves the command's location and scale and its floor, not its typical
 value, and ends its order-statistic bound until it leaves the window.
@@ -132,8 +147,9 @@ class Fit(NamedTuple):
     the number of scored runs it was fitted on (the pseudo-runs not counted); for a command's own
     fit, its floor (`floor_gib`, GiB) and the order-statistic bound of its peak sizes
     (`rank_size_gib`, GiB), None while its window has too few uncensored runs, and until then the
-    bound its few runs give (`few_size_gib`, GiB), None with a kill or too few of them.
-    Family and global fits have neither a floor nor a size bound."""
+    bound its few runs give (`few_size_gib`, GiB), None with a kill or too few of them, and the
+    bound of its command or family that caps its reservation (`cap_gib`, GiB), None where none
+    applies (`key_bound`). Family and global fits have neither a floor nor a size bound."""
 
     loc: float
     scale: float
@@ -141,6 +157,25 @@ class Fit(NamedTuple):
     floor_gib: float | None = None
     rank_size_gib: float | None = None
     few_size_gib: float | None = None
+    cap_gib: float | None = None
+
+
+# The `censored` column of a run says whether a memory path ended it and why: 0 or None, not;
+# KILL_OWN, at the shard's own limit (its memory cap, its own cgroup maximum), or for a cause the
+# row does not tell (every row recorded before the cause was); KILL_HOST, for the pressure of its
+# host (room negative, a cgroup floor or thrash, a queue memory kill). A reader that asks only
+# whether it is non-zero reads both as a kill.
+KILL_OWN = 1
+KILL_HOST = 2
+
+
+def kill_widens(r: Mapping[str, Any], size_gib: float, bound_gib: float | None) -> bool:
+    """Whether the run `r`, ended by a memory path having reached `size_gib`, counts as a kill
+    (module docstring, "Kills"): a kill at its own limit or of unknown cause always does; one for
+    the pressure of its host does not unless it reached more than `bound_gib`, the bound of its
+    command or family (None: no such bound, so it does)."""
+    return bool(r.get("censored")) and not (
+        r.get("censored") == KILL_HOST and bound_gib is not None and size_gib <= bound_gib)
 
 
 def score(peak_gib: float, typ_gib: float) -> float:
@@ -341,13 +376,15 @@ def reservation_gib(typ_gib: float, f: Fit, alpha: float, nu: float | None = NU)
     """The reservation of a run planned at `typ_gib` under the fit `f` (module docstring,
     "Reservation"): the fit's order-statistic bound of the sizes where it has one, else the
     `1 - alpha` quantile of the peak under the t, at least the fit's floor and at most its bound of
-    few runs; never below `typ_gib`. The caller caps it at the shard's cap."""
+    few runs and its command's or family's bound (`cap_gib`); never below `typ_gib`. The caller
+    caps it at the shard's cap."""
     if f.rank_size_gib is not None:
         return max(float(typ_gib), f.rank_size_gib)
     q = f.loc + t_quantile(1.0 - alpha, nu) * f.scale
     spread = math.expm1(math.log1p(max(0.0, float(typ_gib))) + max(0.0, q))
     spread = max(spread, f.floor_gib if f.floor_gib is not None else 0.0)
-    return max(float(typ_gib), spread if f.few_size_gib is None else min(spread, f.few_size_gib))
+    bound = spread if f.few_size_gib is None else min(spread, f.few_size_gib)
+    return max(float(typ_gib), bound if f.cap_gib is None else min(bound, f.cap_gib))
 
 
 # ---------------------------------------------------------------- the fits of a history
@@ -364,6 +401,7 @@ def run_id(r: Row) -> Any:
 def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
            upto: Any = None, *, peak: str = "anon_gib",
            typical: Callable[[Row], float | None] | None = None,
+           bound: float | None = None,
            ) -> tuple[list[float], list[float], Any, list[float], list[float]]:
     """The scores of the last `limit` scored runs of `rows` (in the order recorded; with `upto`,
     of those up to that id): a run with a planned typical and a `peak` size that `valid` keeps;
@@ -373,7 +411,8 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
     `private_peak_v1_gib` for the private one; a row without that size is not scored. The typical
     is `typ_gib` unless `typical` supplies it. The private spread does: `typ_gib` is the combined
     reservation's planned typical, and a private peak scored against it is not a private score.
-    A run whose typical is missing is not scored."""
+    A run whose typical is missing is not scored, nor is a kill that does not widen (`kill_widens`
+    with `bound`, the bound of the command or family)."""
     unc: list[float] = []
     cen: list[float] = []
     unc_sizes: list[float] = []
@@ -385,6 +424,8 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
         if typ is None or size is None or not valid(r) or (upto is not None and run_id(r) > upto):
             continue
         size = float(size)
+        if r.get("censored") and not kill_widens(r, size, bound):
+            continue
         s = score(size, float(typ))
         if r.get("censored"):
             cen.append(s)
@@ -422,18 +463,22 @@ class MemSpread:
         self._cmd: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._fam: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._global: tuple[tuple[Any, ...], Fit | None] | None = None
+        self._bound: dict[tuple[int, str], tuple[tuple[Any, ...], float | None]] = {}
 
     def forget(self, key_exact: Iterable[str] = (), key_family: Iterable[str] = ()) -> None:
         """Drop the fits of commands and families that left the history."""
         for k in key_exact:
             self._cmd.pop(k, None)
+            self._bound.pop((W_CMD, k), None)
         for k in key_family:
             self._fam.pop(k, None)
+            self._bound.pop((W_FAM, k), None)
 
     def clear(self) -> None:
         """Drop every cached fit. The next lookup builds it again."""
         self._cmd.clear()
         self._fam.clear()
+        self._bound.clear()
         self._global = None
 
     def global_fit(self, rows: Sequence[Row], valid: Callable[[Row], bool]) -> tuple[tuple[Any, ...], Fit | None]:
@@ -468,25 +513,59 @@ class MemSpread:
         self._fam[key_family] = got = (version, f)
         return got
 
+    def _window_bound(self, key: str, rows: Sequence[Row] | None, limit: int, valid: Callable[[Row], bool]) -> float | None:
+        """The order-statistic bound of the sizes of the last `limit` scored runs of `rows`
+        (`rank_bound`, every kill counted), None while it is not defined; kept under the version of
+        the runs."""
+        version = rows_version(rows)
+        got = self._bound.get((limit, key))
+        if got is not None and got[0] == version:
+            return got[1]
+        _, _, _, unc_sizes, cen_sizes = scored(rows or (), limit, valid, peak=self.peak, typical=self.typical)
+        value = rank_bound(unc_sizes, len(cen_sizes), self.alpha)
+        self._bound[(limit, key)] = (version, value)
+        return value
+
+    def key_bound(self, key: str, command: str, key_family: str, rows_command: Sequence[Row] | None,
+                  rows_family: Sequence[Row] | None, valid: Callable[[Row], bool]) -> float | None:
+        """The bound that caps the reservation of the key `key` (module docstring, "Cap by the
+        command or family"): the order-statistic bound of the command `command` the key belongs to
+        (the key itself is that command when they are equal, and has its own bound then), else the
+        one of its family `key_family`; None where neither is defined. O(1) while their runs are
+        unchanged."""
+        if command != key:
+            b = self._window_bound(command, rows_command, W_CMD, valid)
+            if b is not None:
+                return b
+        return self._window_bound(key_family, rows_family, W_FAM, valid)
+
     def command_fit(self, key_exact: str, rows: Sequence[Row] | None, fam: tuple[tuple[Any, ...], Fit | None],
-                    valid: Callable[[Row], bool]) -> Fit | None:
+                    valid: Callable[[Row], bool], bound: float | None = None) -> Fit | None:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
         their sizes (`floor_gib`) and the order-statistic bound of their peak sizes
         (`rank_size_gib`), else that of its few runs (`few_size_gib`). With no scored runs, use the
-        family's fit."""
-        version = (rows_version(rows), fam[0])
+        family's fit. `bound`, the bound of its command or family (`key_bound`), caps the
+        reservation (`cap_gib`) unless the command's own runs exceed it or it has a kill that
+        widens (`kill_widens`); a kill for the pressure of its host below `bound` is not a run of
+        it."""
+        version = (rows_version(rows), fam[0], bound)
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
             return got[1]
-        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid, peak=self.peak, typical=self.typical)
+        unc, cen, _, unc_sizes, cen_sizes = scored(
+            rows or (), W_CMD, valid, peak=self.peak, typical=self.typical, bound=bound)
         f = fam[1]
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)
             assert own is not None  # a prior and scores: a fit
             rank = rank_bound(unc_sizes, len(cen_sizes), self.alpha)
+            capped = bound is not None and rank is None and not cen_sizes and max(unc_sizes) <= bound
             f = own._replace(floor_gib=floor_gib(unc_sizes + cen_sizes, self.alpha), rank_size_gib=rank,
                              few_size_gib=few_runs_bound(unc_sizes, len(cen_sizes), self.alpha, self.nu)
-                             if rank is None else None)
+                             if rank is None else None,
+                             cap_gib=bound if capped else None)
+        elif f is not None and bound is not None:
+            f = f._replace(cap_gib=bound)
         self._cmd[key_exact] = (version, f)
         return f
 

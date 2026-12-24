@@ -2210,6 +2210,7 @@ class Dispatcher:
                 exit_code=MEMORY_KILL_EXIT,
                 typ_gib=sr.typical_gib,
                 censored=True,
+                host_pressure=True,
                 cpu_contended=self._was_contended(sr),
             )
             self.events.event(
@@ -2243,6 +2244,7 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
+            host_pressure=is_queue_oom,
             cpu_contended=self._was_contended(sr),
         )
         final_sh_state = (
@@ -2656,6 +2658,7 @@ class Dispatcher:
                     exit_code=MEMORY_KILL_EXIT,
                     typ_gib=victim["typical_gib"],
                     censored=True,
+                    host_pressure=True,
                 )
             can_requeue = (
                 bool(vspec.get("idempotent"))

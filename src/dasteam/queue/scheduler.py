@@ -65,7 +65,7 @@ from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import derive, write_sets_overlap
-from .mem_spread import W_ALL, Fit, MemSpread, rows_version, run_id
+from .mem_spread import W_ALL, Fit, MemSpread, kill_widens, rows_version, run_id
 from .workload_model import model_profile
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -373,27 +373,43 @@ class History:
         timeout, a tool error) completed its peak: an ordinary run for memory."""
         return bool(r.get("censored"))
 
+    def _kills(self, spec: dict[str, Any]) -> tuple[tuple[dict[str, Any], float, float], ...]:
+        """The runs of the memory key of `spec` ended by a memory path, each with the size it
+        reached (`anon_gib`) and the private size (`private_size`), kept under the version of its runs."""
+        return self._of_runs(False, self.memory_key(spec), "kills", lambda rows: tuple(
+            (r, float(r.get("anon_gib") or 0.0), self._kill_private_size(r)) for r in rows if self._censored(r)))
+
+    def _kill_private_size(self, row: dict[str, Any]) -> float:
+        """The size a run ended by a memory path reached, for the private reservation: its private
+        peak where it has a private/mapped split, else its total size (an upper bound of its
+        private size)."""
+        private = self._private_peak(row)
+        split = private is not None and self._adjusted_mapped(row) is not None
+        return float(private) if split else float(row.get("anon_gib") or 0.0)  # type: ignore[arg-type]
+
     def censored_floor_gib(self, spec: dict[str, Any]) -> float:
         """The largest size a run of this command reached when a memory path ended it: a lower
-        bound of its peak, which floors the combined reservation."""
-        return self._of_runs(False, self.memory_key(spec), "censored_floor", lambda rows: max(
-            (float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0))
+        bound of its peak, which floors the combined reservation. A kill for the pressure of its
+        host below the bound of its command or family is not one (`mem_spread.kill_widens`)."""
+        bound = self._key_bound(self.memory_key(spec), spec["key_exact"], spec["key_family"], private=False)
+        return max((size for r, size, _ in self._kills(spec) if kill_widens(r, size, bound)), default=0.0)
 
     def censored_private_floor_gib(self, spec: dict[str, Any]) -> float:
         """The private floor from this command's runs ended by a memory path: the largest of
         their private peaks, where a run has a private/mapped split, and of their total sizes,
-        where it has none (the total it reached is an upper bound on its private size)."""
-        def derive(rows: list[dict[str, Any]]) -> float:
-            floor = 0.0
-            for row in rows:
-                if not self._censored(row):
-                    continue
-                private = self._private_peak(row)
-                split = private is not None and self._adjusted_mapped(row) is not None
-                floor = max(floor, float(private) if split else float(row.get("anon_gib") or 0.0))  # type: ignore[arg-type]
-            return floor
+        where it has none (the total it reached is an upper bound on its private size). A kill
+        for the pressure of its host below the private bound of its command or family is not one."""
+        bound = self._key_bound(self.memory_key(spec), spec["key_exact"], spec["key_family"], private=True)
+        return max((size for r, _, size in self._kills(spec) if kill_widens(r, size, bound)), default=0.0)
 
-        return self._of_runs(False, self.memory_key(spec), "censored_private_floor", derive)
+    def _key_bound(self, key: str, command: str, key_family: str, *, private: bool) -> float | None:
+        """The bound of the command `command` or family `key_family` that caps the reservation of
+        the memory key `key`, combined or private (`MemSpread.key_bound`): the one place that reads
+        it, for the fit and for the floors of its kills."""
+        spread, valid = ((self.private_spread, self._private_scored) if private
+                         else (self.spread, self._valid_memory_sample))
+        return spread.key_bound(key, command, key_family, self._by_exact.get(command),
+                                self._by_family.get(key_family), valid)
 
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
         return self.spread.global_fit(self.rows, self._valid_memory_sample)
@@ -404,14 +420,17 @@ class History:
             return global_fit
         return self.spread.family_fit(key_family, self._by_family.get(key_family), global_fit, self._valid_memory_sample)
 
-    def mem_spread(self, key_exact: str, key_family: str) -> Fit | None:
+    def mem_spread(self, key_exact: str, key_family: str, command: str | None = None) -> Fit | None:
         """The fitted spread of this command's peaks above their planned typical (`mem_spread.py`:
-        its own runs shrunk to its family's, the family's to the global one); None while the
-        global fit has too few scored runs. O(1) while none of its inputs changed."""
+        its own runs shrunk to its family's, the family's to the global one), capped by the bound
+        of its `command` (the command itself when None) or family; None while the global fit has
+        too few scored runs. O(1) while none of its inputs changed."""
         family = self._family_spread(key_family)
         if family[1] is None:
             return None
-        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), family, self._valid_memory_sample)
+        bound = self._key_bound(key_exact, key_exact if command is None else command, key_family, private=False)
+        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), family, self._valid_memory_sample,
+                                       bound)
 
     def mem_cap_gib(self, key_exact: str, key_family: str, override_gib: float | None = None) -> float:
         """The per-shard cap of a run of this command (`shard_mem_cap_gib`, with its manifest's
@@ -432,7 +451,7 @@ class History:
         command's floor (`mem_spread.floor_gib`: the size at most that share of its recent runs
         went above), never below the typical nor above the shard's cap; None while there is no
         spread (the predictor's own high estimate applies)."""
-        f = self.mem_spread(key_exact, key_family)
+        f = self.mem_spread(key_exact, key_family, cap_key)
         if f is None:
             return None
         cap = self.mem_cap_gib(cap_key or key_exact, key_family, override_cap_gib)
@@ -727,7 +746,7 @@ class History:
         self._sync_private_typicals()
         return self._private_typ.get(id(row))
 
-    def _private_spread(self, key_exact: str, key_family: str) -> Fit | None:
+    def _private_spread(self, key_exact: str, key_family: str, command: str | None = None) -> Fit | None:
         """The private-peak spread, the same chain as `mem_spread`: the command shrunk to its
         family, the family to the global private fit. None while that global fit has too few
         scored runs. The global fit is the shrinkage prior only; it does not qualify a shard."""
@@ -738,8 +757,9 @@ class History:
             key_family, self._by_family.get(key_family), global_fit, self._private_scored)
         if family[1] is None:
             return None
+        bound = self._key_bound(key_exact, key_exact if command is None else command, key_family, private=True)
         return self.private_spread.command_fit(
-            key_exact, self._by_exact.get(key_exact), family, self._private_scored)
+            key_exact, self._by_exact.get(key_exact), family, self._private_scored, bound)
 
     def _level_private(self, rows: list[dict[str, Any]]) -> tuple[tuple[float, ...], float] | None:
         """The last 20 non-censored private peaks of one level and that level's largest adjusted
@@ -826,7 +846,7 @@ class History:
                 return None
             typical, n, mapped = level
             source = f"global({n})"
-        fit = self._private_spread(key, spec["key_family"])
+        fit = self._private_spread(key, spec["key_family"], spec["key_exact"])
         if fit is None:
             return None
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
