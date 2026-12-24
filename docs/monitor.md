@@ -37,6 +37,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |
+| `store_ports` | a host's connections to a remote store server pass half its ephemeral ports; checked every 15 s by `dasteam serve` on that host, not by the monitor, and told late when the store cannot be reached meanwhile. On macOS it sees the sockets of its own user only | machine-wide |
 | `queue_hold` | the queue was held (`queue hold`) | machine-wide |
 | `service_restarted`, `local_server_stopped` | a managed service was restarted; a local server was stopped at its cap or idle | machine-wide; the server's owner |
 | `codex_wake_failed` | a Codex wake could not be delivered | the team's managers |
