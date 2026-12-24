@@ -794,12 +794,19 @@ class QueueMixin:
             )
 
     def held_queue_results(self, *, queue_name: str) -> list[dict[str, Any]]:
-        """The results held for queue `queue_name` (see `hold_queue_result`), oldest first."""
+        """The results held for queue `queue_name` (see `hold_queue_result`), oldest first, each with
+        `who_active`: its submitter has a job queued or running in the queue, whether or not a tick
+        works on that job (`tick_jobs`). While any result is held, reads the submitter of each
+        active job, once."""
         with self._tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT * FROM queue_held_results WHERE queue_name = ? ORDER BY held_at, job_id", (queue_name,)
             ).fetchall()
-        return [dict(r) for r in rows]
+            if not rows:
+                return []
+            active = {str(r["who"]).lower() for r in conn.execute(
+                "SELECT DISTINCT who FROM jobs WHERE queue_name = ? AND state IN ('queued', 'running')", (queue_name,))}
+        return [{**dict(r), "who_active": str(r["who"]).lower() in active} for r in rows]
 
     def release_queue_results(self, *, job_ids: list[str]) -> int:
         """Forget held results once mailed; returns how many."""
