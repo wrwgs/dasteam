@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -144,6 +145,30 @@ class Tmux:
 
     def kill_server(self) -> None:
         self.run("kill-server", check=False)
+        self._unlink_dead_socket()
+
+    def _unlink_dead_socket(self) -> None:
+        """Unlink a dead Unix socket inode left behind by `kill-server` (e.g. Linux tmux 3.4),
+        only after confirming the path is a socket owned by this user and its server is not running."""
+        path = self.socket_path()
+        try:
+            st = path.lstat()
+        except OSError:
+            return
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+            return
+        deadline = time.monotonic() + 1.0
+        while self.running():
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
+        try:
+            st_now = path.lstat()
+            if not stat.S_ISSOCK(st_now.st_mode) or (st_now.st_dev, st_now.st_ino) != (st.st_dev, st.st_ino):
+                return
+            path.unlink()
+        except OSError:
+            pass
 
     def panes(self) -> dict[str, Pane]:
         """The pane of each session, by session name; empty when the server does not run.

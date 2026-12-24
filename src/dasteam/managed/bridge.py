@@ -504,6 +504,7 @@ class Bridge:
         self._bridge_conflict_at: float = 0.0
         self._bridge_conflict_machine: str | None = None
         self._server: ThreadingHTTPServer | None = None
+        self._shutdown_requested = False
         self.interval_s = interval_s
         self.screen_interval_s = float(screen_interval_s)
         self._classifier = classifier
@@ -631,8 +632,9 @@ class Bridge:
             if team is not None and self.config.managed.get("enabled", True) is not False:
                 # A managed team was created on this host: yield so the managed bridge takes the port.
                 self.stop.set()
-                if self._server is not None:
-                    threading.Thread(target=self._server.shutdown, daemon=True).start()
+                if self._server is not None and not self._shutdown_requested:
+                    self._shutdown_requested = True
+                    threading.Thread(target=self._server.shutdown, name="files-yield", daemon=True).start()
                 return
             self.team = None
             if self._publish_host_service and not self.stop.is_set():
@@ -1412,11 +1414,15 @@ class HostBridge:
     _server: ThreadingHTTPServer | None = None
 
     def __init__(self, store: Any, config: DasteamConfig, *, host: str | None = None,
-                 interval_s: float = STATE_INTERVAL_S, managed: Callable[[str], Managed] | None = None) -> None:
+                 interval_s: float = STATE_INTERVAL_S, managed: Callable[[str], Managed] | None = None,
+                 yield_when_empty: bool = False) -> None:
         self.store = store
         self.config = config
         self.host = host or managed_host(os.environ)
         self._managed = managed or (lambda topic: Managed(store, config, topic=topic, host=self.host))
+        self._yield_when_empty = bool(yield_when_empty)
+        self._had_teams = False
+        self._shutdown_requested = False
         self.interval_s = interval_s
         self.url: str | None = None
         self._file_token: str | None = secrets.token_urlsafe(24)
@@ -1523,28 +1529,54 @@ class HostBridge:
             self.store, self.config, machine, owner_url=self.url, instance_id=self._instance_id, boot=self._boot_id
         )
 
+    def _request_yield(self) -> None:
+        """Stop this bridge and its HTTP server so `Role('files')` can take over cleanly."""
+        self.stop.set()
+        if self._server is not None and not self._shutdown_requested:
+            self._shutdown_requested = True
+            threading.Thread(target=self._server.shutdown, name="managed-yield", daemon=True).start()
+
     def refresh(self) -> None:
-        """Serve the host's managed teams as they are now."""
+        """Serve the host's managed teams as they are now; yield cleanly when none remain."""
         self.reload_config()
         topics = [t["topic"] for t in self.store.list_managed_teams() if t["host"] == self.host]
+        if topics:
+            self._had_teams = True
+        should_yield = (
+            (not topics and (self._yield_when_empty or self._had_teams))
+            or (self._yield_when_empty and self.config.managed.get("enabled", True) is False)
+        )
+        dropped: list[threading.Thread] = []
         with self._lock:
-            for topic in topics:
-                bridge = self.bridges.get(topic)
-                if bridge is None:
-                    bridge = Bridge(
-                        self.store, self.config, managed=self._managed(topic),
-                        interval_s=self.interval_s, publish_host_service=False,
-                    )
-                    # The process's own, whenever the team was made.
-                    bridge.started, bridge.code = self.started, self.code
-                    bridge._file_save_lock = self._file_save_lock
-                    self.bridges[topic] = bridge
-                if bridge.url != self.url:
-                    bridge.url = self.url
-                    bridge.refresh()
-            for gone in [t for t in self.bridges if t not in topics]:
-                self.bridges.pop(gone).stop.set()
-                self._publishers.pop(gone, None)
+            if should_yield:
+                for gone in list(self.bridges):
+                    self.bridges.pop(gone).stop.set()
+                    if (pub := self._publishers.pop(gone, None)) is not None:
+                        dropped.append(pub)
+            else:
+                for topic in topics:
+                    bridge = self.bridges.get(topic)
+                    if bridge is None:
+                        bridge = Bridge(
+                            self.store, self.config, managed=self._managed(topic),
+                            interval_s=self.interval_s, publish_host_service=False,
+                        )
+                        # The process's own, whenever the team was made.
+                        bridge.started, bridge.code = self.started, self.code
+                        bridge._file_save_lock = self._file_save_lock
+                        self.bridges[topic] = bridge
+                    if bridge.url != self.url:
+                        bridge.url = self.url
+                        bridge.refresh()
+                for gone in [t for t in self.bridges if t not in topics]:
+                    self.bridges.pop(gone).stop.set()
+                    if (pub := self._publishers.pop(gone, None)) is not None:
+                        dropped.append(pub)
+        for thread in dropped:
+            thread.join(5)
+        if should_yield:
+            self._request_yield()
+            return
         if self.url and not self.stop.is_set():
             self._publish_bridge_service_managed()
 
@@ -1604,6 +1636,8 @@ class HostBridge:
                 pass
             except Exception as e:  # never let one bad tick end the bridge
                 print(f"dasteam managed serve: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            if self.stop.is_set():
+                break
             with self._lock:
                 for topic, bridge in self.bridges.items():
                     if topic not in self._publishers:
@@ -1878,8 +1912,14 @@ def make_server(bridge: Bridge | HostBridge, listen: str) -> ThreadingHTTPServer
 
 
 def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: threading.Event | None = None,
-                 file_only: bool = False) -> int:
-    bridge: Bridge | HostBridge = Bridge(store, config, file_only=True) if file_only else HostBridge(store, config)
+                 file_only: bool = False, yield_when_empty: bool = False) -> int:
+    bridge: Bridge | HostBridge = (
+        Bridge(store, config, file_only=True)
+        if file_only
+        else HostBridge(store, config, yield_when_empty=yield_when_empty)
+    )
+    if bridge.stop.is_set():
+        return 0
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="files-state" if file_only else "managed-state", daemon=True)
     publisher.start()
@@ -1890,9 +1930,9 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
         )
     finally:
         bridge.stop.set()
-        bridge.clear_bridge_service()
         server.server_close()
         publisher.join(10)
+        bridge.clear_bridge_service()
     return 0
 
 

@@ -118,12 +118,15 @@ ROLES: dict[str, Role] = {r.name: r for r in (
          body=lambda store, c, stop: serve_dashboard(store, c.config, c.listen() or "", stop=stop)),
     Role("managed", False,
          lock=lambda c: c.config.home / bridge_lock_name(managed_host(os.environ)),  # one per host (the team's)
-         wanted=lambda c: c.bridges_here(),
+         wanted=lambda c: c.bridges_here() and singleton.holder(c.lock_path("files")) is None,
          refusal=lambda c: ("managed: disabled by `enabled = false` under [managed] in config.toml"
                             if c.config.managed.get("enabled", True) is False
+                            else f"managed: waiting for file-only bridge on {managed_host(os.environ)} to yield"
+                            if c.bridges_here()
                             else f"managed: no managed team on {managed_host(os.environ)}"),
          body=lambda store, c, stop: serve_bridge(
-             store, c.config, configured_listen(c.config.managed, managed_host(os.environ)), stop=stop)),
+             store, c.config, configured_listen(c.config.managed, managed_host(os.environ)),
+             stop=stop, yield_when_empty=True)),
     Role("files", False,
          lock=lambda c: c.config.home / files_lock_name(managed_host(os.environ)),  # one per host without a managed bridge
          wanted=lambda c: c.files_bridge_here(),
@@ -215,7 +218,9 @@ class Control:
         """Whether this host should run the file-only bridge (no managed bridge running here)."""
         if self.config.files.get("enabled", True) is False:
             return False
-        return not self.bridges_here()
+        if self.bridges_here():
+            return False
+        return singleton.holder(self.lock_path("managed")) is None
 
     def elsewhere(self, role: Role) -> bool:
         """Whether `role` is one per store and this host's store is remote: it runs on the store's host."""
