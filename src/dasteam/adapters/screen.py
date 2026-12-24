@@ -78,6 +78,19 @@ RECOGNISERS: dict[str, tuple[ScreenRule, ...]] = {
             detail_after=re.compile(r"^Requesting permission for:$"),
             footer_lines=2,
         ),
+        # File access and other tool approval dialogs (`agy_permission_file_access.txt`)
+        ScreenRule(
+            state="permission",
+            footer=re.compile(r"(?:↑/↓ Navigate|esc to cancel)"),
+            question=re.compile(
+                r"^(?:🔓\s*)?(?:Allow (?:access to this (?:file|URL)|creation of this file|calling this tool|"
+                r"sandbox bypass for command execution)|Accept this file edit|Grant requested permission)\?$"
+            ),
+            require=re.compile(r"^[>❯›]\s*1\.\s*Yes\b"),
+            detail_after=re.compile(r"^─{10,}$"),
+            detail_re=re.compile(r"^(?:Read|Write|Edit|Create file|Delete file):\s+.+$"),
+            footer_lines=2,
+        ),
         # Workspace trust dialog (`agy_permission_trust.txt`)
         ScreenRule(
             state="permission",

@@ -14,7 +14,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from ..branding import BRAND_NAME, WORDMARK, use_wordmark
+from ..branding import BRAND_NAME, WORDMARK, config_forces_plain, use_wordmark
 from ..config import DasteamConfig
 from ..file_links import dashboard_base_url, linkify_terminal_refs
 from ..msg.service import capacity_tag
@@ -138,14 +138,14 @@ class Style:
     wordmark: bool = False
 
     @classmethod
-    def detect(cls, stream: Any, plain: bool = False) -> "Style":
+    def detect(cls, stream: Any, plain: bool = False, *, config: DasteamConfig | None = None) -> "Style":
         """Glyphs when the stream is UTF-8; colour on a terminal unless NO_COLOR or TERM=dumb."""
         if plain:
             return cls()
         utf8 = "utf" in str(getattr(stream, "encoding", "") or "").lower()
         tty_ = bool(getattr(stream, "isatty", lambda: False)())
         color = tty_ and not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
-        return cls(glyphs=utf8, color=color, links=color, wordmark=use_wordmark(stream, plain=plain))
+        return cls(glyphs=utf8, color=color, links=color, wordmark=use_wordmark(stream, plain=plain, config=config))
 
     def brand(self) -> str:
         """Header brand: the Unicode wordmark when supported, else plain `DasTeam` (`docs/branding.md`)."""
@@ -408,7 +408,8 @@ def render_frame(
                    job_limit=max(50, h), alert_limit=max(50, h), msg_limit=max(8, h))
     m = host_metrics(snap)
     now = snap["t"]
-    header = _header(m, w, snap["host"]["disk_summary"], brand=st.brand())
+    brand = BRAND_NAME if (config.plain_brand and config_forces_plain(config)) else st.brand()
+    header = _header(m, w, snap["host"]["disk_summary"], brand=brand)
     jobs, roster, alerts, msgs = snap["jobs"], snap["roster"], snap["alerts"], snap["messages"]
 
     # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),
@@ -547,7 +548,7 @@ def run_top(
     include_all: bool = False,
     plain: bool = False,
 ) -> int:
-    style = Style.detect(sys.stdout, plain=plain)
+    style = Style.detect(sys.stdout, plain=plain, config=config)
     sampler = HostSampler()
     sampler.sample(0.15)
     is_tty = sys.stdout.isatty()

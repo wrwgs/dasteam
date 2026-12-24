@@ -81,6 +81,7 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `wait_debounce_s`, `wait_max_debounce_s` | 2, 5 | Burst coalescing of `msg wait` |
 | `listener_stale_s`, `who_stale_s` | 90, 1500 | A listener's heartbeat age at which it is gone; activity age at which a member is silent |
 | `allow_unsafe_fs` | false | See above |
+| `plain_brand` | false | Use plain ASCII `DasTeam` instead of the Unicode wordmark in terminal output (overridden by `DASTEAM_PLAIN_BRAND`) |
 | `[scratch] root` | | Scratch trees ([scratch.md](scratch.md#scratch-trees)) |
 | `[scratch] answerer`, `[[scratch.build]]`, `[[scratch.identifier]]` | none, built-in rules, none | Who answers for trees whose owner chain ended; build output and identifier rules of `dasteam scratch report` ([scratch.md](scratch.md)) |
 | `[brief] cards` | `[]` | Project files appended to every `msg brief` |
@@ -88,4 +89,4 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `[local]` | | `servers`, `cap_gib`, `idle_minutes`; `host_cgroups` (the home's own file only) |
 | `[monitor]`, `[web]`, `[queue]`, `[queues.<name>]`, `[capabilities]` | | [monitor.md](monitor.md#settings), [dashboard.md](dashboard.md#settings-web), [queue.md](queue.md#queue-settings) |
 
-Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_RM_GUARD=off`, `DASTEAM_CGROUP=off`.
+Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PLAIN_BRAND`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_RM_GUARD=off`, `DASTEAM_CGROUP=off`.

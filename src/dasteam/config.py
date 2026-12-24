@@ -507,6 +507,7 @@ class DasteamConfig:
     listener_stale_s: float = 90.0
     who_stale_s: float = 1500.0
     allow_unsafe_fs: bool = False
+    plain_brand: bool = False
     queues: dict[str, QueueConfig] = field(default_factory=dict)
     local: LocalConfig = field(default_factory=LocalConfig)
     machine: MachineConfig = field(default_factory=MachineConfig)
@@ -863,6 +864,9 @@ def load_config(
         else (os.environ.get("DASTEAM_ALLOW_UNSAFE_FS", "").lower() in ("1", "true", "yes")
               or bool(merged.get("allow_unsafe_fs", False)))
     )
+    plain_brand_raw = merged.get("plain_brand", False)
+    if not isinstance(plain_brand_raw, bool):
+        raise ValueError(f"plain_brand must be true or false, not {plain_brand_raw!r}")
 
     machine = _machine_cfg(merged.get("machine"), merged.get("queue"), merged.get("queues"))
     queues: dict[str, QueueConfig] = {}
@@ -885,6 +889,7 @@ def load_config(
         listener_stale_s=float(merged.get("listener_stale_s", 90.0)),
         who_stale_s=float(merged.get("who_stale_s", 1500.0)),
         allow_unsafe_fs=unsafe_flag,
+        plain_brand=plain_brand_raw,
         queues=queues,
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
         machine=machine,

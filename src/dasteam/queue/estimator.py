@@ -26,7 +26,7 @@ from .eventlog import QueueOutcomeLog
 from .manifest import normalize_cmd_tokens
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .rundata import NeighbourTracker
-from .scheduler import CandidateShard, History, PlanEstimate, default_plan_estimate
+from .scheduler import CandidateShard, History, HistoryPart, PlanEstimate, default_plan_estimate
 from .outcomes import OutcomeRecorder
 
 
@@ -149,7 +149,11 @@ class Estimator:
         the shards running on the worker in the tick of the roll; the calibrator's margins are
         applied after the memo (a change of them recalibrates the kept roll, without a new
         roll). A roll that raises gives that shard the default's estimate (`default (error)`),
-        said once. `stats` counts the rolls, the memo's hits and the milliseconds the rolls took.
+        said once. What a shard's estimates take from the history is the same on every machine and is
+        read once per shard and tick (`defaults`, `parts`): a run that ends has the estimates of most
+        waiting shards read anew, each on every machine. It is not kept for the next tick: the
+        version leaves out the runs of other families, which a command without runs is estimated from.
+        `stats` counts the rolls, the memo's hits and the milliseconds the rolls took.
         Running shards are not estimated: their remaining time is the one their start estimate
         gives (`RunningShardView.remaining_s`). Work per (shard, worker) asked: one history
         version and one dictionary lookup; a roll only for a new shard or a refresh. Per tick also
@@ -179,10 +183,16 @@ class Estimator:
             return lambda cand, worker: default_of(cand, src)
         margins = pred.calibrator.margins(pred.now)
 
+        # By shard, this tick's: the default's estimate, an input of its rolls, and what each roll is
+        # read against (`from_roll`).
+        defaults: dict[tuple[str, str], tuple[float, ...]] = {}
+        parts: dict[tuple[str, str], HistoryPart] = {}
+
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             machine = str(worker)
             spec = cand.spec
-            key = (cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine)
+            shard = (cand.job_id, cand.shard_id)
+            key = (*shard, attempts.get(shard, 1), machine)
             try:
                 version = history.shard_inputs_version(spec)
                 got = memo.get(key)
@@ -192,11 +202,13 @@ class Estimator:
                     return got.est
                 if got is not None and got.version == version and not got.stale:
                     d = got.default
-                else:
-                    d = default_estimate(history, spec)
+                elif (d := defaults.get(shard)) is None:
+                    d = defaults[shard] = default_estimate(history, spec)
+                if (part := parts.get(shard)) is None:
+                    part = parts[shard] = HistoryPart.of(history, spec)
                 if got is not None and not again:
                     stats["memo_hits"] += 1
-                    memo[key] = got = got._replace(version=version, margins=margins, est=pred.from_roll(got.raw, spec),
+                    memo[key] = got = got._replace(version=version, margins=margins, est=pred.from_roll(got.raw, spec, part),
                                                    stale=got.default != d)
                     return got.est
                 if machine not in neighbours:
@@ -209,7 +221,7 @@ class Estimator:
                     stats["ms"] += (time.perf_counter() - t0) * 1000.0
                 refresh.discard(key)
                 self._rolled += 1
-                est = pred.from_roll(raw, spec)
+                est = pred.from_roll(raw, spec, part)
                 memo[key] = _Kept(stamp, d, self._rolled, raw, version, margins, est, False)
                 return est
             except Exception as e:  # never fail a tick over a prediction

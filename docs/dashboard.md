@@ -291,3 +291,9 @@ dasteam top --once --plain      # one snapshot without colour or glyphs
 ```
 
 It shows the same sections in a terminal: the QUEUE line splits used memory into shards, services, local servers and the rest, and the workers line marks a host without heartbeats `offline`; PR numbers are terminal hyperlinks. `dasteam alerts [--topic T] [--resolve ID]` lists or dismisses alerts.
+
+The header displays the Unicode wordmark ([branding.md](branding.md)) only on a UTF-8 TTY, falling back to plain `DasTeam` in pipes, non-UTF-8 locales (`LC_ALL`, `LC_CTYPE`, `LANG`), or `TERM=dumb`. To force plain ASCII `DasTeam` even on a UTF-8 TTY (for terminal fonts without Mathematical Alphanumeric glyphs), pass `--plain`, set `DASTEAM_PLAIN_BRAND=1`, or set `plain_brand = true` in `config.toml`:
+
+```toml
+plain_brand = true
+```
