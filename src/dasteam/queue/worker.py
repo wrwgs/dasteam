@@ -13,6 +13,7 @@ job/shard tables directly.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import selectors
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,32 @@ WORKER_STALE_S = 30.0
 MAX_LOG_TAIL_BYTES = 16384
 # How often the worker runs git's garbage collection of its checkout mirrors (`_collect_host_volume`).
 GC_EVERY_S = 3600.0
+# Weight of the newest sample in the exponential average of a shard's measured CPU (`_cpu_meas`, `_cpu_ema`).
+CPU_EMA_WEIGHT = 0.5
+# How many worker ticks a backpressure holds after its last entering condition: the number of ticks
+# after which the weight of the old sample in the CPU average above is at most 1/4. That is the latency
+# from an admission decision to the measurement showing its effect; a throttle burst that is gone for
+# that long is no longer what the last decision saw.
+BACKPRESSURE_HOLD_TICKS = math.ceil(math.log(0.25) / math.log(1.0 - CPU_EMA_WEIGHT))
+
+
+@dataclass(frozen=True)
+class BackpressureLatch:
+    """A worker's backpressure as a state: it enters on the first condition that holds in a tick and
+    leaves only after `hold` consecutive ticks with none, so a burst gap shorter than the hold does
+    not end the period. A tick with a condition resets the count and sets the reason."""
+
+    reason: str | None = None
+    calm_ticks: int = 0
+
+    def step(self, entering: str | None, hold: int = BACKPRESSURE_HOLD_TICKS) -> BackpressureLatch:
+        """The latch after one tick, `entering` being that tick's first-match condition or None."""
+        if entering is not None:
+            return BackpressureLatch(entering, 0)
+        if self.reason is None:
+            return self
+        calm = self.calm_ticks + 1
+        return BackpressureLatch() if calm >= hold else BackpressureLatch(self.reason, calm)
 
 
 def _mapped_by_tree(units: dict[str, dict[str, Any]]) -> dict[str, float | None]:
@@ -248,6 +276,7 @@ class QueueWorker:
         self._prev_reclaim: tuple[float, dict[str, int]] | None = None
         self._cg_thrash_streak = 0
         self._reclaim_admission_streak = 0
+        self._backpressure = BackpressureLatch()
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -924,8 +953,9 @@ class QueueWorker:
                 else:
                     delta_cpu = max(0.0, st.cpu_s - prev_total)
                 inst_cores = delta_cpu / (now - prev_t)
-                ema = 0.5 * inst_cores + 0.5 * self._cpu_ema.get(tok, inst_cores)
-                self._cpu_meas[tok] = 0.5 * inst_cores + 0.5 * self._cpu_meas.get(tok, inst_cores)
+                ema = CPU_EMA_WEIGHT * inst_cores + (1.0 - CPU_EMA_WEIGHT) * self._cpu_ema.get(tok, inst_cores)
+                self._cpu_meas[tok] = (CPU_EMA_WEIGHT * inst_cores
+                                       + (1.0 - CPU_EMA_WEIGHT) * self._cpu_meas.get(tok, inst_cores))
             else:
                 ema = float(entry.get("cores", 1.0))
             self._cpu_prev[tok] = (now, st.cpu_s, st.pid_cpu_s)
@@ -1048,18 +1078,20 @@ class QueueWorker:
             pressure_detail = f"worker {self.name} cgroup memory PSI full10={mem_psi.get('full10', 0.0):.1f}%"
             self._last_psi_evict_t = now
 
-        backpressure: str | None = None
+        entering: str | None = None
         if refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
             self._reclaim_admission_streak += 1
         else:
             self._reclaim_admission_streak = 0
         if metrics.swap_out_mib_s >= 4.0:
-            backpressure = "swap_out"
+            entering = "swap_out"
         elif reclaim_admission_backpressure(self._reclaim_admission_streak, headroom, queue_mem_room,
                                             mem_psi, self.qcfg):
-            backpressure = "reclaim"
+            entering = "reclaim"
         elif throttled_cores >= 0.5:
-            backpressure = "cpu_throttled"
+            entering = "cpu_throttled"
+        self._backpressure = self._backpressure.step(entering)
+        backpressure = self._backpressure.reason
 
         # Bound _done_tokens memory growth
         if len(self._done_tokens) > 2000:

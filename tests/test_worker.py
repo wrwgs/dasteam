@@ -37,6 +37,7 @@ from dasteam.queue.scheduler import (
     extract_error_lines,
     plan,
 )
+from dasteam.queue import worker as worker_mod
 from dasteam.queue.worker import (
     WORKER_STALE_S,
     QueueWorker,
@@ -476,12 +477,87 @@ class TestWorkerMemoryPressure(unittest.TestCase):
             fake.room = 5.0
             self.assertEqual(worker.tick()["backpressure"], "reclaim")
             rates[0] = (0.0, 0.0)
+            # The latch holds through worker_mod.BACKPRESSURE_HOLD_TICKS calm ticks; the last one leaves.
+            for _ in range(worker_mod.BACKPRESSURE_HOLD_TICKS - 1):
+                self.assertEqual(worker.tick()["backpressure"], "reclaim")
             self.assertIsNone(worker.tick()["backpressure"])
             fake.room = 20.0
             fake.psi["full10"] = 12.0
             rates[0] = (20.0, 0.0)
             self.assertIsNone(worker.tick()["backpressure"])
             self.assertEqual(worker.tick()["backpressure"], "reclaim")
+
+    def _latch_worker(self, td: str, throttled: list[float], metrics: list[HostMetrics]) -> QueueWorker:
+        home = Path(td) / "home"
+        cfg = load_config(home=home, allow_unsafe_fs=True)
+        worker = QueueWorker(LocalStore(cfg), worker_config(cfg), name="mac2", containment=PosixPgidBackend(),
+                             work_home=home, checkouts_dir=home / "checkouts")
+        worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: metrics[0])  # type: ignore[assignment]
+        worker._cpu_throttled_cores = lambda now: throttled[0]  # type: ignore[method-assign]
+        return worker
+
+    def _ticks(self, worker: QueueWorker, throttled: list[float], series: list[float]) -> list[str | None]:
+        out: list[str | None] = []
+        for v in series:
+            throttled[0] = v
+            out.append(worker.tick()["backpressure"])
+        return out
+
+    def test_hold_is_the_ticks_for_the_old_cpu_sample_to_weigh_a_quarter(self) -> None:
+        self.assertEqual(worker_mod.CPU_EMA_WEIGHT, 0.5)
+        self.assertEqual(worker_mod.BACKPRESSURE_HOLD_TICKS, 2)
+
+    def test_throttle_bursts_with_a_calm_gap_shorter_than_the_hold_are_one_period(self) -> None:
+        hold = worker_mod.BACKPRESSURE_HOLD_TICKS
+        with tempfile.TemporaryDirectory() as td:
+            throttled = [0.0]
+            worker = self._latch_worker(td, throttled, [_fake_metrics()])
+            got = self._ticks(worker, throttled, [2.0] + [0.0] * (hold - 1) + [2.0] + [0.0] * hold)
+            self.assertEqual(got, ["cpu_throttled"] * (hold + 1) + ["cpu_throttled"] * (hold - 1) + [None])
+            periods = sum(1 for a, b in zip([None] + got, got) if a is None and b is not None)
+            self.assertEqual(periods, 1)
+
+    def test_leaving_needs_the_full_hold_of_calm_ticks(self) -> None:
+        hold = worker_mod.BACKPRESSURE_HOLD_TICKS
+        with tempfile.TemporaryDirectory() as td:
+            throttled = [0.0]
+            worker = self._latch_worker(td, throttled, [_fake_metrics()])
+            self.assertEqual(self._ticks(worker, throttled, [0.49]), [None])  # below the enter value
+            self.assertEqual(self._ticks(worker, throttled, [0.5]), ["cpu_throttled"])
+            self.assertEqual(self._ticks(worker, throttled, [0.0]), ["cpu_throttled"])  # one calm tick leaves nothing
+            self.assertEqual(self._ticks(worker, throttled, [0.0] * (hold - 1)), [None])
+
+    def test_another_condition_entering_during_the_hold_resets_it_and_sets_the_reason(self) -> None:
+        hold = worker_mod.BACKPRESSURE_HOLD_TICKS
+        with tempfile.TemporaryDirectory() as td:
+            throttled = [0.0]
+            metrics = [_fake_metrics()]
+            worker = self._latch_worker(td, throttled, metrics)
+            self.assertEqual(self._ticks(worker, throttled, [2.0] + [0.0] * (hold - 1)), ["cpu_throttled"] * hold)
+            metrics[0] = _fake_metrics(swap_out_mib_s=8.0)
+            self.assertEqual(self._ticks(worker, throttled, [0.0]), ["swap_out"])  # first match, not the throttle
+            metrics[0] = _fake_metrics()
+            # The count restarted: hold - 1 calm ticks after the swap-out still hold it, the next leaves.
+            self.assertEqual(self._ticks(worker, throttled, [0.0] * hold), ["swap_out"] * (hold - 1) + [None])
+
+    def test_swap_out_latches_like_the_throttle(self) -> None:
+        hold = worker_mod.BACKPRESSURE_HOLD_TICKS
+        with tempfile.TemporaryDirectory() as td:
+            throttled = [0.0]
+            metrics = [_fake_metrics(swap_out_mib_s=4.0)]
+            worker = self._latch_worker(td, throttled, metrics)
+            self.assertEqual(self._ticks(worker, throttled, [0.0]), ["swap_out"])
+            metrics[0] = _fake_metrics()
+            self.assertEqual(self._ticks(worker, throttled, [0.0] * hold), ["swap_out"] * (hold - 1) + [None])
+
+    def test_latch_step_is_a_pure_function_of_the_tick(self) -> None:
+        latch = worker_mod.BackpressureLatch()
+        self.assertEqual(latch.step(None, 2), latch)
+        held = latch.step("reclaim", 2)
+        self.assertEqual((held.reason, held.calm_ticks), ("reclaim", 0))
+        self.assertEqual(held.step(None, 2).reason, "reclaim")
+        self.assertEqual(held.step(None, 2).step("cpu_throttled", 2), worker_mod.BackpressureLatch("cpu_throttled", 0))
+        self.assertEqual(held.step(None, 2).step(None, 2), latch)
 
     def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
         class FakeReclaimContainment(PosixPgidBackend):
