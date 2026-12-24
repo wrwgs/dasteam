@@ -1200,7 +1200,8 @@ class Dispatcher:
         return [{"build_id": r["build_id"], "host": host, "state": None} for r in lost]
 
     def _ask_builds(self, jobs_by_id: dict[str, dict[str, Any]], asked: list[tuple[str, str, str]],
-                    now: float, fetch: dict[tuple[str, str, str], str] | None = None) -> None:
+                    now: float, fetch: dict[tuple[str, str, str], str] | None = None,
+                    since: dict[tuple[str, str, str], float] | None = None) -> None:
         """Run each build a placement needs on a host that has not got its outputs (the plan's
         `host_builds`) there: its instance row `B@H` is made ready (added, or, after an earlier run
         whose outputs are gone, ready again), to start like any shard on that host, and its
@@ -1208,8 +1209,10 @@ class Dispatcher:
         archive another host packs) is made `via` `fetch:<host>` and waits (`pending`) for that
         host's pack row `B#pack@S`, which is made ready once per (job, build, source host). Both
         rows carry the source identity of the outputs on S (`archive_source`): their specs do not
-        depend on S's `build_hosts` row (`shard_specs`)."""
-        fetch = fetch or {}
+        depend on S's `build_hosts` row (`shard_specs`). Each is as old as the oldest shard that
+        waits for it (`since`, the plan's `wanted_since`), not as this ask: it is ordered and ages
+        as that shard, also after it was withdrawn and asked for again."""
+        fetch, since = fetch or {}, since or {}
         by_job: dict[str, list[tuple[str, str]]] = {}
         for job_id, build, host in asked:
             by_job.setdefault(job_id, []).append((build, host))
@@ -1222,6 +1225,7 @@ class Dispatcher:
             for build, host in wanted:
                 iid = instance_id(build, host)
                 src = fetch.get((job_id, build, host))
+                ready_at = min(now, since.get((job_id, build, host), now))
                 # The sources of the outputs on `src` (`fetch_from` chose it for them).
                 src_row = None if src is None else next(
                     (r for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, src)), None)
@@ -1235,8 +1239,8 @@ class Dispatcher:
                             instances.append({"shard_id": pid, "instance_of": build})
                             prow = rows[pid] = {"shard_id": pid, "instance_of": build, "attempts": 0}
                             job["shards"].append(prow)
-                        prow.update(state="ready", ready_at=now, archive_source=src_ident, archive_bytes=src_bytes)
-                        shards.append({"shard_id": pid, "state": "ready", "ready_at": now, "ended_at": None,
+                        prow.update(state="ready", ready_at=ready_at, archive_source=src_ident, archive_bytes=src_bytes)
+                        shards.append({"shard_id": pid, "state": "ready", "ready_at": ready_at, "ended_at": None,
                                        "exit_code": None, "blocked_why": None, "attempt_host": None,
                                        "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
                                        "archive_source": src_ident, "archive_bytes": src_bytes})
@@ -1256,9 +1260,8 @@ class Dispatcher:
                 # A fetch waits for its pack (its `after`, `advance_dag`); a build is ready.
                 got = self._build_row(job, iid, "pending", host, now, via=None if src is None else f"fetch:{src}")
                 st = "ready" if src is None else "pending"
-                row.update(state=st, ready_at=now if src is None else None, archive_source=src_ident,
-                           archive_bytes=src_bytes)
-                shards.append({"shard_id": iid, "state": st, "ready_at": row["ready_at"], "ended_at": None,
+                row.update(state=st, ready_at=ready_at, archive_source=src_ident, archive_bytes=src_bytes)
+                shards.append({"shard_id": iid, "state": st, "ready_at": ready_at, "ended_at": None,
                                "exit_code": None, "blocked_why": None, "attempt_host": None,
                                "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
                                "archive_source": src_ident, "archive_bytes": src_bytes})
@@ -1312,13 +1315,16 @@ class Dispatcher:
         return updates
 
     def _withdraw_builds(self, jobs_by_id: dict[str, dict[str, Any]], wanted: set[tuple[str, str, str]],
-                         started: set[tuple[str, str]], now: float) -> None:
+                         started: set[tuple[str, str]], now: float,
+                         since: dict[tuple[str, str, str], float] | None = None) -> None:
         """A build asked for on a host (an instance `B@H`, built or fetched) that no shard placed
         this tick needs there (`PlanResult.wanted`) and that has not started (nor this tick,
         `started`) is withdrawn: its row
         cancelled (asked again when a shard placed there needs it, `_ask_builds`) and its
         `build_hosts` row dropped; so is a pack not started that no fetch waits for any more
-        (`host_build_withdrawn` events)."""
+        (`host_build_withdrawn` events). One that stays becomes as old as the oldest shard that now
+        waits for it (`since`, as in `_ask_builds`)."""
+        since = since or {}
         for job in jobs_by_id.values():
             shards: list[dict[str, Any]] = []
             builds: list[dict[str, Any]] = []
@@ -1326,8 +1332,13 @@ class Dispatcher:
             for sh in job["shards"]:
                 sid, base = sh["shard_id"], sh.get("instance_of")
                 if (not base or APPLY_MARK in sid or PACK_MARK in sid or sh["state"] not in ("pending", "ready")
-                        or sh.get("attempt_token") or (job["id"], sid) in started
-                        or (job["id"], base, instance_host(sid)) in wanted):
+                        or sh.get("attempt_token") or (job["id"], sid) in started):
+                    continue
+                key = (job["id"], base, instance_host(sid))
+                if key in wanted:
+                    if sh.get("ready_at") is not None and since.get(key, math.inf) < sh["ready_at"]:
+                        sh["ready_at"] = since[key]
+                        shards.append({"shard_id": sid, "ready_at": since[key]})
                     continue
                 gone.append(sid)
             if gone:
@@ -1351,6 +1362,7 @@ class Dispatcher:
                                   host=instance_host(sid))
             if shards:
                 self.store.update_job_state(job_id=job["id"], shards=shards, build_hosts=builds)
+            if gone:
                 self._tick_again = True  # the next plan places the rest without them
 
     def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
@@ -2674,8 +2686,9 @@ class Dispatcher:
             self.events.event("archive_miss", st.now, job=jr.job["id"], who=jr.job["who"], shard=sid,
                               host=host, exit=sh.get("exit_code"), state=state,
                               reason=self._archive_miss_reason(jr.job, spec, sh, state))
-            sh.update(state="ready", ready_at=st.now, ended_at=None, archive_source=None)
-            jr.shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": st.now, "ended_at": None,
+            ready_at = st.now if sh.get("ready_at") is None else sh["ready_at"]  # as old as before (`_ask_builds`)
+            sh.update(state="ready", ready_at=ready_at, ended_at=None, archive_source=None)
+            jr.shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": ready_at, "ended_at": None,
                                   "archive_source": None})
             row = self._build_row(jr.job, sid, "pending", host, st.now, via=None)
             if row is not None:
@@ -2947,9 +2960,9 @@ class Dispatcher:
                 self.estimator.started(key, attempt_n, machine, predicted)
                 st.accounts.aged_dispatches += 1
                 st.started_n += 1
-            self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch)
+            self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch, st.plan_res.wanted_since)
             self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
-                                  st.now)
+                                  st.now, st.plan_res.wanted_since)
         self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
 
     def _publish_commands(self, st: TickState) -> None:
