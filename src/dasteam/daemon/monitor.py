@@ -836,7 +836,7 @@ class TeamMonitor:
                     kind="managed_session_exited", dedup_key=key, teams=[team["topic"]], agent=m["name"].lower(),
                     detail=(f"{m['name']}'s CLI ({m['cli']}) in managed team {team['topic']} on {team['host']} exited "
                             f"(status {pane.get('exit_status')}) while {m['name']} has not retired: Start on its card, "
-                            f"or `dasteam managed start {m['name']}` on {team['host']}, resumes it"),
+                            f"or `dasteam managed start {m['name']} --team {team['topic']}` on {team['host']}, resumes it"),
                 ))
         return keys, unknown
 
@@ -911,36 +911,36 @@ class TeamMonitor:
                     safe_subj = f"{mname} ({cli}, host {host}) waiting at a permission prompt since {since_hm}"
                     detail = (
                         f"{mname} ({cli}, host {host}) has waited at a permission prompt since {since_hm}. "
-                        f"The owner answers it in its terminal (`dasteam managed attach {mname}`)."
+                        f"The owner answers it in its terminal (`dasteam managed attach {mname} --team {topic}`)."
                         + (f" {quoted}" if quoted else "")
                     )
                     q_text = (
                         f"{mname} ({cli}, host {host}) has waited at a permission prompt since {since_hm}. "
-                        f"Answer it in its terminal: `dasteam managed attach {mname}`"
+                        f"Answer it in its terminal: `dasteam managed attach {mname} --team {topic}`"
                         + (f"\n\n{quoted}" if quoted else "")
                     )
                 elif pstate == "limit":
                     safe_subj = f"{mname} ({cli}, host {host}) at a usage limit since {since_hm}"
                     detail = (
                         f"{mname} ({cli}, host {host}) hit a usage limit since {since_hm}{reset_note}. "
-                        f"Inspect it in its terminal (`dasteam managed attach {mname}`)."
+                        f"Inspect it in its terminal (`dasteam managed attach {mname} --team {topic}`)."
                         + (f" {quoted}" if quoted else "")
                     )
                     q_text = (
                         f"{mname} ({cli}, host {host}) hit a usage limit since {since_hm}{reset_note}. "
-                        f"Inspect or continue it in its terminal: `dasteam managed attach {mname}`"
+                        f"Inspect or continue it in its terminal: `dasteam managed attach {mname} --team {topic}`"
                         + (f"\n\n{quoted}" if quoted else "")
                     )
                 elif pstate == "login":
                     safe_subj = f"{mname} ({cli}, host {host}) signed out since {since_hm}"
                     detail = (
                         f"{mname} ({cli}, host {host}) is signed out since {since_hm}. "
-                        f"The owner signs in in its terminal (`dasteam managed attach {mname}`)."
+                        f"The owner signs in in its terminal (`dasteam managed attach {mname} --team {topic}`)."
                         + (f" {quoted}" if quoted else "")
                     )
                     q_text = (
                         f"{mname} ({cli}, host {host}) is signed out since {since_hm}. "
-                        f"Sign in in its terminal: `dasteam managed attach {mname}`"
+                        f"Sign in in its terminal: `dasteam managed attach {mname} --team {topic}`"
                         + (f"\n\n{quoted}" if quoted else "")
                     )
                 else:
@@ -948,7 +948,7 @@ class TeamMonitor:
                     detail = (
                         f"{mname} ({cli}, host {host}) has been unresponsive at an unrecognised screen since "
                         f"{since_hm} (screen unchanged across {looks} consecutive looks with no live listener). "
-                        f"Inspect it in its terminal (`dasteam managed attach {mname}`)."
+                        f"Inspect it in its terminal (`dasteam managed attach {mname} --team {topic}`)."
                     )
 
                 dedup = f"managed_pane:{pstate}:{topic}:{mkey}:{int(since)}"
