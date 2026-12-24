@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
+import select
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -602,7 +605,7 @@ def build_parser() -> MsgParser:
     ps.add_argument("--force", metavar="REASON",
                     help="send though refused (acknowledgement-like, or mail a low-traffic member need not get); "
                          "the reason leads the body")
-    ps.add_argument("text", nargs="*", help="inline body (or read stdin if omitted)")
+    ps.add_argument("text", nargs="*", help="inline body ('-' to read stdin, or read ready stdin if omitted)")
 
     # ask-owner
     pao = sub.add_parser("ask-owner", help="ask the owner for a decision only the owner can make: shown on the "
@@ -1050,6 +1053,52 @@ def cmd_quiet(*, args, cmd, config, store, tz) -> int | None:
     return 0
 
 
+_STDIN_PIPE_GRACE_S = 0.1  # brief wait for a concurrent pipeline writer before treating an open pipe as idle
+
+
+def _read_optional_stdin(stream: Any = None, *, timeout_s: float = _STDIN_PIPE_GRACE_S) -> str | None:
+    """Read an implicit message body from `stream` (default `sys.stdin`) without hanging on an open idle pipe.
+
+    - TTY or closed/invalid stream: return None (no implicit body).
+    - Non-FD streams (e.g. `io.StringIO` in tests) and regular files (`S_ISREG`, e.g. `< file.md`):
+      read immediately; they never block waiting for a writer.
+    - Pipes, sockets, and other non-regular streams (e.g. `printf ... | msg send`, `/dev/null`, or an
+      agent shell runner's open idle stdin pipe): poll briefly (`timeout_s`) for data or EOF. If
+      nothing becomes ready in time, treat stdin as idle and return None so `msg send --subject` does
+      not hang forever; callers with slow producers can pass `-` to block on stdin explicitly.
+    """
+    stream = sys.stdin if stream is None else stream
+    if stream is None:
+        return None
+    try:
+        if stream.isatty():
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, io.UnsupportedOperation):
+        return stream.read()
+    except (OSError, ValueError):
+        return None
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return None
+    if stat.S_ISREG(mode):
+        return stream.read()
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        ready = bool(poller.poll(max(0, int(timeout_s * 1000))))
+    else:
+        r, _, _ = select.select([fd], [], [], max(0.0, timeout_s))
+        ready = bool(r)
+    if not ready:
+        return None
+    return stream.read()
+
+
 def cmd_send(*, args, cmd, config, store, tz) -> int | None:
     """`send`."""
     agent, topics, sid, _ = _resolve_identity(
@@ -1070,12 +1119,13 @@ def cmd_send(*, args, cmd, config, store, tz) -> int | None:
         raise UsageError("give the body either with --body or as trailing text, not both")
     if args.body is not None:
         body = args.body
+    elif args.text == ["-"]:
+        body = sys.stdin.read()
     elif args.text:
         body = " ".join(args.text)
-    elif not sys.stdin.isatty():
-        body = sys.stdin.read()
     else:
-        body = args.subject
+        stdin_body = _read_optional_stdin()
+        body = stdin_body if stdin_body is not None else args.subject
     if not body and not args.subject and not args.attach:
         raise UsageError("message body or --subject required")
     if args.kind.strip().lower() == "ack":
