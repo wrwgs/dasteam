@@ -612,7 +612,8 @@ class Dashboard:
         that worker with a read-only GET first: succeeds only when exactly one bridge has the path
         readable (for POST saves, also requires all sibling bridges to answer before forwarding the
         write to that unique bridge), returns 404 when none does, and returns 409 listing the
-        candidate host names when multiple do.
+        candidate host names when multiple do and their files differ (hosts sharing a disk report
+        one file identity and count as one).
         """
         if not MACHINE_RE.fullmatch(machine):
             raise UsageError(f"invalid machine name {machine!r}")
@@ -667,6 +668,9 @@ class Dashboard:
                 for h, u, tok, code, hdrs, resp_body in answered
                 if code in (200, 304)
             ]
+            identities = {hdrs.get("X-File-Identity") for _, _, _, _, hdrs, _ in readable}
+            if len(readable) > 1 and len(identities) == 1 and None not in identities:
+                readable = readable[:1]  # the hosts share the disk: one file, so nothing to choose
             if len(readable) == 1:
                 h, u, tok, code, hdrs, resp_body = readable[0]
                 if body is None:

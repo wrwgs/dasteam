@@ -562,8 +562,13 @@ class TestHostKeyedBridgesStampingAndLegacyResolution(unittest.TestCase):
                 self.assertIn("node-a", err_m)
                 self.assertIn("node-b", err_m)
 
-        # (d) >1 bridges have path readable -> 409 ambiguous listing BOTH candidate host names:
+        # (d) >1 bridges read the SAME file (a shared disk) -> one file, 200:
         q_both = urllib.parse.urlencode({"path": str(self.root_common / "both.md")})
+        code_same, _, body_same = self.dash_get(f"/file/shared-worker?{q_both}")
+        self.assertEqual(code_same, 200, body_same)
+
+        # (e) >1 bridges have DIFFERENT files at the path -> 409 ambiguous listing BOTH candidate host names:
+        bridge_b.host_file_identity = lambda path: "a separate copy"
         code_amb, _, body_amb = self.dash_get(f"/file/shared-worker?{q_both}")
         self.assertEqual(code_amb, 409, body_amb)
         err_amb = json.loads(body_amb)["error"]
@@ -647,7 +652,14 @@ class TestHostKeyedBridgesStampingAndLegacyResolution(unittest.TestCase):
         self.assertIn("checkouts", err_co["error"])
         self.assertEqual(co_file.read_text(encoding="utf-8"), "checkout content\n")
 
-        # 3. Ambiguous shared-worker POST (>1 bridge has path readable) -> 409 listing hosts, NEVER writes:
+        # 3. Shared-worker POST to a file both hosts share on one disk -> saves once:
+        shared_ver = hashlib.sha256(file_both.read_bytes()).hexdigest()
+        code_shared, _, saved_shared = self.dash_save("shared-worker", file_both, "saved on the shared disk\n", shared_ver)
+        self.assertEqual(code_shared, 200, saved_shared)
+        self.assertEqual(file_both.read_text(encoding="utf-8"), "saved on the shared disk\n")
+
+        # Ambiguous shared-worker POST (different files at the path) -> 409 listing hosts, NEVER writes:
+        bridge_b.host_file_identity = lambda path: "a separate copy"
         both_before = file_both.read_text(encoding="utf-8")
         both_ver = hashlib.sha256(both_before.encode("utf-8")).hexdigest()
         code_amb, _, err_amb = self.dash_save("shared-worker", file_both, "must not write\n", both_ver)

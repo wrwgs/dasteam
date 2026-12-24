@@ -1371,6 +1371,9 @@ class Bridge:
             self.config, self._host_read_roots(), path, if_none_match=if_none_match, host_label=self.mg.host
         )
 
+    def host_file_identity(self, path: str) -> str:
+        return _host_file_identity(self.config, self._host_read_roots(), path, host_label=self.mg.host)
+
     def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
         """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
         with self._file_save_lock:
@@ -1589,6 +1592,12 @@ def _host_file_response(
         "text": preview.decode("utf-8", "replace"),
         **({"version": digest} if edit_error is None else {"edit_error": edit_error}),
     }
+
+
+def _host_file_identity(config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None) -> str:
+    """Which file `path` is here: hosts that share the disk answer the same, separate copies do not."""
+    target = _resolve_host_readable_path(config, roots, path, host_label=host_label)
+    return hashlib.sha256(repr(file_signature(target.stat())).encode()).hexdigest()
 
 
 def _check_host_editable(config: DasteamConfig, target: Path) -> None:
@@ -1860,6 +1869,9 @@ class HostBridge:
             self.config, self._host_read_roots(), path, if_none_match=if_none_match, host_label=self.host
         )
 
+    def host_file_identity(self, path: str) -> str:
+        return _host_file_identity(self.config, self._host_read_roots(), path, host_label=self.host)
+
     def save_host_file(self, req: dict[str, Any]) -> dict[str, Any]:
         """Host-level save for `/host/file` (`_save_host_file`), one at a time with the other saves here."""
         with self._file_save_lock:
@@ -1929,7 +1941,7 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _json(self, obj: Any, code: int = 200, *, etag: str | None = None) -> None:
+        def _json(self, obj: Any, code: int = 200, *, etag: str | None = None, identity: str | None = None) -> None:
             body = json.dumps(obj, default=str).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
@@ -1937,14 +1949,18 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-store")
             if etag:
                 self.send_header("ETag", etag)
+            if identity:
+                self.send_header("X-File-Identity", identity)
             self.end_headers()
             self.wfile.write(body)
 
-        def _not_modified(self, etag: str | None = None) -> None:
+        def _not_modified(self, etag: str | None = None, *, identity: str | None = None) -> None:
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
             if etag:
                 self.send_header("ETag", etag)
+            if identity:
+                self.send_header("X-File-Identity", identity)
             self.end_headers()
 
         def _host_authorized(self) -> bool:
@@ -1983,13 +1999,16 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                         etag, payload = served.host_file_response(
                             want, if_none_match=self.headers.get("If-None-Match"),
                         )
+                        identity = served.host_file_identity(want)
                         if payload is None:
-                            self._not_modified(etag)
+                            self._not_modified(etag, identity=identity)
                         else:
-                            self._json(payload, etag=etag)
+                            self._json(payload, etag=etag, identity=identity)
                     else:
                         ctype, data = served.host_raw(want)
+                        identity = served.host_file_identity(want)
                         self.send_response(200)
+                        self.send_header("X-File-Identity", identity)
                         for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
                                      ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
                             self.send_header(k, v)
