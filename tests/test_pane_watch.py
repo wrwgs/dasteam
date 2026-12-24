@@ -76,6 +76,7 @@ class TestTmuxScreen(unittest.TestCase):
 class TestRecordedScreenFixtures(unittest.TestCase):
     POSITIVE = (
         ("agy", "agy_permission_command.txt", "permission", "Run this command?", "echo pane-watch-check"),
+        ("agy", "agy_permission_file_access.txt", "permission", "Allow access to this file?", "Read: /home/user/.gemini/config/hooks.json"),
         ("agy", "agy_permission_trust.txt", "permission", "Do you trust the contents of this project?", ""),
         ("agy", "agy_login.txt", "login", "not signed in", ""),
         ("claude", "claude_permission_bash.txt", "permission", "Do you want to proceed?", "touch /tmp/claude-pane-watch-never-runs"),
@@ -90,6 +91,7 @@ class TestRecordedScreenFixtures(unittest.TestCase):
     NEAR_MISSES = (
         ("agy", "agy_idle.txt"),
         ("agy", "agy_near_miss_scrolled.txt"),
+        ("agy", "agy_near_miss_file_access_scrolled.txt"),
         ("claude", "claude_idle.txt"),
         ("claude", "claude_near_miss_limit_warning.txt"),
         ("claude", "claude_near_miss_theme.txt"),
@@ -134,6 +136,76 @@ class TestRecordedScreenFixtures(unittest.TestCase):
                     for p in cli_fixtures
                 )
                 self.assertTrue(matched, f"recogniser {cli}[{idx}] ({rule.state}) has no matching recorded fixture")
+
+    def test_agy_file_access_short_capture_and_variants(self) -> None:
+        # Clipped capture without the horizontal separator line still extracts the Read: path.
+        short = (
+            "Read: /home/user/.gemini/config/hooks.json\n"
+            "Reason: outside workspace\n"
+            "Allow access to this file?\n"
+            "> 1. Yes, allow access\n"
+            "  2. Yes, and always allow non-workspace access\n"
+            "  3. No, deny access\n"
+            "  ↑/↓ Navigate\n"
+            "esc to cancel   auto · Gemini Neon · high\n"
+        )
+        got = classify_screen("agy", short)
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertEqual(got.state, "permission")
+        self.assertIn("Allow access to this file?", got.line)
+        self.assertIn("Read: /home/user/.gemini/config/hooks.json", got.line)
+
+        variants = (
+            ("File access", "Write: /tmp/outside.txt", "Allow access to this file?", "Yes, allow access"),
+            ("Create file", "Create file: /tmp/new.txt", "Allow creation of this file?", "Yes, allow creation"),
+            ("Edit file", "Edit: /tmp/existing.txt", "Accept this file edit?", "Yes, accept this change"),
+            ("Web access", "https://example.com/spec", "Allow access to this URL?", "Yes, allow access"),
+            ("Tool call", "MCP tool: docs/search", "Allow calling this tool?", "Yes, allow tool call"),
+            ("Command", "cat /etc/hosts", "🔓 Allow sandbox bypass for command execution?", "Yes, run command"),
+            ("Permission", "Requested scope", "Grant requested permission?", "Yes, grant permission"),
+        )
+        for header, detail, question, yes_opt in variants:
+            with self.subTest(question=question):
+                screen = (
+                    f"{header}\n"
+                    f"{'─' * 40}\n"
+                    f"{detail}\n"
+                    f"{question}\n"
+                    f"> 1. {yes_opt}\n"
+                    f"  2. No, deny\n"
+                    f"  ↑/↓ Navigate\n"
+                    f"esc to cancel   auto · Gemini Neon · high\n"
+                )
+                hit = classify_screen("agy", screen)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit.state, "permission")
+                self.assertIn(question.lstrip("🔓 "), hit.line)
+                self.assertIn(detail, hit.line)
+
+    def test_agy_file_access_prose_near_miss_with_active_footer_returns_none(self) -> None:
+        # Prose discussing "File access" / "Allow access to this file?" even while an active
+        # footer (`esc to cancel`) is visible must NOT match.
+        prose_quoted = (
+            "File access\n"
+            "The prompt asks \"Allow access to this file?\" with option:\n"
+            "> 1. Yes, allow access\n"
+            "  ↑/↓ Navigate\n"
+            "esc to cancel   auto · Gemini Neon · high\n"
+        )
+        self.assertIsNone(classify_screen("agy", prose_quoted))
+
+        prose_no_option = (
+            "File access\n"
+            "────────────────────────────────────────\n"
+            "Read: /home/user/.gemini/config/hooks.json\n"
+            "Allow access to this file?\n"
+            "  1. Yes, allow access\n"
+            "  ↑/↓ Navigate\n"
+            "esc to cancel   auto · Gemini Neon · high\n"
+        )
+        self.assertIsNone(classify_screen("agy", prose_no_option))
 
 
 class TestUntrustedScreenText(unittest.TestCase):
@@ -230,6 +302,19 @@ class TestUntrustedScreenText(unittest.TestCase):
             hook = evaluate_stop_hook("agy", {"conversationId": "s"}, self.cfg)
         self.assertIsNotNone(hook)
         self.assertNotIn(marker, json.dumps(hook))
+
+    def test_agy_file_access_untrusted_path_sanitized(self) -> None:
+        marker = "INJECT_FILE_PATH"
+        injected = f"\x1b[31m\x1b]0;evil\x07/tmp/{marker}\r\x00\x07/" + ("B" * 160)
+        screen = _fixture("agy_permission_file_access.txt").replace("/home/user/.gemini/config/hooks.json", injected)
+        hit = classify_screen("agy", screen)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.state, "permission")
+        self.assertLessEqual(len(hit.line), LINE_MAX)
+        for bad in ("\x1b", "\x00", "\x07", "\r", "\n", "evil"):
+            self.assertNotIn(bad, hit.line)
+        self.assertIn(marker, hit.line)
 
 
 class TestBridgePaneWatcher(unittest.TestCase):
@@ -662,6 +747,30 @@ class TestMonitorPaneAlertsAndQuestions(unittest.TestCase):
         self._publish({})
         self._monitor().check_once()
         self.assertEqual([x for x in self.store.list_alerts() if x["kind"] == "managed_pane_unresponsive"], [])
+
+    def test_agy_file_access_prompt_raises_permission_question_not_unresponsive(self) -> None:
+        tmux = mock.Mock(spec=Tmux)
+        tmux.socket = "dasteam"
+        tmux.running.return_value = True
+        tmux.panes.return_value = {"Saturn": Pane("Saturn", False, None, 101, 1.0, 0)}
+        tmux.screen.return_value = _fixture("agy_permission_file_access.txt")
+        mg = Managed(self.store, self.cfg, tmux=tmux, host="h1")
+        bridge = Bridge(self.store, self.cfg, managed=mg, screen_interval_s=120.0)
+
+        with mock.patch("dasteam.managed.bridge.now_ts", return_value=1700000000.0):
+            bridge.publish()
+        with mock.patch("dasteam.managed.bridge.now_ts", return_value=1700000120.0):
+            bridge.publish()
+        self._monitor().check_once()
+
+        alerts = [a for a in self.store.list_alerts() if a["kind"].startswith("managed_pane_")]
+        self.assertEqual([a["kind"] for a in alerts], ["managed_pane_permission"])
+        self.assertIn("Allow access to this file?", alerts[0]["detail"])
+        self.assertIn("Read: /home/user/.gemini/config/hooks.json", alerts[0]["detail"])
+        [q] = self.store.owner_questions(state="open")
+        self.assertEqual((q["asker"], q["owner"], q["options"]), ("dasteam.monitor", "Owner", []))
+        self.assertIn("Allow access to this file?", q["text"])
+        self.assertIn("Read: /home/user/.gemini/config/hooks.json", q["text"])
 
     def test_offline_or_legacy_bridge_preserves_open_alerts_and_questions(self) -> None:
         self._publish({"Saturn": {"state": "permission", "since": 1700000000.0, "looks": 2, "line": "Run this command?"}})
