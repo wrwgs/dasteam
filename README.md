@@ -2,7 +2,10 @@
 
 **DasTeam** is a team mailbox (`msg`), a shared job queue (`queue`) and the glue that lets ordinary **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Grok Build 2.x** sessions work as one team, on **macOS** and **Linux**, natively or in containers.
 
-<img src="docs/dasteam-web.png" alt="DasTeam web dashboard" width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dasteam-web-dark.png">
+  <img src="docs/dasteam-web.png" alt="DasTeam web dashboard" width="100%">
+</picture>
 
 - **Plain CLI sessions, not a framework.** Team members are the CLI sessions you start and prompt as usual, each with its own login, model and tools. DasTeam adds message passing, tasks and a queue, so you can mix CLIs and move a persona to another CLI or model at any time.
 - **No tokens while idle.** A waiting session costs nothing: its listener blocks outside the model and wakes it only for mail that needs it. Acknowledgements, status updates and FYIs wake nobody.
