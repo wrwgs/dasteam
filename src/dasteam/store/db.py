@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sqlite3
+import sys
+import threading
 import time
 import weakref
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from ..config import DasteamConfig, assert_sqlite_safe_fs
+from ..config import DasteamConfig, assert_sqlite_safe_fs, config_signature, load_config
 from ..platform import singleton
 from ..util import StoreBusy, UsageError, now_ts, validate_topic
 from . import checkpoint, slowlog
@@ -620,6 +623,9 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
 
     def __init__(self, config: DasteamConfig) -> None:
         self.config = config
+        self._config_lock = threading.Lock()
+        self._config_sig = config_signature(config.home)
+        self._bad_config_sig: Any = None
         self.db_path = config.db_path
         self.busy_timeout_s = 5.0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -629,6 +635,46 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         self._anchor = self._init_db()
         # Closed on garbage collection or at interpreter exit, whichever comes first.
         self._close_anchor = weakref.finalize(self, self._anchor.close)
+
+    def reload_config(self) -> bool:
+        """Reload `config.toml` when its stat signature changed.
+
+        Thread-safe and fail-safe: a momentarily malformed or unreadable file keeps the
+        previous configuration in use and logs once per bad file signature to stderr.
+        Startup-bound settings (`home`, `url`, `daemon_token`, `allow_unsafe_fs`,
+        `artifacts_dir`) are preserved. Returns True when a new config was loaded.
+        """
+        home = self.config.home
+        sig = config_signature(home)
+        if sig == self._config_sig or sig == self._bad_config_sig:
+            return False
+        with self._config_lock:
+            sig = config_signature(home)
+            if sig == self._config_sig or sig == self._bad_config_sig:
+                return False
+            cur = self.config
+            try:
+                fresh = load_config(
+                    home=cur.home,
+                    url=cur.url,
+                    token=cur.daemon_token,
+                    allow_unsafe_fs=cur.allow_unsafe_fs,
+                )
+            except Exception as e:
+                self._bad_config_sig = sig
+                print(
+                    f"dasteam store: config.toml: {e} (keeping previous config)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
+            if fresh.artifacts_dir != cur.artifacts_dir:
+                fresh = dataclasses.replace(fresh, artifacts_dir=cur.artifacts_dir)
+            self.config = fresh
+            self.artifacts.config = fresh
+            self._config_sig = sig
+            self._bad_config_sig = None
+            return True
 
     def close(self) -> None:
         """Release the anchor connection (see `_init_db`)."""

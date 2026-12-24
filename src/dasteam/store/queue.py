@@ -59,6 +59,7 @@ class QueueMixin:
 
     def queue_pin_teams(self, *, queue_name: str) -> list[str]:
         """The coordinator's policy for preflight validation of a pinned job."""
+        self.reload_config()
         return list(self.config.queue_config(queue_name).pin_teams)
 
     def submit_job(
