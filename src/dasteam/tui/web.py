@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from pathlib import Path
 from typing import Any
 
 from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
@@ -37,7 +38,7 @@ from ..config import DasteamConfig, load_config
 from ..daemon import storewatch
 from ..file_links import MACHINE_RE
 from ..managed import websocket
-from ..managed.bridge import FILE_BODY_MAX, RAW_CSP
+from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, RAW_CSP, RAW_TYPES
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
@@ -770,6 +771,52 @@ class Dashboard:
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(message_id=msg_id)]
 
+    def artifact_file(self, ref: int | str) -> dict[str, Any]:
+        """Read-only text preview of a stored artifact (up to FILE_MAX bytes), via LocalStore or RemoteStore."""
+        art = self.store.get_artifact(ref, max_bytes=FILE_MAX + 1)
+        data = bytes(art["data"])
+        if b"\0" in data[:8192]:
+            return {
+                "path": art["path"],
+                "name": art["name"],
+                "id": art["id"],
+                "size": art["size_bytes"],
+                "binary": True,
+                "error": f"{art['name']} is a binary artifact ({art['size_bytes']}B)",
+            }
+        truncated = bool(art.get("truncated")) or len(data) > FILE_MAX
+        preview = data[:FILE_MAX]
+        return {
+            "path": art["path"],
+            "name": art["name"],
+            "id": art["id"],
+            "size": art["size_bytes"],
+            "truncated": truncated,
+            "text": preview.decode("utf-8", "replace"),
+            "edit_error": "Artifacts are immutable",
+        }
+
+    def artifact_raw(self, ref: int | str, *, download: bool = False) -> tuple[str, str, bytes]:
+        """Raw bytes of a stored artifact with safe Content-Type and Content-Disposition."""
+        art = self.store.get_artifact(ref)
+        data = bytes(art["data"])
+        raw_name = Path(str(art.get("name") or "artifact")).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "artifact"
+        ext = Path(safe_name).suffix.lower()
+        if download:
+            ctype = "application/octet-stream"
+            disp = f'attachment; filename="{safe_name}"'
+        elif ext in RAW_TYPES:
+            ctype = RAW_TYPES[ext]
+            disp = f'inline; filename="{safe_name}"'
+        elif b"\0" not in data[:8192]:
+            ctype = "text/plain; charset=utf-8"
+            disp = f'inline; filename="{safe_name}"'
+        else:
+            ctype = "application/octet-stream"
+            disp = f'attachment; filename="{safe_name}"'
+        return ctype, disp, data
+
     def member_md_files(self, topic: str, name: str) -> dict[str, Any]:
         """Merge hook-recorded `.md`/`.markdown` files from the store with the team bridge's
         writes-only directory scan fallback (fail-open if the bridge is offline)."""
@@ -835,7 +882,23 @@ def _popup_message(m: dict[str, Any]) -> dict[str, Any]:
     """A message as the detail popup shows it: the fields of its header and its whole body."""
     keys = ("id", "topic", "origin_topic", "sender_disp", "kind", "priority", "subject", "reply_to", "task_id",
             "broadcast", "created_at", "to", "cc")
-    return {**{k: m.get(k) for k in keys}, "body": m.get("body") or ""}
+    return {**{k: m.get(k) for k in keys}, "body": m.get("body") or "", "artifacts": m.get("artifacts") or []}
+
+
+def _artifact_ref(params: Mapping[str, list[str]]) -> int | str:
+    raw_id = (params.get("id") or [None])[0]
+    raw_path = (params.get("path") or [None])[0]
+    if (raw_id is None or raw_id == "") == (raw_path is None or raw_path == ""):
+        raise UsageError("specify either id or path")
+    if raw_id is not None and raw_id != "":
+        try:
+            aid = int(raw_id)
+        except ValueError:
+            raise UsageError(f"invalid artifact id: {raw_id!r}") from None
+        if aid <= 0:
+            raise UsageError(f"invalid artifact id: {raw_id!r}")
+        return aid
+    return str(raw_path)
 
 
 def _join(sections: dict[str, bytes]) -> bytes:
@@ -1225,6 +1288,54 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._send(200, body, "application/json")
                 elif path == "/api/events":
                     self._events()
+                elif path == "/api/artifact/file":
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    params = urllib.parse.parse_qs(query)
+                    try:
+                        res = dash.artifact_file(_artifact_ref(params))
+                    except NotFound as e:
+                        self._json({"error": str(e)}, 404)
+                        return
+                    except UsageError as e:
+                        self._json({"error": str(e)}, 400)
+                        return
+                    except StoreUnavailable as e:
+                        self._json({"error": str(e)}, 503)
+                        return
+                    self._json(res, 400 if res.get("binary") else 200)
+                elif path == "/api/artifact/raw":
+                    params = urllib.parse.parse_qs(query)
+                    given = self.headers.get("X-Dasteam-Token") or (params.get("token") or [""])[0]
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    dl = (params.get("download") or [""])[0].lower() in ("1", "true", "yes")
+                    try:
+                        ctype, disp, body = dash.artifact_raw(_artifact_ref(params), download=dl)
+                    except NotFound as e:
+                        self._json({"error": str(e)}, 404)
+                        return
+                    except UsageError as e:
+                        self._json({"error": str(e)}, 400)
+                        return
+                    except StoreUnavailable as e:
+                        self._json({"error": str(e)}, 503)
+                        return
+                    self.send_response(200)
+                    for k, v in (
+                        ("Content-Type", ctype),
+                        ("Content-Disposition", disp),
+                        ("Content-Length", str(len(body))),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Content-Security-Policy", RAW_CSP),
+                    ):
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif m := re.fullmatch(r"/api/message/(\d+)", path):
                     msg = dash.message(int(m.group(1)))
                     self._json(msg if msg else {"error": "no such message"}, 200 if msg else 404)

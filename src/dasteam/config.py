@@ -507,6 +507,7 @@ class DasteamConfig:
     cache_warm_s: float = 240.0
     inline_body_limit: int = 4096
     wait_inline_budget: int = 2048
+    artifact_max_bytes: int = 64 * 1024 * 1024
     wait_debounce_s: float = 2.0
     wait_max_debounce_s: float = 5.0
     listener_stale_s: float = 90.0
@@ -890,6 +891,9 @@ def load_config(
     plain_brand_raw = merged.get("plain_brand", False)
     if not isinstance(plain_brand_raw, bool):
         raise ValueError(f"plain_brand must be true or false, not {plain_brand_raw!r}")
+    artifact_max_bytes = int(merged.get("artifact_max_bytes", 64 * 1024 * 1024))
+    if artifact_max_bytes <= 0:
+        raise ValueError(f"artifact_max_bytes must be positive, not {artifact_max_bytes!r}")
 
     machine = _machine_cfg(merged.get("machine"), merged.get("queue"), merged.get("queues"))
     queues: dict[str, QueueConfig] = {}
@@ -907,6 +911,7 @@ def load_config(
         cache_warm_s=float(merged.get("cache_warm_s", 240.0)),
         inline_body_limit=int(merged.get("inline_body_limit", 4096)),
         wait_inline_budget=int(merged.get("wait_inline_budget", 2048)),
+        artifact_max_bytes=artifact_max_bytes,
         wait_debounce_s=float(merged.get("wait_debounce_s", 2.0)),
         wait_max_debounce_s=float(merged.get("wait_max_debounce_s", 5.0)),
         listener_stale_s=float(merged.get("listener_stale_s", 90.0)),

@@ -11,10 +11,12 @@ import json
 import socket
 import threading
 import urllib.parse
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from ..config import DasteamConfig
 from ..util import Conflict, NotFound, StoreBusy, StoreUnavailable, UnknownMethod, UsageError
+from .artifacts import validate_artifact_relpath
 from .db import LocalStore
 
 
@@ -190,6 +192,164 @@ class RemoteStore:
             raise RuntimeError(f"daemon blob error {status}: {raw[:200]!r}")
         note = hdrs.get("X-Dasteam-Note")
         return {"data": raw, "size": len(raw), "note": urllib.parse.unquote(note) if note else None}
+
+    def _artifact(
+        self,
+        method: str,
+        query: dict[str, Any],
+        body: bytes | None = None,
+        *,
+        src_path: Path | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes, Any]:
+        """One `/artifact` request (message/body/task artifacts): status, body and response headers."""
+        conn, base = self._make_conn(timeout=120.0)
+        resp: http.client.HTTPResponse | None = None
+        try:
+            url_path = f"{base}/artifact?{urllib.parse.urlencode(query)}"
+            req_headers = self._auth_headers(headers)
+            if src_path is not None:
+                size = src_path.stat().st_size
+                req_headers["Content-Length"] = str(size)
+                conn.putrequest(method, url_path)
+                for k, v in req_headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                try:
+                    with src_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(1 << 20)
+                            if not chunk:
+                                break
+                            conn.send(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # server may reject early (e.g. 401/413) without reading the body
+            elif body is not None:
+                req_headers["Content-Length"] = str(len(body))
+                conn.putrequest(method, url_path)
+                for k, v in req_headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                try:
+                    conn.send(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                conn.request(method, url_path, headers=req_headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read(), resp.headers
+        except (http.client.HTTPException, OSError) as e:
+            raise StoreUnavailable(f"daemon artifact transport error: {e}") from e
+        finally:
+            if resp is not None:
+                resp.close()
+            conn.close()
+
+    def put_artifact(
+        self,
+        *,
+        topic: str,
+        name: str | None = None,
+        data: bytes | None = None,
+        src: str | Path | None = None,
+        kind: str | None = None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """`LocalStore.put_artifact` on the daemon's store (`PUT /artifact`)."""
+        src_path: Path | None = None
+        if src is not None:
+            src_path = Path(src).expanduser().resolve()
+            if not src_path.is_file():
+                raise FileNotFoundError(f"artifact file not found: {src_path}")
+            eff_name = src_path.name if name is None else name
+            body = None
+        else:
+            if name is None:
+                raise UsageError("artifact name is required")
+            eff_name = name
+            body = data if data is not None else b""
+        query: dict[str, Any] = {"topic": topic, "name": eff_name}
+        if kind:
+            query["kind"] = kind
+        if prefix:
+            query["prefix"] = prefix
+        status, raw, _ = self._artifact(
+            "PUT",
+            query,
+            body=body,
+            src_path=src_path,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        try:
+            out = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+        except json.JSONDecodeError:
+            out = {}
+        if status == 413:
+            raise UsageError(out.get("error", f"artifact {eff_name!r} exceeds store size limit"))
+        if status == 404:
+            raise NotFound(out.get("error", "not found"))
+        if status == 400:
+            raise UsageError(out.get("error", "invalid usage"))
+        if status == 503:
+            raise StoreBusy(out.get("error", "store busy"))
+        if status >= 400:
+            raise RuntimeError(out.get("error", f"daemon artifact error {status}"))
+        return out.get("result")
+
+    def get_artifact(self, ref: int | str, *, max_bytes: int | None = None) -> dict[str, Any]:
+        """`LocalStore.get_artifact` on the daemon's store (`GET /artifact`)."""
+        if isinstance(ref, bool):
+            raise UsageError(f"invalid artifact reference: {ref!r}")
+        if max_bytes is not None and int(max_bytes) < 0:
+            raise UsageError(f"max_bytes must be non-negative, not {max_bytes!r}")
+        query: dict[str, Any] = {}
+        if isinstance(ref, int):
+            if ref <= 0:
+                raise UsageError(f"invalid artifact id: {ref!r}")
+            query["id"] = ref
+        else:
+            s = str(ref).strip()
+            if not s:
+                raise UsageError("artifact id or path is required")
+            if s.isdigit():
+                aid = int(s)
+                if aid <= 0:
+                    raise UsageError(f"invalid artifact id: {s!r}")
+                query["id"] = aid
+            else:
+                validate_artifact_relpath(s)
+                query["path"] = s
+        if max_bytes is not None:
+            query["max_bytes"] = int(max_bytes)
+        status, raw, hdrs = self._artifact("GET", query)
+        if status >= 400:
+            try:
+                out = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+            except json.JSONDecodeError:
+                out = {}
+            if status == 404:
+                raise NotFound(out.get("error", "artifact not found"))
+            if status == 400:
+                raise UsageError(out.get("error", "invalid artifact reference"))
+            if status == 503:
+                raise StoreBusy(out.get("error", "store busy"))
+            raise RuntimeError(out.get("error", f"daemon artifact error {status}"))
+        path_hdr = hdrs.get("X-Dasteam-Artifact-Path")
+        rel_path = urllib.parse.unquote(path_hdr) if path_hdr else str(query.get("path") or "")
+        size_hdr = hdrs.get("X-Dasteam-Artifact-Size")
+        aid_hdr = hdrs.get("X-Dasteam-Artifact-Id")
+        mid_hdr = hdrs.get("X-Dasteam-Artifact-Message-Id")
+        return {
+            "id": int(aid_hdr) if aid_hdr else None,
+            "message_id": int(mid_hdr) if mid_hdr else None,
+            "path": rel_path,
+            "name": Path(rel_path).name if rel_path else "",
+            "sha256": hdrs.get("X-Dasteam-Artifact-Sha256") or "",
+            "size_bytes": int(size_hdr) if size_hdr is not None else len(raw),
+            "kind": hdrs.get("X-Dasteam-Artifact-Kind") or "file",
+            "data": raw,
+            "truncated": hdrs.get("X-Dasteam-Artifact-Truncated") == "1",
+        }
 
     def stream_events(self, *, timeout: float = 25.0,
                       on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:

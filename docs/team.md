@@ -24,6 +24,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg join --as NAME --topic T [--role R]` | Bind this CLI session to a name and its topics; a sub-agent joins as `<Parent>.<name>` |
 | `msg wait --status LINE [--free ...]` | Arm the listener: set the status, block until actionable mail, print it |
 | `msg check [--status LINE]`, `msg unread`, `msg read ID...` | Read mail now, probe for it, read messages in full |
+| `msg artifact ID\|PATH [-o FILE]` | Fetch a stored attachment or truncated-body artifact to stdout or a file |
 | `msg send --to A[,B] --kind K "text"` | Direct mail; also `--cc`, `--broadcast`, `--team T`, `--re ID`, `--task ID`, `--attach FILE` |
 | `msg ack ID [note]` | Receipt that wakes nobody; accepts a task linked to the message |
 | `msg status "line"`, `msg status --history` | Presence line, with its history |

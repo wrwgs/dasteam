@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from ..util import (
@@ -16,6 +17,7 @@ from ..util import (
     flatten_one_line,
     NotFound,
     now_ts,
+    sha256_bytes,
     STAFFING_ROLES,
     TASK_MAIL_KINDS,
     task_text,
@@ -25,6 +27,7 @@ from ..util import (
     validate_kind,
     validate_topic,
 )
+from .artifacts import _infer_kind, validate_artifact_relpath
 from .common import OPEN_QUESTION_STATES
 
 
@@ -410,7 +413,12 @@ class MailMixin:
         if new_task and task_id is not None:
             raise UsageError("give --task or --new-task, not both")
 
-        stored_arts: list[dict[str, Any]] = list(attachments or [])
+        stored_arts: list[dict[str, Any]] = []
+        for art in attachments or []:
+            if not isinstance(art, dict) or not art.get("path"):
+                raise UsageError("invalid attachment metadata")
+            validate_artifact_relpath(str(art["path"]))
+            stored_arts.append(art)
         # Auto-offload oversized inline bodies to artifact store to protect agent context budgets
         body_bytes = body_text.encode("utf-8")
         if len(body_bytes) > self.config.inline_body_limit:
@@ -424,7 +432,7 @@ class MailMixin:
             preview = body_text[:600].rstrip()
             body_text = (
                 f"{preview}\n\n[body truncated ({len(body_bytes)}B) — full text saved to artifact: {art['path']} "
-                f"sha256={art['sha256'][:12]}]"
+                f"sha256={art['sha256'][:12]}; fetch: msg artifact {art['path']}]"
             )
 
         ts = now_ts()
@@ -626,6 +634,113 @@ class MailMixin:
                     )
 
             return self._hydrate_messages(conn, [msg_id])[0]
+
+    def put_artifact(
+        self,
+        *,
+        topic: str,
+        name: str | None = None,
+        data: bytes | None = None,
+        src: str | Path | None = None,
+        kind: str | None = None,
+        prefix: str = "",
+        move: bool = False,
+    ) -> dict[str, Any]:
+        """Store an artifact under this store's `artifacts_dir`, enforcing `artifact_max_bytes`."""
+        cap = self.config.artifact_max_bytes
+        if src is not None:
+            return self.artifacts.store_file(
+                topic, src, name=name, prefix=prefix, kind=kind, copy=True, move=move, max_bytes=cap
+            )
+        if name is None:
+            raise UsageError("artifact name is required")
+        return self.artifacts.store_bytes(
+            topic, name, data if data is not None else b"", prefix=prefix, kind=kind or "file", max_bytes=cap
+        )
+
+    @staticmethod
+    def _parse_artifact_ref(ref: int | str) -> tuple[int | None, str | None]:
+        if isinstance(ref, bool):
+            raise UsageError(f"invalid artifact reference: {ref!r}")
+        if isinstance(ref, int):
+            if ref <= 0:
+                raise UsageError(f"invalid artifact id: {ref!r}")
+            return ref, None
+        s = str(ref).strip()
+        if not s:
+            raise UsageError("artifact id or path is required")
+        if s.isdigit():
+            aid = int(s)
+            if aid <= 0:
+                raise UsageError(f"invalid artifact id: {s!r}")
+            return aid, None
+        validate_artifact_relpath(s)
+        return None, s
+
+    def artifact_record(self, *, artifact_id: int | None = None, path: str | None = None) -> dict[str, Any]:
+        """Look up metadata for an artifact by numeric id or validated relative path."""
+        if (artifact_id is None) == (path is None):
+            raise UsageError("specify either artifact_id or path")
+        if artifact_id is not None:
+            aid = int(artifact_id)
+            if aid <= 0:
+                raise UsageError(f"invalid artifact id: {artifact_id!r}")
+            with self._tx(write=False) as conn:
+                row = conn.execute(
+                    "SELECT id, message_id, path, sha256, size_bytes, kind FROM message_artifacts WHERE id = ?",
+                    (aid,),
+                ).fetchone()
+            if row is None:
+                raise NotFound(f"artifact #{aid} not found")
+            rec = dict(row)
+            validate_artifact_relpath(str(rec["path"]))
+            return rec
+        assert path is not None
+        validate_artifact_relpath(path)
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT id, message_id, path, sha256, size_bytes, kind FROM message_artifacts "
+                "WHERE path = ? ORDER BY id DESC LIMIT 1",
+                (path,),
+            ).fetchone()
+        if row is not None:
+            return dict(row)
+        return {
+            "id": None,
+            "message_id": None,
+            "path": path,
+            "sha256": None,
+            "size_bytes": None,
+            "kind": _infer_kind(path),
+        }
+
+    def open_artifact(self, *, artifact_id: int | None = None, path: str | None = None) -> tuple[Any, dict[str, Any]]:
+        """Open a stored artifact safely for streaming read; returns `(file_handle, metadata)`."""
+        rec = self.artifact_record(artifact_id=artifact_id, path=path)
+        rel = str(rec["path"])
+        fh, st, _ = self.artifacts.safe_open_read(rel)
+        meta = {
+            "id": rec.get("id"),
+            "message_id": rec.get("message_id"),
+            "path": rel,
+            "name": Path(rel).name,
+            "sha256": rec.get("sha256") or "",
+            "size_bytes": int(st.st_size),
+            "kind": rec.get("kind") or _infer_kind(rel),
+        }
+        return fh, meta
+
+    def get_artifact(self, ref: int | str, *, max_bytes: int | None = None) -> dict[str, Any]:
+        """Read a stored artifact by numeric id or relative path, optionally capped at `max_bytes`."""
+        if max_bytes is not None and int(max_bytes) < 0:
+            raise UsageError(f"max_bytes must be non-negative, not {max_bytes!r}")
+        aid, rel = self._parse_artifact_ref(ref)
+        fh, meta = self.open_artifact(artifact_id=aid, path=rel)
+        with fh:
+            data = fh.read(int(max_bytes)) if max_bytes is not None else fh.read()
+        truncated = max_bytes is not None and meta["size_bytes"] > len(data)
+        sha = meta["sha256"] or (sha256_bytes(data) if not truncated else "")
+        return {**meta, "sha256": sha, "data": data, "truncated": truncated}
 
     def _hydrate_messages(self, conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]]:
         if not ids:

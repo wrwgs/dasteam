@@ -31,7 +31,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..store import checkpoint, slowlog
 from ..store.db import LocalStore
-from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
+from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts, validate_topic
 from . import gitserve
 
 # The chunk an attempt file is streamed in (`/blob`).
@@ -354,6 +354,127 @@ def _make_handler(
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 
+        def _artifact_params(self) -> dict[str, str] | None:
+            """Query parameters for `/artifact`, or None when the request path is another."""
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/artifact":
+                return None
+            return {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+
+        def _artifact(self, method: str, q: dict[str, str]) -> None:
+            """`GET /artifact?id=N|path=...[&max_bytes=M]`: stream stored artifact bytes with metadata
+            headers; `PUT /artifact?topic=T&name=N[&kind=K][&prefix=P]`: upload artifact bytes,
+            enforcing bearer auth and `artifact_max_bytes` before reading the body."""
+            if not self._authorized():
+                self.close_connection = True
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            store.reload_config()
+            try:
+                if method == "GET":
+                    raw_id = q.get("id")
+                    raw_path = q.get("path")
+                    if (raw_id is None) == (raw_path is None):
+                        raise UsageError("specify either id or path")
+                    aid = int(raw_id) if raw_id is not None else None
+                    max_bytes: int | None = None
+                    if "max_bytes" in q:
+                        max_bytes = int(q["max_bytes"])
+                        if max_bytes < 0:
+                            raise UsageError("max_bytes must be non-negative")
+                    fh, meta = store.open_artifact(artifact_id=aid, path=raw_path)
+                    with fh:
+                        full_size = int(meta["size_bytes"])
+                        send_size = min(full_size, max_bytes) if max_bytes is not None else full_size
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(send_size))
+                        self.send_header("X-Dasteam-Artifact-Path", urllib.parse.quote(str(meta["path"]), safe="/"))
+                        self.send_header("X-Dasteam-Artifact-Size", str(full_size))
+                        self.send_header("X-Dasteam-Artifact-Kind", str(meta["kind"]))
+                        if meta.get("sha256"):
+                            self.send_header("X-Dasteam-Artifact-Sha256", str(meta["sha256"]))
+                        if meta.get("id") is not None:
+                            self.send_header("X-Dasteam-Artifact-Id", str(meta["id"]))
+                        if meta.get("message_id") is not None:
+                            self.send_header("X-Dasteam-Artifact-Message-Id", str(meta["message_id"]))
+                        if send_size < full_size:
+                            self.send_header("X-Dasteam-Artifact-Truncated", "1")
+                        self.end_headers()
+                        left = send_size
+                        while left > 0:
+                            chunk = fh.read(min(BLOB_CHUNK, left))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                    return
+
+                topic = str(q["topic"])
+                name = str(q["name"])
+                validate_topic(topic)
+                if not name.strip() or "\0" in name:
+                    raise UsageError(f"invalid artifact name: {name!r}")
+                kind = q.get("kind") or None
+                prefix = q.get("prefix") or ""
+                if "\0" in prefix:
+                    raise UsageError(f"invalid artifact prefix: {prefix!r}")
+                cl_hdr = self.headers.get("Content-Length")
+                if cl_hdr is None:
+                    self.close_connection = True
+                    raise UsageError("missing Content-Length")
+                length = int(cl_hdr)
+                if length < 0:
+                    self.close_connection = True
+                    raise UsageError("invalid Content-Length")
+                cap = store.config.artifact_max_bytes
+                if length > cap:
+                    self.close_connection = True  # body is not read
+                    self._send_json(
+                        413,
+                        {
+                            "error": f"artifact {name!r} is {length} bytes, over the limit of {cap} bytes",
+                            "error_type": "too_large",
+                        },
+                    )
+                    return
+                incoming = store.artifacts.root / ".incoming"
+                incoming.mkdir(parents=True, exist_ok=True)
+                tmp = incoming / uuid.uuid4().hex
+                try:
+                    with open(tmp, "wb") as out:
+                        left = length
+                        while left > 0:
+                            chunk = self.rfile.read(min(BLOB_CHUNK, left))
+                            if not chunk:
+                                raise ValueError(f"the body ended {left} bytes short")
+                            out.write(chunk)
+                            left -= len(chunk)
+                    got = store.put_artifact(topic=topic, name=name, src=tmp, kind=kind, prefix=prefix, move=True)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                self._send_json(200, {"result": got})
+            except (KeyError, ValueError) as e:
+                if method == "PUT":
+                    self.close_connection = True
+                self._send_json(400, {"error": f"bad /artifact request: {e}", "error_type": "usage"})
+            except NotFound as e:
+                if method == "PUT":
+                    self.close_connection = True
+                self._send_json(404, {"error": str(e), "error_type": "not_found"})
+            except UsageError as e:
+                if method == "PUT":
+                    self.close_connection = True
+                self._send_json(400, {"error": str(e), "error_type": "usage"})
+            except StoreBusy as e:
+                if method == "PUT":
+                    self.close_connection = True
+                self._send_json(503, {"error": str(e), "error_type": "busy"})
+            except Exception as e:
+                if method == "PUT":
+                    self.close_connection = True
+                self._send_json(500, {"error": str(e)})
+
         def _git(self, method: str) -> bool:
             """Serve a request under `/git/` (`gitserve`): authorized first (401, its body
             unread), then routed (404 for a path it refuses), and only then a git process; False
@@ -374,6 +495,10 @@ def _make_handler(
             return True
 
         def do_PUT(self) -> None:  # noqa: N802
+            q = self._artifact_params()
+            if q is not None:
+                self._artifact("PUT", q)
+                return
             q = self._blob_params()
             if q is None:
                 self._send_json(404, {"error": "not found"})
@@ -382,6 +507,10 @@ def _make_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             if self._git("GET"):
+                return
+            q = self._artifact_params()
+            if q is not None:
+                self._artifact("GET", q)
                 return
             q = self._blob_params()
             if q is not None:
