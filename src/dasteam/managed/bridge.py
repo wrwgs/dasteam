@@ -541,6 +541,8 @@ class Bridge:
         self._controls_lock = threading.Lock()
         self._shells_lock = threading.Lock()
         self._file_save_lock = threading.Lock()
+        self._copy_mode_lock = threading.Lock()
+        self._in_copy_mode: set[str] = set()
         self._screen_state: dict[str, _PaneTracker] = {}
         self._screens: dict[str, dict[str, Any]] = {}
         self._last_screen_look: float | None = None
@@ -1469,6 +1471,12 @@ class Bridge:
             while (msg := ws.recv()) is not None:
                 opcode, payload = msg
                 if opcode == websocket.OP_BINARY:
+                    if payload:
+                        with self._copy_mode_lock:
+                            in_copy = session in self._in_copy_mode
+                            self._in_copy_mode.discard(session)
+                        if in_copy:
+                            self.mg.tmux.leave_copy_mode(session)
                     view = memoryview(payload)
                     while view:
                         view = view[os.write(master, view):]
@@ -1491,6 +1499,17 @@ class Bridge:
                         else:
                             needs_nudge = True
                         active = new_active
+                        continue
+                    if "scroll" in ctl:
+                        lines = ctl["scroll"]
+                        if type(lines) is not int:
+                            raise TypeError("scroll must be an integer")
+                        clamped = max(-100, min(100, lines))
+                        if clamped:
+                            scrolled = self.mg.tmux.scroll(session, clamped)
+                            if clamped < 0 and scrolled:
+                                with self._copy_mode_lock:
+                                    self._in_copy_mode.add(session)
                         continue
                     if not active:
                         continue  # an inactive client never changes the tmux size
