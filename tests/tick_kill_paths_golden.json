@@ -6744,7 +6744,7 @@
      ],
      [
       "cap_gib",
-      24.0
+      30.0
      ],
      [
       "bound_gib",
@@ -6827,11 +6827,11 @@
       ],
       [
        "detail",
-       "shard 1220-000000-0001/a on worker w1 killed: 9.5G > cap 24.0G"
+       "shard 1220-000000-0001/a on worker w1 killed: 9.5G > cap 30.0G"
       ]
      ]
     ],
-    "fad2e1a674cb7731"
+    "f21b16aed76c0e87"
    ],
    [
     "store",

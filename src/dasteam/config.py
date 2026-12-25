@@ -162,7 +162,7 @@ class QueueConfig:
     archive_transfer: bool = False
     archive_cache_gib: float = 20.0  # the archives a build server keeps on its own disk, least recently used out first
     job_cap: int | None = None  # None: admission alone limits the running jobs
-    max_shard_mem_cap_gib: float = 24.0
+    max_shard_mem_cap_gib: float = 30.0  # the cap's floor and a manifest's ceiling: 1.25 x the 24 GiB a key without history is sized at
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
