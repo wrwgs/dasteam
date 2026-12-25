@@ -87,6 +87,11 @@ class _Case(unittest.TestCase):
                                     "--manifest", str(mf)])
         return rc, out.getvalue(), err.getvalue()
 
+    def assert_refused(self, rc: int, err: str) -> None:
+        self.assertEqual(rc, EX_USAGE, err)
+        self.assertIn("the job is not queued", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
+
     def job(self, jid: str) -> dict[str, Any]:
         job = self.store.get_job(jid)
         assert job is not None
@@ -117,11 +122,6 @@ class TestSubmit(_Case):
         self.assertIn(ref, _git(bare, "for-each-ref", "--format=%(refname)"))
         source.sweep(self.git_root, lambda j: False, time.time())
         self.assertNotIn(ref, _git(bare, "for-each-ref", "--format=%(refname)"))
-
-    def assert_refused(self, rc: int, err: str) -> None:
-        self.assertEqual(rc, EX_USAGE, err)
-        self.assertIn("the job is not queued", err)
-        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
 
     def test_a_second_repository_inside_the_workspace_refuses_the_submit(self) -> None:
         rc, _, err = self.try_submit(self.ws)
@@ -154,6 +154,79 @@ class TestSubmit(_Case):
         (self.root / "bad.toml").write_text('[env]\noptional = ["A"]\n[repositories]\npaired = { env = "B" }\n')
         with self.assertRaisesRegex(UsageError, r"\[repositories\] paired names B, which \[env\] does not declare"):
             QueueGraph.load(self.root / "bad.toml")
+
+
+class TestHostPathsInEnv(_Case):
+    """A path of the submitting machine outside the job's repositories, in the env of a shard for one
+    of the project's variables: refused where the manifest states it, a note where the submitter's
+    shell holds it. No variable's name matters: the check asks what `[env]` declares."""
+
+    TOML = ('queue = "default"\n[env]\noptional = ["PAIRED_ROOT", "TOOL"]\n'
+            '[repositories]\npaired = { env = "PAIRED_ROOT" }\n'
+            '[nodes.n]\nkind = "task"\ncmd = ["true"]\nafter = []\noutputs = []\n[recipes.r]\nnodes = ["n"]\n')
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.ws / "queue.toml").write_text(self.TOML)
+        self.tool = self.root / "cache" / "tool"
+        for f in (self.tool, self.ws / "tool", self.paired / "target" / "tool"):
+            f.parent.mkdir(exist_ok=True)
+            f.write_text("x")
+
+    def shard(self, sid: str, **env: str) -> dict[str, Any]:
+        return {"id": sid, "kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"], "env": env}
+
+    def validate(self, shards: list[dict[str, Any]], *flags: str) -> tuple[int, str]:
+        mf = self.root / "check.json"
+        mf.write_text(json.dumps({"version": 2, "workspace": str(self.ws), "shards": shards}))
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"PAIRED_ROOT": str(self.paired)}), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return queue_cli.run_cli(["--home", str(self.home), "validate", *flags, str(mf)]), err.getvalue()
+
+    def test_a_stated_one_is_refused_naming_shard_variable_and_what_to_change(self) -> None:
+        os.symlink(self.tool, self.ws / "link")  # leaves the repository
+        shards = [self.shard("bad", TOOL=str(self.tool)), self.shard("link", TOOL=str(self.ws / "link")), self.shard("good")]
+        rc, _, err = self.try_submit(self.paired, shards)
+        self.assert_refused(rc, err)
+        checked, said = self.validate(shards)
+        self.assertEqual(checked, EX_USAGE)
+        for text in (err, said):
+            self.assertIn(f"shard bad: its env states TOOL={self.tool}, outside the job's repositories", text)
+            self.assertIn(f"shard link: its env states TOOL={self.ws / 'link'}", text)
+            self.assertIn("delete it from the shard's env", text)
+            self.assertIn("[machine] env", text)
+            self.assertIn("queue.toml's [repositories]", text)
+            self.assertNotIn("shard good", text)
+        self.assertEqual(self.validate(shards, "--no-check-paths")[0], 0)
+
+    def test_every_other_value_is_queued(self) -> None:
+        for name, env in (("in the workspace", {"TOOL": str(self.ws / "tool")}),
+                          ("in the second repository", {"TOOL": str(self.paired / "target" / "tool")}),
+                          ("no path", {"TOOL": "tool --fast"}), ("a relative path", {"TOOL": "tool"}),
+                          ("nothing there", {"TOOL": str(self.root / "cache" / "none")}),
+                          ("a list of paths", {"TOOL": f"{self.tool}:{self.tool}"}),
+                          ("a variable the project does not declare", {"OTHER": str(self.tool)})):
+            with self.subTest(name):
+                shards = [self.shard("s", **env)]
+                self.assertNotIn("outside the job's repositories", self.submit(self.paired, shards)[1])
+                self.assertEqual(self.validate(shards)[0], 0)
+
+    def test_a_carried_one_is_queued_with_one_note(self) -> None:
+        with mock.patch.dict(os.environ, {"TOOL": str(self.tool)}):
+            jid, notes = self.submit(self.paired, [self.shard("a"), self.shard("b"), self.shard("own", TOOL="x")])
+            self.assertEqual(notes.count("TOOL="), 1, notes)
+            self.assertIn(f"carried from your shell, outside the job's repositories: TOOL={self.tool};", notes)
+            self.assertEqual(self.job(jid)["manifest"]["shards"][0]["env"]["TOOL"], str(self.tool))
+            # A recipe's compilation gives every shard the shell's values: no shard states them.
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = queue_cli.run_cli(["--home", str(self.home), "--file", str(self.ws / "queue.toml"), "run", "r",
+                                        "--who", "Alice", "--no-notify"])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn(f"TOOL={self.tool};", err.getvalue())
+            with mock.patch.dict(os.environ, {"TOOL": str(self.ws / "tool")}):
+                self.assertNotIn("outside the job's repositories", self.submit(self.paired, [self.shard("a")])[1])
 
 
 class TestOnAWorker(_Case):

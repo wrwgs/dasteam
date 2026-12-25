@@ -8,12 +8,13 @@ what a finished job's shards used against what they declared."""
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import re
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from ..util import UsageError
 from .manifest import paths_inside, paths_overlap
@@ -280,27 +281,85 @@ def profile_hint(manifest: dict[str, Any], history: Any) -> str | None:
             f"declare `profile` on {them} so {their} runs share one history")
 
 
+def repository_roots(manifest: dict[str, Any]) -> list[str]:
+    """The trees of the job's repositories (`job_roots`) and the workspace as given, resolved."""
+    return [os.path.realpath(r) for r in (*job_roots(manifest).values(), str(manifest.get("workspace") or "")) if r]
+
+
+def _outside(path: str, roots: list[str]) -> bool:
+    """Whether `path`, its symlinks resolved, lies in none of the resolved `roots`: a path spelled
+    through a symlink into one is inside, one through a symlink that leaves it is not."""
+    return not any(paths_inside(os.path.realpath(path), r) for r in roots)
+
+
 def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
     """The shards whose working directory or a declared write lies in none of the job's
-    repositories (`job_roots`, and the workspace as given), by id, each with the first such path
-    named: no host's checkouts hold it. Symlinks are resolved so a path spelled through a symlink
-    into a repository is accepted while an escaping symlink is refused."""
-    roots = [os.path.realpath(r) for r in (*job_roots(manifest).values(), str(manifest.get("workspace") or "")) if r]
+    repositories (`repository_roots`), by id, each with the first such path named: no host's
+    checkouts hold it."""
+    roots = repository_roots(manifest)
     got: dict[str, str] = {}
     for s in manifest.get("shards") or []:
         for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
                            *(("a write", str(w)) for w in s.get("writes") or [])]:
-            if not path or not any(paths_inside(os.path.realpath(path), r) for r in roots):
+            if not path or _outside(path, roots):
                 got[s["id"]] = f"{what} {path}"
                 break
     return got
 
 
-def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str]) -> list[str]:
-    """Why submit refuses a job with a commit, one line per shard, each naming what to change:
+HostPaths = dict[str, dict[str, str]]  # by shard id and variable: a path of this machine
+
+
+def host_paths(manifest: dict[str, Any], names: Iterable[str], shell: Mapping[str, str] | None = None) -> HostPaths:
+    """The paths of this machine that the shards' `env` gives the project's variables (`names`,
+    `QueueGraph.project_env_names`): the absolute paths that exist here. Any other value is the
+    project's business. `shell`: the submitter's values a recipe's compilation gave every shard
+    (`QueueGraph.compile_raw`), left out: no shard states them."""
+    declared, here = list(names), functools.cache(lambda p: os.path.isabs(p) and os.path.exists(p))
+    got: HostPaths = {}
+    for s in manifest.get("shards") or []:
+        env = s.get("env") or {}
+        paths = {n: str(env[n]) for n in declared
+                 if env.get(n) and here(str(env[n])) and str(env[n]) != (shell or {}).get(n)}
+        if paths:
+            got[s["id"]] = paths
+    return got
+
+
+def env_refusals(stated: HostPaths, roots: Iterable[str]) -> list[str]:
+    """Why submit refuses the shards that state a path of this machine outside the job's
+    repositories, whose trees are `roots`, for a project variable (`stated`, from `host_paths`
+    before the submitter's values are carried): another machine that runs the shard has no such
+    file. One line per shard, naming the variables and what to change."""
+    trees = [os.path.realpath(r) for r in roots if r]
+    out = functools.cache(lambda p: _outside(p, trees))
+    return [f"shard {sid}: its env states {', '.join(bad)}, outside the job's repositories, which only this machine "
+            "has: delete it from the shard's env if the shard does not need it, or name a path in the job's checkout "
+            "(a file the job builds there, or one of a repository named in queue.toml's [repositories]); a "
+            "per-machine path is a variable of the machine's config ([machine] env)"
+            for sid, paths in stated.items() if (bad := [f"{n}={p}" for n, p in paths.items() if out(p)])]
+
+
+def carried_env_note(paths: HostPaths, stated: HostPaths, roots: Iterable[str]) -> str | None:
+    """One note naming the variables among `paths` (`host_paths` of the job as it is queued) that no
+    shard states and whose path lies outside the job's repositories (`roots`): the submitter's shell
+    holds them. No refusal: a shard may not read them, or set its own."""
+    trees = [os.path.realpath(r) for r in roots if r]
+    carried = {(n, p) for sid, got in paths.items() for n, p in got.items() if n not in stated.get(sid, {})}
+    bad = [f"{n}={p}" for n, p in sorted(carried) if _outside(p, trees)]
+    if not bad:
+        return None
+    return (f"carried from your shell, outside the job's repositories: {', '.join(bad)}; a shard that reads it finds "
+            "it on this machine only: point it at the job's trees, or unset it")
+
+
+def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str],
+                    stated: HostPaths) -> list[str]:
+    """Why submit refuses a job with a commit, one line per shard and reason, each naming what to change:
     a working directory or a write outside the job's repositories (`outside_repositories`: a
     per-machine directory is a variable of the machine's config, a second repository is named in
-    queue.toml), and a task whose writes cannot come back as a result (`unreturned`, from
+    queue.toml), a project variable stated as a path of this machine outside them (`stated`,
+    `env_refusals`), and a task whose writes cannot come back as a result (`unreturned`, from
     `results.classify_writes`: one the checkout's ignore rules exclude, or one in a second
     repository). Empty: the job may be queued."""
     outside = outside_repositories(manifest)
@@ -308,6 +367,7 @@ def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str]) -> lis
              "[repositories]): use a variable of the machine's config for a per-machine directory such as a "
              "cache ([machine] env), or name the repository in queue.toml's [repositories]"
              for sid, where in outside.items()]
+    lines += env_refusals(stated, repository_roots(manifest))
     for sid, why in sorted(unreturned.items()):
         if sid in outside:
             continue
