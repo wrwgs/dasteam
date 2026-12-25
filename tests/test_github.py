@@ -376,9 +376,207 @@ class TestGitHubWatches(unittest.TestCase):
         mon.check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
         mail = self.store.recent_messages(topics=["team-t"])
-        self.assertEqual(len(mail), 1)  # the machine-wide alert reaches this team's manager immediately
+        self.assertEqual(len(mail), 1)  # the alert reaches this team's manager immediately
         self.assertEqual((mail[0]["kind"], mail[0]["to"]), ("alert", ["Manager"]))
         self.assertTrue(mail[0]["subject"].startswith("[monitor:github_unavailable] "))
+
+    def test_github_unavailable_scoped_to_failing_watch_topics_only(self) -> None:
+        self.store.create_topic("dasteam")
+        self.store.create_topic("ptr-12-24")
+        self.store.create_topic("other")
+        self.store.join_session(session_id="mars-sid", agent="Mars", topics=["dasteam"], role="manager")
+        self.store.join_session(session_id="dev-a-sid", agent="DevA", topics=["dasteam"])
+        self.store.join_session(session_id="freya-sid", agent="Freya", topics=["ptr-12-24"], role="manager")
+        self.store.join_session(session_id="nestor-sid", agent="Nestor", topics=["other"], role="manager")
+        self.store.join_session(session_id="dev-o-sid", agent="DevO", topics=["other"])
+
+        self.store.add_pr_watch(repo="wrwgs/dasteam", number=441, agent="DevA", topic="dasteam")
+        self.store.add_pr_watch(repo="wrwgs/dasteam", number=442, agent="DevA", topic="dasteam")
+        self.store.add_pr_watch(repo="other/repo", number=9, agent="DevO", topic="other")
+
+        failing_repos: set[str] = {"wrwgs/dasteam"}
+
+        def fake_fetch(path: str, etag: str | None) -> tuple[int, str | None, Any]:
+            for repo in failing_repos:
+                if f"/repos/{repo}/" in path:
+                    raise GitHubError(f"GitHub request failed for {path}: Temporary failure in name resolution")
+            if path.endswith("/pulls/9") or path.endswith("/pulls/441") or path.endswith("/pulls/442"):
+                return 200, '"e1"', {
+                    "state": "open", "merged": False, "draft": False,
+                    "head": {"sha": "a" * 40, "ref": "topic"},
+                    "base": {"ref": "main"}, "mergeable_state": "clean", "title": "PR",
+                }
+            if "/reviews" in path:
+                return 200, '"e2"', []
+            if "/check-runs" in path:
+                return 200, '"e3"', {"total_count": 0, "check_runs": []}
+            if "/status" in path:
+                return 200, '"e4"', {"total_count": 0, "statuses": []}
+            if "/branches/main" in path and "/rules/" not in path:
+                return 200, '"e5"', {"name": "main", "protected": False, "protection": {}}
+            if "/rules/branches/main" in path:
+                return 200, '"e6"', []
+            raise GitHubError(f"GitHub 404 for {path}", code=404)
+
+        self.cfg.monitor["disk_alert_gib"] = 0
+        watcher = GitHubWatcher(self.store, interval_s=0.0, fetch=fake_fetch)
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=watcher)
+
+        # Only dasteam's watches fail; ptr-12-24 (no watches) and other (healthy watch) must not be alerted.
+        mon.check_once()
+        mon.check_once()
+        alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["topic"], "dasteam")
+        self.assertEqual(alerts[0]["dedup_key"], "github_unavailable:dasteam")
+        self.assertIn("wrwgs/dasteam#441", alerts[0]["detail"])
+        self.assertIn("(+1 more)", alerts[0]["detail"])
+        self.assertNotIn("other/repo#9", alerts[0]["detail"])
+        self.assertEqual([a for a in self.store.list_alerts(topics=["ptr-12-24"]) if a["kind"] == "github_unavailable"], [])
+        self.assertEqual([a for a in self.store.list_alerts(topics=["other"]) if a["kind"] == "github_unavailable"], [])
+        self.assertEqual(len([a for a in self.store.list_alerts(topics=["dasteam"]) if a["kind"] == "github_unavailable"]), 1)
+
+        self.assertEqual(len(self.store.recent_messages(topics=["dasteam"])), 1)
+        self.assertEqual(self.store.recent_messages(topics=["dasteam"])[0]["to"], ["Mars"])
+        self.assertEqual(self.store.recent_messages(topics=["ptr-12-24"]), [])
+        self.assertEqual(self.store.recent_messages(topics=["other"]), [])
+
+        # Now other/repo also fails: each topic gets its own alert listing only its own watches.
+        failing_repos.add("other/repo")
+        mon.check_once()
+        alerts_by_topic = {
+            a["topic"]: a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"
+        }
+        self.assertEqual(set(alerts_by_topic), {"dasteam", "other"})
+        self.assertEqual(alerts_by_topic["other"]["dedup_key"], "github_unavailable:other")
+        self.assertIn("other/repo#9", alerts_by_topic["other"]["detail"])
+        self.assertNotIn("wrwgs/dasteam", alerts_by_topic["other"]["detail"])
+        self.assertNotIn("more", alerts_by_topic["other"]["detail"])
+        self.assertEqual(len(self.store.recent_messages(topics=["other"])), 1)
+        self.assertEqual(self.store.recent_messages(topics=["other"])[0]["to"], ["Nestor"])
+        self.assertEqual(self.store.recent_messages(topics=["ptr-12-24"]), [])
+
+        # When other recovers, only other's alert resolves; dasteam's stays open.
+        failing_repos.remove("other/repo")
+        mon.check_once()
+        open_topics = {a["topic"] for a in self.store.list_alerts() if a["kind"] == "github_unavailable"}
+        self.assertEqual(open_topics, {"dasteam"})
+
+        # Escalation of dasteam's open alert still goes only to dasteam, never ptr-12-24 or other.
+        mon._escalate(alerts_by_topic["dasteam"]["created_at"] + mon.escalate_s + 1.0)
+        self.assertEqual(len(self.store.recent_messages(topics=["dasteam"])), 2)
+        self.assertEqual(self.store.recent_messages(topics=["ptr-12-24"]), [])
+        self.assertEqual(len(self.store.recent_messages(topics=["other"])), 1)
+
+        # When dasteam recovers, its alert resolves too.
+        failing_repos.clear()
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
+
+    def test_github_unavailable_shared_pr_and_per_watch_delivery_error(self) -> None:
+        for topic, mgr, dev in (("team-a", "MgrA", "DevA"), ("team-b", "MgrB", "DevB"), ("team-c", "MgrC", "DevC")):
+            self.store.create_topic(topic)
+            self.store.join_session(session_id=f"{mgr}-sid", agent=mgr, topics=[topic], role="manager")
+            self.store.join_session(session_id=f"{dev}-sid", agent=dev, topics=[topic])
+        self.store.add_pr_watch(repo="o/r", number=7, agent="DevA", topic="team-a")
+        self.store.add_pr_watch(repo="o/r", number=7, agent="DevB", topic="team-b")
+        self.cfg.monitor["disk_alert_gib"] = 0
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher)
+
+        # Shared PR fetch fails -> both watching topics alerted, unwatched team-c untouched.
+        self.gh.fail = GitHubError("GitHub 503", code=503)
+        mon.check_once()
+        open_alerts = {a["topic"]: a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"}
+        self.assertEqual(set(open_alerts), {"team-a", "team-b"})
+        self.assertEqual(self.store.recent_messages(topics=["team-c"]), [])
+
+        # Fetch recovers -> both resolve.
+        self.gh.fail = None
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
+
+        # Per-watch delivery failure on DevB only -> only team-b alerted, team-a & team-c untouched.
+        dev_b_watch = next(w for w in self.store.list_pr_watches() if w["agent"] == "devb")
+        self.store.save_pr_watch(watch_id=dev_b_watch["id"], snapshot={"pr": {}}, etags={})
+        self.gh.pr["draft"] = False
+        mon.check_once()
+        open_alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual([(a["topic"], a["dedup_key"]) for a in open_alerts], [("team-b", "github_unavailable:team-b")])
+        self.assertIn("DevB", open_alerts[0]["detail"])
+        self.assertEqual(self.store.recent_messages(topics=["team-c"]), [])
+
+    def test_github_unavailable_run_watch_and_interval_auto_resolve(self) -> None:
+        for topic, mgr, dev in (("team-a", "MgrA", "DevA"), ("team-b", "MgrB", "DevB"), ("team-c", "MgrC", "DevC")):
+            self.store.create_topic(topic)
+            self.store.join_session(session_id=f"{mgr}-sid", agent=mgr, topics=[topic], role="manager")
+            self.store.join_session(session_id=f"{dev}-sid", agent=dev, topics=[topic])
+        self.store.add_github_watch(kind="run", repo="o/r", number=1001, agent="DevA", topic="team-a")
+        self.store.add_github_watch(kind="run", repo="o/r", number=2002, agent="DevB", topic="team-b")
+
+        def run_fetch(path: str, etag: str | None) -> tuple[int, str | None, Any]:
+            if path.endswith("/runs/1001"):
+                raise GitHubError("GitHub 503", code=503)
+            return 200, '"r2"', {"id": 2002, "status": "in_progress"}
+
+        self.cfg.monitor["disk_alert_gib"] = 0
+        watcher = GitHubWatcher(self.store, interval_s=60.0, fetch=run_fetch)
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=watcher)
+
+        # Pass 1: team-a run fails, team-b run succeeds -> only team-a alerted.
+        mon.check_once()
+        open_alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual([(a["topic"], a["dedup_key"]) for a in open_alerts], [("team-a", "github_unavailable:team-a")])
+        self.assertEqual(len(self.store.recent_messages(topics=["team-a"])), 1)
+        self.assertEqual(self.store.recent_messages(topics=["team-b"]), [])
+        self.assertEqual(self.store.recent_messages(topics=["team-c"]), [])
+
+        # Pass 2: team-b becomes due and succeeds while team-a is NOT due yet -> team-a alert stays open.
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE run_watches SET polled_at = strftime('%s','now') - 120 WHERE number = 2002")
+        mon.check_once()
+        open_alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual([a["topic"] for a in open_alerts], ["team-a"])
+
+        # Pass 3: team-a becomes due again and still fails -> deduplicated, no duplicate mail.
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE run_watches SET polled_at = strftime('%s','now') - 120 WHERE number = 1001")
+        mon.check_once()
+        self.assertEqual(len(self.store.recent_messages(topics=["team-a"])), 1)
+
+        # Pass 4: team-a unwatches its failing run -> alert resolves once topic has no active watches.
+        self.store.remove_github_watch(kind="run", repo="o/r", number=1001, agent="DevA")
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
+
+    def test_github_unavailable_legacy_alert_resolves_and_poll_crash_scopes_to_watch_topics(self) -> None:
+        self.store.create_topic("team-a")
+        self.store.create_topic("team-b")
+        self.store.join_session(session_id="ma-sid", agent="MgrA", topics=["team-a"], role="manager")
+        self.store.join_session(session_id="da-sid", agent="DevA", topics=["team-a"])
+        self.store.join_session(session_id="mb-sid", agent="MgrB", topics=["team-b"], role="manager")
+        self.store.add_pr_watch(repo="o/r", number=7, agent="DevA", topic="team-a")
+        self.cfg.monitor["disk_alert_gib"] = 0
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher)
+
+        # Pre-upgrade unscoped legacy alert (topic=None) resolves on a normal poll pass.
+        self.store.create_alert(
+            kind="github_unavailable", dedup_key="github_unavailable",
+            detail="pull request watches cannot reach GitHub: legacy",
+        )
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
+
+        # Unexpected crash inside poll() still routes only to topics with active watches, not team-b.
+        before_b = len(self.store.recent_messages(topics=["team-b"]))
+        with mock.patch.object(self.watcher, "poll", side_effect=RuntimeError("boom")):
+            mon.check_once()
+        open_alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual([(a["topic"], a["dedup_key"]) for a in open_alerts], [("team-a", "github_unavailable:team-a")])
+        self.assertEqual(len(self.store.recent_messages(topics=["team-b"])), before_b)
+
+        # Next working poll resolves it.
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
 
     def run_msg(self, *argv: str) -> tuple[int, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -601,6 +799,48 @@ class TestGitHubQuota(unittest.TestCase):
         mail = [m for m in self.store.recent_messages(topics=["team-t"]) if "quota" in m["body"]]
         self.assertEqual([m["to"] for m in mail], [["Nestor"]])
         self.left = (4999, reset + 3600)  # reset: the alert resolves
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_quota_low"], [])
+
+    def test_quota_low_scoped_to_topics_with_active_watches(self) -> None:
+        self.store.create_topic("team-run")
+        self.store.create_topic("team-idle")
+        self.store.join_session(session_id="mr-sid", agent="MgrRun", topics=["team-run"], role="manager")
+        self.store.join_session(session_id="dr-sid", agent="DevRun", topics=["team-run"])
+        self.store.join_session(session_id="mi-sid", agent="MgrIdle", topics=["team-idle"], role="manager")
+        self.store.add_github_watch(kind="run", repo="o/r", number=99, agent="DevRun", topic="team-run")
+        self.cfg.timezone = "America/Los_Angeles"
+        self.cfg.monitor["disk_alert_gib"] = 0
+        base_get = self.gh.get
+
+        def fetch_with_run(path: str, etag: str | None) -> tuple[int, str | None, Any]:
+            if path == "/repos/o/r/actions/runs/99":
+                return 200, '"r99"', {"id": 99, "status": "in_progress"}
+            return base_get(path, etag)
+
+        w = self.watcher()
+        w.fetch = fetch_with_run
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=w)
+        reset = 1_800_003_540.0
+        self.left = (120, reset)
+        mon.check_once()
+        mon.check_once()
+        alerts = {a["topic"]: a for a in self.store.list_alerts() if a["kind"] == "github_quota_low"}
+        self.assertEqual(set(alerts), {"team-t", "team-run"})
+        self.assertEqual(alerts["team-t"]["dedup_key"], "github_quota_low:team-t")
+        self.assertEqual(alerts["team-run"]["dedup_key"], "github_quota_low:team-run")
+        self.assertEqual([a for a in self.store.list_alerts(topics=["team-idle"]) if a["kind"] == "github_quota_low"], [])
+        self.assertEqual([m["to"] for m in self.store.recent_messages(topics=["team-t"]) if "quota" in m["body"]], [["Nestor"]])
+        self.assertEqual([m["to"] for m in self.store.recent_messages(topics=["team-run"]) if "quota" in m["body"]], [["MgrRun"]])
+        self.assertEqual(self.store.recent_messages(topics=["team-idle"]), [])
+
+        # Removing team-run's watch resolves team-run's quota alert while team-t's remains open.
+        self.store.remove_github_watch(kind="run", repo="o/r", number=99, agent="DevRun")
+        mon.check_once()
+        self.assertEqual([a["topic"] for a in self.store.list_alerts() if a["kind"] == "github_quota_low"], ["team-t"])
+
+        # Quota resets -> remaining alert resolves.
+        self.left = (4999, reset + 3600)
         mon.check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_quota_low"], [])
 
