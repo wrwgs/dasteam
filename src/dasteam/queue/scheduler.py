@@ -905,10 +905,11 @@ class History:
         """The cores a run of this command uses while it runs, at least 0.25: its CPU seconds over
         its wall seconds, summed over the last 20 runs, so that a build with nothing to do, over in
         a second, does not halve what the real ones use for minutes; else its family's (3 or more
-        runs); None without them. A run on a contended machine (`cpu_contended`), or on one of which
-        that is not known, used what it was given: such runs only raise the figure. With no other
-        ones it is at least one core (or the declared ones, if fewer): commands that were always
-        starved would else count for ever less, and be starved by ever more of them."""
+        runs); None without them. A run on a contended machine or throttled by its own CPU limit
+        (`cpu_contended`), or one of which that is not known, used what it was given: such runs only
+        raise the figure. With no other ones it is at least one core (or the declared ones, if
+        fewer): commands that were always starved would else count for ever less, and be starved by
+        ever more of them."""
         def over_time(last: list[dict[str, Any]]) -> float:
             walls = [max(0.001, float(r["wall_s"])) for r in last]
             return sum(float(r["mean_cores"]) * w for r, w in zip(last, walls)) / sum(walls) if last else 0.0
