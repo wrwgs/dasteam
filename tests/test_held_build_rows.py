@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """While the shard room is held for waits for its builds, their rows are the hold (docs/scheduling.md,
-"Aging and backfill"): they are ranked first, and what they need on their machine is kept. Before,
+"The scheduler"): they are ranked first, and what they need on their machine is kept. Before,
 a row held room only while too little was free: once there was enough, the hold was its shard's
 again, and the older shards of another job, ranked before the row, took the cores. A build of 3 s
 waited 829 s so. Plans over a simulated full machine, and single plans."""
