@@ -904,8 +904,8 @@ class FlagOffMatchesMain(unittest.TestCase):
             return _WorkerState(
                 name=None, allow_exclusive=True, cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
                 load=_MemLoad(), running=[], running_count=0, backpressure=None, max_starts=4)
-        self.assertFalse(empty_host((bare + full) / 2.0).admits_when_empty(tiny, self.cfg))
-        self.assertTrue(empty_host(full + 0.01).admits_when_empty(tiny, self.cfg))
+        self.assertFalse(empty_host((bare + full) / 2.0).fits_when_empty(tiny, self.cfg))
+        self.assertTrue(empty_host(full + 0.01).fits_when_empty(tiny, self.cfg))
 
         ws = _WorkerState(
             name=None, allow_exclusive=True, cpu_budget=8.0, cpu_avail_raw=6.0, cpu_avail=6.0, avail_room_gib=40.0,

@@ -84,6 +84,7 @@ from .scheduler import (
     planning_spec,
     shard_mem_cap_gib,
     shard_specs,
+    size_key,
     waiting_core_s,
 )
 from .worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
@@ -93,6 +94,11 @@ EST_ALERT_MS = 1000.0
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
 # many ticks (docs/scheduling.md, "Why a machine takes no work").
 HOST_WAITS_EVERY_TICKS = 6
+# How long the most room a machine has had counts as what it can hold (`Dispatcher._most_room`).
+ROOM_WINDOW_S = 3600.0
+# A shard that its machine's memory ended while alone there had reached at least this share of the
+# most room of that window, or what ended it was outside the queue (`Dispatcher._own_size`).
+OWN_SIZE_SHARE = 0.8
 
 
 def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
@@ -284,6 +290,8 @@ class TickState:
     # preempted (their wait is `preempted`, not the plan's).
     worker_preempted: set[str] = field(default_factory=set)
     preempted_keys: set[tuple[str, str]] = field(default_factory=set)
+    # By shard, the worker of each that ran when the tick began (`Dispatcher._was_alone`).
+    ran_on: dict[tuple[str, str], str] = field(default_factory=dict)
     # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
     credits: dict[str, list[float]] = field(default_factory=dict)
     # The fair share each running shard is debited this tick, in seconds, before its CPU overrun:
@@ -439,6 +447,12 @@ class Dispatcher:
         self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
+        # By `size_key`, the largest size an attempt had reached when its host's memory ended it, while
+        # its job is active: a floor of what the next attempts reserve (`plan(reached=...)`).
+        self._reached: dict[tuple[str, str], float] = {}
+        # Per worker, `(time, room with nothing of the queue running)`: the falling maxima of the last
+        # `ROOM_WINDOW_S` (`_most_room`).
+        self._rooms: dict[str, list[tuple[float, float]]] = {}
         # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
         self._unseen_losses: dict[tuple[str, str], int] = {}
         # Of each running shard's attempt: its ticks, and those its machine's CPU was contended.
@@ -1280,18 +1294,34 @@ class Dispatcher:
         (the plan's `build_failed`): it fails, so that nothing waits for outputs that will not come."""
         for job_id, sid in keys:
             job = jobs_by_id[job_id]
-            sh = next(s for s in job["shards"] if s["shard_id"] == sid)
-            sh.update(state="failed", ended_at=now, blocked_why="host-build-failed")
             self.events.event("host_build_failed", now, job=job_id, who=job["who"], shard=sid)
-            builds = []
-            if sh.get("instance_of"):
-                got = self._build_row(job, sid, "failed", instance_host(sid), now)
-                if got is not None:
-                    builds.append(got)
-            self.store.update_job_state(job_id=job_id, shards=[{
-                "shard_id": sid, "state": "failed", "ended_at": now, "blocked_why": "host-build-failed"}],
-                build_hosts=builds)
-            self._tick_again = True  # the shards after it, and its job's end
+            self._fail_ready(job, sid, "host-build-failed", now)
+
+    def _fail_too_large(self, jobs_by_id: dict[str, dict[str, Any]], shards: list[tuple[str, str, float, float]],
+                        now: float) -> None:
+        """A ready shard an attempt of which outgrew every host that may run it (the plan's
+        `too_large`) fails at once: another attempt would end the same way."""
+        for job_id, sid, reached_gib, room_gib in shards:
+            job = jobs_by_id[job_id]
+            self.events.event("too_large", now, job=job_id, who=job["who"], shard=sid,
+                              reached_gib=round(reached_gib, 2), room_gib=round(room_gib, 2))
+            self.store.create_alert(kind="mem_kill", detail=(
+                f"shard {job_id}/{sid} not tried again: an attempt was ended by its host's memory at {reached_gib:.1f}G, "
+                f"and no host that may run it has had more than {room_gib:.1f}G of room for it"))
+            self._fail_ready(job, sid, "too-large", now, exit_code=MEMORY_KILL_EXIT, peak_gib=reached_gib)
+
+    def _fail_ready(self, job: dict[str, Any], sid: str, why: str, now: float, **fields: Any) -> None:
+        """End the ready shard `sid` as failed, for the reason `why`."""
+        sh = next(s for s in job["shards"] if s["shard_id"] == sid)
+        sh.update(state="failed", ended_at=now, blocked_why=why, **fields)
+        builds = []
+        if sh.get("instance_of"):
+            got = self._build_row(job, sid, "failed", instance_host(sid), now)
+            if got is not None:
+                builds.append(got)
+        self.store.update_job_state(job_id=job["id"], shards=[{
+            "shard_id": sid, "state": "failed", "ended_at": now, "blocked_why": why, **fields}], build_hosts=builds)
+        self._tick_again = True  # the shards after it, and its job's end
 
     def _end_instances(self, job: dict[str, Any], now: float) -> list[dict[str, Any]]:
         """Once every shard of the job's own has ended, its instance rows (builds run again on a
@@ -2065,12 +2095,14 @@ class Dispatcher:
                 if ktok in w_units or seen_cmd_t < cmd_t:
                     next_kills.setdefault(wname, set()).add(str(ktok))
 
+        ran_on = {(j["id"], sh["shard_id"]): self._run_host(sh) for j in jobs for sh in j["shards"] if sh["state"] == "running"}
+        ran_on.update({k: w for k, (w, _) in self._pending_remote_kills.items()})  # evicted, not gone yet
         # Per worker: the jobs whose checkouts it keeps (`tree_jobs` of its command).
         tree_jobs: dict[str, set[str]] = {w: set() for w in online_workers}
         return TickState(now=now, drain=drain, history=history, accounts=accounts, hold_allow=hold_allow, jobs=jobs,
                          worker_states=worker_states, online_workers=online_workers, prev_cmds=prev_cmds,
                          next_runs=next_runs, next_kills=next_kills, next_acks=next_acks, tree_jobs=tree_jobs,
-                         debit_s=self._debit_s(now))
+                         debit_s=self._debit_s(now), ran_on=ran_on)
 
     def _reconcile(self, st: TickState) -> None:
         """1. Reconcile running shards, receipts, cancellations, and runaway caps (the workers): each
@@ -2333,10 +2365,13 @@ class Dispatcher:
             and not cancelled
         )
         is_queue_oom = host_oom and not timed_out
+        alone = host_oom and self._was_alone(st, sr.key)
+        own = alone and self._own_size(sr.wname, peak_gib, st.now)
         if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
             self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
             st.worker_preempted.add(sr.wname)
             st.preempted_keys.add(sr.key)
+            self._note_reached(sr.key, sr.spec, peak_gib)
             self._record_shard_history(sr.spec,
                 anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                 mean_cores=mean_cores,
@@ -2344,13 +2379,13 @@ class Dispatcher:
                 exit_code=MEMORY_KILL_EXIT,
                 typ_gib=sr.typical_gib,
                 censored=True,
-                host_pressure=True,
+                host_pressure=not own,
                 cpu_contended=self._was_contended(sr),
             )
             self.events.event(
                 "preempt", st.now, reason="cgroup_oom", worker=sr.wname, requeued=True, job=jr.job["id"], shard=sr.sid,
                 attempt=sr.att_n, who=jr.job["who"], prio=effective_prio(jr.job), mem_gib=round(peak_gib, 2),
-                bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), ran_s=round(wall_s, 1), times=times,
+                bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), alone=alone, ran_s=round(wall_s, 1), times=times,
                 **self._build_completion_fields(sr.spec, rec, success=False),
                 **self._work_fields(rec),
                 **self._workload_fields(sr.spec),
@@ -2388,7 +2423,7 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
-            host_pressure=host_oom,
+            host_pressure=host_oom and not own,
             cpu_contended=self._was_contended(sr),
         )
         if "source_ident" in rec and sr.spec.get("kind") == "build":
@@ -2403,7 +2438,7 @@ class Dispatcher:
             mean_cores=round(mean_cores, 2), cores=sr.spec["cores"], peak_gib=round(peak_gib, 2),
             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
             bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), oom_killed=oom_killed,
-            queue_oom=is_queue_oom,
+            queue_oom=is_queue_oom, **({"alone": alone} if host_oom else {}),
             backend=str((sr.wstate or {}).get("containment") or "remote"), times=times,
             **self._build_completion_fields(
                 sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
@@ -2754,6 +2789,34 @@ class Dispatcher:
                 if host in st.tree_jobs:
                     st.tree_jobs[host].add(jr.job["id"])
 
+    def _was_alone(self, st: TickState, key: tuple[str, str]) -> bool:
+        """Whether the shard `key`, ended by its host's memory, was the only one of the queue there:
+        when this tick began it ran on its worker and no other did (one whose end arrives in the
+        same tick, or that was evicted and is not gone yet, counts as running). False when its row
+        did not say where it ran."""
+        worker = st.ran_on.get(key)
+        return worker is not None and not any(w == worker for k, w in st.ran_on.items() if k != key)
+
+    def _own_size(self, worker: str, gib: float, now: float) -> bool:
+        """Whether a shard that `worker`'s memory ended at `gib` while it ran alone there was ended by
+        what it needs itself: it had reached most of the room the worker has had lately. Below that,
+        what is outside the queue took the memory (agents, builds by hand), which says nothing of the
+        shard's command: the kill counts as pressure, as when no room of the worker is known yet."""
+        rooms = [r for t, r in self._rooms.get(worker, []) if t > now - ROOM_WINDOW_S]
+        return bool(rooms) and gib >= OWN_SIZE_SHARE * max(rooms)
+
+    def _note_reached(self, key: tuple[str, str], spec: dict[str, Any], gib: float) -> None:
+        k = size_key(*key, spec)
+        self._reached[k] = max(self._reached.get(k, 0.0), gib)
+
+    def _most_room(self, worker: str, room_gib: float, now: float) -> float:
+        """The most room `worker` has had within `ROOM_WINDOW_S` with nothing of the queue running,
+        given what it has now: what runs outside the queue takes and returns memory, so one tick's
+        room does not say what the machine can hold."""
+        seen = [(t, r) for t, r in self._rooms.get(worker, []) if t > now - ROOM_WINDOW_S and r > room_gib]
+        self._rooms[worker] = [*seen, (now, room_gib)]
+        return self._rooms[worker][0][1]
+
     def _memory_pressure(self, st: TickState) -> None:
         # 2. Memory pressure response (strictly scoped to each pressured worker;
         # at most one eviction per fresh worker state snapshot and never while a kill is in flight)
@@ -2797,7 +2860,9 @@ class Dispatcher:
                     if wname in st.next_runs:
                         st.next_runs[wname].pop(vtok, None)
             ran_s = max(1.0, st.now - float(victim["started_at"]))
+            alone = self._was_alone(st, vkey)
             if vspec:
+                self._note_reached(vkey, vspec, float(victim["mem_gib"]))
                 self._record_shard_history(vspec,
                     anon_gib=float(victim["mem_gib"]),
                     mean_cores=float(vspec.get("cores", 1.0)),
@@ -2805,7 +2870,7 @@ class Dispatcher:
                     exit_code=MEMORY_KILL_EXIT,
                     typ_gib=victim["typical_gib"],
                     censored=True,
-                    host_pressure=True,
+                    host_pressure=not (alone and self._own_size(wname, float(victim["mem_gib"]), st.now)),
                 )
             can_requeue = (
                 bool(vspec.get("idempotent"))
@@ -2827,7 +2892,7 @@ class Dispatcher:
                     "preempt", st.now, worker=wname, reason=w_reason, requeued=True,
                     job=victim["job_id"], shard=victim["shard_id"], who=vjob.get("who"),
                     prio=victim["prio"], mem_gib=round(victim["mem_gib"], 2),
-                    bound_gib=round(victim["bound_gib"], 2), ran_s=round(ran_s, 1),
+                    bound_gib=round(victim["bound_gib"], 2), alone=alone, ran_s=round(ran_s, 1),
                     headroom_gib=wstate.get("mem_headroom_gib"),
                     queue_mem_room_gib=wstate.get("queue_mem_room_gib"),
                     **workload_fields,
@@ -2848,7 +2913,7 @@ class Dispatcher:
             else:
                 self.events.event(
                     "kill", st.now, worker=wname, reason=w_reason, job=victim["job_id"], shard=victim["shard_id"],
-                    mem_gib=round(victim["mem_gib"], 2), bound_gib=round(victim["bound_gib"], 2),
+                    mem_gib=round(victim["mem_gib"], 2), bound_gib=round(victim["bound_gib"], 2), alone=alone,
                     headroom_gib=wstate.get("mem_headroom_gib"),
                     queue_mem_room_gib=wstate.get("queue_mem_room_gib"),
                     **workload_fields,
@@ -2885,6 +2950,7 @@ class Dispatcher:
             w_running = [r for r in st.running_views if r.worker == wname]
             w_bp = wstate.get("backpressure") or ("preempted" if wname in st.worker_preempted else None)
             w_ms = wstate.get("max_starts_per_tick")
+            w_room = float(wstate.get("avail_room_gib") or 0.0)
             worker_views.append(
                 WorkerView(
                     name=wname,
@@ -2892,7 +2958,8 @@ class Dispatcher:
                     checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=host_cpu_used(w_running),
-                    avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),
+                    avail_room_gib=w_room,
+                    max_room_gib=self._most_room(wname, w_room + sum(r.mem_gib for r in w_running), st.now),
                     running=w_running,
                     backpressure=w_bp,
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
@@ -2903,6 +2970,8 @@ class Dispatcher:
 
         st.active_jobs = self.store.tick_jobs(queue_name=self.queue_name, limit=TICK_JOBS)
         self._note_held(st.active_jobs, st.worker_states)
+        active = {j["id"] for j in st.active_jobs}
+        self._reached = {k: gib for k, gib in self._reached.items() if k[0] in active}
         same_key_held = self._shared_builds(st.active_jobs, st.online_workers, st.now)
         st.plan_jobs = st.active_jobs
         withheld = set(self._pending_remote_kills) | same_key_held
@@ -2934,6 +3003,9 @@ class Dispatcher:
             workers=worker_views,
             estimate=self.estimator.estimate,
             fetch_from=self._fetch_from(st.plan_jobs, remaining, st.online_workers),
+            reached=self._reached,
+            hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
+                           for w, ws in st.worker_states.items()),
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         if st.est_stats["ms"] > EST_ALERT_MS:
@@ -2964,6 +3036,7 @@ class Dispatcher:
             self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
                                   st.now, st.plan_res.wanted_since)
         self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
+        self._fail_too_large(jobs_by_id, st.plan_res.too_large, st.now)
 
     def _publish_commands(self, st: TickState) -> None:
         """Each worker's command, published when it changed."""

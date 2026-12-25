@@ -254,6 +254,10 @@
       2.0
      ],
      [
+      "alone",
+      true
+     ],
+     [
       "headroom_gib",
       0.5
      ],
@@ -2583,6 +2587,10 @@
      [
       "bound_gib",
       2.0
+     ],
+     [
+      "alone",
+      true
      ],
      [
       "ran_s",

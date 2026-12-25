@@ -313,7 +313,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         # sooner (in 10 s) than the exclusive shard ends (in 40 s).
         remote_full = RunningShardView(
             job_id="jr", shard_id="r", who="bob", team="default", prio="medium", writes=[], pools={},
-            bound_gib=2.0, mem_gib=1.0, counted_cores=2.0, started_at=90.0, expected_s=30.0, worker="mac2")
+            bound_gib=4.0, mem_gib=4.0, counted_cores=2.0, started_at=90.0, expected_s=30.0, worker="mac2")
         res = self._plan(jobs[:1], [local_ex, remote_full],
                          [self._local([local_ex]), self._remote([remote_full], avail_room_gib=0.5)])
         self.assertEqual(res.starts, [])
