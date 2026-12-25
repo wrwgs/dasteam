@@ -1780,14 +1780,20 @@ def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
 # 4-Stage Planner
 # ------------------------------------------------------------------
 
-def expected_remaining_s(elapsed_s: float, expected_s: float, timeout_s: float | None) -> float:
+# Placement takes no running shard to end sooner than this (`expected_remaining_s`).
+LEAST_REMAINING_S = 5.0
+
+
+def expected_remaining_s(elapsed_s: float, expected_s: float, timeout_s: float | None,
+                         least_s: float = LEAST_REMAINING_S) -> float:
     """The time a run `elapsed_s` into its expected `expected_s` is expected to run still. One
     already past its expected time is taken to run as long again as it has so far (a shard that
-    overran its history says little about when it ends), and never past its timeout."""
+    overran its history says little about when it ends), and never past its timeout; but at least
+    `least_s`."""
     total = expected_s if elapsed_s < expected_s else 2.0 * elapsed_s
     if timeout_s:
         total = min(total, float(timeout_s))
-    return max(5.0, total - elapsed_s)
+    return max(least_s, total - elapsed_s)
 
 
 @dataclass(frozen=True)
@@ -2053,9 +2059,9 @@ class RunningShardView:
         """This shard's part of `mapped_tree_charge`."""
         return (self.checkout, self.mapped_gib, self.mapped_resident_gib)
 
-    def remaining_s(self, now: float) -> float:
+    def remaining_s(self, now: float, least_s: float = LEAST_REMAINING_S) -> float:
         """The time it is expected to run still (`expected_remaining_s`)."""
-        return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
+        return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s, least_s)
 
     def write_scope(self) -> WriteScope:
         """The tree this running shard writes: its job's checkout on its worker (`checkout_key`)."""
@@ -2602,10 +2608,11 @@ def _shadow_time(
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
-    commitment model as admission."""
+    commitment model as admission. Without placement's least remaining time (`LEAST_REMAINING_S`):
+    with it no hold's shadow is shorter, and every shard of 5 s or less passes it for ever."""
     if not running:
         return 30.0
-    pending = sorted(running, key=lambda r: r.remaining_s(now))
+    pending = sorted(running, key=lambda r: r.remaining_s(now, 0.0))
     held_writes = held.writes
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
@@ -2625,7 +2632,7 @@ def _shadow_time(
             )
         ):
             break
-        t = r.remaining_s(now)
+        t = r.remaining_s(now, 0.0)
         cpu += r.counted_cores
         room += r.mem_gib
     return t
