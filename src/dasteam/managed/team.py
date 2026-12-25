@@ -371,7 +371,8 @@ class Managed:
                 owner = str(svc.get("os_host") or svc.get("url") or bridge_name)
                 raise Conflict(
                     f"host {self.host} is already held by live bridge {owner} ({reason}); "
-                    f"give each host/container a unique {HOST_NAME_ENV} or hostname"
+                    f"give each host/container a unique {HOST_NAME_ENV} or hostname, "
+                    "or wait until the old bridge is offline"
                 )
         state_prefix = f"managed:{self.host}:"
         legacy_name = state_name(self.host)
@@ -384,7 +385,8 @@ class Managed:
                 owner = str(svc.get("os_host") or name)
                 raise Conflict(
                     f"host {self.host} is already used by live managed team state from {owner} ({reason}); "
-                    f"give each host/container a unique {HOST_NAME_ENV} or hostname"
+                    f"give each host/container a unique {HOST_NAME_ENV} or hostname, "
+                    "or wait until the old bridge is offline"
                 )
 
     def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None,
