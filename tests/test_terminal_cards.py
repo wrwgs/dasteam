@@ -804,6 +804,113 @@ assert.match(page, /JSON\.stringify\(\{\s*scroll:\s*step\.lines\s*\}\)/);
                 ("send-keys", "-t", "=S:", "-X", "-N", "4", "scroll-down"),
             ])
 
+    def test_bridge_tracks_copy_mode_per_session_across_clients(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        from dasteam.config import load_config
+        from dasteam.managed import bridge as bridge_mod
+        from dasteam.managed import websocket
+        from dasteam.managed.tmux import Tmux
+
+        class FakeWS:
+            def __init__(self, frames: list[tuple[int, bytes]]) -> None:
+                self._frames = list(frames)
+
+            def recv(self) -> tuple[int, bytes] | None:
+                return self._frames.pop(0) if self._frames else None
+
+            def send_binary(self, data: bytes) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+
+        tmux = mock.Mock(spec=Tmux)
+        tmux.env = {}
+        tmux.has_client.return_value = False
+        tmux.attach_argv.return_value = ["tmux", "attach"]
+
+        store = mock.Mock()
+        store.managed_team.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dasteam"
+            home.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            mg = mock.Mock()
+            mg.tmux = tmux
+            mg.topic = None
+            mg.host = "h1"
+            bridge = bridge_mod.Bridge(store, cfg, managed=mg, publish_host_service=False)
+
+            def run_attach(session: str, frames: list[tuple[int, bytes]]) -> None:
+                with (
+                    mock.patch.object(bridge_mod.pty, "openpty", return_value=(10, 11)),
+                    mock.patch.object(bridge_mod.os, "ttyname", return_value="/dev/ttys000"),
+                    mock.patch.object(bridge_mod, "set_size"),
+                    mock.patch.object(bridge_mod.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(bridge_mod.os, "read", return_value=b""),
+                    mock.patch.object(bridge_mod.os, "write", side_effect=lambda fd, view: len(view)),
+                    mock.patch.object(bridge_mod.os, "close"),
+                    mock.patch.object(websocket, "keepalive"),
+                ):
+                    bridge.attach(FakeWS(frames), session, 80, 24)  # type: ignore[arg-type]
+
+            # Normal keystrokes on client 1 never call leave_copy_mode.
+            run_attach("S", [
+                (websocket.OP_BINARY, b"a"),
+                (websocket.OP_BINARY, b"b"),
+            ])
+            tmux.leave_copy_mode.assert_not_called()
+
+            # Scroll up returning False (e.g. alternate screen) does not set the flag.
+            tmux.scroll.return_value = False
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": -5}).encode()),
+                (websocket.OP_BINARY, b"x"),
+            ])
+            tmux.scroll.assert_called_with("S", -5)
+            tmux.leave_copy_mode.assert_not_called()
+
+            # A second client's scroll up sets the Bridge-level flag for that session only.
+            tmux.scroll.return_value = True
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": -3}).encode()),
+            ])
+            self.assertIn("S", bridge._in_copy_mode)
+
+            # A keystroke on another session skips leave_copy_mode and keeps S's flag.
+            run_attach("Other", [
+                (websocket.OP_BINARY, b"k"),
+            ])
+            tmux.leave_copy_mode.assert_not_called()
+            self.assertIn("S", bridge._in_copy_mode)
+
+            # Client 1's first keystroke on S calls leave_copy_mode once and clears the flag;
+            # subsequent keystrokes skip tmux again.
+            run_attach("S", [
+                (websocket.OP_BINARY, b"c"),
+                (websocket.OP_BINARY, b"d"),
+            ])
+            tmux.leave_copy_mode.assert_called_once_with("S")
+            self.assertNotIn("S", bridge._in_copy_mode)
+
+            # Scroll down returning True does not set the flag.
+            tmux.leave_copy_mode.reset_mock()
+            tmux.scroll.return_value = True
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": 4}).encode()),
+                (websocket.OP_BINARY, b"e"),
+            ])
+            tmux.leave_copy_mode.assert_not_called()
+            self.assertNotIn("S", bridge._in_copy_mode)
+
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
         # system's overlay scrollbars do; where the engine has no styled scrollbar, the standard properties.
