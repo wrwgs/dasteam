@@ -280,7 +280,10 @@ class TestDuplicateHostCreate(unittest.TestCase):
         )
         mg = self._managed("dev2")
         with mock.patch("dasteam.managed.team.host_name", return_value="container-b"):
-            with self.assertRaisesRegex(Conflict, "host dev2 is already held by live bridge container-a"):
+            with self.assertRaisesRegex(
+                Conflict,
+                "host dev2 is already held by live bridge container-a.*or wait until the old bridge is offline",
+            ):
                 mg.create("beta")
         self.assertIsNone(self.store.managed_team(topic="beta"))
 
@@ -299,7 +302,10 @@ class TestDuplicateHostCreate(unittest.TestCase):
         )
         mg = self._managed("dev2")
         with mock.patch("dasteam.managed.team.host_name", return_value="same-box"):
-            with self.assertRaisesRegex(Conflict, "host dev2 is already held by live bridge same-box"):
+            with self.assertRaisesRegex(
+                Conflict,
+                "host dev2 is already held by live bridge same-box.*or wait until the old bridge is offline",
+            ):
                 mg.create("beta")
         self.assertIsNone(self.store.managed_team(topic="beta"))
 
@@ -318,7 +324,10 @@ class TestDuplicateHostCreate(unittest.TestCase):
         )
         mg = self._managed("dev2")
         with mock.patch("dasteam.managed.team.host_name", return_value="container-b"):
-            with self.assertRaisesRegex(Conflict, "host dev2 is already used by live managed team state from container-a"):
+            with self.assertRaisesRegex(
+                Conflict,
+                "host dev2 is already used by live managed team state from container-a.*or wait until the old bridge is offline",
+            ):
                 mg.create("beta")
         self.assertIsNone(self.store.managed_team(topic="beta"))
 
