@@ -218,7 +218,7 @@ class Style:
         if not waits:
             return ""
         if not self.glyphs:
-            return f"[wait={','.join(w['why'] for w in waits)}] "
+            return f"[wait={','.join(w.get('label') or w['why'] for w in waits)}] "
         return self.paint("".join(dict.fromkeys(w["glyph"] for w in waits)), "yellow") + " "
 
     def down(self, text: str | None) -> str:

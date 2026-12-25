@@ -26,7 +26,8 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "pace": ("⋯", "start pacing"),
     "approval": ("?", "architect approval"),
     "preempted": ("↯", "preempted"),
-    "host-build": ("⚒", "its builds run on its host"),
+    "host-build": ("⚒", "its builds are requested or running on its host"),
+    "host-build-not-requested": ("⚒", "its builds are not yet requested on its host"),
     "host-build-failed": ("⚒", "a build it needs failed on every host that may run it"),
     "too-large": ("▤", "it outgrew the memory of every host that may run it"),
     "same-key-build": ("⚒", "another job of its sources builds the same outputs"),
@@ -58,14 +59,33 @@ def describe(reason: str) -> tuple[str, str]:
         return NEEDS, f"needs {', '.join(names)}: no online host has them all"
     if reason.startswith("only:"):
         host, _, names = reason[len("only:"):].partition(":")
-        return NEEDS, f"{host}, which has room, takes only shards that require {names.replace(',', ' or ')}"
+        if names:
+            return NEEDS, f"no eligible host (skipped {host}: takes only {names.replace(',', ' or ')})"
+        return NEEDS, f"no eligible host (skipped {host}: restricted by [machine] only)"
     if reason.startswith("pinned:"):
         host, _, why = reason[len("pinned:"):].partition(":")
         if not why:
             return NEEDS, f"pinned to {host}: it is not online"
-        lacks = why[len("needs:"):].replace(",", ", ") if why.startswith("needs:") else None
-        return NEEDS, f"pinned to {host}, which may not run it: " + (f"it lacks {lacks}" if lacks else describe(why)[1])
+        if why.startswith("needs:"):
+            lacks = why[len("needs:"):].replace(",", ", ")
+            return NEEDS, f"pinned to {host}, which may not run it: it lacks {lacks}"
+        if why.startswith("only:"):
+            _, _, caps = why[len("only:"):].partition(":")
+            if caps:
+                return NEEDS, f"pinned to {host}, which may not run it: it takes only {caps.replace(',', ' or ')}"
+            return NEEDS, f"pinned to {host}, which may not run it: restricted by [machine] only"
+        return NEEDS, f"pinned to {host}, which may not run it: {describe(why)[1]}"
     return "·", reason
+
+
+def label(reason: str) -> str:
+    """Short display token for one wait reason (`queue list`, `dasteam top`, web job card).
+    Rephrases `only:<host>:<names>` so it reads as a skipped worker rather than one the job
+    waits for."""
+    if reason.startswith("only:"):
+        host, _, names = reason[len("only:"):].partition(":")
+        return f"skipped:{host}(only:{names})" if names else f"skipped:{host}(only)"
+    return reason
 
 
 def job_reasons(shards: Iterable[dict[str, Any]]) -> list[str]:
