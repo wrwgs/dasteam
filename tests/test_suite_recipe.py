@@ -290,7 +290,7 @@ class TestSuiteRecipe(unittest.TestCase):
                 "p.start(); "
                 "s = unittest.defaultTestLoader.discover('tests', pattern='test_terminal_visibility.py'); "
                 "r = unittest.TextTestRunner(verbosity=2).run(s); "
-                "raise SystemExit(0 if (r.wasSuccessful() and len(r.skipped) == 2) else 1)",
+                "raise SystemExit(0 if (r.wasSuccessful() and r.testsRun >= 3 and len(r.skipped) == r.testsRun) else 1)",
             ],
             cwd=ROOT, env=env, text=True, capture_output=True,
         )
