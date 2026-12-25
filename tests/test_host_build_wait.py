@@ -14,12 +14,14 @@ from __future__ import annotations
 import dataclasses
 import sys
 import unittest
+from dataclasses import replace
 from typing import Any
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView, advance_dag, instance_id, plan
+from dasteam.queue.scheduler import (ROWS_OVER_CORES, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView,
+                                     advance_dag, instance_id, plan)
 from dasteam.store.db import LocalStore
 from test_archive_transfer import _git
 from test_git_source import submit_commit
@@ -63,6 +65,12 @@ def _run(job: str, shard: str, started_at: float, *, cores: float = 1.0, expecte
 def _full(now: float) -> list[RunningShardView]:
     """The machine full of one-core tasks, which end one after another."""
     return [_run("old", f"r{i}", now - TASK_S * i / CORES) for i in range(CORES)]
+
+
+def rows_over(running: list[RunningShardView]) -> list[RunningShardView]:
+    """`running`, the first `ROWS_OVER_CORES` of them build rows that started on too few free cores:
+    the next row waits for all of its own."""
+    return [replace(r, over_cores=i < ROWS_OVER_CORES) for i, r in enumerate(running)]
 
 
 def _plan(jobs: list[dict[str, Any]], running: list[RunningShardView], now: float = NOW) -> PlanResult:
@@ -172,7 +180,7 @@ class TestHold(unittest.TestCase):
 
     def test_a_build_larger_than_the_shard_holds_first(self) -> None:
         job, iid = self._asked(build_cores=BIG_CORES + 4)
-        res = _plan([job, _tasks(20, NOW)], _full(NOW)[:CORES - BIG_CORES])
+        res = _plan([job, _tasks(20, NOW)], rows_over(_full(NOW)[:CORES - BIG_CORES]))
         self.assertEqual((res.aged_hold_for, res.starts), (("j", iid), []))
 
     def test_its_hold_is_not_against_its_build(self) -> None:

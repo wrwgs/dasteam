@@ -1641,6 +1641,13 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
 # all because shards wait for much of their time; the bound is what a shard gets at worst: weighted
 # by its admitted cores, on a full machine it still gets two thirds of them.
 ADMITTED_PER_BUDGET = 1.5
+# A build's instance row starts where fewer cores are free than it is priced with, but at least
+# `ROW_START_CORES`; of the rows that started so at most `ROWS_OVER_CORES` run on one host at a time
+# (`_check_admission`). Most such rows end within seconds, all the shards placed there
+# wait for them, and which row is one of them is not known before it runs. It counts with all its
+# cores once it runs, so nothing else is admitted for what it takes too much.
+ROW_START_CORES = 1.0
+ROWS_OVER_CORES = 2
 
 
 def host_cpu_used(running: list[RunningShardView]) -> float:
@@ -1829,6 +1836,8 @@ class PlanEstimate:
     # How many times longer it runs than without the CPU limit its machine sets it (`cpu_capped`):
     # `cores` and `expected_s` are those under the limit. 1: no limit binds.
     cpu_stretch: float = 1.0
+    # It started where fewer than `cores` were free (`ROW_START_CORES`).
+    over_cores: bool = False
 
     def cpu_capped(self, cap: float | None) -> PlanEstimate:
         """This estimate where the shard may use at most `cap` cores (`shard_cpu_cap`; None: no
@@ -1861,6 +1870,8 @@ class PlanEstimate:
             ev["combined_mean"] = self.combined_mean_gib
         if self.cpu_stretch != 1.0:
             ev["cpu_stretch"] = self.cpu_stretch
+        if self.over_cores:
+            ev["over_cores"] = True
         return ev
 
     @classmethod
@@ -1879,7 +1890,8 @@ class PlanEstimate:
                        combined_typical_gib=None if combined_typical is None else float(combined_typical),
                        combined_bound_gib=None if combined_bound is None else float(combined_bound),
                        combined_mean_gib=None if combined_mean is None else float(combined_mean),
-                       cpu_stretch=float(est.get("cpu_stretch") or 1.0))
+                       cpu_stretch=float(est.get("cpu_stretch") or 1.0),
+                       over_cores=bool(est.get("over_cores")))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -2052,6 +2064,7 @@ class RunningShardView:
     checkout_key: str | None = None
     # The cores of the estimate it started with, None: those it counts for.
     admitted_cores: float | None = None
+    over_cores: bool = False  # `PlanEstimate.over_cores` of that estimate
     # Its key family: with the others of it on the host, its tail adds linearly (`committed_mem_gib`).
     # None: its own family.
     key_family: str | None = None
@@ -2202,7 +2215,8 @@ class CandidateShard:
                             combined_typical_gib=None if est is None else est.combined_typical_gib,
                             combined_bound_gib=None if est is None else est.combined_bound_gib,
                             combined_mean_gib=None if est is None else est.combined_mean_gib,
-                            cpu_stretch=1.0 if est is None else est.cpu_stretch)
+                            cpu_stretch=1.0 if est is None else est.cpu_stretch,
+                            over_cores=est is not None and est.over_cores)
 
 
 @dataclass
@@ -2534,6 +2548,12 @@ class _MemLoad(NamedTuple):
         return self.committed_gib < before.committed_gib or (self.split and not before.split)
 
 
+def _over_cores(cand: CandidateShard, worker: str | None, cpu_avail: float, running_count: int) -> bool:
+    """Whether `cand` has fewer cores free on `worker` than its estimate there. A host where nothing
+    runs takes it whatever it needs."""
+    return cand.est_on(worker).cores > cpu_avail and running_count > 0
+
+
 def _check_admission(
     cand: CandidateShard,
     *,
@@ -2547,12 +2567,14 @@ def _check_admission(
     cand_write_scope: WriteScope,
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
+    rows_over: int = 0,
     worker: str | None = None,
     cand_load: _MemLoad | None = None,
     oversize: Callable[[CandidateShard, str | None], bool] | None = None,
 ) -> str | None:
     """Why `cand` may not start on `worker` (its estimate there) beside the shards of `load`, None
     when it may. `cand_load` is its own load there (`load_on`), made here when not given.
+    `rows_over`: the build rows running there that started with fewer cores free than they count with.
     `oversize`: whether its memory fits no host that may run it even when empty, and this is the one
     with the most room (`_Plan._oversize`): it starts here once nothing else runs. Asked only of an
     empty host whose room it exceeds."""
@@ -2575,7 +2597,9 @@ def _check_admission(
     if load.committed_with(cand_load) > avail_room_gib:
         if w_count > 0 or oversize is None or not oversize(cand, worker):
             return "mem"
-    if cand.est_on(worker).cores > cpu_avail and w_count > 0:
+    if _over_cores(cand, worker, cpu_avail, w_count) and not (
+            cpu_avail >= ROW_START_CORES and rows_over < ROWS_OVER_CORES
+            and cand.spec.get("instance_of") and cand.spec.get("kind") == "build" and not cand.spec.get("archive")):
         return "cpu"
     return None
 
@@ -2710,6 +2734,7 @@ class _WorkerState:
     backpressure: str | None
     max_starts: int
     exclusive_running: int = 0  # exclusive pool units running here, incl. starts this tick
+    rows_over: int = 0  # the shards running here with `over_cores`; one that starts so leaves no core free for another
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
     checkouts: bool = False
@@ -3058,6 +3083,7 @@ class _Plan:
                 backpressure=w.backpressure,
                 max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                 exclusive_running=_exclusive_units(w.running),
+                rows_over=sum(r.over_cores for r in w.running),
                 checkouts=bool(w.checkouts),
                 capabilities=frozenset(w.capabilities),
                 only=frozenset(w.only),
@@ -3364,6 +3390,7 @@ class _Plan:
                 total_running_count=self.running_count,
                 worker_running_count=w.running_count,
                 worker_exclusive=w.exclusive_running,
+                rows_over=w.rows_over,
                 cfg=self.cfg,
                 worker=w.name,
                 oversize=self._oversize,
@@ -3440,6 +3467,8 @@ class _Plan:
         c.worker = w.name
         c.tree = "home" if c.spec.get("apply") else "host"
         self.res.starts.append(c)
+        if _over_cores(c, w.name, w.cpu_avail, w.running_count):
+            c.est = replace(c.est_on(w.name), over_cores=True)
         w.cpu_avail = max(0.0, w.cpu_avail - c.est_on(w.name).cores)
         w.load = w.load.plus(load_on(c, w.name, self.cfg))
         w.running_count += 1
