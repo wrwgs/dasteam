@@ -47,6 +47,15 @@ def history(cfg: QueueConfig, held: list[dict[str, Any]] | None = None) -> Histo
     return History(rows() if held is None else held, cfg)
 
 
+def typical(hist: History, row: dict[str, Any]) -> float | None:
+    return hist._private_typicals().typical(row)
+
+
+def peaks(hist: History) -> dict[str, list[float]]:
+    """The private peaks held under each exact key."""
+    return {key: held.peaks for key, held in hist._private_typicals()._exact.items()}
+
+
 KEYED = (("profile listed", QueueConfig(private_memory_admission=True, workload_identity=True,
                                          workload_identity_profiles=[PROFILE])),
          ("every profile", QueueConfig(private_memory_admission=True, workload_identity=True)))
@@ -59,9 +68,9 @@ class PrivateWindowKeyTest(unittest.TestCase):
                 hist = history(cfg)
                 new = hist.rows[-1]
                 # the command has no run of its own and its family has two: only the workload's window
-                self.assertEqual(hist._planned_private_typical(new), FIRST)
+                self.assertEqual(typical(hist, new), FIRST)
                 self.assertEqual(hist.row_memory_key(new), WORKLOAD)
-                self.assertEqual(sorted(hist._private_exact_peaks[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
+                self.assertEqual(sorted(peaks(hist)[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
 
     def test_the_reader_of_a_spec_asks_the_key_the_run_was_scored_under(self) -> None:
         for name, cfg in KEYED:
@@ -81,8 +90,8 @@ class PrivateWindowKeyTest(unittest.TestCase):
             with self.subTest(name):
                 hist = history(cfg)
                 new = hist.rows[-1]
-                self.assertIsNone(hist._planned_private_typical(new))
-                self.assertNotIn(WORKLOAD, hist._private_exact_peaks)
+                self.assertIsNone(typical(hist, new))
+                self.assertNotIn(WORKLOAD, peaks(hist))
                 self.assertEqual(hist.row_memory_key(new), NEW)
                 self.assertEqual(hist.memory_key(spec_of(NEW)), NEW)
 
@@ -102,9 +111,8 @@ class PrivateWindowKeyTest(unittest.TestCase):
             for row in rows_of:
                 hist = history(cfg, [*rows(), {**row, "recorded_at": PRIORS + 4.0}])
                 last = hist.rows[-1]
-                hist._sync_private_typicals()
-                self.assertEqual(list(hist._private_exact_peaks[APPLY_KEY]), [0.03])
-                self.assertEqual(sorted(hist._private_exact_peaks[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
+                self.assertEqual(peaks(hist)[APPLY_KEY], [0.03])
+                self.assertEqual(sorted(peaks(hist)[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
                 self.assertEqual(hist.row_memory_key(last), APPLY_KEY)
 
     def test_advance_folds_a_keyed_run_under_the_same_key(self) -> None:
@@ -112,10 +120,10 @@ class PrivateWindowKeyTest(unittest.TestCase):
             with self.subTest(name):
                 held = rows()
                 hist = history(cfg, held[:-1])
-                hist._sync_private_typicals()  # build the windows before the append
+                hist._private_typicals()  # built before the append
                 self.assertTrue(hist.advance([held[-1]], cutoff=0.0))
-                self.assertEqual(hist._planned_private_typical(hist.rows[-1]), FIRST)
-                self.assertEqual(sorted(hist._private_exact_peaks[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
+                self.assertEqual(typical(hist, hist.rows[-1]), FIRST)
+                self.assertEqual(sorted(peaks(hist)[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
 
 
 if __name__ == "__main__":

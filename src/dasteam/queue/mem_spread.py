@@ -104,9 +104,10 @@ Cost, with n the scored runs a fit reads (`W_CMD`, `W_FAM`, `W_ALL` at most) and
 iterations: a fit is O(n * ITERS) (a censored score's E-step evaluates the t's survival function, a
 continued fraction of bounded length). `MemSpread` keeps one fit per command and family and one
 global, each under the version of the runs it was made from: a command's fit is made again only
-after a run of its command or family was recorded or left the window (or the global fit was
-redone), that is once per run end, O(W_CMD * ITERS + W_FAM * ITERS); the command's floor with it,
-from the sizes the same scan reads, a sort of at most `W_CMD` values, O(W_CMD log W_CMD), and the
+after a run of its command or family was recorded or left the window, or the global fit was
+redone, or a run that one of its private typicals was made from left the window
+(`private_typicals.py`): once per run end, O(W_CMD * ITERS + W_FAM * ITERS); the command's floor
+with it, from the sizes the same scan reads, a sort of at most `W_CMD` values, O(W_CMD log W_CMD), and the
 order-statistic bounds of the scores and of the sizes it reads, a sort of at most `W_CMD` values
 each, O(W_CMD log W_CMD), all cached and invalidated with the fit (nothing per tick); the global
 fit once per `GLOBAL_EVERY` runs recorded, O(W_ALL * ITERS) plus its scan back to its `W_ALL`-th
@@ -123,6 +124,8 @@ import functools
 import math
 from statistics import NormalDist
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+
+from .private_typicals import PrivateTypicals
 
 # Degrees of freedom of the t (None: the normal). Chosen by an offline replay of 42 h of runs
 # (12-13 05:40 to 12-14 23:37 PST, 92,241 starts) at alpha 2 %: the share of the runs fitted on
@@ -158,6 +161,10 @@ class Fit(NamedTuple):
     rank_size_gib: float | None = None
     few_size_gib: float | None = None
     cap_gib: float | None = None
+
+
+# A fit as its children take it: the version of the runs it was made from, and the fit.
+Fitted = tuple[tuple[Any, ...], Fit | None]
 
 
 # The `censored` column of a run says whether a memory path ended it and why: 0 or None, not;
@@ -400,16 +407,17 @@ def run_id(r: Row) -> Any:
 
 def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
            upto: Any = None, *, peak: str = "anon_gib",
-           typical: Callable[[Row], float | None] | None = None,
+           typicals: PrivateTypicals | None = None,
            bound: float | None = None,
-           ) -> tuple[list[float], list[float], Any, list[float], list[float]]:
+           ) -> tuple[list[float], list[float], Any, list[float], list[float], float]:
     """The scores of the last `limit` scored runs of `rows` (in the order recorded; with `upto`,
     of those up to that id): a run with a planned typical and a `peak` size that `valid` keeps;
     (uncensored, censored, the id of the first one used, the sizes in GiB of the uncensored runs
-    (their peaks) and of the censored ones (their sizes at the kill)). Reads the rows from the end
+    (their peaks) and of the censored ones (their sizes at the kill), the oldest run a typical was
+    made from (`PrivateTypicals.oldest`; infinite without `typicals`)). Reads the rows from the end
     until it has `limit`. `peak` is `anon_gib` for the combined reservation and
     `private_peak_v1_gib` for the private one; a row without that size is not scored. The typical
-    is `typ_gib` unless `typical` supplies it. The private spread does: `typ_gib` is the combined
+    is `typ_gib` unless `typicals` supplies it. The private spread does: `typ_gib` is the combined
     reservation's planned typical, and a private peak scored against it is not a private score.
     A run whose typical is missing is not scored, nor is a kill that does not widen (`kill_widens`
     with `bound`, the bound of the command or family)."""
@@ -418,8 +426,9 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
     unc_sizes: list[float] = []
     cen_sizes: list[float] = []
     first = None
+    oldest = math.inf
     for r in reversed(rows):
-        typ = r.get("typ_gib") if typical is None else typical(r)
+        typ = r.get("typ_gib") if typicals is None else typicals.typical(r)
         size = r.get(peak)
         if typ is None or size is None or not valid(r) or (upto is not None and run_id(r) > upto):
             continue
@@ -434,9 +443,11 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
             unc.append(s)
             unc_sizes.append(size)
         first = run_id(r)
+        if typicals is not None:
+            oldest = min(oldest, typicals.oldest(r))
         if len(unc) + len(cen) >= limit:
             break
-    return unc, cen, first, unc_sizes, cen_sizes
+    return unc, cen, first, unc_sizes, cen_sizes, oldest
 
 
 def rows_version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
@@ -450,20 +461,35 @@ def rows_version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
 class MemSpread:
     """The fits of one history (`scheduler.History` holds one): per command, per family and global, each kept under the version of the runs it was made from
     (see the module docstring for the chain and the cost). `alpha` is the share of runs a
-    reservation lets pass it (`QueueConfig.mem_exceed_target`)."""
+    reservation lets pass it (`QueueConfig.mem_exceed_target`). `typicals`: where the typical each run is
+    scored against comes from, when it is not the run's `typ_gib`; one can change with an unchanged
+    version, when a run it was made from leaves the window, so a fit also stands only while the oldest
+    run its typicals were made from is held (`_held`), and a child's only while its parent is the
+    same fit, not one of the same version."""
 
     def __init__(self, alpha: float, nu: float | None = NU, *, peak: str = "anon_gib",
-                 typical: Callable[[Row], float | None] | None = None) -> None:
+                 typicals: Callable[[], PrivateTypicals] | None = None) -> None:
         if not 0.0 < alpha < 0.5:
             raise ValueError(f"the exceedance target must be in (0, 0.5), not {alpha!r}")
         self.alpha = alpha
         self.nu = nu
         self.peak = peak
-        self.typical = typical
-        self._cmd: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
-        self._fam: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
-        self._global: tuple[tuple[Any, ...], Fit | None] | None = None
-        self._bound: dict[tuple[int, str], tuple[tuple[Any, ...], float | None]] = {}
+        self.typicals = typicals
+        # Each with the oldest run its typicals were made from; a command's and a family's with its parent.
+        self._cmd: dict[str, tuple[tuple[Any, ...], Fit | None, Fitted, float]] = {}
+        self._fam: dict[str, tuple[Fitted, Fitted, float]] = {}
+        self._global: Fitted | None = None
+        self._global_oldest = math.inf
+        self._bound: dict[tuple[int, str], tuple[tuple[Any, ...], float | None, float]] = {}
+
+    def _scored(self, rows: Sequence[Row] | None, limit: int, valid: Callable[[Row], bool], upto: Any = None,
+                bound: float | None = None) -> tuple[list[float], list[float], Any, list[float], list[float], float]:
+        return scored(rows or (), limit, valid, upto, peak=self.peak, bound=bound,
+                      typicals=None if self.typicals is None else self.typicals())
+
+    def _held(self, oldest: float) -> bool:
+        """Whether the runs of typicals made from none older than `oldest` are all held."""
+        return self.typicals is None or oldest >= self.typicals().first
 
     def forget(self, key_exact: Iterable[str] = (), key_family: Iterable[str] = ()) -> None:
         """Drop the fits of commands and families that left the history."""
@@ -481,7 +507,7 @@ class MemSpread:
         self._bound.clear()
         self._global = None
 
-    def global_fit(self, rows: Sequence[Row], valid: Callable[[Row], bool]) -> tuple[tuple[Any, ...], Fit | None]:
+    def global_fit(self, rows: Sequence[Row], valid: Callable[[Row], bool]) -> Fitted:
         """(version, fit) of all runs: of the last `W_ALL` scored runs recorded up to the last
         multiple of `GLOBAL_EVERY` among the store's ids, so it is made again once per
         `GLOBAL_EVERY` runs recorded (in any queue), or when the first run it used left the window.
@@ -493,25 +519,27 @@ class MemSpread:
         last = run_id(rows[-1])
         upto = (last // GLOBAL_EVERY) * GLOBAL_EVERY if isinstance(last, int) else last
         got = self._global
-        if got is not None and got[0][0] == upto and (got[0][1] is None or run_id(rows[0]) <= got[0][1]):
+        if (got is not None and got[0][0] == upto and (got[0][1] is None or run_id(rows[0]) <= got[0][1])
+                and self._held(self._global_oldest)):
             return got
-        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto, peak=self.peak, typical=self.typical)
+        unc, cen, first, _, _, self._global_oldest = self._scored(rows, W_ALL, valid, upto)
         n = len(unc) + len(cen)
         self._global = got = ((upto, first, n), fit(unc, cen, None, nu=self.nu) if n >= GLOBAL_MIN else None)
         return got
 
-    def family_fit(self, key_family: str, rows: Sequence[Row] | None, g: tuple[tuple[Any, ...], Fit | None],
-                   valid: Callable[[Row], bool]) -> tuple[tuple[Any, ...], Fit | None]:
+    def family_fit(self, key_family: str, rows: Sequence[Row] | None, g: Fitted,
+                   valid: Callable[[Row], bool]) -> Fitted:
         """(version, fit) of a family: its scored runs shrunk to the global fit `g` when it has
         `FAM_MIN` of them, else the global fit."""
         version = (rows_version(rows), g[0])
         got = self._fam.get(key_family)
-        if got is not None and got[0] == version:
-            return got
-        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid, peak=self.peak, typical=self.typical)
+        if got is not None and got[0][0] == version and got[1] is g and self._held(got[2]):
+            return got[0]
+        unc, cen, _, _, _, oldest = self._scored(rows, W_FAM, valid)
         f = fit(unc, cen, g[1], nu=self.nu) if g[1] is not None and len(unc) + len(cen) >= FAM_MIN else g[1]
-        self._fam[key_family] = got = (version, f)
-        return got
+        fitted = (version, f)
+        self._fam[key_family] = (fitted, g, oldest)
+        return fitted
 
     def _window_bound(self, key: str, rows: Sequence[Row] | None, limit: int, valid: Callable[[Row], bool]) -> float | None:
         """The order-statistic bound of the sizes of the last `limit` scored runs of `rows`
@@ -519,11 +547,11 @@ class MemSpread:
         the runs."""
         version = rows_version(rows)
         got = self._bound.get((limit, key))
-        if got is not None and got[0] == version:
+        if got is not None and got[0] == version and self._held(got[2]):
             return got[1]
-        _, _, _, unc_sizes, cen_sizes = scored(rows or (), limit, valid, peak=self.peak, typical=self.typical)
+        _, _, _, unc_sizes, cen_sizes, oldest = self._scored(rows, limit, valid)
         value = rank_bound(unc_sizes, len(cen_sizes), self.alpha)
-        self._bound[(limit, key)] = (version, value)
+        self._bound[(limit, key)] = (version, value, oldest)
         return value
 
     def key_bound(self, key: str, command: str, key_family: str, rows_command: Sequence[Row] | None,
@@ -539,7 +567,7 @@ class MemSpread:
                 return b
         return self._window_bound(key_family, rows_family, W_FAM, valid)
 
-    def command_fit(self, key_exact: str, rows: Sequence[Row] | None, fam: tuple[tuple[Any, ...], Fit | None],
+    def command_fit(self, key_exact: str, rows: Sequence[Row] | None, fam: Fitted,
                     valid: Callable[[Row], bool], bound: float | None = None) -> Fit | None:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
         their sizes (`floor_gib`) and the order-statistic bound of their peak sizes
@@ -550,10 +578,9 @@ class MemSpread:
         it."""
         version = (rows_version(rows), fam[0], bound)
         got = self._cmd.get(key_exact)
-        if got is not None and got[0] == version:
+        if got is not None and got[0] == version and got[2] is fam and self._held(got[3]):
             return got[1]
-        unc, cen, _, unc_sizes, cen_sizes = scored(
-            rows or (), W_CMD, valid, peak=self.peak, typical=self.typical, bound=bound)
+        unc, cen, _, unc_sizes, cen_sizes, oldest = self._scored(rows, W_CMD, valid, bound=bound)
         f = fam[1]
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)
@@ -566,7 +593,7 @@ class MemSpread:
                              cap_gib=bound if capped else None)
         elif f is not None and bound is not None:
             f = f._replace(cap_gib=bound)
-        self._cmd[key_exact] = (version, f)
+        self._cmd[key_exact] = (version, f, fam, oldest)
         return f
 
     def reservation_gib(self, typ_gib: float, f: Fit) -> float:
