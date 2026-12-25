@@ -219,6 +219,38 @@ class TestKeptHistory(unittest.TestCase):
         self.assertEqual(s.take_read(), 2005)
         same(self, s.disp._current_history(time.time()), s.rebuilt(time.time()), "after the deletion")
 
+    def test_the_whole_window_is_read_by_id_and_not_sorted_by_the_store(self) -> None:
+        """The first tick of a dispatcher reads the whole window. Through an index by family it reads
+        a page at a random place for almost each run (112,300 page reads for 270,000 runs, 26,900 by
+        id). So no statement that returns runs goes by another index or makes the store sort them."""
+        s, rng = self.s, random.Random(2)
+        now = time.time()
+        for j in range(300):
+            s.record(rng, now - 9 * DAY + j * 2500.0, queue=QUEUE if j % 5 else "other")
+        s.record(rng, now - 2 * DAY)  # a late one, and two recorded at one time
+        s.record(rng, now - 2 * DAY)
+        want = [r for r in map(dict, s.sql("SELECT * FROM shard_history ORDER BY recorded_at, id"))
+                if r["queue_name"] == QUEUE and r["recorded_at"] >= now - WINDOW_S]
+        self.assertTrue(150 < len(want) < 240)
+        asked: list[str] = []
+        connect = s.store._connect
+
+        def traced(**kw: Any) -> sqlite3.Connection:
+            conn = connect(**kw)
+            conn.set_trace_callback(asked.append)
+            return conn
+
+        with mock.patch.object(s.store, "_connect", traced), mock.patch("dasteam.store.queue.now_ts", return_value=now):
+            self.assertEqual(s.store.shard_history_after(queue_name=QUEUE, cutoff=now - WINDOW_S)["rows"], want)
+            self.assertEqual(s.store.load_shard_history(queue_name=QUEUE), want)
+            self.assertEqual(s.store.load_shard_history(queue_name="no such queue"), [])
+        reads = [q for q in asked if q.split()[:2] == ["SELECT", "*"]]
+        self.assertGreaterEqual(len(reads), 2)
+        for q in reads:
+            plan = [r["detail"] for r in s.sql("EXPLAIN QUERY PLAN " + q)]
+            self.assertEqual(len(plan), 1, plan)
+            self.assertIn("USING INTEGER PRIMARY KEY", plan[0])
+
 
 class TestAdvance(unittest.TestCase):
     def row(self, t: float, e: str = "c0", f: str = "f0", peak: float = 1.0) -> dict[str, Any]:
