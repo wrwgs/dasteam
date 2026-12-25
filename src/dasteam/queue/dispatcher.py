@@ -930,8 +930,6 @@ class Dispatcher:
             fields["work_done"] = rec["work_done"]
         if spec.get("key_workload"):
             fields["censored"] = not success
-            if isinstance(rec.get("memory_v1"), dict):
-                fields["memory_v1"] = rec["memory_v1"]
             if success and "build_mode" in rec:
                 fields["build_mode"] = rec["build_mode"]
         return fields
@@ -940,6 +938,11 @@ class Dispatcher:
     def _work_fields(rec: dict[str, Any]) -> dict[str, Any]:
         """The quantities the command measured (`outcome.json`), of any attempt that has them."""
         return {"work": rec["work"]} if isinstance(rec.get("work"), dict) and rec["work"] else {}
+
+    @staticmethod
+    def _memory_fields(rec: dict[str, Any]) -> dict[str, Any]:
+        """The attempt's measured private and mapped peaks, of any attempt that has them."""
+        return {"memory_v1": rec["memory_v1"]} if isinstance(rec.get("memory_v1"), dict) else {}
 
     def _log_series(
         self,
@@ -970,8 +973,7 @@ class Dispatcher:
             fields.update(self._build_completion_fields(spec, rec, success=state == "done" and rc == 0))
         elif type(rec.get("work_done")) is bool and rc == 0:
             fields["work_done"] = rec["work_done"]
-        if isinstance(rec.get("memory_v1"), dict):
-            fields["memory_v1"] = rec["memory_v1"]
+        fields.update(self._memory_fields(rec))
         fields.update(self._work_fields(rec))
         line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
@@ -2426,6 +2428,7 @@ class Dispatcher:
                 attempt=sr.att_n, who=jr.job["who"], prio=effective_prio(jr.job), mem_gib=round(peak_gib, 2),
                 bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), alone=alone, ran_s=round(wall_s, 1), times=times,
                 **self._build_completion_fields(sr.spec, rec, success=False),
+                **self._memory_fields(rec),
                 **self._work_fields(rec),
                 **self._workload_fields(sr.spec),
             )
@@ -2481,6 +2484,7 @@ class Dispatcher:
             backend=str((sr.wstate or {}).get("containment") or "remote"), times=times,
             **self._build_completion_fields(
                 sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
+            **self._memory_fields(rec),
             **self._work_fields(rec),
             **self._workload_fields(sr.spec),
             **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
