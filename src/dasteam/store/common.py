@@ -60,6 +60,9 @@ OWNER_QUESTION_MAX_OPTIONS = 8
 OWNER_QUESTION_OPTION_LEN = 40
 
 
+OWNER_QUESTION_MAX_PARAGRAPH_CHARS = 400
+
+
 def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None

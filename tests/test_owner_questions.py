@@ -9,8 +9,10 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,16 +20,21 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
+from dasteam.adapters.base import without_agent_identity
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
+from dasteam.store.questions import MAX_PARAGRAPH_CHARS
 from dasteam.tui.web import LOCAL_HOSTS, SEND_MAX, Dashboard, make_handler
 from dasteam.util import EX_USAGE, Conflict, NotFound, UsageError
 
-PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+ROOT = Path(__file__).resolve().parents[1]
+BIN_MSG = ROOT / "bin" / "msg"
+PAGE = ROOT / "src/dasteam/tui/web_page.html"
 
 
 def _home(root: Path, owner: str | None = "Wolf") -> Path:
@@ -93,6 +100,73 @@ class TestOwnerQuestionStore(unittest.TestCase):
         with self.assertRaises(UsageError):  # a member posts only into a team it has joined
             self.store.ask_owner(topic="t2", sender="Hector", text="?")
         self.assertEqual(self.store.owner_questions(state="all"), [])
+
+    def test_ask_and_reply_preserve_newlines_and_normalize_crlf(self) -> None:
+        body = "**Decision:** Ship v2?\r\n\r\n- Keeps API compat\r\n- Drops legacy flag\r\n\r\nDefault: **yes**"
+        expected = body.replace("\r\n", "\n")
+        q = self.store.ask_owner(topic="t1", sender="Hector", text=body)
+        self.assertEqual(q["text"], expected)
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Line 1\r\nLine 2")
+        rep_body = "Updated numbers:\r\n\r\n- Latency: `12ms`\r\n- Memory: `-8%`"
+        res = self.store.reply_owner_question(question_id=q["id"], by="Hector", text=rep_body)
+        self.assertEqual(res["thread"][0]["text"], "Line 1\nLine 2")
+        self.assertEqual(res["thread"][1]["text"], rep_body.replace("\r\n", "\n"))
+
+    def test_long_unbroken_paragraph_refused_in_ask_and_reply(self) -> None:
+        self.assertEqual(MAX_PARAGRAPH_CHARS, 400)
+        long_single = "word " * 85  # 425 chars unbroken
+        long_wrapped = "\n".join(["word " * 17 for _ in range(5)])  # >400 chars with no blank/bullet break
+        with self.assertRaises(UsageError) as ctx:
+            self.store.ask_owner(topic="t1", sender="Hector", text=long_single)
+        self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+        self.assertIn("400", str(ctx.exception))
+        with self.assertRaises(UsageError) as ctx_wrap:
+            self.store.ask_owner(topic="t1", sender="Hector", text=long_wrapped)
+        self.assertIn("400", str(ctx_wrap.exception))
+
+        # Exact boundary (400 chars) is never refused.
+        short_400 = "a" * MAX_PARAGRAPH_CHARS
+        q_short = self.store.ask_owner(topic="t1", sender="Hector", text=short_400)
+        self.assertEqual(len(q_short["text"]), MAX_PARAGRAPH_CHARS)
+
+        # Structured multi-line markdown well over 400 chars total is allowed.
+        structured = "\n".join([
+            "**Decision:** Enable strict queue validation before the next release?",
+            "",
+            "- Context bullet one explaining the migration impact across three services cleanly.",
+            "- Context bullet two noting that nightly CI already passes under strict mode.",
+            "- Context bullet three citing `allegro:/tmp/report.md#L12` for full timings.",
+            "",
+            "Options:",
+            "- **strict**: enables fail-fast validation now; requires fixing 2 legacy manifests.",
+            "- **soft**: keeps warning-only mode; ships today, leaves latent failures until next sprint.",
+            "",
+            "```python",
+            "x = " + ("1 + " * 120) + "1  # fenced code block > 400 chars is exempt",
+            "```",
+            "",
+            "Default: **strict**.",
+        ])
+        self.assertGreater(len(structured), MAX_PARAGRAPH_CHARS)
+        q = self.store.ask_owner(topic="t1", sender="Hector", text=structured, options=["strict", "soft"])
+        self.assertEqual(q["text"], structured)
+
+        # Reply is held to the exact same 400-char unbroken paragraph rule.
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="More detail?")
+        with self.assertRaises(UsageError) as ctx_rep:
+            self.store.reply_owner_question(question_id=q["id"], by="Hector", text=long_single)
+        self.assertEqual(len(str(ctx_rep.exception).splitlines()), 1)
+        self.assertIn("400", str(ctx_rep.exception))
+        with self.assertRaises(UsageError):
+            self.store.reply_owner_question(question_id=q["id"], by="Hector", text=long_wrapped)
+        ok_rep = self.store.reply_owner_question(question_id=q["id"], by="Hector", text="b" * MAX_PARAGRAPH_CHARS)
+        self.assertEqual(ok_rep["state"], "waiting_owner")
+        ok_rep2 = self.store.reply_owner_question(question_id=q["id"], by="Hector", text=structured)
+        self.assertEqual(ok_rep2["thread"][-1]["text"], structured)
+
+        # Optionless monitor notices remain exempt from prose-paragraph refusal.
+        mon_q = self.store.ask_owner(topic="t1", sender="dasteam.monitor", text=long_single, options=[], subject="pane")
+        self.assertEqual(mon_q["options"], [])
 
     def test_ask_needs_a_named_owner(self) -> None:
         cfg = load_config(home=_home(Path(self.tmp.name) / "noowner", owner=None), allow_unsafe_fs=True)
@@ -442,13 +516,130 @@ class TestAskOwnerCli(unittest.TestCase):
     def test_usage(self) -> None:
         for args in (("ask-owner",), ("ask-owner", "--withdraw", "1"), ("ask-owner", "--list", "extra"),
                      ("ask-owner", "--list", "--withdraw", "1", "x"), ("ask-owner", "--list", "--options", "a,b"),
+                     ("ask-owner", "--list", "--file", "/tmp/x.md"),
                      ("ask-owner", "--reply", "1"), ("ask-owner", "--reply", "1", "--withdraw", "1", "x"),
-                     ("ask-owner", "--reply", "1", "x", "--task", "2")):
+                     ("ask-owner", "--reply", "1", "x", "--task", "2"),
+                     ("ask-owner", "--withdraw", "1", "--file", "/tmp/x.md"),
+                     ("ask-owner", "--file", "/tmp/x.md", "extra"),
+                     ("ask-owner", "--file", "/nonexistent/ask-owner-missing-7297.md")):
             with self.subTest(args=args):
-                rc, _, err = self.cli(*args)
+                with mock.patch("sys.stdin", io.StringIO("")):
+                    rc, _, err = self.cli(*args)
                 self.assertEqual(rc, EX_USAGE, err)
                 self.assertEqual(len(err.strip().splitlines()), 1)
         self.assertEqual(self.store.owner_questions(state="all"), [])
+
+    def _clean_env(self) -> dict[str, str]:
+        env = without_agent_identity(os.environ)
+        for key in ("DASTEAM_URL", "DASTEAM_TOKEN", "DASTEAM_TOPIC", "PYTHONPATH"):
+            env.pop(key, None)
+        env["DASTEAM_HOME"] = str(self.home)
+        return env
+
+    def _run_bin(self, *args: str, stdin_text: str | None = None, stdin_fh=None) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(BIN_MSG), "--home", str(self.home), "--as", "Hector", "--topic", "t1", *args]
+        kw: dict = dict(capture_output=True, text=True, env=self._clean_env(), timeout=10.0)
+        if stdin_fh is not None:
+            kw["stdin"] = stdin_fh
+        elif stdin_text is not None:
+            kw["input"] = stdin_text
+        else:
+            kw["stdin"] = subprocess.DEVNULL
+        return subprocess.run(cmd, **kw)
+
+    def test_multiline_newlines_file_and_stdin(self) -> None:
+        body = "**Decision:** Cut release `v2.1` today?\n\n- CI green on all shards\n- Docs updated\n\nDefault: **yes**"
+        # 1. Positional multi-line argument preserves newlines.
+        rc, out, err = self.cli("ask-owner", body, "--options", "yes,defer")
+        self.assertEqual(rc, 0, err)
+        q1 = self.store.owner_questions()[0]
+        self.assertEqual(q1["text"], body)
+
+        # 2. --file PATH reads multi-line UTF-8 markdown and normalizes CRLF.
+        q_file = Path(self.tmp.name) / "question.md"
+        q_file.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
+        rc, out, err = self.cli("ask-owner", "--file", str(q_file), "--options", "yes,defer")
+        self.assertEqual(rc, 0, err)
+        q2 = self.store.owner_questions()[1]
+        self.assertEqual(q2["text"], body)
+
+        # 3. Piped stdin (implicit and explicit `-`) and redirected file via bin/msg preserve newlines.
+        res_pipe = self._run_bin("ask-owner", "--options", "a,b", stdin_text=body + "\n")
+        self.assertEqual(res_pipe.returncode, 0, res_pipe.stderr)
+        q3 = self.store.owner_questions()[2]
+        self.assertEqual(q3["text"], body)
+
+        res_dash = self._run_bin("ask-owner", "-", "--options", "a,b", stdin_text=body + "\n")
+        self.assertEqual(res_dash.returncode, 0, res_dash.stderr)
+        q4 = self.store.owner_questions()[3]
+        self.assertEqual(q4["text"], body)
+
+        with q_file.open("r", encoding="utf-8") as fh:
+            res_redir = self._run_bin("ask-owner", "--options", "a,b", stdin_fh=fh)
+        self.assertEqual(res_redir.returncode, 0, res_redir.stderr)
+        q5 = self.store.owner_questions()[4]
+        self.assertEqual(q5["text"], body)
+
+        # 4. --reply supports --file, explicit `-`, and piped stdin while preserving newlines.
+        self.store.follow_up_owner_question(question_id=q1["id"], by="Wolf", text="Which branch?")
+        rep_body = "Details:\n\n- Branch: `release/2.1`\n- Commit: `abc1234`"
+        rep_file = Path(self.tmp.name) / "reply.md"
+        rep_file.write_text(rep_body, encoding="utf-8")
+        rc, _, err = self.cli("ask-owner", "--reply", str(q1["id"]), "--file", str(rep_file))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.store.owner_questions()[0]["thread"][-1]["text"], rep_body)
+
+        res_rep_pipe = self._run_bin("ask-owner", "--reply", str(q1["id"]), stdin_text=rep_body + "\n")
+        self.assertEqual(res_rep_pipe.returncode, 0, res_rep_pipe.stderr)
+        self.assertEqual(self.store.owner_questions()[0]["thread"][-1]["text"], rep_body)
+
+        res_rep_dash = self._run_bin("ask-owner", "--reply", str(q1["id"]), "--file", "-", stdin_text=rep_body + "\n")
+        self.assertEqual(res_rep_dash.returncode, 0, res_rep_dash.stderr)
+        self.assertEqual(self.store.owner_questions()[0]["thread"][-1]["text"], rep_body)
+
+    def test_cli_long_paragraph_refusal_ask_and_reply(self) -> None:
+        wall = "This is a long unbroken paragraph explaining everything at once without any structure. " * 6
+        self.assertGreater(len(wall), MAX_PARAGRAPH_CHARS)
+
+        # ask-owner positional and --file both refuse with EX_USAGE=64 and 1-line hint naming 400.
+        rc, _, err = self.cli("ask-owner", wall)
+        self.assertEqual(rc, EX_USAGE)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("400", err)
+
+        bad_file = Path(self.tmp.name) / "wall.md"
+        bad_file.write_text(wall, encoding="utf-8")
+        rc, _, err = self.cli("ask-owner", "--file", str(bad_file))
+        self.assertEqual(rc, EX_USAGE)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("400", err)
+
+        # Piped stdin refusal via bin/msg.
+        res_pipe = self._run_bin("ask-owner", stdin_text=wall)
+        self.assertEqual(res_pipe.returncode, EX_USAGE)
+        self.assertEqual(len(res_pipe.stderr.strip().splitlines()), 1)
+        self.assertIn("400", res_pipe.stderr)
+
+        # Short question succeeds, then --reply refuses >400-char paragraph via positional, --file, and stdin.
+        rc, _, err = self.cli("ask-owner", "Short decision?")
+        self.assertEqual(rc, 0, err)
+        [q] = self.store.owner_questions()
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Why?")
+
+        for rep_args in (
+            ("ask-owner", "--reply", str(q["id"]), wall),
+            ("ask-owner", "--reply", str(q["id"]), "--file", str(bad_file)),
+        ):
+            with self.subTest(rep_args=rep_args):
+                rc, _, err = self.cli(*rep_args)
+                self.assertEqual(rc, EX_USAGE)
+                self.assertEqual(len(err.strip().splitlines()), 1)
+                self.assertIn("400", err)
+
+        res_rep_pipe = self._run_bin("ask-owner", "--reply", str(q["id"]), stdin_text=wall)
+        self.assertEqual(res_rep_pipe.returncode, EX_USAGE)
+        self.assertEqual(len(res_rep_pipe.stderr.strip().splitlines()), 1)
+        self.assertIn("400", res_rep_pipe.stderr)
 
 
 class TestOwnerQuestionsOnThePage(unittest.TestCase):
@@ -788,6 +979,104 @@ place(true); place(false);
 assert.deepEqual(calls, [["append", "header .hactions", "pageactions"], ["before", "teamselect", "pageactions"]]);
 assert.ok(/placePageActions\(narrowLayout\(\)\)/.test(page) && /addEventListener\("change", \(\) => placePageActions\(narrowLayout\(\)\)\)/.test(page));
 assert.ok(page.includes('fetch("api/questions/answer"'));
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_question_markdown_safe_renderer_no_raw_html_no_remote_images(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs"), path = require("node:path");
+const page = fs.readFileSync(process.argv[1], "utf8");
+const stat = path.join(path.dirname(process.argv[1]), "static");
+const pick = re => {
+  const m = page.match(re);
+  if (!m) throw new Error("missing pattern: " + re);
+  return m[0];
+};
+const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
+const markdownit = require(path.join(stat, "markdown-it.js"));
+eval(
+  pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
+  + fn("parseFileRef") + "\n"
+  + fn("formatFileHash") + "\n"
+  + pick(/^const Q_PURIFY_OPTS = \{[\s\S]*?^\};/m) + "\n"
+  + pick(/^const Q_FILE_REF_RE = .*$/m) + "\n"
+  + fn("mdQuestionMark") + "\n"
+  + fn("createQuestionMarkdown") + "\n"
+  + fn("questionMarkdownHtml") + "\n"
+  + "\nglobalThis.Q = { Q_PURIFY_OPTS, createQuestionMarkdown, questionMarkdownHtml };"
+);
+
+// Defense-in-depth DOMPurify forbid lists must block images, media, scripts, and remote src attrs.
+for (const tag of ["img", "picture", "source", "video", "audio", "iframe", "svg", "style", "link", "script"]) {
+  assert.ok(Q.Q_PURIFY_OPTS.FORBID_TAGS.includes(tag), "missing FORBID_TAGS: " + tag);
+}
+for (const attr of ["src", "srcset", "style"]) {
+  assert.ok(Q.Q_PURIFY_OPTS.FORBID_ATTR.includes(attr), "missing FORBID_ATTR: " + attr);
+}
+
+const qmd = Q.createQuestionMarkdown(markdownit, null);
+
+// 1. Raw HTML is escaped as literal text, never rendered as HTML tags.
+const rawInput = '<script>alert(1)</script> <b>bold</b> <img src="https://evil.example/a.png" onerror="alert(1)"> <svg onload="alert(1)"></svg>';
+const rawOut = qmd.render(rawInput);
+assert.ok(!/<script\b/i.test(rawOut), rawOut);
+assert.ok(!/<b\b/i.test(rawOut), rawOut);
+assert.ok(!/<img\b/i.test(rawOut), rawOut);
+assert.ok(!/<svg\b/i.test(rawOut), rawOut);
+assert.ok(rawOut.includes("&lt;script&gt;"), rawOut);
+assert.ok(rawOut.includes("&lt;b&gt;"), rawOut);
+
+// 2. Markdown remote images MUST produce zero <img> tags (no remote fetch); links stay links.
+const imgInput = "See ![diagram](https://example.com/x.png) and [![badge](https://example.com/b.png)](https://example.com/docs)";
+const imgOut = qmd.render(imgInput);
+assert.ok(!/<img\b/i.test(imgOut), imgOut);
+assert.ok(imgOut.includes('href="https://example.com/x.png"'), imgOut);
+assert.ok(imgOut.includes('href="https://example.com/docs"'), imgOut);
+
+// 3. Structured markdown (decision, bullets, bold, code, options context, file ref, reply) renders cleanly.
+const structured = [
+  "**Decision:** Enable strict mode for `foo`?",
+  "",
+  "- Context: catches regressions (see allegro:/tmp/report.md#L12).",
+  "- Options:",
+  "  - **strict**: fail fast now.",
+  "  - **soft**: warn only.",
+  "",
+  "Default: **strict**.",
+].join("\n");
+const okOut = qmd.render(structured);
+assert.ok(okOut.includes("<strong>Decision:</strong>"), okOut);
+assert.ok(okOut.includes("<code>foo</code>"), okOut);
+assert.ok(okOut.includes("<ul>") && okOut.includes("<li>"), okOut);
+assert.ok(okOut.includes('class="flink"') && okOut.includes("#file=allegro:/tmp/report.md#L12"), okOut);
+
+// 4. questionMarkdownHtml passes Q_PURIFY_OPTS through DOMPurify.sanitize, and questionCard routes
+// both question body and thread replies through renderQuestionMarkdown.
+let seenOpts = null;
+const fakePurify = { sanitize: (html, opts) => { seenOpts = opts; return html; } };
+const sanitized = Q.questionMarkdownHtml(qmd, fakePurify, structured);
+assert.equal(sanitized, okOut);
+assert.deepEqual(seenOpts, Q.Q_PURIFY_OPTS);
+
+const renderedCalls = [];
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
+const renderQuestionMarkdown = (body, cls) => { renderedCalls.push([cls, body]); return el("div", { class: cls + " qmd" }, body); };
+const md = text => [text], age = s => `${s}s`, taskCard = t => t, memo = {}, render = () => {};
+const quest = {drafts: new Map(), choice: new Map(), state: new Map()};
+eval(fn("questionCard") + "\nglobalThis.questionCard = questionCard;");
+questionCard(
+  {id: 11, topic: "t1", task_id: null, created_at: 100, time: "10:00", text: structured, options: ["strict", "soft"],
+   asker: "Hector", state: "waiting_owner",
+   thread: [{id: 12, author: "owner", who: "Wolf", text: "What about **CI**?", created_at: 110},
+            {id: 13, author: "agent", who: "Hector", text: "- All green\n- Zero flakes", created_at: 120}]},
+  {t: 130, tasks: []}, "panel");
+assert.deepEqual(renderedCalls, [
+  ["qbody md", structured],
+  ["md", "What about **CI**?"],
+  ["md", "- All green\n- Zero flakes"],
+]);
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 

@@ -31,7 +31,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg who`, `msg digest`, `msg thread ID`, `msg search Q` | Roster, catch-up, a thread, full-text search |
 | `msg limit`, `msg quiet`, `msg standby`, `msg takeover` | Manager (and architect) controls: WIP limit, low-traffic members, no work for free slots, hand a member's work on |
 | `msg leave`, `msg retire "outcome"` | Leave; retire ends the session (a sub-agent's is removed) |
-| `msg ask-owner "question" [--options A,B]` | A decision only the owner can make, shown on the dashboard until answered ([dashboard](dashboard.md#owner-questions)) |
+| `msg ask-owner "question" [--file PATH] [--options A,B]` | A decision only the owner can make, shown as Markdown on the dashboard until answered ([dashboard](dashboard.md#owner-questions)) |
 | `msg pr watch\|unwatch\|list`, `msg run watch\|unwatch\|list` | Mail on GitHub pull request changes and workflow run completion ([github](monitor.md#github-watches)) |
 | `msg export --out DIR` | Export a topic as Markdown |
 
@@ -45,7 +45,7 @@ A member joins with `--role member|manager|architect|developer|reviewer|operator
 - **Architect**: design, soundness rulings and reviews, no implementation; approves exclusive and high-priority jobs (`queue approve|deny`). An architect is low-traffic: it gets no `note` and no `--cc`.
 - **Developer, reviewer, operator, member**: behave alike; the role labels what the member does.
 
-Only the architect and the manager ask the owner (`msg ask-owner`); everyone else asks the manager (design, soundness or scope: the architect). This is a rule of the team skill, not enforced by the tool.
+Only the architect and the manager ask the owner (`msg ask-owner`); everyone else asks the manager (design, soundness or scope: the architect). This is a rule of the team skill, not enforced by the tool. Write owner questions and `--reply` bodies as structured Markdown (decision first, short context bullets, options with consequences, default) via `--file PATH` or stdin (`-` or piped); `msg ask-owner` and `--reply` preserve newlines and refuse any unbroken prose paragraph over 400 characters (exit 64).
 
 ## Listeners and recovery
 

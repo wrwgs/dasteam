@@ -31,6 +31,7 @@ from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, s
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
 from ..store.client import open_store
+from ..store.questions import normalize_owner_text, validate_owner_paragraphs
 from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
@@ -620,7 +621,10 @@ def build_parser() -> MsgParser:
     # ask-owner
     pao = sub.add_parser("ask-owner", help="ask the owner for a decision only the owner can make: shown on the "
                                            "dashboard until answered; the answer comes as a decision mail")
-    pao.add_argument("text", nargs="*", help="the question (with --reply: the reply; with --withdraw: why)")
+    pao.add_argument("text", nargs="*",
+                     help="the question ('-' for stdin, or read ready stdin if omitted; with --reply: the reply; with --withdraw: why)")
+    pao.add_argument("--file", "-f", metavar="PATH",
+                     help="read multi-line markdown body from PATH ('-' for stdin)")
     pao.add_argument("--options", metavar="A,B,...",
                      help="the answers to choose from (default yes,no); a free-text answer is always possible")
     pao.add_argument("--task", type=int, help="link the question to task ID")
@@ -1443,13 +1447,38 @@ def cmd_unread(*, args, cmd, config, store, tz) -> int | None:
     return 0
 
 
+def _read_ask_owner_text(args: argparse.Namespace, *, allow_stdin: bool) -> str:
+    """Resolve `ask-owner` body from `--file`, explicit `-`, positional text, or ready stdin."""
+    if args.file is not None and args.text:
+        raise UsageError("give the body either with --file or as positional text, not both")
+    if args.file is not None:
+        if args.file == "-":
+            raw = sys.stdin.read()
+        else:
+            try:
+                raw = Path(args.file).read_text(encoding="utf-8")
+            except OSError as e:
+                raise UsageError(f"cannot read {args.file}: {e.strerror or e}") from None
+            except UnicodeDecodeError:
+                raise UsageError(f"cannot read {args.file}: not valid UTF-8") from None
+    elif args.text == ["-"]:
+        raw = sys.stdin.read()
+    elif args.text:
+        raw = " ".join(args.text)
+    elif allow_stdin:
+        stdin_body = _read_optional_stdin()
+        raw = stdin_body if stdin_body is not None else ""
+    else:
+        raw = ""
+    return normalize_owner_text(raw)
+
+
 def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
     """`ask-owner`."""
     agent, topics, sid, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
-    text = " ".join(args.text).strip()
     if args.list:
-        if text or args.options is not None or args.task is not None:
-            raise UsageError("--list takes no question, --options or --task")
+        if args.text or args.file is not None or args.options is not None or args.task is not None:
+            raise UsageError("--list takes no question, --file, --options or --task")
         rows = store.owner_questions(topics=topics)
         if args.json:
             _emit_json(rows)
@@ -1466,8 +1495,10 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
     if args.reply is not None:
         if args.options is not None or args.task is not None:
             raise UsageError("--reply takes only the text")
+        text = _read_ask_owner_text(args, allow_stdin=True)
         if not text:
-            raise UsageError(f'msg ask-owner --reply {args.reply} "<text>"')
+            raise UsageError(f'msg ask-owner --reply {args.reply} "<text>" (or --file PATH / stdin)')
+        validate_owner_paragraphs(text)
         res = store.reply_owner_question(
             question_id=args.reply, by=agent or "", text=_stamp_text(config, text), session_id=sid
         )
@@ -1477,8 +1508,9 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
             print(f"question #{res['id']}: reply sent, waiting on {res['owner']}")
         return 0
     if args.withdraw is not None:
-        if args.options is not None or args.task is not None:
+        if args.options is not None or args.task is not None or args.file is not None:
             raise UsageError("--withdraw takes only the reason")
+        text = _read_ask_owner_text(args, allow_stdin=False)
         if not text:
             raise UsageError(f'say why: msg ask-owner --withdraw {args.withdraw} "<reason>"')
         res = store.withdraw_owner_question(question_id=args.withdraw, by=agent or "", reason=text, session_id=sid)
@@ -1487,11 +1519,13 @@ def cmd_ask_owner(*, args, cmd, config, store, tz) -> int | None:
         else:
             print(f"question #{res['id']} withdrawn")
         return 0
+    text = _read_ask_owner_text(args, allow_stdin=True)
     if not text:
-        raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>]')
+        raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>] [--file PATH]')
     opts = _split_csv([args.options]) if args.options is not None else None
     if opts is not None and not opts:
         raise UsageError("--options needs at least one option")
+    validate_owner_paragraphs(text)
     res = store.ask_owner(
         topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=_stamp_text(config, text),
         options=opts, task_id=args.task,

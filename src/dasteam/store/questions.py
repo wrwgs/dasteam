@@ -7,15 +7,103 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ..util import Conflict, NotFound, owner_name, UsageError, validate_agent, validate_topic
 from .common import (
     OPEN_QUESTION_STATES,
     OWNER_QUESTION_MAX_OPTIONS,
+    OWNER_QUESTION_MAX_PARAGRAPH_CHARS,
     OWNER_QUESTION_OPTION_LEN,
     OWNER_QUESTION_STATES,
 )
+
+MAX_PARAGRAPH_CHARS = OWNER_QUESTION_MAX_PARAGRAPH_CHARS
+
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_TABLE_ROW_RE = re.compile(r"^\s*\|")
+_UNBREAKABLE_REF_RE = re.compile(r"^(?:https?://|file://|/|[A-Za-z0-9][A-Za-z0-9._-]{0,63}:/)\S+$")
+
+
+def normalize_owner_text(text: str | None) -> str:
+    """Normalize line endings to Unix newlines while preserving intentional newlines."""
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _check_paragraph(buf: list[str], max_chars: int) -> None:
+    para = " ".join(part.strip() for part in buf if part.strip()).strip()
+    if not para or len(para) <= max_chars:
+        return
+    if _UNBREAKABLE_REF_RE.fullmatch(para):
+        return
+    raise UsageError(
+        f"paragraph too long ({len(para)} chars; max {max_chars}): break into short markdown "
+        "(decision first, short context bullets, options with consequences, default) via stdin or --file"
+    )
+
+
+def validate_owner_paragraphs(text: str, *, max_chars: int = MAX_PARAGRAPH_CHARS) -> None:
+    """Refuse long unbroken prose paragraphs (> `max_chars`) in owner questions and replies.
+
+    Short bodies (`<= max_chars`) are never refused. Fenced code blocks, headings, horizontal rules,
+    markdown table rows, and standalone URL/path lines are exempt; each bullet/list item and each
+    blank-line-separated paragraph is checked independently.
+    """
+    body = normalize_owner_text(text)
+    if len(body) <= max_chars:
+        return
+    fence_char = ""
+    fence_len = 0
+    buf: list[str] = []
+    in_list = False
+    for raw_line in body.split("\n"):
+        if fence_char:
+            m_close = _FENCE_CLOSE_RE.match(raw_line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_open = _FENCE_OPEN_RE.match(raw_line)
+        if m_open:
+            marker, info = m_open.group(1), m_open.group(2)
+            if marker[0] == "~" or "`" not in info:
+                _check_paragraph(buf, max_chars)
+                buf.clear()
+                in_list = False
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        line = raw_line
+        while (qm := _QUOTE_RE.match(line)):
+            line = qm.group(1)
+        if not line.strip():
+            _check_paragraph(buf, max_chars)
+            buf.clear()
+            in_list = False
+            continue
+        if _HEADING_RE.match(line) or _HR_RE.match(line) or _TABLE_ROW_RE.match(line):
+            _check_paragraph(buf, max_chars)
+            buf.clear()
+            in_list = False
+            continue
+        if not in_list and (raw_line.startswith("    ") or raw_line.startswith("\t")):
+            _check_paragraph(buf, max_chars)
+            buf.clear()
+            continue
+        lm = _LIST_ITEM_RE.match(line)
+        if lm:
+            _check_paragraph(buf, max_chars)
+            buf = [lm.group(1)]
+            in_list = True
+            continue
+        buf.append(line)
+    _check_paragraph(buf, max_chars)
 
 
 class QuestionsMixin:
@@ -76,17 +164,20 @@ class QuestionsMixin:
         owner = validate_agent(owner_name(named))
         if validate_agent(sender)[0] == owner[0]:
             raise UsageError("the owner does not ask itself")
-        body = (text or "").strip()
+        body = normalize_owner_text(text)
         if not body:
             raise UsageError("the question is empty")
         if len(body.encode()) > self.config.inline_body_limit:
             raise UsageError(f"question too long (at most {self.config.inline_body_limit} bytes): the owner reads it "
                              f"on the dashboard; put the details in a file and name it")
+        opts = self._question_options(options)
+        if opts:
+            validate_owner_paragraphs(body)
         msg = self._send(
             topic=topic, sender=sender, to_list=[owner], cc_list=[], broadcast=False, kind="owner_question",
             subject=subject, body=body, priority="normal", reply_to=None, task_id=task_id, job_id=None, status=None,
             session_id=session_id, attachments=None, create_topic=False, joined_only=True,
-            question_options=self._question_options(options),
+            question_options=opts,
         )
         return self._owner_question(int(msg["id"]))
 
@@ -116,7 +207,7 @@ class QuestionsMixin:
             raise UsageError(f"answer with an option ({', '.join(q['options'])}); text alone is a follow-up")
         if not match:
             raise UsageError(f"{choice!r} is not an option of question #{question_id} ({', '.join(q['options'])})")
-        picked, note = match[0], (text or "").strip()
+        picked, note = match[0], normalize_owner_text(text)
         self._send(
             topic=q["topic"], sender=by_disp, to_list=self._asker_route(q), cc_list=[], broadcast=False,
             kind="decision", subject=f"Answer to #{question_id}: {picked}",
@@ -135,7 +226,7 @@ class QuestionsMixin:
         by_disp = self._check_owner(q, by, "asks back on")
         if not q["options"]:
             raise UsageError(f"question #{question_id} has no options; handle it in the terminal")
-        note = (text or "").strip()
+        note = normalize_owner_text(text)
         if not note:
             raise UsageError("a follow-up needs its text")
         self._send(
@@ -183,9 +274,10 @@ class QuestionsMixin:
         question."""
         q = self._owner_question(question_id)
         by_disp = self._check_asker(q, by, "replies on")
-        note = (text or "").strip()
+        note = normalize_owner_text(text)
         if not note:
             raise UsageError(f'a reply needs its text: msg ask-owner --reply {question_id} "<text>"')
+        validate_owner_paragraphs(note)
         self._send(
             topic=q["topic"], sender=by_disp, to_list=[validate_agent(q["owner"])], cc_list=[], broadcast=False,
             kind="reply", subject=f"Reply on #{question_id}: {note.splitlines()[0]}", body=note, priority="normal",

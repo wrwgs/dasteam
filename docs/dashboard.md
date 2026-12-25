@@ -234,11 +234,14 @@ An architect or manager asks the owner (`[web] as`) for a decision only the owne
 
 ```bash
 msg ask-owner "Ship the API change this week?" --options yes,no,later --task 12
+msg ask-owner --file question.md --options yes,no,later --task 12
 ```
 
 The question is a message of kind `owner_question` in the asker's team; its state (`owner_questions`: waiting on the owner or on the agent, answered, withdrawn, or sent for discussion) moves in the same transaction as each message of its exchange.
 
 - The page shows the open questions in a **Questions for you** panel above the cards, with a badge counting those waiting on you and a popup when one is new or replied to.
+- Question bodies and replies render as safe Markdown (reusing the dashboard's vendored viewer stack with raw HTML disabled and remote images forbidden so question text never triggers a network fetch; links stay clickable links).
+- `msg ask-owner` and `msg ask-owner --reply` preserve newlines, read multi-line Markdown from `--file PATH` or stdin (`-` or piped/redirected), and refuse any unbroken prose paragraph over 400 characters (exit 64) with a one-line hint to structure the question (decision first, short context bullets, options with consequences, default). Optionless monitor notices (`options=[]`) are exempt.
 - **Answer** with one of its options (default yes and no) and optional text: the asker gets a `decision` mail (a sub-agent that is gone: its parent) and the question closes.
 - **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
 - **Discuss** closes the dashboard question and sends its original asker an actionable message to present the question and options in its CLI's interactive discussion. If that session is unavailable, the message remains in its mailbox until it returns.
