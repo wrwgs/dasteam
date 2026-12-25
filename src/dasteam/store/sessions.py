@@ -1003,6 +1003,7 @@ class SessionsMixin:
                 add(m)
 
         names = {k: r["agent"] for k, r in roster.items()}
+        topic_slug = validate_topic(topic)[0]
         for a in agents:
             key, disp = validate_agent(a)
             if key in roster:
@@ -1017,6 +1018,20 @@ class SessionsMixin:
                     add(key)
                     if last is None:
                         continue  # never joined: nobody to stand in for
+            else:
+                # A silent active sub-agent is hidden from `who(include_all=False)` but still has an
+                # active session: keep its own mailbox (while `stand_in` below also adds its parent).
+                with self._tx(write=False) as conn:
+                    active = conn.execute(
+                        "SELECT agent_disp, topics_json FROM sessions WHERE agent = ? AND state = 'active' "
+                        "ORDER BY heartbeat_at DESC LIMIT 1",
+                        (key,),
+                    ).fetchone()
+                if active is not None:
+                    atopics = json.loads(active["topics_json"] or "[]")
+                    if not atopics or topic_slug in atopics:
+                        names.setdefault(key, active["agent_disp"])
+                        add(key)
             if key not in live:
                 stand_in(key)
         if managers:

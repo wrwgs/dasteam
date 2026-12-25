@@ -51,6 +51,8 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(self.route("Hector"), (["Hector"], True))
         self.assertEqual(self.route("Nobody"), (["Nobody"], False))  # never joined: the mail waits
         self.store.join_session(session_id="h.fix", agent="Hector.fix", topics=[], status="fixing")
+        self.age("h.fix", 3 * self.cfg.who_stale_s)
+        self.assertEqual(self.route("Hector.fix"), (["Hector.fix", "Hector"], True))  # silent active sub-agent: keeps mailbox + parent
         self.store.leave_session(session_id="h.fix")
         self.assertEqual(self.route("Hector.fix"), (["Hector"], True))  # a gone sub-agent: its parent
         self.age("h", 3 * self.cfg.who_stale_s)
