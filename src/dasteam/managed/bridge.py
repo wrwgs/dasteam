@@ -1083,12 +1083,15 @@ class Bridge:
         wait = req.get("wait_s", MOVE_WAIT_S)
         if not isinstance(wait, (int, float)) or not 0 <= wait <= MOVE_WAIT_S * 6:
             raise UsageError("wait_s is a number of seconds")
+        move = req.get("move", False)
+        if not isinstance(move, bool):
+            raise UsageError("move is a boolean")
 
         def add(name: str | None) -> dict[str, Any]:
             return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
                                model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
                                proxy=fields["proxy"] or None, host=fields["host"],
-                               start_server=False, wait_s=float(wait))
+                               start_server=False, wait_s=float(wait), move=move)
 
         name = str(fields["name"] or "").strip()
         if not name:  # the model names it: a new name, which no control can be running on

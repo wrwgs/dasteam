@@ -53,6 +53,9 @@ NOT_RECORDED = "not recorded"
 DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`) "
                   "and follow the team skill.")
 DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener ({listener}) and continue."
+DEFAULT_MOVE_TEMPLATE = (
+    "Your session was moved to {team}: join {team} as {name} with role {role} "
+    "(`msg join --as {name} --topic {team} --role {role}`), re-arm your listener ({listener}) and continue.")
 # The lifecycle controls of a member (`dasteam managed`, the bridge, the dashboard's terminal cards).
 CONTROLS = ("start", "stop", "restart", "reset", "remove")
 DEFAULT_RESET_TEMPLATE = (
@@ -250,7 +253,7 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
             elif sock is not None and Path(sock).name == team["socket"]:
                 continue
         where = f"`dasteam managed attach {member['name']} --team {team['topic']}` on {team['host']}" if member else \
-            f"`dasteam managed add {agent} --team {team['topic']} --cli ... --role ... --cwd ...` on {team['host']}"
+            f"`dasteam managed add {agent} --team {team['topic']} --cli ... --role ... --cwd ... [--move]` on {team['host']}"
         return (f"{team['topic']} is a managed team: its member {agent} joins from its own session ({where}), "
                 f"not from here")
     return None
@@ -592,12 +595,16 @@ class Managed:
     def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
             host: str | None = None, start_server: bool = True, wait_s: float = MOVE_WAIT_S,
-            say: Any = lambda text: None) -> dict[str, Any]:
+            move: bool = False, say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
-        (see `_move`); `say` reports each step of a move. A blank `name` (None or empty): the
-        model of `cli` names the new member in the theme of the team's names (`_register_proposed`)."""
+        (see `_move`); with `move=True`, a member of another managed team of this host or a
+        retired/stopped member with a local conversation on `cli` is moved here and resumed
+        without starting fresh. `say` reports each step of a move. A blank `name` (None or empty):
+        the model of `cli` names the new member in the theme of the team's names (`_register_proposed`)."""
         name = root_name(name) if (name or "").strip() else None
+        if move and name is None:
+            raise UsageError("--move requires a member name")
         if cli not in SUPPORTED_CLIS:
             raise UsageError(f"unknown CLI {cli!r} (expected {'|'.join(SUPPORTED_CLIS)})")
         if cli not in MANAGED_CLIS:
@@ -622,18 +629,27 @@ class Managed:
                 self.remote_dirs(team["topic"], host, cwd)
             except NotFound as e:
                 raise UsageError(f"--cwd {e}") from None
+        from_team: dict[str, Any] | None = None
+        from_member: dict[str, Any] | None = None
         if name is not None:
             # Members are addressed by name, and the session `name` has now would be moved here: that
-            # of the other team's member would end.
+            # of the other team's member would end unless `move` was requested.
             for other in self.teams_here():
-                if other["topic"] != team["topic"] and self.store.managed_member(topic=other["topic"], name=name):
-                    raise UsageError(f"{name} is a member of managed team {other['topic']} on {self.host}: "
-                                     f"a name is in one team of a host")
+                if other["topic"] != team["topic"]:
+                    m_other = self.store.managed_member(topic=other["topic"], name=name)
+                    if m_other is not None:
+                        if not move:
+                            raise UsageError(f"{name} is a member of managed team {other['topic']} on {self.host}: "
+                                             f"a name is in one team of a host (pass --move to move it to "
+                                             f"{team['topic']})")
+                        from_team, from_member = other, m_other
+                        break
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
                                   "host": host, "start_token": secrets.token_urlsafe(24)}
         running = None
+        last = None
         if name is None:
             member = self._register_proposed(team, fields, say)
         else:
@@ -647,12 +663,32 @@ class Managed:
                                  f"end it there (`msg retire`, then exit its CLI), then `add` starts it fresh on {host}")
             if running is not None:
                 self._check_movable(running, cli)
+            elif move:
+                if host is not None:
+                    raise UsageError(f"{name} is being moved: a conversation does not move to another execution host")
+                last = self.store.cli_session(agent=name, cli=cli)
+                if last is None:
+                    raise UsageError(f"{name} has no {cli} conversation to move")
+                if last.get("host") != host_name():
+                    raise UsageError(f"{name}'s last {cli} conversation is on {last.get('host')}: "
+                                     f"a conversation does not move between hosts")
+                if from_team is not None and from_member is not None:
+                    other_tmux = self.tmux.at(from_team["socket"])
+                    if other_tmux.running():
+                        other_sess = other_tmux.session_name(from_member["name"])
+                        other_pane = other_tmux.panes().get(other_sess) if other_sess else None
+                        if other_pane is not None and not other_pane.dead:
+                            raise UsageError(
+                                f"{from_member['name']} is still running in {from_team['topic']} without an active "
+                                f"session: stop it there (`dasteam managed stop {from_member['name']} "
+                                f"--team {from_team['topic']}`) first")
             member = self.store.add_managed_member(topic=team["topic"], name=name, **fields)
         try:
             if running is None:
                 self.tmux.new_session(member["name"], self._pane_cwd(member),
-                                      self.run_argv(team["topic"], member["name"], fresh=True, host=member.get("host"),
-                                                    cwd=member["cwd"], start_token=member["start_token"]),
+                                      self.run_argv(team["topic"], member["name"], fresh=not move,
+                                                    host=member.get("host"), cwd=member["cwd"],
+                                                    start_token=member["start_token"]),
                                       env=self._pane_env(member))
             else:
                 self._move(team, member, running, wait_s=wait_s, say=say)
@@ -660,7 +696,19 @@ class Managed:
             self.tmux.kill_session(member["name"])
             self.store.remove_managed_member(topic=team["topic"], name=member["name"])
             raise
-        return {**external_member(member), "moved": running is not None, "named": name is None}
+        if from_team is not None and from_member is not None:
+            other_tmux = self.tmux.at(from_team["socket"])
+            if other_tmux.running():
+                other_sess = other_tmux.session_name(from_member["name"])
+                if other_sess is not None:
+                    other_tmux.kill_session(other_sess)
+            self.store.remove_managed_member(topic=from_team["topic"], name=from_member["name"])
+            say(f"{member['name']}: removed from managed team {from_team['topic']}")
+        moved = running is not None or (move and last is not None)
+        out = {**external_member(member), "moved": moved, "named": name is None}
+        if from_team is not None:
+            out["from_team"] = from_team["topic"]
+        return out
 
     # -- naming a member --------------------------------------------------------------------
 
@@ -1070,6 +1118,7 @@ class Managed:
             raise UsageError(f"{name} is not a member of managed team {topic}")
         ad = adapter(m["cli"])
         resume = None
+        last = None
         if not fresh and not reset:
             last = self.store.cli_session(agent=m["name"], cli=m["cli"])
             # Transcripts are local: only a conversation of this host resumes here.
@@ -1077,7 +1126,10 @@ class Managed:
         if reset:
             prompt = self.render_prompt(team.get("reset_template") or DEFAULT_RESET_TEMPLATE, team, m)
         elif resume:
-            prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
+            if last and team["topic"] not in (last.get("topics") or []):
+                prompt = self.render_prompt(DEFAULT_MOVE_TEMPLATE, team, m)
+            else:
+                prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
@@ -1108,6 +1160,6 @@ class Managed:
         return 0  # not reached
 
 
-__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV",
-           "MANAGED_START_ENV", "MEMBER_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "published_state",
-           "root_name", "run_model"]
+__all__ = ["CONTROLS", "DEFAULT_MOVE_TEMPLATE", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE",
+           "MANAGED_ENV", "MANAGED_START_ENV", "MEMBER_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal",
+           "name_prompt", "published_state", "root_name", "run_model"]
