@@ -8,7 +8,9 @@ A shard's timeout (its manifest's `timeout_s`, a recipe's, the ceiling `max_shar
 limit of its checkout's preparation `tree_prepare_timeout_s`) is written in seconds of one machine,
 the queue's `timeout_reference`, and scaled on each machine by its factor: how much slower its
 single thread is than the reference's, never below 1 (a faster machine does not shorten a
-timeout) and never above `FACTOR_MAX`.
+timeout) and never above `FACTOR_MAX`. Where the machine also limits the shard's CPU below what it
+is estimated to use (`shard_cpu_cap_factor`), the shard's own timeout is stretched once more by the
+estimate over the limit (`PlanEstimate.cpu_stretch`), as its predicted time is.
 
 The speed is measured, never configured: each worker runs `measure` at its start and every
 `REMEASURE_S` while it runs, idle or busy, on a thread of its own (`SpeedProbe`), and publishes
@@ -272,9 +274,11 @@ class AttemptTimeout:
     """The timeout of one attempt, fixed at its placement on `machine`: `base_s` the timeout in
     reference seconds (the declared one under the ceiling, `QueueConfig.shard_timeout_s`),
     `declared_s` the manifest's (None: undeclared, the ceiling applies), the `factor` and
-    `effective_s` = base x factor, the limit the runner enforces there; `reference` the machine
-    whose seconds `base_s` counts (None: none named). `prepare_s`: the checkout preparation's
-    limit there, scaled the same way."""
+    `effective_s` = base x factor x cpu_stretch, the limit the runner enforces there; `reference`
+    the machine whose seconds `base_s` counts (None: none named). `prepare_s`: the checkout
+    preparation's limit there, scaled by the factor alone (the preparation is not the command whose
+    cores were estimated). `cpu_stretch`: the cores the command is estimated to use over the CPU
+    limit it has there (`PlanEstimate.cpu_stretch`), 1 where no limit binds."""
 
     machine: str
     base_s: float
@@ -283,19 +287,20 @@ class AttemptTimeout:
     effective_s: float
     prepare_s: float
     reference: str | None
+    cpu_stretch: float = 1.0
 
     @classmethod
     def place(cls, machine: str, base_s: float, declared_s: float | None, prepare_base_s: float,
-              factor: float, reference: str | None) -> AttemptTimeout:
-        f = max(1.0, float(factor))
+              factor: float, reference: str | None, cpu_stretch: float = 1.0) -> AttemptTimeout:
+        f, stretch = max(1.0, float(factor)), max(1.0, float(cpu_stretch))
         return cls(machine=machine, base_s=float(base_s), declared_s=None if declared_s is None else float(declared_s),
-                   factor=round(f, 4), effective_s=round(float(base_s) * f, 1),
-                   prepare_s=round(float(prepare_base_s) * f, 1), reference=reference)
+                   factor=round(f, 4), effective_s=round(float(base_s) * f * stretch, 1),
+                   prepare_s=round(float(prepare_base_s) * f, 1), reference=reference, cpu_stretch=round(stretch, 4))
 
     def to_record(self) -> dict[str, Any]:
         return {"machine": self.machine, "base_s": self.base_s, "declared_s": self.declared_s,
                 "factor": self.factor, "effective_s": self.effective_s, "prepare_s": self.prepare_s,
-                "reference": self.reference}
+                "reference": self.reference, **({"cpu_stretch": self.cpu_stretch} if self.cpu_stretch != 1.0 else {})}
 
     @classmethod
     def from_record(cls, rec: Any) -> AttemptTimeout | None:
@@ -306,7 +311,8 @@ class AttemptTimeout:
                        declared_s=None if rec.get("declared_s") is None else float(rec["declared_s"]),
                        factor=float(rec["factor"]), effective_s=float(rec["effective_s"]),
                        prepare_s=float(rec["prepare_s"]),
-                       reference=None if rec.get("reference") is None else str(rec["reference"]))
+                       reference=None if rec.get("reference") is None else str(rec["reference"]),
+                       cpu_stretch=float(rec.get("cpu_stretch") or 1.0))
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -315,9 +321,16 @@ class AttemptTimeout:
         effective one of a declared timeout; None for an undeclared one, as before scaling."""
         return None if self.declared_s is None else self.effective_s
 
+    @property
+    def scaled(self) -> bool:
+        """Whether anything scales it on its machine."""
+        return self.factor != 1.0 or self.cpu_stretch != 1.0
+
     def words(self) -> str:
-        """`timeout 900 s x1.47 = 1323 s on adagio`."""
-        return f"timeout {self.base_s:g} s x{self.factor:.2f} = {self.effective_s:g} s on {self.machine}"
+        """`timeout 900 s x1.47 = 1323 s on adagio`, and where a CPU limit stretches it `timeout
+        900 s x1.47 x1.50 (CPU cap) = 1984.5 s on adagio`."""
+        cap = f" x{self.cpu_stretch:.2f} (CPU cap)" if self.cpu_stretch != 1.0 else ""
+        return f"timeout {self.base_s:g} s x{self.factor:.2f}{cap} = {self.effective_s:g} s on {self.machine}"
 
 
 def planning_timeout_s(sh: Mapping[str, Any], spec: Mapping[str, Any]) -> float | None:

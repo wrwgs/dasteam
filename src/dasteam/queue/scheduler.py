@@ -62,7 +62,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 
-from ..config import QueueConfig
+from ..config import QueueConfig, shard_cpu_cap
 from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
 from .capabilities import needs_reason
 from .gittree import joined_identity
@@ -1825,6 +1825,18 @@ class PlanEstimate:
     combined_typical_gib: float | None = None
     combined_bound_gib: float | None = None
     combined_mean_gib: float | None = None
+    # How many times longer it runs than without the CPU limit its machine sets it (`cpu_capped`):
+    # `cores` and `expected_s` are those under the limit. 1: no limit binds.
+    cpu_stretch: float = 1.0
+
+    def cpu_capped(self, cap: float | None) -> PlanEstimate:
+        """This estimate where the shard may use at most `cap` cores (`shard_cpu_cap`; None: no
+        limit). One that would use more uses `cap`, and takes as much longer: its CPU work,
+        cores x seconds, stays the same."""
+        if cap is None or self.cores <= cap:
+            return self
+        stretch = self.cores / cap
+        return replace(self, cores=cap, expected_s=self.expected_s * stretch, cpu_stretch=self.cpu_stretch * stretch)
 
     def at_least(self, gib: float) -> PlanEstimate:
         """This estimate, reserving `gib` or more."""
@@ -1846,6 +1858,8 @@ class PlanEstimate:
             ev["combined_typical"] = self.combined_typical_gib
             ev["combined_bound"] = self.combined_bound_gib
             ev["combined_mean"] = self.combined_mean_gib
+        if self.cpu_stretch != 1.0:
+            ev["cpu_stretch"] = self.cpu_stretch
         return ev
 
     @classmethod
@@ -1863,7 +1877,8 @@ class PlanEstimate:
                        checkout=None if est.get("checkout") is None else str(est.get("checkout")),
                        combined_typical_gib=None if combined_typical is None else float(combined_typical),
                        combined_bound_gib=None if combined_bound is None else float(combined_bound),
-                       combined_mean_gib=None if combined_mean is None else float(combined_mean))
+                       combined_mean_gib=None if combined_mean is None else float(combined_mean),
+                       cpu_stretch=float(est.get("cpu_stretch") or 1.0))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -2185,7 +2200,8 @@ class CandidateShard:
                             checkout=None if est is None else est.checkout,
                             combined_typical_gib=None if est is None else est.combined_typical_gib,
                             combined_bound_gib=None if est is None else est.combined_bound_gib,
-                            combined_mean_gib=None if est is None else est.combined_mean_gib)
+                            combined_mean_gib=None if est is None else est.combined_mean_gib,
+                            cpu_stretch=1.0 if est is None else est.cpu_stretch)
 
 
 @dataclass
@@ -2208,6 +2224,9 @@ class WorkerView:
     # The most room it has had lately with nothing of the queue running (`Dispatcher._most_room`);
     # None: only what it has now is known.
     max_room_gib: float | None = None
+    # The factor of the CPU limit it sets each shard (`config.shard_cpu_cap`); 0: it sets none, or
+    # publishes none.
+    shard_cpu_cap_factor: float = 0.0
 
 
 @dataclass
@@ -2696,6 +2715,7 @@ class _WorkerState:
     capabilities: frozenset[str] = frozenset()
     only: frozenset[str] = frozenset()
     max_room_gib: float | None = None  # `WorkerView.max_room_gib`
+    shard_cpu_cap_factor: float = 0.0  # `WorkerView.shard_cpu_cap_factor`
 
     @property
     def host(self) -> str:
@@ -3041,6 +3061,7 @@ class _Plan:
                 capabilities=frozenset(w.capabilities),
                 only=frozenset(w.only),
                 max_room_gib=w.max_room_gib,
+                shard_cpu_cap_factor=float(w.shard_cpu_cap_factor),
             )
             for w in workers
         ]
@@ -3049,12 +3070,26 @@ class _Plan:
                    jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away))
 
     def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
-        """The estimate of `c` by worker, reserving at least what an attempt of it had reached."""
+        """The estimate of `c` by worker, reserving at least what an attempt of it had reached, and
+        under the CPU limit the worker sets it. None: its one `est`, which no worker limits."""
         if self.estimate is None:
-            return None
+            est = c.est
+            if est is None or not self._cpu_cap_factors:
+                return None
+            return lambda worker: self._cpu_capped(c, worker, est)
         got = functools.partial(self.estimate, c)
         reached = self.reached.of(c.job_id, c.shard_id, c.spec)
-        return got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
+        whole = got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
+        return whole if not self._cpu_cap_factors else lambda worker: self._cpu_capped(c, worker, whole(worker))
+
+    @functools.cached_property
+    def _cpu_cap_factors(self) -> dict[str | None, float]:
+        """The workers that limit each shard's CPU, with their factors."""
+        return {w.name: w.shard_cpu_cap_factor for w in self.worker_states if w.shard_cpu_cap_factor > 0}
+
+    def _cpu_capped(self, c: CandidateShard, worker: str | None, est: PlanEstimate) -> PlanEstimate:
+        """`est`, an estimate of `c`, under the CPU limit `worker` sets it."""
+        return est.cpu_capped(shard_cpu_cap(self._cpu_cap_factors.get(worker, 0.0), c.spec["cores"]))
 
     def _hosts_of(self, c: CandidateShard) -> list[_WorkerState]:
         """The hosts that may run `c` whatever the load, wherever this plan has placed it."""
@@ -3176,9 +3211,8 @@ class _Plan:
                 )
 
         ready_cands = list(candidates)
-        if self.estimate is not None:
-            for c in candidates:
-                c.estimator = self._estimator(c)
+        for c in candidates:
+            c.estimator = self._estimator(c)
         self.candidates, self.ready_cands = candidates, ready_cands
 
     def _admission(self) -> None:
@@ -3405,7 +3439,7 @@ class _Plan:
         c.worker = w.name
         c.tree = "home" if c.spec.get("apply") else "host"
         self.res.starts.append(c)
-        w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
+        w.cpu_avail = max(0.0, w.cpu_avail - c.est_on(w.name).cores)
         w.load = w.load.plus(load_on(c, w.name, self.cfg))
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
