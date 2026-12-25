@@ -48,6 +48,12 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `cancel`, `lost` (its processes are gone without a receipt), `kill` (`reason`: `cap`, the
   shard's memory cap; `host_floor`/`cgroup_floor`/`cgroup_psi` when non-idempotent or out of
   preemptions).
+- `late`: a run given up as lost reported after all (`worker`, `job`, `shard`, `attempt` of the
+  given-up run, `after_s` since it was given up, `kind`: `receipt` or `unit`, `outcome`: `taken`
+  (the receipt is the shard's result), `dropped` (the copy ended first, or the run did not succeed: `reason` `copy_ended` or `exit:<rc>`, with `exit`), `adopted` (the unit runs
+  again as the shard's) or `killed` (the unit, once), and `copy`: the run again as it stood,
+  `ready` (not started), `running` or `ended`). A copy that runs when a receipt is taken is
+  `kill` with `reason` `superseded`.
 - `limits_restored`: a limit of the queue's cgroup (`file`: `cpu.max`, `memory.max` or
   `memory.high`) held another value than the queue set (`old`) and was written back (`new`), by
   the dispatcher or by a worker (`worker`, its name; logged when the dispatcher reads its state).

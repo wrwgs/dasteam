@@ -184,6 +184,9 @@ LOST_STALE_S = 5.0
 LOST_UNSEEN_S = 60.0
 # After this many losses by online workers a shard fails, with its own reason (`lost:<n>`, `blocked`).
 LOST_UNSEEN_MAX = 5
+# How long a given-up run is remembered, for its receipt or unit to show up (a worker keeps a receipt
+# an hour at most).
+GIVEN_UP_KEEP_S = 3600.0
 
 
 # A machine with at least this share of its cores busy is full (`cpu_contended`): above the default
@@ -352,6 +355,19 @@ class _JobRec:
 
 
 @dataclass
+class _GivenUp:
+    """The attempt of a shard that was given up as lost and requeued (`Dispatcher._late`)."""
+
+    worker: str
+    token: str
+    attempt: int
+    started_at: float
+    host: str  # its `attempt_host`
+    t: float  # when it was given up
+    unit_logged: bool = False  # its unit was seen alive and a `late` event written
+
+
+@dataclass
 class _ShardRec:
     """One running shard as reconcile sees it (`Dispatcher._reconcile_shard`)."""
 
@@ -469,6 +485,10 @@ class Dispatcher:
         self._rooms_since: float | None = None  # when `_rooms` began: this dispatcher's first plan
         # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
         self._unseen_losses: dict[tuple[str, str], int] = {}
+        # The attempt of each shard given up as lost and run again, until its receipt shows up or
+        # `GIVEN_UP_KEEP_S` passes (`_late`). In memory: a restart forgets them, and a late report
+        # after it is an orphan's, as before.
+        self._given_up: dict[tuple[str, str], _GivenUp] = {}
         # Of each running shard's attempt: its ticks, and those its machine's CPU was contended.
         self._cpu_ticks: dict[tuple[str, str], tuple[int, int, int]] = {}
         self._last_worker_pressure_t: dict[str, float] = {}
@@ -2150,6 +2170,7 @@ class Dispatcher:
         job (`_reconcile_job`); then the shards that ended without a receipt, the orphaned receipts
         and units, and the pending kills."""
         running_seen = 0
+        self._given_up = {k: g for k, g in self._given_up.items() if st.now - g.t <= GIVEN_UP_KEEP_S}
         for job in st.jobs:
             running_seen += self._reconcile_job(st, job)
         self._flush_held_results(st.now)
@@ -2227,6 +2248,7 @@ class Dispatcher:
             jr.shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": st.now})
             return False
 
+        self._late(st, jr, sh)
         if sh["state"] != "running":
             return False
 
@@ -2649,6 +2671,57 @@ class Dispatcher:
             )
         )
 
+    def _late(self, st: TickState, jr: _JobRec, sh: dict[str, Any]) -> None:
+        """1d. A run given up as lost reports after all (`_given_up`): its receipt is the shard's,
+        however the run again stands (`late` event), if it succeeded (exit 0: our own queued kill of its token
+        may have ended it, and a failed run has nothing the copy needs: dropped, the copy untouched). The shard is put back to that attempt and
+        reconcile goes on with it as a run that ended: a copy not started never starts, a copy that
+        runs is killed (`superseded`: the orphan kill), a copy that ended first keeps its result and
+        the receipt is dropped. Its unit alive again, before the copy starts and before its worker
+        read the kill, is taken back."""
+        key = (jr.job["id"], sh["shard_id"])
+        g = self._given_up.get(key)
+        if g is None:
+            return
+        ws = st.worker_states.get(g.worker) or {}
+        open_ = sh["state"] in ("pending", "ready") or (sh["state"] == "running" and sh.get("attempt_token") != g.token)
+        copy = "running" if sh["state"] == "running" else "ready" if open_ else "ended"
+        fields = {"worker": g.worker, "job": jr.job["id"], "shard": sh["shard_id"], "attempt": g.attempt,
+                  "after_s": round(st.now - g.t, 1), "copy": copy}
+        rec = (ws.get("receipts") or {}).get(g.token)
+        if rec is not None:
+            del self._given_up[key]
+            rc = int(rec.get("exit_code", 1))
+            # Only a run that succeeded is taken: our own queued kill of this token (`_shard_lost`) may be what
+            # ended it, and a failed run has nothing the running copy needs. The copy goes on untouched.
+            why = "copy_ended" if not open_ else f"exit:{rc}" if rc != 0 else None
+            self.events.event("late", st.now, kind="receipt", outcome="dropped" if why else "taken",
+                              **({"reason": why, "exit": rc} if why else {}), **fields)
+            if why:
+                return  # the receipt is acked as an orphan's
+            if copy == "running":
+                self.events.event("kill", st.now, reason="superseded", worker=self._run_host(sh), job=jr.job["id"],
+                                  shard=sh["shard_id"], attempt=sh["attempts"], who=jr.job["who"])
+            self._restore(sh, g, jr)
+        elif g.token in (ws.get("units") or {}) and g.worker in st.online_workers:
+            seen = float(ws.get("seen_cmd_t") or 0.0) >= float((st.prev_cmds.get(g.worker) or {}).get("t") or 0.0)
+            if copy == "ready" and not seen:
+                del self._given_up[key]
+                self.events.event("late", st.now, kind="unit", outcome="adopted", **fields)
+                st.next_kills.get(g.worker, set()).discard(g.token)
+                self._restore(sh, g, jr)
+            elif not g.unit_logged:
+                g.unit_logged = True
+                self.events.event("late", st.now, kind="unit", outcome="killed", **fields)
+
+    def _restore(self, sh: dict[str, Any], g: _GivenUp, jr: _JobRec) -> None:
+        """The shard row runs the given-up attempt again, in memory and as this tick's update."""
+        back = {"state": "running", "attempts": g.attempt, "started_at": g.started_at, "attempt_token": g.token,
+                "attempt_host": g.host}
+        sh.update(back)
+        jr.shard_updates.append({"shard_id": sh["shard_id"], **back})
+        self._pending_remote_kills.pop((jr.job["id"], sh["shard_id"]), None)
+
     def _shard_lost(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
         """Its unit is gone without a receipt (`LOST_UNSEEN_S`), or its worker is stale
         (`LOST_STALE_S`): after that grace it is lost (run again or failed); within it, it runs on.
@@ -2682,6 +2755,9 @@ class Dispatcher:
                 })
                 if sr.w_online and sr.tok:
                     self._pending_remote_kills[sr.key] = (sr.wname, sr.tok)
+                if sr.tok:
+                    self._given_up[sr.key] = _GivenUp(sr.wname, sr.tok, sr.att_n, sr.started_at,
+                                                      str(sr.sh.get("attempt_host") or ""), st.now)
             else:
                 ended = {"state": "failed", "exit_code": 137, "ended_at": st.now}
                 if why is not None:
