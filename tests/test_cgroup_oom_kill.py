@@ -285,6 +285,22 @@ class TestCgroupOomKillReporting(unittest.TestCase):
         self.assertEqual([a for a in alerts if a["kind"] == "mem_kill"], [])
         self.assertEqual(len([a for a in alerts if a["kind"] == "queue_memory_event"]), 1)
 
+    def test_end_and_preempt_events_of_a_task_shard_carry_memory_v1(self) -> None:
+        """The measured peaks reach the event log for every kind of shard, not only tagged builds."""
+        memory_v1 = {"private_peak_gib": 1.2, "mapped_peak_gib": 0.3, "source": "rss_adjusted"}
+        for job_id, idempotent, ev in (("j-mem-end", False, "end"), ("j-mem-preempt", True, "preempt")):
+            with self.subTest(ev=ev):
+                tok = self._start_running_job(job_id, idempotent=idempotent, mem_cap_gib=8.0)
+                rec = {
+                    "token": tok, "exit_code": -9, "timed_out": False, "unit_oom": False, "oom_killed": True,
+                    "wall_s": 12.0, "peak_gib": 1.5, "cpu_s": 10.0, "memory_v1": memory_v1,
+                }
+                self.store.set_queue_meta("q", worker_state_key("w1"), _worker_state({tok: rec}))
+                self.disp.tick()
+                [event] = [e for e in self._events() if e.get("ev") == ev and e.get("job") == job_id]
+                self.assertNotIn("kind", event)
+                self.assertEqual(event["memory_v1"], memory_v1)
+
     def test_child_oom_with_exit_137_reports_rc3_and_alert(self) -> None:
         tok = self._start_running_job("j-child-oom", mem_cap_gib=2.0)
         rec = {
