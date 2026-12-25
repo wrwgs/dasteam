@@ -212,8 +212,8 @@ class TestPlanDecidesAsBefore(unittest.TestCase):
 
 class TestHostWaitsSummary(unittest.TestCase):
     def test_each_host_counts_what_it_could_take_and_why_it_took_none(self) -> None:
-        # The coordinator has torch and 4 free cores; mac2 has no torch and 16 free cores.
-        local = _view(COORDINATOR, cpu_budget=4.0, capabilities=frozenset({"torch"}))
+        # The coordinator has torch and 2.5 free cores; mac2 has no torch and 16 free cores.
+        local = _view(COORDINATOR, cpu_budget=2.5, capabilities=frozenset({"torch"}))
         mac2 = _view("mac2", checkouts=True)
         # The instance of build x on the coordinator (`x@coordinator`) runs only there.
         bound = _job("bound", [_spec("x", kind="build", cores=8)], states=["done"], ready_at=300.0)

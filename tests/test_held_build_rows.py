@@ -14,7 +14,7 @@ import unittest
 from typing import Any
 
 from dasteam.queue.scheduler import Accounts, CandidateShard, History, PlanResult, RunningShardView, _Hold, instance_id, plan
-from test_host_build_wait import CFG, CORES, HOST, TASK_S, TICK_S, _estimate, _full, _run
+from test_host_build_wait import CFG, CORES, HOST, TASK_S, TICK_S, _estimate, _full, _run, rows_over
 from test_shard_placement import NOW, _job, _spec, _view
 
 ROW = instance_id("B", HOST)
@@ -114,7 +114,7 @@ class TestOnePlan(unittest.TestCase):
 
     def test_the_rows_need_is_kept_not_its_shards(self) -> None:
         # The row is too young to hold itself; three cores are free, of which `V` needs one.
-        jobs, running = [_verify_job(row_ready_at=NOW), _tasks(20, NOW)], _full(NOW)[:CORES - 3]
+        jobs, running = [_verify_job(row_ready_at=NOW), _tasks(20, NOW)], rows_over(_full(NOW)[:CORES - 3])
         res = _plan(jobs, running)
         self.assertEqual((res.aged_hold_for, _started(res)), (("j", "V"), []))
         self.assertEqual((res.blocked_reasons[("j", ROW)], res.blocked_reasons[("k", "T0")]), ("cpu", "aged-hold"))
@@ -129,7 +129,7 @@ class TestOnePlan(unittest.TestCase):
         for sid in ("W1", "W2"):
             job["manifest"]["shards"].append(_spec(sid, writes=["/ws/out"], expected_s=TASK_S))
             job["shards"].append({"shard_id": sid, "state": "ready", "ready_at": NOW - 5.0})
-        res = _plan([job], _full(NOW)[:CORES - 3])
+        res = _plan([job], rows_over(_full(NOW)[:CORES - 3]))
         self.assertEqual(_started(res), [])
         self.assertEqual(res.blocked_reasons[("j", "W1")], "aged-hold-writes")
 
@@ -143,7 +143,7 @@ class TestOnePlan(unittest.TestCase):
         self.assertEqual(len(res.starts), 2)  # of three free cores one is kept, for `V`
 
     def test_a_row_keeps_no_room_on_another_machine(self) -> None:
-        running = _full(NOW)[:CORES - 3]
+        running = rows_over(_full(NOW)[:CORES - 3])
         jobs = [_verify_job(row_ready_at=NOW), _tasks(40, NOW)]
         res = _plan(jobs, running, hosts=(HOST, "g"))
         self.assertEqual(res.aged_hold_for, ("j", "V"))
@@ -167,7 +167,7 @@ class TestOnePlan(unittest.TestCase):
         job["shards"] += [{"shard_id": "B2", "state": "done", "ready_at": OLD},
                           {"shard_id": second, "instance_of": "B2", "state": "ready", "ready_at": NOW}]
         job["build_hosts"].append({"build_id": "B2", "host": HOST, "run": second, "state": "pending"})
-        res = _plan([job, _tasks(20, NOW)], _full(NOW)[:CORES - 3])
+        res = _plan([job, _tasks(20, NOW)], rows_over(_full(NOW)[:CORES - 3]))
         self.assertEqual((res.aged_hold_for, _started(res)), (("j", "V"), [("j", second)]))
 
     def test_a_row_that_starts_after_a_refusal_holds_no_more(self) -> None:
