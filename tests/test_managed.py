@@ -244,6 +244,145 @@ class TestStore(unittest.TestCase):
         self.assertEqual([m["name"] for m in self.store.list_managed_members(topic="alpha")], ["Hermes"])
 
 
+class TestDuplicateHostCreate(unittest.TestCase):
+    """#6530: `Managed.create()` refuses a `$DASTEAM_HOST_NAME` already held by another live
+    container/host's bridge or managed team state, while allowing multiple teams on the same host."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = load_config(home=Path(self.tmp.name), allow_unsafe_fs=True)
+        self.store = LocalStore(self.config)
+        for t in ("alpha", "beta"):
+            self.store.create_topic(t)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _managed(self, host_name_env: str = "dev2") -> Managed:
+        fake_tmux = mock.Mock(socket="dasteam")
+        fake_tmux.start_server.return_value = True
+        fake_tmux.running.return_value = False
+        fake_tmux.panes.return_value = {}
+        return Managed(self.store, self.config, tmux=fake_tmux, env={"DASTEAM_HOST_NAME": host_name_env})
+
+    def test_refuses_when_other_container_holds_bridge(self) -> None:
+        self.store.report_service(
+            name="bridge:dev2",
+            data={
+                "host": "dev2",
+                "url": "http://100.64.0.10:8767",
+                "os_host": "container-a",
+                "managed_host": "dev2",
+                "home": "/var/lib/dasteam-a",
+            },
+            fresh_s=60.0,
+        )
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="container-b"):
+            with self.assertRaisesRegex(Conflict, "host dev2 is already held by live bridge container-a"):
+                mg.create("beta")
+        self.assertIsNone(self.store.managed_team(topic="beta"))
+
+    def test_refuses_when_other_home_holds_bridge(self) -> None:
+        other_home = str((Path(self.tmp.name) / "other-home").resolve())
+        self.store.report_service(
+            name="bridge:dev2",
+            data={
+                "host": "dev2",
+                "url": "http://127.0.0.1:8767",
+                "os_host": "same-box",
+                "managed_host": "dev2",
+                "home": other_home,
+            },
+            fresh_s=60.0,
+        )
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="same-box"):
+            with self.assertRaisesRegex(Conflict, "host dev2 is already held by live bridge same-box"):
+                mg.create("beta")
+        self.assertIsNone(self.store.managed_team(topic="beta"))
+
+    def test_refuses_when_other_container_publishes_team_state(self) -> None:
+        self.store.report_service(
+            name="managed:dev2:alpha:state",
+            data={
+                "host": "dev2",
+                "os_host": "container-a",
+                "home": "/var/lib/dasteam-a",
+                "t": 1.0,
+                "server": True,
+                "sessions": {},
+            },
+            fresh_s=60.0,
+        )
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="container-b"):
+            with self.assertRaisesRegex(Conflict, "host dev2 is already used by live managed team state from container-a"):
+                mg.create("beta")
+        self.assertIsNone(self.store.managed_team(topic="beta"))
+
+    def test_allows_same_host_multiple_teams(self) -> None:
+        here_home = str(self.config.home.resolve())
+        self.store.report_service(
+            name="bridge:dev2",
+            data={
+                "host": "dev2",
+                "url": "http://100.64.0.10:8767",
+                "os_host": "container-a",
+                "managed_host": "dev2",
+                "home": here_home,
+            },
+            fresh_s=60.0,
+        )
+        self.store.report_service(
+            name="managed:dev2:alpha:state",
+            data={
+                "host": "dev2",
+                "os_host": "container-a",
+                "home": here_home,
+                "t": 1.0,
+                "server": True,
+                "sessions": {},
+            },
+            fresh_s=60.0,
+        )
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="container-a"):
+            team_a = mg.create("alpha")
+            team_b = mg.create("beta")
+        self.assertEqual(team_a["host"], "dev2")
+        self.assertEqual(team_b["host"], "dev2")
+
+    def test_ignores_prefix_offline_and_expired_services(self) -> None:
+        self.store.report_service(
+            name="bridge:dev2-other",
+            data={"host": "dev2-other", "url": "http://100.64.0.11:8767", "os_host": "other-box", "home": "/other"},
+            fresh_s=60.0,
+        )
+        self.store.report_service(
+            name="bridge:dev2",
+            data={"host": "dev2", "offline": True, "os_host": "offline-box", "home": "/offline"},
+            fresh_s=60.0,
+        )
+        self.store.report_service(
+            name="managed:dev2:alpha:state",
+            data={"host": "dev2", "os_host": "expired-box", "home": "/expired", "t": 1.0, "server": True, "sessions": {}},
+            fresh_s=-1.0,
+        )
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="container-b"):
+            team = mg.create("alpha")
+        self.assertEqual(team["host"], "dev2")
+
+    def test_local_state_includes_host_identity(self) -> None:
+        mg = self._managed("dev2")
+        with mock.patch("dasteam.managed.team.host_name", return_value="container-a"):
+            state = mg.local_state()
+        self.assertEqual(state["os_host"], "container-a")
+        self.assertEqual(state["home"], str(self.config.home.resolve()))
+
+
 class TestCliArgs(unittest.TestCase):
     def test_add_takes_the_cli_arguments_after_the_first_double_dash(self) -> None:
         from dasteam.managed.cli import split_cli_args

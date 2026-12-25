@@ -102,6 +102,20 @@ def managed_host(env: Mapping[str, str]) -> str:
     return (env.get(HOST_NAME_ENV) or "").strip() or host_name()
 
 
+def _host_identity_conflict(existing: Mapping[str, Any], *, os_host: str, home: str) -> str | None:
+    """Return a short conflict reason when a live service row (`bridge:<host>` or
+    `managed:<host>:<topic>:state`) belongs to a different container/host than `(os_host, home)`,
+    or None when it matches this host (so multiple teams on one host still work)."""
+    reasons: list[str] = []
+    ex_os_host = str(existing.get("os_host") or "").strip()
+    if ex_os_host and os_host and ex_os_host != os_host:
+        reasons.append(f"os_host {ex_os_host!r} != {os_host!r}")
+    ex_home = str(existing.get("home") or "").strip()
+    if ex_home and home and ex_home != home:
+        reasons.append(f"home {ex_home!r} != {home!r}")
+    return ", ".join(reasons) if reasons else None
+
+
 def run_model(argv: list[str], env: Mapping[str, str], cwd: str, timeout_s: float) -> str:
     """Run a CLI's non-interactive model call (`CliAdapter.ask_argv`) and return its output. A CLI
     that does not answer in `timeout_s` is ended with its process group (a launcher's children
@@ -337,10 +351,47 @@ class Managed:
                 self.bind(self.store.update_managed_team(host=self.host, topic=team["topic"], socket=own))
         return self.tmux.start_server()
 
+    def _host_identity(self) -> dict[str, str]:
+        return {
+            "os_host": host_name(),
+            "home": str(self.config.home.resolve()),
+        }
+
+    def _check_host_not_taken(self) -> None:
+        """Refuse `create` when another live container/host holds `bridge:<host>` or publishes
+        `managed:<host>:...:state` under the same host key (`self.host`). Same-host identity
+        (`os_host` and `home`) is allowed so one host can create multiple managed teams."""
+        ident = self._host_identity()
+        bridge_name = f"bridge:{self.host}"
+        for svc in self.store.current_services(prefix=bridge_name):
+            if svc.get("name") != bridge_name or svc.get("offline") or not svc.get("url"):
+                continue
+            reason = _host_identity_conflict(svc, **ident)
+            if reason is not None:
+                owner = str(svc.get("os_host") or svc.get("url") or bridge_name)
+                raise Conflict(
+                    f"host {self.host} is already held by live bridge {owner} ({reason}); "
+                    f"give each host/container a unique {HOST_NAME_ENV} or hostname"
+                )
+        state_prefix = f"managed:{self.host}:"
+        legacy_name = state_name(self.host)
+        for svc in self.store.current_services(prefix=state_prefix):
+            name = str(svc.get("name") or "")
+            if name != legacy_name and not (name.startswith(state_prefix) and name.endswith(":state")):
+                continue
+            reason = _host_identity_conflict(svc, **ident)
+            if reason is not None:
+                owner = str(svc.get("os_host") or name)
+                raise Conflict(
+                    f"host {self.host} is already used by live managed team state from {owner} ({reason}); "
+                    f"give each host/container a unique {HOST_NAME_ENV} or hostname"
+                )
+
     def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None,
                reset_template: str | None = None) -> dict[str, Any]:
         """Bind `topic` to this host and start its tmux server, on a socket of its own."""
         slug = validate_topic(topic)[0]
+        self._check_host_not_taken()
         team = self.store.create_managed_team(host=self.host, topic=slug, socket=team_socket(slug),
                                               bridge_token=secrets.token_urlsafe(24), prompt_template=prompt_template,
                                               resume_template=resume_template, reset_template=reset_template)
@@ -1057,7 +1108,8 @@ class Managed:
         """What runs in the team's server (or in `tmux`): per session its pane (see `tmux.Pane`)."""
         tmux = tmux or self.tmux
         running = tmux.running()
-        return {"host": self.host, "t": now_ts(), "server": running,
+        return {"host": self.host, "os_host": host_name(), "home": str(self.config.home.resolve()),
+                "t": now_ts(), "server": running,
                 "sessions": {name: p.as_dict() for name, p in (tmux.panes() if running else {}).items()}}
 
     def host_state(self, team: dict[str, Any], *, local: bool = True) -> dict[str, Any] | None:
