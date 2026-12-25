@@ -279,44 +279,6 @@ class Tmux:
         p = self.run("capture-pane", "-p", "-t", f"={name}:", check=False)
         return p.stdout if p.returncode == 0 else None
 
-    def leave_copy_mode(self, name: str) -> bool:
-        """Leave copy mode on session `name`'s pane if `pane_in_mode` is 1, so subsequent
-        input reaches the program instead of copy mode. Returns True when cancelled."""
-        p = self.run("display-message", "-p", "-t", f"={name}:", "#{pane_in_mode}", check=False)
-        if p.returncode != 0 or p.stdout.strip() != "1":
-            return False
-        self.run("send-keys", "-t", f"={name}:", "-X", "cancel", check=False)
-        return True
-
-    def scroll(self, name: str, lines: int) -> bool:
-        """Scroll session `name`'s pane by `lines` (negative = up into history, positive = down
-        toward live output) using `copy-mode -e` so scrolling back to the bottom exits copy mode.
-        Skips panes in the alternate screen (`alternate_on == 1`). Returns True when scrolled."""
-        if not lines:
-            return False
-        p = self.run(
-            "display-message", "-p", "-t", f"={name}:", "#{alternate_on}\t#{pane_in_mode}",
-            check=False,
-        )
-        if p.returncode != 0:
-            return False
-        parts = p.stdout.strip().split("\t")
-        if len(parts) != 2:
-            return False
-        alt_on, in_mode = parts
-        if alt_on == "1":
-            return False
-        count = abs(int(lines))
-        if lines < 0:
-            if in_mode != "1":
-                self.run("copy-mode", "-e", "-t", f"={name}:", check=False)
-            self.run("send-keys", "-t", f"={name}:", "-X", "-N", str(count), "scroll-up", check=False)
-        else:
-            if in_mode != "1":
-                return False
-            self.run("send-keys", "-t", f"={name}:", "-X", "-N", str(count), "scroll-down", check=False)
-        return True
-
 
 def _parse_subscription_snapshot(payload: str) -> dict[str, str]:
     out: dict[str, str] = {}
