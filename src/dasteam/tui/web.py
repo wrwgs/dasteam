@@ -1097,9 +1097,10 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
             except ValueError:
                 cols, rows = 80, 24
+            active_q = "&active=0" if params.get("active", "").lower() in ("0", "false") else ""
             try:
                 url, token = dash.bridge(topic)
-                upstream = websocket.connect(url, dash.bridge_path(topic, f"{target}?cols={cols}&rows={rows}"),
+                upstream = websocket.connect(url, dash.bridge_path(topic, f"{target}?cols={cols}&rows={rows}{active_q}"),
                                              headers={"Authorization": f"Bearer {token}"})
             except (NotFound, Conflict) as e:
                 self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)

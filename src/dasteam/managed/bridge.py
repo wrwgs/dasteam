@@ -1391,18 +1391,60 @@ class Bridge:
         """Host-level directory listing for `/host/list`, confined to `_host_read_roots()`."""
         return _host_list(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
-    def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
+    def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int, *, active: bool = True) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
         master, slave = pty.openpty()
-        set_size(master, cols, rows)
+        slave_tty = os.ttyname(slave)
+        cur_size = (max(1, cols), max(1, rows))
+        set_size(master, *cur_size)
+        active = bool(active)
+        ignore_size = not active and self.mg.tmux.has_client(session)
+        flags = "ignore-size" if ignore_size else None
         env = {k: v for k, v in self.mg.tmux.env.items() if k != "TMUX"}
         env["TERM"] = "xterm-256color"
         try:
-            proc = subprocess.Popen([sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session)],
-                                    stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
-                                    close_fds=True)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session, flags=flags)],
+                stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
+                close_fds=True,
+            )
         finally:
             os.close(slave)
+
+        def clear_ignore_size() -> None:
+            nonlocal ignore_size
+            if not ignore_size:
+                return
+            deadline = time.monotonic() + 2.0
+            while proc.poll() is None:
+                p = self.mg.tmux.run("refresh-client", "-t", slave_tty, "-f", "!ignore-size", check=False)
+                if p.returncode == 0:
+                    ignore_size = False
+                    return
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+        def apply_size(new_cols: int, new_rows: int, *, nudge: bool) -> None:
+            nonlocal cur_size
+            target = (max(1, new_cols), max(1, new_rows))
+            if nudge and target == cur_size:
+                win = self.mg.tmux.run(
+                    "display-message", "-p", "-t", f"={session}:", "#{window_width}x#{window_height}", check=False,
+                ).stdout.strip()
+                if win and win != f"{target[0]}x{target[1]}":
+                    nudge_cols = target[0] - 1 if target[0] > 1 else target[0] + 1
+                    set_size(master, nudge_cols, target[1])
+                    deadline = time.monotonic() + 0.3
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        cl = self.mg.tmux.run(
+                            "list-clients", "-t", f"={session}", "-F", "#{client_tty}\t#{client_width}", check=False,
+                        ).stdout
+                        if any(line == f"{slave_tty}\t{nudge_cols}" for line in cl.splitlines()):
+                            break
+                        time.sleep(0.01)
+            set_size(master, *target)
+            cur_size = target
 
         def out() -> None:
             try:
@@ -1419,7 +1461,7 @@ class Bridge:
         reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
         reader.start()
         websocket.keepalive(ws)  # a dashboard gone silent ends this client too
-        active = True  # an older attachment, without an activity message, keeps current behavior
+        needs_nudge = not active
         try:
             while (msg := ws.recv()) is not None:
                 opcode, payload = msg
@@ -1433,15 +1475,25 @@ class Bridge:
                     if "active" in ctl:
                         if type(ctl["active"]) is not bool:
                             raise TypeError("active must be a boolean")
-                        # Only this client's resizes stop. It stays in tmux's sizing: flagging it
-                        # `ignore-size` would hand the window to another attached client, however
-                        # idle, while `window-size latest` keeps it with the client used last.
-                        active = ctl["active"]
+                        # Only an inactive attach starts with `ignore-size` (when another client is
+                        # already attached), cleared on activation. Turning an already-active client
+                        # inactive never adds `ignore-size`: that would hand the window to another
+                        # attached client, however idle, while `window-size latest` keeps it with
+                        # the client used last.
+                        new_active = ctl["active"]
+                        if new_active:
+                            if not active:
+                                needs_nudge = True
+                            clear_ignore_size()
+                        else:
+                            needs_nudge = True
+                        active = new_active
                         continue
                     if not active:
                         continue  # an inactive client never changes the tmux size
                     cols, rows = ctl["resize"]
-                    set_size(master, int(cols), int(rows))
+                    apply_size(int(cols), int(rows), nudge=needs_nudge)
+                    needs_nudge = False
                 except (ValueError, KeyError, TypeError, OSError):
                     continue  # an unknown control message changes nothing
         except OSError:
@@ -2168,12 +2220,13 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
             except ValueError:
                 cols, rows = 80, 24
+            active = params.get("active", "").lower() not in ("0", "false")
             try:
                 ws = websocket.server_accept(self)
             except websocket.WebSocketError as e:
                 self._json({"error": str(e)}, e.status or 400)
                 return
-            bridge.attach(ws, session, cols, rows)
+            bridge.attach(ws, session, cols, rows, active=active)
 
         def do_POST(self) -> None:  # noqa: N802 (http.server API)
             self.close_connection = True

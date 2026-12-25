@@ -261,9 +261,17 @@ class Tmux:
     def kill_session(self, name: str) -> None:
         self.run("kill-session", "-t", f"={name}", check=False)
 
-    def attach_argv(self, name: str) -> list[str]:
+    def attach_argv(self, name: str, *, flags: str | None = None) -> list[str]:
         """The command line of a client attached to session `name` (exactly that name)."""
-        return self.argv("attach-session", "-t", f"={name}")
+        extra = ("-f", flags) if flags else ()
+        return self.argv("attach-session", "-t", f"={name}", *extra)
+
+    def has_client(self, name: str) -> bool:
+        """Whether at least one non-control client is currently attached to session `name`."""
+        if not self.socket_path().exists():
+            return False
+        p = self.run("list-clients", "-t", f"={name}", "-F", "#{client_control_mode}", check=False)
+        return p.returncode == 0 and any(line.strip() != "1" for line in p.stdout.splitlines() if line.strip())
 
     def screen(self, name: str) -> str | None:
         """The visible screen of session `name`'s pane (no scrollback history), read-only;

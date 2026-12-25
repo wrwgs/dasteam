@@ -3727,23 +3727,34 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
-const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null };
-function terminalActive() {
-  return document.visibilityState === 'visible' && document.hasFocus();
+const TERM_IDLE_MS = 120000;
+const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null, lastInput: -Infinity, lastPointer: null };
+function terminalActive(now = Date.now()) {
+  return document.visibilityState === 'visible' && document.hasFocus()
+    && Number.isFinite(term.lastInput) && now - term.lastInput < TERM_IDLE_MS;
 }
-function termFit(c) {
-  if (!terminalActive()) return false;
+function termFit(c, now = Date.now()) {
+  if (!terminalActive(now)) return false;
   c.fit.fit();
   return true;
 }
-function termActivity(c) {
-  const active = terminalActive();
+function termActivity(c, now = Date.now()) {
+  const active = terminalActive(now);
   const restored = active && !c.active;
-  if (restored) termFit(c);  // onResize is suppressed by c.active until the size below is sent
+  if (restored) termFit(c, now);  // onResize is suppressed by c.active until the size below is sent
   c.active = active;
   if (c.ws && c.ws.readyState === 1) {
     c.ws.send(JSON.stringify({ active }));
     if (restored) c.ws.send(JSON.stringify({ resize: [c.xt.cols, c.xt.rows] }));
+  }
+}
+function termNoteInput(now = Date.now()) {
+  const wasActive = terminalActive(now);
+  term.lastInput = now;
+  if (!wasActive && terminalActive(now)) {
+    for (const c of term.cards.values()) {
+      if (c.xt) { c.active = false; termActivity(c, now); }
+    }
   }
 }
 function loadScript(src) {
@@ -3759,10 +3770,12 @@ function loadXterm() {
 }
 // The WebSocket URL of a card's terminal: `path` is the card's (`c.path`), a member's
 // `term/<topic>/<NAME>` or a plain shell's `term/<topic>/shells/<N>`.
-function termUrl(path, cols, rows) {
+function termUrl(path, cols, rows, active = true) {
   const u = new URL(path, location.href);
   u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  u.search = new URLSearchParams({ token: snap.token, cols, rows }).toString();
+  const q = { token: snap.token, cols, rows };
+  if (active === false) q.active = "0";
+  u.search = new URLSearchParams(q).toString();
   return u.toString();
 }
 // A managed member is asleep when its CLI does not run: its session exited or is missing (stopped,
@@ -6328,9 +6341,15 @@ async function termAttach(c) {
 // bridge (`termLinkStep` says when to connect and when to drop it). Terminal bytes come binary; a
 // text message is the server's heartbeat, which only says the link is alive.
 function termConnect(c) {
-  const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows));
+  const attachActive = terminalActive();
+  const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows, attachActive));
   ws.binaryType = "arraybuffer"; c.ws = ws;
-  ws.onopen = () => { if (c.ws === ws) { termActivity(c); termLink(c, "open"); } };
+  ws.onopen = () => {
+    if (c.ws !== ws) return;
+    if (!attachActive) c.active = false;
+    termActivity(c);
+    termLink(c, "open");
+  };
   ws.onmessage = e => {
     if (c.ws !== ws) return;
     termLink(c, "message");
@@ -6345,6 +6364,7 @@ function termDrop(c) {
 }
 // An event of a card's link, and what it calls for; the card says while it is detached.
 function termLink(c, ev) {
+  if (ev === "tick" && c.active && !terminalActive()) termActivity(c);
   const was = c.link.state;
   c.link = termLinkStep(c.link, ev, Date.now());
   if (c.link.action === "drop") termDrop(c);
@@ -6742,17 +6762,29 @@ function connect() {
   };
   es.onerror = () => { live.className = "live off"; setText("livetext", "reconnecting…"); };
 }
-// Browser focus and document visibility both determine whether this client's size is active.
-const termActivityChanged = () => {
-  for (const c of term.cards.values()) if (c.xt) termActivity(c);
+// Browser focus, document visibility, and recent real input all determine whether this client's size is active.
+const termActivityChanged = (now = Date.now()) => {
+  for (const c of term.cards.values()) if (c.xt) termActivity(c, now);
+};
+const termPointerMove = ev => {
+  if (typeof ev.clientX === "number" && typeof ev.clientY === "number") {
+    if (term.lastPointer && term.lastPointer[0] === ev.clientX && term.lastPointer[1] === ev.clientY) return;
+    term.lastPointer = [ev.clientX, ev.clientY];
+  }
+  termNoteInput();
 };
 document.addEventListener("visibilitychange", () => {
   termActivityChanged();
   fileVisibilityChanged();
   if (document.visibilityState === 'visible') connect();  // the iOS resume: unchanged reconnect behavior
 });
-window.addEventListener("focus", termActivityChanged);
-window.addEventListener("blur", termActivityChanged);
+window.addEventListener("focus", () => termActivityChanged());
+window.addEventListener("blur", () => termActivityChanged());
+window.addEventListener("pointerdown", () => termNoteInput(), { capture: true, passive: true });
+window.addEventListener("pointermove", termPointerMove, { capture: true, passive: true });
+window.addEventListener("keydown", () => termNoteInput(), { capture: true, passive: true });
+window.addEventListener("wheel", () => termNoteInput(), { capture: true, passive: true });
+window.addEventListener("resize", () => { if (document.visibilityState === "visible") termNoteInput(); }, { passive: true });
 window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
 window.addEventListener("hashchange", () => checkFileHash(true));
 checkFileHash(false);

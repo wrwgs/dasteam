@@ -462,6 +462,7 @@ const location = { href: "https://box.ts.net/dash/", protocol: "https:" }, snap 
 eval(page.match(/^function termUrl\(.*?^}/ms)[0]);
 assert.equal(termUrl("term/t/shells/2", 80, 24), "wss://box.ts.net/dash/term/t/shells/2?token=k&cols=80&rows=24");
 assert.equal(termUrl("term/t/Ada", 80, 24), "wss://box.ts.net/dash/term/t/Ada?token=k&cols=80&rows=24");
+assert.equal(termUrl("term/t/Ada", 80, 24, false), "wss://box.ts.net/dash/term/t/Ada?token=k&cols=80&rows=24&active=0");
 """, str(PAGE)], check=True)
 
     def test_a_terminal_link_reattaches_by_itself(self) -> None:
@@ -469,7 +470,7 @@ assert.equal(termUrl("term/t/Ada", 80, 24), "wss://box.ts.net/dash/term/t/Ada?to
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
-eval(pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["terminalActive", "termActivity", "termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+eval(pick(/^const TERM_IDLE_MS = .*$/m).replace("const", "var") + "\n" + pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["terminalActive", "termActivity", "termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
 // The state machine: attached while heard from; silent past TERM_SILENT_MS, detached and dropped;
 // a try after a delay that doubles, up to its cap; a message resets it; a closed card stays closed.
 const S = TERM_SILENT_MS;
@@ -507,6 +508,7 @@ for (const ev of ["tick", "close", "open", "message"]) assert.deepEqual([termLin
 const sockets = [];
 class WebSocket { constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); } close() { this.closed = true; } }
 const document = { visibilityState: "visible", hasFocus: () => true };
+const term = { lastInput: Date.now() };
 const termUrl = () => "ws://x", notes = [], termNote = (c, t) => notes.push(t);
 const written = [], c = { active: true, topic: "t", name: "Ada", xt: { cols: 80, rows: 24, write: d => written.push([...d]) }, link: { state: "idle", tries: 0, heard: 0, at: 0 } };
 termLink(c, "connect");
@@ -564,6 +566,8 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const navigator = { platform: "MacIntel", userAgent: "" };
 eval(pick(/^const TERM_MAC = .*$/m).replace("const ", "var ") + "\n"
+     + pick(/^const TERM_IDLE_MS = .*$/m).replace("const ", "var ") + "\n"
+     + "var term = { lastInput: Date.now() };\n"
      + pick(/^function terminalActive\(.*?^}/ms) + "\n"
      + "function termFit(c) { c.fit.fit(); }\n"
      + pick(/^const TERM_KEYS = \{.*?^\};/ms).replace("const ", "var ") + "\n"

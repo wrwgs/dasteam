@@ -1926,6 +1926,69 @@ class TestBridge(unittest.TestCase):
             idle.close()
             idle.release()
 
+    def test_inactive_attach_does_not_resize_and_activation_clears_ignore_size(self) -> None:
+        # Cause 1 (#7886): an idle page reconnecting (`active=0`) while another client is attached
+        # must attach with `ignore-size` so `window-size latest` does not steal the window;
+        # activating it clears `ignore-size` and applies its size (even when unchanged from attach).
+        # When no other client is attached, a sole inactive client still gets its size.
+        attach = lambda cols, rows, extra="": websocket.connect(
+            self.url, f"/attach/hermes?cols={cols}&rows={rows}{extra}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
+        window = lambda: tmux("display-message", "-p", "-t", "=Hermes:", "#{window_width}x#{window_height}")
+        client_flags = lambda: tmux("list-clients", "-t", "=Hermes", "-F", "#{client_flags}")
+
+        used = attach(120, 40)
+        try:
+            read_until(used, b"ready-claude")
+            self.wait_for("the active client did not size the window", lambda: window() == "120x40")
+
+            idle = attach(80, 24, "&active=0")
+            try:
+                read_until(idle, b"ready-claude")
+                self.wait_for("the inactive attach did not carry ignore-size",
+                              lambda: "ignore-size" in client_flags())
+                # Neither attach, inactive resize, nor automatic terminal reply bytes steal the size.
+                idle.send_text(json.dumps({"active": False}))
+                idle.send_text(json.dumps({"resize": [70, 20]}))
+                idle.send_binary(b"z")
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    self.assertEqual(window(), "120x40", "an inactive attach resized the active window")
+                    self.assertIn("ignore-size", client_flags())
+                    time.sleep(0.05)
+
+                # Another active client's later activity leaves it newer than the idle attach.
+                used.send_text(json.dumps({"resize": [130, 42]}))
+                self.wait_for("the active client resize did not apply", lambda: window() == "130x42")
+
+                # Activation clears ignore-size and lets the client take the window at its current size.
+                idle.send_text(json.dumps({"active": True}))
+                idle.send_text(json.dumps({"resize": [80, 24]}))
+                self.wait_for("activation did not clear ignore-size",
+                              lambda: "ignore-size" not in client_flags())
+                self.wait_for("activation did not resize the window to the client's size",
+                              lambda: window() == "80x24")
+                idle.send_text(json.dumps({"resize": [90, 28]}))
+                self.wait_for("subsequent active resize did not apply", lambda: window() == "90x28")
+            finally:
+                idle.close()
+                idle.release()
+        finally:
+            used.close()
+            used.release()
+
+        self.wait_for("clients did not detach", lambda: self.h.tmux.panes()["Hermes"].attached == 0)
+        sole = attach(95, 28, "&active=0")
+        try:
+            read_until(sole, b"ready-claude")
+            self.wait_for("a sole inactive client did not get its size", lambda: window() == "95x28")
+            self.assertNotIn("ignore-size", client_flags())
+        finally:
+            sole.close()
+            sole.release()
+
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
 class TestBridgeOfTwoTeams(unittest.TestCase):
@@ -2423,6 +2486,45 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = post("/term/alpha/shells/1/close", {"force": True}, self.dash.token)
         self.assertEqual((code, res.get("closed")), (200, True), res)
         self.assertNotIn("_shell-1", self.h.tmux.panes())
+
+    def test_dashboard_forwards_inactive_attach(self) -> None:
+        tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
+        window = lambda: tmux("display-message", "-p", "-t", "=Hermes:", "#{window_width}x#{window_height}")
+        client_flags = lambda: tmux("list-clients", "-t", "=Hermes", "-F", "#{client_flags}")
+
+        def wait_for(what: str, cond: Any, timeout: float = 15.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not cond():
+                self.assertLess(time.monotonic(), deadline, what)
+                time.sleep(0.05)
+
+        active = websocket.connect(
+            self.url, f"/term/alpha/Hermes?token={self.dash.token}&cols=120&rows=40", headers=self.origin,
+        )
+        try:
+            read_until(active, b"ready-claude")
+            wait_for("the active proxy client did not size the window", lambda: window() == "120x40")
+            idle = websocket.connect(
+                self.url, f"/term/alpha/Hermes?token={self.dash.token}&cols=80&rows=24&active=0", headers=self.origin,
+            )
+            try:
+                read_until(idle, b"ready-claude")
+                wait_for("dashboard did not forward active=0 to bridge",
+                         lambda: "ignore-size" in client_flags())
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    self.assertEqual(window(), "120x40", "proxied inactive attach resized the window")
+                    time.sleep(0.05)
+                idle.send_text(json.dumps({"active": True}))
+                idle.send_text(json.dumps({"resize": [80, 24]}))
+                wait_for("proxied activation did not resize the window", lambda: window() == "80x24")
+                self.assertNotIn("ignore-size", client_flags())
+            finally:
+                idle.close()
+                idle.release()
+        finally:
+            active.close()
+            active.release()
 
 
 class TestOlderDaemon(unittest.TestCase):
