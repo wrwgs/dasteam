@@ -314,10 +314,10 @@ assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 shards on prest
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
     def test_model_chip_opens_the_model_card(self) -> None:
-        # The chip is hidden until a snapshot has scores and opens the Model card as a popup (its own
-        # sheet on a narrow page); the queue no longer carries the developer's model line. Its place is
-        # decided by CSS alone: the first line of the Queue section on a wide page (see
-        # test_model_chip_placement), the sticky header on a narrow one.
+        # The Model button is hidden until a snapshot has scores and opens the Model card as a popup
+        # (its own sheet on a narrow page); the queue card body has no model row. Its place is
+        # decided by CSS alone: the Queue card's header on a wide page (see test_model_chip_placement),
+        # the sticky page header on a narrow one.
         html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
         header = html[html.index("<header>"):html.index("</header>")]
         self.assertIn('<button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>', header)
@@ -328,22 +328,27 @@ assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 shards on prest
                      'section("model", [mp,', "function renderModelCard(s)", "function renderModelChip(s)"):
             self.assertIn(part, html)
         self.assertNotIn('id="qmodel"', html)
+        self.assertNotIn('id="modelrow"', html)
+        self.assertNotIn(".modelrow", html)
 
     def test_model_chip_placement(self) -> None:
-        # On a wide page the chip is the first line of the Queue section, above jobs, and the header's chip is not shown; on a narrow page (<= 760px) the header's
-        # chip is shown and the Queue section's is not. A wide page shows exactly one chip.
+        # On a wide page the Model button sits in the Queue card's header (<h2>) and the page header's
+        # button is not shown; on a narrow page (<= 760px) the page header's button is shown and the
+        # Queue card's header button is not. A wide page shows exactly one Model button, and no #modelrow.
         html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
         queue = html[html.index('<section id="sec-queue">'):html.index("</section>", html.index('<section id="sec-queue">'))]
         self.assertNotIn('id="qworkers"', queue)
-        self.assertLess(queue.index('id="modelchipq"'), queue.index('id="jobs"'))
-        self.assertLess(queue.index("</h2>"), queue.index('id="modelrow"'))
-        self.assertIn('data-open-popup="model"', queue[queue.index('id="modelchipq"') - 80:queue.index('id="jobs"')])
+        self.assertNotIn('id="modelrow"', queue)
+        qhead = queue[queue.index("<h2>"):queue.index("</h2>")]
+        self.assertIn('id="modelchipq"', qhead)
+        self.assertIn('data-open-popup="model"', qhead)
         self.assertIn('id="modelchip" data-open-popup="model" hidden', html[html.index("<header>"):html.index("</header>")])
         wide, narrow = html[:html.index("@media (max-width: 760px)")], html[html.index("@media (max-width: 760px)"):]
         self.assertIn("header .modelchip { display: none; }", wide)
-        self.assertNotIn("#modelchipq", wide)  # nothing hides the Queue section's chip on a wide page
-        self.assertIn("header .modelchip:not([hidden]) { display: inline-block; }", narrow)
-        self.assertIn(".modelrow { display: none; }", narrow)
+        self.assertIn("section > h2 .modelchip:not([hidden]) {", wide)
+        self.assertNotIn("#modelchipq", wide)  # nothing hides the Queue header's button on a wide page
+        self.assertIn("header .modelchip:not([hidden]) { display: inline-flex;", narrow)
+        self.assertIn("#sec-queue > h2 .modelchip { display: none; }", narrow)
 
     def test_no_raw_model_figures_in_the_page(self) -> None:
         # The model is shown in plain labels with one number per cell: no "≤hi" and no
@@ -388,7 +393,7 @@ class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs =
   replaceChildren(...ks) { this.children = []; this.append(...ks); }
   set textContent(t) { this._text = t; this.children = []; } get textContent() { return this._text != null ? this._text : this.children.map(c => c.text != null ? c.text : c.textContent).join(""); }
   all() { return [this, ...this.children.filter(c => c.tag).flatMap(c => c.all())]; } }
-const byId = { modelbody: new Node_("div"), modelchip: new Node_("button"), modelchipq: new Node_("button"), modelrow: new Node_("div") };
+const byId = { modelbody: new Node_("div"), modelchip: new Node_("button"), modelchipq: new Node_("button") };
 const document = { createElement: t => new Node_(t), createElementNS: (_ns, t) => new Node_(t), createTextNode: t => ({ text: t }),
   getElementById: id => byId[id] };
 const window = {};
@@ -401,16 +406,35 @@ eval(page.match(/^function el\(.*?^}/ms)[0] + "\n" + page.match(/^function repla
      "\nglobalThis.renderModelCard = renderModelCard; globalThis.renderModelChip = renderModelChip; globalThis.trendPath = trendPath;");
 renderModelChip(snap);
 const chip = byId.modelchip;
+assert.equal(chip.hidden, false);
+assert.equal(byId.modelchipq.hidden, false);
 assert.equal(chip.className, "modelchip st-shadowing on");
 assert.equal(byId.modelchipq.className, "modelchip st-shadowing on");
-assert.equal(byId.modelchipq.textContent, "Model · peak 79% · CPU 91% · time 82%");
-assert.ok(!byId.modelchipq.textContent.includes("shadowing"));
-assert.ok(byId.modelchipq.title.startsWith("Shadowing: "));
-assert.equal(chip.textContent, JSON.parse(process.argv[2]).chip.compact);
-assert.equal(byId.modelrow.hidden, false);
+// Both buttons carry only the state dot and "Model" — no numbers on the button itself.
+for (const btn of [chip, byId.modelchipq]) {
+  assert.equal(btn.textContent, "Model");
+  assert.equal(btn.children[0].className, "mdot");
+  assert.ok(!/\d|%/.test(btn.textContent), btn.textContent);
+  assert.ok(btn.title.startsWith("Shadowing: "));
+}
+// Without chip scores, both buttons stay hidden.
+renderModelChip({ t: 0, queue: { model: { panel: { ...snap.queue.model.panel, chip: null } } } });
+assert.equal(chip.hidden, true);
+assert.equal(byId.modelchipq.hidden, true);
+renderModelChip(snap);
 renderModelCard(snap);
 const body = byId.modelbody, nodes = body.all(), text = body.textContent;
+// The chip numbers appear at the top of the Model card, right after the state row and before "How accurate".
+const summaryNode = nodes.find(n => n.className.split(" ").includes("mchipsum"));
+assert.ok(summaryNode, "Model card shows chip summary at its top");
+assert.equal(summaryNode.className, "mchipsum st-shadowing");
+assert.equal(summaryNode.children[0].className, "mdot");
+assert.equal(summaryNode.textContent, "peak 79% · CPU 91% · time 82%");
+const summarySecIdx = body.children.findIndex(c => c.className && c.className.split(" ").includes("msummary"));
+const accSecIdx = body.children.findIndex(c => c.textContent && c.textContent.includes("How accurate"));
+assert.ok(summarySecIdx > 0 && summarySecIdx < accSecIdx, `summary at ${summarySecIdx}, accuracy at ${accSecIdx}`);
 for (const want of ["SHADOWING", "The model predicts every job; the default estimator still decides.", "Live since Dec 13 21:40",
+                    "peak 79% · CPU 91% · time 82%",
                     "812 runs scored", "Peak memory", "0.21 GiB", "79%", "a little low", "over-reserves", "too low",
                     "Model is 2x closer than the default", "How it develops", "Trained on 52,426 runs from Dec 13 05:40 to now; moderato before Dec 13 01:03 left out.",
                     "Runs per machine: allegro 29,745 · moderato 22,681", "Training loss", "For developers", "weights steps"])
