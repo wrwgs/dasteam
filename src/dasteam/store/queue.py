@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import shutil
@@ -727,15 +728,26 @@ class QueueMixin:
         were recorded (by `recorded_at`, then `id`)."""
         cutoff = now_ts() - window_s
         with self._tx(write=False) as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM shard_history
-                WHERE queue_name = ? AND recorded_at >= ?
-                ORDER BY recorded_at ASC, id ASC
-                """,
-                (queue_name, cutoff),
-            ).fetchall()
-            return [dict(r) for r in rows]
+            return self._history_window(conn, queue_name, cutoff)
+
+    @staticmethod
+    def _history_window(conn: sqlite3.Connection, queue_name: str, cutoff: float) -> list[dict[str, Any]]:
+        """The runs of queue `queue_name` recorded at `cutoff` or later, by `recorded_at`, then `id`.
+        Read by id from the first of them on, as they are stored: runs are recorded in the order of
+        time but for a clock set back, so that is the window and little else. Asked for in one
+        statement, SQLite reads them through an index by command or family, a page for almost each
+        run at a random place, and sorts them. Work: the index entries of the queue's runs (for the
+        first id), the rows from that id on, and a sort of rows in order but for the late ones."""
+        first = conn.execute("SELECT MIN(id) FROM shard_history WHERE queue_name = ? AND recorded_at >= ?",
+                             (queue_name, cutoff)).fetchone()[0]
+        if first is None:
+            return []
+        # `+` keeps the planner off the indexes on `queue_name`.
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM shard_history WHERE id >= ? AND +queue_name = ? AND +recorded_at >= ? ORDER BY id ASC",
+            (first, queue_name, cutoff))]
+        rows.sort(key=operator.itemgetter("recorded_at"))  # stable: runs recorded at one time stay by id
+        return rows
 
     def shard_history_digest(
         self, *, queue_name: str, commands: list[str], families: list[str], window_s: float = SHARD_HISTORY_WINDOW_S
@@ -770,26 +782,21 @@ class QueueMixin:
         before, and only those with a higher id are returned, by id (`full` false); otherwise (and
         with `after_id` None) all of them, in the order `load_shard_history` gives (`full` true).
         With them, from the same snapshot: `last_id`, the highest id of the table (any queue; 0 when
-        empty), and `rewrites`. Reads the rows returned, by the primary key when not `full`, plus
-        two single-row lookups."""
+        empty), and `rewrites`. Reads the rows returned by the primary key (when `full`, as
+        `_history_window` does), plus two single-row lookups."""
         with self._tx(write=False) as conn:
             last_id = int(conn.execute("SELECT MAX(id) FROM shard_history").fetchone()[0] or 0)
             got = conn.execute("SELECT n FROM shard_history_rewrites WHERE id = 0").fetchone()
             now_rewrites = int(got[0]) if got else 0
             full = after_id is None or rewrites != now_rewrites or last_id < int(after_id)
             if full:
-                rows = conn.execute(
-                    "SELECT * FROM shard_history WHERE queue_name = ? AND recorded_at >= ? "
-                    "ORDER BY recorded_at ASC, id ASC",
-                    (queue_name, cutoff),
-                ).fetchall()
+                rows = self._history_window(conn, queue_name, cutoff)
             else:
                 # `+` keeps the planner off the indexes on `queue_name`: a scan of the id range only.
-                rows = conn.execute(
+                rows = [dict(r) for r in conn.execute(
                     "SELECT * FROM shard_history WHERE id > ? AND +queue_name = ? AND +recorded_at >= ? ORDER BY id ASC",
-                    (int(after_id), queue_name, cutoff),
-                ).fetchall()
-            return {"rows": [dict(r) for r in rows], "full": full, "last_id": last_id, "rewrites": now_rewrites}
+                    (int(after_id), queue_name, cutoff))]
+            return {"rows": rows, "full": full, "last_id": last_id, "rewrites": now_rewrites}
 
     def hold_queue_result(
         self, *, job_id: str, queue_name: str, who: str, notify_to: str, notify_topic: str, subject: str, line: str,
