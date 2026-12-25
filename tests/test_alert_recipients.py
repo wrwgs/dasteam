@@ -83,6 +83,9 @@ class TestAlertRecipients(unittest.TestCase):
     def test_mem_kill_goes_machine_wide(self) -> None:
         self.assert_machine_wide("mem_kill")
 
+    def test_checkout_broken_goes_machine_wide(self) -> None:
+        self.assert_machine_wide("checkout_broken")
+
     def test_swap_thrash_goes_machine_wide(self) -> None:
         self.assert_machine_wide("swap_thrash")
 

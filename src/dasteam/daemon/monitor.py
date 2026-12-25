@@ -83,6 +83,7 @@ EVENT_ALERT_TTL_MIN: dict[str, float] = {
     "local_server_stopped": 5.0,
     "codex_wake_failed": 5.0,
     "mem_kill": 30.0,
+    "checkout_broken": 30.0,
     "queue_memory": 30.0,
     "service_restarted": 30.0,
     speed.ALERT_KIND: 30.0,  # a machine's measured speed moved (`queue/speed.py`)
