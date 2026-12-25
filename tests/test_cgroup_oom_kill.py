@@ -28,7 +28,7 @@ from dasteam.platform.containment import CgroupV2Backend
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import runner
 from dasteam.queue.dispatcher import Dispatcher
-from dasteam.queue.mem_spread import KILL_OWN
+from dasteam.queue.mem_spread import KILL_HOST
 from dasteam.queue.scheduler import MEMORY_KILL_EXIT, TIMEOUT_EXIT
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
@@ -344,8 +344,7 @@ class TestCgroupOomKillReporting(unittest.TestCase):
                 assert job is not None
                 self.assertEqual(job["shards"][0]["state"], want_state)
                 self.assertEqual(job["shards"][0]["exit_code"], want_rc)
-        # A timed-out OOM of the host's is still recorded as a kill (no requeue, no alert, rc stays TIMEOUT_EXIT);
-        # the shard ran alone there, so it is of its own size (`Dispatcher._was_alone`).
+        # Timed-out host-pressure OOM still records KILL_HOST in history (no requeue, no alert, rc stays TIMEOUT_EXIT).
         tok = self._start_running_job("j-timeout-host-oom", idempotent=True, mem_cap_gib=8.0)
         rec = {
             "token": tok, "wall_s": 5.0, "peak_gib": 1.0, "cpu_s": 2.0,
@@ -357,7 +356,7 @@ class TestCgroupOomKillReporting(unittest.TestCase):
         assert job is not None
         self.assertEqual((job["shards"][0]["state"], job["shards"][0]["exit_code"]), ("failed", TIMEOUT_EXIT))
         hist = self.store.load_shard_history(queue_name="q")
-        self.assertEqual(hist[-1]["censored"], KILL_OWN)
+        self.assertEqual(hist[-1]["censored"], KILL_HOST)
         self.assertEqual([a for a in self.store.list_alerts(open_only=False) if a["kind"] in ("mem_kill", "queue_memory_event")], [])
 
 

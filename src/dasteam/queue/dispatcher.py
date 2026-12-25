@@ -96,6 +96,9 @@ EST_ALERT_MS = 1000.0
 HOST_WAITS_EVERY_TICKS = 6
 # How long the most room a machine has had counts as what it can hold (`Dispatcher._most_room`).
 ROOM_WINDOW_S = 3600.0
+# A shard that its machine's memory ended while alone there had reached at least this share of the
+# most room of that window, or what ended it was outside the queue (`Dispatcher._own_size`).
+OWN_SIZE_SHARE = 0.8
 
 
 def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
@@ -2363,6 +2366,7 @@ class Dispatcher:
         )
         is_queue_oom = host_oom and not timed_out
         alone = host_oom and self._was_alone(st, sr.key)
+        own = alone and self._own_size(sr.wname, peak_gib, st.now)
         if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
             self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
             st.worker_preempted.add(sr.wname)
@@ -2375,7 +2379,7 @@ class Dispatcher:
                 exit_code=MEMORY_KILL_EXIT,
                 typ_gib=sr.typical_gib,
                 censored=True,
-                host_pressure=not alone,
+                host_pressure=not own,
                 cpu_contended=self._was_contended(sr),
             )
             self.events.event(
@@ -2419,7 +2423,7 @@ class Dispatcher:
             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
             typ_gib=sr.typical_gib,
             censored=oom_killed,
-            host_pressure=host_oom and not alone,
+            host_pressure=host_oom and not own,
             cpu_contended=self._was_contended(sr),
         )
         if "source_ident" in rec and sr.spec.get("kind") == "build":
@@ -2788,11 +2792,18 @@ class Dispatcher:
     def _was_alone(self, st: TickState, key: tuple[str, str]) -> bool:
         """Whether the shard `key`, ended by its host's memory, was the only one of the queue there:
         when this tick began it ran on its worker and no other did (one whose end arrives in the
-        same tick, or that was evicted and is not gone yet, counts as running). Then what ran short
-        is what the shard itself needs beside whatever is outside the queue, not the pressure of
-        other shards. False when its row did not say where it ran: the kill counts as pressure."""
+        same tick, or that was evicted and is not gone yet, counts as running). False when its row
+        did not say where it ran."""
         worker = st.ran_on.get(key)
         return worker is not None and not any(w == worker for k, w in st.ran_on.items() if k != key)
+
+    def _own_size(self, worker: str, gib: float, now: float) -> bool:
+        """Whether a shard that `worker`'s memory ended at `gib` while it ran alone there was ended by
+        what it needs itself: it had reached most of the room the worker has had lately. Below that,
+        what is outside the queue took the memory (agents, builds by hand), which says nothing of the
+        shard's command: the kill counts as pressure, as when no room of the worker is known yet."""
+        rooms = [r for t, r in self._rooms.get(worker, []) if t > now - ROOM_WINDOW_S]
+        return bool(rooms) and gib >= OWN_SIZE_SHARE * max(rooms)
 
     def _note_reached(self, key: tuple[str, str], spec: dict[str, Any], gib: float) -> None:
         k = size_key(*key, spec)
@@ -2859,7 +2870,7 @@ class Dispatcher:
                     exit_code=MEMORY_KILL_EXIT,
                     typ_gib=victim["typical_gib"],
                     censored=True,
-                    host_pressure=not alone,
+                    host_pressure=not (alone and self._own_size(wname, float(victim["mem_gib"]), st.now)),
                 )
             can_requeue = (
                 bool(vspec.get("idempotent"))
@@ -2993,6 +3004,8 @@ class Dispatcher:
             estimate=self.estimator.estimate,
             fetch_from=self._fetch_from(st.plan_jobs, remaining, st.online_workers),
             reached=self._reached,
+            hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
+                           for w, ws in st.worker_states.items()),
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         if st.est_stats["ms"] > EST_ALERT_MS:

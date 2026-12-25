@@ -94,7 +94,7 @@ class PlainPlacement(scheduler._Placement):
         return at_s, scheduler._check_admission(
             c, cpu_avail=math.inf, avail_room_gib=room, load=load, active_writes=[], cand_write_scope=c.write_scope(w.name),
             running_pools={}, total_running_count=left, worker_running_count=left, cfg=self.plan.cfg, worker=w.name,
-            oversize=self.plan._memory_hosts(c)[1] == w.name) is None
+            oversize=self.plan._oversize) is None
 
     def _start_s(self, w: Any, c: Any, ready_s: float) -> float:
         others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))

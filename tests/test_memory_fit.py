@@ -11,6 +11,7 @@ simulated ticks, and what the dispatcher does after a kill."""
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -19,10 +20,10 @@ from typing import Any
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue import dispatcher, scheduler
 from dasteam.queue.blocked import describe
-from dasteam.queue.mem_spread import KILL_OWN
+from dasteam.queue.mem_spread import KILL_HOST, KILL_OWN
 from dasteam.queue.scheduler import (
     MEMORY_KILL_EXIT, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView, WorkerView, instance_id, plan)
-from dasteam.queue.worker import worker_state_key
+from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import LocalStore
 from test_shard_placement import NOW, _job, _spec, _view
 
@@ -86,7 +87,7 @@ class TestWhereItFits(unittest.TestCase):
             return p._admits_when_empty(c, small), scheduler._check_admission(
                 c, cpu_avail=16.0, avail_room_gib=small_gib, load=scheduler._MemLoad(), active_writes=[], running_pools={},
                 total_running_count=0, cfg=CFG, cand_write_scope=c.write_scope("small"), worker="small",
-                oversize=p._memory_hosts(c)[1] == "small")
+                oversize=p._oversize)
 
         self.assertEqual(takes(36.0, 60.0), (False, "mem"))
         self.assertEqual(takes(36.0, 40.0), (False, "mem"))
@@ -182,7 +183,7 @@ class TestDispatcher(unittest.TestCase):
         self.addCleanup(td.cleanup)
         (Path(td.name) / "config.toml").write_text('timezone = "UTC"\n')
         cfg = load_config(home=td.name, allow_unsafe_fs=True)
-        cfg.queues["q"] = QueueConfig(name="q")
+        cfg.queues["q"] = QueueConfig(name="q", max_shard_mem_cap_gib=64.0)
         self.store = LocalStore(cfg)
         self.addCleanup(self.store.close)
         self.disp = dispatcher.Dispatcher(self.store, cfg, queue_name="q")
@@ -218,10 +219,15 @@ class TestDispatcher(unittest.TestCase):
             "cpu_budget": 8.0, "avail_room_gib": room_gib, "checkouts": {"url": "http://x"}, "containment": "cgroupv2",
             "units": {}, "receipts": {}, **state})
 
-    def _oom(self, **units: dict[str, Any]) -> None:
+    def _seen(self, room_gib: float, mem_gib: float) -> None:
+        """A tick that sees `a` hold `mem_gib` on `w1`, which has `room_gib` beside it."""
+        self._worker("w1", room_gib, units={"tok-a": {**self.UNIT, "mem_gib": mem_gib}})
+        self.disp.tick()
+
+    def _oom(self, peak_gib: float = 20.0, **units: dict[str, Any]) -> None:
         """`a`'s end arrives from `w1`: the kernel ended it for its host's memory."""
         self._worker("w1", 15.0, units=units, receipts={"tok-a": {
-            "exit_code": 137, "oom_killed": True, "unit_oom": False, "peak_gib": 20.0, "wall_s": 50.0, "cpu_s": 40.0}})
+            "exit_code": 137, "oom_killed": True, "unit_oom": False, "peak_gib": peak_gib, "wall_s": 50.0, "cpu_s": 40.0}})
 
     def _row(self, sid: str = "a") -> dict[str, Any]:
         job = self.store.get_job("j")
@@ -233,25 +239,47 @@ class TestDispatcher(unittest.TestCase):
 
     UNIT = {"alive": True, "pid": 11, "pgid": 11, "mem_gib": 3.0, "cpu_s": 30.0, "cpu_used_s": 30.0, "ema_cores": 1.0, "meas_cores": 1.0}
 
-    def test_a_kill_alone_is_the_shards_own_size_and_the_retry_goes_where_it_fits(self) -> None:
+    def _censored(self) -> list[int]:
+        return [int(r["censored"]) for r in self.store.load_shard_history(queue_name="q")]
+
+    def test_a_kill_alone_that_took_most_of_the_room_is_the_shards_own_size(self) -> None:
         self._run("a")
+        self._seen(7.0, 18.0)  # 25 GiB of room: 20 is 0.8 of it
         self._oom()
         self._worker("w2", 30.0)
         self.disp.tick()
         self.assertTrue(self._event("preempt")["alone"])
-        self.assertFalse(self.history[0]["host_pressure"])
-        (kept,) = self.store.load_shard_history(queue_name="q")
-        self.assertEqual(kept["censored"], KILL_OWN)
-        start = self._event("start")
+        self.assertEqual(self._censored(), [KILL_OWN])
+        start = self._event("start")  # the retry goes where that size fits
         self.assertEqual((start["worker"], start["attempt"]), ("w2", 2))
         self.assertGreaterEqual(start["est"]["bound"], 20.0)
 
+    def test_a_kill_alone_with_most_of_the_room_free_is_pressure_and_still_a_floor(self) -> None:
+        """What took the memory was outside the queue (agents, builds by hand)."""
+        self._run("a")
+        self._seen(8.0, 18.0)  # 26 GiB
+        self._oom()
+        self._worker("w2", 30.0)
+        self.disp.tick()
+        self.assertTrue(self._event("preempt")["alone"])
+        self.assertEqual(self._censored(), [KILL_HOST])
+        self.assertEqual(self.disp._reached, {("j", "a"): 20.0})
+        self.assertGreaterEqual(self._event("start")["est"]["bound"], 20.0)
+
+    def test_a_kill_alone_with_no_room_known_is_pressure(self) -> None:
+        self._run("a")
+        self._oom()  # the first tick of this dispatcher
+        self.disp.tick()
+        self.assertTrue(self._event("preempt")["alone"])
+        self.assertEqual(self._censored(), [KILL_HOST])
+
     def test_a_kill_beside_another_shard_is_pressure_and_still_a_floor(self) -> None:
         self._run("a", "b")
+        self._seen(1.0, 19.0)
         self._oom(**{"tok-b": self.UNIT})
         self.disp.tick()
         self.assertFalse(self._event("preempt")["alone"])
-        self.assertTrue(self.history[0]["host_pressure"])
+        self.assertEqual(self._censored(), [KILL_HOST])
         self.assertEqual(self.disp._reached, {("j", "a"): 20.0})
 
     def test_one_no_host_can_hold_fails_at_once(self) -> None:
@@ -279,13 +307,50 @@ class TestDispatcher(unittest.TestCase):
             self.disp.tick()
         self.assertEqual(self._row()["blocked_why"], "too-large")
 
-    def test_an_eviction_alone_is_told_too(self) -> None:
-        self._run("a")
-        self._worker("w1", 5.0, units={"tok-a": {**self.UNIT, "mem_gib": 9.0}}, pressure_reason="host_floor")
-        self.disp.tick()
-        self.assertTrue(self._event("preempt")["alone"])
-        self.assertFalse(self.history[0]["host_pressure"])
-        self.assertEqual(self.disp._reached, {("j", "a"): 9.0})
+    def test_an_eviction_is_judged_the_same(self) -> None:
+        for before_gib, want in ((0.0, KILL_OWN), (5.0, KILL_HOST)):
+            with self.subTest(before_gib=before_gib):
+                self.setUp()
+                self._run("a")
+                self._seen(before_gib, 9.0)
+                self._worker("w1", 1.0, units={"tok-a": {**self.UNIT, "mem_gib": 9.0}}, pressure_reason="host_floor")
+                self.disp.tick()
+                self.assertTrue(self._event("preempt")["alone"])
+                self.assertEqual(self._censored(), [want])
+                self.assertEqual(self.disp._reached, {("j", "a"): 9.0})
+
+    def test_none_fails_while_a_host_seen_within_the_hour_is_away(self) -> None:
+        """The 60 GiB host is restarted; `a` reached 50 GiB, and only the 36 GiB one is online."""
+        clock = [1_800_000_000.0]
+        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            self._run("a")
+            self._worker("large", 60.0)
+            clock[0] += WORKER_STALE_S + 1.0
+            self._worker("w1", 36.0, receipts={"tok-a": {
+                "exit_code": 137, "oom_killed": True, "unit_oom": False, "peak_gib": 50.0, "wall_s": 50.0, "cpu_s": 40.0}})
+            for away_s, state in ((0.0, "ready"), (dispatcher.ROOM_WINDOW_S - 2 * WORKER_STALE_S, "ready"),
+                                  (2 * WORKER_STALE_S, "failed")):
+                clock[0] += away_s
+                if away_s:
+                    self._worker("w1", 36.0)
+                self.disp.tick()
+                self.disp.tick()
+                self.assertEqual(self._row()["state"], state, away_s)
+                self.assertEqual(self._row()["blocked_why"], "too-large" if state == "failed" else "mem")
+            self.assertEqual([ev for ev, _ in self.events].count("too_large"), 1)
+
+    def test_it_starts_on_the_host_that_comes_back(self) -> None:
+        clock = [1_800_000_000.0]
+        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            self._run("a")
+            self._worker("large", 60.0)
+            clock[0] += WORKER_STALE_S + 1.0
+            self._oom(50.0)
+            self.disp.tick()
+            self.assertEqual(self._row()["state"], "ready")
+            self._worker("large", 60.0)
+            self.disp.tick()
+        self.assertEqual(self._event("start")["worker"], "large")
 
 
 if __name__ == "__main__":
