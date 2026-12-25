@@ -472,7 +472,18 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .team + .q { border-top: 0; }
 .q .line { display: flex; align-items: baseline; gap: 7px; font-size: 12px; }
 .q .age { margin-left: auto; white-space: nowrap; }
-.q .qbody { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.q .qbody { margin: 6px 0 10px; overflow-wrap: anywhere; }
+.q .qmd { line-height: 1.5; }
+.q .qmd > :first-child { margin-top: 0; }
+.q .qmd > :last-child { margin-bottom: 0; }
+.q .qmd p, .q .qmd li { white-space: normal; }
+.q .qmd h1, .q .qmd h2, .q .qmd h3, .q .qmd h4, .q .qmd h5, .q .qmd h6 { margin: 8px 0 4px; font-weight: 650; line-height: 1.3; }
+.q .qmd h1 { font-size: 1.18em; } .q .qmd h2 { font-size: 1.1em; } .q .qmd h3, .q .qmd h4, .q .qmd h5, .q .qmd h6 { font-size: 1.02em; }
+.q .qmd p, .q .qmd ul, .q .qmd ol, .q .qmd pre, .q .qmd blockquote, .q .qmd table { margin: 0 0 6px; }
+.q .qmd ul, .q .qmd ol { padding-left: 1.5em; }
+.q .qmd li + li { margin-top: 2px; }
+.q .qmd pre { border: 1px solid var(--line); }
+.q .qmd strong { font-weight: 650; }
 .q .qacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
 .q .qopt, .q .qsend { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 4px 12px; font: inherit; cursor: pointer; }
@@ -971,20 +982,20 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .mdview img { max-width: 100%; }
 .mdview .hit { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 4px; }
 /* highlight.js token colours (Markdown code and the line view): GitHub's light and dark themes (BSD-3-Clause), by the page's theme. */
-:is(.mdview, .fsrc) .hljs-doctag, :is(.mdview, .fsrc) .hljs-keyword, :is(.mdview, .fsrc) .hljs-meta .hljs-keyword, :is(.mdview, .fsrc) .hljs-template-tag,
-:is(.mdview, .fsrc) .hljs-template-variable, :is(.mdview, .fsrc) .hljs-type, :is(.mdview, .fsrc) .hljs-variable.language_ { color: light-dark(#d73a49, #ff7b72); }
-:is(.mdview, .fsrc) .hljs-title, :is(.mdview, .fsrc) .hljs-title.class_, :is(.mdview, .fsrc) .hljs-title.function_ { color: light-dark(#6f42c1, #d2a8ff); }
-:is(.mdview, .fsrc) .hljs-attr, :is(.mdview, .fsrc) .hljs-attribute, :is(.mdview, .fsrc) .hljs-literal, :is(.mdview, .fsrc) .hljs-meta, :is(.mdview, .fsrc) .hljs-number, :is(.mdview, .fsrc) .hljs-operator,
-:is(.mdview, .fsrc) .hljs-variable, :is(.mdview, .fsrc) .hljs-selector-attr, :is(.mdview, .fsrc) .hljs-selector-class, :is(.mdview, .fsrc) .hljs-selector-id { color: light-dark(#005cc5, #79c0ff); }
-:is(.mdview, .fsrc) .hljs-regexp, :is(.mdview, .fsrc) .hljs-string, :is(.mdview, .fsrc) .hljs-meta .hljs-string { color: light-dark(#032f62, #a5d6ff); }
-:is(.mdview, .fsrc) .hljs-built_in, :is(.mdview, .fsrc) .hljs-symbol { color: light-dark(#e36209, #ffa657); }
-:is(.mdview, .fsrc) .hljs-comment, :is(.mdview, .fsrc) .hljs-code, :is(.mdview, .fsrc) .hljs-formula { color: light-dark(#6a737d, #8b949e); }
-:is(.mdview, .fsrc) .hljs-name, :is(.mdview, .fsrc) .hljs-quote, :is(.mdview, .fsrc) .hljs-selector-tag, :is(.mdview, .fsrc) .hljs-selector-pseudo { color: light-dark(#22863a, #7ee787); }
-:is(.mdview, .fsrc) .hljs-section { color: light-dark(#005cc5, #1f6feb); font-weight: bold; }
-:is(.mdview, .fsrc) .hljs-bullet { color: light-dark(#735c0f, #f2cc60); }
-:is(.mdview, .fsrc) .hljs-emphasis { font-style: italic; } :is(.mdview, .fsrc) .hljs-strong { font-weight: bold; }
-:is(.mdview, .fsrc) .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
-:is(.mdview, .fsrc) .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
+:is(.mdview, .qmd, .fsrc) .hljs-doctag, :is(.mdview, .qmd, .fsrc) .hljs-keyword, :is(.mdview, .qmd, .fsrc) .hljs-meta .hljs-keyword, :is(.mdview, .qmd, .fsrc) .hljs-template-tag,
+:is(.mdview, .qmd, .fsrc) .hljs-template-variable, :is(.mdview, .qmd, .fsrc) .hljs-type, :is(.mdview, .qmd, .fsrc) .hljs-variable.language_ { color: light-dark(#d73a49, #ff7b72); }
+:is(.mdview, .qmd, .fsrc) .hljs-title, :is(.mdview, .qmd, .fsrc) .hljs-title.class_, :is(.mdview, .qmd, .fsrc) .hljs-title.function_ { color: light-dark(#6f42c1, #d2a8ff); }
+:is(.mdview, .qmd, .fsrc) .hljs-attr, :is(.mdview, .qmd, .fsrc) .hljs-attribute, :is(.mdview, .qmd, .fsrc) .hljs-literal, :is(.mdview, .qmd, .fsrc) .hljs-meta, :is(.mdview, .qmd, .fsrc) .hljs-number, :is(.mdview, .qmd, .fsrc) .hljs-operator,
+:is(.mdview, .qmd, .fsrc) .hljs-variable, :is(.mdview, .qmd, .fsrc) .hljs-selector-attr, :is(.mdview, .qmd, .fsrc) .hljs-selector-class, :is(.mdview, .qmd, .fsrc) .hljs-selector-id { color: light-dark(#005cc5, #79c0ff); }
+:is(.mdview, .qmd, .fsrc) .hljs-regexp, :is(.mdview, .qmd, .fsrc) .hljs-string, :is(.mdview, .qmd, .fsrc) .hljs-meta .hljs-string { color: light-dark(#032f62, #a5d6ff); }
+:is(.mdview, .qmd, .fsrc) .hljs-built_in, :is(.mdview, .qmd, .fsrc) .hljs-symbol { color: light-dark(#e36209, #ffa657); }
+:is(.mdview, .qmd, .fsrc) .hljs-comment, :is(.mdview, .qmd, .fsrc) .hljs-code, :is(.mdview, .qmd, .fsrc) .hljs-formula { color: light-dark(#6a737d, #8b949e); }
+:is(.mdview, .qmd, .fsrc) .hljs-name, :is(.mdview, .qmd, .fsrc) .hljs-quote, :is(.mdview, .qmd, .fsrc) .hljs-selector-tag, :is(.mdview, .qmd, .fsrc) .hljs-selector-pseudo { color: light-dark(#22863a, #7ee787); }
+:is(.mdview, .qmd, .fsrc) .hljs-section { color: light-dark(#005cc5, #1f6feb); font-weight: bold; }
+:is(.mdview, .qmd, .fsrc) .hljs-bullet { color: light-dark(#735c0f, #f2cc60); }
+:is(.mdview, .qmd, .fsrc) .hljs-emphasis { font-style: italic; } :is(.mdview, .qmd, .fsrc) .hljs-strong { font-weight: bold; }
+:is(.mdview, .qmd, .fsrc) .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
+:is(.mdview, .qmd, .fsrc) .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
 .fcard .filebody .tnote { padding: 10px 14px; }
 .fsrc { margin: 0; padding: 6px 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; counter-reset: none; }
 .fsrc .fl { display: block; padding-right: 14px; white-space: pre; }
@@ -3525,6 +3536,8 @@ function questionCard(q, s, where) {
     oninput: e => quest.drafts.set(q.id, e.target.value),
     onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id, ""); } } });
   text.value = quest.drafts.get(q.id) || "";
+  const qmdBox = (body, cls) => typeof renderQuestionMarkdown === "function"
+    ? renderQuestionMarkdown(body, cls) : el("div", { class: cls }, md(body));
   return el("div", { class: "q" },
     el("div", { class: "line" },
       el("span", { class: "num faint", text: "#" + q.id }),
@@ -3532,10 +3545,10 @@ function questionCard(q, s, where) {
       q.task_id ? el("span", { class: "num faint", style: "cursor:pointer", onclick: () => openDetail("task", q.task_id), text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
       q.state === "waiting_agent" ? el("span", { class: "qwait", text: "waiting on " + q.asker }) : null,
       el("span", { class: "num faint age", title: q.time, text: age(s.t - q.created_at) })),
-    el("div", { class: "qbody md" }, md(q.text)),
+    qmdBox(q.text, "qbody md"),
     (q.thread || []).map(e => el("div", { class: "qentry " + e.author },
       el("div", { class: "qwho" }, el("span", { text: e.who }), el("span", { class: "num faint", title: e.time, text: " " + age(s.t - e.created_at) })),
-      el("div", { class: "md" }, md(e.text)))),
+      qmdBox(e.text, "md"))),
     (q.options || []).length ? el("div", { class: "qacts" },
       q.options.map(o => {
         const busy = Boolean(st.pending && st.active === "opt:" + o);
@@ -5420,10 +5433,18 @@ function hlSplit(html) {
   out.push(cur + "</span>".repeat(open.length));
   return out;
 }
+let mdAssetsLib = null;
+function loadMarkdownAssets() {
+  if (!mdAssetsLib) {
+    mdAssetsLib = Promise.all([loadScript("static/markdown-it.js"), loadScript("static/purify.js"), loadHighlight()])
+      .catch(e => { mdAssetsLib = null; throw e; });
+  }
+  return mdAssetsLib;
+}
 let mdLib = null;
 function loadMarkdown() {
   if (!mdLib) {
-    mdLib = Promise.all([loadScript("static/markdown-it.js"), loadScript("static/purify.js"), loadHighlight()]).then(() => {
+    mdLib = loadMarkdownAssets().then(() => {
       const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => {
         lang = (lang || "").toLowerCase();
         if (!hljs.getLanguage(lang)) return "";
@@ -5434,6 +5455,105 @@ function loadMarkdown() {
     }, e => { mdLib = null; throw e; });
   }
   return mdLib;
+}
+// Safe viewer renderer for owner questions and replies: reuses the vendored markdown-it + DOMPurify
+// stack with raw HTML disabled, images disabled/forbidden (no remote fetch from question text;
+// links stay clickable links), and cross-machine file-ref linkification only.
+const Q_PURIFY_OPTS = {
+  FORBID_TAGS: ["img", "picture", "source", "video", "audio", "iframe", "object", "embed", "svg", "math", "style", "link", "script", "form", "input", "textarea", "select", "button", "base", "meta"],
+  FORBID_ATTR: ["style", "src", "srcset", "poster", "background", "formaction"],
+};
+const Q_FILE_REF_RE = /https?:\/\/[^\s<>()]+|mailto:[^\s<>()]+|file:\/\/[^\s<>()]+|(?<![A-Za-z0-9._:/-])([A-Za-z0-9][A-Za-z0-9._-]{0,63}):(\/(?!\/)[^\s<>()'"`]*[^\s<>().,;:!?'"`])/g;
+function mdQuestionMark(state) {
+  for (const token of state.tokens) {
+    if (token.type !== "inline" || !token.children) continue;
+    const out = [];
+    let linkDepth = 0;
+    for (const child of token.children) {
+      if (child.type === "link_open") {
+        linkDepth++;
+        const href = child.attrGet("href");
+        const ref = href && typeof parseFileRef === "function" ? parseFileRef(href) : null;
+        if (ref) {
+          child.attrSet("href", formatFileHash(ref.machine, ref.path, ref.line));
+          child.attrJoin("class", "flink");
+        }
+        out.push(child);
+        continue;
+      }
+      if (child.type === "link_close") { linkDepth = Math.max(0, linkDepth - 1); out.push(child); continue; }
+      if (child.type !== "text" || linkDepth > 0 || !child.content) { out.push(child); continue; }
+      const text = child.content;
+      let at = 0;
+      for (const m of text.matchAll(Q_FILE_REF_RE)) {
+        if (!m[1]) continue;
+        const ref = typeof parseFileRef === "function" ? parseFileRef(`${m[1]}:${m[2]}`) : null;
+        if (!ref) continue;
+        if (m.index > at) {
+          const pre = new state.Token("text", "", 0);
+          pre.content = text.slice(at, m.index);
+          out.push(pre);
+        }
+        const open = new state.Token("link_open", "a", 1);
+        open.attrSet("href", formatFileHash(ref.machine, ref.path, ref.line));
+        open.attrSet("class", "flink");
+        const label = new state.Token("text", "", 0);
+        label.content = m[0];
+        const close = new state.Token("link_close", "a", -1);
+        out.push(open, label, close);
+        at = m.index + m[0].length;
+      }
+      if (at === 0) out.push(child);
+      else if (at < text.length) {
+        const tail = new state.Token("text", "", 0);
+        tail.content = text.slice(at);
+        out.push(tail);
+      }
+    }
+    token.children = out;
+  }
+}
+function createQuestionMarkdown(mdFactory, hl) {
+  const qmd = mdFactory({ html: false, linkify: true, breaks: true, highlight: (code, lang) => {
+    lang = (lang || "").toLowerCase();
+    if (!hl || !hl.getLanguage(lang)) return "";
+    try { return hl.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) { return ""; }
+  } });
+  qmd.disable("image");
+  qmd.core.ruler.push("dasteam-question", mdQuestionMark);
+  return qmd;
+}
+let qMdLib = null, qMdReady = null;
+function loadQuestionMarkdown() {
+  if (qMdReady) return Promise.resolve(qMdReady);
+  if (!qMdLib) {
+    qMdLib = loadMarkdownAssets().then(() => {
+      qMdReady = createQuestionMarkdown(markdownit, hljs);
+      memo.questions = null;
+      if (snap) render();
+      return qMdReady;
+    }, e => { qMdLib = null; throw e; });
+  }
+  return qMdLib;
+}
+function questionMarkdownHtml(qmd, purify, text) {
+  return purify.sanitize(qmd.render(String(text || "")), Q_PURIFY_OPTS);
+}
+function renderQuestionMarkdown(text, cls) {
+  if (qMdReady && typeof DOMPurify !== "undefined") {
+    const box = el("div", { class: cls + " qmd" });
+    box.innerHTML = questionMarkdownHtml(qMdReady, DOMPurify, text);
+    for (const a of box.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href") || "";
+      if (/^https?:/i.test(href)) { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
+    }
+    box.addEventListener("click", ev => mdClick(ev, null));
+    return box;
+  }
+  if (typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
+    loadQuestionMarkdown().catch(() => {});
+  }
+  return el("div", { class: cls }, md(text));
 }
 // Each block carries its first source line (`data-line`, for a line jump); headings carry
 // GitHub's anchors (prefixed `md-`, so no id of the page is shadowed); `[ ]` and `[x]` at the
