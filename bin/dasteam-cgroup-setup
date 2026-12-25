@@ -18,9 +18,20 @@
 # writable cgroup v2, or already set up. Otherwise it runs itself again with sudo. Needed again
 # after a container restart (the layout does not survive one); restart the dispatcher afterwards
 # (`dasteam restart dispatcher`).
+#
+# It never touches the root cgroup of a host, where systemd owns the hierarchy and the kernel's own
+# threads (kthreadd and its children) sit in the root and cannot be moved. There it reports what
+# it finds and changes nothing:
+#   - run by a service whose unit has `Delegate=yes` and `DelegateSubgroup=` (systemd 254 or
+#     newer), it lists the controllers the unit was given; the worker then moves itself into
+#     `<unit>/dasteam/ctl` and needs no setup (docs/workers.md, Containment);
+#   - run elsewhere on a host, it refuses and says to run the worker in such a unit.
+# A container (its own pid namespace and cgroup root) keeps the layout above.
 set -eu
 
-cg=/sys/fs/cgroup
+# DASTEAM_CGROUP_MOUNT and DASTEAM_PROC replace /sys/fs/cgroup and /proc (tests).
+cg=${DASTEAM_CGROUP_MOUNT:-/sys/fs/cgroup}
+proc=${DASTEAM_PROC:-/proc}
 controllers="cpu memory pids"
 agents_weight=400
 queue_weight=100
@@ -32,8 +43,26 @@ skip() { echo "dasteam-cgroup-setup: $*; the queue uses process groups" >&2; exi
 for c in $controllers; do
   grep -qw "$c" "$cg/cgroup.controllers" || skip "the $c controller is not available in $cg"
 done
-opts=$(awk -v m="$cg" '$2 == m { print $4 }' /proc/mounts)
+opts=$(awk -v m="$cg" '$2 == m { print $4 }' "$proc/mounts")
 case ",$opts," in *,ro,*) skip "$cg is mounted read-only (a container needs writable cgroups)" ;; esac
+
+# A delegated systemd unit: the unit's own subtree is ours, the root is not.
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+if unit=$(PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m dasteam.platform.delegation \
+            --mount "$cg" --proc "$proc" 2>/dev/null); then
+  have=$(cat "$unit/cgroup.controllers" 2>/dev/null || true)
+  for c in $controllers; do
+    case " $have " in *" $c "*) ;; *) skip "systemd gave $unit no $c controller (it has: ${have:-none}; the unit needs Delegate=yes)" ;; esac
+  done
+  echo "dasteam-cgroup-setup: ${unit#"$cg"/} is a delegated systemd unit: nothing to set up in the root cgroup." \
+       "Controllers delegated: $have. The worker moves itself into dasteam/ctl of the unit."
+  exit 0
+fi
+
+# A host: its root cgroup holds the kernel's threads (pid 2 is kthreadd), which no write moves.
+if [ "$(cat "$proc/2/comm" 2>/dev/null)" = kthreadd ]; then
+  skip "this is a host, whose root cgroup systemd owns and whose kernel threads cannot leave it; run the worker as a systemd service with Delegate=yes and DelegateSubgroup=main (systemd 254 or newer; docs/workers.md, Containment)"
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
   # Already set up for this user: nothing to do.

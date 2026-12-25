@@ -11,8 +11,10 @@ script must run. Nothing project-specific goes into it.
 
 from __future__ import annotations
 
+import getpass
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -75,13 +77,48 @@ def render_launch_agent(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
 
 
+DELEGATE_SUBGROUP = "main"  # DelegateSubgroup= of the worker's unit: where systemd starts its processes
+
+
+def render_systemd_unit(*, user: str, queue_cmd: str) -> str:
+    """The systemd unit of a queue worker on a Linux host. `Delegate=yes` gives the unit its own
+    cgroup subtree with the controllers, and `DelegateSubgroup=` (systemd 254 or newer) starts the
+    worker below the unit's cgroup, so that the worker can move itself into `<unit>/dasteam/ctl`,
+    hand the controllers to its shards' cgroups and still let systemd restart the unit while a
+    shard of the stopped worker runs (`219/CGROUP`). The worker takes ownership of the host's queue
+    cgroups from its home's config (`[local] host_cgroups = true`), not from a flag. The root
+    cgroup of a host, where systemd owns the hierarchy, is never set up by
+    `bin/dasteam-cgroup-setup`."""
+    return "\n".join([
+        "[Unit]",
+        "Description=dasteam queue worker",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        f"User={user}",
+        f"ExecStart={queue_cmd} worker --queue default",
+        "Restart=always",
+        "KillMode=process",
+        "Delegate=yes",
+        f"DelegateSubgroup={DELEGATE_SUBGROUP}",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
+
+
 def linux_guidance(*, managed: bool = True) -> list[str]:
     """Guidance printed on Linux where container/host start scripts start dasteam."""
     cmd = start_command(managed=managed)
+    unit = render_systemd_unit(user=getpass.getuser(), queue_cmd=shutil.which("queue") or "/path/to/queue")
     return [
         "dasteam install --service writes a macOS LaunchAgent; on Linux, run this from your host or container start script:",
         f"  {cmd}",
-        "On a Linux worker with cgroup v2, run `bin/dasteam-cgroup-setup` first.",
+        "In a container with cgroup v2, run `bin/dasteam-cgroup-setup` first.",
+        "On a host that runs systemd, that script leaves the root cgroup alone: run the queue worker as a",
+        "service in a delegated unit instead (systemd 254 or newer; written nowhere, install it yourself):",
+        *(f"  {line}" if line else "" for line in unit.rstrip("\n").split("\n")),
     ]
 
 

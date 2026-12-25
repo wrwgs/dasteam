@@ -764,9 +764,9 @@ def _no_swap(cg: Path) -> None:
         pass  # no swap accounting: nothing to bar
 
 
-def _own_cgroup(mount: Path) -> Path:
+def _own_cgroup(mount: Path, proc_cgroup: Path = Path("/proc/self/cgroup")) -> Path:
     """This process's cgroup directory (cgroup v2: the `0::` line, relative to the mount)."""
-    for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+    for line in proc_cgroup.read_text(encoding="utf-8").splitlines():
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[0] == "0":
             return mount / parts[2].lstrip("/")
@@ -789,14 +789,15 @@ def _is_delegated(cg: Path) -> bool:
         return False
 
 
-def _delegated_unit(mount: Path) -> Path | None:
+def _delegated_unit(mount: Path, own: Path | None = None) -> Path | None:
     """The cgroup of the delegated systemd service this process runs in, else None. The process is
     in the unit's `DelegateSubgroup=`, or already below its `dasteam`. In the unit's cgroup itself
     it is refused: once that hands controllers to its children, systemd cannot start the service
     again while a shard of the previous worker still runs in it (`219/CGROUP`). Never a user
     manager's (`user@<uid>.service`), delegated to `systemd --user`, which owns what is below it;
-    never the root cgroup, which is all a container's process sees of its own."""
-    rel = _own_cgroup(mount).relative_to(mount).parts
+    never the root cgroup, which is all a container's process sees of its own. `own` is the
+    process's cgroup where it is not read from `/proc/self/cgroup`."""
+    rel = (own or _own_cgroup(mount)).relative_to(mount).parts
     if ".." in rel:  # outside this cgroup namespace
         return None
     # What is above `dasteam` or, before this process moved there, above its subgroup.
