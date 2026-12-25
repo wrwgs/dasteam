@@ -414,7 +414,7 @@ class PrivateProfile(unittest.TestCase):
         self.assertIsNone(fit.floor_gib)
         self.assertIsNone(fit.rank_size_gib)
         scored = [float(r["private_peak_v1_gib"]) for r in rows
-                  if hist._planned_private_typical(r) is not None]
+                  if hist._private_typicals().typical(r) is not None]
         empirical = _empirical_floor(scored, hist.cfg.mem_exceed_target)
         self.assertGreater(empirical, typical)
         self.assertGreaterEqual(upper, empirical)
@@ -550,31 +550,26 @@ class PrivateProfile(unittest.TestCase):
         hist = History(list(rows), cfg)
         spec = _spec(None)
         self.assertEqual(hist.shard_private_profile(spec), History(list(rows), cfg).shard_private_profile(spec))
-        windows = hist._private_exact_peaks
         extra = _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
         extra["recorded_at"] = rows[-1]["recorded_at"] + 1.0
         extra["typ_gib"] = 1.0
         self.assertTrue(hist.advance([extra], 0.0))
         fresh = History(rows + [extra], cfg)
         self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
-        self.assertIs(hist._private_exact_peaks, windows)
-        self.assertEqual(hist._private_folded, len(hist.rows))
 
-    def test_a_dropped_front_rebuilds_the_private_typicals(self) -> None:
+    def test_a_dropped_front_moves_the_private_typicals(self) -> None:
         rows = _stamp(_prior() + self._adjusted())
         cfg = QueueConfig(private_memory_admission=True)
         hist = History(list(rows), cfg)
         spec = _spec(None)
         hist.shard_private_profile(spec)
-        windows = hist._private_exact_peaks
         cutoff = rows[10]["recorded_at"]
         self.assertTrue(hist.advance([], cutoff))
         fresh = History(rows[10:], cfg)
         self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
         self.assertEqual(hist._private_spread("k|child", "k|f"), fresh._private_spread("k|child", "k|f"))
-        self.assertIsNot(hist._private_exact_peaks, windows)
 
-    def test_a_drop_without_a_private_sample_keeps_the_windows(self) -> None:
+    def test_a_drop_without_a_private_sample_keeps_the_fits(self) -> None:
         plain = [
             _row(f"old|{i}", "old|f", anon=1.0, private=None, mapped=None, source=None)
             for i in range(12)
@@ -585,15 +580,14 @@ class PrivateProfile(unittest.TestCase):
         hist = History(list(rows), cfg)
         spec = _spec(None)
         hist.shard_private_profile(spec)
-        windows = hist._private_exact_peaks
+        fit = hist._private_spread("k|child", "k|f")
         cutoff = rows[len(plain)]["recorded_at"]
         self.assertTrue(hist.advance([], cutoff))
         kept = rows[len(plain):]
         fresh = History(kept, cfg)
         self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
         self.assertEqual(hist._private_spread("k|child", "k|f"), fresh._private_spread("k|child", "k|f"))
-        self.assertIs(hist._private_exact_peaks, windows)
-        self.assertFalse(hist._private_dirty)
+        self.assertIs(hist._private_spread("k|child", "k|f"), fit)
 
     def test_an_advance_does_not_drop_a_fit_whose_version_stands(self) -> None:
         """An advance inside one global-fit bucket leaves that cached fit in place.
