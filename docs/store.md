@@ -18,7 +18,7 @@ SQLite in WAL mode with FTS5 (`busy_timeout` 5 s, `synchronous=NORMAL`, foreign 
 There are two access modes behind one interface (`open_store()`):
 
 1. **Direct** (default): native macOS or Linux, and containers sharing a volume under one kernel, open `state.db` directly.
-2. **Bridge**: with `DASTEAM_URL=http://host:7742` (or `unix:///path/to/dasteam.sock`), commands call `dasteam daemon`, which runs where `state.db` lives and exposes `POST /rpc` (an allowlist of store methods) and `GET /events` (Server-Sent Events that wake listeners). An optional bearer token (`dasteam daemon --token`, `DASTEAM_TOKEN`, or `daemon_token` in `config.toml`) guards it. One store server runs per store (its lock `daemon.lock`); with `[daemon] listen = "HOST:PORT"` in the store's `config.toml`, `dasteam up` starts it ([operations.md](operations.md)). The store server reloads `config.toml` when it changes (all settings except its bind address, bearer token, artifact root, and `git_root`), so changes such as `pin_teams`, `[levels]`, or `[web] as` take effect for remote clients without a restart; a file that fails to load keeps the configuration in use. Use this between a Mac host and Linux containers, and for remote queue workers.
+2. **Bridge**: with `DASTEAM_URL=http://host:7742` (or `unix:///path/to/dasteam.sock`), commands call `dasteam daemon`, which runs where `state.db` lives and exposes `POST /rpc` (an allowlist of store methods), `GET /events` (Server-Sent Events that wake listeners), `PUT`/`GET /blob` (queue attempt files), and `PUT`/`GET /artifact` (message, truncated-body and task attachments). An optional bearer token (`dasteam daemon --token`, `DASTEAM_TOKEN`, or `daemon_token` in `config.toml`) guards it. One store server runs per store (its lock `daemon.lock`); with `[daemon] listen = "HOST:PORT"` in the store's `config.toml`, `dasteam up` starts it ([operations.md](operations.md)). The store server reloads `config.toml` when it changes (all settings except its bind address, bearer token, artifact root, and `git_root`), so changes such as `pin_teams`, `[levels]`, or `[web] as` take effect for remote clients without a restart; a file that fails to load keeps the configuration in use. Use this between a Mac host and Linux containers, and for remote queue workers.
 
 An explicit `--home` names a store: only `--url` or that home's own `config.toml` makes it remote, so `DASTEAM_URL` and the user config's `url` never redirect a command given a home. `dasteam up` hands each service it starts its own resolved home and endpoint.
 
@@ -60,7 +60,7 @@ Opening the store migrates it forward in place under `PRAGMA user_version`, in o
 
 ## Artifacts
 
-A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) and replaced by a preview, the path and its SHA-256; `--attach FILE` stores attachments the same way. `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. The paths are the side's that keeps them; no path is translated between machines.
+A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) on the store host and replaced by a preview, the portable relative path and its SHA-256; `msg send --attach FILE` stores attachments the same way, uploading bytes through `PUT /artifact` when connected to a remote store server (size-capped by `artifact_max_bytes`, default 64 MiB, and guarded by the daemon bearer token). `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. Readers print a local filesystem path only when the file is readable under their own `artifacts_dir`; otherwise `msg read`, `msg check`, `msg wait` and `msg task show` direct them to `msg artifact <id or path> [-o FILE]`, which fetches the bytes through `GET /artifact` (rejecting path traversal and symlinks). The dashboard serves artifact previews and raw downloads through `/api/artifact/file` and `/api/artifact/raw` over either a local or remote store.
 
 ## Queries
 
@@ -78,6 +78,7 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `timezone` | | Time zone for times in mail and alerts (also `DASTEAM_TZ`) |
 | `cache_warm_s` | 240 | Idle seconds after which a session's prompt cache counts as cold |
 | `inline_body_limit`, `wait_inline_budget` | 4096, 2048 | Bytes of a body stored inline; of a wake printed inline |
+| `artifact_max_bytes` | 67108864 (64 MiB) | Maximum size in bytes of an uploaded artifact (`PUT /artifact`, `msg send --attach`) |
 | `wait_debounce_s`, `wait_max_debounce_s` | 2, 5 | Burst coalescing of `msg wait` |
 | `listener_stale_s`, `who_stale_s` | 90, 1500 | A listener's heartbeat age at which it is gone; activity age at which a member is silent |
 | `allow_unsafe_fs` | false | See above |

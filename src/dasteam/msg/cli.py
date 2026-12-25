@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -37,11 +38,14 @@ from .. import identity
 from ..cli_common import StrictParser, run
 from ..util import (
     host_name,
+    NotFound,
     STAFFING_ROLES,
+    UnknownMethod,
     VALID_ROLES,
     VALID_TASK_KINDS,
     VALID_TASK_STATES,
     UsageError,
+    atomic_write_bytes,
     fmt_age,
     fmt_ts,
     now_ts,
@@ -60,6 +64,7 @@ from .service import (
     TRANSIENT_STORE_ERRORS,
     WaitBackoff,
     export_topic_markdown,
+    format_artifact_line,
     format_delivery_batch,
     format_message_full,
     format_message_headline,
@@ -685,6 +690,11 @@ def build_parser() -> MsgParser:
     prd = sub.add_parser("read", help="read specific message ID(s) in full")
     prd.add_argument("ids", type=int, nargs="+")
 
+    # artifact
+    part = sub.add_parser("artifact", help="fetch a stored artifact by ID or relative path (stdout or -o FILE)")
+    part.add_argument("ref", help="artifact ID (e.g. 12) or relative path")
+    part.add_argument("-o", "--out", metavar="FILE", help="write artifact bytes to FILE instead of stdout")
+
     # thread
     pth = sub.add_parser("thread", help="show full reply thread for message ID")
     pth.add_argument("message_id", type=int)
@@ -1191,11 +1201,12 @@ def cmd_send(*, args, cmd, config, store, tz) -> int | None:
 
     attachments: list[dict[str, Any]] = []
     if args.attach:
-        from ..store.artifacts import ArtifactStore
-
-        astore = ArtifactStore(config)
+        art_topic = args.team or topic
         for pth in args.attach:
-            attachments.append(astore.store_file(topic, pth))
+            src_p = Path(pth).expanduser().resolve()
+            if not src_p.is_file():
+                raise UsageError(f"attachment file not found: {pth}")
+            attachments.append(store.put_artifact(topic=art_topic, name=src_p.name, src=src_p))
 
     common: dict[str, Any] = dict(
         topic=topic,
@@ -1311,6 +1322,7 @@ def cmd_check(*, args, cmd, config, store, tz) -> int | None:
                 headlines_only=args.headlines,
                 inline_budget=config.wait_inline_budget,
                 tz=tz,
+                config=config,
             ),
         )
     )
@@ -1390,6 +1402,7 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
                         headlines_only=args.headlines,
                         inline_budget=config.wait_inline_budget,
                         tz=tz,
+                        config=config,
                     ),
                 )
             )
@@ -1544,7 +1557,39 @@ def cmd_read(*, args, cmd, config, store, tz) -> int | None:
     if args.json:
         _emit_json(msgs)
     else:
-        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz) for m in msgs)))
+        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz, config=config) for m in msgs)))
+    return 0
+
+
+def cmd_artifact(*, args, cmd, config, store, tz) -> int | None:
+    """`artifact`."""
+    try:
+        art = store.get_artifact(args.ref)
+    except NotFound as e:
+        raise UsageError(str(e)) from None
+    data = bytes(art["data"])
+    meta = {k: art[k] for k in ("id", "message_id", "path", "name", "sha256", "size_bytes", "kind")}
+    if args.out and args.out != "-":
+        out_path = Path(args.out).expanduser()
+        atomic_write_bytes(out_path, data)
+        if args.json:
+            _emit_json({**meta, "out": str(out_path)})
+        else:
+            print(f"wrote {len(data)}B to {out_path}")
+        return 0
+    if args.json:
+        try:
+            _emit_json({**meta, "text": data.decode("utf-8")})
+        except UnicodeDecodeError:
+            _emit_json({**meta, "data_base64": base64.b64encode(data).decode("ascii")})
+        return 0
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        sys.stdout.write(data.decode("utf-8", errors="replace"))
+        sys.stdout.flush()
     return 0
 
 
@@ -1557,7 +1602,7 @@ def cmd_thread(*, args, cmd, config, store, tz) -> int | None:
         for m in msgs:
             print(_linkify_tty(config, format_message_headline(m, tz)))
     else:
-        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz) for m in msgs)))
+        print(_linkify_tty(config, "\n\n".join(format_message_full(m, tz, config=config) for m in msgs)))
     return 0
 
 
@@ -1577,7 +1622,7 @@ def cmd_search(*, args, cmd, config, store, tz) -> int | None:
         _emit_json(msgs)
     else:
         for m in msgs:
-            rendered = format_message_full(m, tz) if args.full else format_message_headline(m, tz)
+            rendered = format_message_full(m, tz, config=config) if args.full else format_message_headline(m, tz)
             print(_linkify_tty(config, rendered))
     return 0
 
@@ -1663,8 +1708,17 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
         return 0
     if args.task_cmd == "show":
         t = store.get_task(task_id=args.task_id)
+        task_arts: list[tuple[int, dict[str, Any]]] = []
+        try:
+            tm = store.task_messages(task_id=args.task_id, limit=50)
+            for m in tm.get("messages") or []:
+                for a in m.get("artifacts") or []:
+                    task_arts.append((int(m["id"]), a))
+        except UnknownMethod:
+            pass
         if args.json:
-            _emit_json(t)
+            out_t = {**t, "artifacts": [{**a, "message_id": mid} for mid, a in task_arts]} if task_arts else t
+            _emit_json(out_t)
         else:
             lines = [
                 _task_line(t),
@@ -1674,6 +1728,8 @@ def cmd_task(*, args, cmd, config, store, tz) -> int | None:
                 lines.append(f"  {t['summary']}")
             for k, v in (t.get("brief") or {}).items():
                 lines.append(f"  {k}: {v}")
+            for mid, a in task_arts:
+                lines.append(format_artifact_line(a, config=config, msg_id=mid))
             for e in t["events"]:
                 lines.append(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
             print(_linkify_tty(config, "\n".join(lines)))
@@ -1801,6 +1857,7 @@ COMMANDS = {
     "unread": cmd_unread,
     "ask-owner": cmd_ask_owner,
     "read": cmd_read,
+    "artifact": cmd_artifact,
     "thread": cmd_thread,
     "search": cmd_search,
     "task": cmd_task,

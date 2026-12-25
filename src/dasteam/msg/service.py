@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
+from ..store.artifacts import is_locally_readable
 from ..store.client import RemoteStore
 from ..store.common import classify_peer_listeners
 from ..store.db import LocalStore
@@ -153,16 +154,48 @@ def format_message_headline(m: dict[str, Any], tz: str | None = None) -> str:
     )
 
 
-def format_message_full(m: dict[str, Any], tz: str | None = None) -> str:
+def format_artifact_line(
+    a: dict[str, Any],
+    *,
+    config: DasteamConfig | None = None,
+    msg_id: int | None = None,
+) -> str:
+    """Format an artifact line: filesystem path only when readable here, else `msg artifact`."""
+    rel = str(a.get("path") or "")
+    local: Path | None = None
+    if config is not None and rel:
+        local = is_locally_readable(config, rel)
+    elif a.get("resolved_path"):
+        cand = Path(str(a["resolved_path"]))
+        try:
+            if cand.is_file() and os.access(cand, os.R_OK):
+                local = cand
+        except OSError:
+            local = None
+    aid = a.get("id")
+    kind = a.get("kind", "file")
+    tag = f"{kind} #{aid}" if aid is not None else str(kind)
+    size = a.get("size_bytes", 0)
+    sha = str(a.get("sha256") or "")[:12]
+    msg_s = f" msg:#{msg_id}" if msg_id is not None else ""
+    if local is not None:
+        return f"  artifact[{tag}]: {local} ({size}B sha256={sha}{msg_s})"
+    fetch_ref = str(aid) if aid is not None else rel
+    return f"  artifact[{tag}]: {rel} ({size}B sha256={sha}{msg_s}) — fetch: msg artifact {fetch_ref}"
+
+
+def format_message_full(
+    m: dict[str, Any],
+    tz: str | None = None,
+    *,
+    config: DasteamConfig | None = None,
+) -> str:
     lines = [format_message_headline(m, tz)]
     body = (m.get("body") or "").strip()
     if body and body != m.get("subject"):
         lines.append(body)
     for a in m.get("artifacts") or []:
-        lines.append(
-            f"  artifact[{a.get('kind', 'file')}]: {a.get('resolved_path', a['path'])} "
-            f"({a['size_bytes']}B sha256={a['sha256'][:12]})"
-        )
+        lines.append(format_artifact_line(a, config=config))
     acks = m.get("acks") or []
     if acks:
         ack_str = ", ".join(
@@ -179,6 +212,7 @@ def format_delivery_batch(
     headlines_only: bool = False,
     inline_budget: int = 2048,
     tz: str | None = None,
+    config: DasteamConfig | None = None,
 ) -> str:
     """Token-budgeted formatter: inline short batches (avoiding double-reads), headlines for large bursts."""
     if not messages:
@@ -194,7 +228,7 @@ def format_delivery_batch(
         if use_headlines:
             parts.append(format_message_headline(m, tz))
         else:
-            parts.append(format_message_full(m, tz))
+            parts.append(format_message_full(m, tz, config=config))
 
     if use_headlines:
         parts.append(f"-- {len(messages)} messages ({total_bytes}B); pull details with `msg read <id...>`")
