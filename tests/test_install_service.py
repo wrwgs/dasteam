@@ -65,6 +65,29 @@ class TestInstallService(unittest.TestCase):
         parsed_no_managed = plistlib.loads(xml_no_managed.encode("utf-8"))
         self.assertEqual(parsed_no_managed["ProgramArguments"], ["/bin/zsh", "-lc", "dasteam up"])
 
+    def test_the_workers_unit_delegates_its_cgroup(self) -> None:
+        unit = service.render_systemd_unit(user="worker", queue_cmd="/opt/dasteam/bin/queue")
+        lines = unit.splitlines()
+        # The worker moves itself into `<unit>/dasteam/ctl`: the unit's cgroup is its own, with the
+        # controllers, and systemd starts the worker below it, so that a restart does not fail while
+        # a shard of the stopped worker runs (219/CGROUP).
+        self.assertIn("Delegate=yes", lines)
+        self.assertIn(f"DelegateSubgroup={service.DELEGATE_SUBGROUP}", lines)
+        self.assertNotEqual(service.DELEGATE_SUBGROUP, "dasteam")  # the worker's own name for its subgroup
+        self.assertIn("User=worker", lines)
+        self.assertIn("ExecStart=/opt/dasteam/bin/queue worker --queue default", lines)
+        self.assertNotIn("--host-cgroups", unit)  # host_cgroups is the home's config, not a flag
+        self.assertIn("KillMode=process", lines)  # a restart leaves the running shards
+
+    def test_the_guidance_prints_the_unit_it_does_not_install(self) -> None:
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(service.shutil, "which", return_value="/opt/dasteam/bin/queue"), \
+                mock.patch.object(service.getpass, "getuser", return_value="worker"):
+            lines = service.linux_guidance()
+        self.assertIn("  [Service]", lines)
+        self.assertIn("  DelegateSubgroup=main", lines)
+        self.assertIn("  ExecStart=/opt/dasteam/bin/queue worker --queue default", lines)
+
     def test_macos_service_dry_run_install_and_remove(self) -> None:
         plist_path = self.user_home / "Library" / "LaunchAgents" / f"{service.DEFAULT_LABEL}.plist"
         uid = os.getuid()
@@ -154,6 +177,7 @@ class TestInstallService(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn("dasteam up && dasteam managed restore --all", out)
             self.assertIn("bin/dasteam-cgroup-setup", out)
+            self.assertIn("Delegate=yes", out)  # the unit a systemd host runs its worker in
             self.assertFalse((self.user_home / "Library").exists())
             run_mock.assert_not_called()
 

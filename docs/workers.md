@@ -136,7 +136,7 @@ delegates its cgroup and names a subgroup to start in:
 ```
 [Service]
 User=worker
-ExecStart=/path/to/queue worker --host-cgroups
+ExecStart=/path/to/queue worker --queue default
 Restart=always
 KillMode=process
 Delegate=yes
@@ -148,6 +148,16 @@ runs the shards under `<unit>/dasteam/work`; it writes nothing outside the unit.
 but `dasteam` will do. Without `DelegateSubgroup=` the worker says so and uses process groups:
 systemd could not start the unit again while a shard of the stopped worker still runs
 (`219/CGROUP`).
+
+`dasteam install --service` prints this unit on Linux (for the current user and `queue` on `PATH`),
+with `ExecStart=<queue> worker --queue default`: the worker owns its host's queue cgroups through
+`[local] host_cgroups = true` in its home's `config.toml`, not through a flag. It writes and installs
+nothing. A host's root cgroup is systemd's, and holds the kernel's own
+threads, which no write moves, so `bin/dasteam-cgroup-setup` does not set it up: on a host it
+refuses (exit 1, nothing written, no sudo) and points here. Run by the unit (`ExecStartPre=`), it
+reports the controllers systemd delegated and writes nothing: the worker does the rest. A
+container (its own pid namespace and cgroup root) keeps the root-cgroup setup above. Before
+systemd 254 there is no `DelegateSubgroup=`: the worker uses process groups, without memory caps.
 
 ## Capabilities
 
