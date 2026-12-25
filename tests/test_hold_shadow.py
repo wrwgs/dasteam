@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""A hold waits for the planned ends of the running shards (docs/scheduling.md, "The scheduler").
+"""A hold waits for the expected ends of the running shards (docs/scheduling.md, "The scheduler").
 Placement takes no running shard to end in less than 5 s; with that in a hold's shadow time, every
 shard of 5 s or less ended "before the held shard could start", in each tick anew, and a machine
 full of them never freed the room held. Plans over a simulated full machine, and single plans."""
@@ -64,6 +64,12 @@ class TestOnAFullMachine(unittest.TestCase):
         assert waited is not None, "not started in 300 s"
         self.assertLessEqual(waited, 8.0)  # what runs has ended; nothing took its place
 
+    def test_nor_do_tasks_that_run_three_times_their_plan(self) -> None:
+        # Each is taken to run as long again as it has, so some still pass the hold, but not for ever.
+        waited = _started_after(4.9, 15.0)
+        assert waited is not None, "not started in 300 s"
+        self.assertLessEqual(waited, 19.0)
+
 
 class TestOnePlan(unittest.TestCase):
     def _shadow(self, running: list[RunningShardView], task_s: float) -> tuple[float | None, int]:
@@ -76,23 +82,16 @@ class TestOnePlan(unittest.TestCase):
         self.assertEqual(self._shadow(ends, 2.9), (3.0, 2))
         self.assertEqual(self._shadow(ends, 3.1), (3.0, 0))
 
-    def test_a_shard_past_its_plan_is_taken_to_end_now(self) -> None:
-        late = [_run("old", f"r{i}", NOW - 50.0, expected_s=40.0) for i in range(CORES - 2)]
-        self.assertEqual(self._shadow(late, 0.5), (0.0, 0))
-        # What leaves `big` its room starts all the same.
-        res = _plan([_held(cores=8), _tasks(20, 30.0)], late[:7])
-        self.assertEqual({c.shard_id for c in res.starts} >= {"big"}, True)
-
     def test_a_timeout_ends_a_shard_before_its_plan(self) -> None:
         r = dataclasses.replace(_run("old", "r", NOW - 10.0, expected_s=60.0), timeout_s=30.0)
-        self.assertEqual([r.planned_remaining_s(NOW + s) for s in (0.0, 19.0, 21.0)], [20.0, 1.0, 0.0])
+        self.assertEqual([r.remaining_s(NOW + s, 0.0) for s in (0.0, 19.0, 21.0)], [20.0, 1.0, 0.0])
 
     def test_placement_keeps_its_least_remaining_time(self) -> None:
         late = [_run("old", f"r{i}", NOW - 39.0, expected_s=40.0) for i in range(CORES)]
         self.assertEqual({r.remaining_s(NOW) for r in late}, {5.0})
         res = _plan([_held()], late)
         self.assertEqual((res.shadow_s, res.placed[("j", "big")]["start_s"]), (1.0, 5.0))
-        self.assertEqual(_full(NOW)[0].remaining_s(NOW), _full(NOW)[0].planned_remaining_s(NOW))
+        self.assertEqual(_full(NOW)[0].remaining_s(NOW), _full(NOW)[0].remaining_s(NOW, 0.0))
 
 
 if __name__ == "__main__":
