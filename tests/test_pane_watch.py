@@ -67,6 +67,7 @@ class TestTmuxScreen(unittest.TestCase):
 
     def test_pane_watcher_paths_never_call_send_keys(self) -> None:
         for rel in (
+            "src/dasteam/managed/tmux.py",
             "src/dasteam/managed/bridge.py",
             "src/dasteam/adapters/screen.py",
             "src/dasteam/daemon/monitor.py",
@@ -74,29 +75,6 @@ class TestTmuxScreen(unittest.TestCase):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("send-keys", text, rel)
             self.assertNotIn("send_keys", text, rel)
-        import ast
-
-        tmux_src = (ROOT / "src/dasteam/managed/tmux.py").read_text(encoding="utf-8")
-        lines = tmux_src.splitlines()
-        tree = ast.parse(tmux_src)
-        allowed = {"leave_copy_mode", "scroll"}
-        checked = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "screen":
-                checked.add("screen")
-                body = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                self.assertNotIn("send-keys", body)
-                self.assertNotIn("send_keys", body)
-            elif isinstance(node, ast.ClassDef) and node.name == "TmuxControlWatcher":
-                checked.add("TmuxControlWatcher")
-                body = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                self.assertNotIn("send-keys", body)
-                self.assertNotIn("send_keys", body)
-            elif isinstance(node, ast.FunctionDef) and node.name not in allowed:
-                body = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                self.assertNotIn("send-keys", body, f"tmux.py:{node.name}")
-                self.assertNotIn("send_keys", body, f"tmux.py:{node.name}")
-        self.assertEqual(checked, {"screen", "TmuxControlWatcher"})
 
 
 class TestRecordedScreenFixtures(unittest.TestCase):
