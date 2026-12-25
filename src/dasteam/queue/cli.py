@@ -46,6 +46,7 @@ from ..util import (
 )
 from . import attempt_files, blocked, cache_prune, capabilities, checks, results, source
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, TICK_JOBS, Dispatcher
+from .gittree import toplevel
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
     REMOTE_IGNORED,
@@ -509,14 +510,17 @@ def _submit_manifest(
     rules_graph: QueueGraph | None,
     remote_ignored: bool,
     submitted: dict[str, Any],
+    shell_env: Mapping[str, str] | None = None,
 ) -> int:
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
     (`jobs.submitted`). `machine`: this machine's name (`[machine] name`), where the job's
     results are applied (`source["machine"]`). `token`: the store server's, for an http(s) `remote`
-    (`gittree.remote_env`). Waiting, it reads the machine names before it queues (`display_names`:
-    the brief names the pin's host by its current name)."""
+    (`gittree.remote_env`). `shell_env`: the submitter's variables a recipe's compilation put into
+    every shard (`QueueGraph.compile_raw`), which the shards do not state. Waiting, it reads the
+    machine names before it queues (`display_names`: the brief names the pin's host by its current
+    name)."""
     names = display_names(store, "queue") if args.wait else None
     who = _resolve_who(store, args.who)
     if "." in who and (why := unserved(store, who, store.get_session(agent=who))):
@@ -563,6 +567,8 @@ def _submit_manifest(
     reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
     if reasons:
         manifest["reasons"] = reasons
+    env_names = rules_graph.project_env_names() if rules_graph is not None else []
+    stated = checks.host_paths(manifest, env_names, shell_env)
     if rules_graph is not None:  # the project's variables as the submitter has them, or absent
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
@@ -592,9 +598,12 @@ def _submit_manifest(
     except source.GitError as e:
         raise UsageError(f"cannot tell which of the job's writes come back as results ({e}); "
                          "the job is not queued") from None
-    refused = checks.submit_refusals(manifest, unreturned)
+    refused = checks.submit_refusals(manifest, unreturned, stated)
     if refused:
         raise UsageError("; ".join(refused) + "; the job is not queued")
+    carried = checks.carried_env_note(checks.host_paths(manifest, env_names), stated, checks.repository_roots(manifest))
+    if carried:
+        notes.append(carried)
     stamp_host = link_host()
     if label:
         label = stamp_local_paths(label, stamp_host)
@@ -1366,6 +1375,19 @@ def cmd_graph(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     return 0
 
 
+def _env_refusals(manifest: dict[str, Any], graph: QueueGraph | None) -> list[str]:
+    """Why submit would refuse the paths of this machine that `manifest`, not submitted, states for
+    the variables of `graph` (`checks.env_refusals`): the job's repositories are the checkouts that
+    hold its workspace and the values of the `[repositories]` variables, stated or the submitter's."""
+    stated = checks.host_paths(manifest, graph.project_env_names() if graph is not None else ())
+    if graph is None or not stated:
+        return []
+    named = {str(v) for var in graph.repositories.values()
+             for v in (os.environ.get(var), *((sh.get("env") or {}).get(var) for sh in manifest["shards"])) if v}
+    workspace = str(manifest["workspace"])
+    return checks.env_refusals(stated, [workspace, *(top for p in (workspace, *sorted(named)) if (top := toplevel(p)[0]))])
+
+
 def cmd_validate(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`validate`."""
     raw, base = load_manifest_data(args.file)
@@ -1378,6 +1400,9 @@ def cmd_validate(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         history_lookup=hist,
         capabilities=_defined_capabilities(store, queue_name),
     )
+    refused = [] if args.no_check_paths else _env_refusals(norm, _rules_graph(args, bg, norm["workspace"]))
+    if refused:
+        raise UsageError("; ".join(refused) + "; submit would refuse the job")
     if args.json:
         print(json.dumps({"manifest": norm, "warnings": warns}, indent=2))
     else:
@@ -1405,7 +1430,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
         token=config.daemon_token, machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
-        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
+        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw, shell_env=raw["env"],
     )
 
 
