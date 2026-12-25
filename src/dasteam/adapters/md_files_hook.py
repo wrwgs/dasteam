@@ -58,9 +58,11 @@ def md_files_command(bin_cmd: str, cli: str) -> str:
     """Shell-filtered PostToolUse command: starts Python only for handled tools whose stdin names `.md`/`.markdown`."""
     match_target = '"$t"' if cli == "claude" else '".$t"'
     tool_pat = _tool_case_pattern(cli)
+    # Keep '{' out of ${p#...}: zsh parses unquoted '{' inside a parameter expansion as nested braces.
     return (
         'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
-        't=${p#*[{, ]\'"tool_name"\'}; '
+        "o='{'; "
+        't=${p#*[$o, ]\'"tool_name"\'}; '
         'if [ "$t" != "$p" ]; then '
         't=${t#"${t%%[! ]*}"}; '
         'case "$t" in :*) '

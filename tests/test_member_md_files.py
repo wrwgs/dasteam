@@ -27,7 +27,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from dasteam.adapters.install import install_cli_integrations
+from dasteam.adapters.install import install_cli_integrations, install_project
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
@@ -451,9 +451,50 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
             self.assertEqual(self._run_hook(payload, cli="claude"), "")
             self.assertLess(time.monotonic() - begin, 4)  # the database's own limit is 5 s
 
+    def _hook_shells(self) -> list[tuple[str, str]]:
+        """Shells used to verify installed hook commands: sh, bash, and zsh when present (mandatory on macOS).
+
+        Never calls `skipTest` when zsh is absent on Linux so `scripts/suite-shards --run` sees zero unexplained skips.
+        """
+        sh_path = shutil.which("sh") or "/bin/sh"
+        self.assertTrue(Path(sh_path).is_file(), f"POSIX sh not found at {sh_path}")
+        bash_path = shutil.which("bash")
+        self.assertIsNotNone(bash_path, "bash must be available")
+        assert bash_path is not None
+        shells: list[tuple[str, str]] = [("sh", sh_path), ("bash", bash_path)]
+        zsh_path = shutil.which("zsh")
+        if sys.platform == "darwin":
+            self.assertIsNotNone(zsh_path, "zsh must be available on macOS")
+        if zsh_path is not None:
+            shells.append(("zsh", zsh_path))
+        return shells
+
+    @staticmethod
+    def _collect_hook_commands(root: Path, rel_paths: tuple[str, ...]) -> list[tuple[str, str]]:
+        found: list[tuple[str, str]] = []
+
+        def walk(obj: object, prefix: str) -> None:
+            if isinstance(obj, dict):
+                cmd = obj.get("command")
+                if isinstance(cmd, str):
+                    found.append((prefix, cmd))
+                for k, v in obj.items():
+                    if k != "command":
+                        walk(v, f"{prefix}.{k}")
+            elif isinstance(obj, list):
+                for idx, item in enumerate(obj):
+                    walk(item, f"{prefix}[{idx}]")
+
+        for rel in rel_paths:
+            path = root / rel
+            if path.is_file():
+                walk(json.loads(path.read_text(encoding="utf-8")), rel)
+        return found
+
     def test_codex_shell_filter_rejects_non_file_tools_and_allows_md_tools(self) -> None:
         from dasteam.adapters.md_files_hook import md_files_command
 
+        shells = self._hook_shells()
         marker = self.tmp / "sentinel_started"
         sentinel = self.tmp / "fake-dasteam"
         sentinel.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8")
@@ -512,19 +553,22 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
                 json.dumps({"session_id": "c-sid", "tool_response": "apply_patch README.md"}),
             ),
         ]
-        for label, raw in non_file_payloads:
-            with self.subTest(rejected=label):
-                res = subprocess.run(["/bin/sh", "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
-                self.assertEqual((res.returncode, res.stderr), (0, ""))
-                self.assertFalse(marker.exists(), f"shell filter started Python for {label}")
+        for sh_name, sh_path in shells:
+            for label, raw in non_file_payloads:
+                with self.subTest(shell=sh_name, rejected=label):
+                    res = subprocess.run([sh_path, "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
+                    self.assertEqual((res.returncode, res.stderr), (0, ""))
+                    self.assertFalse(marker.exists(), f"{sh_name} shell filter started Python for {label}")
 
         # Claude shell filter also rejects non-file tools (e.g. Bash/NotebookEdit) mentioning .md.
         claude_probe = md_files_command(shlex.quote(str(sentinel)), "claude")
-        for tool in ("Bash", "NotebookEdit", "Grep"):
-            raw = json.dumps({"session_id": "p-sid", "tool_name": tool, "tool_response": "README.md"})
-            res = subprocess.run(["/bin/sh", "-c", claude_probe], input=raw, capture_output=True, text=True, timeout=15)
-            self.assertEqual((res.returncode, res.stderr), (0, ""))
-            self.assertFalse(marker.exists(), f"claude shell filter started Python for {tool}")
+        for sh_name, sh_path in shells:
+            for tool in ("Bash", "NotebookEdit", "Grep"):
+                with self.subTest(shell=sh_name, claude_rejected=tool):
+                    raw = json.dumps({"session_id": "p-sid", "tool_name": tool, "tool_response": "README.md"})
+                    res = subprocess.run([sh_path, "-c", claude_probe], input=raw, capture_output=True, text=True, timeout=15)
+                    self.assertEqual((res.returncode, res.stderr), (0, ""))
+                    self.assertFalse(marker.exists(), f"{sh_name} claude shell filter started Python for {tool}")
 
         # Real Codex .md tools pass the shell filter, invoke bin/dasteam, and record the files.
         work = self.tmp / "codex-filter-work"
@@ -537,6 +581,18 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
             "*** End Patch\n"
         )
         real_payloads: list[tuple[str, str]] = [
+            (
+                "apply_patch compact with tool_name first right after {",
+                json.dumps(
+                    {
+                        "tool_name": "apply_patch",
+                        "session_id": "c-sid",
+                        "cwd": str(work),
+                        "tool_input": {"patch": "*** Begin Patch\n*** Add File: first.md\n+# hi\n*** End Patch\n"},
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
             (
                 "apply_patch compact with tool_input before tool_name",
                 json.dumps(
@@ -581,47 +637,195 @@ class TestMemberMdFilesHookAndInstall(unittest.TestCase):
             ),
         ]
         for label, raw in real_payloads:
-            with self.subTest(allowed=label):
-                marker.unlink(missing_ok=True)
-                res_probe = subprocess.run(["/bin/sh", "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
-                self.assertEqual((res_probe.returncode, res_probe.stderr), (0, ""))
-                self.assertTrue(marker.exists(), f"shell filter dropped real Codex tool: {label}")
+            for sh_name, sh_path in shells:
+                with self.subTest(shell=sh_name, allowed=label):
+                    marker.unlink(missing_ok=True)
+                    res_probe = subprocess.run([sh_path, "-c", codex_probe], input=raw, capture_output=True, text=True, timeout=15)
+                    self.assertEqual((res_probe.returncode, res_probe.stderr), (0, ""))
+                    self.assertTrue(marker.exists(), f"{sh_name} shell filter dropped real Codex tool: {label}")
 
-                res_real = subprocess.run(["/bin/sh", "-c", codex_real], input=raw, capture_output=True, text=True, timeout=30)
-                self.assertEqual((res_real.returncode, res_real.stderr, res_real.stdout), (0, "", ""))
+            res_real = subprocess.run([shells[-1][1], "-c", codex_real], input=raw, capture_output=True, text=True, timeout=30)
+            self.assertEqual((res_real.returncode, res_real.stderr, res_real.stdout), (0, "", ""))
 
         rows = {r["path"]: r for r in self.store.list_member_md_files(agent="Mars")}
+        first_p = str((work / "first.md").resolve(strict=False))
         patched_p = str((work / "patched.md").resolve(strict=False))
         written_p = str((work / "written.md").resolve(strict=False))
         edited_p = str((work / "edited.markdown").resolve(strict=False))
         read_p = str((work / "read.md").resolve(strict=False))
-        self.assertEqual(set(rows), {patched_p, written_p, edited_p, read_p})
+        self.assertEqual(set(rows), {first_p, patched_p, written_p, edited_p, read_p})
+        self.assertTrue(rows[first_p]["created"])
         self.assertTrue(rows[patched_p]["created"])
         self.assertTrue(rows[written_p]["created"])
         self.assertIsNotNone(rows[edited_p]["last_write_at"])
         self.assertIsNone(rows[read_p]["last_write_at"])
         self.assertIsNotNone(rows[read_p]["last_read_at"])
 
-        # Upgrading an existing PR #373 Codex hook via dasteam install updates it in-place (no duplicate).
-        upgrade_home = self.tmp / "upgrade-home"
-        codex_hooks = upgrade_home / ".codex" / "hooks.json"
-        codex_hooks.parent.mkdir(parents=True)
-        old_cmd = (
-            'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
-            f"printf '%s' \"$p\" | {shlex.quote(str(BIN))} hook md-files codex;; esac"
+        # Upgrading an existing PR #373 or broken-zsh md-files hook via dasteam install updates in-place (no duplicate).
+        for cli_name, cfg_rel, old_cmd in (
+            (
+                "codex",
+                ".codex/hooks.json",
+                'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
+                't=${p#*[{, ]\'"tool_name"\'}; '
+                f"printf '%s' \"$p\" | {shlex.quote(str(BIN))} hook md-files codex;; esac",
+            ),
+            (
+                "claude",
+                ".claude/settings.json",
+                'p=$(cat); case "$p" in *.[mM][dD]*|*.[mM][aA][rR][kK][dD][oO][wW][nN]*) '
+                't=${p#*[{, ]\'"tool_name"\'}; '
+                f"printf '%s' \"$p\" | {shlex.quote(str(BIN))} hook md-files claude;; esac",
+            ),
+        ):
+            upgrade_home = self.tmp / f"upgrade-{cli_name}"
+            hooks_file = upgrade_home / cfg_rel
+            hooks_file.parent.mkdir(parents=True)
+            hooks_file.write_text(
+                json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": old_cmd, "timeout": 10}]}]}}),
+                encoding="utf-8",
+            )
+            first = install_cli_integrations([cli_name], home_dir=upgrade_home)
+            self.assertIn(f"{cli_name} PostToolUse md-files hook updated", "\n".join(first))
+            cfg = json.loads(hooks_file.read_text(encoding="utf-8"))
+            entries = [e for e in cfg["hooks"]["PostToolUse"] if f"hook md-files {cli_name}" in e["hooks"][0]["command"]]
+            self.assertEqual(len(entries), 1)
+            self.assertNotEqual(entries[0]["hooks"][0]["command"], old_cmd)
+            second = install_cli_integrations([cli_name], home_dir=upgrade_home)
+            self.assertIn(f"{cli_name} PostToolUse md-files hook unchanged", "\n".join(second))
+
+    def test_every_installed_hook_command_runs_under_sh_bash_and_zsh(self) -> None:
+        shells = self._hook_shells()
+        fake_home = self.tmp / "installed-hooks-home"
+        fake_proj = self.tmp / "installed-hooks-proj"
+        work = self.tmp / "installed-hooks-work"
+        pybin = self.tmp / "pybin"
+        for d in (fake_home, fake_proj, work, pybin):
+            d.mkdir(parents=True)
+        (pybin / "python3").symlink_to(sys.executable)
+
+        install_cli_integrations(["all"], home_dir=fake_home)
+        install_project(fake_proj, BIN.parent.parent)
+
+        home_cmds = self._collect_hook_commands(
+            fake_home,
+            (".claude/settings.json", ".codex/hooks.json", ".gemini/config/hooks.json", ".grok/hooks/dasteam.json"),
         )
-        codex_hooks.write_text(
-            json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": old_cmd, "timeout": 10}]}]}}),
-            encoding="utf-8",
+        proj_cmds = self._collect_hook_commands(
+            fake_proj,
+            (".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json"),
         )
-        first = install_cli_integrations(["codex"], home_dir=upgrade_home)
-        self.assertIn("codex PostToolUse md-files hook updated", "\n".join(first))
-        cfg = json.loads(codex_hooks.read_text(encoding="utf-8"))
-        entries = [e for e in cfg["hooks"]["PostToolUse"] if "hook md-files codex" in e["hooks"][0]["command"]]
-        self.assertEqual(len(entries), 1)
-        self.assertNotEqual(entries[0]["hooks"][0]["command"], old_cmd)
-        second = install_cli_integrations(["codex"], home_dir=upgrade_home)
-        self.assertIn("codex PostToolUse md-files hook unchanged", "\n".join(second))
+        all_cmds = [*home_cmds, *proj_cmds]
+        self.assertGreaterEqual(len(home_cmds), 16)
+        self.assertGreaterEqual(len(proj_cmds), 15)
+        for required_suffix in (
+            "hook md-files claude",
+            "hook md-files codex",
+            "hook subagent-guard claude",
+            "hook subagent-guard codex",
+            "hook subagent-guard agy",
+            "hook stop grok",
+        ):
+            self.assertTrue(
+                any(required_suffix in cmd for _, cmd in all_cmds),
+                f"missing installed hook command containing {required_suffix!r}",
+            )
+
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("CLAUDE", "CODEX", "DASTEAM_", "GROK"))
+        }
+        sub_env.update({
+            "HOME": str(fake_home),
+            "DASTEAM_HOME": str(self.home),
+            "DASTEAM_ALLOW_UNSAFE_FS": "1",
+            "DASTEAM_HOST_NAME": "box-hook",
+            "PATH": f"{pybin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        })
+
+        # 1. Syntax-check every installed hook command (home + project) under sh, bash, and zsh.
+        for sh_name, sh_path in shells:
+            for label, cmd in all_cmds:
+                with self.subTest(phase="syntax", shell=sh_name, hook=label):
+                    res = subprocess.run([sh_path, "-n", "-c", cmd], capture_output=True, text=True, timeout=15)
+                    self.assertEqual((res.returncode, res.stderr), (0, ""), f"{sh_name} -n failed for {label}: {cmd}")
+
+        # 2. Execute every unique installed hook command under sh, bash, and zsh against our isolated temp store.
+        seen: dict[str, str] = {}
+        for label, cmd in all_cmds:
+            seen.setdefault(cmd, label)
+
+        for sh_name, sh_path in shells:
+            for cmd, label in seen.items():
+                with self.subTest(phase="exec", shell=sh_name, hook=label):
+                    res = subprocess.run([sh_path, "-c", cmd], input="{}", env=sub_env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((res.returncode, res.stderr), (0, ""), f"{sh_name} failed on {{}} for {label}")
+
+                    if "hook md-files codex" in cmd:
+                        non_file = json.dumps({
+                            "session_id": "c-sid",
+                            "tool_name": "shell_command",
+                            "tool_input": {"command": "ls"},
+                            "tool_response": "README.md\n",
+                        })
+                        res_nf = subprocess.run([sh_path, "-c", cmd], input=non_file, env=sub_env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual((res_nf.returncode, res_nf.stderr, res_nf.stdout), (0, "", ""))
+
+                        md_name = f"installed-{sh_name}-codex.md"
+                        match_payload = json.dumps(
+                            {
+                                "tool_name": "apply_patch",
+                                "session_id": "c-sid",
+                                "cwd": str(work),
+                                "tool_input": {"patch": f"*** Begin Patch\n*** Add File: {md_name}\n+# ok\n*** End Patch\n"},
+                            },
+                            separators=(",", ":"),
+                        )
+                        res_ok = subprocess.run([sh_path, "-c", cmd], input=match_payload, env=sub_env, capture_output=True, text=True, timeout=30)
+                        self.assertEqual((res_ok.returncode, res_ok.stderr, res_ok.stdout), (0, "", ""))
+                        expected_p = str((work / md_name).resolve(strict=False))
+                        self.assertIn(expected_p, {r["path"] for r in self.store.list_member_md_files(agent="Mars")})
+
+                    elif "hook md-files claude" in cmd:
+                        non_file = json.dumps({
+                            "session_id": "p-sid",
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "cat README.md"},
+                            "tool_response": "README.md",
+                        })
+                        res_nf = subprocess.run([sh_path, "-c", cmd], input=non_file, env=sub_env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual((res_nf.returncode, res_nf.stderr, res_nf.stdout), (0, "", ""))
+
+                        md_name = f"installed-{sh_name}-claude.md"
+                        match_payload = json.dumps(
+                            {
+                                "tool_name": "Write",
+                                "session_id": "p-sid",
+                                "cwd": str(work),
+                                "tool_input": {"file_path": md_name},
+                                "tool_response": {"type": "create"},
+                            },
+                            separators=(",", ":"),
+                        )
+                        res_ok = subprocess.run([sh_path, "-c", cmd], input=match_payload, env=sub_env, capture_output=True, text=True, timeout=30)
+                        self.assertEqual((res_ok.returncode, res_ok.stderr, res_ok.stdout), (0, "", ""))
+                        expected_p = str((work / md_name).resolve(strict=False))
+                        self.assertIn(expected_p, {r["path"] for r in self.store.list_member_md_files(agent="Saturn")})
+
+                    elif "hook subagent-guard agy" in cmd:
+                        ordinary = json.dumps({
+                            "conversationId": "a-sid",
+                            "lastUserInput": "Fix it",
+                            "toolCall": {"name": "read_file", "args": {"Path": "/a"}},
+                        })
+                        res_ord = subprocess.run([sh_path, "-c", cmd], input=ordinary, env=sub_env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual((res_ord.returncode, res_ord.stderr, res_ord.stdout), (0, "", ""))
+
+                    elif "hook subagent-guard" in cmd:
+                        ordinary = json.dumps({"session_id": "p-sid", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+                        res_ord = subprocess.run([sh_path, "-c", cmd], input=ordinary, env=sub_env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual((res_ord.returncode, res_ord.stderr, res_ord.stdout), (0, "", ""))
 
 
 class TestBridgeScanFallbackAndDashboardMerge(unittest.TestCase):
