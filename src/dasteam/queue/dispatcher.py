@@ -447,6 +447,10 @@ class Dispatcher:
         self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
+        # For the tick event only: the tick thread's CPU time (ns) at the tick's start and at the end of
+        # each phase, and the times of the plan's functions (`plan(fn_ms=...)`).
+        self._tick_cpu_ns: dict[str, int] = {}
+        self._fn_ms: dict[str, list[float]] = {}
         # By `size_key`, the largest size an attempt had reached when its host's memory ended it, while
         # its job is active: a floor of what the next attempts reserve (`plan(reached=...)`).
         self._reached: dict[tuple[str, str], float] = {}
@@ -2041,16 +2045,26 @@ class Dispatcher:
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick: its phases (below) over one state (`TickState`)."""
         started_ns = time.monotonic_ns()
+        # The whole tick runs in this thread: its own CPU time against the elapsed time says how long it
+        # waited (for a core, the interpreter's lock, the disk, the store), which the process's would
+        # not, since it counts the event and sweep threads as well.
+        cpu_ns = self._tick_cpu_ns = {"start": time.thread_time_ns()}
+        self._fn_ms = {}
         st = self._tick_inputs(drain)
         ends = {"inputs": time.monotonic_ns()}
+        cpu_ns["inputs"] = time.thread_time_ns()
         self._reconcile(st)
         ends["reconcile"] = time.monotonic_ns()
+        cpu_ns["reconcile"] = time.thread_time_ns()
         self._memory_pressure(st)
         ends["memory_pressure"] = time.monotonic_ns()
+        cpu_ns["memory_pressure"] = time.thread_time_ns()
         self._plan_and_start(st)
         ends["plan_and_start"] = time.monotonic_ns()
+        cpu_ns["plan_and_start"] = time.thread_time_ns()
         self._publish_commands(st)
         ends["publish"] = time.monotonic_ns()
+        cpu_ns["publish"] = time.thread_time_ns()
         return self._summaries(st, started_ns, ends)
 
     def _debit_s(self, now: float) -> float:
@@ -3006,6 +3020,7 @@ class Dispatcher:
             reached=self._reached,
             hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
                            for w, ws in st.worker_states.items()),
+            fn_ms=self._fn_ms,
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         if st.est_stats["ms"] > EST_ALERT_MS:
@@ -3221,6 +3236,7 @@ class Dispatcher:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         ends["summaries"] = time.monotonic_ns()
+        self._tick_cpu_ns["summaries"] = time.thread_time_ns()
         tick_ev["duration_ms"] = (ends["summaries"] - started_ns) / 1_000_000
         phase_ms = {}
         previous = started_ns
@@ -3228,6 +3244,9 @@ class Dispatcher:
             phase_ms[phase] = (end - previous) / 1_000_000
             previous = end
         tick_ev["phase_ms"] = phase_ms
+        cpu = list(self._tick_cpu_ns.items())
+        tick_ev["phase_cpu_ms"] = {phase: (end - before) / 1_000_000 for (_, before), (phase, end) in zip(cpu, cpu[1:])}
+        tick_ev["fn_ms"] = {name: [round(wall, 3), round(cpu_ms, 3), calls] for name, (wall, cpu_ms, calls) in self._fn_ms.items()}
         self.events.event("tick", st.now, **tick_ev)
         return tick_summary
 

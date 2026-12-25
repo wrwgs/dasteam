@@ -55,6 +55,7 @@ import operator
 import os
 import re
 import statistics
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -4057,6 +4058,19 @@ class _Placement:
             self.plan.pool_cands = [c for c in self.plan.pool_cands if (c.job_id, c.shard_id) not in unplaceable]
 
 
+def _timed(fn_ms: dict[str, list[float]] | None, name: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """`fn(*args)`; its time is added to `fn_ms[name]` (`plan(fn_ms=...)`)."""
+    if fn_ms is None:
+        return fn(*args)
+    wall, cpu = time.perf_counter(), time.thread_time()
+    got = fn(*args)
+    into = fn_ms.setdefault(name, [0.0, 0.0, 0])
+    into[0] += 1000.0 * (time.perf_counter() - wall)
+    into[1] += 1000.0 * (time.thread_time() - cpu)
+    into[2] += 1
+    return got
+
+
 def plan(
     *,
     jobs: list[dict[str, Any]],
@@ -4071,6 +4085,7 @@ def plan(
     fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
     reached: Mapping[tuple[str, str], float] | None = None,
     hosts_away: bool = False,
+    fn_ms: dict[str, list[float]] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `workers`: the capacity views of the build servers (`queue worker`s, the coordinator's
@@ -4091,7 +4106,9 @@ def plan(
     `reached`: by `size_key`, the size in GiB an attempt of a shard had reached when its host's
     memory ended it: a lower bound of what it needs, on every host.
     `hosts_away`: a worker that was online lately is not in `workers`, so that none of them holds a
-    shard does not say that none can."""
+    shard does not say that none can.
+    `fn_ms`: for the log only, filled with the time of the plan's longest functions: by name, the
+    wall-clock and this thread's CPU milliseconds and the number of calls. No decision reads it."""
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
                  hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, reached=reached, hosts_away=hosts_away)
     p._candidates()
@@ -4101,11 +4118,11 @@ def plan(
     p._admission()
     p._drop_too_large()
     placement = _Placement(p)
-    placement.run()
-    held, shadow_time = p._aged_hold()
+    _timed(fn_ms, "_Placement.run", placement.run)
+    held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
     if held is not None:
         placement.hold(held)
-    p._fair_share(held, shadow_time)
+    _timed(fn_ms, "_fair_share", p._fair_share, held, shadow_time)
     p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, p.res.placed, p.host_why, p._usable)
     return p.res
 

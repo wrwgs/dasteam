@@ -210,6 +210,8 @@ The files are files on the coordinator, beside the artifacts (`<artifacts>/../at
 
 The `tick` event records `duration_ms`, the monotonic elapsed time from entering the dispatcher tick through publishing its summary to the store. The `phase_ms` object splits that same interval into milliseconds spent in `inputs`, `reconcile`, `memory_pressure`, `plan_and_start`, `publish` and `summaries`.
 
+`phase_cpu_ms` gives, for the same phases, the CPU milliseconds of the thread the tick runs in (the whole tick runs in one). What a phase's `phase_ms` has above it, the tick spent waiting: for a core on a busy machine, for the interpreter's lock while another thread of the dispatcher held it, for the disk or the store. The CPU time of the dispatcher's other threads is not in it. `fn_ms` gives the time of the plan's longest functions, all within `plan_and_start`: `_Placement.run` (each ready shard's host), `_aged_hold` and `_fair_share`, each as `[elapsed ms, thread CPU ms, calls]` summed over the tick; a function the plan did not reach (no shard is ready) is absent. Both are for the log only: no decision reads them.
+
 Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval and the managed services included), `services_busy` (the managed services' part of `queue_busy`, off the CPU budget), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
 
 ### Attempt times
