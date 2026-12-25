@@ -8,6 +8,7 @@ fair-share picking."""
 
 from __future__ import annotations
 
+import dataclasses
 import unittest
 from unittest.mock import patch
 from typing import Any
@@ -30,6 +31,11 @@ def _ids(cands: list[Any]) -> list[tuple[str, str]]:
 
 
 class TestCandidates(unittest.TestCase):
+    def test_what_every_waiting_shard_reads_keeps_below_30_fields(self) -> None:
+        """From 30 on every attribute read costs a third more (the note at `_Plan`)."""
+        for cls in (CandidateShard, _Plan):
+            self.assertLess(len(dataclasses.fields(cls)), 30, cls.__name__)
+
     def test_candidate_construction_does_not_index_shards_by_job(self) -> None:
         class CandidateJobId(str):
             def __hash__(self) -> int:

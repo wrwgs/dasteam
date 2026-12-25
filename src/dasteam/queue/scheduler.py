@@ -2100,9 +2100,6 @@ class CandidateShard:
     # Placed where build outputs it needs are not: the time until they are there. It starts nowhere
     # this tick (`host-build`), but ages and may hold room (`_aged_hold`). 0: they are there.
     builds_in_s: float = field(default=0.0, repr=False, compare=False)
-    # The largest size an attempt of it had reached when a memory path of its host ended it (0: none):
-    # it reserves at least that (`est_on`), and starts nowhere with less room.
-    reached_gib: float = 0.0
     # Where it runs once placed: `host`, its job's checkout on the worker; for an apply row
     # (`apply_spec`), `home`: the submitter's workspace, on the worker of its machine.
     tree: str = "host"
@@ -2140,7 +2137,7 @@ class CandidateShard:
             return self.est
         got = self._on.get(worker)
         if got is None:
-            got = self._on[worker] = self.estimator(worker).at_least(self.reached_gib)
+            got = self._on[worker] = self.estimator(worker)
         return got
 
     def item_on(self, worker: str | None) -> tuple[float, ...]:
@@ -2546,8 +2543,7 @@ def _check_admission(
     if cand_load is None:
         cand_load = load_on(cand, worker, cfg)
     if load.committed_with(cand_load) > avail_room_gib:
-        if (w_count > 0 or oversize is None or avail_room_gib - load.committed_gib < max(1.0, cand.reached_gib)
-                or not oversize(cand, worker)):
+        if w_count > 0 or oversize is None or not oversize(cand, worker):
             return "mem"
     if cand.est_on(worker).cores > cpu_avail and w_count > 0:
         return "cpu"
@@ -2922,6 +2918,23 @@ def build_outputs(
 
 
 @dataclass
+class _Reached:
+    """The sizes attempts had reached when their host's memory ended them (`plan(reached=...)`), and
+    what follows for where each shard may start."""
+    gib: Mapping[tuple[str, str], float]  # by `size_key`
+    hosts_away: bool  # `plan(hosts_away=...)`
+    hosts_of: dict[tuple[str, str], tuple[frozenset[str], str | None]] = field(default_factory=dict)  # `_memory_hosts`
+
+    def of(self, job_id: str, sid: str, spec: dict[str, Any]) -> float:
+        """The largest size an attempt of this shard had reached (0: none): it reserves at least that
+        on every host, and starts nowhere with less room."""
+        return self.gib.get(size_key(job_id, sid, spec), 0.0) if self.gib else 0.0
+
+
+# Neither `_Plan` nor `CandidateShard` may have 30 fields: from there on Python keeps an instance's
+# attributes in a dict of its own, and every read of one costs a third more (a plan of 1,400 waiting
+# shards 3 ms).
+@dataclass
 class _Plan:
     """One plan's state (`plan`): its inputs, and what its phases hand on, in their order:
     `_candidates`, `_admission` (the exclusive drain and the job cap), placement (`_Placement`),
@@ -2978,10 +2991,7 @@ class _Plan:
     # starts committed (`_commit`): the fair-share order of placement and picking (`_fair_order`).
     totals: dict[str, dict[str, float]] = field(default_factory=dict)
     provisional: dict[str, float] = field(default_factory=dict)
-    # The size attempts of a shard had reached (`plan(reached=...)`), and `_memory_hosts` by shard.
-    reached: Mapping[tuple[str, str], float] = field(default_factory=dict)
-    hosts_away: bool = False  # `plan(hosts_away=...)`
-    memory_hosts_of: dict[tuple[str, str], tuple[frozenset[str], str | None]] = field(default_factory=dict)
+    reached: _Reached = field(default_factory=lambda: _Reached({}, False))
 
     @classmethod
     def of(
@@ -3025,10 +3035,15 @@ class _Plan:
         ]
         return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
                    hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
-                   jobs_by_id={job["id"]: job for job in jobs}, reached=reached or {}, hosts_away=hosts_away)
+                   jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away))
 
-    def _reached_gib(self, job_id: str, sid: str, spec: dict[str, Any]) -> float:
-        return self.reached.get(size_key(job_id, sid, spec), 0.0) if self.reached else 0.0
+    def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
+        """The estimate of `c` by worker, reserving at least what an attempt of it had reached."""
+        if self.estimate is None:
+            return None
+        got = functools.partial(self.estimate, c)
+        reached = self.reached.of(c.job_id, c.shard_id, c.spec)
+        return got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
 
     def _hosts_of(self, c: CandidateShard) -> list[_WorkerState]:
         """The hosts that may run `c` whatever the load, wherever this plan has placed it."""
@@ -3041,13 +3056,13 @@ class _Plan:
         it starts once nothing else runs (else it would wait forever), unless an attempt of it
         has already outgrown that room."""
         key = (c.job_id, c.shard_id)
-        got = self.memory_hosts_of.get(key)
+        got = self.reached.hosts_of.get(key)
         if got is None:
             hosts = self._hosts_of(c)
             fit = frozenset(w.name for w in hosts if w.fits_when_empty(c, self.cfg))
             most = None if fit else max(hosts, key=lambda w: w.total_room_gib, default=None)
-            got = self.memory_hosts_of[key] = (
-                fit, None if most is None or most.total_room_gib < max(1.0, c.reached_gib) else most.name)
+            least = max(1.0, self.reached.of(c.job_id, c.shard_id, c.spec))
+            got = self.reached.hosts_of[key] = (fit, None if most is None or most.total_room_gib < least else most.name)
         return got
 
     def _oversize(self, c: CandidateShard, worker: str | None) -> bool:
@@ -3062,14 +3077,15 @@ class _Plan:
         """Take out the shards that no host can hold: an attempt of it had reached a size above the
         most room any host that may run it has had lately (`PlanResult.too_large`). While a host is
         away none is: it may be the one that holds the shard."""
-        if self.hosts_away or not self.reached:
+        if self.reached.hosts_away or not self.reached.gib:
             return
         kept: list[CandidateShard] = []
         for c in self.pool_cands:
-            hosts = self._hosts_of(c) if c.reached_gib > 0.0 else []
+            reached = self.reached.of(c.job_id, c.shard_id, c.spec)
+            hosts = self._hosts_of(c) if reached > 0.0 else []
             most = max((max(w.total_room_gib, w.max_room_gib or 0.0) for w in hosts), default=math.inf)
-            if c.reached_gib > most:
-                self.res.too_large.append((c.job_id, c.shard_id, c.reached_gib, most))
+            if reached > most:
+                self.res.too_large.append((c.job_id, c.shard_id, reached, most))
                 self.res.blocked_reasons[(c.job_id, c.shard_id)] = "too-large"
             else:
                 kept.append(c)
@@ -3116,8 +3132,7 @@ class _Plan:
                     # only because it asked for high while the queue was busy.
                     self.res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
                     continue
-                reached = self._reached_gib(job["id"], sid, spec)
-                est = (default_plan_estimate(self.history, spec).at_least(reached) if self.estimate is None
+                est = (default_plan_estimate(self.history, spec).at_least(self.reached.of(job["id"], sid, spec)) if self.estimate is None
                        else PlanEstimate(0.0, 0.0, None, 0.0, 0.0))
                 candidates.append(
                     CandidateShard(
@@ -3135,7 +3150,6 @@ class _Plan:
                         need_cores=est.cores,
                         expected_s=est.expected_s,
                         est=est if self.estimate is None else None,
-                        reached_gib=reached,
                         # An instance row runs its build on the host it names.
                         target=instance_host(sid) if spec.get("instance_of") else None,
                         has_commit=has_commit,
@@ -3153,7 +3167,7 @@ class _Plan:
         ready_cands = list(candidates)
         if self.estimate is not None:
             for c in candidates:
-                c.estimator = functools.partial(self.estimate, c)
+                c.estimator = self._estimator(c)
         self.candidates, self.ready_cands = candidates, ready_cands
 
     def _admission(self) -> None:
@@ -3641,9 +3655,9 @@ class _Placement:
             job = self.plan.jobs_by_id[job_id]
             specs, _ = self._facts(job_id)
             spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
-            reached = self.plan._reached_gib(job_id, sid, spec)
+            reached = self.plan.reached.of(job_id, sid, spec)
             got = self.shard_cands[(job_id, sid)] = CandidateShard(
-                reached_gib=reached, job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
+                job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
                 expected_s=0.0,
                 est=default_plan_estimate(self.plan.history, spec).at_least(reached) if self.plan.estimate is None else None,
@@ -3653,8 +3667,7 @@ class _Placement:
                 pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
                 checkout_key=self.plan._keys(job).scope(spec),
                 writes=execution_writes(job, spec))
-            if self.plan.estimate is not None:
-                got.estimator = functools.partial(self.plan.estimate, got)
+            got.estimator = self.plan._estimator(got)
         return got
 
     def _memory_walk(self, w: _WorkerState) -> _MemWalk:
