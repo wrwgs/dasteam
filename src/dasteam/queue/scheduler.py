@@ -2054,6 +2054,11 @@ class RunningShardView:
         """The time it is expected to run still (`expected_remaining_s`)."""
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
 
+    def planned_remaining_s(self, now: float) -> float:
+        """The time to its planned end, 0 once past it: what a hold waits for (`_shadow_time`)."""
+        planned_s = min(self.expected_s, float(self.timeout_s)) if self.timeout_s else self.expected_s
+        return max(0.0, self.started_at + planned_s - now)
+
     def write_scope(self) -> WriteScope:
         """The tree this running shard writes: its job's checkout on its worker (`checkout_key`)."""
         return (self.checkout_key or self.job_id, self.worker)
@@ -2599,10 +2604,12 @@ def _shadow_time(
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
-    commitment model as admission."""
+    commitment model as admission. Each ends when planned (`planned_remaining_s`); one past that is
+    taken to end now. With placement's least remaining time (`expected_remaining_s`, 5 s) no hold's
+    shadow would be shorter, and every shard of 5 s or less would pass it for ever."""
     if not running:
         return 30.0
-    pending = sorted(running, key=lambda r: r.remaining_s(now))
+    pending = sorted(running, key=lambda r: r.planned_remaining_s(now))
     held_writes = held.writes
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
@@ -2622,7 +2629,7 @@ def _shadow_time(
             )
         ):
             break
-        t = r.remaining_s(now)
+        t = r.planned_remaining_s(now)
         cpu += r.counted_cores
         room += r.mem_gib
     return t
