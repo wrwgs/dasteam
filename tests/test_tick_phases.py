@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.cli import _format_job_brief
-from dasteam.queue.dispatcher import (LOST_STALE_S, LOST_UNSEEN_MAX, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec,
+from dasteam.queue.dispatcher import (GIVEN_UP_KEEP_S, LOST_STALE_S, LOST_UNSEEN_MAX, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec,
                                       _ShardRec)
 from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, RunningShardView, shard_specs
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
@@ -239,6 +239,113 @@ class TestReconcile(_Phases):
         self.assertIn("a [failed]: lost 5 times on online workers", brief())
         self.assertEqual(lose(1, online=True, idempotent=False), "failed")
         self.assertIn("a [failed rc=137]", brief())
+
+
+class TestLateReport(_Phases):
+    """A run given up as lost that reports after all (`Dispatcher._late`)."""
+
+    REC = {"exit_code": 0, "wall_s": 10.0, "peak_gib": 1.0, "cpu_s": 5.0}
+
+    def given_up(self) -> tuple[dict[str, Any], _JobRec, dict[str, Any]]:
+        """A job whose shard `a` ran as attempt 1 (token `tok1`, worker `w1`) and was given up."""
+        job = self.submit(_spec("a"))
+        jr, sr = self.running(job, idempotent=True)
+        self.disp._lost_since[sr.key] = self.now - LOST_UNSEEN_S
+        self.disp._shard_lost(self.state(), jr, sr)
+        self.assertEqual((sr.sh["state"], list(self.disp._given_up)), ("ready", [sr.key]))
+        return job, jr, sr.sh
+
+    def report(self, jr: _JobRec, sh: dict[str, Any], *, receipts: Any = None, units: Any = None,
+               seen_cmd: bool = False) -> TickState:
+        """One reconcile of the shard with what worker `w1` shows."""
+        wstate = {"receipts": receipts or {}, "units": units or {}, "seen_cmd_t": 10.0 if seen_cmd else 0.0}
+        st = self.state(worker_states={"w1": wstate}, online_workers={"w1": wstate},
+                        prev_cmds={"w1": {"t": 5.0, "kill": ["tok1"]}}, next_kills={"w1": {"tok1"}})
+        self.disp._reconcile_shard(st, jr, sh)
+        return st
+
+    def copy_runs(self, sh: dict[str, Any]) -> None:
+        sh.update(state="running", attempts=2, attempt_host="worker:w2", attempt_token="tok2", started_at=self.now)
+
+    def late(self) -> list[dict[str, Any]]:
+        return [{k: e[k] for k in ("kind", "outcome", "copy", "attempt")} for e in self.events("late")]
+
+    def test_the_receipt_is_taken_and_the_copy_that_did_not_start_never_starts(self) -> None:
+        _, jr, sh = self.given_up()
+        self.report(jr, sh, receipts={"tok1": self.REC})
+        self.assertEqual((sh["state"], sh["attempts"], sh["attempt_token"], sh["exit_code"]), ("done", 1, "tok1", 0))
+        self.assertEqual(self.late(), [{"kind": "receipt", "outcome": "taken", "copy": "ready", "attempt": 1}])
+        self.assertEqual([e["attempt"] for e in self.events("end")], [1])
+        self.assertEqual((self.disp._given_up, self.disp._pending_remote_kills), ({}, {}))
+        self.assertEqual([u["state"] for u in jr.shard_updates[1:]], ["running", "done"])  # stored back first
+
+    def test_a_copy_that_runs_is_killed_as_superseded(self) -> None:
+        _, jr, sh = self.given_up()
+        self.copy_runs(sh)
+        self.report(jr, sh, receipts={"tok1": self.REC})
+        self.assertEqual((sh["state"], sh["attempts"], sh["attempt_token"]), ("done", 1, "tok1"))
+        self.assertEqual(self.late(), [{"kind": "receipt", "outcome": "taken", "copy": "running", "attempt": 1}])
+        self.assertEqual([(e["reason"], e["worker"], e["attempt"]) for e in self.events("kill")], [("superseded", "w2", 2)])
+
+    def test_the_orphan_kill_ends_the_superseded_copy_and_acks_the_receipt_once(self) -> None:
+        job, jr, sh = self.given_up()
+        self.copy_runs(sh)
+        w1, w2 = {"receipts": {"tok1": self.REC}}, {"units": {"tok2": {"alive": True}}}
+        st = self.state(jobs=[job], worker_states={"w1": w1, "w2": w2}, online_workers={"w1": w1, "w2": w2})
+        self.disp._reconcile(st)
+        self.assertEqual((st.next_acks, st.next_kills), ({"w1": {"tok1"}}, {"w2": {"tok2"}}))
+        self.assertEqual(self.store.get_job(job["id"])["shards"][0]["state"], "done")
+
+    def test_a_copy_that_ended_first_keeps_its_result_and_the_receipt_is_dropped(self) -> None:
+        _, jr, sh = self.given_up()
+        sh.update(state="done", attempts=2, attempt_host="worker:w2", attempt_token="tok2", exit_code=0)
+        st = self.report(jr, sh, receipts={"tok1": self.REC})
+        self.assertEqual((sh["state"], sh["attempts"], sh["attempt_token"]), ("done", 2, "tok2"))
+        self.assertEqual(self.late(), [{"kind": "receipt", "outcome": "dropped", "copy": "ended", "attempt": 1}])
+        self.assertEqual((self.events("end"), self.disp._given_up), ([], {}))
+        self.assertEqual(st.next_acks, {})  # acked with the orphans (`_reconcile`)
+
+    def test_a_failed_late_receipt_is_dropped_and_the_copy_not_started_goes_on(self) -> None:
+        _, jr, sh = self.given_up()
+        st = self.report(jr, sh, receipts={"tok1": {**self.REC, "exit_code": 137}})
+        self.assertEqual((sh["state"], sh["attempts"]), ("ready", 1))
+        self.assertEqual(self.late(), [{"kind": "receipt", "outcome": "dropped", "copy": "ready", "attempt": 1}])
+        self.assertEqual([(e["reason"], e["exit"]) for e in self.events("late")], [("exit:137", 137)])
+        self.assertEqual(self.disp._given_up, {})
+        self.assertEqual(self.events("end"), [])
+
+    def test_our_own_kill_ending_the_run_does_not_kill_the_running_copy(self) -> None:
+        _, jr, sh = self.given_up()
+        kills = dict(self.disp._pending_remote_kills)
+        self.copy_runs(sh)
+        self.report(jr, sh, receipts={"tok1": {**self.REC, "exit_code": 143}})  # the worker ran our kill
+        self.assertEqual((sh["state"], sh["attempts"], sh["attempt_token"]), ("running", 2, "tok2"))
+        self.assertEqual(self.late(), [{"kind": "receipt", "outcome": "dropped", "copy": "running", "attempt": 1}])
+        self.assertEqual(self.events("kill"), [])
+        self.assertEqual((self.disp._given_up, self.disp._pending_remote_kills), ({}, kills))
+
+    def test_a_unit_alive_again_is_taken_back_before_the_copy_starts_and_its_worker_read_the_kill(self) -> None:
+        _, jr, sh = self.given_up()
+        st = self.report(jr, sh, units={"tok1": {"alive": True}})
+        self.assertEqual((sh["state"], sh["attempts"], sh["attempt_token"]), ("running", 1, "tok1"))
+        self.assertEqual(self.late(), [{"kind": "unit", "outcome": "adopted", "copy": "ready", "attempt": 1}])
+        self.assertEqual(st.next_kills, {"w1": set()})
+        self.assertEqual(len(st.running_views), 1)
+
+    def test_a_unit_after_its_worker_read_the_kill_or_while_the_copy_runs_is_killed_and_logged_once(self) -> None:
+        _, jr, sh = self.given_up()
+        for _ in range(2):
+            st = self.report(jr, sh, units={"tok1": {"alive": True}}, seen_cmd=True)
+        self.assertEqual((sh["state"], st.next_kills), ("ready", {"w1": {"tok1"}}))
+        self.assertEqual(self.late(), [{"kind": "unit", "outcome": "killed", "copy": "ready", "attempt": 1}])
+        self.copy_runs(sh)
+        self.report(jr, sh, units={"tok1": {"alive": True}})
+        self.assertEqual((sh["state"], sh["attempt_token"], len(self.late())), ("running", "tok2", 1))
+
+    def test_a_given_up_run_is_forgotten_after_an_hour(self) -> None:
+        job, _, _ = self.given_up()
+        self.disp._reconcile(self.state(now=self.now + GIVEN_UP_KEEP_S + 1.0, jobs=[]))
+        self.assertEqual(self.disp._given_up, {})
 
 
 class TestMemoryPressure(_Phases):
