@@ -263,7 +263,7 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `private_memory_admission` | false | Reserve a qualifying shard by the spread of its private peaks and charge mapped files once per checkout ([above](prediction.md#versioned-memory-measurements)) |
 | `workload_identity` | false | Key the memory history of tagged shards by their workload ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
-| `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
+| `max_shard_mem_cap_gib`, `shard_cap_margin` | 30, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
 | `tree_prepare_timeout_s` | 600 | Separate ceiling in seconds of a run's checkout preparation on a worker |
 | `timeout_reference` | unset | The machine whose seconds the timeouts are written in; each machine scales them by its measured factor ([above](#timeouts-per-machine)); unset: factor 1 everywhere |

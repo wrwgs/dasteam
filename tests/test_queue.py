@@ -356,7 +356,7 @@ class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
 
     def test_shard_is_killed_for_size_only_at_the_ceiling(self) -> None:
         cfg = QueueConfig()
-        self.assertEqual(shard_mem_cap_gib(0.5, None, cfg), 24.0)  # small bound, plenty of room to grow
+        self.assertEqual(shard_mem_cap_gib(0.5, None, cfg), 30.0)  # small bound, plenty of room to grow
         self.assertEqual(shard_mem_cap_gib(28.0, None, cfg), 35.0)  # measured above the ceiling
         self.assertEqual(shard_mem_cap_gib(4.0, 12.0, cfg), 12.0)  # explicit cap wins
 

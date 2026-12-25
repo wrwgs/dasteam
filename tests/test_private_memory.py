@@ -355,8 +355,8 @@ class PrivateProfile(unittest.TestCase):
         hist = History(rows, cfg)
         self.assertEqual(hist.mem_peak_gib("k|child", "k|f")[0], 30.0)
         self.assertEqual(hist.mem_cap_gib("k|child", "k|f"), shard_mem_cap_gib(30.0, None, cfg))
-        self.assertEqual(shard_mem_cap_gib(1.0, None, cfg), 24.0)
-        self.assertGreater(hist.mem_cap_gib("k|child", "k|f"), 24.0)
+        self.assertEqual(shard_mem_cap_gib(1.0, None, cfg), 30.0)
+        self.assertGreater(hist.mem_cap_gib("k|child", "k|f"), 30.0)
 
     def test_unqualified_shard_keeps_the_model_memory(self) -> None:
         rows = [

@@ -54,8 +54,8 @@ class WorkingSetCap(unittest.TestCase):
         self.assertGreater(_history(rows).mem_cap_gib(KEY, FAM), 27.21 + 3.17)
 
     def test_a_run_without_the_split_keeps_its_peak(self) -> None:
-        rows = [_run(23.44) for _ in range(20)]
-        self.assertAlmostEqual(_history(rows).mem_cap_gib(KEY, FAM), 1.25 * 23.44, places=3)
+        rows = [_run(26.0) for _ in range(20)]
+        self.assertAlmostEqual(_history(rows).mem_cap_gib(KEY, FAM), 1.25 * 26.0, places=3)
         # A run whose peak was the processes' resident size holds its mapped pages already.
         rows = [_run(30.0, 1.0, 2.0) for _ in range(20)]
         self.assertAlmostEqual(_history(rows).mem_cap_gib(KEY, FAM), 1.25 * 30.0, places=3)
@@ -68,8 +68,8 @@ class WorkingSetCap(unittest.TestCase):
     def test_the_floor_holds(self) -> None:
         rows = [_run(2.0, 2.0, 1.0) for _ in range(20)]
         hist = _history(rows)
-        self.assertEqual(hist.mem_cap_gib(KEY, FAM), 24.0)
-        self.assertEqual(shard_mem_cap_gib(hist.mem_peak_gib(KEY, FAM)[0], None, QueueConfig()), 24.0)
+        self.assertEqual(hist.mem_cap_gib(KEY, FAM), QueueConfig().max_shard_mem_cap_gib)
+        self.assertEqual(shard_mem_cap_gib(hist.mem_peak_gib(KEY, FAM)[0], None, QueueConfig()), 30.0)
 
     def test_the_reservation_does_not_read_the_split(self) -> None:
         split = _history(_split_rows())
