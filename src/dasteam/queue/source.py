@@ -188,6 +188,27 @@ def project_of(root: str) -> str:
     return min(roots)[:16]
 
 
+def _is_gc_prune_race(error: GitError) -> bool:
+    """Whether a push failure matches git receive-pack racing with a concurrent git prune (an
+    unreachable loose object older than gc.pruneExpire unlinked before the connectivity check)."""
+    msg = str(error)
+    return "bad object" in msg or "missing necessary objects" in msg
+
+
+def _push_incoming(root: str, url: str, commit: str, incoming: str, env: dict[str, str]) -> None:
+    """Push `commit` to `incoming` at `url`. Retries once if receive-pack loses a race with a
+    concurrent `git prune` (`bad object` / `missing necessary objects`): on the retry the pruned
+    object is gone, so git sends it fresh (mirroring `CheckoutPool.fetch` retrying `ESTALE`)."""
+    args = ("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
+            "push", "--quiet", "--no-verify", url, f"{commit}:{incoming}")
+    try:
+        git(*args, env=env)
+    except GitError as e:
+        if not _is_gc_prune_race(e):
+            raise
+        git(*args, env=env)
+
+
 def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,
              ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int,
@@ -240,8 +261,7 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
             if not (clean and has_commit is not None and has_commit(project, commit)):
                 incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
                 url = project_url(remote, project)
-                git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                    "push", "--quiet", "--no-verify", url, f"{commit}:{incoming}", env={**env, **remote_env(url, token)})
+                _push_incoming(root, url, commit, incoming, {**env, **remote_env(url, token)})
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean), None

@@ -88,8 +88,8 @@ out="$FAKE_OUT/$(basename "$0")-${DASTEAM_MANAGED##*/}"
 env > "$out.env.tmp" && mv "$out.env.tmp" "$out.env"
 echo $$ > "$out.pid.tmp" && mv "$out.pid.tmp" "$out.pid"
 echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
-trap 'echo bye; exit 0' HUP
-while :; do sleep 1; done
+trap 'kill "$!" 2>/dev/null; echo bye; exit 0' HUP
+while :; do sleep 60 & wait "$!"; done
 """
 
 
@@ -683,6 +683,16 @@ class TestLifecycle(unittest.TestCase):
     def pane(self) -> Any:
         return self.h.tmux.panes()["Hermes"]
 
+    def wait_status(self, name: str = "Hermes", timeout: float = 5.0) -> Any:
+        """Wait until tmux records the dead pane's exit status (tmux 3.4 with libutempter can
+        briefly report pane_dead=1 with empty status until it processes SIGCHLD from `panes()`)."""
+        deadline = time.monotonic() + timeout
+        pane = self.h.tmux.panes()[name]
+        while pane.dead and pane.status is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+            pane = self.h.tmux.panes()[name]
+        return pane
+
     def test_stop_start_restart_restore_resume(self) -> None:
         self.add()
         self.assertIn("Join alpha as Hermes", self.next_argv()[0])
@@ -691,8 +701,9 @@ class TestLifecycle(unittest.TestCase):
                                   host=socket.gethostname())
         self.argv.unlink()
         self.assertEqual(self.mg.stop("hermes"), {"name": "Hermes", "stopped": True})
-        self.assertTrue(self.pane().dead)
-        self.assertEqual(self.pane().status, 0)  # the fake exits 0 on its exit signal
+        pane = self.wait_status()
+        self.assertTrue(pane.dead)
+        self.assertEqual(pane.status, 0)  # the fake exits 0 on its exit signal
         self.assertEqual(self.mg.stop("Hermes")["why"], "not running")
         self.mg.start("Hermes")
         self.assertEqual(self.next_argv(), ["--resume", "CONV-1", RESUME_PROMPT])
@@ -759,23 +770,30 @@ class TestLifecycle(unittest.TestCase):
 
     def test_reset_ends_a_hung_cli_by_sigterm(self) -> None:
         # A CLI that ignores its exit signal: the reset ends it by SIGTERM after the grace period.
-        (self.h.bin / "claude").write_text(FAKE_CLI.replace("trap 'echo bye; exit 0' HUP", "trap '' HUP\ntrap 'exit 0' TERM"))
+        (self.h.bin / "claude").write_text(
+            FAKE_CLI.replace("trap 'kill \"$!\" 2>/dev/null; echo bye; exit 0' HUP",
+                             "trap '' HUP\ntrap 'kill \"$!\" 2>/dev/null; exit 0' TERM"))
         mg = Managed(self.h.store, self.h.config, tmux=self.h.tmux, host="h1", env=self.h.env, grace_s=2.0, poll_s=0.05)
         self.add()
         self.next_argv()
         pid = int(self.h.wait_file(self.h.out / "claude-Hermes.pid"))
+        self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
         self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
                                   host=socket.gethostname())
         self.h.store.touch_turn(session_id="CONV-1", cli_pid=pid)
         kills = self.record_kills()
         self.argv.unlink()
+        (self.h.out / "claude-Hermes.pid").unlink()
         mg.reset("Hermes")
         self.assertEqual([k for k in kills if k[0] == pid], [(pid, signal.SIGHUP), (pid, signal.SIGTERM)])
         self.assertFalse(pid_alive(pid))
         self.assertIn("Rejoin alpha as Hermes", self.next_argv()[0])
+        pid2 = int(self.h.wait_file(self.h.out / "claude-Hermes.pid"))
+        self.addCleanup(lambda: pid_alive(pid2) and os.kill(pid2, signal.SIGKILL))
 
     def test_closing_the_home_ends_a_cli_that_ignores_its_hangup(self) -> None:
-        (self.h.bin / "claude").write_text(FAKE_CLI.replace("trap 'echo bye; exit 0' HUP", "trap '' HUP"))
+        (self.h.bin / "claude").write_text(
+            FAKE_CLI.replace("trap 'kill \"$!\" 2>/dev/null; echo bye; exit 0' HUP", "trap '' HUP"))
         self.add()
         self.next_argv()
         pid = int(self.h.wait_file(self.h.out / "claude-Hermes.pid"))
@@ -802,7 +820,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertNotEqual(self.h.tmux.panes()["Iris"].pid, child)
         self.assertEqual(self.mg.stop("Iris"), {"name": "Iris", "stopped": True})
         self.assertFalse(pid_alive(child))
-        pane = self.h.tmux.panes()["Iris"]
+        pane = self.wait_status("Iris")
         self.assertTrue(pane.dead)
         self.assertEqual(pane.status, 0)  # the launcher was not hung up: it ran its step and exited
         self.assertTrue((self.h.out / "launcher-Iris.after").exists())
