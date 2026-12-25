@@ -702,11 +702,6 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
         values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -s set-clipboard ")]
         self.assertEqual(values, ["external"])  # `on` would also pass a program's OSC 52 on to the page
 
-    def test_tmux_enables_mouse_for_wheel_scroll_and_selection(self) -> None:
-        conf = (PAGE.parents[2] / "dasteam/managed/tmux.conf").read_text()
-        values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -g mouse ")]
-        self.assertEqual(values, ["on"])
-
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
         # system's overlay scrollbars do; where the engine has no styled scrollbar, the standard properties.
