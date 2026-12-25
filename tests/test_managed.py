@@ -2546,11 +2546,12 @@ class TestDashboardRelay(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, what)
                 time.sleep(0.05)
 
-        req = Request(
+        import urllib.request
+        req = urllib.request.Request(
             f"{self.url}/term/alpha/shells", method="POST",
             data=b"{}", headers={"Content-Type": "application/json", "X-Dasteam-Token": self.dash.token, **self.origin},
         )
-        with urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             shell = json.loads(r.read())
         sess = f"_{shell['name']}"
         path = f"/term/alpha/shells/{shell['number']}?token={self.dash.token}&cols=100&rows=30"
