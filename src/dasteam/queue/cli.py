@@ -880,14 +880,14 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
 
 def _timeout_words(sh: dict[str, Any]) -> str:
     """The timeout of a shard row's attempt (`speed.AttemptTimeout`), `timeout 900 s x1.47 = 1323 s
-    on adagio`, when it was scaled (factor not 1) or its kill ended the attempt (then with `timed
+    on adagio`, when it was scaled (`AttemptTimeout.scaled`) or its kill ended the attempt (then with `timed
     out:` before it); empty otherwise and for an attempt placed before the scaling, so a queue
     without a reference shows nothing more than before."""
     rec = AttemptTimeout.from_record(sh.get("attempt_timeout"))
     if rec is None or sh.get("state") not in ("running", "failed", "done", "cancelled"):
         return ""
     timed_out = sh.get("exit_code") == TIMEOUT_EXIT
-    if rec.factor == 1.0 and not timed_out:
+    if not rec.scaled and not timed_out:
         return ""
     return ("timed out: " if timed_out else "") + rec.words()
 

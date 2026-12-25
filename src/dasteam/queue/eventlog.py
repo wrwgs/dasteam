@@ -20,7 +20,10 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `start`: a shard attempt started: cores declared and learned, typical/bound memory and cap,
   the command's measured mean memory (`mean_gib`, null when unknown),
   expected seconds, wait time, containment backend, and `unprofiled`: the submission noted the
-  shard as a recurring command without a `profile` (see `checks.profile_hint`).
+  shard as a recurring command without a `profile` (see `checks.profile_hint`). `est` is the
+  estimate it was planned with (`PlanEstimate.to_event`): where the machine's CPU limit of a shard
+  (`shard_cpu_cap_factor`) is below the cores it would use, the limited cores, the longer expected
+  seconds and `cpu_stretch`, the quotient of the two cores.
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
   cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
   oom_killed flag, set against what was expected and reserved; the unit's CPU counters, and

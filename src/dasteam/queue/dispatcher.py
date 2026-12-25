@@ -537,15 +537,16 @@ class Dispatcher:
             self.store.set_queue_meta(self.queue_name, speed.META_KEY, table.to_record())
         self._speeds = table
 
-    def _attempt_timeout(self, spec: dict[str, Any], machine: str) -> speed.AttemptTimeout:
+    def _attempt_timeout(self, spec: dict[str, Any], machine: str, cpu_stretch: float = 1.0) -> speed.AttemptTimeout:
         """The timeout of an attempt of `spec` placed on `machine` (`speed.AttemptTimeout`): the
         declared timeout under the ceiling, in seconds of the queue's reference machine, scaled by
-        `machine`'s factor; the checkout preparation's limit likewise."""
+        `machine`'s factor and by the `cpu_stretch` its estimate there has (`PlanEstimate`); the
+        checkout preparation's limit by the factor."""
         declared = spec.get("timeout_s")
         ref = self.qcfg.timeout_reference
         return speed.AttemptTimeout.place(
             machine, self.qcfg.shard_timeout_s(declared), declared, self.qcfg.tree_prepare_timeout_s,
-            self._speeds.factor(machine, ref), ref)
+            self._speeds.factor(machine, ref), ref, cpu_stretch)
 
     def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
         """Log each limit a worker restored (its state's `limits_restored`, by id) as one
@@ -1013,7 +1014,7 @@ class Dispatcher:
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
         shard_env = self._build_shard_env(job, cand, attempt_n, token)
         # Its timeout there, fixed now and recorded on the attempt (`speed.py`).
-        timeout = self._attempt_timeout(cand.spec, worker_name)
+        timeout = self._attempt_timeout(cand.spec, worker_name, 1.0 if cand.est is None else cand.est.cpu_stretch)
         run_spec: dict[str, Any] = {
             "token": token,
             "job_id": job["id"],
@@ -2971,6 +2972,7 @@ class Dispatcher:
                     allow_exclusive=bool(wstate.get("exclusive")),
                     checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
+                    shard_cpu_cap_factor=float(wstate.get("shard_cpu_cap_factor") or 0.0),
                     cpu_used=host_cpu_used(w_running),
                     avail_room_gib=w_room,
                     max_room_gib=self._most_room(wname, w_room + sum(r.mem_gib for r in w_running), st.now),
@@ -3140,6 +3142,7 @@ class Dispatcher:
                 "cpu_used": round(sum(r.counted_cores for r in w_running), 2),
                 "cpu_admitted": round(sum(r.admitted_cores or r.counted_cores for r in w_running), 2),
                 "cpu_budget": round(float(wstate.get("cpu_budget") or 0.0), 2),
+                **({"shard_cpu_cap_factor": f} if (f := wstate.get("shard_cpu_cap_factor")) else {}),
                 "mem_avail_gib": wstate.get("mem_avail_gib"),
                 "avail_room_gib": wstate.get("avail_room_gib"),
                 "queue_working_set_v1_gib": wstate.get("queue_working_set_v1_gib"),

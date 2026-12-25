@@ -1109,6 +1109,10 @@ class QueueWorker:
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
+            # The CPU limit it sets each shard, by its declared cores (`config.shard_cpu_cap`), which the
+            # scheduler plans with; absent where no shard gets one.
+            **({"shard_cpu_cap_factor": self.qcfg.shard_cpu_cap_factor}
+               if self.qcfg.shard_cpu_cap_factor > 0 and self.containment.caps_unit_cpu else {}),
             "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
             "job_writes": True,  # its command may name a job's writes once (`dispatcher.job_writes`)
             "only": self.config.machine.only,  # it takes only shards that require one of these (`[machine]`)

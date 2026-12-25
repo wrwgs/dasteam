@@ -63,6 +63,18 @@ def parse_capabilities(raw: Any) -> dict[str, str]:
 # The values of a queue's `predictor` setting.
 PREDICTORS = ("default", "model")
 SHARD_CPU_CAP_FLOOR = 2.0  # cores: the least `shard_cpu_cap_factor` leaves any shard
+
+
+def shard_cpu_cap(factor: float, declared_cores: float) -> float | None:
+    """The CPU limit in cores of a shard that declares `declared_cores` on a machine whose
+    `shard_cpu_cap_factor` is `factor`, or None where that is off: the one its worker sets and the
+    scheduler plans with. By the declaration, not by the cores the shard was admitted with: an
+    estimate below what a command uses would starve it."""
+    if factor <= 0:
+        return None
+    return max(SHARD_CPU_CAP_FLOOR, float(declared_cores) * factor)
+
+
 # Queue settings that were removed, with what replaced them: a config that still sets one is not an
 # error (the parser ignores keys it does not know), but the dispatcher names it at its start.
 REMOVED_QUEUE_KEYS = {
@@ -270,11 +282,8 @@ class QueueConfig:
 
     def shard_cpu_cap(self, declared_cores: float) -> float | None:
         """The CPU limit in cores of a shard that declares `declared_cores`, or None where
-        `shard_cpu_cap_factor` is off. By the declaration, not by the cores it was admitted with:
-        an estimate below what a command uses would starve it."""
-        if self.shard_cpu_cap_factor <= 0:
-            return None
-        return max(SHARD_CPU_CAP_FLOOR, float(declared_cores) * self.shard_cpu_cap_factor)
+        `shard_cpu_cap_factor` is off."""
+        return shard_cpu_cap(self.shard_cpu_cap_factor, declared_cores)
 
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
