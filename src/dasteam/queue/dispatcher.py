@@ -185,6 +185,13 @@ LOST_UNSEEN_S = 60.0
 # After this many losses by online workers a shard fails, with its own reason (`lost:<n>`, `blocked`).
 LOST_UNSEEN_MAX = 5
 
+# A shard whose checkout was found broken (`checkouts.broken`) is run again in another, up to this
+# many times; the next time it fails with the checkout's own reason (exit `results.RESULT_EXIT`).
+# After this many broken checkouts of one job on one worker, the job runs no more shards there
+# (`jobs.tree_unusable`).
+BROKEN_CHECKOUT_REQUEUES = 3
+BROKEN_CHECKOUTS_PER_HOST = 2
+
 
 # A machine with at least this share of its cores busy is full (`cpu_contended`): above the default
 # `target_cpu`, and below what a machine reaches whose container may not use all of its cores.
@@ -456,6 +463,10 @@ class Dispatcher:
         self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
+        # By job, the checkouts found broken while its shards brought their writes back, as
+        # `(shard, worker, checkout)`: what bounds the runs again (`BROKEN_CHECKOUT_REQUEUES`,
+        # `BROKEN_CHECKOUTS_PER_HOST`). In memory: a dispatcher restart starts the count again.
+        self._broken_checkouts: dict[str, list[tuple[str, str, str]]] = {}
         # For the tick event only: the tick thread's CPU time (ns) at the tick's start and at the end of
         # each phase, and the times of the plan's functions (`plan(fn_ms=...)`).
         self._tick_cpu_ns: dict[str, int] = {}
@@ -2446,6 +2457,48 @@ class Dispatcher:
             self._live_units.pop(sr.key, None)
             self._lost_since.pop(sr.key, None)
             return
+
+        broken = rec.get("checkout_broken")
+        if isinstance(broken, dict) and sr.sh.get("tree") == "host" and not cancelled:
+            # Its worker could not bring the shard's writes back and found its checkout broken
+            # (`checkouts.broken`), and removed it: the shard, whose command may have passed, runs
+            # again in another checkout, here or elsewhere, without a failure and without a
+            # retry (`max_attempts`) used. Bounded: the shard fails on its own reason once it has
+            # been run again `BROKEN_CHECKOUT_REQUEUES` times, and a worker with
+            # `BROKEN_CHECKOUTS_PER_HOST` broken checkouts of the job takes no more of its shards.
+            cid = str(broken.get("id") or "")
+            reason = str(broken.get("reason") or "broken")
+            seen = self._broken_checkouts.setdefault(jr.job["id"], [])
+            again = sum(1 for shard, _, _ in seen if shard == sr.sid) < BROKEN_CHECKOUT_REQUEUES
+            seen.append((sr.sid, sr.wname, cid))
+            self.events.event("checkout_broken", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                              attempt=sr.att_n, checkout=cid, reason=reason, requeued=again, times=times,
+                              **self._workload_fields(sr.spec))
+            self.store.create_alert(
+                kind="checkout_broken", dedup_key=f"checkout_broken:{sr.wname}:{cid}",
+                detail=(f"checkout {cid} on worker {sr.wname} is broken ({reason}) and was removed; shard "
+                        f"{jr.job['id']}/{sr.sid} "
+                        + ("runs again in another" if again else
+                           f"failed: {BROKEN_CHECKOUT_REQUEUES} runs again found a broken checkout")))
+            jr.build_updates.extend(self._outputs_lost(jr.job, sr.wname, "checkout broken", st.now))
+            if (len({c for _, w, c in seen if w == sr.wname}) >= BROKEN_CHECKOUTS_PER_HOST
+                    and sr.wname not in jr.job["tree_unusable"]):
+                jr.job["tree_unusable"] = [*jr.job["tree_unusable"], sr.wname]
+                jr.tree_unusable = jr.job["tree_unusable"]
+            if again:
+                if sr.spec.get("instance_of"):
+                    sr.sh["state"], sr.sh["ended_at"] = "cancelled", st.now
+                else:
+                    sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+                sr.sh["ready_at"] = st.now
+                jr.shard_updates.append({
+                    "shard_id": sr.sid, "state": sr.sh["state"], "ready_at": st.now, "attempt_pid": None,
+                    "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                    **({"ended_at": st.now} if sr.sh["state"] == "cancelled" else {}),
+                })
+                self._live_units.pop(sr.key, None)
+                self._lost_since.pop(sr.key, None)
+                return
 
         final_sh_state = "cancelled" if cancelled else ("done" if rc == 0 else "failed")
         oom_fail = oom_killed and final_sh_state == "failed" and not timed_out

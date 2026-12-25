@@ -28,7 +28,7 @@ from unittest import mock
 
 from dasteam.config import MachineConfig, QueueConfig, load_config
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue import cli, results, source
+from dasteam.queue import cli, dispatcher, results, source
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
@@ -69,6 +69,12 @@ READER = (
     "      os.path.exists('res/c.txt'), '|', os.readlink('res/link'), '|',\n"
     "      bool(os.stat('res/tool.sh').st_mode & 0o100), '|', os.path.exists('stray.txt'))\n"
 )
+# A command that breaks its own checkout (its `.git` file points to no repository), on its first
+# attempt, or on every one when `always`.
+def _breaking(always: bool = False) -> str:
+    return ("import os, pathlib\n"
+            + ("" if always else "if os.environ['QUEUE_ATTEMPT'] == '1':\n    ")
+            + "g = pathlib.Path('.git'); g.unlink(); g.write_text('gitdir: ' + os.getcwd() + '/nowhere\\n')\n")
 BUILD = "import pathlib; pathlib.Path('out').mkdir(exist_ok=True); pathlib.Path('out/x').write_text('built')\n"
 
 
@@ -842,6 +848,69 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((job["state"], w["state"], w["exit_code"]), ("failed", "failed", results.RESULT_EXIT))
         self.assertIn("over the", w["result"]["error"])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
+
+
+class TestBrokenCheckout(_ResultsCase):
+    """A shard whose writes did not come back because its checkout is broken is run again in
+    another, the checkout is removed and the host's other shards are not placed in it; a failure of
+    the shard's own is none of that."""
+
+    def broken(self) -> list[dict]:
+        return self.events("checkout_broken")
+
+    def test_control_1_a_broken_checkout_is_removed_and_the_shard_runs_again_and_is_applied(self) -> None:
+        self.start()
+        self.submit("jb1", writer=_breaking() + WRITER)
+        job = self.run_job("jb1")
+        w = self.row(job, "W")
+        [ev] = self.broken()
+        self.assertEqual((job["state"], w["state"], w["exit_code"], ev["requeued"]), ("done", "done", 0, True),
+                         json.dumps(job["shards"]))
+        self.assertGreaterEqual(w["attempts"], 2)
+        self.assertEqual((job["tree_unusable"], self.events("tree_unusable")), ([], []))  # no host given up
+        self.assertEqual(w["result"]["apply"]["state"], "applied")
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")  # the second run's writes
+        self.assertIn("git repository:", ev["reason"])
+        # The checkout is removed (its row and its tree) and none is prepared in it afterwards.
+        pool = self.workers[ev["worker"]].checkouts
+        self.assertNotIn(ev["checkout"], [r["id"] for r in pool.rows()])
+        self.assertEqual([p for p in pool.dir.glob(f"*/{ev['checkout']}")], [])
+        later = [e for e in self.events("tree_preparation") if e["t"] > ev["t"]]
+        self.assertTrue(later)
+        self.assertEqual([e for e in later if ev["checkout"] in str(e.get("path"))], [])
+        [alert] = [a for a in self.store.list_alerts(open_only=True, limit=50) if a["kind"] == "checkout_broken"]
+        self.assertIn(ev["checkout"], alert["detail"])
+
+    def test_control_2_a_command_that_exits_74_itself_is_a_failure_of_the_shard_not_of_a_checkout(self) -> None:
+        self.start()
+        self.submit("jb2", writer=WRITER + "sys.exit(74)\n")
+        job = self.run_job("jb2")
+        w = self.row(job, "W")
+        self.assertEqual((job["state"], w["state"], w["exit_code"], w["attempts"]), ("failed", "failed", 74, 1))
+        self.assertEqual(self.broken(), [])
+        self.assertTrue(any(wk.checkouts.rows() for wk in self.workers.values()))  # nothing was removed
+
+    def test_control_3_a_result_that_is_refused_leaves_a_sound_checkout_in_place(self) -> None:
+        self.start()
+        self.submit("jb3", writer=WRITER + "pathlib.Path('res/big').write_bytes(b'x' * (3 << 20))\n")
+        job = self.run_job("jb3")
+        w = self.row(job, "W")
+        self.assertEqual((w["state"], w["exit_code"], w["attempts"]), ("failed", results.RESULT_EXIT, 1))
+        self.assertEqual(self.broken(), [])
+        self.assertIn(w["attempt_host"][len(REMOTE_HOST_PREFIX):], [n for n, wk in self.workers.items() if wk.checkouts.rows()])
+
+    def test_control_4_a_shard_whose_checkouts_all_break_fails_on_its_own_reason_after_the_bound(self) -> None:
+        self.start()
+        self.submit("jb4", writer=_breaking(always=True) + WRITER)
+        job = self.run_job("jb4")
+        w = self.row(job, "W")
+        evs = self.broken()
+        self.assertEqual([e["requeued"] for e in evs], [True, True, True, False], json.dumps(job["shards"]))
+        self.assertEqual((job["state"], w["state"], w["exit_code"]), ("failed", "failed", results.RESULT_EXIT))
+        self.assertIn("gitfile does not point to a valid repository", w["result"]["error"])
+        hosts = [e["worker"] for e in evs]
+        for host in {h for h in hosts if hosts.count(h) >= dispatcher.BROKEN_CHECKOUTS_PER_HOST}:
+            self.assertIn(host, job["tree_unusable"])  # that host takes no more of the job's shards
 
 
 def _writer_of(tag: str) -> str:

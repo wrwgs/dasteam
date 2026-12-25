@@ -431,7 +431,9 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     """After the command of a shard of a job with commit in a checkout (`results`): a writer's
     result, made from the checkout and pushed to the git server (`receipt["result"]`), and the
     writes outside the job's declared ones, each reported once per lease (`receipt["undeclared"]`).
-    A result that cannot be made or returned fails the attempt (`results.RESULT_EXIT`)."""
+    A result that cannot be made or returned fails the attempt (`results.RESULT_EXIT`); when the
+    checkout is what is broken (`checkouts.broken`) it is removed, and the receipt says so
+    (`checkout_broken`) for the dispatcher to run the shard again in another."""
     wb = spec["writes_back"]
     tree = spec.get("tree") or {}
     if not tree.get("checkout"):
@@ -439,12 +441,14 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     top = str((prep or {}).get("path") or "")
     paths = [str(p) for p in wb.get("paths") or []]
     note: list[str] = []
+    cid = ""  # the checkout the job holds, once its lock is taken
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
     url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
     try:
         if not top:
             raise results.ResultError("the tree it ran in is unknown")
-        with pool.job_lock(str(tree["job"]), shared=True) as cid:  # it reads the checkout only
+        with pool.job_lock(str(tree["job"]), shared=True) as held:  # it reads the checkout only
+            cid = held
             if paths:
                 receipt["result"] = results.make_result(
                     top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
@@ -480,6 +484,18 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
         receipt["result_error"] = str(e)
         receipt["exit_code"] = results.RESULT_EXIT
         note.append(f"dasteam results: the writes of {spec.get('shard_id')} did not come back: {e}")
+        why = checkouts.broken(top) if top and cid else None
+        if why is not None:
+            # The checkout, not the result, is at fault: it goes (`CheckoutPool.quarantine`) and
+            # the dispatcher runs the shard again in another. The exit code stays the failure an
+            # older dispatcher records.
+            receipt["checkout_broken"] = {"id": cid, "path": top, "reason": why}
+            note.append(f"dasteam results: checkout {cid} is broken ({why}); it is removed and the "
+                        f"shard {spec.get('shard_id')} runs again in another")
+            try:
+                pool.quarantine(cid)
+            except (checkouts.CheckoutError, gittree.GitError, OSError) as q:
+                note.append(f"dasteam results: checkout {cid} could not be removed: {q}")
     if note:
         try:
             with log_path.open("a", encoding="utf-8") as log:

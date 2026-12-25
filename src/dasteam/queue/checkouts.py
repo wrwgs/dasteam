@@ -49,6 +49,9 @@ to make a result or look for undeclared writes, share it).
   ready ones over `limit` per project: first one whose name another checkout has too, then the
   least recently used. Eviction renames the tree to `DIR/.trash-co-*`,
   which the worker removes off its heartbeat, and prunes the mirror's worktree records.
+- Quarantine: a checkout that cannot be used (`broken`: git cannot open its repository, or cannot
+  read its status) is removed at once (`quarantine`), as an evicted one is, whatever its lease:
+  no shard is placed in it again, and the job leases another where its shards still need one.
 - The mirror's worktree records change one at a time (`worktree add`, `worktree prune`, under
   `_worktrees_locked`): checkouts of one mirror are added at once by the shards that start
   together, and a prune would remove the record of another's add in progress.
@@ -85,6 +88,20 @@ class KeysGone(CheckoutError):
 
 def _valid_name(value: object, n: int) -> bool:
     return isinstance(value, str) and len(value) <= n and value.isalnum()
+
+
+def broken(top: str | os.PathLike[str]) -> str | None:
+    """Why the checkout at `top` cannot be used, None when it can: git cannot open its repository
+    (its `.git` file points to no repository: the mirror's record of it is gone, or the mirror),
+    or cannot read its status (a corrupt index). A fault of the checkout, whatever ran in it:
+    asked after a shard's writes did not come back, to tell it from a result that is refused (too
+    large, a push rejected), which leaves both answers as they are."""
+    for what, args in (("repository", ("rev-parse", "--git-dir")), ("status", ("status", "--porcelain=v1"))):
+        try:
+            git("-C", str(top), *args)
+        except GitError as e:
+            return f"git {what}: {e}"
+    return None
 
 
 class CheckoutPool:
@@ -451,6 +468,26 @@ class CheckoutPool:
                     _forget(rows, row)
                     rows.remove(row)
                     gone.append(row)
+        self._discard(gone)
+
+    def quarantine(self, cid: str) -> list[str]:
+        """Remove checkout `cid`, which cannot be used (`broken`), whatever its lease: its row goes
+        with the outputs its keys name, its tree is renamed for the worker to delete, and the
+        mirror forgets it, as for an evicted one (`release`). The jobs that held it; none when
+        the table does not hold it. It waits for the shards that read or change the checkout."""
+        with self._tree_locked(cid):
+            with self._locked() as rows:
+                row = next((r for r in rows if r["id"] == cid), None)
+                if row is None:
+                    return []
+                _forget(rows, row)
+                rows.remove(row)
+        self._discard([row])
+        return _jobs(row)
+
+    def _discard(self, gone: list[dict[str, Any]]) -> None:
+        """The trees of rows no longer in the table: renamed for the worker to delete, their locks,
+        their `CHECKOUT_REFS` ref and the mirror's records of their worktrees gone."""
         for row in gone:
             try:
                 os.rename(row["path"], self.root / f".trash-co-{row['id']}-{os.urandom(4).hex()}")

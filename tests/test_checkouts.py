@@ -351,6 +351,41 @@ class TestCheckoutPool(_Case):
         with self.assertRaisesRegex(checkouts.CheckoutError, "holds no checkout"):
             self.prepare("j1", snap, sync=False)
 
+    def test_a_checkout_is_broken_when_git_cannot_open_its_repository_or_read_its_status(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        path, _ = self.prepare("j1", snap)
+        self.assertIsNone(checkouts.broken(path))  # a healthy one, whatever its writes
+        (path / "junk").write_text("an undeclared write")
+        self.assertIsNone(checkouts.broken(path))
+        index = Path(_git(path, "rev-parse", "--git-path", "index").strip())
+        index = index if index.is_absolute() else path / index
+        index.write_bytes(b"not an index")  # a valid .git file, a corrupt index
+        self.assertRegex(checkouts.broken(path) or "", r"^git status: ")
+        other = self.commit(**{"src.txt": "v3"})
+        second, _ = self.prepare("j2", other)
+        (second / ".git").write_text(f"gitdir: {self.trees}/nowhere\n")  # the mirror's record is gone
+        self.assertRegex(checkouts.broken(second) or "", r"^git repository: git rev-parse: fatal: gitfile does not point to a valid repository")
+        self.assertRegex(checkouts.broken(self.trees / "missing") or "", r"^git repository: ")
+
+    def test_a_quarantined_checkout_is_removed_with_its_outputs_and_not_leased_again(self) -> None:
+        snap = self.commit()
+        path, _ = self.prepare("j1", snap)
+        self.pool.note_key("j1", [""], "K")  # share is off: no key recorded, so one is set by hand
+        with self.pool._locked() as rows:
+            rows[0].update(keys=["K"], share=True, tree="T")
+        [row] = self.pool.rows()
+        mirror = self.pool.mirror(snap.project)
+        self.assertIn(f"{checkouts.CHECKOUT_REFS}{row['id']}", _git(mirror, "for-each-ref", "--format=%(refname)"))
+        self.assertEqual(self.pool.quarantine(row["id"]), ["j1"])
+        self.assertEqual((self.pool.rows(), self.pool.keys(), path.exists()), ([], [], False))
+        self.assertEqual(_git(mirror, "for-each-ref", "--format=%(refname)", checkouts.CHECKOUT_REFS), "")
+        self.assertEqual(len(list(self.trees.glob(f".trash-co-{row['id']}-*"))), 1)  # the worker deletes it
+        self.assertEqual(self.pool.quarantine(row["id"]), [])  # once
+        with self.assertRaisesRegex(checkouts.CheckoutError, "holds no checkout"):
+            self.prepare("j1", snap, sync=False)  # the job's later shard does not find it
+        again, how = self.prepare("j1", snap)  # one that syncs leases another
+        self.assertEqual((how, again != path), ("added", True))
+
     def test_a_fetch_failure_is_reported(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         bad = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
