@@ -142,6 +142,12 @@ class ContainmentBackend:
         True if any process in the unit was OOM-killed (`oom_kill > 0` or `oom_group_kill > 0`)."""
         return (False, False)
 
+    def unit_memory_peak_gib(self, unit: dict[str, Any]) -> float | None:
+        """The unit's own kernel peak (`memory.peak`: anonymous and file pages together, the
+        quantity its `memory.max` limits), read before cleanup, or None where the backend has no
+        such counter (never 0)."""
+        return None
+
     def unit_cpu_contention(self, unit: dict[str, Any]) -> dict[str, int]:
         """What the kernel recorded of the unit's CPU so far, read before its reap: `stall_us`, the
         microseconds some of its tasks were runnable but not running (`cpu.pressure`, `some`
@@ -433,6 +439,15 @@ class CgroupV2Backend(ContainmentBackend):
             elif parts[0] in ("oom_kill", "oom_group_kill") and val > 0:
                 oom_killed = True
         return (unit_oom, oom_killed)
+
+    def unit_memory_peak_gib(self, unit: dict[str, Any]) -> float | None:
+        cg = unit.get("cgroup")
+        if not cg:
+            return None
+        try:
+            return int((Path(cg) / "memory.peak").read_text(encoding="utf-8").strip()) / GIB
+        except (OSError, ValueError):
+            return None
 
     def unit_cpu_contention(self, unit: dict[str, Any]) -> dict[str, int]:
         cg = unit.get("cgroup")

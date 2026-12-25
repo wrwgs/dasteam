@@ -34,7 +34,7 @@ from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
 from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US
-from ..platform.metrics import boot_id
+from ..platform.metrics import boot_id, memory_sum_words
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
 from ..store.db import LocalStore
@@ -447,10 +447,14 @@ class Dispatcher:
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
         self._start_est: dict[tuple[str, str], tuple[int, PlanEstimate]] = {}
+        # Likewise its memory cap in force (the start event's `cap_gib`, which the worker created
+        # its unit with), with its attempt: what its `kill`, `preempt` and `end` events report.
+        self._start_cap: dict[tuple[str, str], tuple[int, float]] = {}
         # Read back from the event log at the start (`_open_run_store`), until the first tick takes
         # them: per shard whose start the log holds without its end, (attempt, machine, `est`,
-        # `predicted`) of that start; None when nothing was read back.
-        self._restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] | None = None
+        # `predicted`, `cap_gib`) of that start; None when nothing was read back.
+        self._restored: dict[
+            tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None, float | None]] | None = None
         self._est_found = 0  # of the running shards the first tick after the read-back met, how many it restored
         # The history of finished runs the ticks estimate from, kept from tick to tick
         # (`_current_history`), and what it was read up to: (the table's last id, its count of
@@ -655,7 +659,7 @@ class Dispatcher:
         names = MachineNames.from_record(
             self.store.record_coordinator(queue_name=self.queue_name, machine=self.config.machine.name))
         self.estimator.neighbours.names = names
-        restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] = {}
+        restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None, float | None]] = {}
         for rec in run_events(log_files(self.events.path, self.config.logs_dir / "archive")[-2:]):
             self.estimator.observe(rec)
             ev, job, shard = rec.get("ev"), rec.get("job"), rec.get("shard")
@@ -664,13 +668,15 @@ class Dispatcher:
             key = (str(job), str(shard))
             if ev == START_EV:
                 predicted = rec.get("predicted")
+                cap = rec.get("cap_gib")
                 try:
                     attempt = int(rec.get("attempt") or 0)
                 except (TypeError, ValueError):
                     continue
                 restored[key] = (attempt, self.estimator.neighbours.machine(rec.get("worker"), float(rec["t"])),
                                  PlanEstimate.from_event(rec.get("est")),
-                                 predicted if isinstance(predicted, dict) else None)
+                                 predicted if isinstance(predicted, dict) else None,
+                                 cap if isinstance(cap, (int, float)) and not isinstance(cap, bool) else None)
             elif ev in CLOSE_EVS:
                 restored.pop(key, None)
         self._restored = restored
@@ -971,9 +977,26 @@ class Dispatcher:
         return {"work": rec["work"]} if isinstance(rec.get("work"), dict) and rec["work"] else {}
 
     @staticmethod
+    def _oom_sizes(rec: dict[str, Any], peak_gib: float, cap_gib: float) -> str:
+        """The sizes of a kernel OOM kill of a shard's own cap: `private X + mapped Y = total Z vs
+        cap C GiB` where the receipt has the mapped peak (`memory.max` counts both), else the sampled peak."""
+        mem = rec.get("memory_v1")
+        mapped = mem.get("mapped_peak_gib") if isinstance(mem, dict) else None
+        private = mem.get("private_peak_gib") if isinstance(mem, dict) else None
+        if type(mapped) in (int, float) and type(private) in (int, float):
+            words = memory_sum_words(float(private), float(mapped), cap_gib)
+            if words is not None:
+                return words
+        return f"{peak_gib:.1f}G (cap {cap_gib:.1f}G)"
+
+    @staticmethod
     def _memory_fields(rec: dict[str, Any]) -> dict[str, Any]:
-        """The attempt's measured private and mapped peaks, of any attempt that has them."""
-        return {"memory_v1": rec["memory_v1"]} if isinstance(rec.get("memory_v1"), dict) else {}
+        """The attempt's measured private and mapped peaks, and its unit cgroup's own kernel peak
+        (`cgroup_peak_gib`, anonymous and file pages), of any attempt that has them."""
+        out: dict[str, Any] = {"memory_v1": rec["memory_v1"]} if isinstance(rec.get("memory_v1"), dict) else {}
+        if type(rec.get("cgroup_peak_gib")) in (int, float):
+            out["cgroup_peak_gib"] = round(float(rec["cgroup_peak_gib"]), 2)
+        return out
 
     def _log_series(
         self,
@@ -1142,6 +1165,7 @@ class Dispatcher:
             **self._start_fields(cand, bound_gib, attempt_n, predicted),
         )
         self._credit.start((job["id"], cand.shard_id), now)
+        self._start_cap[(job["id"], cand.shard_id)] = (attempt_n, cap_gib)
         self._live_units[(job["id"], cand.shard_id)] = {
             "unit": {"backend": "remote", "token": token, "worker": worker_name},
             "typical_gib": cand.typical_gib,
@@ -1209,18 +1233,39 @@ class Dispatcher:
         got = self._start_est.get(key)
         if got is not None and got[0] == attempt:
             return got[1]
-        back = self._restored.pop(key, None) if self._restored is not None else None
-        if back is not None and back[0] == attempt:
-            attempt_n, machine, est, predicted = back
-            if predicted is not None:
-                self.estimator.outcomes.hold(key, attempt_n, machine, predicted)
-            if est is not None:
-                self._est_found += 1
-                self._start_est[key] = (attempt, est)
-                return est
+        self._restore_start(key, attempt)
+        got = self._start_est.get(key)
+        if got is not None and got[0] == attempt:
+            return got[1]
         est = default_plan_estimate(history, spec)
         self._start_est[key] = (attempt, est)
         return est
+
+    def _restore_start(self, key: tuple[str, str], attempt: int) -> None:
+        """Take what the start event of a running attempt recorded and the dispatcher no longer
+        holds after a restart (`_restored`): its predictions, its estimate and its cap."""
+        back = self._restored.pop(key, None) if self._restored is not None else None
+        if back is None or back[0] != attempt:
+            return
+        attempt_n, machine, est, predicted, cap = back
+        if predicted is not None:
+            self.estimator.outcomes.hold(key, attempt_n, machine, predicted)
+        if est is not None:
+            self._est_found += 1
+            self._start_est[key] = (attempt, est)
+        if cap is not None:
+            self._start_cap[key] = (attempt, cap)
+
+    def _running_cap(self, key: tuple[str, str], attempt: int, spec: dict[str, Any], history: History) -> float:
+        """The memory cap in force for a running shard's attempt: the one its start gave it, frozen
+        (as `_running_est` does for the estimate) and read back after a restart; recomputed from the
+        history only for a start the log does not hold (the cap then may differ from the one in force)."""
+        self._restore_start(key, attempt)
+        got = self._start_cap.get(key)
+        if got is not None and got[0] == attempt:
+            return got[1]
+        peak_gib = history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
+        return shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
 
     def _load_workers(
         self, now: float
@@ -2191,6 +2236,8 @@ class Dispatcher:
         self.estimator.retain(running_keys)
         for k in [k for k in self._start_est if k not in running_keys]:
             del self._start_est[k]
+        for k in [k for k in self._start_cap if k not in running_keys]:
+            del self._start_cap[k]
         for k in [k for k in self._cpu_ticks if k not in running_keys]:
             del self._cpu_ticks[k]
         if self._restored is not None:  # the first tick after the read-back
@@ -2264,15 +2311,10 @@ class Dispatcher:
             return False
 
         att_n = max(1, int(sh["attempts"]))
-        live = self._live_units.get(key)
-        # The estimate made at its start, for as long as it runs (the cap is containment).
+        # The estimate and the cap made at its start, for as long as it runs.
         est = self._running_est(key, att_n, spec, st.history)
         typical_gib, bound_gib, mean_gib = est.typical_gib, est.bound_gib, est.mean_gib
-        if live:
-            cap_gib = float(live["cap_gib"])
-        else:
-            peak_gib = st.history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
-            cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
+        cap_gib = self._running_cap(key, att_n, spec, st.history)
 
         sh_host = str(sh.get("attempt_host") or "")
         wname = sh_host[len(REMOTE_HOST_PREFIX) :]
@@ -2312,6 +2354,9 @@ class Dispatcher:
         unusable, preempted by an OOM of the queue's, or done, failed or cancelled)."""
         rec = sr.w_receipts[sr.tok]
         st.next_acks.setdefault(sr.wname, set()).add(sr.tok)
+        # The cap its unit was created with, where the worker says (else the start's).
+        if type(rec.get("cap_gib")) in (int, float) and rec["cap_gib"] > 0:
+            sr.cap_gib = float(rec["cap_gib"])
         times = _receipt_times(rec)
         prep = rec.get("tree_preparation")
         if isinstance(prep, dict):
@@ -2529,7 +2574,8 @@ class Dispatcher:
             detail = (
                 f"worker {sr.wname} cgroup OOM killed {jr.job['id']}/{sr.sid} ({peak_gib:.1f}G, cap {sr.cap_gib:.1f}G)"
                 if is_queue_oom else
-                f"shard {jr.job['id']}/{sr.sid} on worker {sr.wname} killed by kernel OOM: {peak_gib:.1f}G (cap {sr.cap_gib:.1f}G)"
+                f"shard {jr.job['id']}/{sr.sid} on worker {sr.wname} killed by kernel OOM: "
+                + self._oom_sizes(rec, peak_gib, sr.cap_gib)
             )
             self.store.create_alert(kind="mem_kill", detail=detail)
         self._record_shard_history(sr.spec,

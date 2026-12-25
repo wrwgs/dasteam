@@ -84,10 +84,15 @@ available. Pair records by job, shard and attempt. The series log retains the fe
 offline replay. Tagged build starts are marked with `kind: "build"`. Their completion
 events and series lines may carry producer-verified `build_mode`, alongside `work_done` when
 available. The `end` and `preempt` events and the series line of any attempt of any kind, failed
-ones too, carry `memory_v1` (the measured private and mapped peaks) when measured, and `work`, the
+ones too, carry `memory_v1` (the measured private and mapped peaks) when measured, `cgroup_peak_gib`
+(the shard's unit cgroup's own kernel peak, `memory.peak`: anonymous and file pages together, what
+its `memory.max` counts; absent where the backend has none), and `work`, the
 quantities the command measured (`outcome.json`; older records have `built_modules` for
 `work.modules_built`). Read these outcome fields only from terminal records
 and join them to the corresponding start by job, shard and attempt.
+The `cap_gib` of an `end`, `kill` or `preempt` event is the cap its unit was created with (the
+cap the worker's receipt names, else the start event's), and its `bound_gib` the reservation of
+the start's estimate: both as the attempt started, also when the dispatcher restarted since.
 
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
 file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a

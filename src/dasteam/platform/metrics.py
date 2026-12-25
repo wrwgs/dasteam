@@ -221,6 +221,16 @@ def boot_id() -> str:
     return "unknown"
 
 
+def memory_sum_words(private_gib: float, mapped_gib: float | None, cap_gib: float | None) -> str | None:
+    """What a memory kill against `memory.max` (private plus mapped file pages) reads as:
+    `private X + mapped Y = total Z vs cap C GiB`, the cap left out where it is not known; None
+    where the mapped peak is not (the sum is then not what the limit counted)."""
+    if mapped_gib is None:
+        return None
+    words = f"private {private_gib:.2f} + mapped {mapped_gib:.2f} = total {private_gib + mapped_gib:.2f}"
+    return words if cap_gib is None else f"{words} vs cap {cap_gib:.2f} GiB"
+
+
 def ru_maxrss_gib(ru_maxrss: int | float) -> float:
     """Convert resource.getrusage().ru_maxrss to GiB (bytes on macOS, KiB on Linux)."""
     if sys.platform == "darwin":
