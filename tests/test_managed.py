@@ -588,6 +588,98 @@ class TestTwoTeams(unittest.TestCase):
             self.b.add("hermes", cli="claude", role="developer", cwd=str(self.h.work), wait_s=0)
         self.assertFalse(self.a.tmux.panes()["Hermes"].dead)
 
+    def test_move_running_member_between_managed_teams(self) -> None:
+        self.both()
+        pid = self.a.tmux.panes()["Hermes"].pid
+        self.h.store.join_session(session_id="S-MOVE", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname(), cli_pid=pid)
+        self.h.store.register_listener(listener_id="L-MOVE", agent="Hermes", topics=["alpha"], session_id="S-MOVE",
+                                       pid=os.getpid())
+        self.h.store.end_turn(session_id="S-MOVE")
+        argv_file = self.h.out / "claude-Hermes.argv"
+        argv_file.unlink()
+        said: list[str] = []
+        m = self.b.add("Hermes", cli="claude", role="architect", cwd=str(self.h.work),
+                       move=True, wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertEqual(m.get("from_team"), "alpha")
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.a.tmux.panes())
+        self.assertIsNotNone(self.h.store.managed_member(topic="beta", name="Hermes"))
+        self.assertIn("Hermes", self.b.tmux.panes())
+        self.assertFalse(pid_alive(pid))
+        argv = self.h.wait_file(argv_file).splitlines()
+        self.assertEqual(argv[:2], ["--resume", "S-MOVE"])
+        self.assertIn("msg join --as Hermes --topic beta --role architect", argv[2])
+        self.assertIn("removed from managed team alpha", " ".join(said))
+
+    def test_move_timeout_leaves_source_team_intact(self) -> None:
+        self.both()
+        pid = self.a.tmux.panes()["Hermes"].pid
+        self.h.store.join_session(session_id="S-BUSY", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname(), cli_pid=pid)
+        self.h.store.touch_turn(session_id="S-BUSY", cli_pid=pid)
+        with self.assertRaisesRegex(UsageError, "did not come between turns"):
+            self.b.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work), move=True, wait_s=0.3)
+        self.assertTrue(pid_alive(pid))
+        self.assertIsNotNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertIn("Hermes", self.a.tmux.panes())
+        self.assertIsNone(self.h.store.managed_member(topic="beta", name="Hermes"))
+        self.assertNotIn("Hermes", self.b.tmux.panes())
+
+    def test_move_retired_member_without_temp_topic_resumes_conversation(self) -> None:
+        self.a.create("alpha")
+        self.b.create("beta")
+        self.h.store.join_session(session_id="CONV-RET", agent="Artemis", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.store.leave_session(session_id="CONV-RET", done_status="retired")
+        self.assertIsNone(self.h.store.get_session(agent="Artemis"))
+        # msg join still refuses entering a managed team outside its managed session.
+        self.assertIn("beta is a managed team", join_refusal(self.h.store, "Artemis", ["beta"], {}) or "")
+        rc, out = self.cli("add", "Artemis", "--team", "beta", "--cli", "claude", "--role", "architect",
+                           "--cwd", str(self.h.work), "--move")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("moved Artemis (claude)", out)
+        argv = self.h.wait_file(self.h.out / "claude-Artemis.argv").splitlines()
+        self.assertEqual(argv[:2], ["--resume", "CONV-RET"])
+        self.assertIn("msg join --as Artemis --topic beta --role architect", argv[2])
+
+    def test_move_retired_member_from_another_managed_team(self) -> None:
+        self.both()
+        self.a.stop("Hermes")
+        self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.store.leave_session(session_id="CONV-1", done_status="retired")
+        argv_file = self.h.out / "claude-Hermes.argv"
+        argv_file.unlink()
+        m = self.b.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work), move=True)
+        self.assertTrue(m["moved"])
+        self.assertEqual(m.get("from_team"), "alpha")
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.a.tmux.panes())
+        argv = self.h.wait_file(argv_file).splitlines()
+        self.assertEqual(argv[:2], ["--resume", "CONV-1"])
+        self.assertIn("msg join --as Hermes --topic beta --role developer", argv[2])
+
+    def test_move_refusals(self) -> None:
+        self.both()
+        with self.assertRaisesRegex(UsageError, "--move requires a member name"):
+            self.b.add(None, cli="claude", role="developer", cwd=str(self.h.work), move=True)
+        with self.assertRaisesRegex(UsageError, "Ghost has no claude conversation to move"):
+            self.b.add("Ghost", cli="claude", role="developer", cwd=str(self.h.work), move=True)
+        self.h.store.join_session(session_id="CONV-OTHER", agent="Far", topics=["alpha"], cli="claude",
+                                  host="elsewhere")
+        self.h.store.leave_session(session_id="CONV-OTHER", done_status="retired")
+        with self.assertRaisesRegex(UsageError, "is on elsewhere: a conversation does not move between hosts"):
+            self.b.add("Far", cli="claude", role="developer", cwd=str(self.h.work), move=True)
+        # Member with a live pane in alpha but no active msg session cannot be moved blindly.
+        self.h.store.join_session(session_id="CONV-LIVE", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.store.leave_session(session_id="CONV-LIVE", done_status="retired")
+        with self.assertRaisesRegex(UsageError, "is still running in alpha without an active session"):
+            self.b.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work), move=True)
+        self.assertIsNotNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+
     def test_every_command_finds_its_team_by_the_one_rule(self) -> None:
         self.both()
         rc, out = self.cli("list")

@@ -64,6 +64,9 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--proxy", nargs="?", const="prod", choices=PROXIES,
                     help="run its CLI through the LLM gateway (default: prod), as its launcher's first argument "
                          "`--proxy=GATEWAY` (claude, codex, agy)")
+    pa.add_argument("--move", action="store_true",
+                    help="move a member from another managed team of this host (or resume its retired/stopped "
+                         "local conversation here) without starting fresh")
     pa.add_argument("--wait", type=float, default=MOVE_WAIT_S / 60.0, metavar="MINUTES",
                     help="moving a running member: how long to wait for it to be between turns (default: %(default)g)")
     for cmd, what in (("start", "start a member's CLI in its session (resuming its conversation)"),
@@ -206,8 +209,11 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd == "add":
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
                        args=args.cli_args, proxy=args.proxy, host=args.host, wait_s=max(0.0, args.wait) * 60.0,
-                       say=lambda line: print(line, file=sys.stderr, flush=True))
-            how = "moved" if m["moved"] else "added (named by the model)" if m["named"] else "added"
+                       move=args.move, say=lambda line: print(line, file=sys.stderr, flush=True))
+            how = (f"moved from {m['from_team']}" if m.get("from_team")
+                   else "moved" if m["moved"]
+                   else "added (named by the model)" if m["named"]
+                   else "added")
             out, text = m, f"{how} {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']} --team {m['topic']}`"
         elif cmd in ("start", "restart"):
             res = getattr(mg, cmd)(args.name, fresh=args.fresh)
