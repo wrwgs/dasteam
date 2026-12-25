@@ -3536,17 +3536,21 @@ class _Plan:
 
     def _first_admitted(self, waiting: list[CandidateShard], hold: _Hold) -> tuple[int, _WorkerState] | None:
         """Rank `waiting` in place by fair-share deficit (lower usage/weight ratio first, then
-        priority, then ready_at), the rows of the builds the held shard waits for before all others,
-        and the index of the first that may start now with its worker; None when none may. Records
+        priority, then ready_at), the rows of the builds the held shard waits for before all others
+        of its class or a lower one (a hold is never against a higher class), and the index of the first that may start now with its worker; None when none may. Records
         why each one before it may not, and in `mem_refused` the first that wait for memory."""
         self.mem_refused = []
         fair: dict[tuple[str, str, str], Any] = {}  # a member's key is the same for all its shards of a class
 
+        # A plan without such rows ranks all alike: no class is above this one.
+        rows_class = PRIO_RANK[hold.held.prio] if hold.held is not None and hold.rows else 0
+
         def order(c: CandidateShard) -> tuple[Any, ...]:
+            rank = 0 if (c.job_id, c.shard_id) in hold.rows else -1 if PRIO_RANK[c.prio] < rows_class else 1
             member = (c.team, c.prio, c.who)
             if member not in fair:
                 fair[member] = self._fair_order(c)[0]
-            return ((c.job_id, c.shard_id) not in hold.rows, fair[member], PRIO_RANK[c.prio], c.ready_at)
+            return (rank, fair[member], PRIO_RANK[c.prio], c.ready_at)
 
         waiting.sort(key=order)
         holds = hold.holds()
@@ -3587,7 +3591,7 @@ class _Plan:
 class _Hold:
     """The aged hold (`_Plan._aged_hold`) as picking keeps it: for `held`, whose room is needed in
     `shadow_s`; or, while it waits for builds, for their rows on its host. Those are ranked before
-    every other shard, and what they need there is kept (their cores, memory, pools and writes),
+    every other shard of its class or a lower one, and what they need there is kept (their cores, memory, pools and writes),
     not what `held` will: else the row starts only when its room is still free at its turn, and
     older shards of another job take each core as it frees."""
 

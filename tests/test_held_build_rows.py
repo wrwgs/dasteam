@@ -100,6 +100,18 @@ class TestOnePlan(unittest.TestCase):
         res = _plan([job, _tasks(20)], _full(NOW)[:CORES - ROW_CORES])
         self.assertEqual((res.aged_hold_for, _started(res)), (("j", "V"), [("j", ROW)]))
 
+    def test_a_higher_class_goes_before_the_row(self) -> None:
+        # There is room for one of them, and the high shard's member has used far more than the row's.
+        accounts = Accounts(aged_dispatches=1)
+        accounts.debit(team="default", prio="high", who="bob", shard_s=100_000.0, now=NOW)
+        for prio, first in (("high", ("h", "H")), ("medium", ("j", ROW)), ("low", ("j", ROW))):
+            other = {**_job("h", [_spec("H", cores=ROW_CORES, expected_s=600.0)], running=True), "prio": prio, "who": "bob"}
+            other["shards"][0]["ready_at"] = NOW
+            running = _full(NOW)[:CORES - ROW_CORES]
+            res = plan(jobs=[_verify_job(), other], running=running, accounts=accounts, history=History(), cfg=CFG, now=NOW,
+                       estimate=_estimate, workers=[_view(HOST, float(CORES), running)])
+            self.assertEqual((res.aged_hold_for, _started(res)), (("j", "V"), [first]), prio)
+
     def test_the_rows_need_is_kept_not_its_shards(self) -> None:
         # The row is too young to hold itself; three cores are free, of which `V` needs one.
         jobs, running = [_verify_job(row_ready_at=NOW), _tasks(20, NOW)], _full(NOW)[:CORES - 3]
