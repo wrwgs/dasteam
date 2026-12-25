@@ -19,6 +19,7 @@ import signal
 import socket
 import socketserver
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -36,6 +37,8 @@ from . import gitserve
 
 # The chunk an attempt file is streamed in (`/blob`).
 BLOB_CHUNK = 1 << 20
+# Staged uploads left in `<artifacts_dir>/.incoming` older than this are swept at store start.
+INCOMING_ARTIFACT_MAX_AGE_S = 86400
 
 ALLOWED_RPC_METHODS = frozenset({
     "machine_names",
@@ -618,6 +621,39 @@ def _make_handler(
     return Handler
 
 
+def _sweep_incoming_artifacts(
+    artifacts_root: Path, *, max_age_s: float = INCOMING_ARTIFACT_MAX_AGE_S
+) -> int:
+    """Remove regular files older than `max_age_s` from `<artifacts_root>/.incoming`.
+
+    Fails open on any `OSError`, never follows symlinks, and never touches topic artifact directories.
+    """
+    incoming = artifacts_root / ".incoming"
+    try:
+        st = os.lstat(incoming)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        with os.scandir(incoming) as entries:
+            for entry in entries:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(est.st_mode):
+                        continue
+                    if now - est.st_mtime > max_age_s:
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    return removed
+
+
 def start_daemon(
     config: DasteamConfig,
     *,
@@ -628,6 +664,7 @@ def start_daemon(
 ) -> tuple[Any, EventBroker]:
     """Create & return a running-ready (server, broker) tuple (for CLI or background tests)."""
     store = LocalStore(config)
+    _sweep_incoming_artifacts(store.artifacts.root)
     broker = EventBroker()
     eff_token = token if token is not None else config.daemon_token
     handler = _make_handler(store, broker, token=eff_token)
