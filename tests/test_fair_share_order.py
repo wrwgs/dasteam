@@ -29,7 +29,7 @@ SEEDS = [*range(600), 1470, 2743, 4377]
 
 
 def every_shard_after_every_start(self: Any, held: CandidateShard | None, shadow_time: float) -> None:
-    """The reference: `_Plan._fair_share` as it was until 2026-12-23 (6a51f21), unchanged."""
+    """The reference: `_Plan._fair_share` as it was until 2026-12-23 (6a51f21). It knows no held builds: none of these plans has any."""
     remaining = list(self.pool_cands)
     while remaining:
         # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
@@ -53,7 +53,7 @@ def every_shard_after_every_start(self: Any, held: CandidateShard | None, shadow
                     self.res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                     self.host_why.pop((c.job_id, c.shard_id), None)
                     continue
-            chosen, why = self._pick_worker(c, held_cand=held, held_shadow=shadow_time)
+            chosen, why = self._pick_worker(c, holds=() if held is None else ((held, shadow_time),))
             if chosen is not None:
                 self.res.blocked_reasons.pop((c.job_id, c.shard_id), None)
                 picked = (c, chosen)
