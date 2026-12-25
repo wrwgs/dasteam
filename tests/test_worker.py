@@ -933,10 +933,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     queue_cfg=cfg1.queue_config("default"),
                 )
                 submit_commit(store1, root / "git", m_sleep, job_id="j-can", queue_name="default", who="alice", team="default", prio="medium", label="can")
-                disp.tick()
-                worker.tick()
-                time.sleep(0.25)
-                worker.tick()
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    disp.tick()
+                    worker.tick()
+                    if len(worker._units) == 1:
+                        break
+                    time.sleep(0.05)
                 self.assertEqual(len(worker._units), 1)
                 store1.request_cancel(job_id="j-can")
                 disp.tick()
@@ -961,10 +964,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     queue_cfg=cfg1.queue_config("default"),
                 )
                 submit_commit(store1, root / "git", m_idemp, job_id="j-pre", queue_name="default", who="alice", team="default", prio="low", label="pre")
-                disp.tick()
-                worker.tick()
-                time.sleep(0.25)
-                worker.tick()
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    disp.tick()
+                    worker.tick()
+                    if len(worker._units) == 1:
+                        break
+                    time.sleep(0.05)
                 self.assertEqual(len(worker._units), 1)
 
                 # Simulate mac2 falling below its host_floor
@@ -995,9 +1001,14 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 # 4. Stale worker (> WORKER_STALE_S by DB updated_at) recovers running idempotent shard after 5s grace
                 worker.tick()  # worker healthy again & confirms kill via seen_cmd_t
                 disp.tick()  # clears pending kill and re-dispatches j-pre to mac2
-                worker.tick()
-                time.sleep(0.25)
-                worker.tick()
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    worker.tick()
+                    disp.tick()
+                    j_pre = store1.get_job("j-pre")
+                    if j_pre and j_pre["shards"][0]["state"] == "running":
+                        break
+                    time.sleep(0.05)
                 j_pre = store1.get_job("j-pre")
                 assert j_pre is not None
                 self.assertEqual(j_pre["shards"][0]["state"], "running")

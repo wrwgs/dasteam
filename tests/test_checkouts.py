@@ -764,6 +764,57 @@ class TestGitServerGc(_CheckoutJobCase):
         self.assertIn(": ok in ", out)
         self.assertEqual([n for n in ("gc.pid", "gc.log", "objects/maintenance.lock") if (self.bare / n).exists()], [])
 
+    def test_a_push_that_hits_a_gc_prune_race_is_retried_once(self) -> None:
+        # Regression control (#7158): a live push racing with `git gc` pruning an unreachable
+        # loose object fails with `bad object` / `missing necessary objects`; retrying sends the
+        # pruned object fresh. A second failure or unrelated error is not swallowed.
+        real_git = source.git
+        tried: list[int] = []
+
+        def fail_first_push(*args: str, **kwargs: object) -> bytes:
+            if "push" in args:
+                tried.append(1)
+                if len(tried) == 1:
+                    raise source.GitError("git push: fatal: bad object deadbeef missing necessary objects")
+            return real_git(*args, **kwargs)
+
+        with mock.patch.object(source, "git", fail_first_push):
+            snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                        max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        self.assertIsNone(why)
+        self.assertIsNotNone(snap)
+        self.assertEqual(len(tried), 2)
+
+        tried.clear()
+
+        def fail_twice(*args: str, **kwargs: object) -> bytes:
+            if "push" in args:
+                tried.append(1)
+                raise source.GitError("git push: fatal: bad object deadbeef missing necessary objects")
+            return real_git(*args, **kwargs)
+
+        with mock.patch.object(source, "git", fail_twice):
+            snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                        max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        self.assertIsNone(snap)
+        self.assertIn("missing necessary objects", why or "")
+        self.assertEqual(len(tried), 2)
+
+        tried.clear()
+
+        def fail_unrelated(*args: str, **kwargs: object) -> bytes:
+            if "push" in args:
+                tried.append(1)
+                raise source.GitError("git push: fatal: repository not found")
+            return real_git(*args, **kwargs)
+
+        with mock.patch.object(source, "git", fail_unrelated):
+            snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                        max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        self.assertIsNone(snap)
+        self.assertIn("repository not found", why or "")
+        self.assertEqual(len(tried), 1)
+
 
 class TestEndToEndCheckout(_CheckoutJobCase):
     """A job with a commit, a build B and a task T after it, placed on m2 (a worker with a git

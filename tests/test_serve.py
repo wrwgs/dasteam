@@ -164,7 +164,7 @@ class TestServeRoles(ServeCase):
         @contextlib.contextmanager
         def held_tx(store: LocalStore, *, write: bool = True) -> Any:
             with tx(store, write=write) as conn:
-                if threading.current_thread().name == "serve-monitor" and not in_pass.is_set():
+                if threading.current_thread().name == "serve-monitor" and not write and not in_pass.is_set():
                     monitor_store.append(id(store))
                     in_pass.set()
                     release.wait(30)  # the monitor's pass holds its store call open
@@ -175,10 +175,10 @@ class TestServeRoles(ServeCase):
         with mock.patch.object(LocalStore, "_tx", held_tx):
             self.start(cfg)
             self.addCleanup(release.set)  # before `serve` is stopped: end the held call
-            self.assertTrue(in_pass.wait(20))
-            self.assertTrue(wait_until(lambda: answers(f"http://127.0.0.1:{web_port}/api/snapshot") == 200))
-            self.assertTrue(wait_until(lambda: answers(f"http://127.0.0.1:{bridge_port}/state") == 403))  # no token
-            self.assertTrue(wait_until(lambda: {"dasteam-top-snapshots", "managed-state"} <= {n for n, _ in others}))
+            self.assertTrue(in_pass.wait(20), self.err.getvalue())
+            self.assertTrue(wait_until(lambda: answers(f"http://127.0.0.1:{web_port}/api/snapshot") == 200), self.err.getvalue())
+            self.assertTrue(wait_until(lambda: answers(f"http://127.0.0.1:{bridge_port}/state") == 403), self.err.getvalue())  # no token
+            self.assertTrue(wait_until(lambda: {"dasteam-top-snapshots", "managed-state"} <= {n for n, _ in others}), self.err.getvalue())
             self.assertFalse(release.is_set())  # the monitor's store call is still open
             # each role reads and writes through a store of its own
             self.assertNotIn(monitor_store[0], {i for _, i in others})

@@ -161,12 +161,25 @@ class TestAShardsProcessesAreNotTheService(_Machine):
         self.worker.services.started_at["fake"] = time.time()  # the shard starts the server
         job_id = self.submit(STARTS_SERVER)
         unit = self.running_unit(job_id)
-        time.sleep(1.0)  # the server holds its memory
-        self.cluster.tick_workers()
-        [published] = [u for u in self.state()["units"].values() if u["job_id"] == job_id]
+        outside = {int(unit["pgid"])}
+        deadline = time.monotonic() + 10.0
+        server_pids: list[int] = []
+        published = None
+        state = None
+        while time.monotonic() < deadline:
+            self.cluster.tick_workers()
+            state = self.state()
+            units = [u for u in state["units"].values() if u["job_id"] == job_id]
+            server_pids = self.pids(outside=outside)
+            if units and server_pids and state.get("services_mem_gib", {}).get("fake", 0.0) > 0.15:
+                published = units[0]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(published, f"server did not publish >0.15 GiB before deadline; state={state}")
+        assert published is not None and state is not None
         self.assertLess(published["mem_gib"], 0.1)  # the shard's client only
-        self.assertGreater(self.state()["services_mem_gib"]["fake"], 0.15)  # the server, outside the shard
-        [server] = self.pids(outside={int(unit["pgid"])})
+        self.assertGreater(state["services_mem_gib"]["fake"], 0.15)  # the server, outside the shard
+        [server] = server_pids
         self.worker.services.started_at["fake"] = 0.0
         self.cluster.tick_workers()
         self.assertEqual(self.worker.services.restarted, {})  # the server is the service: none started
