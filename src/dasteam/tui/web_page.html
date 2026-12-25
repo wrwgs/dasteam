@@ -539,20 +539,20 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .task, .msg { cursor: pointer; }
 .filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
-  padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
+  padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .modelchip[hidden] { display: none; }
-/* Where the chip is shown is decided here, once: on a wide page it is the first line of the Queue section, above
-   the jobs (the modelrow); on a narrow page (the 760px breakpoint below) it stays in the header. */
+/* Where the Model button is shown is decided here, once: on a wide page it sits in the Queue card's
+   header; on a narrow page (the 760px breakpoint below) it stays in the page header. */
 header .modelchip { display: none; }
-.modelrow { padding: 5px 12px; border-bottom: 1px solid var(--line); }
-.modelrow[hidden] { display: none; }
-.modelchip.on { border-color: var(--accent); }
-/* The model's state: shadowing, active, not ready, off (the chip's dot and the card's badge). */
+section > h2 .modelchip:not([hidden]) { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px;
+  font-size: 11.5px; font-weight: 500; text-transform: none; letter-spacing: 0; line-height: 1.4; }
+.modelchip:hover, .modelchip.on { border-color: var(--accent); }
+/* The model's state: shadowing, active, not ready, off (the button's dot, the card's badge and summary). */
 .st-shadowing { --st: var(--yellow); } .st-active { --st: var(--green); } .st-not-ready { --st: var(--red); } .st-off { --st: var(--faint); }
-.modelchip .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--st, var(--faint)); }
+.modelchip .mdot, .mchipsum .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--st, var(--faint)); }
 /* How well a high estimate holds: near the 90% target, a little low, too low, more than needed. */
 .v-good { --v: var(--green); } .v-fair { --v: var(--yellow); } .v-poor { --v: var(--red); } .v-over { --v: var(--rest); } .v-none { --v: var(--faint); }
-/* The Model card: the learned model's status for a user, opened from the header chip. */
+/* The Model card: the learned model's status for a user, opened from the Model button. */
 #modelcard, #appearancecard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(760px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 10px 32px rgb(0 0 0 / .22); padding-bottom: 8px; }
@@ -581,6 +581,9 @@ body[data-popup="appearance"] #backdrop.on { display: block; position: fixed; in
 #modelcard h3 { margin: 0 0 6px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 #modelcard .mstate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .mbadge { border-radius: 4px; padding: 1px 7px; font-size: 11.5px; font-weight: 700; letter-spacing: .4px; color: var(--panel); background: var(--st); }
+#modelcard .msummary { padding-top: 6px; }
+.mchipsum { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; border: 1px solid var(--line);
+  background: var(--chip); color: var(--text); border-radius: 12px; padding: 2px 10px; font-family: var(--mono); font-size: 12px; }
 #modelcard .mctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; }
 .mwin { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .mwin button { border: 0; background: var(--panel); color: var(--text); font: inherit; font-size: 12px; padding: 2px 10px; cursor: pointer; }
@@ -691,9 +694,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
     font: inherit; cursor: pointer; }
   .queuebtn[hidden] { display: none; }
-  header .modelchip:not([hidden]) { display: inline-block; }
-  .modelrow { display: none; }
-  .modelchip { order: 5; min-height: 48px; padding: 6px 12px; border-radius: 10px; font-size: 13px; }
+  header .modelchip:not([hidden]) { display: inline-flex; align-items: center; gap: 6px; order: 5; min-height: 48px;
+    padding: 6px 12px; border-radius: 10px; font-size: 15px; font-weight: 550; }
+  #sec-queue > h2 .modelchip { display: none; }
   body[data-popup="model"] #modelcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     -webkit-overflow-scrolling: touch; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); font-size: 15px; }
@@ -1206,7 +1209,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="modelchip" id="modelchipq" data-open-popup="model" hidden></button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -1840,14 +1843,14 @@ function trendSvg(lines, top, target) {
 const keySwatch = (cls, dash) => { const s = svgEl("svg", { width: "18", height: "6" }); s.append(svgEl("line", { x1: "0", x2: "18", y1: "3", y2: "3",
   style: `stroke:var(--${cls})`, "stroke-width": "2", ...(dash ? { "stroke-dasharray": dash } : {}) })); return s; };
 function renderModelChip(s) {
-  // One chip in two places; CSS shows the header's on a narrow page and the Queue section's on a wide one.
-  const m = s.queue.model, p = m && m.panel, chip = document.getElementById("modelchip"), row = document.getElementById("modelrow"),
+  // One Model button in two places; CSS shows the page header's on a narrow page and the Queue card's header button on a wide one.
+  const m = s.queue.model, p = m && m.panel, chip = document.getElementById("modelchip"),
     wide = document.getElementById("modelchipq");
-  chip.hidden = row.hidden = !(p && p.chip);
+  chip.hidden = wide.hidden = !(p && p.chip);
   if (chip.hidden) return;
-  for (const [c, text] of [[chip, p.chip.compact], [wide, p.chip.text]]) {
+  for (const c of [chip, wide]) {
     c.className = "modelchip st-" + p.state + (activePopup === "model" ? " on" : "");
-    c.replaceChildren(el("span", { class: "mdot" }), text);
+    c.replaceChildren(el("span", { class: "mdot" }), "Model");
     c.title = p.chip.title;
   }
 }
@@ -1857,6 +1860,13 @@ function renderModelCard(s) {
   if (!p) return replace("modelbody", el("div", { class: "msec muted", text: "No model status yet: the dispatcher has not reported its predictor." }));
   const kids = [el("div", { class: "msec mstate st-" + p.state }, el("span", { class: "mbadge", text: p.badge }),
     el("span", { text: p.sentence }), p.since_text ? el("span", { class: "muted", text: p.since_text }) : null)];
+  if (p.chip) {
+    const summary = p.chip.text.replace(/^Model\s*·\s*/, "");
+    kids.push(el("div", { class: "msec msummary" },
+      el("span", { class: "mchipsum st-" + p.state,
+        title: `Share of runs within the model's high estimate (target ${Math.round((p.target || 0.9) * 100)}%)` },
+        el("span", { class: "mdot" }), summary)));
+  }
   // Accuracy: the chosen window, all machines, each machine behind one control.
   const win = p.windows[ui.modelWin] ? ui.modelWin : Object.keys(p.windows)[0];
   const acc = el("div", { class: "msec" }, el("h3", { text: "How accurate" }));
@@ -2101,7 +2111,7 @@ function setPopup(kind) {
 for (const b of document.querySelectorAll("[data-open-popup]")) {
   b.addEventListener("click", () => { const k = b.dataset.openPopup; setPopup(activePopup === k ? null : k); });
 }
-// The header's model chip opens the Model card (a popup, `data-open-popup`); its × closes it.
+// The Model button opens the Model card (a popup, `data-open-popup`); its × closes it.
 document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
 document.getElementById("addclose").addEventListener("click", () => setPopup(null));
 for (const b of document.querySelectorAll(".sheet-close")) {
