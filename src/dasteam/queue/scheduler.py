@@ -518,12 +518,23 @@ class History:
             got = self._global_sample_cache[typical] = _last(self.rows, keep, 200)
         return got
 
-    def _last_peaks(self, family: bool, key: str, typical: bool) -> tuple[float, ...]:
+    def _last_peaks(self, family: bool, key: str, typical: bool, working_set: bool = False) -> tuple[float, ...]:
         """The sorted peaks of the last 20 valid memory samples of command (or family) `key`; with
-        `typical`, of its last 20 typical runs."""
+        `typical`, of its last 20 typical runs; with `working_set`, each as `_working_set_gib`."""
         keep = self._typical_row if typical else self._valid_memory_sample
-        return self._of_runs(family, key, "typical_peaks" if typical else "peaks",
-                             lambda rows: tuple(sorted(float(r["anon_gib"]) for r in _last(rows, keep, 20))))
+        size = self._working_set_gib if working_set else (lambda r: float(r["anon_gib"]))
+        what = "typical_peaks" if typical else "peaks"
+        return self._of_runs(family, key, f"{what}_working_set" if working_set else what,
+                             lambda rows: tuple(sorted(size(r) for r in _last(rows, keep, 20))))
+
+    def _working_set_gib(self, r: dict[str, Any]) -> float:
+        """What the kernel counted against a run's cgroup limit (`memory.max`): its private memory
+        and the file pages its processes mapped, the working set that cannot be evicted. A run with
+        a private/mapped split has the larger of that sum and its peak (`anon_gib`, which holds the
+        mapped pages when the peak was the processes' resident size); a run without one, its peak."""
+        peak = float(r["anon_gib"])
+        private, mapped = self._private_peak(r), self._adjusted_mapped(r)
+        return peak if private is None or mapped is None else max(peak, private + mapped)
 
     def _last_means(self, family: bool, key: str) -> tuple[int, tuple[float, ...]]:
         """Of the last 20 typical runs of command (or family) `key`: how many there are, and the
@@ -534,21 +545,24 @@ class History:
 
         return self._of_runs(family, key, "means", derive)
 
-    def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[tuple[float, ...], str]:
+    def _recent(self, key_exact: str, key_family: str, *, typical: bool = False,
+                working_set: bool = False) -> tuple[tuple[float, ...], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more); with
-        `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
-        exact = self._last_peaks(False, key_exact, typical)
+        `typical`, of the runs not ended by a memory path only (`_typical_row`); with `working_set`,
+        each as `_working_set_gib`."""
+        exact = self._last_peaks(False, key_exact, typical, working_set)
         if exact:
             return exact, f"exact({len(exact)})"
-        fam = self._last_peaks(True, key_family, typical)
+        fam = self._last_peaks(True, key_family, typical, working_set)
         if len(fam) >= 3:
             return fam, f"family({len(fam)})"
         return (), ""
 
     def mem_peak_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
-        """The largest recent peak (with a margin while there are few runs): what kill
-        thresholds are measured against."""
-        peaks, source = self._recent(key_exact, key_family)
+        """The largest recent working set (`_working_set_gib`; with a margin while there are few
+        runs): what kill thresholds are measured against. The reservation does not read it
+        (`mem_bound_gib`, the spreads); it reads only the cap made from it, as the most it may take."""
+        peaks, source = self._recent(key_exact, key_family, working_set=True)
         if peaks:
             margin = 1.25 if len(peaks) < 10 else 1.0
             return max(0.5, round(peaks[-1] * margin, 3)), source
