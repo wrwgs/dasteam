@@ -38,10 +38,11 @@ from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
 from ..store.db import LocalStore
-from ..util import StoreBusy, atomic_write_text, day_start, host_name, now_ts
+from ..util import StoreBusy, atomic_write_text, day_start, fmt_ts, host_name, now_ts
 from . import archive, attempt_files, results
 from .estimator import Estimator
 from .scheduler import (
+    KILLED_RUNS_AGE_S,
     MEMORY_KILL_EXIT,
     REMOTE_HOST_PREFIX,
     TERMINAL_SHARD_STATES,
@@ -465,6 +466,7 @@ class Dispatcher:
         # Per worker, `(time, room with nothing of the queue running)`: the falling maxima of the last
         # `ROOM_WINDOW_S` (`_most_room`).
         self._rooms: dict[str, list[tuple[float, float]]] = {}
+        self._rooms_since: float | None = None  # when `_rooms` began: this dispatcher's first plan
         # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
         self._unseen_losses: dict[tuple[str, str], int] = {}
         # Of each running shard's attempt: its ticks, and those its machine's CPU was contended.
@@ -1314,14 +1316,24 @@ class Dispatcher:
             self.events.event("host_build_failed", now, job=job_id, who=job["who"], shard=sid)
             self._fail_ready(job, sid, "host-build-failed", now)
 
-    def _fail_too_large(self, jobs_by_id: dict[str, dict[str, Any]], shards: list[tuple[str, str, float, float]],
-                        now: float) -> None:
-        """A ready shard an attempt of which outgrew every host that may run it (the plan's
-        `too_large`) fails at once: another attempt would end the same way."""
-        for job_id, sid, reached_gib, room_gib in shards:
-            job = jobs_by_id[job_id]
+    def _fail_too_large(self, jobs_by_id: dict[str, dict[str, Any]], res: PlanResult, now: float) -> None:
+        """A ready shard an attempt of which, or each of the last runs of its command, outgrew every
+        host that may run it (the plan's `too_large`, `too_large_runs`) fails at once: another
+        attempt would end the same way."""
+        for job_id, sid, reached_gib, room_gib in res.too_large:
+            job, sizes = jobs_by_id[job_id], res.too_large_runs.get((job_id, sid), ())
+            res.blocked_reasons.pop((job_id, sid), None)  # it waits no more: its row's reason is the one it fails with
             self.events.event("too_large", now, job=job_id, who=job["who"], shard=sid,
-                              reached_gib=round(reached_gib, 2), room_gib=round(room_gib, 2))
+                              reached_gib=round(reached_gib, 2), room_gib=round(room_gib, 2),
+                              **({"runs": [[t, round(gib, 2)] for t, gib in sizes]} if sizes else {}))
+            if sizes:
+                said = ", ".join(f"{gib:.1f}G {(now - t) / 3600.0:.1f} h ago" for t, gib in sizes)
+                why = (f"not tried: the last {len(sizes)} runs of its command were ended by memory at {said}, and no host that may run it has had "
+                       f"more than {room_gib:.1f}G of room for it in the last hour; submit it again when a host has more, or after "
+                       f"{fmt_ts(sizes[-1][0] + KILLED_RUNS_AGE_S, self.config.timezone)}, when it gets a try all the same")
+                self.store.create_alert(kind="mem_kill", detail=f"shard {job_id}/{sid} {why}")
+                self._fail_ready(job, sid, f"too-large:{why}", now, exit_code=MEMORY_KILL_EXIT)
+                continue
             self.store.create_alert(kind="mem_kill", detail=(
                 f"shard {job_id}/{sid} not tried again: an attempt was ended by its host's memory at {reached_gib:.1f}G, "
                 f"and no host that may run it has had more than {room_gib:.1f}G of room for it"))
@@ -2973,6 +2985,8 @@ class Dispatcher:
         # Each online worker's capabilities: what it found by the current probes (else none yet).
         st.worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in st.online_workers.items()}
         worker_views: list[WorkerView] = []
+        if self._rooms_since is None:
+            self._rooms_since = st.now
         for wname, wstate in sorted(st.online_workers.items()):
             w_running = [r for r in st.running_views if r.worker == wname]
             w_bp = wstate.get("backpressure") or ("preempted" if wname in st.worker_preempted else None)
@@ -3034,6 +3048,7 @@ class Dispatcher:
             reached=self._reached,
             hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
                            for w, ws in st.worker_states.items()),
+            rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
             fn_ms=self._fn_ms,
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
@@ -3065,7 +3080,7 @@ class Dispatcher:
             self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
                                   st.now, st.plan_res.wanted_since)
         self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
-        self._fail_too_large(jobs_by_id, st.plan_res.too_large, st.now)
+        self._fail_too_large(jobs_by_id, st.plan_res, st.now)
 
     def _publish_commands(self, st: TickState) -> None:
         """Each worker's command, published when it changed."""

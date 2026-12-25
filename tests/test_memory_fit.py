@@ -22,7 +22,7 @@ from dasteam.queue import dispatcher, scheduler
 from dasteam.queue.blocked import describe
 from dasteam.queue.mem_spread import KILL_HOST, KILL_OWN
 from dasteam.queue.scheduler import (
-    MEMORY_KILL_EXIT, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView, WorkerView, instance_id, plan)
+    KILLED_RUNS_AGE_S, MEMORY_KILL_EXIT, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView, WorkerView, instance_id, plan)
 from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import LocalStore
 from test_shard_placement import NOW, _job, _spec, _view
@@ -53,8 +53,8 @@ def _host(name: str, total_gib: float, running: int = 0, **kw: Any) -> WorkerVie
 
 
 def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], *, now: float = NOW, **kw: Any) -> PlanResult:
-    return plan(jobs=jobs, running=[r for w in workers for r in w.running], accounts=Accounts(), history=History(), cfg=CFG,
-                now=now, workers=workers, estimate=_estimate, **kw)
+    return plan(jobs=jobs, running=[r for w in workers for r in w.running], accounts=Accounts(),
+                history=kw.pop("history", None) or History(), cfg=CFG, now=now, workers=workers, estimate=_estimate, **kw)
 
 
 def _started(res: PlanResult) -> list[tuple[str, str | None]]:
@@ -173,6 +173,71 @@ class TestReached(unittest.TestCase):
             with self.subTest(running=running):
                 res = _plan([old], [_host("a", 40.0, running, max_room_gib=50.0)], reached=self.REACHED)
                 self.assertEqual((res.too_large, res.blocked_reasons[BIG], res.aged_hold_for, res.starts), ([], "mem", None, []))
+
+
+class TestCommandSizes(unittest.TestCase):
+    """The last runs of the command say that no host can hold it (#7956): a build waited 31 minutes
+    for an empty host, whose memory ended it after 45 s as it had ended its last runs."""
+
+    HOSTS = {"a": 40.0, "b": 47.0}
+
+    def _res(self, sizes: list[float], *, ago_s: float = 3600.0, busy: int = 0, spec: dict[str, Any] | None = None,
+             ok: tuple[int, ...] = (), **kw: Any) -> PlanResult:
+        """The plan of `big` after runs of `sizes` GiB, a minute apart, the newest `ago_s` ago; memory
+        ended all but those at the places `ok`, which ended by themselves."""
+        spec = spec or _big()
+        rows = [{"key_exact": spec["key_exact"], "key_family": spec["key_family"], "anon_gib": gib, "mean_cores": 1.0, "wall_s": 45.0,
+                 "exit_code": 0 if i in ok else MEMORY_KILL_EXIT, "censored": 0 if i in ok else (KILL_HOST, KILL_OWN)[i % 2],
+                 "recorded_at": NOW - ago_s - 60.0 * (len(sizes) - 1 - i)}
+                for i, gib in enumerate(sizes)]
+        hosts = kw.pop("hosts", None) or [_host(h, gib, busy) for h, gib in self.HOSTS.items()]
+        return _plan([_job("j", [spec])], hosts, history=History(rows), **{"rooms_watched": True, **kw})
+
+    def test_one_whose_last_runs_all_outgrew_every_host_is_not_tried_nor_waits(self) -> None:
+        for busy in (0, 2):
+            with self.subTest(busy=busy):
+                res = self._res([10.0, 50.0, 49.0, 52.0], busy=busy)
+                self.assertEqual((res.too_large, res.blocked_reasons[BIG], res.starts), ([(*BIG, 49.0, 47.0)], "too-large", []))
+                self.assertEqual([gib for _, gib in res.too_large_runs[BIG]], [50.0, 49.0, 52.0])
+
+    def test_a_reservation_above_every_room_alone_waits_and_gets_its_try(self) -> None:
+        for sizes in ([], [50.0, 52.0], [50.0, 46.0, 52.0], [50.0, 47.0, 52.0]):
+            with self.subTest(sizes=sizes):
+                busy = self._res(sizes, busy=2)
+                self.assertEqual((busy.too_large, busy.blocked_reasons[BIG], busy.starts), ([], "mem", []))
+                self.assertEqual(_started(self._res(sizes)), [("big", "b")])
+
+    def test_one_whose_runs_ended_by_themselves_above_every_room_is_tried(self) -> None:
+        """Three jobs of 12-16: the last runs of their command had ended OK at 30.3 GiB, no host had
+        more than 28.6 GiB of room, and each of the three ended OK."""
+        for sizes, room in (([30.3, 30.3, 30.3], 28.6), ([30.3, 30.3, 30.4], 28.4), ([30.3, 30.4, 30.5], 28.0)):
+            for ok in ((0, 1, 2), (0,), (1,), (2,)):
+                with self.subTest(sizes=sizes, ok=ok):
+                    self.assertEqual(_started(self._res(sizes, ok=ok, hosts=[_host("a", room)])), [("big", "a")])
+            self.assertTrue(self._res(sizes, hosts=[_host("a", room)]).too_large)
+
+    def test_it_gets_a_try_once_the_newest_of_those_runs_is_old(self) -> None:
+        sizes = [50.0, 49.0, 52.0]
+        self.assertTrue(self._res(sizes, ago_s=KILLED_RUNS_AGE_S - 1.0).too_large)
+        self.assertEqual(_started(self._res(sizes, ago_s=KILLED_RUNS_AGE_S)), [("big", "b")])
+
+    def test_the_rooms_of_the_whole_hour_count_and_of_the_hosts_that_may_run_it(self) -> None:
+        sizes = [50.0, 49.0, 52.0]
+        self.assertEqual(self._res(sizes, busy=2, hosts=[_host("a", 40.0, 2, max_room_gib=49.5)]).too_large, [])
+        for reached in ({}, {("j", "other"): 60.0}):
+            self.assertEqual(self._res(sizes, rooms_watched=False, reached=reached).too_large, [])
+        self.assertEqual(self._res(sizes, hosts_away=True).too_large, [])
+        mac = _host("mac", 60.0, only=frozenset({"mac"}))
+        self.assertEqual(self._res(sizes, hosts=[_host("a", 40.0), mac]).too_large, [(*BIG, 49.0, 40.0)])
+
+    def test_the_runs_of_another_command_of_its_profile_say_nothing(self) -> None:
+        """`lake build VerexRust` ended at 0.1 GiB minutes before `lake build VerexRustTests` was refused."""
+        runs_of = {**_big(), "key_exact": "other"}
+        rows_res = self._res([50.0, 49.0, 52.0], spec=runs_of)
+        self.assertTrue(rows_res.too_large)
+        history = History([{"key_exact": "other", "key_family": _big()["key_family"], "anon_gib": 50.0, "mean_cores": 1.0, "wall_s": 45.0,
+                            "exit_code": MEMORY_KILL_EXIT, "censored": KILL_HOST, "recorded_at": NOW - 60.0}] * 3)
+        self.assertEqual(_plan([_job("j", [_big()])], [_host("a", 40.0)], history=history, rooms_watched=True).too_large, [])
 
 
 class TestDispatcher(unittest.TestCase):
@@ -338,6 +403,30 @@ class TestDispatcher(unittest.TestCase):
                 self.assertEqual(self._row()["state"], state, away_s)
                 self.assertEqual(self._row()["blocked_why"], "too-large" if state == "failed" else "mem")
             self.assertEqual([ev for ev, _ in self.events].count("too_large"), 1)
+
+    def test_a_command_that_outgrew_every_host_is_refused_once_the_rooms_are_watched_for_an_hour(self) -> None:
+        clock = [1_800_000_000.0]
+        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            self._worker("w1", 47.0, units={"tok-b": self.UNIT})  # `b` keeps `w1` from being empty
+            self._run("a", "b")
+            self.store.update_job_state(job_id="j", shards=[{"shard_id": "a", "state": "ready", "attempts": 0, "ready_at": clock[0]}])
+            spec = _spec("a")
+            for gib in (51.0, 50.4, 52.0):
+                self.store.record_shard_history(queue_name="q", key_exact=spec["key_exact"], key_family=spec["key_family"], anon_gib=gib,
+                                                mean_cores=1.0, wall_s=45.0, exit_code=MEMORY_KILL_EXIT, censored=True, host_pressure=True)
+            self.disp.tick()
+            self.assertEqual((self._row()["state"], self._row()["blocked_why"]), ("ready", "mem"))
+            clock[0] += dispatcher.ROOM_WINDOW_S
+            self._worker("w1", 47.0, units={"tok-b": self.UNIT})
+            self.disp.tick()
+        row = self._row()
+        self.assertEqual((row["state"], row["exit_code"], row["attempts"], row["peak_gib"]), ("failed", MEMORY_KILL_EXIT, 0, None))
+        glyph, words = describe(row["blocked_why"])
+        self.assertEqual(glyph, describe("too-large")[0])
+        for part in ("51.0G 1.0 h ago, 50.4G 1.0 h ago, 52.0G 1.0 h ago", "more than 50.0G of room", "or after 2027-01-15 20:00 UTC"):
+            self.assertIn(part, words)
+        self.assertIn(words, " ".join(a["detail"] for a in self.store.list_alerts()))
+        self.assertEqual([gib for _, gib in self._event("too_large")["runs"]], [51.0, 50.4, 52.0])
 
     def test_it_starts_on_the_host_that_comes_back(self) -> None:
         clock = [1_800_000_000.0]
