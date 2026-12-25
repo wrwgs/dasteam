@@ -83,6 +83,8 @@ class CliAdapter:
     # not on the shared server's control socket, where hooks, watchers and recovery reach it.
     # Not for a gateway session (`--proxy`): its launcher runs it without the shared server.
     connect: Callable[[], list[str]] | None = None
+    # Options always passed to the CLI on interactive launch, unless already present in `args`.
+    default_args: tuple[str, ...] = ()
     # The options that set variables in the environment of the CLI's tool commands, for a CLI that
     # does not run them below its own process: Codex runs them in the shared server, whose
     # environment is the server's, not the client's (`codex -c shell_environment_policy.set.NAME=`,
@@ -112,7 +114,8 @@ class CliAdapter:
         head = [self.executable, *self.proxy_argv(proxy)]
         connect = self.connect() if self.connect and proxy is None else []
         env_opts = self.tool_env(tool_env) if self.tool_env and tool_env else []
-        opts = [*connect, *env_opts, *([self.model_flag, model] if model else []), *args]
+        defaults = [a for a in self.default_args if a not in args]
+        opts = [*connect, *env_opts, *([self.model_flag, model] if model else []), *defaults, *args]
         first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
             if self.resume_id_last:
@@ -157,7 +160,9 @@ ADAPTERS: dict[str, CliAdapter] = {
                         listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
                                  "when it wakes you, run `msg check --status \"...\"{free}`",
                         connect=lambda: ["--remote", f"unix://{default_codex_socket()}"],
-                        tool_env=codex_tool_env),
+                        tool_env=codex_tool_env,
+                        # Run in the main screen buffer so tmux scrollback and mouse wheel work.
+                        default_args=("--no-alt-screen",)),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",),
                       print_flag=("--print",)),

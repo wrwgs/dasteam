@@ -5888,6 +5888,45 @@ const TERM_KEYS = {
   "alt:ArrowLeft": "\x1bb", "alt:ArrowRight": "\x1bf",
   "alt:Backspace": "\x1b\x7f", "alt:Delete": "\x1bd", "meta:k": "\x0c",
 };
+// Wheel scrolling is attached ONLY in a Codex card whose pane reports `alternate_on === false`
+// (launched with --no-alt-screen). It forwards line deltas to the bridge's `{"scroll": lines}`
+// control message (tmux `copy-mode -e`, no mouse mode so plain drag-select stays intact).
+const TERM_WHEEL_PX = 24;
+const TERM_WHEEL_MAX = 100;
+function termWheelLines(ev, rows, acc) {
+  const dy = Number(ev.deltaY) || 0;
+  if (!dy) return { lines: 0, acc: Number(acc) || 0 };
+  let delta;
+  if (ev.deltaMode === 1) delta = dy;
+  else if (ev.deltaMode === 2) delta = dy * Math.max(1, Number(rows) || 24);
+  else delta = dy / TERM_WHEEL_PX;
+  const total = (Number(acc) || 0) + delta;
+  const raw = Math.trunc(total);
+  const lines = raw === 0 ? 0 : Math.max(-TERM_WHEEL_MAX, Math.min(TERM_WHEEL_MAX, raw));
+  return { lines, acc: total - raw };
+}
+function termWheelDetach(c) {
+  if (c.onWheel) {
+    if (c.host) c.host.removeEventListener("wheel", c.onWheel, true);
+    c.onWheel = null;
+  }
+  c.wheelAcc = 0;
+}
+function termWheelSync(c) {
+  const want = !c.shell && c.cli === "codex" && c.altScreen === false && !!c.xt && !!c.host;
+  if (!want) { termWheelDetach(c); return; }
+  if (c.onWheel) return;
+  c.wheelAcc = 0;
+  c.onWheel = ev => {
+    if (!c.ws || c.ws.readyState !== 1 || !ev.deltaY) return;
+    const step = termWheelLines(ev, c.xt ? c.xt.rows : 24, c.wheelAcc);
+    c.wheelAcc = step.acc;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (step.lines) c.ws.send(JSON.stringify({ scroll: step.lines }));
+  };
+  c.host.addEventListener("wheel", c.onWheel, { passive: false, capture: true });
+}
 function termKey(c, ev, mac) {
   if (!mac || ev.type !== "keydown") return true;
   const mods = ["meta", "ctrl", "alt", "shift"].filter(m => ev[m + "Key"]).join(":");
@@ -6125,6 +6164,7 @@ window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
 // state too, and Start while it is asleep.
 function termCard(topic, name) {
   const c = { topic, name, id: termId(topic, name.toLowerCase()), path: `term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`,
+              cli: null, altScreen: null, onWheel: null, wheelAcc: 0,
               shell: false, open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
@@ -6209,6 +6249,7 @@ function termCard(topic, name) {
 // directory is what the file card reads). It is open while its shell runs, in every browser.
 function shellCard(topic, sh) {
   const c = { topic, name: sh.name, number: sh.number, id: termId(topic, "_" + sh.name), path: `term/${encodeURIComponent(topic)}/shells/${sh.number}`,
+              cli: null, altScreen: null, onWheel: null, wheelAcc: 0,
               shell: true, open: false, ws: null, xt: null, fit: null, busy: false, asleep: false, runHost: null, sess: ["", "none"],
               heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { team: el("span", { class: "tteam faint", title: "team" }) };
@@ -6297,6 +6338,8 @@ function termClose(c) {
 // Attach the card's terminal (once it is placed: after the first await) and give it the keys.
 async function termAttach(c) {
   c.open = true;
+  c.altScreen = null;
+  termWheelDetach(c);
   let noted = false; try { noted = !!localStorage.getItem("dasteam-term-keys"); localStorage.setItem("dasteam-term-keys", "1"); } catch (e) {}
   termNote(c, noted ? "" : "Keys go to this terminal while it has the focus; the browser keeps a few (Ctrl/Cmd-W, Ctrl-T).");
   try { await loadXterm(); } catch (e) { termNote(c, String(e.message || e), true); return; }
@@ -6355,13 +6398,27 @@ function termConnect(c) {
   ws.onmessage = e => {
     if (c.ws !== ws) return;
     termLink(c, "message");
-    if (typeof e.data !== "string" && c.xt) c.xt.write(new Uint8Array(e.data));
+    if (typeof e.data === "string") {
+      if (e.data.charCodeAt(0) === 123) {
+        try {
+          const ctl = JSON.parse(e.data);
+          if (ctl && typeof ctl.alternate_on === "boolean") {
+            c.altScreen = ctl.alternate_on;
+            termWheelSync(c);
+          }
+        } catch (_err) {}
+      }
+      return;
+    }
+    if (c.xt) c.xt.write(new Uint8Array(e.data));
   };
-  ws.onclose = () => { if (c.ws === ws) { c.ws = null; termLink(c, "close"); } };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; c.altScreen = null; termWheelDetach(c); termLink(c, "close"); } };
 }
 function termDrop(c) {
   const ws = c.ws;
   c.ws = null;
+  c.altScreen = null;
+  termWheelDetach(c);
   if (ws) try { ws.close(); } catch (e) {}
 }
 // An event of a card's link, and what it calls for; the card says while it is detached.
@@ -6632,6 +6689,8 @@ function termSync(s) {
       here.add(id); seen.add(id);
       if (!term.cards.has(id)) term.cards.set(id, termCard(t.topic, m.name));
       const c = term.cards.get(id), f = c.fields;
+      c.cli = m.cli || null;
+      termWheelSync(c);
       c.runHost = m.host || null;
       f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";
       c.sess = sessionText(m);
