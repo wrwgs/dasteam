@@ -2522,7 +2522,7 @@ function jobState(j) {
   const n = (k, what) => `${k} ${what}${k > 1 ? "s" : ""}`;
   const lines = (builds ? [["🔨", "building: " + n(builds, "shard")]] : [])
     .concat(tasks ? [["🏃", "running: " + n(tasks, "shard")]] : [])
-    .concat(waits.map(w => [w.glyph, "waits for " + (j.waits || []).filter(x => x.glyph === w.glyph).map(x => x.words).join(", ")]));
+    .concat(waits.map(w => [w.glyph, "waits: " + (j.waits || []).filter(x => x.glyph === w.glyph).map(x => x.words).join(", ")]));
   return el("td", { class: "jstate r" },
     el("span", { card: ["jstate:" + j.id, () => el("div", { class: "hist" }, lines.map(([g, t]) => el("div", {}, el("span", { class: "num", text: g + " " }), t)))] },
       builds ? el("span", { class: "run", text: "🔨" }) : null,
@@ -2533,6 +2533,7 @@ function jobCard(j) {
   const by = {};
   for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
   const failed = j.shards.filter(sh => sh.state === "failed" || sh.blocked_why);
+  const waitLabel = Object.fromEntries((j.waits || []).map(w => [w.why, w.label || w.why]));
   const wEntries = Object.entries(j.workers || {});
   const wStr = wEntries.length ? wEntries.flatMap(([w, n], i) => [i ? ", " : null, nameToken("@" + w), valueToken(` (${n})`)]) : null;
   return [el("div", { class: "chead", text: j.label }),
@@ -2542,7 +2543,8 @@ function jobCard(j) {
         ["workers", wStr ? valueToken(wStr) : null],
         ["CPU", valueToken(cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : ""))], ["memory", valueToken(gib(j.mem_gib))]]),
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
-      el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
+      el("span", { class: "num", text: sh.shard_id }),
+      (sh.blocked_why && (waitLabel[sh.blocked_why] || sh.blocked_why)) || `exit ${sh.exit_code}`))) : null];
 }
 // The job menu: a right-click on a job (a long-press of LONG_PRESS_MS on a touch screen) opens
 // it at the pointer: the job's priority class (the classes of `queue prio`, the current one

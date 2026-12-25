@@ -3346,9 +3346,37 @@ class _Plan:
             return None if why is None else f"pinned:{name}:{why}"
         return needs_reason(c.requires, (w.capabilities for w in self.worker_states))
 
+    def _admission_check(self, w: _WorkerState, cand: CandidateShard) -> str | None:
+        """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
+        return _check_admission(
+            cand,
+            cpu_avail=w.cpu_avail,
+            avail_room_gib=w.avail_room_gib,
+            load=w.load,
+            active_writes=self.active_writes,
+            cand_write_scope=cand.write_scope(w.host),
+            running_pools=self.running_pools,
+            total_running_count=self.running_count,
+            worker_running_count=w.running_count,
+            worker_exclusive=w.exclusive_running,
+            rows_over=w.rows_over,
+            cfg=self.cfg,
+            worker=w.name,
+            oversize=self._oversize,
+        )
+
+    def _only_why(self, cand: CandidateShard) -> str | None:
+        """When no host may take `cand`: a machine with room for it that takes only shards
+        requiring one of its `only` capabilities (`ineligible_reason`, as if not weighed onto a
+        host) is the reason it names. While a host may take it, that host's block is the reason."""
+        target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
+        return next((why for w in self.worker_states
+                     if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
+                     and w.backpressure is None and self._admission_check(w, cand) is None), None)
+
     def _no_host_reason(self, c: CandidateShard) -> str:
-        """Why no host is eligible for `c` (`_host_reason`), else no worker."""
-        return self._host_reason(c) or "no-worker"
+        """Why no host is eligible for `c` (`_host_reason`, else an `only` host with room), else no worker."""
+        return self._host_reason(c) or self._only_why(c) or "no-worker"
 
     def _fair_order(self, c: CandidateShard) -> tuple[Any, ...]:
         """Stage 3's order: lower usage/weight ratio first, then priority, then ready_at."""
@@ -3408,36 +3436,8 @@ class _Plan:
                 if _write_sets_conflict(cand_scope, cand_writes, scope, ws):
                     return None, "writes"
 
-        def admission(w: _WorkerState) -> str | None:
-            """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
-            return _check_admission(
-                cand,
-                cpu_avail=w.cpu_avail,
-                avail_room_gib=w.avail_room_gib,
-                load=w.load,
-                active_writes=self.active_writes,
-                cand_write_scope=cand.write_scope(w.host),
-                running_pools=self.running_pools,
-                total_running_count=self.running_count,
-                worker_running_count=w.running_count,
-                worker_exclusive=w.exclusive_running,
-                rows_over=w.rows_over,
-                cfg=self.cfg,
-                worker=w.name,
-                oversize=self._oversize,
-            )
-
-        def only_why() -> str | None:
-            """When no host may take `cand`: a machine with room for it that takes only shards
-            requiring one of its `only` capabilities (`ineligible_reason`, as if not weighed onto a
-            host) is the reason it names. While a host may take it, that host's block is the reason."""
-            target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
-            return next((why for w in self.worker_states
-                         if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
-                         and w.backpressure is None and admission(w) is None), None)
-
         if not elig:
-            return None, only_why() or self._no_host_reason(cand)
+            return None, self._no_host_reason(cand)
 
         admitting: list[_WorkerState] = []
         reasons: list[str] = []
@@ -3479,7 +3479,7 @@ class _Plan:
                     refuse(w, "aged-hold")
                     break
             else:
-                why = admission(w)
+                why = self._admission_check(w, cand)
                 if why is None:
                     admitting.append(w)
                 else:
@@ -4077,6 +4077,21 @@ class _Placement:
                 self.packs_in_flight[pk] = pack_s
                 self.plan.res.packs.append(pk)
 
+    def _build_wait_reason(self, c: CandidateShard) -> str:
+        """`host-build` when every missing frontier build `c` needs on its host is already
+        requested or running there, else `host-build-not-requested`."""
+        host = c.target
+        missing = self.missing.get((c.job_id, c.shard_id))
+        if host is not None and missing and any((c.job_id, b, host) not in self.in_flight for b in missing):
+            return "host-build-not-requested"
+        return "host-build"
+
+    def _mark_build_waits(self) -> None:
+        """Set each waiting build-dependent candidate's reason (`host-build` vs `host-build-not-requested`)."""
+        for c in self.plan.pool_cands:
+            if 0.0 < c.builds_in_s < math.inf:
+                self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = self._build_wait_reason(c)
+
     def hold(self, c: CandidateShard) -> None:
         """Room is held for `c` (`_aged_hold`): the builds it lacks on its host are asked for now,
         whatever else it waits for, so that no room is kept for outputs nobody makes; and their rows
@@ -4084,8 +4099,11 @@ class _Placement:
         if c.builds_in_s <= 0.0 or c.target is None:
             return
         host = c.target
-        self._ask(c, host, {b: m for b, m in self.missing.get((c.job_id, c.shard_id), {}).items()
-                            if (c.job_id, b, host) not in self.in_flight})
+        asked = {b: m for b, m in self.missing.get((c.job_id, c.shard_id), {}).items()
+                 if (c.job_id, b, host) not in self.in_flight}
+        if asked:
+            self._ask(c, host, asked)
+            self._mark_build_waits()
         self.plan.held_builds = frozenset(instance_id(b, host) for b in self._builds_before(c.job_id, c.shard_id))
 
     def run(self) -> None:
@@ -4193,9 +4211,11 @@ class _Placement:
         # stays a candidate, and may hold room (`_aged_hold`), unless they never come (one failed there).
         for c in self.plan.pool_cands:
             if c.builds_in_s > 0.0:
-                self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build"
                 if math.isinf(c.builds_in_s):
+                    self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build-failed"
                     unplaceable.add((c.job_id, c.shard_id))
+                else:
+                    self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = self._build_wait_reason(c)
         if unplaceable:
             # No host may run it (or, for a unit, all of its shards): when no online host has every
             # capability it requires, it waits for one (`needs_reason`).

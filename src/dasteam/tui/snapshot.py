@@ -532,7 +532,7 @@ def collect(
             "pin": _pin(j, names),
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
-            "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}
+            "waits": [{"why": r, "label": blocked.label(r), "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}
                       for r in blocked.job_reasons(j["shards"])],
         })
     ranked.sort(key=job_order)

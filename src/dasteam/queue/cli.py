@@ -738,7 +738,7 @@ def _format_job_oneline(job: dict[str, Any]) -> str:
     fail_n = sum(1 for s in shards if s["state"] == "failed")
     age = fmt_age(now_ts() - float(job["created_at"]))
     why_set = blocked.job_reasons(shards)
-    why_s = f" {blocked.glyphs(why_set)} wait={','.join(why_set)}" if why_set else ""
+    why_s = f" {blocked.glyphs(why_set)} wait={','.join(blocked.label(r) for r in why_set)}" if why_set else ""
     extra = f" fail={fail_n}" if fail_n else ""
     return (
         f"{job['id']}  {job['state']:<9} {_prio_shown(job):<6} {job['who']:<14} "
@@ -864,9 +864,9 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
     lines = [_format_job_oneline(job), *_reason_lines(job, names)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
-    for sh in job["shards"]:  # waiting for a host with the capabilities it requires, or its pinned host
+    for sh in job["shards"]:  # waiting for a host with the capabilities it requires, its pinned host, or only-skipped
         why = str(sh.get("blocked_why") or "")
-        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:")):
+        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:", "only:")):
             lines.append(f"  {sh['shard_id']} {blocked.describe(why)[1]}")
     for sh in job["shards"]:
         st = sh["state"]
@@ -1549,7 +1549,7 @@ def cmd_list(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             print(f"  {pinned}")
         if args.shards:
             for sh in j["shards"]:
-                why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
+                why = f" ({blocked.label(sh['blocked_why'])})" if sh.get("blocked_why") else ""
                 mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
                 machine = _attempt_machine(sh, names)
                 loc = f" @{machine}" if machine else ""

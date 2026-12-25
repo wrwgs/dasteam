@@ -19,6 +19,8 @@ from typing import Any
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import blocked
+from dasteam.queue.blocked import describe
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (ROWS_OVER_CORES, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView,
                                      advance_dag, instance_id, plan)
@@ -155,9 +157,39 @@ class TestHold(unittest.TestCase):
         second = {**_big_job(self.OLD + 1.0), "id": "j2"}
         res = _plan([_big_job(self.OLD), second], _full(NOW))
         self.assertEqual(res.host_builds, [("j", "B", HOST)])
+        self.assertEqual(res.blocked_reasons[("j", "big")], "host-build")
+        self.assertEqual(res.blocked_reasons[("j2", "big")], "host-build-not-requested")
         for young in (_big_job(self.OLD + 1.0), _big_job(self.OLD, prio="low")):
             res = _plan([young], _full(NOW))
             self.assertEqual((res.aged_hold_for, res.host_builds), (None, []))
+            self.assertEqual(res.blocked_reasons[("j", "big")], "host-build-not-requested")
+
+    def test_hold_ask_updates_sibling_shards_to_host_build(self) -> None:
+        """#6104: a sibling shard sharing the build requested by an aged hold also sees `host-build`,
+        and `blocked.describe` distinguishes `host-build` from `host-build-not-requested`."""
+        job = _job("j", [
+            _spec("B", kind="build", cores=1, expected_s=1.0),
+            _spec("big", cores=BIG_CORES, expected_s=60.0, after=["B"]),
+            _spec("sib", cores=BIG_CORES, expected_s=60.0, after=["B"]),
+        ], states={"B": "done"}, running=True)
+        job.update(prio="medium", build_hosts=[])
+        job["shards"][1]["ready_at"] = self.OLD
+        job["shards"][2]["ready_at"] = NOW
+        res = _plan([job], _full(NOW))
+        self.assertEqual(res.host_builds, [("j", "B", HOST)])
+        self.assertEqual(res.blocked_reasons[("j", "big")], "host-build")
+        self.assertEqual(res.blocked_reasons[("j", "sib")], "host-build")
+
+        # When the build is already pending on the host, the shard's reason is `host-build`.
+        pending_job, _ = self._asked()
+        pending_job["shards"][1]["ready_at"] = NOW
+        res_pending = _plan([pending_job], _full(NOW))
+        self.assertEqual(res_pending.blocked_reasons[("j", "big")], "host-build")
+
+        self.assertEqual(describe("host-build"), ("⚒", "its builds are requested or running on its host"))
+        self.assertEqual(describe("host-build-not-requested"),
+                         ("⚒", "its builds are not yet requested on its host"))
+        self.assertEqual(blocked.label("host-build-not-requested"), "host-build-not-requested")
 
     def test_its_cores_stay_free_while_its_build_runs(self) -> None:
         job = _big_job(self.OLD)
