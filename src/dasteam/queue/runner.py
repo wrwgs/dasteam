@@ -27,7 +27,7 @@ from ..platform.containment import (
     backend_for_unit,
     disable_transparent_hugepages,
 )
-from ..platform.metrics import mapped_file_sample, ru_maxrss_gib
+from ..platform.metrics import mapped_file_sample, memory_sum_words, ru_maxrss_gib
 from ..platform.process import started as process_started
 from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
@@ -752,15 +752,17 @@ def run_attempt(token_path: str | Path) -> int:
         # Reap any detached survivors and inspect OOM events before cleaning up the cgroup
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
         unit_oom, oom_killed = backend.unit_oom_events(unit)
+        cgroup_peak_gib = backend.unit_memory_peak_gib(unit)
         backend.cleanup_unit(unit)
         reap_end_at = now_ts()
         if oom_killed and exit_code != 0 and not timed_out:
-            cap_s = f", cap {float(spec['cap_gib']):.2f} GiB" if spec.get("cap_gib") is not None else ""
+            cap_gib = float(spec["cap_gib"]) if spec.get("cap_gib") is not None else None
             scope = "shard cgroup memory cap" if unit_oom else "cgroup"
-            _log_line(
-                log_path,
-                f"dasteam oom: killed by kernel OOM ({scope}; peak {peak_gib:.2f} GiB{cap_s}, exit {exit_code})",
-            )
+            mapped_known = mapped_sampled and mapped_complete
+            sizes = memory_sum_words(private_peak_gib, mapped_peak_gib if mapped_known else None, cap_gib)
+            if sizes is None:
+                sizes = f"peak {peak_gib:.2f} GiB" + ("" if cap_gib is None else f", cap {cap_gib:.2f} GiB")
+            _log_line(log_path, f"dasteam oom: killed by kernel OOM ({scope}; {sizes}, exit {exit_code})")
 
         sampled_s = last_sample - start_mono
         outcome: dict[str, Any] = {}
@@ -789,6 +791,11 @@ def run_attempt(token_path: str | Path) -> int:
                           "mapped_peak_gib": round(mapped_peak_gib, 4) if mapped_sampled and mapped_complete else None,
                           "source": ("sampled_only" if not rss_available else
                                      "rss_adjusted" if mapped_sampled and mapped_complete else "rss_conservative")},
+            # The unit cgroup's own kernel peak (`memory.peak`, anonymous and file pages: what
+            # its `memory.max` counts); absent where the backend has none.
+            **({} if cgroup_peak_gib is None else {"cgroup_peak_gib": round(cgroup_peak_gib, 4)}),
+            # The cap the unit was created with, which the dispatcher reports for the attempt.
+            **({} if spec.get("cap_gib") is None else {"cap_gib": float(spec["cap_gib"])}),
             # averaged over the sampled time; a run too short for a sample has none
             "mean_gib": round(min(peak_gib, mem_gib_s / sampled_s), 4) if sampled_s > 0 else None,
             "peak_at_s": None if peak_at_s is None else round(peak_at_s, 2),
