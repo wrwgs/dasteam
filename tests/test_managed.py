@@ -428,8 +428,12 @@ class TestPromptAndLaunch(unittest.TestCase):
         claude, codex = adapter("claude"), adapter("codex")
         self.assertEqual(claude.launch_argv("hi", None, model="opus", args=["--x"]), ["claude", "--model", "opus", "--x", "hi"])
         self.assertEqual(claude.launch_argv("hi", "S1", model="opus"), ["claude", "--resume", "S1", "--model", "opus", "hi"])
-        self.assertEqual(codex.launch_argv("hi", None), ["codex", *remote(), "hi"])
-        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", *remote(), "--model", "m", "T1", "hi"])
+        self.assertEqual(codex.launch_argv("hi", None), ["codex", *remote(), "--no-alt-screen", "hi"])
+        self.assertEqual(codex.launch_argv("hi", "T1", model="m"),
+                         ["codex", "resume", *remote(), "--model", "m", "--no-alt-screen", "T1", "hi"])
+        # Explicitly passing a default arg does not duplicate it.
+        self.assertEqual(codex.launch_argv("hi", "T1", model="m", args=["--no-alt-screen"]),
+                         ["codex", "resume", *remote(), "--model", "m", "--no-alt-screen", "T1", "hi"])
         self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
         self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
         self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
@@ -443,12 +447,13 @@ class TestPromptAndLaunch(unittest.TestCase):
         # The gateway is the launcher's first argument, before a resume prefix.
         self.assertEqual(claude.launch_argv("hi", "S1", proxy="prod"), ["claude", "--proxy=prod", "--resume", "S1", "hi"])
         self.assertEqual(codex.launch_argv("hi", "T1", proxy="staging"),
-                         ["codex", "--proxy=staging", "resume", "T1", "hi"])  # a gateway session runs without the shared server
+                         ["codex", "--proxy=staging", "resume", "--no-alt-screen", "T1", "hi"])  # a gateway session runs without the shared server
         self.assertNotIn("--remote", codex.launch_argv("hi", None, proxy="prod"))
         # Codex sets its tool commands' environment by options (they run in the shared server);
         # a CLI that runs them below itself passes them on by inheritance.
         self.assertEqual(codex.launch_argv("hi", "T1", tool_env={"A": 'x"y'}),
-                         ["codex", "resume", *remote(), "-c", 'shell_environment_policy.set.A="x\\"y"', "T1", "hi"])
+                         ["codex", "resume", *remote(), "-c", 'shell_environment_policy.set.A="x\\"y"',
+                          "--no-alt-screen", "T1", "hi"])
         self.assertEqual(claude.launch_argv("hi", None, tool_env={"A": "x"}), ["claude", "hi"])
         self.assertEqual(agy.launch_argv("hi", None, proxy="prod"), ["agy", "--proxy=prod", "--prompt-interactive", "hi"])
         with self.assertRaisesRegex(ValueError, "grok is not launched through the LLM gateway launcher"):
@@ -574,7 +579,8 @@ class TestManagedTmux(unittest.TestCase):
         self.add("Ares", cli="codex", prompt="Only for Ares")
         argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
         self.assertEqual(argv, ["--model", "opus", "--flag", f"You are Hermes (developer) of alpha on h1 in {self.h.work}."])
-        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Only for Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")),
+                         [*remote(self.h.env["HOME"]), "--no-alt-screen", "Only for Ares"])
         env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
         self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
         self.assertEqual(env[MANAGED_START_ENV],
@@ -1260,7 +1266,8 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)),
+                         ["resume", *remote(self.h.env["HOME"]), "--no-alt-screen", "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
         self.assertIn("close its old terminal", " ".join(said))
         self.assertNotIn("ending its running CLI", " ".join(said))
 
@@ -1275,7 +1282,8 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(m["moved"])
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(cli_args(self.h.wait_file(self.argv)), ["resume", *remote(self.h.env["HOME"]), "THREAD", CODEX_RESUME_PROMPT])
+        self.assertEqual(cli_args(self.h.wait_file(self.argv)),
+                         ["resume", *remote(self.h.env["HOME"]), "--no-alt-screen", "THREAD", CODEX_RESUME_PROMPT])
         self.assertIn("close its old terminal", " ".join(said))
 
     def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
@@ -1556,7 +1564,8 @@ class TestBridge(unittest.TestCase):
         code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Ares"), res)
-        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hi Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")),
+                         [*remote(self.h.env["HOME"]), "--no-alt-screen", "Hi Ares"])
         code, res = http_json(self.url, "POST", "/add", {"name": "Iris", "cli": "agy", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi", "proxy": "prod"},
                               token=self.token)
@@ -2631,7 +2640,8 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
                          self.dash.token)
         self.assertEqual((code, res.get("name")), (200, "Ares"), res)
-        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")), [*remote(self.h.env["HOME"]), "Hello Ares"])
+        self.assertEqual(cli_args(self.h.wait_file(self.h.out / "codex-Ares.argv")),
+                         [*remote(self.h.env["HOME"]), "--no-alt-screen", "Hello Ares"])
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
 
@@ -2774,6 +2784,54 @@ class TestDashboardRelay(unittest.TestCase):
         finally:
             active.close()
             active.release()
+
+    def test_send_in_copy_mode_reaches_program(self) -> None:
+        tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
+        in_mode = lambda s: tmux("display-message", "-p", "-t", f"={s}:", "#{pane_in_mode}")
+
+        def wait_for(what: str, cond: Any, timeout: float = 15.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not cond():
+                self.assertLess(time.monotonic(), deadline, what)
+                time.sleep(0.05)
+
+        import urllib.request
+        req = urllib.request.Request(
+            f"{self.url}/term/alpha/shells", method="POST",
+            data=b"{}", headers={"Content-Type": "application/json", "X-Dasteam-Token": self.dash.token, **self.origin},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            shell = json.loads(r.read())
+        sess = f"_{shell['name']}"
+        path = f"/term/alpha/shells/{shell['number']}?token={self.dash.token}&cols=100&rows=30"
+        ws = websocket.connect(self.url, path, headers=self.origin)
+        try:
+            # Bridge reports {"alternate_on": false} on attach for an inline shell pane.
+            seen_alt = None
+            for _ in range(20):
+                msg = ws.recv()
+                self.assertIsNotNone(msg)
+                op, payload = msg
+                if op == websocket.OP_TEXT and payload.startswith(b"{"):
+                    ctl = json.loads(payload)
+                    if "alternate_on" in ctl:
+                        seen_alt = ctl["alternate_on"]
+                        break
+            self.assertIs(seen_alt, False)
+            # Generate enough lines so scrollback exists.
+            ws.send_binary(b'seq 1 120\r')
+            read_until(ws, b"120")
+            # Scroll up via WebSocket JSON control message -> enters copy-mode -e.
+            ws.send_text(json.dumps({"scroll": -5}))
+            wait_for("scroll did not enter copy mode", lambda: in_mode(sess) == "1")
+            # Sending input while in copy mode must leave copy mode first and reach the shell.
+            ws.send_binary(b'echo "IN_PROG_$((20+22))"\r')
+            wait_for("binary input did not leave copy mode", lambda: in_mode(sess) == "0")
+            read_until(ws, b"IN_PROG_42")
+        finally:
+            ws.close()
+            ws.release()
+            self.h.tmux.kill_session(sess)
 
 
 class TestOlderDaemon(unittest.TestCase):

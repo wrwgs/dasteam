@@ -73,7 +73,7 @@ eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_M
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "cardGlyph", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "cardGlyph", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
@@ -470,7 +470,7 @@ assert.equal(termUrl("term/t/Ada", 80, 24, false), "wss://box.ts.net/dash/term/t
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
-eval(pick(/^const TERM_IDLE_MS = .*$/m).replace("const", "var") + "\n" + pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["terminalActive", "termActivity", "termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+eval(pick(/^const TERM_IDLE_MS = .*$/m).replace("const", "var") + "\n" + pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["terminalActive", "termActivity", "termLinkStep", "termWheelDetach", "termWheelSync", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
 // The state machine: attached while heard from; silent past TERM_SILENT_MS, detached and dropped;
 // a try after a delay that doubles, up to its cap; a message resets it; a closed card stays closed.
 const S = TERM_SILENT_MS;
@@ -571,7 +571,7 @@ eval(pick(/^const TERM_MAC = .*$/m).replace("const ", "var ") + "\n"
      + pick(/^function terminalActive\(.*?^}/ms) + "\n"
      + "function termFit(c) { c.fit.fit(); }\n"
      + pick(/^const TERM_KEYS = \{.*?^\};/ms).replace("const ", "var ") + "\n"
-     + pick(/^function termKey\(.*?^}/ms) + "\n" + pick(/^async function termAttach\(.*?^}/ms));
+     + pick(/^function termWheelDetach\(.*?^}/ms) + "\n" + pick(/^function termKey\(.*?^}/ms) + "\n" + pick(/^async function termAttach\(.*?^}/ms));
 const localStorage = { getItem: () => "1", setItem: () => {} };
 const termNote = () => {}, loadXterm = async () => {}, termFileLinks = () => ({}), termLinkClicks = () => {}, termLink = () => {};
 const termTheme = () => ({});
@@ -588,7 +588,7 @@ class Terminal {
   input(bytes, user) { this.inputs.push([bytes, user]); this.data(bytes); }
 }
 (async () => {
-  const c = { open: false, xt: null, host: {}, ws: null };
+  const c = { open: false, xt: null, host: { addEventListener() {}, removeEventListener() {} }, ws: null };
   await termAttach(c); await termAttach(c);
   assert.equal(terminals.length, 1);
   assert.equal(c.xt.keys.length, 1);
@@ -701,6 +701,306 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
         conf = (PAGE.parents[2] / "dasteam/managed/tmux.conf").read_text()
         values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -s set-clipboard ")]
         self.assertEqual(values, ["external"])  # `on` would also pass a program's OSC 52 on to the page
+        self.assertNotIn("set -g mouse on", conf)
+
+    def test_wheel_scroll_lines_helper_and_codex_only_attach(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const start = page.indexOf("const TERM_WHEEL_PX");
+const end = page.indexOf("function termKey(", start);
+eval(page.slice(start, end).replace(/const /g, "var "));
+
+// Zero delta is a no-op and preserves accumulator.
+assert.deepEqual(termWheelLines({ deltaY: 0, deltaMode: 0 }, 24, 0.5), { lines: 0, acc: 0.5 });
+
+// Pixel mode (deltaMode 0) accumulates fractional deltas.
+let r = termWheelLines({ deltaY: -10, deltaMode: 0 }, 24, 0);
+assert.equal(r.lines, 0);
+r = termWheelLines({ deltaY: -15, deltaMode: 0 }, 24, r.acc);
+assert.equal(r.lines, -1);
+assert.ok(r.acc < 0 && r.acc > -1);
+
+// Line mode (deltaMode 1).
+assert.deepEqual(termWheelLines({ deltaY: -3, deltaMode: 1 }, 24, 0), { lines: -3, acc: 0 });
+assert.deepEqual(termWheelLines({ deltaY: 4, deltaMode: 1 }, 24, 0), { lines: 4, acc: 0 });
+
+// Page mode (deltaMode 2).
+assert.deepEqual(termWheelLines({ deltaY: -1, deltaMode: 2 }, 30, 0), { lines: -30, acc: 0 });
+
+// Clamping.
+assert.equal(termWheelLines({ deltaY: -500, deltaMode: 1 }, 24, 0).lines, -TERM_WHEEL_MAX);
+assert.equal(termWheelLines({ deltaY: 500, deltaMode: 1 }, 24, 0).lines, TERM_WHEEL_MAX);
+
+// Wheel listener attaches ONLY for non-shell Codex cards with alternate_on === false.
+function makeCard(opts) {
+  const listeners = [];
+  const removed = [];
+  const sent = [];
+  const host = {
+    addEventListener(type, fn, options) { listeners.push({ type, fn, options }); },
+    removeEventListener(type, fn, capture) { removed.push({ type, fn, capture }); },
+  };
+  return {
+    c: {
+      shell: !!opts.shell,
+      cli: opts.cli,
+      altScreen: opts.altScreen,
+      xt: { rows: 24 },
+      host,
+      ws: { readyState: 1, send(s) { sent.push(s); } },
+      onWheel: null,
+      wheelAcc: 0,
+    },
+    listeners,
+    removed,
+    sent,
+  };
+}
+
+for (const bad of [
+  { shell: false, cli: "claude", altScreen: false },
+  { shell: false, cli: "agy", altScreen: false },
+  { shell: false, cli: "claude", altScreen: true },
+  { shell: false, cli: "agy", altScreen: null },
+  { shell: true, cli: null, altScreen: false },
+  { shell: true, cli: "codex", altScreen: false },
+  { shell: false, cli: "codex", altScreen: true },
+  { shell: false, cli: "codex", altScreen: null },
+]) {
+  const { c, listeners } = makeCard(bad);
+  termWheelSync(c);
+  assert.equal(listeners.length, 0, "must not attach wheel listener for " + JSON.stringify(bad));
+  assert.equal(c.onWheel, null);
+}
+
+const ok = makeCard({ shell: false, cli: "codex", altScreen: false });
+termWheelSync(ok.c);
+assert.equal(ok.listeners.length, 1);
+assert.equal(ok.listeners[0].type, "wheel");
+assert.deepEqual(ok.listeners[0].options, { passive: false, capture: true });
+// Idempotent: second call does not attach a duplicate listener.
+termWheelSync(ok.c);
+assert.equal(ok.listeners.length, 1);
+
+// Fires preventDefault/stopPropagation and sends JSON scroll control message.
+let prevented = false, stopped = false;
+ok.listeners[0].fn({
+  deltaY: -3, deltaMode: 1,
+  preventDefault() { prevented = true; },
+  stopPropagation() { stopped = true; },
+});
+assert.equal(prevented, true);
+assert.equal(stopped, true);
+assert.deepEqual(ok.sent, [JSON.stringify({ scroll: -3 })]);
+
+// Flipping altScreen to true detaches the listener.
+ok.c.altScreen = true;
+termWheelSync(ok.c);
+assert.equal(ok.removed.length, 1);
+assert.equal(ok.c.onWheel, null);
+""", str(PAGE)], check=True)
+
+    def test_tmux_alternate_on_leave_copy_mode_and_scroll(self) -> None:
+        from unittest import mock
+        from dasteam.managed.tmux import Tmux
+
+        tmux = Tmux(socket="dasteam", env={}, executable="tmux")
+        seen: list[tuple[str, ...]] = []
+        replies: dict[tuple[str, ...], str] = {}
+
+        def fake_run(*args: str, check: bool = True) -> Any:
+            seen.append(args)
+            return subprocess.CompletedProcess(list(args), 0, replies.get(args, ""), "")
+
+        with mock.patch.object(tmux, "run", side_effect=fake_run):
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}")] = "1\n"
+            self.assertIs(tmux.alternate_on("S"), True)
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}")] = "0\n"
+            self.assertIs(tmux.alternate_on("S"), False)
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}")] = "\n"
+            self.assertIsNone(tmux.alternate_on("S"))
+
+            # Not in copy mode: leave_copy_mode does not send cancel.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")] = "0\n"
+            self.assertFalse(tmux.leave_copy_mode("S"))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")])
+
+            # In copy mode: leave_copy_mode sends -X cancel.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")] = "1\n"
+            self.assertTrue(tmux.leave_copy_mode("S"))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "cancel"),
+            ])
+
+            # Alternate screen: scroll skips.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "1\t0\n"
+            self.assertFalse(tmux.scroll("S", -5))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+
+            # Scroll up from normal mode enters copy-mode -e then scrolls up.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            self.assertTrue(tmux.scroll("S", -5))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("copy-mode", "-e", "-t", "=S:"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "5", "scroll-up"),
+            ])
+
+            # Scroll up when already in copy mode does not re-enter copy-mode.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            self.assertTrue(tmux.scroll("S", -3))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "3", "scroll-up"),
+            ])
+
+            # Scroll down when not in copy mode is a no-op.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            self.assertFalse(tmux.scroll("S", 3))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+
+            # Scroll down when in copy mode scrolls down.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            self.assertTrue(tmux.scroll("S", 4))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "4", "scroll-down"),
+            ])
+
+    def test_bridge_sends_alternate_on_and_tracks_copy_mode_per_session(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        from dasteam.config import load_config
+        from dasteam.managed import bridge as bridge_mod
+        from dasteam.managed import websocket
+        from dasteam.managed.tmux import Tmux
+
+        class FakeWS:
+            def __init__(self, frames: list[tuple[int, bytes]]) -> None:
+                self._frames = list(frames)
+                self.texts: list[str] = []
+
+            def recv(self) -> tuple[int, bytes] | None:
+                return self._frames.pop(0) if self._frames else None
+
+            def send_binary(self, data: bytes) -> None:
+                pass
+
+            def send_text(self, text: str) -> None:
+                self.texts.append(text)
+
+            def close(self) -> None:
+                pass
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+
+        tmux = mock.Mock(spec=Tmux)
+        tmux.env = {}
+        tmux.has_client.return_value = False
+        tmux.attach_argv.return_value = ["tmux", "attach"]
+        tmux.alternate_on.return_value = False
+
+        store = mock.Mock()
+        store.managed_team.return_value = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dasteam"
+            home.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            mg = mock.Mock()
+            mg.tmux = tmux
+            mg.topic = None
+            mg.host = "h1"
+            bridge = bridge_mod.Bridge(store, cfg, managed=mg, publish_host_service=False)
+
+            def run_attach(session: str, frames: list[tuple[int, bytes]]) -> list[str]:
+                ws = FakeWS(frames)
+                with (
+                    mock.patch.object(bridge_mod.pty, "openpty", return_value=(10, 11)),
+                    mock.patch.object(bridge_mod.os, "ttyname", return_value="/dev/ttys000"),
+                    mock.patch.object(bridge_mod, "set_size"),
+                    mock.patch.object(bridge_mod.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(bridge_mod.os, "read", return_value=b""),
+                    mock.patch.object(bridge_mod.os, "write", side_effect=lambda fd, view: len(view)),
+                    mock.patch.object(bridge_mod.os, "close"),
+                    mock.patch.object(websocket, "keepalive"),
+                ):
+                    bridge.attach(ws, session, 80, 24)  # type: ignore[arg-type]
+                return ws.texts
+
+            # Attach sends {"alternate_on": false} when alternate_on returns False.
+            tmux.alternate_on.return_value = False
+            texts = run_attach("S", [
+                (websocket.OP_BINARY, b"a"),
+                (websocket.OP_BINARY, b"b"),
+            ])
+            self.assertEqual(texts, [json.dumps({"alternate_on": False})])
+            tmux.leave_copy_mode.assert_not_called()
+
+            # Attach sends {"alternate_on": true} when alternate_on returns True.
+            tmux.alternate_on.return_value = True
+            self.assertEqual(run_attach("S", []), [json.dumps({"alternate_on": True})])
+
+            # Attach omits alternate_on frame when query returns None.
+            tmux.alternate_on.return_value = None
+            self.assertEqual(run_attach("S", []), [])
+
+            tmux.alternate_on.return_value = False
+
+            # Scroll up returning False (e.g. alternate screen) does not set the flag.
+            tmux.scroll.return_value = False
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": -5}).encode()),
+                (websocket.OP_BINARY, b"x"),
+            ])
+            tmux.scroll.assert_called_with("S", -5)
+            tmux.leave_copy_mode.assert_not_called()
+
+            # A second client's scroll up sets the Bridge-level flag for that session only.
+            tmux.scroll.return_value = True
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": -3}).encode()),
+            ])
+            self.assertIn("S", bridge._in_copy_mode)
+
+            # A keystroke on another session skips leave_copy_mode and keeps S's flag.
+            run_attach("Other", [
+                (websocket.OP_BINARY, b"k"),
+            ])
+            tmux.leave_copy_mode.assert_not_called()
+            self.assertIn("S", bridge._in_copy_mode)
+
+            # Client 1's first keystroke on S calls leave_copy_mode once and clears the flag;
+            # subsequent keystrokes skip tmux again.
+            run_attach("S", [
+                (websocket.OP_BINARY, b"c"),
+                (websocket.OP_BINARY, b"d"),
+            ])
+            tmux.leave_copy_mode.assert_called_once_with("S")
+            self.assertNotIn("S", bridge._in_copy_mode)
+
+            # Scroll down returning True does not set the flag.
+            tmux.leave_copy_mode.reset_mock()
+            tmux.scroll.return_value = True
+            run_attach("S", [
+                (websocket.OP_TEXT, json.dumps({"scroll": 4}).encode()),
+                (websocket.OP_BINARY, b"e"),
+            ])
+            tmux.leave_copy_mode.assert_not_called()
+            self.assertNotIn("S", bridge._in_copy_mode)
 
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
