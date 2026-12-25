@@ -29,6 +29,7 @@ PR_SET_THP_DISABLE = 41  # <linux/prctl.h>
 # The unit's CPU counters a receipt and its `end` event carry where the kernel has them
 # (`ContainmentBackend.unit_cpu_contention`).
 CPU_CONTENTION_KEYS = ("stall_us", "usage_us", "nr_throttled", "throttled_us")
+CPU_MAX_PERIOD_US = 100_000  # the period of every `cpu.max` written here, in which `nr_throttled` counts
 
 try:
     import psutil  # type: ignore
@@ -751,9 +752,8 @@ def _mem_value(gib: float | None) -> str:
 
 def _cpu_max(cores: float | None) -> str:
     """A cgroup's `cpu.max` for `cores` cores (None: no limit), over periods of 100 ms."""
-    period = 100_000
-    quota = "max" if cores is None else str(max(1000, int(round(cores * period))))
-    return f"{quota} {period}"
+    quota = "max" if cores is None else str(max(1000, int(round(cores * CPU_MAX_PERIOD_US))))
+    return f"{quota} {CPU_MAX_PERIOD_US}"
 
 
 def _no_swap(cg: Path) -> None:

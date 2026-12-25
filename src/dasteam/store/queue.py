@@ -692,8 +692,8 @@ class QueueMixin:
         its size at the kill; `host_pressure`: the kill was for the pressure of its host, not at its
         own limit, which the column `censored` records as `KILL_HOST` rather than `KILL_OWN`), the
         typical peak admission planned it with (`typ_gib`; None when
-        unknown), whether its machine's CPU was contended while it ran (`cpu_contended`; None when
-        unknown) and its other measurements."""
+        unknown), whether its machine's CPU was contended while it ran or its own CPU limit throttled
+        it (`cpu_contended`; None when unknown) and its other measurements."""
         ts = recorded_at if recorded_at is not None else now_ts()
         with self._tx(write=True) as conn:
             conn.execute(

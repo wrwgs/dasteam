@@ -10,7 +10,8 @@ the queue's `timeout_reference`, and scaled on each machine by its factor: how m
 single thread is than the reference's, never below 1 (a faster machine does not shorten a
 timeout) and never above `FACTOR_MAX`. Where the machine also limits the shard's CPU below what it
 is estimated to use (`shard_cpu_cap_factor`), the shard's own timeout is stretched once more by the
-estimate over the limit (`PlanEstimate.cpu_stretch`), as its predicted time is.
+estimate over the limit (`PlanEstimate.cpu_stretch`), as its predicted time is, but never above
+`CPU_STRETCH_MAX`: a wrong estimate must not keep a hung shard running for long.
 
 The speed is measured, never configured: each worker runs `measure` at its start and every
 `REMEASURE_S` while it runs, idle or busy, on a thread of its own (`SpeedProbe`), and publishes
@@ -54,6 +55,7 @@ BENCH_RUNS = 5
 REMEASURE_S = 1800.0  # a running worker measures again this long after its last measurement
 WINDOW_S = 7 * 86400.0  # a machine's speed is the minimum of its measurements of this long
 FACTOR_MAX = 3.0  # no timeout is stretched further, however slow a machine measures
+CPU_STRETCH_MAX = 3.0  # nor for a CPU limit, however many more cores its shard is estimated to use
 ALERT_KIND = "machine_speed_changed"
 ALERT_CHANGE = 0.15  # a machine's speed that moved by more than this share against the stored one alerts
 
@@ -278,7 +280,7 @@ class AttemptTimeout:
     the machine whose seconds `base_s` counts (None: none named). `prepare_s`: the checkout
     preparation's limit there, scaled by the factor alone (the preparation is not the command whose
     cores were estimated). `cpu_stretch`: the cores the command is estimated to use over the CPU
-    limit it has there (`PlanEstimate.cpu_stretch`), 1 where no limit binds."""
+    limit it has there (`PlanEstimate.cpu_stretch`), at most `CPU_STRETCH_MAX`; 1 where no limit binds."""
 
     machine: str
     base_s: float
@@ -292,7 +294,7 @@ class AttemptTimeout:
     @classmethod
     def place(cls, machine: str, base_s: float, declared_s: float | None, prepare_base_s: float,
               factor: float, reference: str | None, cpu_stretch: float = 1.0) -> AttemptTimeout:
-        f, stretch = max(1.0, float(factor)), max(1.0, float(cpu_stretch))
+        f, stretch = max(1.0, float(factor)), min(CPU_STRETCH_MAX, max(1.0, float(cpu_stretch)))
         return cls(machine=machine, base_s=float(base_s), declared_s=None if declared_s is None else float(declared_s),
                    factor=round(f, 4), effective_s=round(float(base_s) * f * stretch, 1),
                    prepare_s=round(float(prepare_base_s) * f, 1), reference=reference, cpu_stretch=round(stretch, 4))

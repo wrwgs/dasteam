@@ -33,7 +33,7 @@ from . import source
 from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
-from ..platform.containment import CPU_CONTENTION_KEYS
+from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US
 from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
@@ -207,6 +207,14 @@ def cpu_contended(wstate: dict[str, Any]) -> bool:
         return True
     cores = float(wstate.get("cores_effective") or 0.0)
     return cores > 0 and float(wstate.get("busy_cores") or 0.0) >= CPU_FULL * cores
+
+
+def cap_throttled(rec: dict[str, Any]) -> bool:
+    """Whether a run's own CPU limit (its receipt's `cap_cores`) throttled it in at least half of the
+    periods of its run: its measured CPU is then what the limit gave it, not what it needs."""
+    if rec.get("cap_cores") is None:
+        return False
+    return 2 * int(rec.get("nr_throttled") or 0) * CPU_MAX_PERIOD_US >= float(rec.get("wall_s") or 0.0) * 1e6 > 0
 
 
 def job_writes(job: dict[str, Any]) -> dict[str, list[str]]:
@@ -1127,9 +1135,13 @@ class Dispatcher:
         )
         return run_spec
 
-    def _was_contended(self, sr: _ShardRec) -> bool:
-        """Whether the CPU of the shard's machine was contended for at least half of the ticks its
-        attempt was seen running (now, for one that ended before it was seen)."""
+    def _was_contended(self, sr: _ShardRec, rec: dict[str, Any]) -> bool:
+        """Whether the run that ended with receipt `rec` used the CPU it was given rather than what
+        it needs, for at least half of it: its own limit throttled it (`cap_throttled`), or the CPU
+        of its machine was contended in the ticks its attempt was seen running (now, for one that
+        ended before it was seen)."""
+        if cap_throttled(rec):
+            return True
         att, ticks, held = self._cpu_ticks.get(sr.key, (sr.att_n, 0, 0))
         return 2 * held >= ticks if att == sr.att_n and ticks else cpu_contended(sr.wstate or {})
 
@@ -2395,7 +2407,7 @@ class Dispatcher:
                 typ_gib=sr.typical_gib,
                 censored=True,
                 host_pressure=not own,
-                cpu_contended=self._was_contended(sr),
+                cpu_contended=self._was_contended(sr, rec),
             )
             self.events.event(
                 "preempt", st.now, reason="cgroup_oom", worker=sr.wname, requeued=True, job=jr.job["id"], shard=sr.sid,
@@ -2439,7 +2451,7 @@ class Dispatcher:
             typ_gib=sr.typical_gib,
             censored=oom_killed,
             host_pressure=host_oom and not own,
-            cpu_contended=self._was_contended(sr),
+            cpu_contended=self._was_contended(sr, rec),
         )
         if "source_ident" in rec and sr.spec.get("kind") == "build":
             self._run_sources[(jr.job["id"], sr.sid)] = rec.get("source_ident")
