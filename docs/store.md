@@ -62,6 +62,8 @@ Opening the store migrates it forward in place under `PRAGMA user_version`, in o
 
 A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) on the store host and replaced by a preview, the portable relative path and its SHA-256; `msg send --attach FILE` stores attachments the same way, uploading bytes through `PUT /artifact` when connected to a remote store server (size-capped by `artifact_max_bytes`, default 64 MiB, and guarded by the daemon bearer token). `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. Readers print a local filesystem path only when the file is readable under their own `artifacts_dir`; otherwise `msg read`, `msg check`, `msg wait` and `msg task show` direct them to `msg artifact <id or path> [-o FILE]`, which fetches the bytes through `GET /artifact` (rejecting path traversal and symlinks). The dashboard serves artifact previews and raw downloads through `/api/artifact/file` and `/api/artifact/raw` over either a local or remote store.
 
+As with `/rpc`, any bearer-token holder can read any topic's artifacts.
+
 ## Queries
 
 Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task list`, `msg digest`, `msg who`, `msg read`, `queue history`, `dasteam alerts`, and `dasteam sql "<query>"`, which opens the database read-only (`?mode=ro`) so a mutation fails.

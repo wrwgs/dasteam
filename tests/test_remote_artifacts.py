@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
@@ -605,6 +606,115 @@ assert.equal(fileRoute(src, "file"), "api/artifact/file");
 assert.equal(fileShouldPoll({ open: true, kind: "file", card: src, res: {} }), false);
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+
+class TestIncomingArtifactSweep(unittest.TestCase):
+    """Store startup sweeps stale (>1 day) files in `artifacts/.incoming` only, failing open on OSError."""
+
+    def _start_and_close(self, cfg: DasteamConfig) -> None:
+        srv, broker = start_daemon(cfg, host="127.0.0.1", port=0)
+        try:
+            self.assertGreater(srv.server_address[1], 0)
+        finally:
+            broker.close()
+            srv.server_close()
+
+    def test_start_daemon_sweeps_only_stale_incoming_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_home = Path(tmp) / "store_home"
+            store_home.mkdir()
+            cfg = load_config(home=store_home, allow_unsafe_fs=True)
+
+            incoming = cfg.resolved_artifacts_dir / ".incoming"
+            incoming.mkdir(parents=True)
+            now = time.time()
+
+            stale = incoming / "stale-upload"
+            stale.write_bytes(b"abandoned")
+            os.utime(stale, (now - 86400 - 120, now - 86400 - 120))
+
+            fresh = incoming / "fresh-upload"
+            fresh.write_bytes(b"in-flight")
+            os.utime(fresh, (now - 3600, now - 3600))
+
+            near_cutoff = incoming / "near-cutoff"
+            near_cutoff.write_bytes(b"just-under-day")
+            os.utime(near_cutoff, (now - 86400 + 60, now - 86400 + 60))
+
+            topic_dir = cfg.resolved_artifacts_dir / "team" / "2026-01-01"
+            topic_dir.mkdir(parents=True)
+            old_artifact = topic_dir / "deadbeef01-report.md"
+            old_artifact.write_text("keep forever", encoding="utf-8")
+            os.utime(old_artifact, (now - 10 * 86400, now - 10 * 86400))
+
+            symlink_in_incoming = incoming / "symlink-to-topic"
+            symlink_in_incoming.symlink_to(old_artifact)
+
+            self._start_and_close(cfg)
+
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.is_file())
+            self.assertTrue(near_cutoff.is_file())
+            self.assertTrue(old_artifact.is_file())
+            self.assertEqual(old_artifact.read_text(encoding="utf-8"), "keep forever")
+
+    def test_start_daemon_sweep_missing_incoming_and_symlinked_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing `.incoming` does not fail and does not create `.incoming`.
+            home_missing = Path(tmp) / "missing"
+            home_missing.mkdir()
+            cfg_missing = load_config(home=home_missing, allow_unsafe_fs=True)
+            self._start_and_close(cfg_missing)
+            self.assertFalse((cfg_missing.resolved_artifacts_dir / ".incoming").exists())
+
+            # Symlinked `.incoming` pointing to a topic directory must never be followed.
+            home_sym = Path(tmp) / "sym"
+            home_sym.mkdir()
+            cfg_sym = load_config(home=home_sym, allow_unsafe_fs=True)
+            topic_dir = cfg_sym.resolved_artifacts_dir / "team" / "2026-01-01"
+            topic_dir.mkdir(parents=True)
+            old_artifact = topic_dir / "keep.txt"
+            old_artifact.write_text("untouched", encoding="utf-8")
+            old_t = time.time() - 10 * 86400
+            os.utime(old_artifact, (old_t, old_t))
+            (cfg_sym.resolved_artifacts_dir / ".incoming").symlink_to(topic_dir)
+
+            self._start_and_close(cfg_sym)
+            self.assertTrue(old_artifact.is_file())
+            self.assertEqual(old_artifact.read_text(encoding="utf-8"), "untouched")
+
+    def test_start_daemon_sweep_fail_open_on_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_home = Path(tmp) / "store_home"
+            store_home.mkdir()
+            cfg = load_config(home=store_home, allow_unsafe_fs=True)
+            incoming = cfg.resolved_artifacts_dir / ".incoming"
+            incoming.mkdir(parents=True)
+            old_t = time.time() - 86400 - 300
+            stale_a = incoming / "stale-a"
+            stale_b = incoming / "stale-b"
+            for p in (stale_a, stale_b):
+                p.write_bytes(b"leftover")
+                os.utime(p, (old_t, old_t))
+
+            # scandir OSError fails open without blocking store start.
+            with mock.patch("os.scandir", side_effect=PermissionError("no read")):
+                self._start_and_close(cfg)
+            self.assertTrue(stale_a.is_file())
+            self.assertTrue(stale_b.is_file())
+
+            # Per-file unlink OSError fails open and still sweeps remaining stale files.
+            real_unlink = os.unlink
+
+            def flaky_unlink(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+                if Path(path) == stale_a:
+                    raise PermissionError("locked")
+                real_unlink(path, *args, **kwargs)
+
+            with mock.patch("os.unlink", side_effect=flaky_unlink):
+                self._start_and_close(cfg)
+            self.assertTrue(stale_a.is_file())
+            self.assertFalse(stale_b.exists())
 
 
 if __name__ == "__main__":
