@@ -319,6 +319,38 @@ class TestSummaries(_Phases):
                                             "plan_and_start": 4, "publish": 5, "summaries": 6})
         self.assertEqual(sum(tick["phase_ms"].values()), tick["duration_ms"])
 
+    def test_the_cpu_of_each_phase_is_the_threads_between_its_ends(self) -> None:
+        boundaries = [5, 6, 8, 11, 15, 20, 26]
+        with patch("dasteam.queue.dispatcher.time.thread_time_ns", side_effect=[n * 1_000_000 for n in boundaries]):
+            self.disp.tick()
+        [tick] = self.events("tick")
+        self.assertEqual(tick["phase_cpu_ms"], {"inputs": 1, "reconcile": 2, "memory_pressure": 3,
+                                                "plan_and_start": 4, "publish": 5, "summaries": 6})
+
+    def test_the_plans_functions_are_timed_in_each_tick_anew(self) -> None:
+        self.store.set_queue_meta("q", worker_state_key("w1"), {
+            "cpu_budget": 8.0, "avail_room_gib": 0.0, "checkouts": {"url": "http://x"}, "units": {}, "receipts": {}})
+        self.store.submit_job(queue_name="q", who="alice", team="default", prio="medium", manifest={
+            "workspace": WS, "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS, "writes": {}},
+            "shards": [_spec("a")]})  # it finds no memory, so each tick plans it again
+        for _ in range(2):
+            self.disp.tick()
+        ticks = self.events("tick")
+        self.assertEqual(len(ticks), 2)
+        for tick in ticks:
+            self.assertEqual(tick["waits"], {"mem": 1})
+            self.assertEqual(list(tick["phase_cpu_ms"]), list(tick["phase_ms"]))
+            self.assertEqual(set(tick["fn_ms"]), {"_Placement.run", "_aged_hold", "_fair_share"})
+            for wall, cpu, calls in tick["fn_ms"].values():
+                self.assertGreaterEqual(min(wall, cpu), 0.0)
+                self.assertEqual(calls, 1)
+            self.assertGreaterEqual(min(tick["phase_cpu_ms"].values()), 0.0)
+            self.assertLessEqual(sum(wall for wall, _, _ in tick["fn_ms"].values()), tick["phase_ms"]["plan_and_start"] + 0.01)
+
+    def test_a_tick_with_nothing_ready_times_no_function(self) -> None:
+        self.disp.tick()
+        self.assertEqual(self.events("tick")[0]["fn_ms"], {})
+
     def test_waits_are_logged_and_kept_and_the_tick_is_published(self) -> None:
         job = self.submit(_spec("a"))
         res = PlanResult(blocked_reasons={(job["id"], "a"): "cpu"})

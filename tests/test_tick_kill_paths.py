@@ -50,7 +50,7 @@ os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test 
 GOLDEN = Path(__file__).parent / "tick_kill_paths_golden.json"
 # Fields of the tick event the trace leaves out: its times (`est` is added back without its own),
 # and `mem_waits`, a field for the log alone that is newer than the record (tests/test_mem_waits.py).
-UNRECORDED = {"duration_ms", "phase_ms", "est", "mem_waits"}
+UNRECORDED = {"duration_ms", "phase_ms", "phase_cpu_ms", "fn_ms", "est", "mem_waits"}
 T0 = 1_800_000_000.0
 JOB = "1220-000000-0001"
 
