@@ -1466,6 +1466,8 @@ class Bridge:
             while (msg := ws.recv()) is not None:
                 opcode, payload = msg
                 if opcode == websocket.OP_BINARY:
+                    if payload:
+                        self.mg.tmux.leave_copy_mode(session)
                     view = memoryview(payload)
                     while view:
                         view = view[os.write(master, view):]
@@ -1488,6 +1490,14 @@ class Bridge:
                         else:
                             needs_nudge = True
                         active = new_active
+                        continue
+                    if "scroll" in ctl:
+                        lines = ctl["scroll"]
+                        if type(lines) is not int:
+                            raise TypeError("scroll must be an integer")
+                        clamped = max(-100, min(100, lines))
+                        if clamped:
+                            self.mg.tmux.scroll(session, clamped)
                         continue
                     if not active:
                         continue  # an inactive client never changes the tmux size

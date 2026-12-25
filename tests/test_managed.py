@@ -2536,6 +2536,41 @@ class TestDashboardRelay(unittest.TestCase):
             active.close()
             active.release()
 
+    def test_send_in_copy_mode_reaches_program(self) -> None:
+        tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
+        in_mode = lambda s: tmux("display-message", "-p", "-t", f"={s}:", "#{pane_in_mode}")
+
+        def wait_for(what: str, cond: Any, timeout: float = 15.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not cond():
+                self.assertLess(time.monotonic(), deadline, what)
+                time.sleep(0.05)
+
+        req = Request(
+            f"{self.url}/term/alpha/shells", method="POST",
+            data=b"{}", headers={"Content-Type": "application/json", "X-Dasteam-Token": self.dash.token, **self.origin},
+        )
+        with urlopen(req, timeout=10) as r:
+            shell = json.loads(r.read())
+        sess = f"_{shell['name']}"
+        path = f"/term/alpha/shells/{shell['number']}?token={self.dash.token}&cols=100&rows=30"
+        ws = websocket.connect(self.url, path, headers=self.origin)
+        try:
+            # Generate enough lines so scrollback exists.
+            ws.send_binary(b'seq 1 120\r')
+            read_until(ws, b"120")
+            # Scroll up via WebSocket JSON control message -> enters copy-mode -e.
+            ws.send_text(json.dumps({"scroll": -5}))
+            wait_for("scroll did not enter copy mode", lambda: in_mode(sess) == "1")
+            # Sending input while in copy mode must leave copy mode first and reach the shell.
+            ws.send_binary(b'echo "IN_PROG_$((20+22))"\r')
+            wait_for("binary input did not leave copy mode", lambda: in_mode(sess) == "0")
+            read_until(ws, b"IN_PROG_42")
+        finally:
+            ws.close()
+            ws.release()
+            self.h.tmux.kill_session(sess)
+
 
 class TestOlderDaemon(unittest.TestCase):
     """A store daemon older than its clients (not yet restarted after an update)."""

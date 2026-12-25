@@ -5886,6 +5886,22 @@ const TERM_KEYS = {
   "alt:ArrowLeft": "\x1bb", "alt:ArrowRight": "\x1bf",
   "alt:Backspace": "\x1b\x7f", "alt:Delete": "\x1bd", "meta:k": "\x0c",
 };
+// Wheel scrolling in a terminal card forwards line deltas to the bridge's `{"scroll": lines}`
+// control message (tmux `copy-mode -e`, no mouse mode so plain drag-select stays intact).
+const TERM_WHEEL_PX = 24;
+const TERM_WHEEL_MAX = 100;
+function termWheelLines(ev, rows, acc) {
+  const dy = Number(ev.deltaY) || 0;
+  if (!dy) return { lines: 0, acc: Number(acc) || 0 };
+  let delta;
+  if (ev.deltaMode === 1) delta = dy;
+  else if (ev.deltaMode === 2) delta = dy * Math.max(1, Number(rows) || 24);
+  else delta = dy / TERM_WHEEL_PX;
+  const total = (Number(acc) || 0) + delta;
+  const raw = Math.trunc(total);
+  const lines = raw === 0 ? 0 : Math.max(-TERM_WHEEL_MAX, Math.min(TERM_WHEEL_MAX, raw));
+  return { lines, acc: total - raw };
+}
 function termKey(c, ev, mac) {
   if (!mac || ev.type !== "keydown") return true;
   const mods = ["meta", "ctrl", "alt", "shift"].filter(m => ev[m + "Key"]).join(":");
@@ -6330,6 +6346,16 @@ async function termAttach(c) {
   c.xt.onResize(({ cols, rows }) => {
     if (terminalActive() && c.active) send(JSON.stringify({ resize: [cols, rows] }));
   });
+  c.wheelAcc = 0;
+  c.onWheel = ev => {
+    if (!c.ws || c.ws.readyState !== 1 || !ev.deltaY) return;
+    const step = termWheelLines(ev, c.xt ? c.xt.rows : 24, c.wheelAcc);
+    c.wheelAcc = step.acc;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (step.lines) send(JSON.stringify({ scroll: step.lines }));
+  };
+  c.host.addEventListener("wheel", c.onWheel, { passive: false, capture: true });
   // The terminal's columns and rows follow the card's size: its height, its column's width, while focused and visible.
   c.resize = new ResizeObserver(() => termFit(c)); c.resize.observe(c.host);
   c.link = { state: "idle", tries: 0, heard: 0, at: 0 };
@@ -6382,6 +6408,8 @@ function termDetach(c) {
   clearInterval(c.tick);
   if (c.link) c.link = termLinkStep(c.link, "user-close", Date.now());
   termDrop(c);
+  if (c.onWheel) { c.host.removeEventListener("wheel", c.onWheel, true); c.onWheel = null; }
+  c.wheelAcc = 0;
   if (c.resize) { c.resize.disconnect(); c.resize = null; }
   if (c.xt) { c.xt.dispose(); c.xt = c.fit = null; }
   if (term.selected === c) term.selected = null;

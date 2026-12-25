@@ -588,7 +588,7 @@ class Terminal {
   input(bytes, user) { this.inputs.push([bytes, user]); this.data(bytes); }
 }
 (async () => {
-  const c = { open: false, xt: null, host: {}, ws: null };
+  const c = { open: false, xt: null, host: { addEventListener() {}, removeEventListener() {} }, ws: null };
   await termAttach(c); await termAttach(c);
   assert.equal(terminals.length, 1);
   assert.equal(c.xt.keys.length, 1);
@@ -701,6 +701,108 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
         conf = (PAGE.parents[2] / "dasteam/managed/tmux.conf").read_text()
         values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -s set-clipboard ")]
         self.assertEqual(values, ["external"])  # `on` would also pass a program's OSC 52 on to the page
+        self.assertNotIn("set -g mouse on", conf)
+
+    def test_wheel_scroll_lines_helper(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const start = page.indexOf("const TERM_WHEEL_PX");
+const end = page.indexOf("function termKey(", start);
+eval(page.slice(start, end).replace(/const /g, "var "));
+
+// Zero delta is a no-op and preserves accumulator.
+assert.deepEqual(termWheelLines({ deltaY: 0, deltaMode: 0 }, 24, 0.5), { lines: 0, acc: 0.5 });
+
+// Pixel mode (deltaMode 0) accumulates fractional deltas.
+let r = termWheelLines({ deltaY: -10, deltaMode: 0 }, 24, 0);
+assert.equal(r.lines, 0);
+r = termWheelLines({ deltaY: -15, deltaMode: 0 }, 24, r.acc);
+assert.equal(r.lines, -1);
+assert.ok(r.acc < 0 && r.acc > -1);
+
+// Line mode (deltaMode 1).
+assert.deepEqual(termWheelLines({ deltaY: -3, deltaMode: 1 }, 24, 0), { lines: -3, acc: 0 });
+assert.deepEqual(termWheelLines({ deltaY: 4, deltaMode: 1 }, 24, 0), { lines: 4, acc: 0 });
+
+// Page mode (deltaMode 2).
+assert.deepEqual(termWheelLines({ deltaY: -1, deltaMode: 2 }, 30, 0), { lines: -30, acc: 0 });
+
+// Clamping.
+assert.equal(termWheelLines({ deltaY: -500, deltaMode: 1 }, 24, 0).lines, -TERM_WHEEL_MAX);
+assert.equal(termWheelLines({ deltaY: 500, deltaMode: 1 }, 24, 0).lines, TERM_WHEEL_MAX);
+
+// Ensure web_page.html wires wheel events to JSON scroll messages.
+assert.match(page, /addEventListener\("wheel",\s*c\.onWheel,\s*\{\s*passive:\s*false,\s*capture:\s*true\s*\}\)/);
+assert.match(page, /JSON\.stringify\(\{\s*scroll:\s*step\.lines\s*\}\)/);
+""", str(PAGE)], check=True)
+
+    def test_tmux_leave_copy_mode_and_scroll(self) -> None:
+        from unittest import mock
+        from dasteam.managed.tmux import Tmux
+
+        tmux = Tmux(socket="dasteam", env={}, executable="tmux")
+        seen: list[tuple[str, ...]] = []
+        replies: dict[tuple[str, ...], str] = {}
+
+        def fake_run(*args: str, check: bool = True) -> Any:
+            seen.append(args)
+            return subprocess.CompletedProcess(list(args), 0, replies.get(args, ""), "")
+
+        with mock.patch.object(tmux, "run", side_effect=fake_run):
+            # Not in copy mode: leave_copy_mode does not send cancel.
+            replies[("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")] = "0\n"
+            self.assertFalse(tmux.leave_copy_mode("S"))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")])
+
+            # In copy mode: leave_copy_mode sends -X cancel.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{pane_in_mode}")] = "1\n"
+            self.assertTrue(tmux.leave_copy_mode("S"))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "cancel"),
+            ])
+
+            # Alternate screen: scroll skips.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "1\t0\n"
+            self.assertFalse(tmux.scroll("S", -5))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+
+            # Scroll up from normal mode enters copy-mode -e then scrolls up.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            self.assertTrue(tmux.scroll("S", -5))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("copy-mode", "-e", "-t", "=S:"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "5", "scroll-up"),
+            ])
+
+            # Scroll up when already in copy mode does not re-enter copy-mode.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            self.assertTrue(tmux.scroll("S", -3))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "3", "scroll-up"),
+            ])
+
+            # Scroll down when not in copy mode is a no-op.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            self.assertFalse(tmux.scroll("S", 3))
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+
+            # Scroll down when in copy mode scrolls down.
+            seen.clear()
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            self.assertTrue(tmux.scroll("S", 4))
+            self.assertEqual(seen, [
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("send-keys", "-t", "=S:", "-X", "-N", "4", "scroll-down"),
+            ])
 
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
