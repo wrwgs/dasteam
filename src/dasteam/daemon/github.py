@@ -39,6 +39,7 @@ gave them, and the pull request or run it serves with the ids of its watches. `d
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -53,7 +54,7 @@ from typing import Any, Callable, Mapping
 
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import ServiceUnavailable, StoreBusy, UsageError, host_name, validate_repo
+from ..util import ServiceUnavailable, StoreBusy, StoreUnavailable, UsageError, host_name, validate_repo
 
 API = "https://api.github.com"
 PAGE = 100  # items per page, GitHub's maximum
@@ -103,6 +104,17 @@ class GitHubError(Exception):
 
 class PullRequestNotFound(GitHubError):
     """The pull request does not exist or the credentials cannot see it."""
+
+
+@dataclass
+class PollResult:
+    """Outcome of one `GitHubWatcher.poll()` pass, attributed to each watch's topic."""
+
+    sent: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    errors_by_topic: dict[str, list[str]] = field(default_factory=dict)
+    error_kinds_by_topic: dict[str, set[str]] = field(default_factory=dict)
+    polled_topics: set[str] = field(default_factory=set)
 
 
 def parse_pr_ref(ref: str) -> tuple[str, int]:
@@ -607,7 +619,13 @@ class GitHubWatcher:
             body=body,
         )
 
-    def _poll_pr(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+    def _poll_pr(
+        self,
+        ws: list[dict[str, Any]],
+        errors: list[str],
+        errors_by_topic: dict[str, list[str]] | None = None,
+        error_kinds_by_topic: dict[str, set[str]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Poll one pull request for all its watches `ws`; returns the mail sent.
 
         The pull request is read once, against the snapshot and ETags of one watch (any
@@ -629,10 +647,16 @@ class GitHubWatcher:
                     sent.extend(m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m)
                 else:
                     sent.extend(self._deliver_pr(w, snap, etags))
-            except StoreBusy:
+            except (StoreBusy, StoreUnavailable):
                 raise
             except Exception as e:  # one watch's trouble must not stop the others
-                errors.append(f"{w['repo']}#{w['number']} ({w['agent_disp']}): {type(e).__name__}: {e}")
+                err = f"{w['repo']}#{w['number']} ({w['agent_disp']}): {type(e).__name__}: {e}"
+                errors.append(err)
+                if errors_by_topic is not None and w.get("topic"):
+                    topic = str(w["topic"])
+                    errors_by_topic.setdefault(topic, []).append(err)
+                    if error_kinds_by_topic is not None:
+                        error_kinds_by_topic.setdefault(topic, set()).add("pr")
         return sent
 
     def _deliver_pr(self, w: dict[str, Any], snap: dict[str, Any], etags: dict[str, str]) -> list[dict[str, Any]]:
@@ -656,7 +680,13 @@ class GitHubWatcher:
             self.store.save_pr_watch(watch_id=w["id"], snapshot=snap, etags=etags)
         return sent
 
-    def _poll_runs(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+    def _poll_runs(
+        self,
+        ws: list[dict[str, Any]],
+        errors: list[str],
+        errors_by_topic: dict[str, list[str]] | None = None,
+        error_kinds_by_topic: dict[str, set[str]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Poll one workflow run for all its watches `ws`; returns the mail sent.
 
         The run is read once, with the ETag of a watch that holds one: a `304` means the run
@@ -692,10 +722,16 @@ class GitHubWatcher:
                     sent.extend(self._deliver_run(w, result, url))
                 elif snapshot is not None and (w["snapshot"], w["etags"]) != (snapshot, etags):
                     self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot=snapshot, etags=etags)
-            except StoreBusy:
+            except (StoreBusy, StoreUnavailable):
                 raise
             except Exception as e:  # one watch's trouble must not stop the others
-                errors.append(f"{repo}#{run_id} ({w['agent_disp']}): {type(e).__name__}: {e}")
+                err = f"{repo}#{run_id} ({w['agent_disp']}): {type(e).__name__}: {e}"
+                errors.append(err)
+                if errors_by_topic is not None and w.get("topic"):
+                    topic = str(w["topic"])
+                    errors_by_topic.setdefault(topic, []).append(err)
+                    if error_kinds_by_topic is not None:
+                        error_kinds_by_topic.setdefault(topic, set()).add("run")
         return sent
 
     def _deliver_run(self, w: dict[str, Any], result: str, url: str) -> list[dict[str, Any]]:
@@ -729,16 +765,15 @@ class GitHubWatcher:
         stretched = self.interval_s * self.quota_floor / remaining
         return max(self.interval_s, min(stretched, reset - self.clock()))
 
-    def poll_once(self) -> tuple[list[dict[str, Any]], list[str]]:
-        """(messages sent, errors). Errors leave the watch to the next interval."""
-        sent: list[dict[str, Any]] = []
-        errors: list[str] = []
+    def poll(self) -> PollResult:
+        """Poll due PR and workflow run watches, attributing errors and polled topics per team."""
+        result = PollResult()
         self._report()
         if self.credentials_error:
-            return sent, errors
+            return result
         interval = self.interval_now()
         if interval is None:
-            return sent, errors
+            return result
         # A watch due within half a monitor check counts as due now; otherwise timing jitter
         # would often push it to the next check and double the interval.
         due_s = max(0.0, interval - self.check_interval_s / 2)
@@ -749,19 +784,30 @@ class GitHubWatcher:
                 groups.setdefault((w["repo"], w["number"]), []).append(w)
             for (repo, number), ws in groups.items():
                 if self.interval_now() is None:
-                    return sent, errors  # the quota ran out: the rest waits for the reset
+                    return result  # the quota ran out: the rest waits for the reset
+                topics = list(dict.fromkeys(str(w["topic"]) for w in ws if w.get("topic")))
+                result.polled_topics.update(topics)
                 self.client.serving = f"{kind} {repo}#{number} " + ",".join(w["agent_disp"] for w in ws)
                 self.client.watch_ids = [w["id"] for w in ws]
                 try:
                     poll = self._poll_pr if kind == "pr" else self._poll_runs
-                    sent.extend(poll(ws, errors))
-                except StoreBusy:
+                    result.sent.extend(poll(ws, result.errors, result.errors_by_topic, result.error_kinds_by_topic))
+                except (StoreBusy, StoreUnavailable):
                     raise
                 except Exception as e:  # one pull request's trouble must not stop the others
-                    errors.append(f"{repo}#{number}: {type(e).__name__}: {e}")
+                    err = f"{repo}#{number}: {type(e).__name__}: {e}"
+                    result.errors.append(err)
+                    for topic in topics:
+                        result.errors_by_topic.setdefault(topic, []).append(err)
+                        result.error_kinds_by_topic.setdefault(topic, set()).add(kind)
                 finally:
                     self.client.serving, self.client.watch_ids = "", []
-        return sent, errors
+        return result
+
+    def poll_once(self) -> tuple[list[dict[str, Any]], list[str]]:
+        """(messages sent, errors). Errors leave the watch to the next interval."""
+        result = self.poll()
+        return result.sent, result.errors
 
 
 def require_poller(store: LocalStore | RemoteStore, *, kind: str = "pr") -> None:

@@ -57,8 +57,19 @@ class TestAlertRecipients(unittest.TestCase):
         )
         self.assertEqual(self.recipients("shard_stalled"), {"ops": ["Worker"]})
 
-    def test_github_unavailable_goes_machine_wide(self) -> None:
-        self.assert_machine_wide("github_unavailable")
+    def test_github_unavailable_goes_to_watch_topic_managers_only(self) -> None:
+        self.store.create_alert(
+            kind="github_unavailable", dedup_key="github_unavailable:ops",
+            detail="github_unavailable detail", topic="ops", teams=["ops"],
+        )
+        self.assertEqual(self.recipients("github_unavailable"), {"ops": ["OpsManager"]})
+
+    def test_github_quota_low_goes_to_watch_topic_managers_only(self) -> None:
+        self.store.create_alert(
+            kind="github_quota_low", dedup_key="github_quota_low:ops",
+            detail="github_quota_low detail", topic="ops", teams=["ops"],
+        )
+        self.assertEqual(self.recipients("github_quota_low"), {"ops": ["OpsManager"]})
 
     def test_stop_hook_giveup_goes_to_managers_of_every_member_team(self) -> None:
         self.assert_member_managers("stop_hook_giveup")

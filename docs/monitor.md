@@ -45,7 +45,8 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `bridge_name_collision` | two live hosts share a host name (`DASTEAM_HOST_NAME` or hostname) and collide on `bridge:<host>` (the second is refused so the active bridge is not overwritten; resolves once collisions stop) | machine-wide |
 | `codex_wake_failed` | a Codex wake could not be delivered | the team's managers |
 | `lake_cache_over_cap` | a Lake cache stays over its cap with only linked entries left | machine-wide |
-| `github_unavailable`, `github_quota_low` | GitHub requests fail; the token's quota runs low | machine-wide |
+| `github_unavailable` | GitHub watch requests fail | the managers of each team whose watches failed |
+| `github_quota_low` | the token's GitHub REST quota runs low | the managers of each team with active watches |
 | `est_slow` | a tick's model rolls took more than 1 s | machine-wide |
 
 The monitor also removes a leftover sub-agent after an hour without listener, job or activity (its open tasks go to the parent) and polls GitHub watches ([GitHub watches](#github-watches)).
@@ -54,7 +55,7 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 
 - The table above is the one statement of who gets which alert. An alert about a team's members, tasks or jobs goes to that team's managers, as they are when it fires: those who are there, else those still joined. One about a member goes to the managers of every team the member is in.
 - An alert about something a member answers for (a stalled shard's job, scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
-- A machine-wide alert (memory, disk, dispatcher, GitHub) goes to the managers of every active team.
+- A machine-wide alert (memory, disk, dispatcher) goes to the managers of every active team.
 - Routine alerts are not routed to an architect as such: only `member_down` of a manager is. An architect still gets what names him: a task or job he owns, or an owner configured in `[web] as` or `queue_memory_to`. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
 - The monitor's own `manager` (in `[monitor] topic`) gets what would reach nobody. A finished team's leftover tasks alert nobody.
 
@@ -120,8 +121,8 @@ The monitor mails the run's conclusion, branch, commit and link when the run com
 
 - Each watch is polled every `--github-interval`, else `[monitor] github_interval_s`: the configured interval, 60 s by default. A pull request or run is read once per poll however many members watch it: its watches are claimed together, in one write transaction, so several monitors never poll it twice per interval, and each watch gets the events since its own last snapshot.
 - Every request is conditional (`If-None-Match`): an unchanged answer is a `304`, which GitHub does not count against the rate limit, and the stored snapshot stands in for it. A list is read page by page, each page with its own ETag.
-- Every response carries the token's REST quota, which the token's other users share. Below `--github-quota-floor` (500) calls left, the interval grows in proportion until the reset; at none, nothing is polled until then. While the quota is low, one machine-wide `github_quota_low` alert names the calls left and the reset time.
-- Failed requests (network, rate limit) raise one machine-wide `github_unavailable` alert, resolved by the next working poll.
+- Every response carries the token's REST quota, which the token's other users share. Below `--github-quota-floor` (500) calls left, the interval grows in proportion until the reset; at none, nothing is polled until then. While the quota is low, one `github_quota_low` alert per team with active watches names the calls left and the reset time.
+- Failed requests (network, rate limit) raise one `github_unavailable` alert per team whose watches failed, listing only that team's watches and resolved by its next working poll (or once it has no watches left).
 
 The dashboard lists the watched PRs with their state and CI marks ([dashboard.md](dashboard.md#what-the-marks-mean)).
 

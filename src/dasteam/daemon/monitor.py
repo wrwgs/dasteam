@@ -43,7 +43,7 @@ from ..util import (
     now_ts,
 )
 from . import storewatch
-from .github import QUOTA_FLOOR, GitHubWatcher, configured_interval
+from .github import QUOTA_FLOOR, GitHubWatcher, PollResult, configured_interval
 
 
 # How long after a usage limit's reset a member still stopped is reported again: the time it
@@ -351,6 +351,23 @@ class TeamMonitor:
             t for r in self.store.who(topic=None, include_all=False)
             if r["state"] not in ("done", "retired") for t in (r.get("topics") or [])
         })
+
+    def _github_watch_topics(self) -> set[str]:
+        """Topics that currently hold at least one active PR or workflow run watch."""
+        return {
+            str(w["topic"])
+            for kind in ("pr", "run")
+            for w in self.store.list_github_watches(kind=kind)
+            if w.get("topic")
+        }
+
+    @staticmethod
+    def _github_watch_label(kinds: set[str] | None) -> str:
+        if kinds == {"run"}:
+            return "workflow run watches"
+        if kinds == {"pr", "run"}:
+            return "GitHub watches"
+        return "pull request watches"
 
     def check_once(self) -> list[dict[str, Any]]:
         fired: list[dict[str, Any]] = []
@@ -817,44 +834,110 @@ class TeamMonitor:
         else:
             self._low_mem_streak = 0
 
-        # 5. Watched GitHub pull requests. Failures to reach GitHub are one machine-wide
-        # alert, resolved by the next poll that works; the watching members are not woken.
+        # 5. Watched GitHub pull requests and workflow runs. Failures to reach GitHub raise
+        # one alert per topic whose watches failed (listing only that topic's watches),
+        # resolved by that topic's next working poll or once it has no watches left; the
+        # watching members are not woken.
         if self.github is not None:
+            unattributed_error: str | None = None
             try:
-                _, errors = self.github.poll_once()
+                poll_res = self.github.poll()
             except (StoreBusy, StoreUnavailable):
                 raise
             except Exception as e:  # never let GitHub stop the SLA checks
-                errors = [f"{type(e).__name__}: {e}"]
-            if errors:
+                poll_res = PollResult()
+                unattributed_error = f"{type(e).__name__}: {e}"
+
+            errors_by_topic: dict[str, list[str]] = {
+                t: list(errs) for t, errs in poll_res.errors_by_topic.items() if t and errs
+            }
+            error_kinds_by_topic: dict[str, set[str]] = {
+                t: set(ks) for t, ks in poll_res.error_kinds_by_topic.items() if t
+            }
+            watch_topics_cache: set[str] | None = None
+
+            def watch_topics() -> set[str]:
+                nonlocal watch_topics_cache
+                if watch_topics_cache is None:
+                    watch_topics_cache = self._github_watch_topics()
+                return watch_topics_cache
+
+            if unattributed_error is not None:
+                try:
+                    fallback_topics = watch_topics()
+                except (StoreBusy, StoreUnavailable):
+                    raise
+                except Exception:
+                    fallback_topics = set()
+                if fallback_topics:
+                    for topic in sorted(fallback_topics):
+                        errors_by_topic.setdefault(topic, []).append(unattributed_error)
+                        error_kinds_by_topic.setdefault(topic, set()).update(("pr", "run"))
+                    unattributed_error = None
+
+            for topic in sorted(errors_by_topic):
+                topic_errors = errors_by_topic[topic]
+                label = self._github_watch_label(error_kinds_by_topic.get(topic))
+                fired.append(
+                    self._emit_alert(
+                        kind="github_unavailable",
+                        dedup_key=f"github_unavailable:{topic}",
+                        detail=f"{label} cannot reach GitHub: {topic_errors[0]}"
+                        + (f" (+{len(topic_errors) - 1} more)" if len(topic_errors) > 1 else ""),
+                        teams=[topic],
+                    )
+                )
+            if unattributed_error is not None:
                 fired.append(
                     self._emit_alert(
                         kind="github_unavailable",
                         dedup_key="github_unavailable",
-                        detail=f"pull request watches cannot reach GitHub: {errors[0]}"
-                        + (f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""),
+                        detail=f"pull request watches cannot reach GitHub: {unattributed_error}",
                     )
                 )
-            else:
-                for open_a in self.store.list_alerts(open_only=True, limit=200):
-                    if open_a.get("kind") == "github_unavailable":
+
+            open_gh_alerts = [
+                a for a in self.store.list_alerts(open_only=True, limit=200)
+                if a.get("kind") in ("github_unavailable", "github_quota_low")
+            ]
+            for open_a in open_gh_alerts:
+                if open_a.get("kind") != "github_unavailable":
+                    continue
+                open_topic = open_a.get("topic")
+                if not open_topic:
+                    if unattributed_error is None:
                         self.store.resolve_alert(alert_id=open_a["id"])
-            # The token's REST quota below the floor: one alert to the managers, resolved once
-            # the quota is back (the watcher polls less often, or not at all, until the reset).
+                elif open_topic in errors_by_topic:
+                    continue
+                elif open_topic in poll_res.polled_topics or open_topic not in watch_topics():
+                    self.store.resolve_alert(alert_id=open_a["id"])
+
+            # The token's REST quota below the floor: one alert per topic with active watches,
+            # resolved once the quota is back or the topic has no watches left (the watcher
+            # polls less often, or not at all, until the reset).
             low = self.github.quota()
             if low is not None:
                 remaining, reset = low
                 interval = self.github.interval_now()
                 pace = (f"pull request watches poll every {interval:.0f}s until then" if interval is not None
                         else "pull request watches are paused until then")
-                fired.append(self._emit_alert(
-                    kind="github_quota_low",
-                    dedup_key="github_quota_low",
-                    detail=(f"GitHub REST quota low: {remaining} calls left, resets "
-                            f"{fmt_ts(reset, self.config.timezone, include_date=False)}; {pace}"),
-                ))
+                detail = (f"GitHub REST quota low: {remaining} calls left, resets "
+                          f"{fmt_ts(reset, self.config.timezone, include_date=False)}; {pace}")
+                quota_keys: set[str] = set()
+                for topic in sorted(watch_topics()):
+                    key = f"github_quota_low:{topic}"
+                    quota_keys.add(key)
+                    fired.append(self._emit_alert(
+                        kind="github_quota_low",
+                        dedup_key=key,
+                        detail=detail,
+                        teams=[topic],
+                    ))
+                for open_a in open_gh_alerts:
+                    if open_a.get("kind") == "github_quota_low" and open_a.get("dedup_key") not in quota_keys:
+                        self.store.resolve_alert(alert_id=open_a["id"])
             else:
-                for open_a in self.store.list_alerts(open_only=True, limit=200):
+                for open_a in open_gh_alerts:
                     if open_a.get("kind") == "github_quota_low":
                         self.store.resolve_alert(alert_id=open_a["id"])
 
