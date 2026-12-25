@@ -148,12 +148,12 @@ class TestReconcile(_Phases):
     def test_a_run_mostly_on_a_full_machine_is_recorded_as_contended(self) -> None:
         full, room = ({"busy_cores": b, "cores_effective": 24.0} for b in (24.0, 12.0))
 
-        def recorded(seen: list[dict[str, float]], end: dict[str, float]) -> Any:
+        def recorded(seen: list[dict[str, float]], end: dict[str, float], **more: Any) -> Any:
             job = self.submit(_spec("a"))
             for wstate in seen:
                 jr, sr = self.running(job, u={"alive": True, "ema_cores": 0.1}, wstate=wstate)
                 self.disp._shard_live(self.state(), jr, sr)
-            rec = {"exit_code": 0, "wall_s": 10.0, "peak_gib": 1.0, "cpu_s": 5.0}
+            rec = {"exit_code": 0, "wall_s": 10.0, "peak_gib": 1.0, "cpu_s": 5.0, **more}
             jr, sr = self.running(job, w_receipts={"tok1": rec}, wstate=end)
             self.disp._shard_receipt(self.state(), jr, sr)
             return self.store.load_shard_history(queue_name="q")[-1]["cpu_contended"]
@@ -161,6 +161,9 @@ class TestReconcile(_Phases):
         self.assertEqual(recorded([full, full, room], room), 1)
         self.assertEqual(recorded([full, room, room], full), 0)
         self.assertEqual(recorded([], full), 1)  # over before a tick saw it
+        # Its own CPU limit throttled it on a machine with room.
+        self.assertEqual(recorded([room], room, cap_cores=2.0, nr_throttled=90), 1)
+        self.assertEqual(recorded([room], room, cap_cores=2.0, nr_throttled=10), 0)
         self.disp._reconcile(self.state())
         self.assertEqual(self.disp._cpu_ticks, {})  # nothing kept of shards that no longer run
 

@@ -28,6 +28,7 @@ from cluster import COORDINATOR, Cluster
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import CgroupV2Backend, ContainmentBackend, PosixPgidBackend
 from dasteam.queue import speed
+from dasteam.queue.dispatcher import cap_throttled
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, plan
 from dasteam.queue.worker import QueueWorker, worker_state_key
@@ -72,6 +73,14 @@ class TestTimeout(unittest.TestCase):
         self.assertEqual(t.words(), "timeout 900 s x1.61 x1.47 (CPU cap) = 2130.8 s on adagio")
         self.assertEqual(speed.AttemptTimeout.from_record(t.to_record()), t)
         self.assertTrue(speed.AttemptTimeout.place("ref", 900.0, 900.0, 600.0, 1.0, "ref", 1.5).scaled)
+
+    def test_the_stretch_is_bounded_and_the_plans_is_not(self) -> None:
+        est = dataclasses.replace(TestEstimate.est, cores=48.0).cpu_capped(12.0)
+        self.assertEqual((est.cpu_stretch, est.expected_s), (4.0, 4.0 * BASE_S * SPEED))
+        t = speed.AttemptTimeout.place("adagio", 900.0, 900.0, 600.0, 1.0, "alo-dev2", est.cpu_stretch)
+        self.assertEqual((t.cpu_stretch, t.effective_s), (speed.CPU_STRETCH_MAX, 2700.0))
+        self.assertEqual(speed.CPU_STRETCH_MAX, 3.0)
+        self.assertEqual(t.words(), "timeout 900 s x1.00 x3.00 (CPU cap) = 2700 s on adagio")
 
     def test_without_a_binding_limit_as_before(self) -> None:
         t = speed.AttemptTimeout.place("adagio", 900.0, 900.0, 600.0, SPEED, "alo-dev2")
@@ -135,6 +144,33 @@ class TestPlan(unittest.TestCase):
             self.assertEqual(got, decided(plain_plan(**capped())), seed)
             differ += got != decided(plan(**case(seed)))
         self.assertGreater(differ, 0)  # the limits bind in these plans
+
+
+class TestHistory(unittest.TestCase):
+    """What a run its own limit throttled teaches: its cores were given, not measured as needed."""
+
+    def cores(self, *runs: tuple[float, int]) -> float | None:
+        """The measured cores after `runs`, each (mean cores, throttled 100 ms periods) of 100 s with
+        a limit of 12 cores, recorded as the dispatcher does."""
+        rows = [{"key_exact": "cmd:T", "key_family": "fam:T", "anon_gib": 0.5, "mean_cores": mean, "wall_s": 100.0,
+                 "exit_code": 0, "cpu_contended": int(cap_throttled(
+                     {"cap_cores": 12.0, "nr_throttled": n, "wall_s": 100.0}))} for mean, n in runs]
+        return History(rows).measured_cores("cmd:T", "fam:T", DECLARED)
+
+    def test_a_throttled_run_does_not_lower_the_estimate(self) -> None:
+        self.assertEqual(self.cores((18.0, 0)), 18.0)
+        self.assertEqual(self.cores((18.0, 0), *[(12.0, 980)] * 5), 18.0)
+        self.assertEqual(self.cores((6.0, 0), (12.0, 980)), 12.0)  # it raises one below it
+
+    def test_a_run_its_limit_left_alone_counts_as_before(self) -> None:
+        self.assertEqual(self.cores((18.0, 0), (12.0, 0)), 15.0)
+        self.assertEqual(self.cores((18.0, 0), (12.0, 499)), 15.0)
+        self.assertEqual(self.cores((18.0, 0), (12.0, 500)), 18.0)  # from half of its periods on
+
+    def test_only_its_own_limit_counts(self) -> None:
+        for rec in ({"cap_cores": None, "nr_throttled": 980, "wall_s": 100.0}, {"nr_throttled": 980, "wall_s": 100.0},
+                    {"cap_cores": 12.0, "wall_s": 100.0}, {"cap_cores": 12.0, "nr_throttled": 0, "wall_s": 0.0}):
+            self.assertFalse(cap_throttled(rec), rec)
 
 
 class TestPublished(unittest.TestCase):
