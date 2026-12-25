@@ -60,7 +60,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig
 from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
@@ -132,6 +132,9 @@ THROTTLE_LEAVE_CORES = 0.25
 
 # The shards waiting for memory that `PlanResult.mem_waits` names, at most.
 MEM_WAITS_MAX = 50
+
+# The reasons a shard waits for that room held for it would end (`_Plan._aged_hold`).
+ROOM_WAITS = ("cpu", "mem", "writes")
 
 # Error-line extractor tuned to skip common false positives ('0 failed', '0 errors', '... ok')
 ERROR_RE = re.compile(r"\b(error|fail(?:ed|ure)?|panic|exception|traceback|abort(?:ed)?|killed|fatal)\b", re.I)
@@ -2992,8 +2995,8 @@ class _Plan:
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
     running_count: int = 0
-    # The rows there of the builds the held shard waits for (`_Placement.hold`): its hold is not
-    # against them.
+    # The rows there of the builds the held shard waits for (`_Placement.hold`): while they wait,
+    # they are the hold (`_Hold`).
     held_builds: frozenset[str] = frozenset()
     # The accounts' usage (`Accounts.totals`, from `_admission`) and the provisional debits of the
     # starts committed (`_commit`): the fair-share order of placement and picking (`_fair_order`).
@@ -3280,10 +3283,10 @@ class _Plan:
         self,
         cand: CandidateShard,
         *,
-        held_cand: CandidateShard | None = None,
-        held_shadow: float = 0.0,
+        holds: Collection[tuple[CandidateShard, float]] = (),
     ) -> tuple[_WorkerState | None, str | None]:
-        """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`."""
+        """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`.
+        `holds`: the shards room is held for, each with its shadow time."""
         noted = self.host_why[(cand.job_id, cand.shard_id)] = {}  # this check's reasons per host
         cand_pools = cand.spec.get("pools") or {}
         pool_why = _pool_conflict(cand_pools, self.running_pools, self.cfg)
@@ -3360,33 +3363,34 @@ class _Plan:
             if w.max_starts > 0 and w.starts >= w.max_starts:
                 refuse(w, "pace")
                 continue
-            # Priority-scoped EASY backfill check only applies on workers also eligible for `held_cand`.
-            if (
-                held_cand is not None
-                and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
-                and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
-                and self._usable(w, held_cand)
-                and cand.est_on(w.name).expected_s > held_shadow
-                and not _fits_beside(
-                    cand,
-                    held_cand,
-                    cpu_avail=w.cpu_avail,
-                    avail_room_gib=w.avail_room_gib,
-                    load=w.load,
-                    running_pools=self.running_pools,
-                    worker_running_count=w.running_count,
-                    worker_exclusive=w.exclusive_running,
-                    cfg=self.cfg,
-                    worker=w.name,
-                )
-            ):
-                refuse(w, "aged-hold")
-                continue
-            why = admission(w)
-            if why is None:
-                admitting.append(w)
+            # Priority-scoped EASY backfill check only applies on workers also eligible for the held shard.
+            for held_cand, held_shadow in holds:
+                if (
+                    (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
+                    and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
+                    and self._usable(w, held_cand)
+                    and cand.est_on(w.name).expected_s > held_shadow
+                    and not _fits_beside(
+                        cand,
+                        held_cand,
+                        cpu_avail=w.cpu_avail,
+                        avail_room_gib=w.avail_room_gib,
+                        load=w.load,
+                        running_pools=self.running_pools,
+                        worker_running_count=w.running_count,
+                        worker_exclusive=w.exclusive_running,
+                        cfg=self.cfg,
+                        worker=w.name,
+                    )
+                ):
+                    refuse(w, "aged-hold")
+                    break
             else:
-                refuse(w, why)
+                why = admission(w)
+                if why is None:
+                    admitting.append(w)
+                else:
+                    refuse(w, why)
 
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
@@ -3468,7 +3472,7 @@ class _Plan:
             self.host_why.pop((c.job_id, c.shard_id), None)  # its reason stays `host-build`
             return None, why or "host-build"
 
-        holding = ("cpu", "mem", "writes", "host-build")
+        holding = (*ROOM_WAITS, "host-build")
         held: CandidateShard | None = None
         shadow_time = 0.0
         # One that waits for its builds and holds nothing does not stand before the oldest that may start.
@@ -3513,9 +3517,13 @@ class _Plan:
         # That one starts the same shards; it may name another of a shard's reasons when pacing ends
         # the tick, as it saw the reasons between.
         waiting = [c for c in self.pool_cands if c.builds_in_s <= 0.0]  # the others start nowhere yet
+        # While the held shard waits for its builds, their rows are the hold (`_first_admitted`).
+        rows = {(c.job_id, c.shard_id): self._shadow_time_multi(c) for c in waiting
+                if held is not None and c.job_id == held.job_id and c.shard_id in self.held_builds}
+        hold = _Hold(held, shadow_time, rows)
         refused: list[CandidateShard] = []  # those checked before the last start
         while True:
-            got = self._first_admitted(waiting, held, shadow_time)
+            got = self._first_admitted(waiting, hold)
             if got is not None:
                 i, w = got
                 before = w.load
@@ -3528,47 +3536,53 @@ class _Plan:
                 waiting, refused = refused + waiting, []
             else:
                 break
+        if hold.waiting_rows:
+            self.res.shadow_s = round(min(shadow_s for _, shadow_s in hold.waiting_rows.values()), 1)
         # The last pass admitted none, so it checked every shard still waiting.
         self.res.mem_waits = [[c.job_id, c.shard_id, c.key_family, round(load_on(c, c.target, self.cfg).committed_gib, 2),
                                c.target] for c in self.mem_refused]
 
-    def _first_admitted(self, waiting: list[CandidateShard], held: CandidateShard | None,
-                        shadow_time: float) -> tuple[int, _WorkerState] | None:
+    def _first_admitted(self, waiting: list[CandidateShard], hold: _Hold) -> tuple[int, _WorkerState] | None:
         """Rank `waiting` in place by fair-share deficit (lower usage/weight ratio first, then
-        priority, then ready_at), and the index of the first that may start now with its worker; None
-        when none may. Records why each one before it may not, and in `mem_refused` the first that
-        wait for memory."""
+        priority, then ready_at), the rows of the builds the held shard waits for before all others
+        of its class or a lower one (a hold is never against a higher class), and the index of the first that may start now with its worker; None when none may. Records
+        why each one before it may not, and in `mem_refused` the first that wait for memory."""
         self.mem_refused = []
         fair: dict[tuple[str, str, str], Any] = {}  # a member's key is the same for all its shards of a class
 
+        # A plan without such rows ranks all alike: no class is above this one.
+        rows_class = PRIO_RANK[hold.held.prio] if hold.held is not None and hold.rows else 0
+
         def order(c: CandidateShard) -> tuple[Any, ...]:
+            rank = 0 if (c.job_id, c.shard_id) in hold.rows else -1 if PRIO_RANK[c.prio] < rows_class else 1
             member = (c.team, c.prio, c.who)
             if member not in fair:
                 fair[member] = self._fair_order(c)[0]
-            return (fair[member], PRIO_RANK[c.prio], c.ready_at)
+            return (rank, fair[member], PRIO_RANK[c.prio], c.ready_at)
 
         waiting.sort(key=order)
-        holder = held
+        holds = hold.holds()
         for i, c in enumerate(waiting):
             key = (c.job_id, c.shard_id)
-            held = (None if holder is not None and c.job_id == holder.job_id and c.shard_id in self.held_builds
-                    else holder)
+            is_row = key in hold.rows  # the hold is not against its own rows
             if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
                 self.res.blocked_reasons[key] = "jobcap"
                 self.host_why.pop(key, None)
                 continue
             # A write conflict with an aged hold blocks same-or-lower priority in that landing tree.
-            if (
-                held is not None
-                and key != self.res.aged_hold_for
-                and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
+            if c.writes and not is_row and key != self.res.aged_hold_for and any(
+                PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
                 and held.writes
                 and _write_sets_conflict(c.write_scope(), c.writes, held.write_scope(), held.writes)
+                for held, _ in holds
             ):
                 self.res.blocked_reasons[key] = "aged-hold-writes"
                 self.host_why.pop(key, None)
                 continue
-            chosen, why = self._pick_worker(c, held_cand=held, held_shadow=shadow_time)
+            chosen, why = self._pick_worker(c, holds=() if is_row else holds)
+            if is_row:
+                hold.row_checked(c, why)
+                holds = hold.holds()
             if chosen is not None:
                 self.res.blocked_reasons.pop(key, None)
                 return i, chosen
@@ -3579,6 +3593,37 @@ class _Plan:
             if why == "mem" and len(self.mem_refused) < MEM_WAITS_MAX:
                 self.mem_refused.append(c)
         return None
+
+
+@dataclass
+class _Hold:
+    """The aged hold (`_Plan._aged_hold`) as picking keeps it: for `held`, whose room is needed in
+    `shadow_s`; or, while it waits for builds, for their rows on its host. Those are ranked before
+    every other shard of its class or a lower one, and what they need there is kept (their cores, memory, pools and writes),
+    not what `held` will: else the row starts only when its room is still free at its turn, and
+    older shards of another job take each core as it frees."""
+
+    held: CandidateShard | None
+    shadow_s: float
+    # The rows that may start (their own builds are there), by shard key, each with its shadow time.
+    rows: dict[tuple[str, str], float]
+    # Of them, those checked and refused for room: they hold. One refused for another reason (a
+    # pool, the same build in another job) would not use the room, and one that started has its own.
+    waiting_rows: dict[tuple[str, str], tuple[CandidateShard, float]] = field(default_factory=dict)
+
+    def row_checked(self, row: CandidateShard, why: str | None) -> None:
+        """`why` the row may not start, None when it starts now."""
+        key = (row.job_id, row.shard_id)
+        if why in ROOM_WAITS:
+            self.waiting_rows[key] = (row, self.rows[key])
+        else:
+            self.waiting_rows.pop(key, None)
+
+    def holds(self) -> Collection[tuple[CandidateShard, float]]:
+        """The shards room is held for now, each with its shadow time."""
+        if self.waiting_rows:
+            return self.waiting_rows.values()
+        return () if self.held is None else ((self.held, self.shadow_s),)
 
 
 @dataclass
@@ -3939,8 +3984,8 @@ class _Placement:
 
     def hold(self, c: CandidateShard) -> None:
         """Room is held for `c` (`_aged_hold`): the builds it lacks on its host are asked for now,
-        whatever else it waits for, so that no room is kept for outputs nobody makes; and the hold
-        is not against their rows there."""
+        whatever else it waits for, so that no room is kept for outputs nobody makes; and their rows
+        there are the hold while they wait (`_Hold`)."""
         if c.builds_in_s <= 0.0 or c.target is None:
             return
         host = c.target
