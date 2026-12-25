@@ -109,6 +109,13 @@ def run_host(attempt_host: str | None) -> str:
 
 
 MEMORY_KILL_EXIT = 3
+# A command whose last `KILLED_RUNS` runs were each ended by memory at a size above the room of any
+# host is not tried (`_Plan._drop_too_large`) while the newest of them is younger than
+# `KILLED_RUNS_AGE_S`: a refused command records no run, so without the age one that needs less by now
+# would be refused for as long as those runs are in the history. A run that ended by itself above that
+# room says the opposite: room is what admission gives, and a host may hold somewhat more.
+KILLED_RUNS = 3
+KILLED_RUNS_AGE_S = 12 * 3600.0
 TIMEOUT_EXIT = 124
 # An attempt that could not use its checkout (the fetch or preparation failed, the checkout is
 # gone, a path into the workspace would survive the rewrite): EX_UNAVAILABLE.
@@ -395,6 +402,16 @@ class History:
         private = self._private_peak(row)
         split = private is not None and self._adjusted_mapped(row) is not None
         return float(private) if split else float(row.get("anon_gib") or 0.0)  # type: ignore[arg-type]
+
+    def last_kills(self, spec: dict[str, Any]) -> tuple[tuple[float, float], ...]:
+        """`(recorded at, the GiB it had reached)` of the last `KILLED_RUNS` runs of this command, the
+        oldest first, when each was ended by a memory path; else empty. One lookup for a command whose
+        last run was not."""
+        rows = self._by_exact.get(self.memory_key(spec))
+        if not rows or not self._censored(rows[-1]) or len(rows) < KILLED_RUNS:
+            return ()
+        last = rows[-KILLED_RUNS:]
+        return tuple((float(r["recorded_at"]), float(r.get("anon_gib") or 0.0)) for r in last) if all(map(self._censored, last)) else ()
 
     def censored_floor_gib(self, spec: dict[str, Any]) -> float:
         """The largest size a run of this command reached when a memory path ended it: a lower
@@ -2255,6 +2272,9 @@ class PlanResult:
     # attempt had reached when its memory ended it, the most room any of those hosts has had
     # lately)`, its reason `too-large`.
     too_large: list[tuple[str, str, float, float]] = field(default_factory=list)
+    # Those of `too_large` that no attempt of theirs says it of, but the last runs of their command
+    # (`History.last_kills`): `(job id, shard id)` -> those runs.
+    too_large_runs: dict[tuple[str, str], tuple[tuple[float, float], ...]] = field(default_factory=dict)
     # Of `host_builds`, those that come by archive (only with `plan(fetch_from=...)`): `(job id,
     # build shard id, host)` -> the host whose outputs are packed. Not named: built there.
     fetch: dict[tuple[str, str, str], str] = field(default_factory=dict)
@@ -2955,6 +2975,7 @@ class _Reached:
     what follows for where each shard may start."""
     gib: Mapping[tuple[str, str], float]  # by `size_key`
     hosts_away: bool  # `plan(hosts_away=...)`
+    rooms_watched: bool = False  # `plan(rooms_watched=...)`
     hosts_of: dict[tuple[str, str], tuple[frozenset[str], str | None]] = field(default_factory=dict)  # `_memory_hosts`
 
     def of(self, job_id: str, sid: str, spec: dict[str, Any]) -> float:
@@ -3041,6 +3062,7 @@ class _Plan:
         fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
         reached: Mapping[tuple[str, str], float] | None = None,
         hosts_away: bool = False,
+        rooms_watched: bool = False,
     ) -> _Plan:
         """The state of a plan of `plan`'s arguments, before its first phase."""
         worker_states = [
@@ -3068,7 +3090,7 @@ class _Plan:
         ]
         return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
                    hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
-                   jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away))
+                   jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away, rooms_watched))
 
     def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
         """The estimate of `c` by worker, reserving at least what an attempt of it had reached, and
@@ -3122,17 +3144,26 @@ class _Plan:
 
     def _drop_too_large(self) -> None:
         """Take out the shards that no host can hold: an attempt of it had reached a size above the
-        most room any host that may run it has had lately (`PlanResult.too_large`). While a host is
-        away none is: it may be the one that holds the shard."""
-        if self.reached.hosts_away or not self.reached.gib:
+        most room any host that may run it has had lately (`PlanResult.too_large`), or each of the
+        last runs of its command had when memory ended it, not long ago (`KILLED_RUNS_AGE_S`). While
+        a host is away none is: it may be the one that holds the shard."""
+        if self.reached.hosts_away or not (self.reached.gib or self.reached.rooms_watched):
             return
+        rooms = {w.name: max(w.total_room_gib, w.max_room_gib or 0.0) for w in self.worker_states}
+        least = min(rooms.values(), default=math.inf)
         kept: list[CandidateShard] = []
         for c in self.pool_cands:
             reached = self.reached.of(c.job_id, c.shard_id, c.spec)
-            hosts = self._hosts_of(c) if reached > 0.0 else []
-            most = max((max(w.total_room_gib, w.max_room_gib or 0.0) for w in hosts), default=math.inf)
-            if reached > most:
-                self.res.too_large.append((c.job_id, c.shard_id, reached, most))
+            runs = self.history.last_kills(c.spec) if self.reached.rooms_watched else ()
+            size = min(gib for _, gib in runs) if runs and self.now - runs[-1][0] < KILLED_RUNS_AGE_S else 0.0
+            if max(reached, size) <= least:  # every host has had the room
+                kept.append(c)
+                continue
+            most = max((rooms[w.name] for w in self._hosts_of(c)), default=math.inf)
+            if max(reached, size) > most:
+                self.res.too_large.append((c.job_id, c.shard_id, max(reached, size), most))
+                if reached <= most:
+                    self.res.too_large_runs[(c.job_id, c.shard_id)] = runs
                 self.res.blocked_reasons[(c.job_id, c.shard_id)] = "too-large"
             else:
                 kept.append(c)
@@ -4172,6 +4203,7 @@ def plan(
     fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
     reached: Mapping[tuple[str, str], float] | None = None,
     hosts_away: bool = False,
+    rooms_watched: bool = False,
     fn_ms: dict[str, list[float]] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
@@ -4194,10 +4226,13 @@ def plan(
     memory ended it: a lower bound of what it needs, on every host.
     `hosts_away`: a worker that was online lately is not in `workers`, so that none of them holds a
     shard does not say that none can.
+    `rooms_watched`: the rooms the workers have had (`WorkerView.max_room_gib`) are those of the whole
+    window: only then the last runs of a command alone say that no host can hold it.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions: by name, the
     wall-clock and this thread's CPU milliseconds and the number of calls. No decision reads it."""
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
-                 hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, reached=reached, hosts_away=hosts_away)
+                 hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, reached=reached, hosts_away=hosts_away,
+                 rooms_watched=rooms_watched)
     p._candidates()
     if not p.candidates:
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)

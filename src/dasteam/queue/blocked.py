@@ -46,6 +46,8 @@ def describe(reason: str) -> tuple[str, str]:
         return BLOCKED[reason]
     if reason.startswith("pool:"):
         return POOL[0], f"{POOL[1]} {reason[5:]}"
+    if reason.startswith("too-large:"):  # the runs of its command that say so (`Dispatcher._fail_too_large`)
+        return BLOCKED["too-large"][0], reason[len("too-large:"):]
     if reason.startswith("lost:"):  # of a failed shard: `dispatcher.LOST_UNSEEN_MAX`
         return "·", f"lost {reason[5:]} times on online workers"
     if reason.startswith("needs:"):
