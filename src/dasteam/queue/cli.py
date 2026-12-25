@@ -1102,7 +1102,8 @@ def build_parser() -> StrictQueueParser:
 
     # cancel
     pc = sub.add_parser("cancel", help="request cancellation of job or shard",
-                        description="Request cancellation as the job's submitter, or a manager or architect of its team.")
+                        description="Request cancellation as the job's submitter, its parent (for a sub-agent), "
+                                    "or a manager or architect of its team.")
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
     pc.add_argument("--who", help=WHO_HELP)
 
@@ -1127,8 +1128,8 @@ def build_parser() -> StrictQueueParser:
                          description="Change the class of a queued or running job: its shards that have not "
                                      "started are scheduled in it from the next plan; running shards keep their "
                                      "nice level. high needs --reason and an architect's approval, as at submit "
-                                     "(until then the job runs as medium). The job's submitter, or a manager or "
-                                     "architect of its team, may change it.")
+                                     "(until then the job runs as medium). The job's submitter, its parent "
+                                     "(for a sub-agent), or a manager or architect of its team, may change it.")
     ppr.add_argument("job_id")
     ppr.add_argument("prio", choices=("high", "medium", "low"))
     ppr.add_argument("--reason", metavar="WHY", help=REASON_HELP)
@@ -1204,7 +1205,7 @@ def build_parser() -> StrictQueueParser:
     # history
     phi = sub.add_parser("history", help="inspect learned shard resource bounds")
     phi.add_argument("pattern", nargs="?", default="")
-    phi.add_argument("--limit", type=int, default=20)
+    phi.add_argument("--limit", type=int, default=20, help="maximum entries to show (default: 20; 0: all)")
 
     # predictor / train-serve
     ppr = sub.add_parser("predictor", help="the model's status (state, accuracy against the default, training) "
@@ -1836,9 +1837,13 @@ def cmd_resume(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`resume`."""
     who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="resume")
     hold = store.get_queue_meta(queue_name=queue_name, key="hold") or {}
+    ts = now_ts()
     store.delete_queue_meta(queue_name=queue_name, key="hold")
-    QueueEventLog(config.logs_dir, queue_name).event("resume", now_ts(), by=who, held_by=hold.get("who"))
-    print(f"queue {queue_name} resumed")
+    QueueEventLog(config.logs_dir, queue_name).event("resume", ts, by=who, held_by=hold.get("who"))
+    if args.json:
+        print(json.dumps({"queue": queue_name, "active": False, "who": who, "held_by": hold.get("who"), "at": ts}))
+    else:
+        print(f"queue {queue_name} resumed by {who}")
     return 0
 
 
@@ -1895,6 +1900,8 @@ def cmd_load(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`history`."""
+    if args.limit < 0:
+        raise UsageError("--limit must be 0 or greater")
     rows = store.load_shard_history(queue_name=queue_name)
     hist = History(rows, qcfg)
     seen_keys: dict[str, str] = {}
@@ -1902,17 +1909,29 @@ def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         if args.pattern and args.pattern.lower() not in r["key_exact"].lower():
             continue
         seen_keys[r["key_exact"]] = r["key_family"]
+    all_keys = list(seen_keys.items())
+    total = len(all_keys)
+    selected = all_keys if args.limit == 0 else all_keys[: args.limit]
+    truncated = total > len(selected)
     items = []
-    for ek, fk in list(seen_keys.items())[: args.limit]:
+    for ek, fk in selected:
         _, bound, src = hist.mem_profile_gib(ek, fk)
         exp = hist.expected_s(ek, fk, 60.0)
         mc = hist.mean_cores(ek, fk, 1.0)
         items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
     if args.json:
-        print(json.dumps(items, indent=2))
+        print(json.dumps({
+            "queue": queue_name,
+            "items": items,
+            "total": total,
+            "limit": args.limit,
+            "truncated": truncated,
+        }, indent=2))
     else:
         for it in items:
             print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
+        if truncated:
+            print(f"(showing {len(items)} of {total} entries; pass --limit 0 for all or a pattern to filter)")
     return 0
 
 

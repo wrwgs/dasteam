@@ -180,6 +180,30 @@ class TestAdmission(_BusyCase):
         self.assertEqual(room[0]["to"], ["Hector.step"])
         self.assertIn("subagent suite", room[0]["body"])
 
+    def test_room_mail_reaches_silent_subagent_and_falls_back_to_parent_when_gone(self) -> None:
+        import sqlite3
+        self.join_subagent("Hector.slow")
+        self.set_busy()
+        self.assertEqual(self.submit("Hector.slow", "--label", "slow suite")[0], EX_BUSY)
+        # Sub-agent waited past who_stale_s without a listener, still active: its own mailbox still gets queue_room.
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?",
+                     (now_ts() - 3 * self.cfg.who_stale_s, "h-sub"))
+        conn.commit()
+        conn.close()
+        Dispatcher(self.store, self.cfg, queue_name="default")._mail_room(0.0)
+        room = self.mail("queue_room")
+        self.assertEqual(len(room), 1)
+        self.assertEqual(sorted(room[0]["to"]), ["Hector", "Hector.slow"])
+
+        # Once the sub-agent retires, room mail for a subsequent refusal falls back to its parent only.
+        self.assertEqual(self.submit("Hector.slow", "--label", "after retire")[0], EX_BUSY)
+        self.store.leave_session(session_id="h-sub")
+        Dispatcher(self.store, self.cfg, queue_name="default")._mail_room(0.0)
+        room = self.mail("queue_room")
+        self.assertEqual(len(room), 2)
+        self.assertEqual(room[-1]["to"], ["Hector"])
+
     def test_root_with_its_own_child_is_refused_without_an_explicit_identity(self) -> None:
         self.join_subagent()
         self.detect_as_root_or_subagent()

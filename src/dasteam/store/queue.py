@@ -455,7 +455,8 @@ class QueueMixin:
 
     def authorize_queue_hold(self, *, by: str, action: str) -> str:
         """Authorize `hold` or `resume` as `by`, returning the actor's display name. Admission is
-        queue-wide, so an active manager or architect of any team may act; a developer may not."""
+        queue-wide, so an active top-level manager or architect of any team may act; a developer or
+        sub-agent may not."""
         if action not in ("hold", "resume"):
             raise UsageError(f"unknown queue hold action {action!r}")
         by_key, by_disp = validate_agent(by)
@@ -463,7 +464,7 @@ class QueueMixin:
         with self._tx(write=False) as conn:
             row = conn.execute(
                 f"SELECT s.role FROM sessions s, json_each(s.topics_json) t "
-                f"WHERE s.agent = ? AND s.state = 'active' AND s.role IN ({roles}) "
+                f"WHERE s.agent = ? AND s.state = 'active' AND s.parent_agent IS NULL AND s.role IN ({roles}) "
                 "ORDER BY s.heartbeat_at DESC LIMIT 1",
                 (by_key, *STAFFING_ROLES),
             ).fetchone()
@@ -472,10 +473,17 @@ class QueueMixin:
                              "work and needs the owner's approval; ask yours")
         return by_disp
 
+    @staticmethod
+    def _job_change_owners(row: sqlite3.Row) -> str:
+        who = str(row["who"])
+        parent = f", its parent ({who.split('.', 1)[0]})" if "." in who else ""
+        return f"only the job's submitter ({who}){parent}, or a manager or architect of team {row['team']}"
+
     def request_cancel(self, job_id: str, shard_id: str | None = None, by: str | None = None) -> dict[str, Any]:
-        """Request cancellation, optionally as `by`. A named actor must be the job's submitter, or
-        a manager or architect of its team; the CLI always names one. Internal cancellation and the
-        owner's authenticated dashboard retain their existing path without an actor."""
+        """Request cancellation, optionally as `by`. A named actor must be the job's submitter, its
+        parent (for a sub-agent), or a manager or architect of its team; the CLI always names one.
+        Internal cancellation and the owner's authenticated dashboard retain their existing path
+        without an actor."""
         by_key, by_disp = validate_agent(by) if by is not None else (None, None)
         ts = now_ts()
         with self._tx(write=True) as conn:
@@ -485,8 +493,7 @@ class QueueMixin:
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
             if by_key is not None and not self._may_change_job(conn, row, by_key):
-                raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
-                                 f"{row['team']}, cancels job {job_id}")
+                raise UsageError(f"{self._job_change_owners(row)}, cancels job {job_id}")
             if shard_id is None:
                 conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job_id,))
             else:
@@ -507,12 +514,12 @@ class QueueMixin:
         """Move a queued or running job from class `old` to `prio` on behalf of `by`, with the
         approval the caller decided (`queue prio`: `_approval` when raising to high). `reason` is
         why it asks for high; any earlier high reason is dropped with the class. Only the job's
-        submitter, or a manager or architect of its team, changes it; `as_owner` (the dashboard's
-        job menu, behind its page token; never the CLI) changes any job. Raises
-        NotFound for no such job and Conflict for a job that has ended or is no longer in `old`
-        (changed meanwhile). The change is appended to the manifest's `prio_changes` (`t`, `by`,
-        `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the queue's
-        event log. Returns the job."""
+        submitter, its parent (for a sub-agent), or a manager or architect of its team, changes it;
+        `as_owner` (the dashboard's job menu, behind its page token; never the CLI) changes any job.
+        Raises NotFound for no such job and Conflict for a job that has ended or is no longer in
+        `old` (changed meanwhile). The change is appended to the manifest's `prio_changes` (`t`,
+        `by`, `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the
+        queue's event log. Returns the job."""
         if prio not in VALID_QUEUE_PRIOS:
             raise UsageError(f"invalid prio {prio!r} (expected one of {', '.join(VALID_QUEUE_PRIOS)})")
         if approval not in (None, "pending", "approved", "denied"):
@@ -531,8 +538,7 @@ class QueueMixin:
             if row["prio"] != old:
                 raise Conflict(f"job {job_id} is {row['prio']} now, not {old}")
             if not as_owner and not self._may_change_job(conn, row, by_key):
-                raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
-                                 f"{row['team']}, changes the class of job {job_id}")
+                raise UsageError(f"{self._job_change_owners(row)}, changes the class of job {job_id}")
             manifest = json.loads(row["manifest"])
             reasons = dict(manifest.get("reasons") or {})
             reasons.pop("high", None)
@@ -554,8 +560,10 @@ class QueueMixin:
         return self.get_job(job_id) or {}
 
     def _may_change_job(self, conn: sqlite3.Connection, job: sqlite3.Row, by_key: str) -> bool:
-        """Whether `by_key` may change the job: its submitter, or a manager or architect of its team."""
-        if validate_agent(job["who"])[0] == by_key:
+        """Whether `by_key` may change the job: its submitter, its submitter's parent (for a
+        sub-agent), or a manager or architect of its team."""
+        who_key = validate_agent(job["who"])[0]
+        if who_key == by_key or ("." in who_key and who_key.split(".", 1)[0] == by_key):
             return True
         try:
             team, _ = validate_topic(job["team"])

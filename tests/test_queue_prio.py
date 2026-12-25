@@ -190,6 +190,29 @@ class TestQueuePrio(unittest.TestCase):
             self.assertEqual(self.q("cancel", other, "--who", who)[0], 0)
             self.assertEqual(self.events("cancel")[-1]["by"], who)
 
+    def test_parent_may_cancel_and_reprioritize_subagent_job_while_siblings_cannot(self) -> None:
+        self.store.join_session(session_id="h-sub", agent="Hector.step", topics=[], status="testing")
+        self.store.join_session(session_id="h-other", agent="Hector.other", topics=[], status="testing")
+        self.store.add_task(topic="t", title="work", owner="Hector.step", assigner="Hector",
+                            brief={"goal": "g", "done": "d", "cap": "1h"})
+        jid = self.submit("Hector.step")
+
+        # Sibling sub-agent and unrelated developer are refused.
+        for outsider in ("Hector.other", "Aeneas"):
+            rc, _, err = self.q("cancel", jid, "--who", outsider)
+            self.assertEqual(rc, 64, outsider)
+            self.assertIn("its parent (Hector)", err)
+            self.assertEqual(self.q("prio", jid, "low", "--who", outsider)[0], 64, outsider)
+        self.assertFalse(self.store.get_job(jid)["cancel_requested"])
+
+        # Parent (developer Hector) may reprioritize and cancel its own sub-agent's job, even after sub-agent retires.
+        self.assertEqual(self.q("prio", jid, "low", "--who", "Hector")[0], 0)
+        self.store.leave_session(session_id="h-sub")
+        rc, _, err = self.q("cancel", jid, "--who", "Hector")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.store.get_job(jid)["cancel_requested"])
+        self.assertEqual((self.events("cancel")[-1]["who"], self.events("cancel")[-1]["by"]), ("Hector.step", "Hector"))
+
     def test_hold_resume_record_actor_and_show_who(self) -> None:
         for holder, resumer in (("Paris", "Priam"), ("Priam", "Paris")):
             rc, _, err = self.q("hold", "--reason", "deploy", "--who", holder)
@@ -199,20 +222,30 @@ class TestQueuePrio(unittest.TestCase):
             self.assertIn(f"[HOLD by {holder}: deploy]", self.q("list")[1])
             self.assertEqual(json.loads(self.q("list", "--json")[1])["hold"]["who"], holder)
 
-            rc, _, err = self.q("resume", "--who", resumer)
+            rc, out, err = self.q("resume", "--who", resumer)
             self.assertEqual(rc, 0, err)
+            self.assertIn(f"resumed by {resumer}", out)
             self.assertIsNone(self.store.get_queue_meta("default", "hold"))
+        # `--json` on resume reports actor and previous holder.
+        self.assertEqual(self.q("hold", "--reason", "deploy", "--who", "Paris")[0], 0)
+        rc, out, err = self.q("resume", "--who", "Priam", "--json")
+        self.assertEqual(rc, 0, err)
+        resumed = json.loads(out)
+        self.assertEqual((resumed["queue"], resumed["active"], resumed["who"], resumed["held_by"]),
+                         ("default", False, "Priam", "Paris"))
         self.assertEqual([(e["by"], e["reason"]) for e in self.events("hold")],
-                         [("Paris", "deploy"), ("Priam", "deploy")])
+                         [("Paris", "deploy"), ("Priam", "deploy"), ("Paris", "deploy")])
         self.assertEqual([(e["by"], e["held_by"]) for e in self.events("resume")],
-                         [("Priam", "Paris"), ("Paris", "Priam")])
+                         [("Priam", "Paris"), ("Paris", "Priam"), ("Priam", "Paris")])
 
-    def test_hold_resume_refuse_a_developer(self) -> None:
-        for argv in (("hold", "--reason", "deploy"), ("resume",)):
-            rc, _, err = self.q(*argv, "--who", "Hector")
-            self.assertEqual(rc, 64)
-            self.assertIn(f"queue {argv[0]} is for a manager or architect of any team", err)
-            self.assertIn("a hold stops every team's work and needs the owner's approval", err)
+    def test_hold_resume_refuse_a_developer_and_subagent(self) -> None:
+        self.store.join_session(session_id="a-sub", agent="Priam.helper", topics=[], role="architect", status="helping")
+        for actor in ("Hector", "Priam.helper"):
+            for argv in (("hold", "--reason", "deploy"), ("resume",)):
+                rc, _, err = self.q(*argv, "--who", actor)
+                self.assertEqual(rc, 64, (actor, argv))
+                self.assertIn(f"queue {argv[0]} is for a manager or architect of any team", err)
+                self.assertIn("a hold stops every team's work and needs the owner's approval", err)
         self.assertIsNone(self.store.get_queue_meta("default", "hold"))
         self.assertEqual(self.events("hold"), [])
         self.assertEqual(self.events("resume"), [])

@@ -141,7 +141,10 @@ class TestQueueRemote(TempDirCase):
         self.assertEqual(json.loads(self.q("workers", "--json"))["queue"], "default")
         self.assertIn("must run on the host owning state.db", self.q("serve", "--once", rc=64))
         self.assertIsNone(json.loads(self.q("load", "--json"))["tick"])
-        self.assertEqual(json.loads(self.q("history", "--json")), [])
+        self.assertEqual(
+            json.loads(self.q("history", "--json")),
+            {"queue": "default", "items": [], "total": 0, "limit": 20, "truncated": False},
+        )
         self.assertEqual(json.loads(self.q("predictor", "--json"))["queue"], "default")
         self.assertIn("0 runs stored", self.q("run-data", "rebuild"))
         self.assertEqual(json.loads(self.q("run-data", "show", "--json")), [])
