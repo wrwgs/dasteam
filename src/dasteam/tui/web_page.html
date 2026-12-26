@@ -8177,7 +8177,7 @@ function addShow(team) {
     term.add.choice.focus();
   };
   term.add = addCard(team, ui.topic ? null : choose);
-  addModels(term.add);
+  if (typeof addModels === "function") addModels(term.add);
   document.getElementById("addbody").replaceChildren(term.add.box);
   setText("addhost", `runs \`dasteam managed add --team ${team.topic}\` on ${team.host}`);
 }
