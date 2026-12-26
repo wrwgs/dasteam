@@ -38,7 +38,8 @@ Core invariants:
   once per (job, build, host), and the build's instance row `B@H` (`instance_of`), bound to H,
   runs it there like any shard, as old as the oldest shard that waits for it. A build whose own
   run made no outputs is not needed by an `always` shard after it, and runs nowhere again
-  (`builds_without_outputs`)
+  (`builds_without_outputs`). Whatever a plan predicted, the dispatcher starts no shard on a host
+  that lacks outputs it needs (`builds_not_there`)
 - Capabilities: a shard is placed only on a host whose capabilities (the installed software its
   probes found, `capabilities.py`) hold every name it `requires`; while no online host has them, it waits with the reason
   `needs:<names>` (`needs_reason`). A shard that requires nothing is placed as before
@@ -1432,6 +1433,16 @@ def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
             acc.add(d)
         todo.extend(specs[d].get("after") or [])
     return frozenset(acc)
+
+
+def builds_not_there(job: dict[str, Any], spec: dict[str, Any], host: str) -> dict[str, str | None]:
+    """The builds the shard of `spec` needs (`builds_before`, but the `builds_without_outputs`) whose
+    outputs are not on `host`, each with the state of its run there (None: none). Read from the
+    job's `build_hosts` rows as they are now, which hold the build's own run, its instance and its
+    fetch alike; no estimate enters. The dispatcher starts no shard that has any."""
+    need = builds_before({**shard_specs(job), spec["id"]: spec}, spec["id"]) - builds_without_outputs(job)
+    there = {r["build_id"]: str(r["state"]) for r in job.get("build_hosts") or [] if r["host"] == host}
+    return {b: there.get(b) for b in sorted(need) if there.get(b) != "done"}
 
 
 def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:

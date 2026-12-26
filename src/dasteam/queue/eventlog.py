@@ -49,6 +49,10 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   logged only on a change, so a wait is attributed to its reasons afterwards. `host`: the host the
   plan has it wait for (absent: none). With an `only:<host>:<names>` reason, `hosts`: why each online host
   may not run it (`PlanResult.only_hosts`), since that reason names only one of them.
+- `start_refused`: the plan started a shard on a machine that lacks outputs of a build it needs, and
+  the dispatcher did not (`scheduler.builds_not_there`): `job`, `who`, `shard`, `host`, and
+  `builds`, the state on that machine of each build not done there (null: not asked for there). The
+  shard waits on (`host-build`). Logged once while the same refusal repeats each tick.
 - `replan`: a waiting shard is planned on another machine than the last plan that placed it did,
   and a build it needs was asked for or runs on the machine it left, whatever the new one has
   (the tick's `replans` counts the other moves): `job`, `shard`, `from`, `to`, and `reason`, why it
