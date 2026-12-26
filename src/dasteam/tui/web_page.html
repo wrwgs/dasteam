@@ -6733,9 +6733,12 @@ function termChatRenderQueued(c) {
       if (caps.edit) line.append(el("button", { type: "button", class: "tchat-qact", text: "Edit",
         title: "Take the message back into the box", onclick: () => termChatEdit(c, q) }));
     } else if (q.state === "unseen") {
-      line.append(el("span", { text: "Not in the transcript yet · check the terminal" }),
-        el("button", { type: "button", class: "tchat-qact", text: "Edit", title: "Take the text back into the box", onclick: () => termChatEdit(c, q) }),
-        el("button", { type: "button", class: "tchat-qact", text: "Dismiss", title: "Stop showing this message here", onclick: () => termChatDismiss(c, q) }));
+      // The keys went to the pane; the CLI's session log has not shown the message. Edit only where
+      // the CLI's adapter declares how a message is taken back.
+      line.append(el("span", { text: "Sent to the terminal; not confirmed in the session log" }));
+      if (termChatCaps(c).edit) line.append(el("button", { type: "button", class: "tchat-qact", text: "Edit",
+        title: "Take the text back into the box", onclick: () => termChatEdit(c, q) }));
+      line.append(el("button", { type: "button", class: "tchat-qact", text: "Dismiss", title: "Stop showing this message here", onclick: () => termChatDismiss(c, q) }));
     } else {
       line.append(el("span", { text: q.now ? "Sending now…" : "Sending…" }));
     }
