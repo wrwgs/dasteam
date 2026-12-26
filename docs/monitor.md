@@ -7,6 +7,7 @@
 - [Alerts](#alerts)
 - [Who gets an alert](#who-gets-an-alert)
 - [Dismissal, resolution and escalation](#dismissal-resolution-and-escalation)
+- [Starts without their builds](#starts-without-their-builds)
 - [Liveness](#liveness)
 - [GitHub watches](#github-watches)
 - [Settings](#settings)
@@ -33,6 +34,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `scratch_orphans` | trees of an ended owner that hold at least 64 MiB each are left for 30 min ([scratch.md](scratch.md#scratch-trees)) | who answers for them |
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
+| `start_without_build` | a shard, a build included, started on a machine where a build it needs was not done ([below](#starts-without-their-builds)); at most one alert a day and queue, with the count and the first 10 starts | the managers of `[monitor] start_check_topic`, else of the monitor's own topic, else machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
 | `checkout_broken` | a shard's writes did not come back because its worker checkout is broken (git cannot open it or read its status); the worker removed it and the shard runs again ([scheduling.md](scheduling.md#placement)) | machine-wide |
 | `machine_speed_changed` | a machine's single-thread time, the minimum of its measurements of 7 days, moved by more than 15%: a faster measurement, the old minimum's expiry or other hardware (its timeout factor moves; [queue.md](queue.md#timeouts-per-machine)) | machine-wide |
@@ -66,6 +68,17 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 - An alert about a set of things (the orphaned trees of one member) covers only those: when the set grows, a new alert replaces it and is mailed again even if the old one was dismissed; when it shrinks, the open one stays.
 - Event alerts (`swap_thrash`, `host_low_mem`, `local_server_stopped`, `codex_wake_failed` after 5 min; `mem_kill`, `checkout_broken`, `service_restarted`, `machine_speed_changed` after 30) resolve once that old; `[monitor] alert_ttl_minutes` overrides or adds kinds (0 keeps one until resolved by hand). An alert without a dedup key resolves at once.
 - An open, undismissed alert is mailed to the team's managers again after `escalate_minutes` (30), then after twice as long each time; event alerts are not escalated. Monitors claim each escalation atomically, so two monitors do not repeat each other.
+
+## Starts without their builds
+
+The dispatcher starts no shard on a machine that lacks outputs of a build it needs ([scheduling.md](scheduling.md#build-outputs-per-machine)). The monitor checks from outside that this holds: each pass reads what the queue's event log gained and judges every start in it once. An alert means that a start passed the refusal, or that the rows the refusal reads were wrong; the results of the shards it lists may come from other sources, so run them again.
+
+- **Needed** are the builds the shard comes after, directly or through others, but those that had ended without outputs. A build that only orders shards counts too: the dispatcher waits for it all the same.
+- **There** is a build whose row on that machine is done since before the start, however it came there (built, fetched, shared by key), or that the log shows arriving there before the start and not lost since.
+- **When**: the alert is raised 10 minutes after the first such start, so that it holds the rest of a burst and the results. What is found within a day of the last alert is in the next one. The alert stays open until `dasteam alerts --resolve ID`.
+- **The mark** (how far the log is read) is in the store, so a restart judges nothing twice and leaves nothing out. The first pass sets it at the log's end. After an outage long enough for the log to rotate twice, the starts in the files between are not judged; the monitor's log says so, as it does when the log or a job cannot be read.
+
+The check runs only in a monitor on the store's host, where the event log is.
 
 ## Liveness
 
@@ -144,6 +157,7 @@ With a call log directory (`[monitor] github_call_log = "<dir>"`, or `GITHUB_CAL
 # disk_alert_gib = 150        # minimum free GiB on the filesystem of DASTEAM_HOME; 0 disables
 # alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 # escalate_minutes = 30       # 0 disables
+# start_check_topic = "ops"   # the team told of starts without their builds (above)
 # lake_caches = ["/path/to/lake-cache"]   # pruned under a cap (docs/workers.md)
 # lake_cache_cap_gib = 200
 # github_call_log = "/path/to/dir"        # GitHub request log (below)
