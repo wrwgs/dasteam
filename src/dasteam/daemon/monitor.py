@@ -390,7 +390,7 @@ class TeamMonitor:
         overdue = [t for t in self.store.overdue_tasks() if t["topic"] in active_teams]
         overdue_keys = {f"ack_overdue:task:{t['id']}" for t in overdue}
         for task in overdue:
-            age_m = int((ts - float(task["created_at"])) / 60.0)
+            age_m = int((ts - float(task["assigned_at"])) / 60.0)
             a = self._emit_alert(
                 kind="ack_overdue",
                 dedup_key=f"ack_overdue:task:{task['id']}",

@@ -17,7 +17,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 
 | Kind | Raised when | Goes to |
 |---|---|---|
-| `ack_overdue` | an assigned task is not acked by its deadline (`--ack-min`) | the task's assignee and the team's managers |
+| `ack_overdue` | an assigned task is not acked by its deadline (`--ack-min`, counted from its assignment to its present owner) | the task's assignee and the team's managers |
 | `task_stuck` | a task stays in progress, blocked or acked without change for 4 h | the task's owner and the team's managers, with what the owner should do |
 | `listener_dead` | a member's listener is gone past the grace (120 s) | its managers (a manager's own: the owner, `[web] as`, and the team's other managers) |
 | `member_idle` | a member has had no activity, status change, job or sub-agent for 30 min and is not on standby; a status starting "waiting", "blocked on" or "standing by" holds while it waits on something the monitor can see | its managers |

@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -660,6 +661,53 @@ class TestDiscipline(unittest.TestCase):
                 if m["kind"] == "alert" and m["subject"].startswith("[monitor:ack_overdue]")]
         self.assertEqual(mail, [["Hector", "Priam"]])
         self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+
+    def ack_alerts(self) -> list[tuple[str, str]]:
+        """The open `ack_overdue` alerts: owner, and the age the text ends with."""
+        return [(a["owner"], a["detail"].rsplit(" ", 1)[1]) for a in self.store.list_alerts()
+                if a["kind"] == "ack_overdue"]
+
+    def age_task(self, task_id: int, minutes: float) -> None:
+        """Let `minutes` pass for a task: its times, its deadline and its history move back."""
+        s = minutes * 60.0
+        self.sql("UPDATE tasks SET created_at = created_at - ?, updated_at = updated_at - ?, "
+                 "ack_due_at = ack_due_at - ? WHERE id = ?", s, s, s, task_id)
+        self.sql("UPDATE task_events SET at = at - ? WHERE task_id = ?", s, task_id)
+
+    def test_ack_overdue_counts_from_the_assignment_of_a_backlog_task(self) -> None:
+        t = self.store.add_task(topic="team-t", title="Fix parser", owner=None, assigner="Priam")
+        self.age_task(t["id"], 3 * 24 * 60)
+        self.store.update_task(task_id=t["id"], owner="Hector", actor="Priam")
+        self.monitor().check_once()
+        self.assertEqual(self.ack_alerts(), [])
+        self.age_task(t["id"], 11)
+        # A summary that reads like an assignment is not one.
+        self.store.update_task(task_id=t["id"], summary="x; state backlog -> assigned", actor="Priam")
+        self.monitor().check_once()
+        self.assertEqual(self.ack_alerts(), [("Hector", "11m")])
+
+    def check_ack_deadline_restarts(self, reassign: Callable[[int, str, str], object]) -> None:
+        """`reassign(task id, from, to)` gives an unacked task a new owner and a new ACK deadline."""
+        self.store.join_session(session_id="c-sid", agent="Chryses", topics=["team-t"], role="developer", status="coding")
+        t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Priam")
+        self.age_task(t["id"], 60)
+        reassign(t["id"], "Hector", "Chryses")
+        self.monitor().check_once()
+        self.assertEqual(self.ack_alerts(), [])
+        self.age_task(t["id"], 11)
+        self.monitor().check_once()
+        self.assertEqual(self.ack_alerts(), [("Chryses", "11m")])
+        # The alert about the former owner ends with the reassignment.
+        reassign(t["id"], "Chryses", "Hector")
+        self.assertEqual(self.ack_alerts(), [])
+
+    def test_updating_the_owner_of_an_unacked_task_restarts_its_ack_deadline(self) -> None:
+        self.check_ack_deadline_restarts(
+            lambda tid, _, to: self.store.update_task(task_id=tid, owner=to, actor="Priam"))
+
+    def test_handing_on_an_unacked_task_restarts_its_ack_deadline(self) -> None:
+        self.check_ack_deadline_restarts(
+            lambda _, was, to: self.store.hand_on_tasks(agent=was, to=to, actor="Priam", reason="moved"))
 
     def test_unstarted_subagent_task_raises_ack_overdue_and_resolves_on_start(self) -> None:
         self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
