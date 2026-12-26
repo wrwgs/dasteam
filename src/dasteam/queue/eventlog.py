@@ -99,6 +99,9 @@ its `memory.max` counts; absent where the backend has none), and `work`, the
 quantities the command measured (`outcome.json`; older records have `built_modules` for
 `work.modules_built`). Read these outcome fields only from terminal records
 and join them to the corresponding start by job, shard and attempt.
+The `end` event of a failed shard whose log has a Lake `permission denied (error code: 13)` carries
+`perm_denied`: for each file the error names (at most 8), the `lstat` of it and of its directory
+(`runner.record_perm_denied`; `docs/queue.md`, "Files a Lake permission failure names").
 The `cap_gib` of an `end`, `kill` or `preempt` event is the cap its unit was created with (the
 cap the worker's receipt names, else the start event's), and its `bound_gib` the reservation of
 the start's estimate: both as the attempt started, also when the dispatcher restarted since.

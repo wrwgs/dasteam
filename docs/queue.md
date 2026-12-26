@@ -248,6 +248,16 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `throttled_us` | Microseconds `cpu.max` throttled the unit | `cpu.stat` `throttled_usec` |
 | `cap_cores` | The unit's own `cpu.max` in cores ([below](#a-cpu-limit-per-shard)); null: it had none, and the two throttle counters stay 0 | the unit as created |
 
+### Files a Lake permission failure names
+
+A failed command whose log has Lake's `permission denied (error code: 13)` followed by a `  file: <path>` line leaves the tree in a state that is gone once its checkout is cleaned. So the runner, on the machine of the tree, right after the command exits and before the receipt is delivered, looks at each such path (the distinct ones, at most 8) and at its directory with `lstat`, read-only, and no contents: it appends one line per path to the attempt's log,
+
+```
+dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 size=18 symlink=no; directory <dir> mode=0755 ...
+```
+
+(`absent` for a path that no longer exists; `unreadable (<reason>)` where `lstat` itself failed), and its receipt and the `end` event carry the same as `perm_denied`, a list of at most 8 objects: `path`, `mode` (octal permission bits), `nlink`, `ino`, `uid`, `mtime` (seconds), `size`, `symlink`, or `absent` or `error`, and `parent`, the same for the directory. Only a failed shard whose log has the error gets the field (about nine events in 25 hours); it is absent otherwise.
+
 ## Queue settings
 
 `config.toml`, per queue (`[queues.<name>]`; the defaults apply to `default` when there is no table):
