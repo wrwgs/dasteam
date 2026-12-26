@@ -916,8 +916,15 @@ const server = http.createServer((req, res) => {
     const row = page.locator(".tmember").filter({ hasText: "Ares" });
     await row.waitFor();
     const rowRemove = row.locator("button.tstart").last();
-    check(await rowRemove.isVisible() && (await row.textContent()).includes("exited (1)")
-          && (await row.textContent()).includes("on satellite"), "the SSH-hosted asleep row shows its exit state and Remove");
+    // The row has Remove; its exit state and execution host are in its accessible name and its hover card.
+    check(await rowRemove.isVisible() && (await row.getAttribute("aria-label")).includes("exited (1)")
+          && (await row.getAttribute("aria-label")).includes("on satellite"), "the SSH-hosted asleep row names its exit state and has Remove");
+    await row.locator(".mname").hover();
+    await page.locator("#card.on.mhover").waitFor();
+    check((await page.locator("#card").textContent()).includes("exited (1)") && (await page.locator("#card").textContent()).includes("satellite"),
+          "the row's hover card shows the exit state and the execution host");
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => hideCard());
     await row.click();
     await page.waitForFunction(() => {
       const c = term.cards.get(termId("alpha", "ares"));
@@ -1143,7 +1150,9 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#machinebody tr.mrow").count() === 3, "all three machines on phone");
     check(await page.locator("#machinebody th.mcode").isHidden() && await page.locator("#machinebody th", { hasText: "CPU" }).isVisible()
           && await page.locator("#machinebody th", { hasText: "Free disk" }).isVisible(), "Code hides first on the phone; CPU, memory and free disk stay");
-    check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isVisible(), "the phone keeps the CPU chart");
+    // A card narrower than 410 px has no room for a row's name, figures and chart: the chart goes, the figures stay.
+    check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isHidden()
+          && await page.locator("#machinebody th", { hasText: "Last hour" }).isHidden(), "the narrow phone sheet gives up the CPU chart");
     const phoneHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
     check(phoneHeights.every(h => Math.abs(h - phoneHeights[0]) <= 1), "equal row heights on the phone: " + phoneHeights);
     check(await page.locator("#machinebody").evaluate(n => n.scrollWidth <= n.clientWidth + 1), "no sideways scrolling at 390 px");

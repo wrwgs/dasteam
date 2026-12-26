@@ -52,7 +52,8 @@ const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new
 const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null, documentElement: { clientWidth: 1600 } };
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
-  n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
+  n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || ""; n.label = attrs["aria-label"] || "";
+  if (attrs.card) { n.cardKey = attrs.card[0]; n.cardNodes = attrs.card[1]; }
   for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
   n.append(...kids.flat().filter(k => k != null && typeof k === "object"));
   n.textContent += kids.flat().filter(k => typeof k === "string").join(""); return n;
@@ -60,7 +61,8 @@ const el = (tag, attrs, ...kids) => {
 let activePopup = null; const setPopup = k => { activePopup = k; };
 const ui = { topic: "t", openKids: new Set(), openAsleep: new Set() };
 const texts = {}, setText = (id, t) => { texts[id] = t; };
-const shortModel = x => x, age = x => String(x), memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
+const shortModel = x => x, age = x => String(x), toggleKids = () => {}, toggleAsleep = () => {};
+const isTouch = false, kv = rows => el("dl", {}, rows.filter(r => r && r[1] != null && r[1] !== "").map(r => el("dd", { text: r[0] + " " + (r[1].textContent ?? r[1]) })));
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
 const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
 const controls = [], termControl = (c, action, b) => controls.push([c.name, action, b === c.rowStart]);
@@ -72,7 +74,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberStatusParts", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStatus", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberOpen", "memberSecond", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
@@ -134,12 +136,20 @@ assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
 assert.equal(ids.termaddbtn.hidden, false);
 const ada = T.term.cards.get("term:t/ada");
-// A row is its dot, name, role, model, level and last seen: the session's state is in its tooltip, and
-// the name is marked while the card is open.
-assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => ["state", "mname", "rolename", "mmodel", "mlevel", "age"].find(k => n.className.split(" ").includes(k))),
-  ["state", "mname", "rolename", "mmodel", "mlevel", "age"]);
+// A row is its dot, name, role, model, level, last seen and the button of its terminal card: the
+// session's state is in its accessible name and its hover card, and the row has no tooltip.
+const CELLS = ["state", "mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
+assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => CELLS.find(k => n.className.split(" ").includes(k))), CELLS);
+const openBtn = name => entry(item(name)).children[0].children[6];
+// The button: always there for a member with a terminal, outlined; an empty cell for one without.
+assert.deepEqual([openBtn("T:Ada").tag, openBtn("T:Ada").className, openBtn("T:Ada").title, openBtn("T:Ada").label],
+  ["button", "mopen topen", "Open terminal card", "Open terminal card: Ada"]);
+assert.deepEqual([openBtn("Plain").tag, openBtn("Plain").className, openBtn("Plain").children.length], ["span", "mopen", 0]);
+assert.equal(entry(item("T:Ada")).title, "");
+assert.equal(entry(item("T:Ada")).cardKey, "member:term:t/ada");
+assert.ok(texts_(el("div", {}, entry(item("T:Ada")).cardNodes())).includes("session running"));
 assert.deepEqual(entry(item("T:Ada")).children[0].children.slice(2, 5).map(n => n.textContent), ["developer", "", ""]);
-assert.ok(entry(item("T:Ada")).title.includes("session running"));
+assert.ok(entry(item("T:Ada")).label.includes("session running"));
 assert.ok(!entry(item("T:Ada")).className.includes("is-open"));
 assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
 for (const c of T.term.cards.values()) assert.equal(c.box.parentNode, null);  // the cards are not in the roster
@@ -154,10 +164,21 @@ entry(item("T:Ada")).on.click();
 assert.deepEqual([attached, T.layoutRec().open, renders, ada.box.views], [["Ada"], ["term:t/ada"], 1, 1]);
 show(s);
 assert.ok(entry(item("T:Ada")).className.includes("is-open"));
+// Open: the button is filled, and its click brings the card into view without the row's click.
+assert.deepEqual([openBtn("T:Ada").className, openBtn("T:Ada").title], ["mopen topen on", "Show terminal card"]);
+let stopped = 0;
+openBtn("T:Ada").on.click({ stopPropagation() { stopped++; } });
+assert.deepEqual([attached, ada.box.views, stopped], [["Ada"], 2, 1]);
+// The keyboard: Enter on the focused row does what a click does; a key in one of its buttons is the button's.
+const rowEl = entry(item("T:Ada"));
+let prevented = 0;
+rowEl.on.keydown({ key: "Enter", target: rowEl, currentTarget: rowEl, preventDefault() { prevented++; } });
+rowEl.on.keydown({ key: "Enter", target: openBtn("T:Ada"), currentTarget: rowEl, preventDefault() { prevented++; } });
+assert.deepEqual([ada.box.views, prevented], [3, 1]);
 // Open, a click brings it into view and gives it the keys; it does not attach again.
 let focused = 0; ada.xt = { focus: () => focused++ };
 entry(item("T:Ada")).on.click();
-assert.deepEqual([attached, ada.box.views, focused], [["Ada"], 2, 1]);
+assert.deepEqual([attached, ada.box.views, focused], [["Ada"], 4, 1]);
 ada.xt = null;
 // A click on another entry does nothing: it has no handler.
 assert.equal(entry(item("Plain")).on.click, undefined);
@@ -195,11 +216,12 @@ assert.deepEqual([T.term.cards.has("term:t/zed"), T.layoutRec().open], [false, [
         subprocess.run(["node", "-e", ROSTER + r"""
 show(snap([row("Ada")], [{ ...member("Ada"), host: "box" }]));
 const remote = T.term.cards.get("term:t/ada");
-assert.ok(entry(item("T:Ada")).title.includes("on box"));  // the row has no room for it: its tooltip does
+assert.ok(entry(item("T:Ada")).label.includes("on box"));  // the row has no room for it: its accessible name and hover card do
+assert.ok(texts_(el("div", {}, entry(item("T:Ada")).cardNodes())).includes("runs on box"));
 assert.ok(texts_(remote.box.children[0]).includes("on box"));
 show(snap([row("Ada")], [member("Ada")]));
 const local = T.term.cards.get("term:t/ada");
-assert.ok(!/ on /.test(entry(item("T:Ada")).title));
+assert.ok(!/ on /.test(entry(item("T:Ada")).label));
 assert.ok(!texts_(local.box.children[0]).some(t => /^on /.test(t)));
 """, str(PAGE)], check=True)
 
@@ -284,7 +306,11 @@ assert.ok(entry(item("T:Bob")).className.split(" ").includes("asleep"));
 assert.ok(!entry(item("T:Ada")).className.split(" ").includes("asleep"));
 assert.ok(!entry(item("T:Dee")).className.split(" ").includes("asleep"));
 assert.ok(entry(item("T:Bob")).all().includes(bob.rowStart));
-assert.ok(entry(item("T:Bob")).title.includes("session exited (0)"));
+assert.ok(entry(item("T:Bob")).label.includes("session exited (0)"));
+// Start and Remove are on the row's second line, under the name, which they do not squeeze.
+assert.deepEqual(entry(item("T:Bob")).children[1].className, "msub");
+assert.ok(entry(item("T:Bob")).children[1].children.includes(bob.rowStart));
+assert.ok(!entry(item("T:Bob")).children[0].all().includes(bob.rowStart));
 assert.ok(!entry(item("T:Ada")).all().some(n => n.className === "tstart"));
 bob.rowStart.on.click({ stopPropagation() {} });
 assert.deepEqual(controls, [["Bob", "start", true]]);
