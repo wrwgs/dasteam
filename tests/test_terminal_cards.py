@@ -72,7 +72,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberStatusParts", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
@@ -85,7 +85,7 @@ const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topi
 const show = s => { T.termSync(s); T.renderRoster(s); };
 const items = () => ids.roster.firstElementChild.children[0].children[1].children;  // the team's member items
 const entry = li => li.children[0];
-const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + entry(li).children[0].children[0].textContent;
+const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + (entry(li).children[0].children[1] ? entry(li).children[0].children[1].children[0] : entry(li).children[0].children[0]).textContent;  // a row: dot, name, role, model, level, last seen
 const names = () => items().map(nameOf);
 const item = name => items().find(li => nameOf(li) === name);
 const texts_ = n => n.all().map(x => x.textContent).filter(Boolean);
@@ -134,7 +134,13 @@ assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
 assert.equal(ids.termaddbtn.hidden, false);
 const ada = T.term.cards.get("term:t/ada");
-assert.deepEqual(texts_(entry(item("T:Ada"))).slice(-2), ["running", "□"]);
+// A row is its dot, name, role, model, level and last seen: the session's state is in its tooltip, and
+// the name is marked while the card is open.
+assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => ["state", "mname", "rolename", "mmodel", "mlevel", "age"].find(k => n.className.split(" ").includes(k))),
+  ["state", "mname", "rolename", "mmodel", "mlevel", "age"]);
+assert.deepEqual(entry(item("T:Ada")).children[0].children.slice(2, 5).map(n => n.textContent), ["developer", "", ""]);
+assert.ok(entry(item("T:Ada")).title.includes("session running"));
+assert.ok(!entry(item("T:Ada")).className.includes("is-open"));
 assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
 for (const c of T.term.cards.values()) assert.equal(c.box.parentNode, null);  // the cards are not in the roster
 assert.ok(!ids.roster.all().some(n => n.tag === "section" || n.className === "tterm"));
@@ -147,7 +153,7 @@ assert.equal(T.term.cards.has("term:t/ada.sub"), false);
 entry(item("T:Ada")).on.click();
 assert.deepEqual([attached, T.layoutRec().open, renders, ada.box.views], [["Ada"], ["term:t/ada"], 1, 1]);
 show(s);
-assert.equal(texts_(entry(item("T:Ada"))).pop(), "▣");
+assert.ok(entry(item("T:Ada")).className.includes("is-open"));
 // Open, a click brings it into view and gives it the keys; it does not attach again.
 let focused = 0; ada.xt = { focus: () => focused++ };
 entry(item("T:Ada")).on.click();
@@ -189,11 +195,11 @@ assert.deepEqual([T.term.cards.has("term:t/zed"), T.layoutRec().open], [false, [
         subprocess.run(["node", "-e", ROSTER + r"""
 show(snap([row("Ada")], [{ ...member("Ada"), host: "box" }]));
 const remote = T.term.cards.get("term:t/ada");
-assert.ok(texts_(entry(item("T:Ada"))).includes("on box"));
+assert.ok(entry(item("T:Ada")).title.includes("on box"));  // the row has no room for it: its tooltip does
 assert.ok(texts_(remote.box.children[0]).includes("on box"));
 show(snap([row("Ada")], [member("Ada")]));
 const local = T.term.cards.get("term:t/ada");
-assert.ok(!texts_(entry(item("T:Ada"))).some(t => /^on /.test(t)));
+assert.ok(!/ on /.test(entry(item("T:Ada")).title));
 assert.ok(!texts_(local.box.children[0]).some(t => /^on /.test(t)));
 """, str(PAGE)], check=True)
 
@@ -214,7 +220,10 @@ const t = T.term.cards.get("term:t/ada"), u = T.term.cards.get("term:u/ada");
 assert.ok(t && u && t !== u);
 assert.deepEqual([t.id, t.topic, u.id, u.topic, T.term.cards.size], ["term:t/ada", "t", "term:u/ada", "u", 2]);
 assert.deepEqual([teamOf(0), teamOf(1)], [["t", ["T:Ada", "Plain"]], ["u", ["T:Ada"]]]);
-assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(u)).slice(0, 2)], [["Ada", "t"], ["Ada", "u"]]);
+// The header: status dot (the state is its tooltip, there is no state word), name, role, CLI, then the team.
+assert.deepEqual([texts_(header(t)), texts_(header(u))].map(x => x.filter(w => ["Ada", "developer", "claude", "t", "u", "running"].includes(w))),
+  [["Ada", "developer", "claude", "t"], ["Ada", "developer", "claude", "u"]]);
+assert.ok(header(t).all().some(n => n.className.startsWith("state ") && n.title.includes("running")));
 assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [false, ""]);
 // Ada of u never joined: her entry does not show the state of Ada of t, who did.
 assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
@@ -236,7 +245,7 @@ assert.deepEqual([[...T.term.cards.keys()], T.term.cards.get("term:t/ada") === t
 entry(teamNodes()[0].children[1].children[0]).on.click();
 assert.deepEqual([t.open, T.layoutRec().open], [true, ["term:t/ada"]]);
 assert.deepEqual([teamNodes().length, teamOf(0)], [1, ["t", ["T:Ada", "Plain"]]]);
-assert.deepEqual([texts_(header(t)).slice(0, 2), ids.termaddbtn.hidden, texts.termhost], [["Ada", "running"], false, "on h"]);
+assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(t)).includes("t"), ids.termaddbtn.hidden, texts.termhost], [["Ada", "developer"], false, false, "on h"]);
 // Back to all teams: t's card stays, u's comes back and opens again (this browser kept it open).
 ui.topic = null;
 show(two);
@@ -275,7 +284,7 @@ assert.ok(entry(item("T:Bob")).className.split(" ").includes("asleep"));
 assert.ok(!entry(item("T:Ada")).className.split(" ").includes("asleep"));
 assert.ok(!entry(item("T:Dee")).className.split(" ").includes("asleep"));
 assert.ok(entry(item("T:Bob")).all().includes(bob.rowStart));
-assert.ok(texts_(entry(item("T:Bob"))).includes("exited (0)"));
+assert.ok(entry(item("T:Bob")).title.includes("session exited (0)"));
 assert.ok(!entry(item("T:Ada")).all().some(n => n.className === "tstart"));
 bob.rowStart.on.click({ stopPropagation() {} });
 assert.deepEqual(controls, [["Bob", "start", true]]);
