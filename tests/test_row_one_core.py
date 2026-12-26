@@ -79,14 +79,14 @@ class TestPlan(unittest.TestCase):
         res = _plan([_rows("B")], [_run("r", CORES - 0.9)])
         self.assertEqual((_started(res), res.blocked_reasons), ([], {("j", ROW): "cpu"}))
 
-    def test_any_other_shard_waits_for_its_cores(self) -> None:
+    def test_any_other_shard_but_an_apply_waits_for_its_cores(self) -> None:
         running = [_run("r", CORES - 5.0)]
         for spec in (_spec("T", cores=ROW_CORES), _spec("T", kind="build", cores=ROW_CORES)):
             res = _plan([_job("k", [spec])], running)
             self.assertEqual((_started(res), res.blocked_reasons), ([], {("k", "T"): "cpu"}))
         for spec, why in (({"kind": "build", "instance_of": "B"}, None),
                           ({"kind": "build", "instance_of": "B", "archive": "fetch"}, "cpu"),
-                          ({"kind": "task", "instance_of": "B", "apply": True}, "cpu")):
+                          ({"kind": "task", "instance_of": "B", "apply": True}, None)):  # test_apply_admission.py
             c = CandidateShard("j", "x", "alice", "default", "medium", spec, NOW, 1.0, 6.0, 30.0,
                                est=PlanEstimate(1.0, 1.0, 1.0, 6.0, 30.0))
             self.assertEqual(scheduler._check_admission(
