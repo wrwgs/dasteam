@@ -148,6 +148,10 @@ SOURCE_SWEEP_S = 3600.0
 # after it was held, even while its submitter still has jobs in the queue.
 RESULT_BATCH_S = 60.0
 
+# Queue meta key holding active job IDs whose first failed build was already mailed
+# (`Dispatcher._notify_early_build_failure`), so later build failures or restarts never re-mail.
+BUILD_FAIL_MAILED_KEY = "build_fail_mailed"
+
 # The time between two ticks of `queue serve` when nothing wakes it (its `interval_s`).
 TICK_INTERVAL_S = 5.0
 
@@ -445,6 +449,7 @@ class Dispatcher:
         self._run_sources: dict[tuple[str, str], dict[str, str] | None] = {}
         # The bytes of the outputs each such run made (`output_bytes` of its receipt), likewise.
         self._run_bytes: dict[tuple[str, str], int | None] = {}
+        self._build_fail_mailed: set[str] | None = None
         self._keys_of: dict[str, JobKeys] = {}  # `_job_keys`, cleared each tick
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
@@ -1983,6 +1988,61 @@ class Dispatcher:
                           subject=subject, body="\n".join(lines), job_id=job["id"], what=f"job {job['id']}",
                           log=("result_mailed", {"jobs": [job["id"]]}))
 
+    def _build_fail_mailed_ids(self) -> set[str]:
+        if self._build_fail_mailed is None:
+            raw = self.store.get_queue_meta(self.queue_name, BUILD_FAIL_MAILED_KEY)
+            self._build_fail_mailed = {str(x) for x in raw} if isinstance(raw, list) else set()
+        return self._build_fail_mailed
+
+    def _save_build_fail_mailed(self) -> None:
+        if self._build_fail_mailed is None:
+            return
+        try:
+            self.store.set_queue_meta(self.queue_name, BUILD_FAIL_MAILED_KEY, sorted(self._build_fail_mailed))
+        except Exception as e:
+            print(f"queue: build-fail mail state not saved: {e}", file=sys.stderr, flush=True)
+
+    def _forget_build_fail_mailed(self, job_id: str) -> None:
+        mailed = self._build_fail_mailed_ids()
+        if job_id in mailed:
+            mailed.discard(job_id)
+            self._save_build_fail_mailed()
+
+    def _notify_early_build_failure(self, job: dict[str, Any], build_ids: set[str]) -> None:
+        """Mail the submitter once when a job's first build shard fails and other own shards are
+        still running or waiting, so they can cancel early instead of waiting for the rest."""
+        if not build_ids:
+            return
+        to = job.get("notify_to")
+        topic = job.get("notify_topic")
+        notify_on = job.get("notify_on") or "terminal"
+        if not to or not topic or notify_on == "never":
+            return
+        job_id = str(job["id"])
+        mailed = self._build_fail_mailed_ids()
+        if job_id in mailed:
+            return
+        own = [s for s in job["shards"] if not s.get("instance_of")]
+        failed_builds = [s for s in own if s["shard_id"] in build_ids and s["state"] == "failed"]
+        if not failed_builds:
+            return
+        left = sum(1 for s in own if s["state"] not in TERMINAL_SHARD_STATES)
+        if left <= 0:
+            return
+        fs = failed_builds[0]
+        sid = fs["shard_id"]
+        plural = "" if left == 1 else "s"
+        lines = [f"build {sid} failed, job continues, {left} shard{plural} left; queue cancel {job_id} to stop"]
+        errs = extract_error_lines(attempt_files.log_text(self.store, job_id, fs), max_lines=4)
+        lines.append(f"  fail shard={sid} rc={fs.get('exit_code')} (`queue show {job_id}/{sid}`)")
+        for el in errs:
+            lines.append(f"    {el}")
+        subject = f"[queue build-fail] {job_id} {job['label']}: build {sid} failed ({left} left)"
+        if self._mail_result(topic, to, kind="queue-fail", subject=subject, body="\n".join(lines),
+                             job_id=job_id, what=f"early build failure of job {job_id}"):
+            mailed.add(job_id)
+            self._save_build_fail_mailed()
+
     def _mail_result(self, topic: str, to: str, *, kind: str, subject: str, body: str, job_id: str | None, what: str,
                      log: tuple[str, dict[str, Any]] | None = None) -> bool:
         """Mail a result to `to` (comma-separated) in `topic`; False when it could not be sent
@@ -3070,10 +3130,12 @@ class Dispatcher:
                        key=lambda sh: float(sh.get("ended_at") or 0.0), default={})
             self.events.event("job_end", st.now, job=jr.job["id"], who=jr.job["who"], state=term,
                               last=last.get("shard_id"), created_at=jr.job.get("created_at"))
+            self._forget_build_fail_mailed(str(jr.job["id"]))
             self._notify_job_terminal(jr.job, term)
         elif jr.shard_updates or jr.build_updates or jr.tree_unusable is not None:
             self.store.update_job_state(job_id=jr.job["id"], shards=jr.shard_updates, build_hosts=jr.build_updates,
                                         tree_unusable=jr.tree_unusable)
+            self._notify_early_build_failure(jr.job, build_ids)
         if not term:  # a worker keeps the tree of a job while it has its outputs or runs a shard in it
             for host in {r["host"] for r in jr.job.get("build_hosts") or []} | {
                     self._run_host(sh) for sh in jr.job["shards"] if sh["state"] == "running" and sh.get("tree") == "host"}:
