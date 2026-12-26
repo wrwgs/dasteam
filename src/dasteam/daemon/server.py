@@ -78,6 +78,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "team_architects",
     "conversation_sessions",
     "set_session_models",
+    "seen_models",
     "register_listener",
     "claim_listener",
     "release_listener_waiter",

@@ -19,6 +19,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -185,6 +186,55 @@ def thread_status(thread_id: str, *, socket_path: Path | None = None, timeout_s:
     res = wake_codex_thread(thread_id=thread_id, prompt="", socket_path=socket_path, check_only=True,
                             timeout_s=timeout_s)
     return res.get("status")
+
+
+# What one `model/list` answer may hold: pages asked for, and model names kept.
+MODEL_LIST_MAX_PAGES = 10
+MODEL_LIST_MAX = 200
+
+
+def list_models(*, socket_path: Path | None = None, timeout_s: float = 3.0) -> list[str]:
+    """The models the host's shared Codex server offers in its picker, in its order: the `model` of
+    each entry of its `model/list` answers (paged by `nextCursor`), which is what `codex --model`
+    takes. Hidden models are not asked for. `timeout_s` bounds the whole exchange. Raises `OSError`,
+    `EOFError`, `RuntimeError`, `ValueError` or `TimeoutError` when the socket cannot be reached or
+    the server refuses; the caller treats that as no list."""
+    sp = (socket_path or default_codex_socket()).expanduser()
+    st = os.stat(sp)
+    if not stat.S_ISSOCK(st.st_mode):
+        raise RuntimeError(f"not a Unix socket: {sp}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"socket owner mismatch on {sp}")
+    deadline = time.monotonic() + timeout_s
+
+    def call(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"codex {method}: no answer within {timeout_s:g} s")
+        sock.settimeout(left)
+        return _rpc_call(sock, req_id, method, params)
+
+    models: list[str] = []
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect(str(sp))
+        _ws_handshake(sock)
+        call(1, "initialize", {"clientInfo": {"name": "dasteam-models", "version": __version__}})
+        _ws_send_text(sock, json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        cursor: str | None = None
+        for page in range(MODEL_LIST_MAX_PAGES):
+            res = call(2 + page, "model/list", {"cursor": cursor} if cursor else {})
+            for entry in res.get("data") or []:
+                name = entry.get("model") or entry.get("id") if isinstance(entry, dict) else None
+                if isinstance(name, str) and name and name not in models:
+                    models.append(name)
+            cursor = res.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or len(models) >= MODEL_LIST_MAX:
+                break
+        return models[:MODEL_LIST_MAX]
+    finally:
+        sock.close()
 
 
 def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
