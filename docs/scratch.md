@@ -19,6 +19,8 @@ With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there 
 
 dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
 
+That alert is about the disk a forgotten tree holds, so it goes by the tree's size on disk (`du -sx`; `apparent` [below](#sizes)): it names each tree of at least 64 MiB with its size, largest first, and only counts the smaller ones (`Small remains: N folders, total X`); small remains alone raise no alert. The floor (`FLOOR_BYTES`) lies between what is left of a tree whose checkouts were removed, a few MiB, and a source checkout without build output. Sizes are measured again every 30 minutes, so an alert clears within that time of its last large tree being emptied. The retire and SubagentStop checks above name every tree, whatever its size.
+
 ## Classes
 
 Inside a tree every entry is sorted by rule, never by a tree's or owner's name:

@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,6 +23,7 @@ from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.queue.manifest import single_shard_manifest
+from dasteam.scratch import size as scratch_size
 from dasteam.store.db import LocalStore
 
 
@@ -49,6 +52,36 @@ class TestScratch(unittest.TestCase):
     def tree(self, *names: str) -> None:
         for n in names:
             (self.root / n).mkdir()
+
+    def file(self, rel: str, kib: int) -> None:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(kib << 10))
+
+    def big(self, *names: str) -> None:
+        """Trees over the floor, which `small_floor` lowers."""
+        for n in names:
+            self.file(f"{n}/build/out", 512)
+
+    def small_floor(self) -> None:
+        p = mock.patch("dasteam.scratch.size.FLOOR_BYTES", 256 << 10)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def monitor(self) -> TeamMonitor:
+        self.cfg.monitor["disk_alert_gib"] = 0
+        return TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                           task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
+
+    def orphan_alerts(self, mon: TeamMonitor) -> list[dict]:
+        """The open alerts once the trees are measured: a check, the measurement it starts, a check."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            mon.check_once()
+            for t in threading.enumerate():
+                if t.name == "scratch-sizes":
+                    t.join()
+            mon.check_once()
+        return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "scratch_orphans"]
 
     def msg(self, *argv: str) -> tuple[int, str]:
         err = io.StringIO()
@@ -136,17 +169,13 @@ class TestScratch(unittest.TestCase):
         self.assertEqual(scratch.entries(self.root), ["Hector-evidence", "Hector-wip", "Hector.fix-a", "Priam-own"])
 
     def test_monitor_reports_trees_that_outlived_their_owner(self) -> None:
-        self.cfg.monitor["disk_alert_gib"] = 0
-        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
-                          task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
+        self.small_floor()
+        mon = self.monitor()
         self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")
-        self.tree("Hector.fix-a", "Hector.gone-b", "Hector-own", "Priam-own", "unowned")
+        self.big("Hector.fix-a", "Hector.gone-b", "Hector-own", "Priam-own", "unowned")
 
         def alerts() -> dict[str, str]:
-            with contextlib.redirect_stderr(io.StringIO()):
-                mon.check_once()
-            return {a["dedup_key"]: a["detail"] for a in self.store.list_alerts(open_only=True)
-                    if a["kind"] == "scratch_orphans"}
+            return {a["dedup_key"]: a["detail"] for a in self.orphan_alerts(mon)}
 
         found = alerts()
         self.assertEqual(list(found), ["scratch_orphans:hector"])  # only the finished sub-agent's tree
@@ -155,7 +184,7 @@ class TestScratch(unittest.TestCase):
         mail = [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"]
         self.assertEqual(mail[-1]["to"], ["Hector"])  # the member who answers for them, not the managers
 
-        (self.root / "Hector.gone-b").rmdir()
+        shutil.rmtree(self.root / "Hector.gone-b")
         self.assertEqual(alerts(), {})  # resolved once removed
 
         # A retired member's trees: its team's managers are told.
@@ -168,15 +197,12 @@ class TestScratch(unittest.TestCase):
         self.assertEqual(mail[-1]["to"], ["Priam"])
 
     def test_a_dismissal_covers_the_trees_it_listed(self) -> None:
-        self.cfg.monitor["disk_alert_gib"] = 0
-        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
-                          task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
-        self.tree("Hector.gone-a", "Hector.gone-b")
+        self.small_floor()
+        mon = self.monitor()
+        self.big("Hector.gone-a", "Hector.gone-b")
 
         def check() -> list[dict]:
-            with contextlib.redirect_stderr(io.StringIO()):
-                mon.check_once()
-            return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "scratch_orphans"]
+            return self.orphan_alerts(mon)
 
         def mails() -> int:
             return sum(1 for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert")
@@ -185,14 +211,51 @@ class TestScratch(unittest.TestCase):
         self.assertEqual(first["items"], ["Hector.gone-a", "Hector.gone-b"])
         self.store.dismiss_alert(first["id"])
         sent = mails()
-        (self.root / "Hector.gone-a").rmdir()
+        shutil.rmtree(self.root / "Hector.gone-a")
         self.assertEqual([a["id"] for a in check()], [first["id"]])  # fewer trees: still the dismissed one
         self.assertEqual(mails(), sent)
-        self.tree("Hector.gone-c")
+        self.big("Hector.gone-c")
         (second,) = check()  # a tree it did not cover: alerts again
         self.assertNotEqual(second["id"], first["id"])
         self.assertEqual((second["items"], second["dismissed_at"]), (["Hector.gone-b", "Hector.gone-c"], None))
         self.assertEqual(mails(), sent + 1)
+
+    def test_small_remains_are_not_a_finding(self) -> None:
+        # What is left of a tree whose checkouts were removed: seed metadata, a probe, notes.
+        self.file("Hector.gone-pair/.seed/seed.json", 1)
+        self.file("Hector.gone-pair/probe.txt", 40)
+        self.tree("Hector.gone-empty")
+        self.assertEqual(self.orphan_alerts(self.monitor()), [])
+        self.assertEqual([m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"], [])
+
+    def test_the_alert_names_large_trees_with_their_size_and_counts_the_small(self) -> None:
+        self.small_floor()
+        mon = self.monitor()
+        self.big("Hector.gone-a")
+        self.file("Hector.gone-b/build/out", 2048)
+        self.file("Hector.gone-c/notes", 40)
+        self.tree("Hector.gone-d")
+        (alert,) = self.orphan_alerts(mon)
+        self.assertEqual(alert["items"], ["Hector.gone-a", "Hector.gone-b"])
+        self.assertRegex(alert["detail"], r"^2 scratch trees .*: Hector\.gone-b \(2\.\d+?M\), Hector\.gone-a \(5\d\d\.\dK\)\. "
+                                          r"Small remains: 2 folders, total \d+\.\dK\. Remove those nobody needs")
+
+        # Emptied, not removed: measured again when due, the trees are findings no more.
+        for name in ("Hector.gone-a", "Hector.gone-b"):
+            shutil.rmtree(self.root / name / "build")
+        self.assertEqual(len(self.orphan_alerts(mon)), 1)
+        mon.scratch_sizes.every_s = 0
+        self.assertEqual(self.orphan_alerts(mon), [])
+
+    def test_tree_size_counts_an_inode_once_and_follows_no_link(self) -> None:
+        self.file("a/data", 512)
+        self.file("b/data", 2048)
+        one = scratch_size.tree_size(self.root / "a")
+        self.assertGreaterEqual(one, 512 << 10)
+        os.link(self.root / "a/data", self.root / "a/again")
+        os.symlink(self.root / "b", self.root / "a/link")
+        self.assertLess(scratch_size.tree_size(self.root / "a"), one + (64 << 10))
+        self.assertEqual(scratch_size.tree_size(self.root / "gone"), 0)
 
     def test_grace_period(self) -> None:
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,

@@ -26,6 +26,8 @@ from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..platform.notify import notify_owner
 from ..queue import cache_prune, speed
+from ..scratch import size as scratch_size
+from ..scratch.report import fmt_size
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.common import LIVE_STATES
@@ -175,6 +177,7 @@ class TeamMonitor:
         self.scratch_grace_s = float(scratch_grace_s)
         self.subagent_join_s = float(subagent_join_s)  # how long a started sub-agent has to register
         self._orphan_since: dict[str, float] = {}  # scratch tree -> when it was first seen orphaned
+        self.scratch_sizes = scratch_size.Sizes(config.scratch_root) if config.scratch_root else None
         try:
             self.escalate_s = float(config.monitor.get("escalate_minutes", 30)) * 60.0
             if not math.isfinite(self.escalate_s) or self.escalate_s < 0:
@@ -725,16 +728,24 @@ class TeamMonitor:
         # 3f. Scratch trees whose owner ended (a finished sub-agent, a retired member) for
         # scratch_grace_s: tell the member who answers for them, once per member until none is left,
         # and again when trees the alert did not cover are orphaned (a dismissal covers its trees only).
+        # A tree is a finding by what it holds on disk: those under scratch_size.FLOOR_BYTES are only
+        # counted, and one not measured yet waits for a later check.
         orphan_keys: set[str] = set()
-        if self.config.scratch_root:
+        if self.scratch_sizes is not None:
             states = {a["agent"]: a for a in self.store.agent_states()}
             found = scratch.orphans(self.store, self.config.scratch_root, list(states.values()))
             seen = {t for trees in found.values() for t in trees}
             self._orphan_since = {t: self._orphan_since.get(t, ts) for t in seen}
-            for member, trees in sorted(found.items()):
-                due = [t for t in trees if ts - self._orphan_since[t] >= self.scratch_grace_s]
+            overdue = {m: [t for t in trees if ts - self._orphan_since[t] >= self.scratch_grace_s]
+                       for m, trees in sorted(found.items())}
+            sizes = self.scratch_sizes.poll(t for trees in overdue.values() for t in trees)
+            for member, trees in overdue.items():
+                due = [t for t in trees if sizes.get(t, 0) >= scratch_size.FLOOR_BYTES]
                 if not due:
                     continue
+                small = [sizes[t] for t in trees if t in sizes and t not in due]
+                remains = f" Small remains: {len(small)} folders, total {fmt_size(sum(small))}." if small else ""
+                largest = [f"{t} ({fmt_size(sizes[t])})" for t in sorted(due, key=lambda t: (-sizes[t], t))]
                 st = states[member]
                 who = st["agent_disp"]
                 dedup = f"scratch_orphans:{member}"
@@ -747,7 +758,7 @@ class TeamMonitor:
                         kind="scratch_orphans",
                         dedup_key=dedup,
                         detail=(f"{len(due)} scratch trees under {self.config.scratch_root} outlived their owner: "
-                                f"{scratch.listing(due)}. Remove those nobody needs; {answer}."),
+                                f"{scratch.listing(largest, 8)}.{remains} Remove those nobody needs; {answer}."),
                         teams=st["topics"],
                         agent=member,
                         owner=who,
