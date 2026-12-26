@@ -159,7 +159,7 @@ def _notify_on(args: argparse.Namespace) -> str:
 
 
 EACH_RESULT_HELP = ("mail this job's result as soon as it ends (default: a success waits for your other jobs in the "
-                    "queue and comes in one mail with theirs, at most 5 min later; --notify implies this)")
+                    "queue and comes in one mail with theirs, at most 60s later; --notify implies this)")
 
 EXCLUSIVE_HELP = ("why the job needs its host to itself (exclusive shards wait for an architect's approval; "
                   "required when the job has exclusive shards)")
