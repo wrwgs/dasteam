@@ -89,7 +89,7 @@ class TestRemoteAttemptTimes(_Case):
         (end,) = self.c.events("end")
         self.assertEqual(end["worker"], "mac2")
         # One clock in this test; across hosts the clocks differ by their skew.
-        self.assert_ordered(end["times"], [*WORKER_START_KEYS, *RUNNER_KEYS, "worker_read_at", "worker_publish_at", "dispatcher_at"])
+        self.assert_ordered(end["times"], ["dispatcher_publish_at", *WORKER_START_KEYS, *RUNNER_KEYS, "worker_read_at", "worker_publish_at", "dispatcher_at"])
         self.assertEqual({k: end["times"][k] for k in first}, first)
 
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import resource
@@ -27,7 +28,7 @@ from ..platform.containment import (
     backend_for_unit,
     disable_transparent_hugepages,
 )
-from ..platform.metrics import mapped_file_sample, memory_sum_words, ru_maxrss_gib
+from ..platform.metrics import add_run_delay, mapped_file_sample, memory_sum_words, ru_maxrss_gib
 from ..platform.process import started as process_started
 from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
@@ -42,6 +43,10 @@ SHARD_ENV = (
     "QUEUE_ID", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_JOBS", "QUEUE_TOKEN", "QUEUE_OUT", "QUEUE_WORKER",
     "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT",
 )
+
+
+# How often the runner reads the waits of a unit's threads for a core (`add_run_delay`).
+RUN_DELAY_EVERY_S = 1.0
 
 
 def secret_env(names: Iterable[str], drop: Iterable[str], keep: Iterable[str]) -> set[str]:
@@ -225,10 +230,11 @@ def run_gate(argv: list[str]) -> int:
                               "file_count": None, "reason": got, "ok": False}))
             return TREE_UNUSABLE_EXIT
         spec, rec, how = got
+        spent: dict[str, float] = rec["spent"]
         tree_ident = rec.get("ident")
         withhold = rec.get("withhold") or []
         wb = spec.get("writes_back")
-        why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
+        why = _checkout_before(tree, spec, wb, rec["path"], spent) if isinstance(wb, dict) else None
         if why is not None:
             print(f"dasteam tree: cannot bring the results before {spec.get('shard_id')} into "
                   f"{rec['path']}: {why}", flush=True)
@@ -241,7 +247,9 @@ def run_gate(argv: list[str]) -> int:
                             "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True,
                             "snapshot_bytes": rec.get("snapshot_bytes"), "source_bytes_copied": 0,
-                            "path": rec["path"], "snapshot": rec["snapshot"]}
+                            "path": rec["path"], "snapshot": rec["snapshot"],
+                            # Of its duration (`CheckoutPool.spent`); a step it did not take is absent.
+                            **{k: round(v, 3) for k, v in sorted(spent.items()) if v >= 0.001}}
 
     # The source identity of the tree it runs in, for archive transfer (`archive`, `gittree`): a
     # checkout's is its job's commit tree (the same Git tree of the whole workspace, taken at
@@ -281,16 +289,21 @@ def run_gate(argv: list[str]) -> int:
         return archive.main([argv[1], "--from", json.dumps(spec.get("archive_from") or {}), *argv[2:]])
     if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
         ap = spec["apply"]
+        fetch_start = write_start = time.monotonic()
         try:
             with tempfile.TemporaryDirectory() as td:
                 bare = str(ap.get("bare") or "")
                 if ap.get("url"):  # on a worker: fetched from its machine's git server, as `queue apply` does
                     bare = results.reader(str(ap["root"]), td)
                     results.fetch(bare, str(ap["url"]), str(ap["commit"]), _git_token())
+                write_start = time.monotonic()
                 got = results.apply_result(str(ap["root"]), bare, str(ap["commit"]), job=str(ap["job"]),
                                            shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
         except (results.ResultError, gittree.GitError, KeyError) as e:
             got = {"state": "error", "error": str(e)}
+        # For the log only: the dispatcher takes them off before it stores the outcome.
+        got["steps"] = {"fetch_s": round(write_start - fetch_start, 3),
+                        "write_s": round(time.monotonic() - write_start, 3)}
         print(f"dasteam results: {ap.get('shard')}: {got['state']}"
               + (f", clash in {', '.join(got.get('clashes') or [])}" if got.get("clashes") else "")
               + (f": {got.get('error')}" if got.get("error") else ""), flush=True)
@@ -376,20 +389,23 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     except (checkouts.CheckoutError, gittree.GitError, rewrite.RewriteError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
-                    "ident": ident,
+                    "ident": ident, "spent": pool.spent,
                     # Of a build rooted in one repository: the trees of the others, which it runs without.
                     "withhold": [t for name, ts in trees.items() if name != src["rooted_in"] for t in ts]
                     if src.get("rooted_in") else []}, how
 
 
-def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, Any], path: str) -> str | None:
+def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, Any], path: str,
+                     spent: dict[str, float] | None = None) -> str | None:
     """Before a shard of a job with a commit runs in its checkout (`results`): the results of the
     writers it runs after, not yet applied to this checkout, are fetched and applied, and a
     writer's declared paths are restored to the checkout's index (a retried attempt does not see
     the partial writes of the one before). The shard's start is recorded on the lease. None, or
-    why it could not be done."""
+    why it could not be done. `spent`: where its lock waits and fetches are added (`CheckoutPool.spent`)."""
     src = tree.get("source") or {}
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0), token=_git_token())
+    if spent is not None:
+        pool.spent = spent
     try:
         job, paths = str(tree["job"]), [str(p) for p in wb.get("paths") or []]
         todo = _not_applied(pool, job, wb.get("overlays") or [])
@@ -664,6 +680,9 @@ def run_attempt(token_path: str | Path) -> int:
     series = RunSeries()
     cpu_s = 0.0
     exit_code = 1
+    # The threads' waits for a core, where the kernel counts none for the unit (no PSI).
+    run_delay: dict[tuple[int, str], int] = {}
+    run_delay_at = -math.inf if "stall_us" not in backend.unit_cpu_contention(unit) else math.inf
 
     try:
         while True:
@@ -688,6 +707,9 @@ def run_attempt(token_path: str | Path) -> int:
                     mapped_sampled = True
                     mapped_peak_gib = max(mapped_peak_gib, mapped)
             sampled = time.monotonic()
+            if sampled - run_delay_at >= RUN_DELAY_EVERY_S:
+                add_run_delay(run_delay, st.pids)
+                run_delay_at = sampled
             mem_gib_s += st.mem_gib * (sampled - last_sample)
             last_sample = sampled
             series.add(sampled - start_mono, st.mem_gib, st.cpu_s, st.pid_cpu_s)
@@ -747,7 +769,9 @@ def run_attempt(token_path: str | Path) -> int:
         except Exception:
             pass
         # Over the command's run, as `wall_s` and `cpu_s` are, so before the reap of survivors.
-        cpu_contention = backend.unit_cpu_contention(unit)
+        cpu_contention = {**backend.unit_cpu_contention(unit), **backend.unit_mem_stall(unit)}
+        if run_delay:
+            cpu_contention["run_delay_us"] = sum(run_delay.values()) // 1000
 
         # Reap any detached survivors and inspect OOM events before cleaning up the cgroup
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
@@ -855,6 +879,7 @@ def run_attempt(token_path: str | Path) -> int:
         receipt["times"] = attempt_times
         if isinstance(spec.get("writes_back"), dict) and exit_code not in (TREE_UNUSABLE_EXIT, KEYS_GONE_EXIT):
             _writes_back(spec, receipt, tree_preparation, log_path)
+            attempt_times["writes_back_at"] = round(now_ts(), 3)
         if spec.get("apply"):  # an apply row's outcome (`results.apply_result`), from its gate
             try:
                 receipt["apply"] = json.loads(Path(str(receipt_path) + ".apply").read_text(encoding="utf-8"))

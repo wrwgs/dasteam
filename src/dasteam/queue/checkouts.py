@@ -114,6 +114,22 @@ class CheckoutPool:
         self.url = url.rstrip("/")
         self.limit = max(0, int(limit))
         self.token = token  # the store server's, for an http(s) `url` (`gittree.remote_env`)
+        # For the log only: the seconds spent so far waiting for locks (`lock_s`), fetching (`fetch_s`)
+        # and moving checkouts to a commit (`switch_s`).
+        self.spent: dict[str, float] = {}
+
+    @contextmanager
+    def _spend(self, step: str) -> Iterator[None]:
+        """Add the time within it to `spent[step]`."""
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.spent[step] = self.spent.get(step, 0.0) + time.monotonic() - start
+
+    def _flock(self, fd: int, how: int) -> None:
+        with self._spend("lock_s"):
+            fcntl.flock(fd, how)
 
     # -- the table ---------------------------------------------------------------------------
     def _read(self) -> list[dict[str, Any]]:
@@ -129,7 +145,7 @@ class CheckoutPool:
         self.dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.root / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._flock(fd, fcntl.LOCK_EX)
             rows = self._read()
             before = json.dumps(rows)
             yield rows
@@ -152,8 +168,8 @@ class CheckoutPool:
             for name in (f"{cid}.gate", f"{cid}.lock"):
                 fds.append(os.open(self.dir / name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644))
             gate, lock = fds
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            self._flock(gate, fcntl.LOCK_EX)
+            self._flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             fcntl.flock(gate, fcntl.LOCK_UN)
             yield
         finally:
@@ -182,7 +198,7 @@ class CheckoutPool:
         if not _valid_name(commit, 64):
             raise CheckoutError(f"invalid commit {commit!r}")
         mirror = self.mirror(project)
-        with self._fetch_locked(project):
+        with self._fetch_locked(project), self._spend("fetch_s"):
             try:
                 git("--git-dir", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}")
             except GitError:
@@ -202,7 +218,7 @@ class CheckoutPool:
         self.dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.dir / f"{project}.fetch.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             os.close(fd)
@@ -214,7 +230,7 @@ class CheckoutPool:
         does not exist yet, and that add then fails."""
         fd = os.open(self.dir / f"{mirror.name}.worktrees.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             os.close(fd)
@@ -323,13 +339,14 @@ class CheckoutPool:
                 cur["prepared"] = None  # an interruption from here on evicts it at release
             if fresh:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                with self._worktrees_locked(mirror):
+                with self._worktrees_locked(mirror), self._spend("switch_s"):
                     git("--git-dir", str(mirror), "worktree", "prune")
                     git("--git-dir", str(mirror), "worktree", "add", "--quiet", "--force", "--detach", str(path), commit)
                 how = "added"
             else:
-                git("-C", str(path), "checkout", "--quiet", "--force", "--detach", commit)
-                git("-C", str(path), "clean", "-ffdq")
+                with self._spend("switch_s"):
+                    git("-C", str(path), "checkout", "--quiet", "--force", "--detach", commit)
+                    git("-C", str(path), "clean", "-ffdq")
                 how = "switched"
             # Keep an advertised 'have' for exactly as long as this checkout holds its commit.
             git("--git-dir", str(mirror), "update-ref", f"{CHECKOUT_REFS}{cid}", commit)

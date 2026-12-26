@@ -955,6 +955,25 @@ def mapped_file_sample(pids: list[int]) -> tuple[float | None, bool]:
     return largest, True
 
 
+def add_run_delay(into: dict[tuple[int, str], int], pids: list[int]) -> None:
+    """Set in `into`, per thread of `pids`, the nanoseconds it has been runnable but not running
+    (Linux, `/proc/<pid>/task/<tid>/schedstat`); a thread that is gone keeps its last value.
+    Nothing where the system has no such file."""
+    if sys.platform != "linux":
+        return
+    for pid in pids:
+        try:
+            tids = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                with open(f"/proc/{pid}/task/{tid}/schedstat", encoding="ascii") as f:
+                    into[(pid, tid)] = int(f.read().split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+
+
 def proc_private_gib(pid: int) -> float:
     """Measure private anonymous (+shmem+swap/compressed) footprint of one PID in GiB."""
     if sys.platform == "linux":

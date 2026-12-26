@@ -119,6 +119,8 @@ class TestOneBuildPerKey(SharedCheckoutCase):
         self.assertEqual((shared[0]["shard"], shared[0]["host"]), ("B", self.c.coordinator))
         self.assertIsNone(self.row(took, "B")["attempt_token"])  # it never ran
         self.assertIsNotNone(self.row(built, "B")["attempt_token"])
+        usable = [e for e in self.c.events("build_usable") if e["job"] == took]
+        self.assertEqual([e["builds"] for e in usable], [{self.c.coordinator: ["B"]}])
         # One checkout, held by both while they ran, ready again with the build's key.
         rows = self.checkouts()
         self.assertEqual(len(rows), 1, rows)

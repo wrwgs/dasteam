@@ -591,7 +591,10 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
         self.assertEqual(self.row(job, apply_id("W", COORDINATOR))["state"], "done")
         self.assertEqual(_git_state(self.ws), before)  # the apply wrote no index, HEAD, stash or branch
-        self.assertEqual([e["shard"] for e in self.events("writes_applied")], ["W"])
+        (applied,) = self.events("writes_applied")
+        self.assertEqual(applied["shard"], "W")
+        self.assertGreater(min(applied["fetch_s"], applied["write_s"]), 0)
+        self.assertNotIn("steps", w["result"]["apply"])
 
     def test_control_2_a_clash_is_kept_and_reported_and_queue_apply_applies_it_later(self) -> None:
         self.start()

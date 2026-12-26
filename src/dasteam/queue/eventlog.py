@@ -46,7 +46,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `preempt`: a running shard evicted by aggregate memory pressure (`host_floor`, `cgroup_floor`,
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
-  logged only on a change, so a wait is attributed to its reasons afterwards.
+  logged only on a change, so a wait is attributed to its reasons afterwards. `host`: the host the
+  plan has it wait for (absent: none). With an `only:<host>:<names>` reason, `hosts`: why each online host
+  does not take it (`PlanResult.only_hosts`), since that reason names only one that never would.
 - `replan`: a waiting shard is planned on another machine than the last plan that placed it did,
   and a build it needs was asked for or runs on the machine it left, whatever the new one has
   (the tick's `replans` counts the other moves): `job`, `shard`, `from`, `to`, and `reason`, why it
@@ -69,6 +71,24 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `limits_restored`: a limit of the queue's cgroup (`file`: `cpu.max`, `memory.max` or
   `memory.high`) held another value than the queue set (`old`) and was written back (`new`), by
   the dispatcher or by a worker (`worker`, its name; logged when the dispatcher reads its state).
+
+The life of a job, from its submission to the reading of its result (`docs/queue.md`, "The life of a
+job in the log"), is in these and in fields of `start`, `end`, `wait`, `tree_preparation` and
+`writes_applied`. The store writes `submitted`, `refused`, `approval` and `result_read`, on the host
+that owns the database; the dispatcher the others:
+- `submitted`: a job was stored: `job`, `who`, `team`, `prio`, `shards` (how many), `builds` (of them),
+  `approval` (`pending`, `approved` or null) and, from `queue run` and `queue submit`, `submit`: `at` (the
+  command began, by the submitter's clock), `compile_s` (manifest made and checked), `commit_s` (the
+  workspace's commit made and pushed), and the `recipe` of `queue run`.
+- `refused`: the busy queue refused a submission (`who`, `label`, `after_room`, `waiting`; see
+  `add_room_waiter`); `room_mailed`: its submitter got the room mail (`who`, `refusals`, `msg`).
+- `approval`: an architect decided a job (`job`, `who`, `by`, `state`: `approved`, `denied` or `refused`).
+- `build_usable`: outputs of other jobs' builds became usable for `job`: `builds`, by host.
+- `skipped`: `shards` of `job` that end without a start, since one they come after did not succeed.
+- `job_end`: `job` ended: `state`, `last` (the shard that ended last) and `created_at`.
+- `result_held`: its result mail waits for the submitter's other results; `result_mailed`: the result of
+  `jobs` was mailed to `to` as message `msg`, `held_s` after the first of them was held (absent: not held);
+  `result_read`: `who` was given that message (`msg`, `job`), `listener`: by its background `msg wait`.
 
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
@@ -221,13 +241,15 @@ class LogArchive:
 class _JsonlLog:
     """Appends JSON lines to `path`, keeping one previous file (`.1`) past the rotation size;
     with an archive, the file `.1` replaces goes to the archive. `observer`, if given, sees
-    every record appended (written or not)."""
+    every record appended (written or not). `rotates` false: the writer leaves the rotation to
+    another process, the one that has the archive (the store beside the dispatcher)."""
 
     def __init__(self, path: Path, archive: LogArchive | None = None,
-                 observer: Callable[[dict[str, Any]], None] | None = None) -> None:
+                 observer: Callable[[dict[str, Any]], None] | None = None, rotates: bool = True) -> None:
         self.path = path
         self.archive = archive
         self.observer = observer
+        self.rotates = rotates
         # The dispatcher's tick and its background threads (the git server sweep) append to the same
         # log: the rotation (size check, archive, replace) and the write are one step.
         self._append_lock = threading.Lock()
@@ -264,7 +286,7 @@ class _JsonlLog:
             with self._append_lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    if self.path.stat().st_size + len(line) > self._rotate_bytes():
+                    if self.rotates and self.path.stat().st_size + len(line) > self._rotate_bytes():
                         prev = self.path.with_name(self.path.name + ".1")
                         if self.archive is not None and prev.exists():
                             self.archive.add(prev)
@@ -279,8 +301,8 @@ class _JsonlLog:
 
 class QueueEventLog(_JsonlLog):
     def __init__(self, logs_dir: Path, queue_name: str, archive: LogArchive | None = None,
-                 observer: Callable[[dict[str, Any]], None] | None = None) -> None:
-        super().__init__(logs_dir / f"queue-{queue_name}.jsonl", archive, observer)
+                 observer: Callable[[dict[str, Any]], None] | None = None, rotates: bool = True) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}.jsonl", archive, observer, rotates)
 
     def _rotate_bytes(self) -> int:
         return ROTATE_BYTES
