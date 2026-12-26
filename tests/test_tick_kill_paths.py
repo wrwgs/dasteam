@@ -51,6 +51,9 @@ GOLDEN = Path(__file__).parent / "tick_kill_paths_golden.json"
 # Fields of the tick event the trace leaves out: its times (`est` is added back without its own),
 # and `mem_waits`, a field for the log alone that is newer than the record (tests/test_mem_waits.py).
 UNRECORDED = {"duration_ms", "phase_ms", "phase_cpu_ms", "fn_ms", "est", "mem_waits"}
+# Likewise newer than the record and for the log alone (tests/test_life_of_a_job.py): events, and fields of others.
+UNRECORDED_EVENTS = {"skipped", "job_end", "result_held", "result_mailed", "room_mailed", "build_usable"}
+UNRECORDED_FIELDS = {"start": {"ready_at", "asked_at"}, "wait": {"host", "hosts"}}
 T0 = 1_800_000_000.0
 JOB = "1220-000000-0001"
 
@@ -211,7 +214,10 @@ def run_scenario(name: str) -> list[Any]:
             real_event, real_series = disp.events.event, disp.series_log.run
 
             def event(ev: str, t: float, **fields: Any) -> None:
-                shown = {k: v for k, v in fields.items() if not (ev == "tick" and k in UNRECORDED)}
+                if ev in UNRECORDED_EVENTS:
+                    return real_event(ev, t, **fields)
+                left_out = UNRECORDED if ev == "tick" else UNRECORDED_FIELDS.get(ev, ())
+                shown = {k: v for k, v in fields.items() if k not in left_out}
                 if ev == "tick":  # the estimates' statistics hold their time in ms
                     shown["est"] = {k: v for k, v in fields["est"].items() if k != "ms"}
                 trace.add("event", ev, t, json.loads(trace.enc(shown)))

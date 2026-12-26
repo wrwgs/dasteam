@@ -511,6 +511,8 @@ def _submit_manifest(
     remote_ignored: bool,
     submitted: dict[str, Any],
     shell_env: Mapping[str, str] | None = None,
+    began: float,
+    recipe: str | None = None,
 ) -> int:
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
@@ -520,7 +522,9 @@ def _submit_manifest(
     (`gittree.remote_env`). `shell_env`: the submitter's variables a recipe's compilation put into
     every shard (`QueueGraph.compile_raw`), which the shards do not state. Waiting, it reads the
     machine names before it queues (`display_names`: the brief names the pin's host by its current
-    name)."""
+    name). `began`: when the command began, and `recipe`, the target of `queue run`: with the times of
+    the submission's steps the manifest's `submit`, for the `submitted` event."""
+    compiled = now_ts()
     names = display_names(store, "queue") if args.wait else None
     who = _resolve_who(store, args.who)
     if "." in who and (why := unserved(store, who, store.get_session(agent=who))):
@@ -573,6 +577,7 @@ def _submit_manifest(
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     # The job's commit on the git server (`queue/source.py`), before the job exists.
+    commit_from = now_ts()
     snap, why = source.snapshot(manifest["workspace"], remote,
                                 ensure_project=lambda p: _queue_project(store, queue_name, p),
                                 has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
@@ -590,6 +595,8 @@ def _submit_manifest(
     if snap is None:
         raise UsageError(f"no commit for this job ({why}): a job runs from a commit of its workspace; "
                          "the job is not queued")
+    manifest["submit"] = {"at": round(began, 3), "compile_s": round(compiled - began, 3),
+                          "commit_s": round(now_ts() - commit_from, 3), **({"recipe": recipe} if recipe else {})}
     manifest["source"] = {**snap.manifest_source(), "machine": machine}
     if repos:
         manifest["source"]["repositories"] = {n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
@@ -1420,6 +1427,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`run`."""
     if not bg:
         raise UsageError("no queue.toml found (pass --file PATH)")
+    began = now_ts()
     hist = SubmitHistory(store, queue_name, qcfg)
     defined = _defined_capabilities(store, queue_name)
     raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param), capabilities=defined)
@@ -1432,11 +1440,13 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         token=config.daemon_token, machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
         remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw, shell_env=raw["env"],
+        began=began, recipe=args.target,
     )
 
 
 def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`submit`."""
+    began = now_ts()
     hist = SubmitHistory(store, queue_name, qcfg)
     if args.manifest:
         raw, base = load_manifest_data(args.manifest)
@@ -1493,7 +1503,7 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         token=config.daemon_token, machine=config.machine.name, manifest=manifest,
         label=args.label or manifest.get("label"), hist=hist,
         rules_graph=_rules_graph(args, bg, manifest["workspace"]),
-        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
+        remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw, began=began,
     )
 
 

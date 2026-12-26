@@ -34,7 +34,7 @@ from . import source
 from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
-from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US
+from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US, MEM_STALL_KEYS
 from ..platform.metrics import boot_id, memory_sum_words
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
@@ -485,6 +485,10 @@ class Dispatcher:
         # The host each waiting shard was last placed on, for the log only (`_log_replans`). In memory: the
         # first plan after a restart logs none.
         self._planned: dict[tuple[str, str], str] = {}
+        # For the log only, in memory (a restart forgets them): when each build waiting on a second host
+        # was asked for there, by (job, row); and when each running attempt's command was published, by token.
+        self._asked_at: dict[tuple[str, str], float] = {}
+        self._published_at: dict[str, float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
         # By job, the checkouts found broken while its shards brought their writes back, as
@@ -1174,7 +1178,8 @@ class Dispatcher:
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
             **default, cap_gib=round(cap_gib, 2),
-            waited_s=round(max(0.0, now - cand.ready_at), 1),
+            waited_s=round(max(0.0, now - cand.ready_at), 1), ready_at=round(cand.ready_at, 3),
+            **({"asked_at": round(asked, 3)} if (asked := self._asked_at.pop((job["id"], cand.shard_id), None)) else {}),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
             tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot, timeout=timeout.to_record(),
             **self._start_fields(cand, bound_gib, attempt_n, predicted),
@@ -1393,6 +1398,7 @@ class Dispatcher:
                                "archive_source": src_ident, "archive_bytes": src_bytes})
                 if got is not None:
                     builds.append(got)
+                self._asked_at[(job_id, iid)] = now
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
                                   host=host, shard=iid,
                                   **({"via": f"fetch:{src}"} if src is not None else {}))
@@ -1505,6 +1511,7 @@ class Dispatcher:
             for sid in gone:
                 sh = next(s for s in job["shards"] if s["shard_id"] == sid)
                 sh.update(state="cancelled", ended_at=now)
+                self._asked_at.pop((job["id"], sid), None)
                 shards.append({"shard_id": sid, "state": "cancelled", "ended_at": now, "blocked_why": None})
                 if PACK_MARK not in sid:
                     row = self._build_row(job, sid, None, instance_host(sid), now)
@@ -1616,8 +1623,9 @@ class Dispatcher:
             wrow = next((x for x in job["shards"] if x["shard_id"] == w), None)
             if wrow is None or not isinstance(wrow.get("result"), dict):
                 return
-            got = rec.get("apply") if isinstance(rec.get("apply"), dict) else {
+            got = dict(rec["apply"]) if isinstance(rec.get("apply"), dict) else {
                 "state": "error", "error": f"the apply ended without an outcome (exit {rec.get('exit_code')})"}
+            steps = got.pop("steps", None)  # for the log only: `fetch_s`, `write_s`
             if got.get("state") not in ("applied", "kept"):
                 got = {**got, "state": "error"}
             # Written only while this row holds the claim it took (`_apply_rows`): an outcome of
@@ -1628,7 +1636,7 @@ class Dispatcher:
             self.events.event("writes_applied" if got["state"] == "applied" else "writes_kept", now,
                               job=job["id"], who=job["who"], shard=w, commit=wrow["result"].get("commit"),
                               files=got.get("files"), clashes=got.get("clashes") or None, error=got.get("error"),
-                              recorded=stored is not None)
+                              recorded=stored is not None, **(steps if isinstance(steps, dict) else {}))
             return
         if spec.get("instance_of") or not any(k in rec for k in ("result", "result_error", "undeclared")):
             return
@@ -1804,12 +1812,16 @@ class Dispatcher:
                         and job["id"] not in trees_on[host]):
                     builds.append({"build_id": b, "host": host, "state": None})
                     job["build_hosts"] = [x for x in job["build_hosts"] if (x["build_id"], x["host"]) != (b, host)]
+            usable: dict[str, list[str]] = {}  # for the log only: by host, the builds that became usable now
             for b in sorted(keys):
                 for host in sorted(on[b]):
                     if (rows.get((b, host)) or {}).get("state") not in ("done", "running"):
                         row = self._build_row(job, b, "done", host, now, "host", via="key", source=ident)
                         if row is not None:
                             builds.append(row)
+                            usable.setdefault(host, []).append(b)
+            if usable:
+                self.events.event("build_usable", now, job=job["id"], who=job["who"], builds=usable)
             have = {r["build_id"] for r in job.get("build_hosts") or [] if r["state"] == "done" and r.get("via") == "key"}
             for sh in job["shards"]:
                 sid = sh["shard_id"]
@@ -1961,29 +1973,35 @@ class Dispatcher:
             try:
                 self.store.hold_queue_result(job_id=job["id"], queue_name=self.queue_name, who=job["who"],
                                              notify_to=to, notify_topic=topic, subject=subject, line=lines[0])
+                self.events.event("result_held", now_ts(), job=job["id"], who=job["who"])
                 self._flush_held_results(now_ts())
                 return
             except Exception as e:
                 print(f"queue: result of job {job['id']} not held, mailing it now: {e}", file=sys.stderr, flush=True)
         self._mail_result(topic, to, kind="queue-result" if final_state == "done" else "queue-fail",
-                          subject=subject, body="\n".join(lines), job_id=job["id"], what=f"job {job['id']}")
+                          subject=subject, body="\n".join(lines), job_id=job["id"], what=f"job {job['id']}",
+                          log=("result_mailed", {"jobs": [job["id"]]}))
 
-    def _mail_result(self, topic: str, to: str, *, kind: str, subject: str, body: str, job_id: str | None, what: str) -> bool:
+    def _mail_result(self, topic: str, to: str, *, kind: str, subject: str, body: str, job_id: str | None, what: str,
+                     log: tuple[str, dict[str, Any]] | None = None) -> bool:
         """Mail a result to `to` (comma-separated) in `topic`; False when it could not be sent
-        (try again later), True when it was, or when it reaches nobody."""
+        (try again later), True when it was, or when it reaches nobody. `log`: the event of the
+        mail and its fields, logged with the recipients and the message's id once it is sent."""
         try:
             # Resolved now: a submitter that has gone (a retired sub-agent) is represented.
             route = self.store.route_recipients(topic=topic, agents=[x.strip() for x in to.split(",") if x.strip()])
             if not route["to"]:
                 print(f"queue: result of {what} reaches nobody in {topic}", file=sys.stderr, flush=True)
                 return True
-            self.store.send_message(topic=topic, sender=f"queue.{self.queue_name}", to=route["to"], kind=kind,
-                                    subject=subject, body=stamp_local_paths(body, link_host()),
-                                    job_id=job_id)
-            return True
+            sent = self.store.send_message(topic=topic, sender=f"queue.{self.queue_name}", to=route["to"], kind=kind,
+                                           subject=subject, body=stamp_local_paths(body, link_host()),
+                                           job_id=job_id)
         except Exception as e:
             print(f"queue: result of {what} not delivered: {e}", file=sys.stderr, flush=True)
             return False
+        if log is not None:
+            self.events.event(log[0], now_ts(), **log[1], to=route["to"], msg=(sent or {}).get("id"))
+        return True
 
     def _flush_held_results(self, now: float) -> None:
         """Mail the held results (see `_notify_job_terminal`) of each submitter with no job still
@@ -2012,7 +2030,9 @@ class Dispatcher:
                     subject = f"[queue done] {len(batch)} jobs of {batch[0]['who']}"
                     body, job_id = "\n".join(r["line"] for r in batch), None
                 if self._mail_result(topic, to, kind="queue-result", subject=subject, body=body, job_id=job_id,
-                                     what=f"jobs {', '.join(ids)}"):
+                                     what=f"jobs {', '.join(ids)}",
+                                     log=("result_mailed", {"jobs": ids, "held_s": round(max(
+                                         0.0, now - min(float(r["held_at"]) for r in batch)), 1)})):
                     self.store.release_queue_results(job_ids=ids)
 
     @staticmethod
@@ -2077,7 +2097,8 @@ class Dispatcher:
                     + f": submit {'it' if n == 1 else 'them'} once now, together with anything else you held back, as one manifest.")
             if self._mail_result(w["topic"], w["who"], kind="queue_room",
                                  subject=f"[queue room] {self.queue_name} has room again", body=body,
-                                 job_id=None, what=f"the room mail to {w['who']}"):
+                                 job_id=None, what=f"the room mail to {w['who']}",
+                                 log=("room_mailed", {"who": w["who"], "refusals": n})):
                 self.store.mark_room_mailed(queue_name=self.queue_name, who=w["who"], upto=float(w["last_at"]))
 
     def _current_history(self, now: float) -> History:
@@ -2254,6 +2275,9 @@ class Dispatcher:
             del self._start_est[k]
         for k in [k for k in self._start_cap if k not in running_keys]:
             del self._start_cap[k]
+        active = {j["id"] for j in st.jobs}
+        for k in [k for k in self._asked_at if k[0] not in active]:
+            del self._asked_at[k]
         for k in [k for k in self._cpu_ticks if k not in running_keys]:
             del self._cpu_ticks[k]
         if self._restored is not None:  # the first tick after the read-back
@@ -2374,6 +2398,8 @@ class Dispatcher:
         if type(rec.get("cap_gib")) in (int, float) and rec["cap_gib"] > 0:
             sr.cap_gib = float(rec["cap_gib"])
         times = _receipt_times(rec)
+        if sr.tok in self._published_at:
+            times["dispatcher_publish_at"] = round(self._published_at[sr.tok], 3)
         prep = rec.get("tree_preparation")
         if isinstance(prep, dict):
             self.events.event("tree_preparation", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
@@ -2613,7 +2639,8 @@ class Dispatcher:
             "end", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"],
             prio=effective_prio(jr.job),
             state=final_sh_state, exit=reported_rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
-            **{k: rec[k] for k in CPU_CONTENTION_KEYS if type(rec.get(k)) is int}, cap_cores=rec.get("cap_cores"),
+            **{k: rec[k] for k in (*CPU_CONTENTION_KEYS, "run_delay_us", *MEM_STALL_KEYS) if type(rec.get(k)) is int},
+            cap_cores=rec.get("cap_cores"),
             mean_cores=round(mean_cores, 2), cores=sr.spec["cores"], peak_gib=round(peak_gib, 2),
             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
             bound_gib=round(sr.bound_gib, 2), cap_gib=round(sr.cap_gib, 2), oom_killed=oom_killed,
@@ -2924,7 +2951,10 @@ class Dispatcher:
         jr.shard_updates.extend(self._apply_rows(jr.job, st.now, st.online_workers, unstored={
             u["shard_id"] for u in jr.shard_updates if "result" in u}))
         # Advance DAG & check job terminal state
-        jr.shard_updates.extend(advance_dag(jr.job, st.now))
+        advanced = advance_dag(jr.job, st.now)
+        jr.shard_updates.extend(advanced)
+        if skipped := [u["shard_id"] for u in advanced if u["state"] == "skipped"]:
+            self.events.event("skipped", st.now, job=jr.job["id"], who=jr.job["who"], shards=skipped)
         if jr.job["state"] in ("queued", "running"):
             jr.shard_updates.extend(self._end_instances(jr.job, st.now))
         # An instance waiting on a worker the job's tree is unusable on ends; so does a pack
@@ -3016,6 +3046,11 @@ class Dispatcher:
                 job_id=jr.job["id"], state=term, ended_at=st.now, shards=jr.shard_updates, build_hosts=jr.build_updates,
                 tree_unusable=jr.tree_unusable,
             )
+            # The shard that ended last, an apply of its results included (not a build run again elsewhere).
+            last = max((sh for sh in jr.job["shards"] if not sh.get("instance_of") or APPLY_MARK in sh["shard_id"]),
+                       key=lambda sh: float(sh.get("ended_at") or 0.0), default={})
+            self.events.event("job_end", st.now, job=jr.job["id"], who=jr.job["who"], state=term,
+                              last=last.get("shard_id"), created_at=jr.job.get("created_at"))
             self._notify_job_terminal(jr.job, term)
         elif jr.shard_updates or jr.build_updates or jr.tree_unusable is not None:
             self.store.update_job_state(job_id=jr.job["id"], shards=jr.shard_updates, build_hosts=jr.build_updates,
@@ -3326,6 +3361,11 @@ class Dispatcher:
                 if by_job := self._job_writes(st, new_run, pcmd.get("job_writes") or {}):
                     new_cmd["job_writes"] = by_job
                 self._set_worker_cmd(wname, new_cmd)
+                at = now_ts()
+                for tok in new_run:
+                    self._published_at.setdefault(tok, at)
+        live = {tok for runs in st.next_runs.values() for tok in runs}
+        self._published_at = {tok: at for tok, at in self._published_at.items() if tok in live}
 
     @staticmethod
     def _job_writes(st: TickState, runs: dict[str, dict[str, Any]],
@@ -3430,8 +3470,13 @@ class Dispatcher:
                     new_why = st.plan_res.blocked_reasons.get(key)
                     if (sh["state"] == "ready" and new_why is not None and new_why != sh.get("blocked_why")
                             and key not in st.preempted_keys and key not in started_keys):
+                        # The host it is to start on: where it was placed, or the one its row names.
+                        host = (st.plan_res.placed.get(key) or {}).get("host") or (
+                            instance_host(sh["shard_id"]) if sh.get("instance_of") else None)
+                        hosts = st.plan_res.only_hosts.get(key) if new_why.startswith("only:") else None
                         self.events.event("wait", st.now, job=j["id"], shard=sh["shard_id"],
-                                          old=sh.get("blocked_why"), new=new_why)
+                                          old=sh.get("blocked_why"), new=new_why,
+                                          **({"host": host} if host else {}), **({"hosts": hosts} if hosts else {}))
 
         # Persist blocked_why annotations for `queue list` (keep `"preempted"` on freshly preempted shards)
         blocked_by_job: dict[str, list[dict[str, Any]]] = {}

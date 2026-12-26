@@ -2193,6 +2193,9 @@ class PlanResult:
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
     # each of the others did not start there (`_host_waits_summary`).
     host_waits: dict[str, Any] = field(default_factory=dict)
+    # For the log only: per shard whose reason is `only:<host>:<names>`, why each host does not take it
+    # (`_Plan._why_by_host`): that reason names a host that never would, not what the shard waits for.
+    only_hosts: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     # For the log only: of the shards whose reason is `mem`, the first `MEM_WAITS_MAX` in the order
     # the plan last checked them, each `[job id, shard id, key family, GiB, host]`: the memory it
     # would commit alone on the host it may start on, whose room is short.
@@ -3303,7 +3306,22 @@ class _Plan:
 
     def _no_host_reason(self, c: CandidateShard) -> str:
         """Why no host is eligible for `c` (`_host_reason`, else an `only` host with room), else no worker."""
-        return self._host_reason(c) or self._only_why(c) or "no-worker"
+        why = self._host_reason(c)
+        if why is None and (why := self._only_why(c)) is not None:
+            self.res.only_hosts[(c.job_id, c.shard_id)] = self._why_by_host(c)
+        return why or "no-worker"
+
+    def _why_by_host(self, c: CandidateShard) -> dict[str, str]:
+        """For the log only: why each host does not take `c`: it may not run there whatever the load, it
+        is placed on another one, or, where it could run, the host drains for an exclusive shard."""
+        placed = self.res.placed.get((c.job_id, c.shard_id))
+        got: dict[str, str] = {}
+        for w in self.worker_states:
+            why = w.ineligible_reason(c, None if placed is not None else c.target)
+            if why is None and placed is not None and placed["host"] != w.host:
+                why = "target-other-host"
+            got[w.host] = why or ("load" if self._usable(w, c) else "drain-for-exclusive")
+        return got
 
     def _fair_order(self, c: CandidateShard) -> tuple[Any, ...]:
         """Stage 3's order: `high` first, whatever its team has used; then lower usage/weight ratio

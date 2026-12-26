@@ -193,7 +193,7 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 | File | What |
 |---|---|
-| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `limits_restored`, ... (rotated at 64 MiB) |
+| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `limits_restored`, [the life of a job](#the-life-of-a-job-in-the-log), ... (rotated at 64 MiB) |
 | `queue-<name>-series.jsonl` | Each run's memory and CPU per time slot, for modeling (rotated at 256 MiB) |
 | `queue-<name>-outcomes.jsonl` | The model's and the default's predictions beside each outcome ([prediction.md](prediction.md#the-outcome-log-and-calibration)) |
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
@@ -223,18 +223,40 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 
 | Key | When | Clock |
 |---|---|---|
+| `dispatcher_publish_at` | The dispatcher had written the command with this attempt for its worker (absent after a dispatcher restart meanwhile) | the dispatcher's |
 | `worker_received_at` | A remote worker read the declarative command containing this attempt | the worker's |
 | `worker_launch_at` | The worker prepared its runner token, immediately before spawning the runner | the worker's |
 | `runner_start_at` | The runner started, before spawning its gated child | the shard's host |
 | `exec_at` | The gated child reached the command's `exec`, after tree preparation | the shard's host |
 | `exit_at` | The runner saw the command exit (it polls every 0.25 s), or a timeout's kill ended it. Its final reap (`kill_unit`, up to `reap_grace_s`) starts here; it has no time of its own | the shard's host |
 | `reap_end_at` | The runner's final reap and the unit's cleanup ended | the shard's host |
-| `receipt_at` | The runner wrote the receipt | the shard's host |
+| `receipt_at` | The runner had the command's receipt; the return of its writes starts here | the shard's host |
+| `writes_back_at` | The return of its writes ended (absent: a shard without a commit, or whose checkout was unusable) | the shard's host |
 | `worker_read_at` | A worker read the receipt; its own reap of the unit follows | the worker's |
 | `worker_publish_at` | The worker's first state write that carried it (taken just before that write) | the worker's |
 | `dispatcher_at` | The dispatcher's tick took the receipt (the event's `t` is the tick's start) | the dispatcher's |
 
 A receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only the phase keys it reached. The `times` of an attempt come from different machines' clocks: compare only differences taken on one machine, or state the skew.
+
+### The life of a job in the log
+
+From its submission to the reading of its result, each step of a job is an event or a field of one. All fields are in the docstring of `queue/eventlog.py`.
+
+| Step | Where in the log |
+|---|---|
+| Submission: manifest, commit, job stored | `submitted`: `submit` (`at`, `compile_s`, `commit_s`, `recipe`), `t` |
+| Refused by a busy queue; room mail | `refused`; `room_mailed` |
+| Approval | `submitted` with `approval` `pending`; `approval` |
+| A shard is ready and waits | `start`: `ready_at`, for a build on a second host also `asked_at`; `wait`: `host`, and for `only:<host>` `hosts`, why each host did not take it |
+| Another job's build outputs become usable | `build_usable` |
+| Start, run, result handoff | `start`; `end` and its `times` (above) |
+| Checkout | `tree_preparation`: `duration_s`, of it `lock_s` (waits for locks), `fetch_s`, `switch_s` |
+| A build's own steps | `end`: `work`, what its recipe measured (`quantities` in `outcome.json`) |
+| Writes applied in the workspace | `writes_applied`: `fetch_s`, `write_s` |
+| A shard that never starts | `skipped`, `host_build_failed`, `too_large` |
+| End, result mail, its reading | `job_end`; `result_held`, `result_mailed`; `result_read` |
+
+The store writes `submitted`, `refused`, `approval` and `result_read`; `submit` is by the submitter's clock.
 
 ### CPU counters in the end event
 
@@ -246,6 +268,10 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `usage_us` | CPU microseconds the unit used | `cpu.stat` `usage_usec` |
 | `nr_throttled` | Periods in which `cpu.max` throttled the unit | `cpu.stat` `nr_throttled` |
 | `throttled_us` | Microseconds `cpu.max` throttled the unit | `cpu.stat` `throttled_usec` |
+| `run_delay_us` | Only where there is no `stall_us`: microseconds the unit's threads were runnable but not running, summed over the threads and read once a second, so a lower bound; not comparable with `stall_us`, which counts a moment once however many threads wait | `/proc/<pid>/task/<tid>/schedstat` |
+| `mem_stall_us` | Microseconds some of the unit's tasks were stalled on memory | `memory.pressure`, `some` `total` |
+| `refault_pages` | File pages read again after their reclaim | `memory.stat` `workingset_refault_file` |
+| `direct_scan_pages` | Pages the unit's own tasks scanned to reclaim memory | `memory.stat` `pgscan_direct` |
 | `cap_cores` | The unit's own `cpu.max` in cores ([below](#a-cpu-limit-per-shard)); null: it had none, and the two throttle counters stay 0 | the unit as created |
 
 ### Files a Lake permission failure names

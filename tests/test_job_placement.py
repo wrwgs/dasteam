@@ -675,6 +675,10 @@ class TestBuildsPerHost(_Split):
         self.assertTrue(all(e["t"] >= built for e in self.events("start") if e.get("worker") == "mac2"
                             and e["shard"].startswith("T")))
         self.assertEqual([(e["build"], e["host"]) for e in self.events("host_build")], [("B", "mac2")])
+        (asked,) = self.events("host_build")
+        self.assertEqual([(e["shard"], e["asked_at"]) for e in self.events("start") if "asked_at" in e],
+                         [("B@mac2", asked["t"])])
+        self.assertIn("mac2", [e.get("host") for e in self.events("wait") if e["new"] == "host-build"])
         self.assertEqual(sorted((r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]),
                          [("B", self.c.coordinator, "done", "B"), ("B", "mac2", "done", "B@mac2")])
         # The tree on mac2 is synced by B@mac2, and used by the tasks after it

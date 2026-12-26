@@ -58,6 +58,11 @@ class QueueMixin:
     # Queue Tables
     # ------------------------------------------------------------------
 
+    def _queue_event(self, queue_name: str, ev: str, t: float, **fields: Any) -> None:
+        """Log an event of the store's own in queue `queue_name`'s event log (`queue.eventlog`), whose
+        rotation is the dispatcher's."""
+        QueueEventLog(self.config.logs_dir, queue_name, rotates=False).event(ev, t, **fields)
+
     def queue_pin_teams(self, *, queue_name: str) -> list[str]:
         """The coordinator's policy for preflight validation of a pinned job."""
         self.reload_config()
@@ -145,6 +150,10 @@ class QueueMixin:
                     """,
                     (job_id, sh["id"], st, ts if st == "ready" else None),
                 )
+        shards = manifest.get("shards", [])
+        self._queue_event(queue_name, "submitted", ts, job=job_id, who=who, team=team, prio=prio, shards=len(shards),
+                          builds=sum(1 for sh in shards if sh.get("kind") == "build"), approval=approval,
+                          submit=manifest.get("submit"))
         # The job is committed: ring the dispatcher's bell, as a worker does for a receipt, so its
         # rest ends now and not at its next tick. Every submit path (the CLI's own store, a store
         # server's) ends here. Where nobody listens, the next tick finds the job.
@@ -162,7 +171,8 @@ class QueueMixin:
         if refuse_busy and approve:
             raise UsageError("refuse_busy: only for a denial")
         with self._tx(write=True) as conn:
-            row = conn.execute("SELECT approval, state, busy_admission FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT queue_name, who, approval, state, busy_admission FROM jobs WHERE id = ?",
+                               (job_id,)).fetchone()
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
             if row["approval"] == "lapsed":
@@ -176,6 +186,8 @@ class QueueMixin:
                 ("approved" if approve else "denied", by_disp, 0 if approve or not (cancel or refuse_busy) else 1,
                  "refused" if refuse_busy else row["busy_admission"], job_id),
             )
+        self._queue_event(row["queue_name"], "approval", now_ts(), job=job_id, who=row["who"], by=by_disp,
+                          state="approved" if approve else "refused" if refuse_busy else "denied")
         return self.get_job(job_id) or {}
 
     @staticmethod
@@ -506,8 +518,8 @@ class QueueMixin:
                     (json.dumps(cur_list), job_id),
                 )
         if by_disp is not None:
-            QueueEventLog(self.config.logs_dir, row["queue_name"]).event(
-                "cancel", ts, job=job_id, shard=shard_id, who=row["who"], by=by_disp, requested=True)
+            self._queue_event(
+                row["queue_name"], "cancel", ts, job=job_id, shard=shard_id, who=row["who"], by=by_disp, requested=True)
         return {"job_id": job_id, "shard_id": shard_id, "requested": True, "by": by_disp}
 
     def change_job_prio(self, *, job_id: str, prio: str, old: str, by: str, approval: str | None,
@@ -556,8 +568,8 @@ class QueueMixin:
                 "UPDATE jobs SET prio = ?, approval = ?, approved_by = ?, approval_msg_id = ?, manifest = ? WHERE id = ?",
                 (prio, approval, approved_by, approval_msg_id, json.dumps(manifest), job_id),
             )
-        QueueEventLog(self.config.logs_dir, row["queue_name"]).event(
-            "prio", ts, job=job_id, who=row["who"], by=by_disp, old=old, new=prio, approval=approval)
+        self._queue_event(
+            row["queue_name"], "prio", ts, job=job_id, who=row["who"], by=by_disp, old=old, new=prio, approval=approval)
         return self.get_job(job_id) or {}
 
     def _may_change_job(self, conn: sqlite3.Connection, job: sqlite3.Row, by_key: str) -> bool:
@@ -848,6 +860,8 @@ class QueueMixin:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (queue_name, who, topic, flatten_one_line(label), now_ts(), int(after_room)),
             )
+        self._queue_event(queue_name, "refused", now_ts(), who=who, label=flatten_one_line(label),
+                          after_room=after_room, waiting=waiting)
         return {"after_room": after_room, "waiting": waiting}
 
     def room_waiters(self, *, queue_name: str) -> list[dict[str, Any]]:

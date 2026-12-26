@@ -1086,11 +1086,16 @@ class MailMixin:
                     )
 
             remaining_passive = 0 if (fyi_only or include_fyi) else len(res["passive_ids"])
-            return {
-                "messages": msgs,
-                "passive_pending": remaining_passive,
-                "cache_warm": res["cache_warm"],
-            }
+        if mark_read:
+            for m in msgs:
+                if m["kind"] in ("queue-result", "queue-fail") and m["sender"].startswith("queue."):
+                    self._queue_event(m["sender"].removeprefix("queue."), "result_read", ts, who=agent_key, msg=m["id"],
+                                      job=m["job_id"], listener=from_listener)
+        return {
+            "messages": msgs,
+            "passive_pending": remaining_passive,
+            "cache_warm": res["cache_warm"],
+        }
 
     def read_messages(self, ids: list[int]) -> list[dict[str, Any]]:
         with self._tx(write=False) as conn:

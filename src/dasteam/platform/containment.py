@@ -29,6 +29,8 @@ PR_SET_THP_DISABLE = 41  # <linux/prctl.h>
 # The unit's CPU counters a receipt and its `end` event carry where the kernel has them
 # (`ContainmentBackend.unit_cpu_contention`).
 CPU_CONTENTION_KEYS = ("stall_us", "usage_us", "nr_throttled", "throttled_us")
+# Likewise its memory's (`ContainmentBackend.unit_mem_stall`).
+MEM_STALL_KEYS = ("mem_stall_us", "refault_pages", "direct_scan_pages")
 CPU_MAX_PERIOD_US = 100_000  # the period of every `cpu.max` written here, in which `nr_throttled` counts
 
 try:
@@ -154,6 +156,14 @@ class ContainmentBackend:
         microseconds some of its tasks were runnable but not running (`cpu.pressure`, `some`
         total), and from `cpu.stat` `usage_us`, `nr_throttled` and `throttled_us`. A key is absent
         where its file or line is (no cgroup v2, no PSI)."""
+        return {}
+
+    def unit_mem_stall(self, unit: dict[str, Any]) -> dict[str, int]:
+        """What the kernel recorded of the unit's waits for memory so far, read before its reap:
+        `mem_stall_us`, the microseconds some of its tasks were stalled on memory (`memory.pressure`,
+        `some` total), and from `memory.stat`, where a kernel without PSI has it too, `refault_pages`
+        (file pages read again after their reclaim) and `direct_scan_pages` (pages its tasks scanned
+        to reclaim memory themselves). A key is absent where its file or line is."""
         return {}
 
     def cgroup_mem_breakdown(self) -> dict[str, float] | None:
@@ -477,6 +487,27 @@ class CgroupV2Backend(ContainmentBackend):
                     except ValueError:
                         pass
         except OSError:
+            pass
+        return out
+
+    def unit_mem_stall(self, unit: dict[str, Any]) -> dict[str, int]:
+        cg = unit.get("cgroup")
+        if not cg:
+            return {}
+        out: dict[str, int] = {}
+        try:
+            for ln in (Path(cg) / "memory.pressure").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("some ") and "total=" in ln:
+                    out["mem_stall_us"] = int(ln.rsplit("total=", 1)[1])
+        except (OSError, ValueError):
+            pass
+        names = {"workingset_refault_file": "refault_pages", "pgscan_direct": "direct_scan_pages"}
+        try:
+            for ln in (Path(cg) / "memory.stat").read_text(encoding="utf-8").splitlines():
+                name, _, value = ln.partition(" ")
+                if name in names:
+                    out[names[name]] = int(value)
+        except (OSError, ValueError):
             pass
         return out
 
