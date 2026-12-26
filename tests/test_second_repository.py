@@ -156,6 +156,140 @@ class TestSubmit(_Case):
             QueueGraph.load(self.root / "bad.toml")
 
 
+class TestPin(_Case):
+    """`pin`: the second repository must be, clean, at the commit a file of the workspace names."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        _git(self.paired, "add", "--all")
+        _git(self.paired, "commit", "--quiet", "-m", "clean")
+        self.head = _git(self.paired, "rev-parse", "HEAD").strip()
+        self.old = _git(self.paired, "rev-parse", "HEAD^").strip()
+        (self.ws / "queue.toml").write_text(QUEUE_TOML.replace('"PAIRED_ROOT" }', '"PAIRED_ROOT", pin = "deps/paired.rev" }'))
+        self.pin(self.head + " main\n")
+
+    def pin(self, text: str) -> None:
+        (self.ws / "deps").mkdir(exist_ok=True)
+        (self.ws / "deps" / "paired.rev").write_text(text)
+
+    def flags(self, *flags: str, **keys: Any) -> tuple[int, str, str]:
+        """Submit with `flags` and the manifest's top-level `keys`."""
+        mf = self.root / "job.json"
+        shard = {"id": "s", "kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
+        mf.write_text(json.dumps({"version": 2, "workspace": str(self.ws), "shards": [shard], **keys}))
+        return self.cli("submit", "--who", "Alice", "--no-notify", "--manifest", str(mf), *flags)
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"PAIRED_ROOT": str(self.paired)}), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = queue_cli.run_cli(["--home", str(self.home), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def record(self, jid: str) -> dict[str, Any]:
+        return self.job(jid)["manifest"]["source"]["repositories"]["paired"]
+
+    def events(self) -> list[dict[str, Any]]:
+        lines = [json.loads(ln) for f in self.cfg.logs_dir.glob("queue-default*.jsonl") for ln in f.read_text().splitlines()]
+        return [e for e in lines if e.get("ev") == "unpinned"]
+
+    def test_clean_at_the_pin_is_queued_and_recorded(self) -> None:
+        jid, _ = self.submit(self.paired)  # the pin file is uncommitted: the tree as submitted counts
+        got = self.record(jid)
+        self.assertEqual((got["pin"], got["pinned"], got["commit"]), (self.head, True, self.head))
+        self.assertNotIn("unpinned_reason", got)
+        self.assertEqual(self.events(), [])
+
+    def test_another_commit_is_refused_naming_both_and_the_way_out(self) -> None:
+        self.pin(self.old)
+        rc, _, err = self.try_submit(self.paired)
+        self.assert_refused(rc, err)
+        self.assertIn(f"repository paired: checkout {self.paired} is at {self.head[:12]} (clean), the tree pins "
+                      f"{self.old[:12]} (deps/paired.rev); check out the pin or submit with --unpinned paired", err)
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+
+    def test_the_right_commit_with_changes_is_refused(self) -> None:
+        for name, text in (("lib.txt", "edited"), ("stray.txt", "untracked")):
+            with self.subTest(name):
+                (self.paired / name).write_text(text)
+                rc, _, err = self.try_submit(self.paired)
+                self.assert_refused(rc, err)
+                self.assertIn(f"is at {self.head[:12]} (dirty)", err)
+                _git(self.paired, "checkout", "--quiet", "--", ".")
+                (self.paired / "stray.txt").unlink(missing_ok=True)
+        (self.paired / "target").mkdir()  # ignored: it does not travel
+        (self.paired / "target" / "out").write_text("x")
+        self.submit(self.paired)
+
+    def test_unpinned_with_a_reason_is_queued_recorded_shown_and_logged(self) -> None:
+        self.pin(self.old)
+        for flags, keys in ((("--unpinned", "paired", "--unpinned-reason", "work on paired"), {}),
+                            ((), {"unpinned": ["paired"], "unpinned_reason": "work on paired"})):
+            rc, out, err = self.flags(*flags, **keys)
+            self.assertEqual(rc, 0, err)
+            jid = out.split()[0]
+            got = self.record(jid)
+            self.assertEqual((got["pin"], got["pinned"], got["unpinned_reason"], got["commit"]),
+                             (self.old, False, "work on paired", self.head))
+            for full in ((), ("--full",)):
+                self.assertIn(f"repository paired: unpinned, at {self.head[:12]} (clean), the tree pins "
+                              f"{self.old[:12]}: work on paired", self.cli("show", jid, *full)[1])
+            event = self.events()[-1]
+            self.assertEqual((event["job"], event["who"], event["repository"], event["pin"], event["commit"], event["reason"]),
+                             (jid, "Alice", "paired", self.old, self.head, "work on paired"))
+        self.assertEqual(len(self.events()), 2)
+
+    def test_queue_run_takes_the_flags(self) -> None:
+        with (self.ws / "queue.toml").open("a") as f:
+            f.write('[nodes.n]\nkind = "task"\ncmd = ["true"]\nafter = []\noutputs = []\n[recipes.r]\nnodes = ["n"]\n')
+        self.pin(self.old)
+        run = ("--queue", "default", "--file", str(self.ws / "queue.toml"), "run", "r", "--who", "Alice", "--no-notify")
+        rc, _, err = self.cli(*run)
+        self.assert_refused(rc, err)
+        rc, out, err = self.cli(*run, "--unpinned", "paired", "--unpinned-reason", "why")
+        self.assertEqual(rc, 0, err)
+        self.assertIs(self.record(out.split()[0])["pinned"], False)
+
+    def test_unpinned_without_a_reason_or_a_pinned_repository_is_refused(self) -> None:
+        for flags, words in ((("--unpinned", "paired"), "needs a reason"),
+                             (("--unpinned-reason", "why"), "without 'unpinned'"),
+                             (("--unpinned", "other", "--unpinned-reason", "why"), "pins no such repository (pinned: paired)")):
+            with self.subTest(flags):
+                rc, _, err = self.flags(*flags)
+                self.assertEqual(rc, EX_USAGE)
+                self.assertIn(words, err)
+
+    def test_a_missing_or_malformed_pin_file_is_refused(self) -> None:
+        for text in ("", "main", self.head[:12]):
+            with self.subTest(text):
+                self.pin(text)
+                rc, _, err = self.try_submit(self.paired)
+                self.assert_refused(rc, err)
+                self.assertIn("not a full commit id", err)
+        (self.ws / "deps" / "paired.rev").unlink()
+        rc, _, err = self.try_submit(self.paired)
+        self.assert_refused(rc, err)
+        self.assertIn("its pin file deps/paired.rev is not in the workspace's tree", err)
+        rc, out, err = self.try_submit("")  # a job that does not carry the repository needs no pin
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("repositories", self.job(out.split()[0])["manifest"]["source"])
+
+    def test_without_a_pin_key_any_state_is_queued_and_nothing_is_recorded(self) -> None:
+        (self.ws / "queue.toml").write_text(QUEUE_TOML)
+        self.pin(self.old)
+        (self.paired / "lib.txt").write_text("dirty again")
+        jid, _ = self.submit(self.paired)
+        self.assertEqual({"pin", "pinned", "unpinned_reason"} & set(self.record(jid)), set())
+
+    def test_a_pin_outside_the_workspace_is_refused_at_load(self) -> None:
+        for pin in ('"/etc/rev"', '"../rev"', '""', '"."', "3"):
+            with self.subTest(pin):
+                (self.root / "bad.toml").write_text(
+                    f'[env]\noptional = ["A"]\n[repositories]\npaired = {{ env = "A", pin = {pin} }}\n')
+                with self.assertRaisesRegex(UsageError, "pin must be a file's path"):
+                    QueueGraph.load(self.root / "bad.toml")
+
+
 class TestHostPathsInEnv(_Case):
     """A path of the submitting machine outside the job's repositories, in the env of a shard for one
     of the project's variables: refused where the manifest states it, a note where the submitter's

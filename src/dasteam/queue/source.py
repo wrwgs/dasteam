@@ -34,6 +34,9 @@ A job may have second repositories (`queue.toml` `[repositories] <name> = { env 
 checkout holding the value of `<VAR>` becomes a commit of its own, taken as the workspace's is,
 pushed to its own project's repository and named `refs/queue/repos/<name>/<job>` (`repo_ref`); the
 sweep deletes those with the job's. The manifest records them under `source["repositories"]`.
+With `pin = "<path>"` that file of the job's own commit names, as its first word, the commit the
+second repository must be at (`pinned_commit`): submit refuses a checkout at another commit or
+with changes, unless the submitter waives the pin with a reason (`--unpinned`).
 No queue git command runs git's automatic gc (`gittree.git`); after each sweep the dispatcher runs
 it in the foreground for every bare repository (`gc`), which packs and prunes by git's own
 thresholds and expiry.
@@ -54,9 +57,9 @@ import re
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from ..util import UsageError, atomic_write_text
 from .gittree import GITLINK_REASON, GitError, gc_auto, git, remote_env, toplevel, untracked, write_tree
@@ -88,7 +91,9 @@ class Snapshot:
     taken of, and the incoming ref that holds it on the server until `promote` (None: nothing was
     pushed, the server had the commit). `clean`: the checkout was its `HEAD`'s tree, and the
     commit is `HEAD` itself, real history. `base`: the real-history commit the snapshot was made
-    from, `HEAD` (the snapshot's parent; `commit` itself when clean); None where it is not known."""
+    from, `HEAD` (the snapshot's parent; `commit` itself when clean); None where it is not known.
+    `files`: the text of the files of the commit the caller asked for (`snapshot`'s `read`), None
+    for one it does not hold. `pin`: of a second repository, the commit the workspace pins."""
 
     project: str
     commit: str
@@ -97,11 +102,14 @@ class Snapshot:
     incoming: str | None
     clean: bool = False
     base: str | None = None
+    files: Mapping[str, str | None] = field(default_factory=dict)
+    pin: str | None = None
 
     def manifest_source(self) -> dict[str, Any]:
         """What the job's manifest records (`source`)."""
         return {"project": self.project, "commit": self.commit, "tree": self.tree, "root": self.root,
-                **({"clean": True} if self.clean else {}), **({"base": self.base} if self.base else {})}
+                **({"clean": True} if self.clean else {}), **({"base": self.base} if self.base else {}),
+                **({"pin": self.pin} if self.pin else {})}
 
 
 def snapshot_env(src: Mapping[str, Any] | None) -> dict[str, str]:
@@ -233,14 +241,17 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
              ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int,
              has_commit: Callable[[str, str], bool] | None = None,
-             token: str | None = None) -> tuple[Snapshot | None, str | None]:
+             token: str | None = None, read: Collection[str] = (),
+             accept: Callable[[str, str, bool], None] | None = None) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
     at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
     before the push (it returns why it could not, or None); else None and the reason the job has no
     commit. A checkout at its `HEAD`'s tree (clean) is `HEAD` itself, and it is not pushed when
     the server has it (`has_commit(project, commit)`, asked of the coordinator): a clean tree costs
     what `git status` costs (`gittree.write_tree`). `token`: the store server's, for an http(s)
-    `remote` (`gittree.remote_env`).
+    `remote` (`gittree.remote_env`). `read`: files of the commit, by path from the checkout's root, to
+    return the text of (`Snapshot.files`). `accept(root, head, clean)` is asked before the push and
+    raises to refuse the checkout.
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
     root, why = toplevel(workspace)
@@ -272,6 +283,9 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
             env.update(_COMMITTER)
             head, head_tree = git("-C", root, "rev-parse", "HEAD^{commit}", "HEAD^{tree}", env=env).decode().split()
             clean = tree == head_tree
+            if accept is not None:
+                accept(root, head, clean)
+            texts = {path: _file_text(root, tree, path, env) for path in read}
             if clean:
                 commit = head
             else:
@@ -285,27 +299,69 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean,
-                    base=head), None
+                    base=head, files=texts), None
+
+
+def _file_text(root: str, tree: str, path: str, env: dict[str, str]) -> str | None:
+    """The text of the file `path` of `tree`; None when the tree holds no file there."""
+    try:
+        return git("-C", root, "cat-file", "blob", f"{tree}:{path}", env=env).decode("utf-8", "replace")
+    except GitError:
+        return None
+
+
+def pinned_commit(snap: Snapshot, name: str, path: str) -> str:
+    """The commit the job's commit `snap` pins its second repository `name` to: the first word of
+    its file `path`, a full commit id. Raises `SnapshotRefused` when there is none."""
+    text = snap.files.get(path)
+    if text is None:
+        raise SnapshotRefused(f"repository {name}: its pin file {path} is not in the workspace's tree {snap.root} "
+                              "(missing, or ignored by git); the job is not queued")
+    word = (text.split(maxsplit=1) or [""])[0]
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", word.lower()):
+        raise SnapshotRefused(f"repository {name}: the first word of its pin file {path} in {snap.root} is "
+                              f"{word[:80]!r}, not a full commit id; the job is not queued")
+    return word.lower()
+
+
+def _require_pin(name: str, path: str, pin: str) -> Callable[[str, str, bool], None]:
+    """`snapshot`'s `accept` for the second repository `name` that the file `path` pins to `pin`:
+    its checkout is that commit, with nothing changed that would travel."""
+    def accept(root: str, head: str, clean: bool) -> None:
+        if head != pin or not clean:
+            raise SnapshotRefused(
+                f"repository {name}: checkout {root} is at {head[:12]} ({'clean' if clean else 'dirty'}), the tree pins "
+                f"{pin[:12]} ({path}); check out the pin or submit with --unpinned {name} --unpinned-reason "
+                "\"<reason>\"; the job is not queued")
+    return accept
 
 
 def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: Mapping[str, str],
                           remote: str | os.PathLike[str], *, ensure_project: Callable[[str], str | None],
                           max_untracked_bytes: int, max_untracked_total_bytes: int,
                           has_commit: Callable[[str, str], bool] | None = None,
-                          token: str | None = None) -> tuple[dict[str, Snapshot] | None, str | None]:
+                          token: str | None = None, pins: Mapping[str, str] | None = None,
+                          unpinned: Collection[str] = ()) -> tuple[dict[str, Snapshot] | None, str | None]:
     """The commits of the job's second repositories (`repositories`: name -> variable), each of
     the checkout holding the variable's value in `env`, taken and pushed as `snapshot` takes the
     workspace's (`snap`); a variable `env` lacks names none. None and the reason when one cannot
     be taken, or when one checkout holds another or the workspace's: then the job has no commit.
-    Raises `SnapshotRefused` as `snapshot` does."""
+    `pins`: name -> the file of the workspace's commit (which `snap` was asked to `read`) that names
+    the commit the repository must be at; `unpinned`: those that may be at another.
+    Raises `SnapshotRefused` as `snapshot` does, for a pin file without a commit id, and for a
+    repository not at its pin."""
     out: dict[str, Snapshot] = {}
     roots = {"the workspace": snap.root}
     for name, var in sorted(repositories.items()):
         value = env.get(var)
         if not value:
             continue
+        path = (pins or {}).get(name)
+        pin = pinned_commit(snap, name, path) if path is not None else None
+        accept = _require_pin(name, path, pin) if path is not None and pin is not None and name not in unpinned else None
         got, why = snapshot(value, remote, ensure_project=ensure_project, max_untracked_bytes=max_untracked_bytes,
-                            max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit, token=token)
+                            max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit, token=token,
+                            accept=accept)
         if got is None:
             return None, f"repository {name} ({var}={value}): {why}"
         mine = os.path.join(got.root, "")
@@ -314,7 +370,7 @@ def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: 
             if mine.startswith(theirs) or theirs.startswith(mine):
                 return None, f"repository {name} ({var}={value}) is the checkout {got.root}, which holds or is in that of {other} ({root})"
         roots[f"repository {name}"] = got.root
-        out[name] = got
+        out[name] = replace(got, pin=pin)
     return out, None
 
 

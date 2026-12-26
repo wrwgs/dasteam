@@ -15,7 +15,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from dataclasses import asdict, replace
 
@@ -166,6 +166,8 @@ EXCLUSIVE_HELP = ("why the job needs its host to itself (exclusive shards wait f
 REASON_HELP = ("why the job needs high priority (required with --prio high; it runs as medium "
                "until an architect approves)")
 ALLOW_HELP = "why a queue.toml submit rule that refuses this job does not apply (stored with the job)"
+UNPINNED_HELP = ("take this second repository (queue.toml [repositories]) as it is, not at the commit the "
+                 "workspace pins: for work on that repository itself (repeatable); needs --unpinned-reason")
 AFTER_HELP = ("with --no-writes: the command needs no build (its shard states after = []); a command that "
               "needs a build goes in a recipe or a manifest with that build shard")
 
@@ -417,6 +419,7 @@ def _change_prio(store: Any, queue_name: str, args: argparse.Namespace, *, machi
 
 def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, snap: source.Snapshot,
                            named: dict[str, str], manifest: dict[str, Any], token: str | None = None,
+                           pins: Mapping[str, str] | None = None, unpinned: Collection[str] = (),
                            ) -> tuple[dict[str, source.Snapshot] | None, str | None]:
     """The commits of the job's second repositories (`named`: name -> variable,
     `source.snapshot_repositories`), each of the checkout its variable names in the job's shards;
@@ -433,7 +436,16 @@ def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, 
         snap, named, values, remote, ensure_project=lambda p: _queue_project(store, queue_name, p),
         has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
         max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
-        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20), token=token)
+        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20), token=token,
+        pins=pins, unpinned=unpinned)
+
+
+def _state_unpinned(raw: dict[str, Any], args: argparse.Namespace) -> None:
+    """The flags `--unpinned` and `--unpinned-reason` state the manifest's keys."""
+    if args.unpinned is not None:
+        raw["unpinned"] = args.unpinned
+    if args.unpinned_reason is not None:
+        raw["unpinned_reason"] = args.unpinned_reason
 
 
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
@@ -554,6 +566,12 @@ def _submit_manifest(
     if not remote:
         raise UsageError("a job runs from a commit of its workspace, and this machine names no git server: "
                          "set [machine] remote in its config; the job is not queued")
+    pins = rules_graph.repository_pins if rules_graph is not None else {}
+    waived = manifest.pop("unpinned", None) or {"repositories": [], "reason": ""}  # kept in `source.repositories`
+    unknown = [n for n in waived["repositories"] if n not in pins]
+    if unknown:
+        raise UsageError(f"unpinned {', '.join(unknown)}: queue.toml's [repositories] pins no such repository "
+                         f"(pinned: {', '.join(sorted(pins)) or 'none'}); the job is not queued")
     # Admission control: while the queue is busy only a high job is admitted, at once when approved,
     # else to wait for the decision without starting (`busy_admission`); everything else is refused.
     busy = _busy_now(store, queue_name)
@@ -594,11 +612,12 @@ def _submit_manifest(
                                 has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
                                 max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                 max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20),
-                                token=token)
+                                token=token, read=sorted(set(pins.values())))
     named = rules_graph.repositories if rules_graph is not None else {}
     repos: dict[str, source.Snapshot] = {}
     if snap is not None and named:  # the second repositories' commits (`[repositories]`)
-        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest, token)
+        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest, token,
+                                          pins=pins, unpinned=waived["repositories"])
         if got is None:
             snap = None
         else:
@@ -610,7 +629,11 @@ def _submit_manifest(
                           "commit_s": round(now_ts() - commit_from, 3), **({"recipe": recipe} if recipe else {})}
     manifest["source"] = {**snap.manifest_source(), "machine": machine}
     if repos:
-        manifest["source"]["repositories"] = {n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
+        manifest["source"]["repositories"] = {
+            n: {"env": named[n], **r.manifest_source(),
+                **({} if r.pin is None else {"pinned": False, "unpinned_reason": waived["reason"]}
+                   if n in waived["repositories"] else {"pinned": True})}
+            for n, r in repos.items()}
     try:  # which writes come back as results (`results`)
         unreturned = results.classify_writes(manifest, snap.root)
     except source.GitError as e:
@@ -743,6 +766,11 @@ def _reason_lines(job: dict[str, Any], names: MachineNames) -> list[str]:
         lines.append(f"  {pinned}")
     if reasons.get("allow"):
         lines.append(f"  allowed: {reasons['allow']}")
+    source_of = (job.get("manifest") or {}).get("source") or {}
+    for name, r in sorted((source_of.get("repositories") or {}).items()):
+        if r.get("pinned") is False:
+            lines.append(f"  repository {name}: unpinned, at {str(r.get('base') or r['commit'])[:12]} "
+                         f"({'clean' if r.get('clean') else 'dirty'}), the tree pins {r['pin'][:12]}: {r['unpinned_reason']}")
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
         lines.append(f"  prio: {ch['old']} -> {ch['new']} by {ch['by']}, {fmt_age(now_ts() - float(ch['t']))} ago")
     return lines
@@ -1033,6 +1061,8 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--each-result", action="store_true", help=EACH_RESULT_HELP)
     pr.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP)
     pr.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
+    pr.add_argument("--unpinned", action="append", metavar="NAME", help=UNPINNED_HELP)
+    pr.add_argument("--unpinned-reason", metavar="WHY", help="why (required with --unpinned)")
     pr.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
 
     # submit
@@ -1066,6 +1096,8 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--pin-reason", metavar="WHY", help="why the job is pinned (required with --pin)")
     ps.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
+    ps.add_argument("--unpinned", action="append", metavar="NAME", help=UNPINNED_HELP)
+    ps.add_argument("--unpinned-reason", metavar="WHY", help="why (required with --unpinned)")
     ps.add_argument("--wait", action="store_true")
     ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
     ps.add_argument("--no-notify", action="store_true", help="mail the result to no one")
@@ -1443,6 +1475,7 @@ def cmd_run(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     hist = SubmitHistory(store, queue_name, qcfg)
     defined = _defined_capabilities(store, queue_name)
     raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param), capabilities=defined)
+    _state_unpinned(raw, args)
     manifest, warns = validate_manifest(
         raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
         capabilities=defined,
@@ -1496,6 +1529,7 @@ def cmd_submit(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         raw["pin"] = args.pin
     if args.pin_reason is not None:
         raw["pin_reason"] = args.pin_reason
+    _state_unpinned(raw, args)
 
     pinned = raw.get("pin") is not None
     if pinned:  # refuse before taking and sending the workspace snapshot
