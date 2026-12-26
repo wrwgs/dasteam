@@ -3470,7 +3470,8 @@ class Dispatcher:
 
     def _log_replans(self, st: TickState, started: set[tuple[str, str]]) -> None:
         """Log each shard the plan placed on another host than the last plan that placed it did and
-        that leaves a build behind there (`replan`; the tick event counts the others), and keep where each one still waiting is placed for the next plan."""
+        away from a build asked for or running there (`replan`; the tick event counts the
+        others), and keep where each one still waiting is placed for the next plan."""
         for job_id, sid, last, host, why in st.plan_res.replans:
             self.events.event("replan", st.now, job=job_id, shard=sid, **{"from": last, "to": host}, reason=why)
         waiting = {(j["id"], s["shard_id"]) for j in st.active_jobs for s in j["shards"]

@@ -48,7 +48,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
   logged only on a change, so a wait is attributed to its reasons afterwards.
 - `replan`: a waiting shard is planned on another machine than the last plan that placed it did,
-  and a build it needs was asked for, runs or is done on the machine it left and not on the new one
+  and a build it needs was asked for or runs on the machine it left, whatever the new one has
   (the tick's `replans` counts the other moves): `job`, `shard`, `from`, `to`, and `reason`, why it
   left `from` (`scheduler._Placement._left_why`):
   what its start there waits for (`cpu`, `mem`, `host-build`, `floor`), `replay` (it would finish

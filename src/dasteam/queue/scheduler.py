@@ -2222,8 +2222,9 @@ class PlanResult:
     # build's row there takes it, so it is ordered and ages as that shard does.
     wanted_since: dict[tuple[str, str, str], float] = field(default_factory=dict)
     # For the log only: the shards placed on another host than the last plan's (`plan(planned=...)`)
-    # that leave a build behind there (`_Placement._leaves_build`), each `(job id, shard id, that host,
-    # the one placed on now, why it left)` (`_Placement._left_why`); the others, counted by that reason.
+    # and away from a build asked for or running there (`_Placement._leaves_build`), each
+    # `(job id, shard id, that host, the one placed on now, why it left)` (`_Placement._left_why`);
+    # the others, counted by that reason.
     replans: list[tuple[str, str, str, str, str]] = field(default_factory=list)
     replans_other: dict[str, int] = field(default_factory=dict)
 
@@ -3990,12 +3991,11 @@ class _Placement:
             ),
         )
 
-    def _leaves_build(self, c: CandidateShard, last: str, host: str) -> bool:
-        """Whether a build `c` needs was asked for, runs or is done on `last` and none of these on
-        `host`, as this plan found them."""
-        def has(b: str, h: str) -> bool:
-            return (self.host_builds(c.job_id, b, h) or (None,))[0] in ("pending", "running", "done")
-        return any(has(b, last) and not has(b, host) for b in self._builds_before(c.job_id, c.shard_id))
+    def _leaves_build(self, c: CandidateShard, last: str) -> bool:
+        """Whether a build `c` needs was asked for or runs on `last`, as this plan found it: when `c`
+        moves away, that run may be one no shard uses."""
+        return any((self.host_builds(c.job_id, b, last) or (None,))[0] in ("pending", "running")
+                   for b in self._builds_before(c.job_id, c.shard_id))
 
     def _left_why(self, c: CandidateShard, last: str, host: str,
                   options: Mapping[str, tuple[float, float, float, Any]], pick_from: list[_WorkerState]) -> str:
@@ -4154,7 +4154,7 @@ class _Placement:
             last = self.planned.get(key)
             if last is not None and last != best.host:
                 why = self._left_why(c, last, best.host, options, pick_from)
-                if self._leaves_build(c, last, best.host):
+                if self._leaves_build(c, last):
                     self.plan.res.replans.append((*key, last, best.host, why))
                 else:
                     self.plan.res.replans_other[why] = self.plan.res.replans_other.get(why, 0) + 1

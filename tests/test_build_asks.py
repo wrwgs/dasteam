@@ -157,37 +157,28 @@ class TestReplayCost(unittest.TestCase):
         self.assertNotIn("replay_s", res.placed[("j", "T1")])
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
 
-    def test_a_move_that_leaves_a_build_behind_is_named_and_the_others_counted(self) -> None:
+    def test_a_move_from_no_asked_or_running_build_is_counted_by_reason(self) -> None:
         key = ("j", "T0")
 
         def moves(home_s: float, last: str, *rows: dict[str, Any]) -> tuple[Any, Any]:
             res = self._at(home_s, *rows, planned={key: last})
             return res.replans, res.replans_other
 
-        self.assertEqual((self._at(270.0).replans, self._at(270.0).replans_other), ([], {}))  # planned nowhere before
+        res = self._at(270.0)
+        self.assertEqual((res.replans, res.replans_other), ([], {}))  # planned nowhere before
         self.assertEqual(moves(270.0, COORDINATOR), ([], {}))
-        # B is done on the coordinator, and not on mac2.
-        self.assertEqual(moves(450.0, COORDINATOR), ([(*key, COORDINATOR, "mac2", "cpu")], {}))
-        # mac2 has nothing the coordinator lacks: no B, a B that failed, or a B both have.
+        # B is done on the coordinator, not on mac2: neither way is a build asked for or running left.
+        self.assertEqual(moves(450.0, COORDINATOR), ([], {"cpu": 1}))
         self.assertEqual(moves(270.0, "mac2"), ([], {"replay": 1}))
         self.assertEqual(moves(270.0, "mac2", self._row("failed")), ([], {"host-build-failed": 1}))
-        self.assertEqual(moves(100.0, "mac2", self._row("pending")), ([], {"host-build": 1}))
         self.assertEqual(moves(270.0, "away"), ([], {"gone": 1}))
 
-    def test_a_move_from_an_asked_running_or_done_build_the_new_host_lacks_is_named(self) -> None:
-        # B2 was asked for, runs or is done on mac2 alone; the coordinator is free for T.
-        for state in ("pending", "running", "done", "failed"):
-            job = _job("j", [_spec("B1", kind="build", expected_s=10.0), _spec("B2", kind="build", expected_s=10.0),
-                             _spec("T", after=["B1", "B2"])], states={"B1": "done", "B2": "done"})
-            job["build_hosts"] = [{"build_id": "B1", "host": COORDINATOR, "state": "done", "run": "B1"},
-                                  {"build_id": "B2", "host": "mac2", "state": state, "run": "B2"}]
-            workers = [_view(COORDINATOR, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=900.0))]
-            res = plan(jobs=[job], running=workers[1].running, accounts=Accounts(), history=History([]),
-                       cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers, planned={("j", "T"): "mac2"})
-            self.assertEqual(res.placed[("j", "T")]["host"], COORDINATOR, state)
-            named = [r[:4] for r in res.replans]
-            self.assertEqual(named, [] if state == "failed" else [("j", "T", "mac2", COORDINATOR)], state)
-            self.assertEqual(sum(res.replans_other.values()), 1 if state == "failed" else 0, state)
+    def test_a_move_from_an_asked_or_running_build_is_named_though_the_new_host_has_it(self) -> None:
+        key = ("j", "T0")
+        for state in ("pending", "running"):  # on mac2; B is done on the coordinator
+            res = self._at(100.0, self._row(state), planned={key: "mac2"})
+            self.assertEqual([r[:4] for r in res.replans], [(*key, "mac2", COORDINATOR)], state)
+            self.assertEqual(res.replans_other, {}, state)
 
 
 class TestWithdraw(TempDirCase):
