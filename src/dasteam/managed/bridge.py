@@ -11,7 +11,7 @@ and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/
 the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
 images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and those a
 cross-machine link names (`/host/file`: read or save; `/host/raw`; `/host/list`: a directory), lists host
-subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
+subdirectory names for the add-member picker (`/dirs`) and the models its form suggests (`/models`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
 STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
 never starts a tmux server: it holds only tmux clients, so restarting it detaches viewers and
@@ -52,6 +52,7 @@ from ..file_links import machine_name
 from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
+from .models import ModelSuggestions
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_number, shell_session
 from .tmux import FIELD_SEP, TmuxControlWatcher, TmuxError
 
@@ -742,6 +743,8 @@ class Bridge:
         self.store = store
         self.config = config
         self.mg = managed or Managed(store, config)
+        # What the Add member form suggests as models, with this bridge's kept live answers.
+        self.model_suggestions = ModelSuggestions(store, lambda: self.config.levels, lambda: self.config.managed)
         self.file_only = bool(file_only)
         self._publish_host_service = bool(publish_host_service)
         self._file_token: str | None = secrets.token_urlsafe(24)
@@ -807,6 +810,7 @@ class Bridge:
             return
         self.config_mtime = mtime
         self.config.managed = current.managed
+        self.config.levels = current.levels
         self.config.scratch_root = current.scratch_root
         self.config.files = current.files
         self.config.machine = current.machine
@@ -1330,6 +1334,21 @@ class Bridge:
             return add(name)
         finally:
             lock.release()
+
+    def models(self, req: dict[str, Any]) -> dict[str, Any]:
+        """The models the Add member form suggests (`managed.models`) for `cli`, `proxy` (the LLM
+        gateway, absent or empty: none) and `host` (an execution host of the team, absent or empty:
+        this machine). `live` (`1`): ask the CLI or the gateway now, bounded; without it the answer
+        is immediate and `pending` says that such a call would ask. Only these four fields are read."""
+        unknown = sorted(set(req) - {"cli", "proxy", "host", "live"})
+        if unknown:
+            raise UsageError(f"unknown field {unknown[0]!r} (cli, proxy, host, live)")
+        if any(not isinstance(req.get(k, ""), str) for k in ("cli", "proxy", "host", "live")):
+            raise UsageError("cli, proxy, host and live are strings")
+        if req.get("live", "") not in ("", "0", "1"):
+            raise UsageError("live is 1 or absent")
+        host = self.mg.remote_host(self.mg.team()["topic"], req["host"]) if req.get("host") else None
+        return self.model_suggestions.suggest(req.get("cli"), req.get("proxy") or None, host, live=req.get("live") == "1")
 
     def resolve(self, name: str, path: str) -> Path:
         """`path` absolute, `~`-relative, or relative to member `name`'s working directory (empty:
@@ -2321,6 +2340,7 @@ class HostBridge:
             return
         self.config_mtime = mtime
         self.config.managed = current.managed
+        self.config.levels = current.levels
         self.config.scratch_root = current.scratch_root
         self.config.files = current.files
         self.config.machine = current.machine
@@ -2652,6 +2672,13 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
+                return
+            if path == "/models":
+                try:
+                    # `team` chose the bridge (`_bridge`); the rest is the request
+                    self._json(bridge.models({k: v[0] for k, v in urllib.parse.parse_qs(query).items() if k != "team"}))
+                except (UsageError, ValueError, StoreBusy) as e:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
             if m := re.fullmatch(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):

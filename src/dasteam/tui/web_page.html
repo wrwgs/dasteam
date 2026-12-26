@@ -1324,6 +1324,18 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tdirbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .tdirbar .mono { flex: 1; overflow-wrap: anywhere; }
 .tdirlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 150px; overflow: auto; }
+/* The model field's suggestions: a list under the field, over the rows below it. */
+.taddform .tmodelbox { position: relative; display: flex; }
+.taddform .tmodelbox input { flex: 1; }
+.tmodels { position: absolute; z-index: 2; left: 0; right: 0; top: calc(100% + 3px); max-height: 190px; overflow: auto; display: grid;
+  padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 18px rgb(0 0 0 / .18); }
+.tmodels[hidden] { display: none; }
+.taddform .tmodels button.tmodel { display: flex; gap: 8px; align-items: baseline; width: 100%; border: 0; border-radius: 4px; padding: 3px 6px;
+  background: none; text-align: left; }
+.taddform .tmodels button.tmodel:hover, .taddform .tmodels button.tmodel.on { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.tmodel .tmid { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tmodel .tmlevel { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 2em; text-align: right; }
+.tmodel .tmsrc { color: var(--muted); font-size: 11px; min-width: 8em; text-align: right; white-space: nowrap; }
 /* Shared button feedback: immediate pressed state on every button, busy/disabled spinner while a
    request runs, and visible done/fail state plus a non-blocking toast for effects elsewhere. */
 button { transition: transform 60ms ease, background-color 100ms ease, border-color 100ms ease, color 100ms ease, box-shadow 100ms ease, opacity 100ms ease; }
@@ -7912,7 +7924,10 @@ function addCard(team, choose = null) {
   f.proxy = el("select", { name: "proxy" }, [el("option", { value: "", text: "none" }),
     ...(team.proxies || []).map(x => el("option", { value: x, text: x }))]);
   const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
-  f.cli.addEventListener("change", proxyable); proxyable();
+  // The model suggestions follow the CLI, the gateway and the host (`addModels`).
+  const suggest = () => { if (typeof addModels === "function") addModels(a); };
+  f.cli.addEventListener("change", () => { proxyable(); suggest(); }); proxyable();
+  f.proxy.addEventListener("change", suggest);
   // The first prompt shows the template the host fills in: the team's, else the built-in one.
   const saved = addSaved(team), own = !!team.prompt_template;
   const template = team.prompt_template || team.default_prompt_template || "";
@@ -7921,6 +7936,7 @@ function addCard(team, choose = null) {
   f.prompt.value = saved.prompt === null ? template : saved.prompt;
   f.cwd = input("cwd", { required: "", placeholder: "absolute, a path on the host it runs on", value: saved.cwd });
   const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null,
+              models: [], modelsKey: null, modelsGeneration: 0, modelsOpen: false, modelActive: -1,
               templateName: own ? "the team's template" : "the built-in template (the team has none of its own)" };
   a.promptNote = el("span", { class: "muted" });
   f.prompt.addEventListener("input", () => addPromptNote(a));
@@ -7946,7 +7962,7 @@ function addCard(team, choose = null) {
     el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirWhere, a.dirList, a.dirNote);
   a.picker.hidden = true;
   // The picker lists on the host the member runs on: another choice closes it and forgets its path.
-  f.host.addEventListener("change", () => addForgetBrowse(a));
+  f.host.addEventListener("change", () => { addForgetBrowse(a); suggest(); });
   a.note = el("span", { class: "muted" });
   a.button = el("button", { type: "submit", text: "Add member" });
   a.bridgeNote = el("div", { class: "tnote bad tbridge" });
@@ -7959,7 +7975,8 @@ function addCard(team, choose = null) {
     row("role", input("role", { value: "developer", required: "" })),
     row("Run on", f.host),
     row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), a.picker,
-    row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
+    row("model", typeof addModelField === "function" ? addModelField(a, input) : input("model", { placeholder: "the CLI's default" })),
+    row("LLM gateway", f.proxy),
     row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset, a.promptNote)),
     row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
@@ -7967,6 +7984,75 @@ function addCard(team, choose = null) {
   addPromptNote(a);
   addSync(a, team);
   return a;
+}
+// The model field: free text (empty: the CLI's default) with suggestions under it while it has the
+// focus, narrowed by what is typed. A suggestion is taken with a click, or with the arrow keys and
+// Enter; Escape closes the list and leaves the popup open. Nothing is checked against the list.
+function addModelField(a, input) {
+  const pick = id => { a.f.model.value = id; a.modelsOpen = false; addModelsRender(a); };
+  a.modelPick = pick;
+  // mousedown would take the focus from the field and close the list before the click
+  a.modelList = el("div", { class: "tmodels", role: "listbox", onmousedown: ev => ev.preventDefault() });
+  a.modelList.hidden = true;
+  const open = on => { a.modelsOpen = on; a.modelActive = -1; addModelsRender(a); };
+  const field = input("model", { placeholder: "the CLI's default", autocomplete: "off",
+    onfocus: () => open(true), onblur: () => open(false), oninput: () => open(true),
+    onkeydown: ev => {
+      const shown = a.modelList.hidden ? [] : addModelsShown(a);
+      if (ev.key === "Escape" && !a.modelList.hidden) { ev.stopPropagation(); ev.preventDefault(); open(false); }
+      else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (a.modelList.hidden) { open(true); return; }
+        const n = shown.length;
+        a.modelActive = ev.key === "ArrowDown" ? (a.modelActive + 1) % n : a.modelActive <= 0 ? n - 1 : a.modelActive - 1;
+        addModelsRender(a);
+        const at = a.modelList.children[a.modelActive];
+        if (at && at.scrollIntoView) at.scrollIntoView({ block: "nearest" });
+      } else if (ev.key === "Enter" && shown[a.modelActive]) { ev.preventDefault(); pick(shown[a.modelActive].id); }
+    } });
+  return el("div", { class: "tmodelbox" }, field, a.modelList);
+}
+// The suggestions the field shows: all of them, or those that contain what is typed (case ignored).
+function addModelsShown(a) {
+  const typed = a.f.model.value.trim().toLowerCase();
+  const all = a.models.some(m => m.id.toLowerCase() === typed);  // a taken suggestion narrows nothing
+  return a.models.filter(m => !typed || all || m.id.toLowerCase().includes(typed));
+}
+// One row per suggestion: the model as its CLI takes it, its level if the level table has one, and
+// where it is from: the CLI or gateway answered it now ("live"), a session ran on it ("seen 2.0h
+// ago"), or the level table names it ("levels").
+function addModelsRender(a) {
+  if (!a.modelList) return;
+  const shown = addModelsShown(a), now = Date.now() / 1000;
+  a.modelList.replaceChildren(...shown.map((m, i) => el("button",
+    { type: "button", class: "tmodel" + (i === a.modelActive ? " on" : ""), role: "option", tabindex: "-1", onclick: () => a.modelPick(m.id) },
+    el("span", { class: "tmid mono", text: m.id }), m.level != null ? el("span", { class: "tmlevel", text: "L" + m.level }) : null,
+    el("span", { class: "tmsrc", text: m.source === "seen" && m.seen ? `seen ${age(now - m.seen)} ago` : m.source }))));
+  a.modelList.hidden = !a.modelsOpen || !shown.length;
+}
+// Asks the team's bridge what to suggest for the CLI, gateway and host chosen, when the popup opens
+// and when one of them changes. The first answer is immediate (models seen and the level table's);
+// when it says a live query is pending, a second request waits for that and completes the list.
+// A failure leaves the list as it is: the field takes any text.
+async function addModels(a) {
+  const f = a.f, key = [a.team.topic, f.cli.value, f.proxy.value, f.host.value].join("\n");
+  if (a.modelsKey === key) return;
+  a.modelsKey = key; a.models = []; addModelsRender(a);
+  const generation = ++a.modelsGeneration;
+  const q = { cli: f.cli.value, ...(f.proxy.value ? { proxy: f.proxy.value } : {}), ...(f.host.value ? { host: f.host.value } : {}) };
+  const ask = async live => {
+    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/models`, live ? { ...q, live: "1" } : q);
+    if (generation !== a.modelsGeneration) return null;
+    a.models = (Array.isArray(res.models) ? res.models : []).filter(m => m && typeof m.id === "string" && m.id);
+    addModelsRender(a);
+    return res;
+  };
+  try {
+    const first = await ask(false);
+    if (first && first.pending) await ask(true);
+  } catch (e) {
+    if (generation === a.modelsGeneration) a.modelsKey = null;  // asked again at the next change or opening
+  }
 }
 // Whether the first prompt is the template (sent as none: the host fills it in) or the user's text.
 function addPromptNote(a) {
@@ -8091,6 +8177,7 @@ function addShow(team) {
     term.add.choice.focus();
   };
   term.add = addCard(team, ui.topic ? null : choose);
+  if (typeof addModels === "function") addModels(term.add);
   document.getElementById("addbody").replaceChildren(term.add.box);
   setText("addhost", `runs \`dasteam managed add --team ${team.topic}\` on ${team.host}`);
 }

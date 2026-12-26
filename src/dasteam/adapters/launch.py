@@ -25,7 +25,7 @@ from typing import Any
 
 from ..platform.process import cli_process, cmdline
 from .base import SUPPORTED_CLIS
-from .codex import default_codex_socket
+from .codex import default_codex_socket, list_models
 
 # The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
 # takes as `--proxy=<gateway>`, its first argument only.
@@ -90,6 +90,11 @@ class CliAdapter:
     # environment is the server's, not the client's (`codex -c shell_environment_policy.set.NAME=`,
     # a thread's setting, taken on start and on resume). None: they inherit the CLI's environment.
     tool_env: Callable[[Mapping[str, str]], list[str]] | None = None
+    # How the CLI is asked on this host which models it offers, within the given seconds: the
+    # names its model option takes, in the CLI's order; it raises when it cannot answer. Only for
+    # a session without a gateway (a gateway's list: `[managed.gateways.<name>] models_command`).
+    # None: the CLI has no such query.
+    models_query: Callable[[float], list[str]] | None = None
 
     def is_shared_server(self, pid: int) -> bool:
         """THE predicate of a process shared by sessions: whether `pid` runs this CLI's executable
@@ -161,6 +166,8 @@ ADAPTERS: dict[str, CliAdapter] = {
                                  "when it wakes you, run `msg check --status \"...\"{free}`",
                         connect=lambda: ["--remote", f"unix://{default_codex_socket()}"],
                         tool_env=codex_tool_env,
+                        # The shared server's `model/list`, over its control socket.
+                        models_query=lambda timeout_s: list_models(timeout_s=timeout_s),
                         # Run in the main screen buffer so tmux scrollback and mouse wheel work.
                         default_args=("--no-alt-screen",)),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.

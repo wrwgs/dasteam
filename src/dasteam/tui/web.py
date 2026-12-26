@@ -1266,6 +1266,27 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     except (NotFound, Conflict) as e:
                         self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
                     return
+                elif m := re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/models", path):
+                    # The add-member form's model suggestions: the bridge checks the four fields.
+                    params = urllib.parse.parse_qs(query)
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    if not self._origin_ok(required=False):
+                        self._json({"error": "forbidden origin"}, 403)
+                        return
+                    query_args = {k: params[k][0] for k in ("cli", "proxy", "host", "live") if params.get(k)}
+                    if "host" in query_args and not SSH_HOST_RE.fullmatch(query_args["host"]):
+                        self._json({"error": f"invalid SSH host {query_args['host']!r}"}, 400)
+                        return
+                    try:
+                        code, res = dash.bridge_call(m.group(1).lower(), f"/models?{urllib.parse.urlencode(query_args)}",
+                                                     None, timeout=30.0)
+                        self._json(res, code)
+                    except (NotFound, Conflict) as e:
+                        self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
+                    return
                 elif (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
                     self.close_connection = True
                     self._terminal(m.group(1).lower(), f"/attach/{m.group(2)}", query)

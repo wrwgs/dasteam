@@ -1291,6 +1291,28 @@ class SessionsMixin:
                                   (str(model), clean_effort(efforts.get(sid)), str(sid))).rowcount
             return n
 
+    def seen_models(self, *, cli: str, limit: int = 30) -> list[dict[str, Any]]:
+        """The models sessions of `cli` ran on, as recorded (`set_session_models`), newest first: each
+        `model` once per gateway, with the `effort` and time (`last_seen`) of its latest session and
+        `proxy`, the LLM gateway of the managed member of that name and CLI (None: none, or no
+        managed member). At most `limit` rows (1 to 200). Reads the sessions table only."""
+        limit = max(1, min(int(limit), 200))
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT s.model AS model, s.effort AS effort, MAX(s.last_turn_at, s.heartbeat_at) AS last_seen, "
+                "(SELECT m.proxy FROM managed_members m WHERE lower(m.name) = s.agent AND m.cli = s.cli "
+                " ORDER BY m.created_at DESC LIMIT 1) AS proxy "
+                "FROM sessions s WHERE s.cli = ? AND s.model IS NOT NULL AND s.model != '' "
+                "ORDER BY last_seen DESC, s.session_id", (str(cli),)).fetchall()
+        out: dict[tuple[str, str | None], dict[str, Any]] = {}
+        for r in rows:
+            key = (r["model"], r["proxy"])
+            if key not in out:
+                out[key] = {"model": r["model"], "effort": r["effort"], "last_seen": r["last_seen"], "proxy": r["proxy"]}
+                if len(out) >= limit:
+                    break
+        return list(out.values())
+
     def register_listener(
         self,
         *,
