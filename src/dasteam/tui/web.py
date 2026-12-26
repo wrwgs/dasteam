@@ -38,7 +38,7 @@ from ..config import DasteamConfig, load_config
 from ..daemon import storewatch
 from ..file_links import MACHINE_RE
 from ..managed import websocket
-from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, RAW_CSP, RAW_TYPES
+from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, PROMPT_BODY_MAX, RAW_CSP, RAW_TYPES
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
@@ -1184,6 +1184,17 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body)
+                elif m := re.fullmatch(TERM_RE.pattern + "/prompt", path):
+                    # A member's prompt draft (the chat view's composer): the bridge names the file.
+                    if not secrets.compare_digest(self.headers.get("X-Dasteam-Token") or "", dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    try:
+                        self._file_preview(lambda hdrs: dash.bridge_http(
+                            m.group(1).lower(), f"/prompt/{m.group(2)}", None, timeout=30.0, headers=hdrs,
+                        ))
+                    except (NotFound, Conflict) as e:
+                        self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
                 elif m := re.fullmatch(TERM_RE.pattern + "/md-files", path):
                     given = self.headers.get("X-Dasteam-Token") or ""
                     if not secrets.compare_digest(given, dash.token):
@@ -1388,17 +1399,18 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             path = self.path.split("?", 1)[0]
             control = re.fullmatch(TERM_RE.pattern + "/control", path)
             save = re.fullmatch(TERM_RE.pattern + "/file", path)
+            prompt = re.fullmatch(TERM_RE.pattern + "/prompt", path)
             machine_save = m if (m := FILE_MACHINE_RE.fullmatch(path)) and m.group(1) == "file" else None
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel") and not any((control, save, machine_save, add, shell_open, shell_close)):
+                            "/api/jobs/cancel") and not any((control, save, prompt, machine_save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= (FILE_BODY_MAX if save or machine_save else 2 * SEND_MAX):
+                if not 0 < size <= (FILE_BODY_MAX if save or machine_save else PROMPT_BODY_MAX if prompt else 2 * SEND_MAX):
                     raise UsageError("message too long" if size else "empty request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
@@ -1420,6 +1432,24 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         self._json({"error": str(e)}, 502)
                         return
                     dash.wake.set()
+                    try:
+                        res = json.loads(raw or b"null")
+                    except ValueError:
+                        self._json({"error": f"bridge answered {code}"}, 502)
+                        return
+                    self._json(res, code, etag=_proxy_etag(resp_hdrs.get("ETag"), as_set=True))
+                    return
+                if prompt:
+                    # Only the text and the version read: the member's bridge names the file.
+                    fields = {k: req.get(k) for k in ("text", "version")}
+                    fields["as"] = dash._acting_owner("writing prompt.md")
+                    try:
+                        code, resp_hdrs, raw = dash.bridge_http(
+                            prompt.group(1).lower(), f"/prompt/{prompt.group(2)}", fields, timeout=30.0,
+                        )
+                    except Conflict as e:
+                        self._json({"error": str(e)}, 502)
+                        return
                     try:
                         res = json.loads(raw or b"null")
                     except ValueError:

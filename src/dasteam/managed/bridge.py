@@ -9,7 +9,8 @@ of its own; a request is for the team whose bridge token it carries, and names i
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names (`/file/<NAME>`: read text or save an eligible edit; `/raw/<NAME>`: the
-images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and those a
+images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), a member's prompt
+draft (`/prompt/<NAME>`: read or save the one file the bridge names for that member), and those a
 cross-machine link names (`/host/file`: read or save; `/host/raw`; `/host/list`: a directory), lists host
 subdirectory names for the add-member picker (`/dirs`) and the models its form suggests (`/models`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
@@ -88,6 +89,12 @@ BODY_MAX = 65536
 FILE_MAX = 1 << 20
 # The wire format can use six JSON bytes per UTF-8 byte in the text, plus path and metadata.
 FILE_BODY_MAX = 6 * FILE_MAX + BODY_MAX
+# A member's prompt draft (`/prompt/<NAME>`): the one file `<home>/prompts/<topic>/<member>/prompt.md`
+# on the bridge's host, which the chat view's composer opens, and its largest size.
+PROMPT_DIR = "prompts"
+PROMPT_NAME = "prompt.md"
+PROMPT_MAX = 256 * 1024
+PROMPT_BODY_MAX = 6 * PROMPT_MAX + BODY_MAX
 # The images a Markdown file shows (`/raw/<NAME>`), by extension, and their largest size.
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml"}
@@ -112,6 +119,7 @@ WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
 FILE_PATH = r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)"
+PROMPT_PATH = r"/prompt/([A-Za-z0-9][A-Za-z0-9_-]*)"
 MD_FILES_PATH = re.compile(
     r"/md-files/(?:([A-Za-z0-9][A-Za-z0-9._-]{0,119})/)?([A-Za-z0-9][A-Za-z0-9_-]*)"
 )
@@ -1583,6 +1591,138 @@ class Bridge:
             _log_file_save({"team": member["topic"], "member": member["name"]}, target, data, actor)
         return _saved_response(p, text, data)
 
+    def _prompt_place(self, name: str) -> tuple[dict[str, Any], Path, list[str]]:
+        """Member `name`, the bridge's resolved home, and the directories under it that hold the
+        member's prompt draft: `prompts/<topic>/<member>`, both from the team's record in lower
+        case. The request gives the member's name and nothing else of the path."""
+        member = self.mg.member(name)
+        parts = [PROMPT_DIR, str(member["topic"]).lower(), str(member["name"]).lower()]
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts[1:]):
+            raise UsageError(f"{name} has no prompt file: its team or name is not a directory name")
+        try:
+            home = self.config.home.resolve(strict=True)
+        except (OSError, RuntimeError) as e:
+            raise UsageError(f"cannot resolve {self.config.home}: {e}") from e
+        return member, home, parts
+
+    @staticmethod
+    def _prompt_open(home: Path, parts: list[str], *, create: bool) -> int | None:
+        """The open directory `home/<parts>`, each part opened in its parent without following a
+        link, and made (mode 0700) when `create`; None when it is not there."""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = open_directory(home)
+        try:
+            for part in parts:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                try:
+                    next_fd = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if create:
+                        raise
+                    os.close(fd)
+                    return None
+                os.close(fd)
+                fd = next_fd
+            return fd
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _prompt_read(path: Path, parent_fd: int | None) -> bytes:
+        """The draft's bytes: none while there is no file. A link, a special file, a file over
+        PROMPT_MAX or one that is not UTF-8 text is refused."""
+        if parent_fd is None:
+            return b""
+        try:
+            _st, data = read_regular_file(path, PROMPT_MAX, parent_fd=parent_fd)
+        except FileNotFoundError:
+            return b""
+        if len(data) > PROMPT_MAX:
+            raise UsageError(f"{path} is larger than {PROMPT_MAX >> 10} KiB")
+        check_file_text(path, data)
+        return data
+
+    def prompt_response(self, name: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """Member `name`'s prompt draft and its ETag, as `file_response` answers for a file; the
+        payload is None when `if_none_match` matches. No file yet is the empty draft. The file is
+        on this host, also for a member with an execution host: it is the draft of the person at
+        the page, and the member's CLI never reads it."""
+        _member, home, parts = self._prompt_place(name)
+        path = home.joinpath(*parts) / PROMPT_NAME
+        try:
+            fd = self._prompt_open(home, parts, create=False)
+            try:
+                data = self._prompt_read(path, fd)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        except OSError as e:
+            raise UsageError(f"cannot read {path}: {e.strerror}") from e
+        digest = hashlib.sha256(data).hexdigest()
+        etag = _file_etag(path, len(data), False, digest, None)
+        if _etag_matches(if_none_match, etag):
+            return etag, None
+        return etag, {"path": str(path), "size": len(data), "truncated": False,
+                      "text": data.decode("utf-8"), "version": digest}
+
+    def save_prompt(self, name: str, req: dict[str, Any]) -> dict[str, Any]:
+        """Write member `name`'s prompt draft (`text`) if it still is `version`, the digest the page
+        read (no file: that of the empty text). Only `text`, `version` and `as` are read: the
+        bridge names the file."""
+        text, version, actor = (req.get(k) for k in ("text", "version", "as"))
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
+            raise UsageError("a file version is required")
+        if not isinstance(actor, str) or not actor:
+            raise UsageError("a dashboard user is required")
+        actor = owner_name(actor)
+        if not isinstance(text, str):
+            raise UsageError("text is a string")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise UsageError("saved text must be valid UTF-8") from e
+        if len(data) > PROMPT_MAX:
+            raise UsageError(f"{PROMPT_NAME} is larger than {PROMPT_MAX >> 10} KiB")
+        with self._file_save_lock:
+            member, home, parts = self._prompt_place(name)
+            path = home.joinpath(*parts) / PROMPT_NAME
+            check_file_text(path, data)
+            try:
+                fd = self._prompt_open(home, parts, create=True)
+                assert fd is not None
+                try:
+                    if hashlib.sha256(self._prompt_read(path, fd)).hexdigest() != version:
+                        raise Conflict(f"{path} changed since it was read")
+                    temp = ".dasteam-save-" + secrets.token_hex(16)
+                    out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                    try:
+                        with os.fdopen(out, "wb") as output:
+                            output.write(data)
+                            output.flush()
+                            os.fsync(out)
+                        # The rename replaces a link put there meanwhile; it does not follow it.
+                        os.replace(temp, PROMPT_NAME, src_dir_fd=fd, dst_dir_fd=fd)
+                    except BaseException:
+                        try:
+                            os.unlink(temp, dir_fd=fd)
+                        except FileNotFoundError:
+                            pass
+                        raise
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                raise UsageError(f"cannot save {path}: {e.strerror}") from e
+            _log_file_save({"team": member["topic"], "member": member["name"]}, path, data, actor)
+        return _saved_response(path, text, data)
+
     def raw(self, name: str, path: str) -> tuple[str, bytes]:
         """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type and bytes."""
         ctype = RAW_TYPES.get(Path(path).suffix.lower())
@@ -2707,6 +2847,18 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 except (UsageError, StoreBusy) as e:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
+            if m := re.fullmatch(PROMPT_PATH, path):
+                try:
+                    etag, payload = bridge.prompt_response(m.group(1), if_none_match=self.headers.get("If-None-Match"))
+                    if payload is None:
+                        self._not_modified(etag)
+                    else:
+                        self._json(payload, etag=etag)
+                except NotFound as e:
+                    self._json({"error": str(e)}, 404)
+                except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
+                return
             if md_match:
                 params = urllib.parse.parse_qs(query)
                 raw_since = (params.get("since") or [""])[0]
@@ -2763,9 +2915,10 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             elif (bridge := self._bridge()) is None:
                 return
             save = re.fullmatch(FILE_PATH, path)
+            prompt = re.fullmatch(PROMPT_PATH, path)
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= (FILE_BODY_MAX if save or host_save else BODY_MAX):
+                if not 0 < size <= (FILE_BODY_MAX if save or host_save else PROMPT_BODY_MAX if prompt else BODY_MAX):
                     raise UsageError("empty or too long request")
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
@@ -2776,6 +2929,9 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     saved = served.save_host_file(req) if host_save else bridge.save_file(save.group(1), req)
                     etag = _file_etag(Path(saved["path"]), saved["size"], False, saved["version"], None)
                     self._json(saved, etag=etag)
+                elif prompt:
+                    saved = bridge.save_prompt(prompt.group(1), req)
+                    self._json(saved, etag=_file_etag(Path(saved["path"]), saved["size"], False, saved["version"], None))
                 elif path == "/add":
                     self._json(bridge.add(req))
                 elif path == "/shells":

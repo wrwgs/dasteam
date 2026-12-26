@@ -1227,6 +1227,38 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   padding: 0; margin: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; line-height: 21px; box-sizing: border-box; }
 .tchat-composer .tchat-input:focus-visible { outline: 0; }
 .tchat-composer .tchat-input::placeholder { color: var(--muted); }
+.tchat-composer .tchat-input[hidden] { display: none; }
+/* A long text that came from prompt.md: its first lines, and a chip that says what the box holds. */
+.tchat-fold { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.tchat-fold[hidden], .tchat-fold-head[hidden] { display: none; }
+.tchat-fold-head { margin: 0; max-height: 63px; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 21px;
+  color: var(--text); }
+.tchat-fold-chip { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; align-self: flex-start; max-width: 100%; box-sizing: border-box;
+  border: 1px solid var(--tchat-edge); background: var(--chip); color: var(--text); border-radius: 8px; padding: 2px 10px; font-size: 12px; }
+.tchat-fold-label { font-family: var(--mono); font-size: 11.5px; }
+/* The prompt.md editor: a card over the chat view, the member's draft in a large monospace box. */
+.tchat { position: relative; }
+.tchat-prompt { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px;
+  background: var(--panel); min-width: 0; min-height: 0; }
+.tchat-prompt[hidden], .tchat-prompt-status[hidden], .tchat-prompt-edit[hidden], .tchat-prompt-view[hidden] { display: none; }
+.tchat-prompt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex: none; min-width: 0; }
+.tchat-prompt-title { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Under the buttons, on a line of its own: the file's size and where it is, for the owner's own editor. */
+.tchat-prompt-info { order: 1; flex: 1 1 100%; min-width: 0; color: var(--tchat-soft); font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; user-select: text; }
+.tchat button.tchat-pbtn { flex: none; height: 28px; padding: 0 10px; border: 1px solid var(--tchat-edge); border-radius: 6px; background: var(--chip); color: var(--text);
+  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.tchat button.tchat-pbtn:hover:not(:disabled) { border-color: var(--accent); }
+.tchat button.tchat-pbtn:disabled { opacity: .5; cursor: default; }
+.tchat button.tchat-pbtn[aria-pressed="true"] { border-color: var(--accent); }
+.tchat button.tchat-pbtn.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.tchat button.tchat-pbtn.x { width: 28px; padding: 0; font-size: 16px; font-weight: 400; line-height: 1; }
+.tchat-prompt-status { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; flex: none; padding: 4px 10px; font-size: 12px; color: var(--text);
+  background: color-mix(in srgb, var(--yellow) 16%, var(--panel)); border: 1px solid var(--yellow); border-left-width: 4px; border-radius: 8px; }
+.tchat-prompt-edit, .tchat-prompt-view { flex: 1 1 auto; min-height: 0; width: 100%; box-sizing: border-box; border: 1px solid var(--tchat-edge); border-radius: 10px;
+  background: var(--bg); color: var(--text); padding: 10px 12px; overflow: auto; }
+.tchat-prompt-edit { resize: none; font-family: var(--mono); font-size: 13px; line-height: 1.5; tab-size: 2; }
+.tchat-prompt-edit:focus-visible { outline: 0; border-color: var(--accent); }
 .tchat-composer-row { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: -6px; }
 .tchat button.tchat-ib { flex: none; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0;
   border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
@@ -6696,11 +6728,13 @@ function termChatIcon(name, size) {
     up: [["path", { d: "M12 19V5M6 11l6-6 6 6" }]],
     stop: [["rect", { x: "7", y: "7", width: "10", height: "10", rx: "1.5", fill: "currentColor" }]],
     mic: [["rect", { x: "9", y: "3", width: "6", height: "11", rx: "3" }], ["path", { d: "M5 11a7 7 0 0 0 14 0" }], ["path", { d: "M12 18v3" }]],
+    // A document with a small pencil: the member's prompt.md.
+    prompt: [["path", { d: "M10 21H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v2" }], ["path", { d: "M14 3v5h5" }], ["path", { d: "M18.5 12.5l3 3L15 22h-3v-3z" }]],
   };
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   for (const [k, v] of Object.entries({ class: name === "spin" ? "tchat-svg tchat-spin" : "tchat-svg", width: px, height: px, viewBox: "0 0 24 24",
-    fill: "none", stroke: "currentColor", "stroke-width": name === "spin" ? "2.5" : "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    fill: "none", stroke: "currentColor", "stroke-width": name === "spin" ? "2.5" : name === "prompt" ? "1.6" : "2", "stroke-linecap": "round", "stroke-linejoin": "round",
     "aria-hidden": "true" })) svg.setAttribute(k, v);
   for (const [tag, attrs] of shapes[name] || shapes.note) {
     const n = document.createElementNS(ns, tag);
@@ -7390,6 +7424,7 @@ function termChatPrimaryMode(c) {
 function termChatComposerSync(c) {
   const box = c.chatInput, b = c.chatSendBtn;
   if (!box || !b) return;
+  if (c.chatFold) termChatFoldSync(c);
   if (box.style && typeof box.scrollHeight === "number") {
     box.style.height = "auto";
     box.style.height = Math.min(box.scrollHeight, CHAT_BOX_MAX_PX) + "px";
@@ -7517,6 +7552,346 @@ function termChatApply(c, msg) {
     termChatUpdateWork(c);
   }
 }
+// The composer's prompt.md button (docs/dashboard.md, "prompt.md"): the member's prompt draft is one
+// file that the member's bridge names (`term/<topic>/<NAME>/prompt`: read, and write with the version
+// read). The button opens it in a card over the chat view; closing the card puts its text into the
+// composer and empties the file. Nothing is sent before Send.
+const PROMPT_BUTTON_TEXT = "Write the prompt in prompt.md";
+const PROMPT_FOLD_LINES = 12;   // an inserted text longer than this shows folded in the composer
+const PROMPT_HEAD_LINES = 3;    // the lines a folded text shows
+const PROMPT_SAVE_MS = 800;     // the card's text is written this long after the last key
+const PROMPT_POLL_MS = 2500;    // how often an open card looks at the file
+const PROMPT_CHANGED_TEXT = "changed on disk";
+function termPromptSize(text) {
+  const n = new TextEncoder().encode(text).length;
+  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+}
+function termPromptLines(text) {
+  const lines = String(text).split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+// The composer's folded form: a text from prompt.md of more than PROMPT_FOLD_LINES lines shows its
+// first lines and a chip (`prompt.md · 148 lines · 6.2 KB`, Show all, Edit). The box holds all of it.
+function termChatFoldSync(c) {
+  const box = c.chatInput;
+  if (!box || !c.chatFold) return;
+  const text = String(box.value || "");
+  if (!text) { c.chatFromPrompt = false; c.chatFoldOpen = false; }
+  const lines = termPromptLines(text);
+  const long = Boolean(c.chatFromPrompt) && lines.length > PROMPT_FOLD_LINES;
+  const folded = long && !c.chatFoldOpen;
+  c.chatFold.hidden = !long;
+  box.hidden = folded;
+  c.chatFoldHead.hidden = !folded;
+  if (!long) return;
+  c.chatFoldHead.textContent = folded ? lines.slice(0, PROMPT_HEAD_LINES).join("\n") : "";
+  c.chatFoldLabel.textContent = `prompt.md · ${lines.length} lines · ${termPromptSize(text)}`;
+  c.chatFoldAll.textContent = folded ? "Show all" : "Show less";
+}
+function termPromptMount(c) {
+  c.chatPromptBtn = el("button", { type: "button", class: "tchat-ib", title: PROMPT_BUTTON_TEXT, "aria-label": PROMPT_BUTTON_TEXT,
+    onclick: () => termPromptOpen(c) }, termChatIcon("prompt", 16));
+  c.chatFoldHead = el("pre", { class: "tchat-fold-head" });
+  c.chatFoldLabel = el("span", { class: "tchat-fold-label" });
+  c.chatFoldAll = el("button", { type: "button", class: "tchat-qact", text: "Show all", onclick: () => {
+    c.chatFoldOpen = !c.chatFoldOpen;
+    termChatComposerSync(c);
+    if (c.chatFoldOpen && typeof c.chatInput.focus === "function") c.chatInput.focus();
+  } });
+  c.chatFoldEdit = el("button", { type: "button", class: "tchat-qact", text: "Edit", title: "Open the text in prompt.md again", onclick: () => termPromptOpen(c) });
+  c.chatFold = el("div", { class: "tchat-fold", hidden: true }, c.chatFoldHead,
+    el("div", { class: "tchat-fold-chip" }, c.chatFoldLabel, c.chatFoldAll, c.chatFoldEdit));
+  c.chatFold.hidden = true;
+  c.promptInfo = el("span", { class: "tchat-prompt-info" });
+  c.promptMode = el("button", { type: "button", class: "tchat-pbtn", text: "Preview", title: "Show the text as rendered Markdown", "aria-pressed": "false",
+    onclick: () => termPromptPreview(c) });
+  c.promptKeep = el("button", { type: "button", class: "tchat-pbtn", text: "Close without inserting",
+    title: "Close the card; the text stays in prompt.md", onclick: () => termPromptKeep(c) });
+  c.promptInsert = el("button", { type: "button", class: "tchat-pbtn primary", text: "Insert",
+    title: "Put the text into the message box and empty prompt.md (⌘/Ctrl+Enter)", onclick: () => termPromptInsert(c) });
+  c.promptX = el("button", { type: "button", class: "tchat-pbtn x", text: "×", title: "Close and insert", "aria-label": "Close and insert",
+    onclick: () => termPromptInsert(c) });
+  c.promptStatus = el("div", { class: "tchat-prompt-status", role: "status", hidden: true });
+  c.promptStatus.hidden = true;
+  c.promptEdit = el("textarea", { class: "tchat-prompt-edit", "aria-label": "prompt.md of " + (c.name || "the member"), wrap: "soft", spellcheck: "false",
+    autocapitalize: "off",
+    oninput: () => termPromptEdited(c),
+    onkeydown: ev => {
+      const insert = ev.key === "Escape" || (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey));
+      if (!insert) return;
+      ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      termPromptInsert(c);
+    } });
+  c.promptView = el("div", { class: "tchat-prompt-view", hidden: true });
+  c.promptView.hidden = true;
+  c.promptPane = el("div", { class: "tchat-prompt", role: "group", "aria-label": "prompt.md of " + (c.name || "the member"), hidden: true },
+    el("div", { class: "tchat-prompt-head" }, el("span", { class: "tchat-prompt-title", text: "prompt.md · " + (c.name || "") }), c.promptInfo,
+      c.promptMode, c.promptKeep, c.promptInsert, c.promptX),
+    c.promptStatus, c.promptEdit, c.promptView);
+  c.promptPane.hidden = true;
+  c.prompt = null;
+  return { button: [c.chatPromptBtn], fold: [c.chatFold], pane: [c.promptPane] };
+}
+// The file as the bridge has it: `{ notModified, etag, res }`, `res` with `path`, `text` and `version`.
+async function termPromptFetch(c, etag) {
+  const headers = { "X-Dasteam-Token": snap.token };
+  if (etag) headers["If-None-Match"] = etag;
+  const r = await fetch(c.path + "/prompt", { headers });
+  const next = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
+  if (r.status === 304) return { notModified: true, etag: next || etag };
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
+  return { notModified: false, etag: next, res };
+}
+async function termPromptWrite(c, text, version) {
+  const r = await fetch(c.path + "/prompt", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ text, version }) });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
+  return { res, etag: r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null };
+}
+// Writes `text` as the file, one write at a time. `force`: over a file that changed meanwhile.
+async function termPromptPut(c, p, text, force) {
+  while (p.writing) { try { await p.writing; } catch (e) {} }
+  const run = (async () => {
+    try { return await termPromptWrite(c, text, p.version); } catch (e) {
+      if (!force || e.status !== 409) throw e;
+      const got = await termPromptFetch(c, null);
+      if (!got.res || !got.res.version) throw e;
+      return await termPromptWrite(c, text, got.res.version);
+    }
+  })();
+  p.writing = run;
+  try {
+    const done = await run;
+    Object.assign(p, { base: text, version: done.res.version, etag: done.etag, path: done.res.path || p.path, disk: null });
+    return done;
+  } finally { if (p.writing === run) p.writing = null; }
+}
+function termPromptShowInfo(c) {
+  const p = c.prompt;
+  if (!p) return;
+  const text = String(c.promptEdit.value || ""), n = termPromptLines(text).length;
+  c.promptInfo.textContent = p.loading ? "loading…" : `${text ? n : 0} ${n === 1 && text ? "line" : "lines"} · ${termPromptSize(text)}` + (p.path ? ` · ${p.path}` : "");
+  c.promptInfo.title = p.path || "";
+}
+function termPromptSay(c, text, actions) {
+  c.promptStatus.replaceChildren(el("span", { text }), ...(actions || []));
+  c.promptStatus.hidden = !text;
+}
+function termPromptChanged(c) {
+  const p = c.prompt;
+  if (!p) return;
+  p.conflict = true;
+  termPromptSay(c, PROMPT_CHANGED_TEXT, [
+    el("button", { type: "button", class: "tchat-qact", text: "Reload", title: "Show the file as it is on disk; the text here is dropped", onclick: () => termPromptReload(c) }),
+    el("button", { type: "button", class: "tchat-qact", text: "Keep mine", title: "Write the text here over the file", onclick: () => termPromptOverwrite(c) }),
+  ]);
+}
+// The card shows the file's text: after opening, and when the file changed and the card's text was not edited.
+function termPromptAdopt(c, res, etag) {
+  const p = c.prompt, box = c.promptEdit, top = box.scrollTop;
+  Object.assign(p, { base: res.text, version: res.version, etag, path: res.path || p.path, conflict: false, disk: null });
+  box.value = res.text;
+  box.scrollTop = top;
+  termPromptSay(c, "");
+  termPromptShowInfo(c);
+  if (p.preview) termPromptRenderView(c);
+}
+function termPromptTimer(c, key, ms, run) {
+  const p = c.prompt;
+  if (!p) return;
+  if (p[key] != null && typeof clearTimeout === "function") clearTimeout(p[key]);
+  p[key] = typeof setTimeout === "function" ? setTimeout(() => { if (c.prompt === p) { p[key] = null; run(); } }, ms) : null;
+}
+function termPromptEdited(c) {
+  termPromptShowInfo(c);
+  termPromptTimer(c, "saveTimer", PROMPT_SAVE_MS, () => termPromptSave(c));
+}
+// Writes the card's text when it differs from the file's. A file that changed meanwhile is not written over.
+async function termPromptSave(c) {
+  const p = c.prompt;
+  if (!p || p.loading || p.failed || p.conflict || p.closing) return;
+  const text = String(c.promptEdit.value || "");
+  if (text === p.base) return;
+  try {
+    await termPromptPut(c, p, text, false);
+    if (c.prompt !== p) return;
+    termPromptSay(c, "");
+    if (String(c.promptEdit.value || "") !== text) termPromptEdited(c);
+  } catch (e) {
+    if (c.prompt !== p) return;
+    if (e.status === 409) termPromptChanged(c);
+    else termPromptSay(c, "not saved: " + String(e.message || e));
+  }
+}
+// Looks at the file: the card follows it while its own text is unedited, and says so when it is not.
+async function termPromptPoll(c) {
+  const p = c.prompt;
+  if (!p) return;
+  try {
+    const hidden = typeof document !== "undefined" && document.visibilityState && document.visibilityState !== "visible";
+    if (p.loading || p.failed || p.closing || p.writing || hidden) return;
+    const got = await termPromptFetch(c, p.etag);
+    if (c.prompt !== p || p.closing || p.writing) return;
+    if (got.notModified) return;
+    const res = got.res;
+    if (!res || typeof res.text !== "string" || !res.version) return;
+    if (res.text === p.base) {
+      Object.assign(p, { version: res.version, etag: got.etag });
+      if (p.conflict) { p.conflict = false; p.disk = null; termPromptSay(c, ""); termPromptEdited(c); }
+    } else if (String(c.promptEdit.value || "") === p.base && !p.conflict) termPromptAdopt(c, res, got.etag);
+    else { p.disk = { res, etag: got.etag }; p.etag = got.etag; if (!p.conflict) termPromptChanged(c); }
+  } catch (e) {
+    // A bridge that does not answer now is asked again.
+  } finally {
+    if (c.prompt === p) termPromptTimer(c, "pollTimer", PROMPT_POLL_MS, () => termPromptPoll(c));
+  }
+}
+async function termPromptReload(c) {
+  const p = c.prompt;
+  if (!p) return;
+  try {
+    const got = await termPromptFetch(c, null);
+    if (c.prompt !== p) return;
+    if (!got.res || !got.res.version) throw new Error((got.res && got.res.edit_error) || "prompt.md cannot be read");
+    termPromptAdopt(c, got.res, got.etag);
+  } catch (e) {
+    if (c.prompt === p) termPromptSay(c, "not reloaded: " + String(e.message || e));
+  }
+}
+async function termPromptOverwrite(c) {
+  const p = c.prompt;
+  if (!p) return;
+  try {
+    await termPromptPut(c, p, String(c.promptEdit.value || ""), true);
+    if (c.prompt !== p) return;
+    p.conflict = false;
+    termPromptSay(c, "");
+  } catch (e) {
+    if (c.prompt === p) termPromptSay(c, "not saved: " + String(e.message || e));
+  }
+}
+function termPromptRenderView(c) {
+  c.promptView.replaceChildren(termChatSafeMarkdown(String(c.promptEdit.value || "")));
+}
+// Preview: the text as rendered Markdown, by the page's own renderer; the text box again on the next click.
+function termPromptPreview(c) {
+  const p = c.prompt;
+  if (!p) return;
+  p.preview = !p.preview;
+  c.promptMode.setAttribute("aria-pressed", String(p.preview));
+  c.promptEdit.hidden = p.preview;
+  c.promptView.hidden = !p.preview;
+  if (!p.preview) { c.promptView.replaceChildren(); if (typeof c.promptEdit.focus === "function") c.promptEdit.focus(); return; }
+  termPromptRenderView(c);
+  if (typeof qMdReady !== "undefined" && !qMdReady && typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
+    loadQuestionMarkdown().then(() => { if (c.prompt === p && p.preview) termPromptRenderView(c); }, () => {});
+  }
+}
+// The button: the card opens with the file's text. What the composer holds is appended to the file
+// first and the composer is cleared once the file has it, so nothing is lost.
+async function termPromptOpen(c) {
+  if (c.prompt) { if (typeof c.promptEdit.focus === "function") c.promptEdit.focus(); return; }
+  const draft = String(c.chatInput.value || "");
+  const p = c.prompt = { base: "", version: null, etag: null, path: "", loading: true, failed: false, conflict: false, closing: false, preview: false,
+                         writing: null, disk: null, saveTimer: null, pollTimer: null };
+  const box = c.promptEdit;
+  box.value = "";
+  box.readOnly = true;
+  box.hidden = false;
+  c.promptView.hidden = true;
+  c.promptView.replaceChildren();
+  c.promptMode.setAttribute("aria-pressed", "false");
+  termPromptSay(c, "");
+  c.promptPane.hidden = false;
+  termPromptShowInfo(c);
+  try {
+    const got = await termPromptFetch(c, null);
+    if (c.prompt !== p) return;
+    if (!got.res || !got.res.version) throw new Error((got.res && got.res.edit_error) || "prompt.md cannot be written");
+    Object.assign(p, { base: got.res.text, version: got.res.version, etag: got.etag, path: got.res.path || "" });
+    let res = got.res, etag = got.etag;
+    if (draft.trim()) {
+      const text = res.text + (res.text && !res.text.endsWith("\n") ? "\n" : "") + draft;
+      const done = await termPromptPut(c, p, text, true);
+      if (c.prompt !== p) return;
+      res = done.res; etag = done.etag;
+      if (String(c.chatInput.value || "") === draft) { c.chatInput.value = ""; termChatComposerSync(c); }
+    }
+    p.loading = false;
+    termPromptAdopt(c, res, etag);
+    box.readOnly = false;
+    if (typeof box.focus === "function") box.focus();
+    if (typeof box.setSelectionRange === "function") box.setSelectionRange(box.value.length, box.value.length);
+    termPromptTimer(c, "pollTimer", PROMPT_POLL_MS, () => termPromptPoll(c));
+  } catch (e) {
+    if (c.prompt !== p) return;
+    Object.assign(p, { loading: false, failed: true });
+    c.promptInfo.textContent = "";
+    termPromptSay(c, "prompt.md did not open: " + String(e.message || e));
+  }
+}
+function termPromptClose(c) {
+  const p = c.prompt;
+  if (!p) return;
+  for (const key of ["saveTimer", "pollTimer"]) if (p[key] != null && typeof clearTimeout === "function") clearTimeout(p[key]);
+  c.prompt = null;
+  c.promptPane.hidden = true;
+  c.promptEdit.value = "";
+  c.promptView.replaceChildren();
+  termPromptSay(c, "");
+  if (!c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
+  else if (c.chatSendBtn && typeof c.chatSendBtn.focus === "function") c.chatSendBtn.focus();
+}
+// Insert (also the card's ×, Esc and ⌘/Ctrl+Enter): the card's text replaces the composer's, the file
+// is emptied and the card closes. An empty text inserts nothing. The text stays in the card when the
+// file cannot be emptied: it would be in two places, and the next opening would append it to itself.
+async function termPromptInsert(c) {
+  const p = c.prompt;
+  if (!p || p.closing || p.loading) return;
+  if (p.failed) { termPromptClose(c); return; }
+  const text = String(c.promptEdit.value || "").replace(/\s+$/, "");
+  p.closing = true;
+  c.promptEdit.readOnly = true;
+  try {
+    if (text || p.base || p.conflict) await termPromptPut(c, p, "", true);
+  } catch (e) {
+    if (c.prompt !== p) return;
+    p.closing = false;
+    c.promptEdit.readOnly = false;
+    termPromptSay(c, "not inserted, prompt.md could not be emptied: " + String(e.message || e));
+    return;
+  }
+  if (c.prompt !== p) return;
+  if (text) {
+    c.chatInput.value = text;
+    c.chatFromPrompt = true;
+    c.chatFoldOpen = false;
+  }
+  termChatComposerSync(c);
+  termPromptClose(c);
+}
+// Close without inserting: the card's text is written to the file and stays there for the next opening.
+async function termPromptKeep(c) {
+  const p = c.prompt;
+  if (!p || p.closing || p.loading) return;
+  if (p.failed) { termPromptClose(c); return; }
+  if (p.conflict) return;  // Reload or Keep mine first: one of the two texts would be lost
+  p.closing = true;
+  try {
+    if (String(c.promptEdit.value || "") !== p.base) await termPromptPut(c, p, String(c.promptEdit.value || ""), false);
+  } catch (e) {
+    if (c.prompt !== p) return;
+    p.closing = false;
+    if (e.status === 409) termPromptChanged(c);
+    else termPromptSay(c, "not saved: " + String(e.message || e));
+    return;
+  }
+  if (c.prompt === p) termPromptClose(c);
+}
 function termChatClear(c) {
   c.chatAvailable = false;
   c.chatWaiting = false;
@@ -7579,16 +7954,19 @@ function termChatMount(c) {
     onclick: () => speechToggle(c, true) }, termChatIcon("mic", 16));
   speechShow(c.chatMic, false, true);
   if (support.why) { c.chatMic.title = support.why; c.chatMic.disabled = true; }
+  // The prompt.md button, its card and the composer's chip (termPromptMount): the composer's own parts.
+  const prompt = typeof termPromptMount === "function" ? termPromptMount(c) : { button: [], fold: [], pane: [] };
   c.chatMeter = el("span", { class: "tchat-meter", "aria-hidden": "true" }, ...[0, 1, 2, 3, 4].map(() => el("i")));
   c.chatMicTime = el("span", { text: "0:00" });
   c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
   c.chatMicInfo.hidden = true;
   c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
-  c.chatPane = el("div", { class: "tchat", hidden: true },
+  // The prompt.md card lies over the whole pane (it is placed, not in the pane's flow).
+  c.chatPane = el("div", { class: "tchat", hidden: true }, ...prompt.pane,
     el("div", { class: "tchat-body" }, c.chatLog, c.chatPill), c.chatWait,
-    el("div", { class: "tchat-composer" }, c.chatInput,
-      el("div", { class: "tchat-composer-row" }, c.chatMic, c.chatMicInfo, el("span", { class: "tchat-grow" }), c.chatHint, c.chatSendBtn)));
+    el("div", { class: "tchat-composer" }, c.chatInput, ...prompt.fold,
+      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, c.chatMicInfo, el("span", { class: "tchat-grow" }), c.chatHint, c.chatSendBtn)));
   c.chatPrimary = null;
   termChatComposerSync(c);
   c.chatPane.hidden = true;

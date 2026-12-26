@@ -1336,9 +1336,12 @@ const questionMarkdownHtml = () => "";
 const recs = [];
 class FakeRec { constructor() { recs.push(this); } start() { this.on = true; } stop() { this.on = false; this.onend(); } abort() { this.on = false; } }
 const window = { SpeechRecognition: FakeRec, isSecureContext: true };
+// The page's requests, for the composer's prompt.md: the test puts a bridge here.
+let fetch = null;
+const snap = { token: "tok" };
 const speechFrom = page.indexOf("let speechLang = null"), speechTo = page.indexOf("async function termPost(");
 assert.ok(speechFrom > 0 && speechTo > speechFrom, "the speech block must be found in the page");
-eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept };");
+eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1940,6 +1943,188 @@ assert.equal(k.mic.hidden, false);
 // Durations as the design writes them.
 assert.deepEqual([0.1, 2.1, 9.96, 14, 59.6, 62, 3725].map(T.termChatDur), ["0.1s", "2.1s", "10s", "14s", "1m 00s", "1m 02s", "62m 05s"]);
 assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
+
+// The composer's prompt.md button: the member's draft file in a card over the chat view; closing the
+// card puts its text into the composer and empties the file.
+(async () => {
+  const sha = t => require("node:crypto").createHash("sha256").update(t).digest("hex");
+  const disk = { text: "saved earlier\n", path: "/home/prompts/dasteam/pluto/prompt.md", log: [], down: false };
+  const tag = () => '"' + sha(disk.text) + '"';
+  fetch = async (url, opts = {}) => {
+    disk.log.push([opts.method || "GET", url]);
+    assert.equal(opts.headers["X-Dasteam-Token"], "tok", "every request carries the page's token");
+    const answer = (status, body) => ({ status, ok: status >= 200 && status < 300, statusText: String(status),
+      headers: { get: k => (k === "ETag" ? tag() : null) }, json: async () => body });
+    if (disk.down) return answer(503, { error: "the bridge does not answer" });
+    if (opts.method === "POST") {
+      const req = JSON.parse(opts.body);
+      assert.deepEqual(Object.keys(req), ["text", "version"], "the page names no path: the bridge does");
+      if (req.version !== sha(disk.text)) return answer(409, { error: "changed since it was read" });
+      disk.text = req.text;
+      return answer(200, { path: disk.path, text: disk.text, version: sha(disk.text), size: disk.text.length });
+    }
+    if (opts.headers["If-None-Match"] === tag()) return answer(304, null);
+    return answer(200, { path: disk.path, text: disk.text, version: sha(disk.text), size: disk.text.length });
+  };
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
+  const p = card("Pluto");
+  p.path = "term/dasteam/Pluto";
+  T.termChatApply(p, { available: true, cli: "claude", input: INPUT.claude });
+  const row = p.chatPane.all().find(n => n.className === "tchat-composer-row");
+  // The button: in the composer, left of the Mic; a document with a pencil, named by its tooltip.
+  assert.deepEqual(row.children.slice(0, 2), [p.chatPromptBtn, p.chatMic]);
+  assert.deepEqual([p.chatPromptBtn.title, p.chatPromptBtn.getAttribute("aria-label"), p.chatPromptBtn.className, p.chatPromptBtn.children[0].getAttribute("data-icon")],
+                   ["Write the prompt in prompt.md", "Write the prompt in prompt.md", "tchat-ib", "prompt"]);
+  assert.deepEqual([p.promptPane.hidden, p.chatFold.hidden], [true, true]);
+
+  // A click: what the composer holds is appended to the file first, the composer is cleared, and the
+  // card shows the file. The header names the file and the member; nothing is sent.
+  sent.length = 0;
+  p.chatInput.value = "a line typed in the box";
+  p.chatPromptBtn.click();
+  await settle();
+  assert.equal(disk.text, "saved earlier\na line typed in the box");
+  assert.deepEqual([p.chatInput.value, p.promptPane.hidden, p.promptEdit.value, p.promptEdit.readOnly, p.promptEdit.focused],
+                   ["", false, "saved earlier\na line typed in the box", false, true]);
+  assert.deepEqual(disk.log.map(x => x.join(" ")), ["GET term/dasteam/Pluto/prompt", "POST term/dasteam/Pluto/prompt"]);
+  const head = p.promptPane.children[0];
+  assert.deepEqual(head.children.map(n => n.textContent), ["prompt.md · Pluto", "2 lines · 37 B · " + disk.path, "Preview", "Close without inserting", "Insert", "×"]);
+  assert.equal(p.promptInsert.className, "tchat-pbtn primary");
+  assert.equal(p.promptStatus.hidden, true);
+  // A second click opens no second card.
+  p.chatPromptBtn.click();
+  await settle();
+  assert.equal(disk.log.length, 2);
+
+  // The card's text is written to the file a moment after the last key, so it survives a reload.
+  const long = Array.from({ length: 148 }, (_, i) => "line " + (i + 1) + " of the prompt").join("\n");
+  p.promptEdit.value = long + "\n";
+  p.promptEdit.on.input();
+  await T.termPromptSave(p);
+  assert.equal(disk.text, long + "\n");
+  assert.equal(p.promptInfo.textContent, "148 lines · " + (Buffer.byteLength(long + "\n") / 1024).toFixed(1) + " KB · " + disk.path);
+
+  // The file changes on disk (the owner's own editor). The card follows it while its text is unedited.
+  disk.text = "written in my own editor\n";
+  await T.termPromptPoll(p);
+  assert.deepEqual([p.promptEdit.value, p.promptStatus.hidden], ["written in my own editor\n", true]);
+  // Edited here and changed there: the card keeps its text and says so; its text is not written over the file.
+  p.promptEdit.value = "mine";
+  p.promptEdit.on.input();
+  disk.text = "theirs\n";
+  await T.termPromptPoll(p);
+  assert.equal(p.promptEdit.value, "mine");
+  assert.deepEqual([p.promptStatus.hidden, p.promptStatus.children.map(n => n.textContent)], [false, ["changed on disk", "Reload", "Keep mine"]]);
+  await T.termPromptSave(p);
+  await T.termPromptKeep(p);
+  assert.deepEqual([disk.text, p.promptPane.hidden], ["theirs\n", false], "neither a save nor a close writes over the changed file");
+  // Reload shows the file; Keep mine writes the card's text.
+  await T.termPromptReload(p);
+  assert.deepEqual([p.promptEdit.value, p.promptStatus.hidden], ["theirs\n", true]);
+  p.promptEdit.value = "mine again";
+  disk.text = "theirs again\n";
+  await T.termPromptSave(p);
+  assert.equal(p.promptStatus.children[0].textContent, "changed on disk", "a write that meets a changed file says so too");
+  await T.termPromptOverwrite(p);
+  assert.deepEqual([disk.text, p.promptStatus.hidden], ["mine again", true]);
+
+  // Insert: the text replaces the composer's, the file is emptied, the card closes. Nothing is sent.
+  p.promptEdit.value = long + "\n";
+  p.chatInput.focused = false;
+  p.promptInsert.click();
+  await settle();
+  assert.deepEqual([p.chatInput.value, disk.text, p.promptPane.hidden, p.prompt], [long, "", true, null]);
+  assert.deepEqual(sent, []);
+  // Longer than twelve lines: the composer shows the first three and a chip; the box holds all of it.
+  const chip = p.chatFold.children[1];
+  assert.deepEqual([p.chatFold.hidden, p.chatInput.hidden, p.chatFoldHead.hidden], [false, true, false]);
+  assert.equal(p.chatFoldHead.textContent, "line 1 of the prompt\nline 2 of the prompt\nline 3 of the prompt");
+  assert.deepEqual(chip.children.map(n => n.textContent), ["prompt.md · 148 lines · " + (Buffer.byteLength(long) / 1024).toFixed(1) + " KB", "Show all", "Edit"]);
+  assert.equal(p.chatSendBtn.focused, true, "focus is back in the composer");
+  assert.equal(p.chatSendBtn.disabled, false);
+  // Show all: the whole text in the box, to be edited there.
+  p.chatFoldAll.click();
+  assert.deepEqual([p.chatInput.hidden, p.chatFoldHead.hidden, p.chatFoldAll.textContent, p.chatInput.focused], [false, true, "Show less", true]);
+  p.chatFoldAll.click();
+  assert.equal(p.chatInput.hidden, true);
+  // Edit: the text goes back to the file and the card.
+  p.chatFoldEdit.click();
+  await settle();
+  assert.deepEqual([disk.text, p.chatInput.value, p.chatFold.hidden, p.chatInput.hidden, p.promptEdit.value, p.promptPane.hidden], [long, "", true, false, long, false]);
+  // ⌘/Ctrl+Enter inserts, as the card's × and Esc do.
+  let prevented = 0;
+  p.promptEdit.on.keydown({ key: "Enter", metaKey: true, preventDefault() { prevented++; }, stopPropagation() {} });
+  await settle();
+  assert.deepEqual([prevented, p.chatInput.value, disk.text, p.promptPane.hidden], [1, long, "", true]);
+  p.promptEdit.on.keydown({ key: "Enter", preventDefault() { prevented++; } });
+  assert.equal(prevented, 1, "a plain Enter is a new line in the card");
+  // Send delivers all of it as one message: one bracketed paste and one Enter.
+  sent.length = 0;
+  p.chatSendBtn.click();
+  assert.deepEqual(sent, ["\x1b[200~" + long + "\x1b[201~", "\r"]);
+  assert.deepEqual([p.chatInput.value, p.chatFold.hidden, p.chatInput.hidden], ["", true, false]);
+  assert.equal(p.chatQueued[p.chatQueued.length - 1].text, long);
+
+  // A short text shows in the box as any other. A long text typed or pasted into the box is not folded.
+  for (const close of [() => p.promptX.click(), () => p.promptEdit.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} })]) {
+    p.chatPromptBtn.click();
+    await settle();
+    p.promptEdit.value = "one\ntwo\n";
+    close();
+    await settle();
+    assert.deepEqual([p.chatInput.value, p.chatFold.hidden, p.chatInput.hidden, p.chatInput.focused, disk.text, p.promptPane.hidden], ["one\ntwo", true, false, true, "", true]);
+    p.chatInput.value = "";
+    p.chatInput.on.input();
+  }
+  p.chatInput.value = long;
+  p.chatInput.on.input();
+  assert.deepEqual([p.chatFold.hidden, p.chatInput.hidden], [true, false]);
+  p.chatInput.value = "";
+  p.chatInput.on.input();
+
+  // Close without inserting: the text is written and stays in the file for the next opening.
+  p.chatPromptBtn.click();
+  await settle();
+  p.promptEdit.value = "for later";
+  p.promptKeep.click();
+  await settle();
+  assert.deepEqual([disk.text, p.chatInput.value, p.promptPane.hidden], ["for later", "", true]);
+  p.chatPromptBtn.click();
+  await settle();
+  assert.equal(p.promptEdit.value, "for later");
+  // The file cannot be emptied: the text stays in the card, and is not put in the composer as well.
+  disk.down = true;
+  p.promptInsert.click();
+  await settle();
+  assert.deepEqual([p.promptPane.hidden, p.chatInput.value, p.promptEdit.value, p.promptEdit.readOnly], [false, "", "for later", false]);
+  assert.match(p.promptStatus.children[0].textContent, /^not inserted, prompt\.md could not be emptied: /);
+  disk.down = false;
+  p.promptInsert.click();
+  await settle();
+  assert.deepEqual([p.chatInput.value, disk.text], ["for later", ""]);
+  p.chatInput.value = "";
+  p.chatInput.on.input();
+
+  // An empty file on Insert: nothing is inserted and nothing is written; the card just closes.
+  p.chatPromptBtn.click();
+  await settle();
+  const before = disk.log.length;
+  p.promptInsert.click();
+  await settle();
+  assert.deepEqual([p.chatInput.value, p.promptPane.hidden, disk.log.length], ["", true, before]);
+
+  // The file does not open (no `[web] as`, a bridge that does not answer): the card says so and the
+  // composer keeps its text.
+  disk.down = true;
+  p.chatInput.value = "not lost";
+  p.chatPromptBtn.click();
+  await settle();
+  assert.deepEqual([p.promptPane.hidden, p.chatInput.value, p.promptEdit.readOnly], [false, "not lost", true]);
+  assert.equal(p.promptStatus.children[0].textContent, "prompt.md did not open: the bridge does not answer");
+  p.promptX.click();
+  await settle();
+  assert.deepEqual([p.promptPane.hidden, p.chatInput.value], [true, "not lost"]);
+})().catch(e => { console.error(e); process.exit(1); });
 """
 
 

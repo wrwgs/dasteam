@@ -21,6 +21,8 @@ NON_BUTTON_FETCH_FUNCS = frozenset({
     "termPost",
     "termGet",
     "fileFetch",
+    "termPromptFetch",   # the transport of the composer's prompt.md card, which says what failed in its own line
+    "termPromptWrite",
     "taskCard",
     "loadFull",
     "filePollNow",
