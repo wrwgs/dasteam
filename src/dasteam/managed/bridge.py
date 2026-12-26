@@ -71,6 +71,8 @@ CHAT_POLL_S = 0.25
 CHAT_TAIL_BYTES = 256 * 1024
 CHAT_LINE_MAX_BYTES = 16 * 1024 * 1024
 CHAT_HISTORY_MAX = 80
+# How far back the first read of a transcript may go to find that many events.
+CHAT_HISTORY_BYTES_MAX = 8 * 1024 * 1024
 _CHAT_SKIPPED_RECORD_EVENT: dict[str, Any] = {
     "kind": "notice",
     "text": "record too large, skipped",
@@ -1672,9 +1674,19 @@ class Bridge:
                             skipping_line = False
                             current_key = stat_key
                             initialized = True
-                            new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
-                                current_path, root_real, 0, initial=True,
-                            )
+                            # The history is counted in events, not bytes: records that are no chat
+                            # event (request logs, some of 85 kB) can fill the last 256 kB alone. The
+                            # first read doubles its window until it holds the history or the limit.
+                            tail = CHAT_TAIL_BYTES
+                            while True:
+                                new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
+                                    current_path, root_real, 0, initial=True, tail_bytes=tail,
+                                )
+                                if new_key is None or tail >= st.st_size or tail >= CHAT_HISTORY_BYTES_MAX:
+                                    break
+                                if len(_parse_chat_lines(adapter.make_parser(), data)) + skipped >= CHAT_HISTORY_MAX:
+                                    break
+                                tail = min(tail * 2, CHAT_HISTORY_BYTES_MAX)
                         else:
                             new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
                                 current_path, root_real, offset, initial=False, skipping=skipping_line,
