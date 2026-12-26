@@ -34,7 +34,9 @@ def _row(build: str, host: str, state: str, run: str | None = None, via: str | N
     return {"build_id": build, "host": host, "state": state, "run": run or build, "via": via}
 
 
-class TestStartGuard(TempDirCase):
+class StartCase(TempDirCase):
+    """A cluster whose free host `HOST` lacks what the job's own builds made on the coordinator."""
+
     def setUp(self) -> None:
         super().setUp()
         self.ws = git_workspace(self.tmp / "ws")
@@ -109,6 +111,8 @@ class TestStartGuard(TempDirCase):
         assert job is not None
         return next(s for s in job["shards"] if s["shard_id"] == sid)
 
+
+class TestStartGuard(StartCase):
     def _assert_waits(self, tick: dict[str, Any], *sids: str) -> None:
         """`sids` wait for their builds, in the store and in the tick's counts, and count as no start."""
         for sid in sids:

@@ -25,7 +25,7 @@ from ..levels import format_free, normalize_free
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..platform.notify import notify_owner
-from ..queue import cache_prune, speed
+from ..queue import cache_prune, speed, start_check
 from ..scratch import size as scratch_size
 from ..scratch.report import fmt_size
 from ..store.alerts import AlertRouter
@@ -202,6 +202,9 @@ class TeamMonitor:
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
         self._active_jobs: list[dict[str, Any]] = []  # read once per pass (`check_once`)
+        self.start_check_topic = config.monitor.get("start_check_topic") or topic
+        self._start_checks: dict[str, start_check.StartCheck] = {}  # by queue, each once seen active
+        self._start_check_errors: dict[str, str] = {}  # the last one told, by queue
 
     def _down_detail(self, m: dict[str, Any], out: dict[str, Any], reset_passed: bool) -> str:
         """What a `member_down` alert says: the failure, what the member holds, what to do."""
@@ -295,6 +298,7 @@ class TeamMonitor:
         managers: bool = False,
         items: list[str] | None = None,
         mail_subject: str | None = None,
+        mail_detail: str | None = None,
     ) -> dict[str, Any]:
         """Record an alert; `create_alert` gives a new one its documented immediate route."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
@@ -311,6 +315,7 @@ class TeamMonitor:
             fallback_manager=self.manager,
             fallback_topic=self.topic,
             mail_subject=mail_subject,
+            mail_detail=mail_detail,
         )
 
     def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
@@ -767,6 +772,7 @@ class TeamMonitor:
                 )
 
         fired.extend(self._prune_caches())
+        fired.extend(self._check_starts(ts))
 
         disk = DiskSpace.sample(self.config.home)
         if disk and disk.free < self.disk_alert_gib * GIB:
@@ -1259,6 +1265,36 @@ class TeamMonitor:
                 for a in self.store.list_alerts(open_only=True, limit=200):
                     if a.get("dedup_key") == key:
                         self.store.resolve_alert(alert_id=a["id"])
+        return fired
+
+    def _check_starts(self, ts: float) -> list[dict[str, Any]]:
+        """Judge the shard starts logged since the last pass (`start_check`): at most one alert a day
+        and queue about those that lacked a build, to the managers of `[monitor] start_check_topic`,
+        else of the monitor's own topic, else machine-wide. An event: it stays open until resolved.
+        Only where the event log is, on the store's host. An error stops no other check, and the
+        next pass reads on from the same place."""
+        if not isinstance(self.store, LocalStore):
+            return []
+        fired: list[dict[str, Any]] = []
+        for queue in sorted({*self._start_checks, *self.config.queues, *self.store.active_queue_names()}):
+            if queue not in self._start_checks:
+                self._start_checks[queue] = start_check.StartCheck(self.store, self.config.logs_dir, queue)
+            check = self._start_checks[queue]
+            try:
+                check.poll()
+                alert = check.due(ts, self.config.timezone)
+                if alert is not None:
+                    topic = str(self.start_check_topic or "").lower()
+                    known = topic in {t["name"] for t in self.store.list_topics()}
+                    fired.append(self._emit_alert(kind=start_check.KIND, teams=[topic] if known else [], **alert))
+                    check.reported(ts)
+                self._start_check_errors.pop(queue, None)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                if self._start_check_errors.get(queue) != error:
+                    self._start_check_errors[queue] = error
+                    print(f"dasteam monitor: info: the starts of queue {queue} cannot be checked now: {error}",
+                          file=sys.stderr, flush=True)
         return fired
 
     def _record_check_duration(self, duration_s: float, fired: int) -> None:
