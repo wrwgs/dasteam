@@ -21,7 +21,7 @@ from unittest import mock
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
-from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
+from dasteam.queue.scheduler import Accounts, History, busy_after, busy_limit_after, plan, waiting_core_s, waiting_shards
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_BUSY, EX_TEMPFAIL, WAIT_SLICE_S, now_ts
 from cluster import COMMIT, COORDINATOR, git_server_toml, git_workspace, worker_view
@@ -69,6 +69,29 @@ class TestWaitingWorkAndHysteresis(unittest.TestCase):
         self.assertFalse(busy_after(True, 100.0, QueueConfig()))  # 0: off
         self.assertTrue(busy_after(True, 2.5, QueueConfig(busy_core_h=8.0, room_core_h=2.0)))
 
+    def test_waiting_shards_and_independent_hysteresis(self) -> None:
+        jobs = [
+            _job("a", [("s1", "ready"), ("s2", "pending"), ("s3", "running"), ("s4", "done")]),
+            _job("b", [("s1", "ready")], cancel_requested=True),
+            _job("c", [("s1", "ready"), ("s2", "ready")], cancel_shards=["s2"]),
+        ]
+        self.assertEqual(waiting_shards(jobs), 3)  # a/s1, a/s2, c/s1
+        self.assertEqual(waiting_shards(jobs, {("a", "s1")}), 2)
+
+        cfg = QueueConfig()
+        self.assertEqual((cfg.busy_shards, cfg.room_threshold_shards()), (2000, 1000))
+        cfg = QueueConfig(busy_core_h=8.0, busy_shards=2000)
+        self.assertFalse(busy_after(False, 2.0, cfg, 2000))  # at limit, not above
+        self.assertTrue(busy_after(False, 2.0, cfg, 2001))  # over shard limit only
+        self.assertTrue(busy_after(True, 2.0, cfg, 1001))  # stays busy above room threshold (1000)
+        self.assertFalse(busy_after(True, 2.0, cfg, 1000))  # room at threshold
+        # 0 disables busy_shards independently of busy_core_h
+        self.assertFalse(busy_after(True, 0.0, QueueConfig(busy_shards=0), 5000))
+        self.assertTrue(busy_after(False, 9.0, QueueConfig(busy_core_h=8.0, busy_shards=0), 5000))
+        # Per-limit hysteresis keeps each threshold independent
+        self.assertFalse(busy_limit_after(False, 1200, 2000, 1000))
+        self.assertTrue(busy_limit_after(True, 1200, 2000, 1000))
+
     def test_a_high_job_admitted_while_busy_starts_nothing_until_approved(self) -> None:
         def why(job: dict) -> str | None:
             res = plan(jobs=[job], running=[],
@@ -83,13 +106,20 @@ class TestWaitingWorkAndHysteresis(unittest.TestCase):
 
 class _BusyCase(unittest.TestCase):
     busy_core_h = 6.0
+    busy_shards: int | None = None
+    room_shards: int | None = None
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
+        qlines = [f"busy_core_h = {self.busy_core_h}"]
+        if self.busy_shards is not None:
+            qlines.append(f"busy_shards = {self.busy_shards}")
+        if self.room_shards is not None:
+            qlines.append(f"room_shards = {self.room_shards}")
         (self.home / "config.toml").write_text(
-            git_server_toml(Path(self.tmp.name) / "git", queue_lines=f"busy_core_h = {self.busy_core_h}"))
+            git_server_toml(Path(self.tmp.name) / "git", queue_lines="\n".join(qlines)))
         self.ws = git_workspace(Path(self.tmp.name) / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
@@ -426,9 +456,11 @@ class TestDispatcherAdmission(_BusyCase):
 
 class TestAdmissionOff(_BusyCase):
     busy_core_h = 0.0
+    busy_shards = 0
 
     def test_off_by_default_publishes_the_waiting_work_only(self) -> None:
         self.assertEqual(QueueConfig().busy_core_h, 0.0)
+        self.assertEqual(QueueConfig().busy_shards, 2000)
         self.store.set_queue_meta("default", "hold", {"active": True, "reason": "test", "allow": [], "at": now_ts()})
         for _ in range(3):
             self.submit("Paris")
@@ -439,8 +471,64 @@ class TestAdmissionOff(_BusyCase):
         finally:
             self.stop_dispatcher(disp)
         busy = self.store.get_queue_meta("default", "last_tick")["busy"]
-        self.assertEqual((busy["on"], busy["active"], busy["waiting_core_h"]), (False, False, 12.0))
+        self.assertEqual((busy["on"], busy["active"], busy["waiting_core_h"], busy["waiting_shards"]), (False, False, 12.0, 3))
         self.assertEqual(self.submit("Hector")[0], 0)
+
+
+class TestAdmissionShards(_BusyCase):
+    busy_core_h = 0.0
+    busy_shards = 2
+    room_shards = 1
+
+    def tick(self, disp: Dispatcher) -> dict:
+        disp.tick()
+        return self.store.get_queue_meta("default", "last_tick")["busy"]
+
+    def test_waiting_shards_limit_works_independently_and_refuses_with_reason(self) -> None:
+        self.store.set_queue_meta("default", "hold", {"active": True, "reason": "test", "allow": [], "at": now_ts()})
+        jobs = [self.submit("Paris")[1].split()[0] for _ in range(2)]  # 2 shards == limit
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
+        disp._acquire_lock()
+        try:
+            busy = self.tick(disp)
+            self.assertEqual((busy["on"], busy["active"], busy["active_core_h"], busy["active_shards"], busy["waiting_shards"]),
+                             (True, False, False, False, 2))
+            self.assertEqual((busy["busy_shards"], busy["room_shards"]), (2, 1))
+            # Under/at limit: accepted.
+            rc, out, _ = self.submit("Paris")
+            self.assertEqual(rc, 0)
+            jobs.append(out.split()[0])
+            # Now 3 shards > 2: busy on shards only.
+            busy = self.tick(disp)
+            self.assertEqual((busy["active"], busy["active_core_h"], busy["active_shards"], busy["waiting_shards"]),
+                             (True, False, True, 3))
+            # Over limit: refused with exit 76 and clear reason naming shards.
+            rc, out, err = self.submit("Hector", "--label", "shard-limit")
+            self.assertEqual((rc, out), (EX_BUSY, ""))
+            self.assertIn("queue busy: 3 shards waiting (busy above 2, room at 1); the job is not queued", err)
+            self.assertNotIn("core-h waiting", err)
+            self.assertIn("[BUSY] 12.0 core-h waiting (3 shards)", self.q("list")[1])
+            # Hysteresis: dropping to 2 stays busy (room is at 1).
+            self.store.request_cancel(jobs.pop())
+            busy = self.tick(disp)
+            self.assertEqual((busy["active"], busy["active_shards"], busy["waiting_shards"]), (True, True, 2))
+            self.assertEqual(self.mail("queue_room"), [])
+            # Dropping to 1 clears busy and mails room waiter.
+            self.store.request_cancel(jobs.pop())
+            busy = self.tick(disp)
+            self.assertEqual((busy["active"], busy["active_shards"], busy["waiting_shards"]), (False, False, 1))
+            room = self.mail("queue_room")
+            self.assertEqual([m["to"][0] for m in room], ["Hector"])
+        finally:
+            self.stop_dispatcher(disp)
+
+    def test_config_loads_busy_shards_and_room_shards(self) -> None:
+        self.assertEqual((self.cfg.queue_config("default").busy_shards, self.cfg.queue_config("default").room_shards), (2, 1))
+        other_home = Path(self.tmp.name) / "default_cfg"
+        other_home.mkdir()
+        (other_home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git2"))
+        default_qc = load_config(home=other_home, allow_unsafe_fs=True).queue_config("default")
+        self.assertEqual((default_qc.busy_shards, default_qc.room_threshold_shards()), (2000, 1000))
 
 
 if __name__ == "__main__":
