@@ -1878,6 +1878,41 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
 """
 
 
+class TestChatViewColours(unittest.TestCase):
+    """The chat view's rules (`.tchat*`, the Terminal|Chat switch `.tview`) take their colours from
+    the page's palette: a palette such as `contrast` gives ink and surface other values, and a rule
+    that brings its own colour, or paints text on an ink colour, is unreadable in one of them."""
+
+    def rules(self) -> list[tuple[str, str]]:
+        import re
+        page = PAGE.read_text()
+        css = page[page.index("<style>"):page.index("</style>")]
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        found = [(sel.strip(), body) for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+                 if re.search(r"\.tchat|\.tview", sel) and not sel.strip().startswith("@")]
+        self.assertGreater(len(found), 80)
+        return found
+
+    def test_no_literal_colour(self) -> None:
+        import re
+        literal = re.compile(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch)\(|\b(?:white|black)\b")
+        for sel, body in self.rules():
+            for decl in body.split(";"):
+                name = decl.split(":", 1)[0].strip()
+                if name == "box-shadow":  # a shadow is black in every palette
+                    continue
+                value = decl.split(":", 1)[1] if ":" in decl else ""
+                self.assertIsNone(literal.search(value), f"{sel}: a literal colour in `{decl.strip()}`")
+
+    def test_no_text_on_an_ink_colour(self) -> None:
+        import re
+        # --line, --muted and --faint are a palette's ink: in `contrast` they are the text's colour.
+        ink = re.compile(r"background(?:-color)?:\s*var\(--(?:line|muted|faint|text)\)")
+        for sel, body in self.rules():
+            if ink.search(body):
+                self.assertRegex(body, r"height:\s*1px", f"{sel}: an ink colour as the background of text")
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class TestChatViewJS(unittest.TestCase):
     def test_chat_view_behavior(self) -> None:
