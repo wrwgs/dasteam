@@ -73,7 +73,7 @@ eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_M
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberStatusParts", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")

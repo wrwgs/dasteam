@@ -80,7 +80,7 @@ const winListeners = [...page.matchAll(/^window\.addEventListener\("(\w+)", (spe
 eval(pick(/^let speechLang = null, speechCard = null;$/m) + "\n" + pick(/^const SPEECH_ERRORS = \{.*?^\};/ms) + "\n"
      + (page.match(/^const SPEECH_(?!ERRORS)\w+ = .*$/gm) || []).join("\n") + "\n"
      + ["speechSupport", "speechSay", "speechShow", "speechMic", "speechToggle", "speechText", "speechStart", "speechListen",
-        "speechStop", "speechEnd", "speechCancel", ...winListeners.map(m => m[2]), "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatMount", "termCard", "termDetach", "applySettings"].map(fn).join("\n")
+        "speechStop", "speechEnd", "speechCancel", ...winListeners.map(m => m[2]), "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechBoxWrite", "speechBoxOn", "speechBoxOff", "termChatMount", "termCard", "termDetach", "applySettings"].map(fn).join("\n")
      + "\nfor (const m of winListeners) window.addEventListener(m[1], eval(m[2]));"
      + "\nglobalThis.S = { setLang: l => { speechLang = l; }, card: () => speechCard, applySettings, ERRORS: SPEECH_ERRORS,"
      + " QUICK_MS: typeof SPEECH_QUICK_MS === 'undefined' ? 0 : SPEECH_QUICK_MS, QUICK_LIMIT: typeof SPEECH_QUICK_LIMIT === 'undefined' ? 0 : SPEECH_QUICK_LIMIT };");

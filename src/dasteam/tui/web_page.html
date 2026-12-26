@@ -1161,16 +1161,36 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat button.tchat-pill[hidden] { display: none; }
 .tchat :is(button, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tchat-tools button:focus-visible { outline-offset: -2px; }
-.tchat-form { display: flex; gap: 6px; align-items: flex-end; flex: none; border-top: 1px solid var(--line); padding-top: 6px; }
-.tchat-input { flex: 1 1 auto; min-height: 36px; max-height: 120px; resize: vertical; font: inherit; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--bg); color: var(--text); box-sizing: border-box; }
-.tchat-send { flex: none; border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 12px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-.tchat-send:disabled { opacity: .5; cursor: default; }
+.tchat-composer { display: flex; flex-direction: column; gap: 6px; flex: none; border: 1px solid var(--tchat-edge); border-radius: 14px;
+  background: var(--bg); padding: 10px 10px 8px 14px; }
+.tchat-composer:focus-within { border-color: var(--accent); }
+.tchat-composer .tchat-input { display: block; width: 100%; min-height: 21px; max-height: 168px; resize: none; overflow-y: auto; border: 0; outline: 0;
+  padding: 0; margin: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; line-height: 21px; box-sizing: border-box; }
+.tchat-composer .tchat-input:focus-visible { outline: 0; }
+.tchat-composer .tchat-input::placeholder { color: var(--muted); }
+.tchat-composer-row { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: -6px; }
+.tchat button.tchat-ib { flex: none; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0;
+  border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+.tchat button.tchat-ib:hover:not(:disabled) { background: var(--chip); color: var(--text); }
+.tchat button.tchat-ib:disabled { opacity: .5; cursor: default; }
+.tchat button.tchat-ib.listening { background: var(--red); color: var(--bg); }
+.tchat-mic-info { display: flex; align-items: center; gap: 8px; color: var(--red); font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.tchat-mic-info[hidden] { display: none; }
+.tchat-meter { display: flex; align-items: center; gap: 2px; height: 18px; }
+.tchat-meter i { display: block; width: 3px; height: 3px; border-radius: 2px; background: var(--red); transition: height .08s linear; }
+.tchat-grow { flex: 1 1 auto; min-width: 0; }
+.tchat-hint { color: var(--muted); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat button.tchat-send { flex: none; width: 36px; height: 36px; border-radius: 18px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
+  display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
+.tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
+.tchat button.tchat-send:disabled { opacity: .45; cursor: default; }
 .tchat-wait { font-size: 12px; color: var(--yellow); font-weight: 600; padding: 2px 4px; flex: none; }
 .tchat-wait:empty { display: none; }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 .tbtns button.tmic { display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; min-height: 22px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.tbtns button.tmic[hidden] { display: none; }
 .tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
 .tbtns button.tfiles, .tbtns button.tmdbtn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
 .tbtns .tview { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
@@ -4038,9 +4058,15 @@ function speechSupport() {
 }
 function speechSay(c, text, bad) { c.heard.textContent = text || ""; c.heard.className = "tnote tspeech" + (bad ? " bad" : ""); }
 // The button as on (red, listening) or off.
-function speechShow(b, on) {
-  b.className = on ? "tmic listening" : "tmic";
+function speechShow(b, on, box) {
+  if (!b) return;
   if (b.setAttribute) b.setAttribute("aria-pressed", on ? "true" : "false");
+  if (box) {
+    b.className = on ? "tchat-ib listening" : "tchat-ib";
+    b.title = on ? "click to stop dictating" : "dictate into the box: the text stays there for you to edit, nothing is sent";
+    return;
+  }
+  b.className = on ? "tmic listening" : "tmic";
   b.title = on ? "click to turn off: the text heard is pasted into the terminal (no Enter)"
                    : "click to turn on and speak; click again to turn off and paste the text into the terminal (no Enter)";
 }
@@ -4071,23 +4097,85 @@ function speechMic(c) {
   if (why) { b.title = why; b.disabled = true; }
   return b;
 }
-function speechToggle(c) {
+function speechToggle(c, box) {
   const s = c.speech;
-  if (!s) speechStart(c);
+  if (!s) speechStart(c, box);
   else if (!s.stopping) speechStop(c);  // a click while the recogniser is ending does nothing
 }
 // The text heard so far: the final text of each recogniser of this listening, in order, then `more`.
 function speechText(s, more) { return [...s.parts, s.cur, more || ""].map(t => t.trim()).filter(t => t).join(" "); }
-function speechStart(c) {
+// `box`: the listening writes into the chat composer at the cursor, where it can be edited; nothing
+// is pasted into the terminal and nothing is sent. The composer shows a level meter and a timer.
+function speechStart(c, box) {
   if (c.speech) return;  // listening or still ending
   const { Rec, why } = speechSupport();
   if (!Rec) { speechSay(c, why, true); return; }
-  if (!c.xt) { speechSay(c, "the terminal is not attached", true); return; }
+  if (!box && !c.xt) { speechSay(c, "the terminal is not attached", true); return; }
   if (speechCard && speechCard !== c) speechStop(speechCard);
-  const s = { rec: null, parts: [], cur: "", quick: 0, failed: false, stopping: false, cancelled: false, timer: null };
+  const s = { rec: null, parts: [], cur: "", quick: 0, failed: false, stopping: false, cancelled: false, timer: null,
+              box: null, btn: box ? c.chatMic : c.mic };
+  if (box && c.chatInput) {
+    const text = String(c.chatInput.value || "");
+    const at = typeof c.chatInput.selectionStart === "number" ? c.chatInput.selectionStart : text.length;
+    const end = typeof c.chatInput.selectionEnd === "number" ? c.chatInput.selectionEnd : at;
+    s.box = { before: text.slice(0, at), after: text.slice(end) };
+  }
   c.speech = s; speechCard = c;
   speechSay(c, "");
-  if (speechListen(c, s, Rec)) speechShow(c.mic, true);
+  if (speechListen(c, s, Rec)) { speechShow(s.btn, true, Boolean(s.box)); if (s.box) speechBoxOn(c, s); }
+}
+// The composer's text while dictating: what was before the cursor, the words heard, what was after.
+function speechBoxWrite(c, s, heard) {
+  if (!s.box || !c.chatInput) return;
+  const lead = s.box.before && heard && !/\s$/.test(s.box.before) ? " " : "";
+  const tail = s.box.after && heard && !/^\s/.test(s.box.after) ? " " : "";
+  c.chatInput.value = s.box.before + lead + heard + tail + s.box.after;
+  const at = (s.box.before + lead + heard).length;
+  if (typeof c.chatInput.setSelectionRange === "function") { try { c.chatInput.setSelectionRange(at, at); } catch (e) {} }
+  termChatComposerSync(c);
+}
+// The timer and the level meter beside the composer's Mic. The meter reads the microphone's level
+// where the browser gives the stream; without it the bars stay flat and the timer still runs.
+function speechBoxOn(c, s) {
+  const began = Date.now();
+  if (c.chatMicInfo) c.chatMicInfo.hidden = false;
+  if (c.chatHint) c.chatHint.hidden = true;
+  const tick = () => {
+    const sec = Math.floor((Date.now() - began) / 1000);
+    if (c.chatMicTime) c.chatMicTime.textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  };
+  tick();
+  s.clock = setInterval(tick, 500);
+  const media = typeof navigator !== "undefined" && navigator.mediaDevices;
+  const Ctx = typeof window !== "undefined" && (window.AudioContext || window.webkitAudioContext);
+  if (!media || typeof media.getUserMedia !== "function" || !Ctx) return;
+  media.getUserMedia({ audio: true }).then(stream => {
+    if (c.speech !== s || s.stopping) { stream.getTracks().forEach(t => t.stop()); return; }
+    s.stream = stream;
+    s.ctx = new Ctx();
+    if (s.ctx.state === "suspended" && typeof s.ctx.resume === "function") s.ctx.resume().catch(() => {});
+    const analyser = s.ctx.createAnalyser();
+    analyser.fftSize = 64;
+    s.ctx.createMediaStreamSource(stream).connect(analyser);
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    const bars = c.chatMeter ? [...c.chatMeter.children] : [];
+    const draw = () => {
+      if (c.speech !== s) return;
+      analyser.getByteFrequencyData(bins);
+      bars.forEach((bar, i) => { bar.style.height = (3 + Math.round(15 * (bins[1 + i * 3] || 0) / 255)) + "px"; });
+      s.raf = requestAnimationFrame(draw);
+    };
+    draw();
+  }).catch(() => {});
+}
+function speechBoxOff(c, s) {
+  clearInterval(s.clock);
+  if (s.raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(s.raf);
+  if (s.stream) s.stream.getTracks().forEach(t => t.stop());
+  if (s.ctx && typeof s.ctx.close === "function") { try { s.ctx.close(); } catch (e) {} }
+  if (c.chatMeter) for (const bar of c.chatMeter.children) if (bar.style) bar.style.height = "";
+  if (c.chatMicInfo) c.chatMicInfo.hidden = true;
+  if (c.chatHint) c.chatHint.hidden = false;
 }
 // A new recogniser for the listening `s`; false when it did not start (the listening has then ended).
 function speechListen(c, s, Rec) {
@@ -4104,7 +4192,8 @@ function speechListen(c, s, Rec) {
       if (r.isFinal) fin += r[0].transcript; else interim += r[0].transcript;
     }
     heard = true; s.cur = fin;
-    speechSay(c, speechText(s, interim));
+    if (s.box) speechBoxWrite(c, s, speechText(s, interim));
+    else speechSay(c, speechText(s, interim));
   };
   rec.onerror = ev => {
     if (c.speech !== s || s.rec !== rec || SPEECH_RESTART.has(ev.error)) return;
@@ -4140,7 +4229,7 @@ function speechStop(c) {
   const s = c.speech;
   if (!s || s.stopping) return;
   s.stopping = true;
-  speechShow(c.mic, false);
+  speechShow(s.btn || c.mic, false, Boolean(s.box));
   try { s.rec.stop(); } catch (e) {}
   s.timer = setTimeout(() => { try { s.rec.abort(); } catch (e) {} speechEnd(c, s); }, SPEECH_STOP_MS);
 }
@@ -4150,9 +4239,13 @@ function speechEnd(c, s) {
   clearTimeout(s.timer);
   c.speech = null;
   if (speechCard === c) speechCard = null;
-  speechShow(c.mic, false);
+  speechShow(s.btn || c.mic, false, Boolean(s.box));
   const text = speechText(s);
-  if (text && c.xt && !s.cancelled) c.xt.paste(text);
+  if (s.box) {
+    // Dictation stays in the box, to be read and edited: nothing goes to the terminal.
+    speechBoxOff(c, s);
+    if (!s.cancelled) { speechBoxWrite(c, s, text); if (c.chatInput && typeof c.chatInput.focus === "function") c.chatInput.focus(); }
+  } else if (text && c.xt && !s.cancelled) c.xt.paste(text);
   if (!s.failed) speechSay(c, text || s.cancelled ? "" : "nothing was recognised", !text && !s.cancelled);
 }
 // The card closes: its recogniser is dropped, with nothing pasted.
@@ -6384,7 +6477,8 @@ window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
 const CHAT_WAIT_TEXT = "waiting for you in the terminal";
 const CHAT_STICK_PX = 48;
 const CHAT_RESULT_LINES = 12;     // lines of a tool result shown before "Show all N lines"
-const CHAT_UNSEEN_MS = 8000;      // a sent message the transcript has not shown after this long says so
+const CHAT_UNSEEN_MS = 8000;
+const CHAT_BOX_MAX_PX = 168;  // eight lines of the composer's text; more scrolls      // a sent message the transcript has not shown after this long says so
 const CHAT_MATCH_SKEW_MS = 30000; // a transcript record this much older than a sent message is not that message
 function termChatIcon(name, size) {
   const px = String(size || 14);
@@ -6407,6 +6501,9 @@ function termChatIcon(name, size) {
     xml: [["path", { d: "M8 7l-5 5 5 5M16 7l5 5-5 5" }]],
     note: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v5M12 8h.01" }]],
     down: [["path", { d: "M12 5v14M6 13l6 6 6-6" }]],
+    up: [["path", { d: "M12 19V5M6 11l6-6 6 6" }]],
+    stop: [["rect", { x: "7", y: "7", width: "10", height: "10", rx: "1.5", fill: "currentColor" }]],
+    mic: [["rect", { x: "9", y: "3", width: "6", height: "11", rx: "3" }], ["path", { d: "M5 11a7 7 0 0 0 14 0" }], ["path", { d: "M12 18v3" }]],
   };
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -6728,6 +6825,7 @@ function termChatUpdateWork(c) {
     const since = c.chatWorking.since;
     c.chatWorkText.textContent = "Working" + (typeof since === "number" ? " · " + termChatElapsed(Math.max(0, termChatNow(c) - since)) : "");
   }
+  termChatComposerSync(c);
 }
 // Once a second while the chat view shows something that counts: the Working line, running calls, and
 // sent messages the transcript has not shown yet.
@@ -6994,6 +7092,7 @@ function termChatEdit(c, q) {
   if (c.chatInput) {
     const draft = String(c.chatInput.value || "");
     c.chatInput.value = draft.trim() ? q.text + "\n" + draft : q.text;
+    termChatComposerSync(c);
     if (typeof c.chatInput.focus === "function") c.chatInput.focus();
   }
   termChatQueueChanged(c);
@@ -7050,6 +7149,54 @@ function termSetView(c, view, remember) {
 }
 // Sends the box's text to the CLI. The message shows at once as a pending bubble and stays until the
 // transcript shows it: `queued` when a turn runs (the CLI takes it at its next step), else `sending`.
+// What the composer's round button does now: "stop" while a turn runs, the box is empty and the
+// adapter declares the keys that interrupt; else "send".
+function termChatPrimaryMode(c) {
+  const empty = !c.chatInput || !String(c.chatInput.value || "").trim();
+  return empty && c.chatWorking && termChatCaps(c).stop ? "stop" : "send";
+}
+// Brings the composer in line with its text and the turn: the box grows to eight lines and then
+// scrolls, and the button is Send or Stop. Stop is off while the CLI asks for something, where the
+// adapter does not declare the keys harmless there (they would decline the request).
+function termChatComposerSync(c) {
+  const box = c.chatInput, b = c.chatSendBtn;
+  if (!box || !b) return;
+  if (box.style && typeof box.scrollHeight === "number") {
+    box.style.height = "auto";
+    box.style.height = Math.min(box.scrollHeight, CHAT_BOX_MAX_PX) + "px";
+  }
+  const mode = termChatPrimaryMode(c);
+  const stop = termChatCaps(c).stop;
+  const unsafe = mode === "stop" && Boolean(c.chatWaiting) && !(stop && stop.safe_on_prompt);
+  const off = mode === "stop" ? unsafe : !String(box.value || "").trim();
+  const key = mode + (off ? ":off" : "");
+  if (c.chatPrimary === key) return;
+  c.chatPrimary = key;
+  b.className = mode === "stop" ? "tchat-send is-stop" : "tchat-send";
+  if (b.setAttribute) b.setAttribute("aria-label", mode === "stop" ? "Stop" : "Send");
+  b.title = mode === "send" ? "Send (Enter)"
+    : unsafe ? "Stop would also decline what " + (c.name || "the member") + " asks: answer it in the terminal"
+    : "Stop " + (c.name || "the member") + "'s current step";
+  b.disabled = off;
+  if (b.replaceChildren) b.replaceChildren(termChatIcon(mode === "stop" ? "stop" : "up", 16));
+}
+function termChatPrimary(c) {
+  if (termChatPrimaryMode(c) === "stop") termChatStop(c); else termChatSend(c);
+}
+// Stop: the adapter's interrupt keys go to the pane. Where the same keys deliver what the CLI holds,
+// the held messages are on their way.
+function termChatStop(c) {
+  const caps = termChatCaps(c), how = caps.stop;
+  if (!how || typeof how.keys !== "string") return;
+  if (c.chatWaiting && !how.safe_on_prompt) return;
+  if (!c.ws || c.ws.readyState !== 1) { termNote(c, "detached: cannot stop right now", true); return; }
+  c.ws.send(new TextEncoder().encode(how.keys));
+  if (caps.send_now && caps.send_now.keys === how.keys) {
+    const nowMs = termChatNow(c) * 1000;
+    for (const x of c.chatQueued || []) if (x.state === "queued") { x.state = "sending"; x.now = true; x.since = nowMs; }
+    termChatQueueChanged(c);
+  }
+}
 function termChatSend(c) {
   if (!c.chatInput) return;
   const text = String(c.chatInput.value || "");
@@ -7059,6 +7206,7 @@ function termChatSend(c) {
     return;
   }
   c.chatInput.value = "";
+  termChatComposerSync(c);
   const nowMs = termChatNow(c) * 1000;
   if (!c.chatQueued) c.chatQueued = [];
   c.chatQueued.push({ text: termChatNorm(text), at: nowMs, since: nowMs, state: c.chatWorking && termChatCaps(c).queues ? "queued" : "sending", local: true, confirmed: false, requeue: false });
@@ -7072,6 +7220,8 @@ function termChatApply(c, msg) {
     const was = Boolean(c.chatAvailable);
     c.chatAvailable = msg.available;
     c.chatCaps = msg.available && msg.input && typeof msg.input === "object" ? msg.input : null;
+    // The Mic lives in the composer on a card with a chat view, and leaves the header there.
+    if (c.mic) { if (c.chatAvailable && c.speech && !c.speech.box) speechStop(c); c.mic.hidden = c.chatAvailable; }
     if (c.viewSwitch) c.viewSwitch.hidden = !c.chatAvailable;
     if (!c.chatAvailable && c.view === "chat") termSetView(c, "terminal");
     if (c.chatAvailable && !was) {
@@ -7142,6 +7292,8 @@ function termChatApply(c, msg) {
 function termChatClear(c) {
   c.chatAvailable = false;
   c.chatWaiting = false;
+  if (c.mic) c.mic.hidden = false;
+  if (c.speech && c.speech.box) speechStop(c);
   if (c.viewSwitch) c.viewSwitch.hidden = true;
   if (c.chatWait) c.chatWait.textContent = "";
   if (c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
@@ -7174,14 +7326,31 @@ function termChatMount(c) {
   c.chatPillText = el("span", { text: "" });
   c.chatPill = el("button", { type: "button", class: "tchat-pill", hidden: true, onclick: () => termChatJumpDown(c) }, termChatIcon("down"), c.chatPillText);
   c.chatPill.hidden = true;
-  c.chatInput = el("textarea", { class: "tchat-input", rows: "2", "aria-label": "Message " + (c.name || ""),
-    placeholder: "Message " + (c.name || "") + " (Enter sends, Shift+Enter new line)",
+  // The composer: one rounded box with the text and, under it, the Mic on the left and the hint and
+  // the round Send on the right. Send is Stop while the CLI works and the box is empty.
+  c.chatInput = el("textarea", { class: "tchat-input", rows: "1", "aria-label": "Message " + (c.name || ""),
+    placeholder: "Message " + (c.name || ""),
+    oninput: () => termChatComposerSync(c),
     onkeydown: ev => {
-      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); termChatSend(c); }
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (termChatPrimaryMode(c) === "send") termChatSend(c); }
     } });
-  c.chatSendBtn = el("button", { type: "button", class: "tchat-send", text: "Send", onclick: () => termChatSend(c) });
+  const support = typeof speechSupport === "function" && typeof window !== "undefined" ? speechSupport() : { why: "" };
+  c.chatMic = el("button", { type: "button", class: "tchat-ib", "aria-label": "Dictate", "aria-pressed": "false",
+    onclick: () => speechToggle(c, true) }, termChatIcon("mic", 16));
+  speechShow(c.chatMic, false, true);
+  if (support.why) { c.chatMic.title = support.why; c.chatMic.disabled = true; }
+  c.chatMeter = el("span", { class: "tchat-meter", "aria-hidden": "true" }, ...[0, 1, 2, 3, 4].map(() => el("i")));
+  c.chatMicTime = el("span", { text: "0:00" });
+  c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
+  c.chatMicInfo.hidden = true;
+  c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
+  c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
   c.chatPane = el("div", { class: "tchat", hidden: true },
-    c.chatWait, el("div", { class: "tchat-body" }, c.chatLog, c.chatPill), el("div", { class: "tchat-form" }, c.chatInput, c.chatSendBtn));
+    c.chatWait, el("div", { class: "tchat-body" }, c.chatLog, c.chatPill),
+    el("div", { class: "tchat-composer" }, c.chatInput,
+      el("div", { class: "tchat-composer-row" }, c.chatMic, c.chatMicInfo, el("span", { class: "tchat-grow" }), c.chatHint, c.chatSendBtn)));
+  c.chatPrimary = null;
+  termChatComposerSync(c);
   c.chatPane.hidden = true;
 }
 // A member's terminal card (docs/dashboard.md, "Layout"): its header has the member's name, its team in the
