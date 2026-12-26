@@ -9,7 +9,9 @@ Core invariants:
   can only lower the reservation
 - Statistical memory admission: expected growth adds linearly, tail variance adds in quadrature
   across key families and linearly within one (shards of a family peak together)
-- Hierarchical weighted fair-share (team -> priority class [6:3:1] -> member) with overrun penalty
+- Shards of (approved) `high` jobs before those of any other class, whichever the team; within
+  `high`, and among `medium` and `low` together, hierarchical weighted fair-share (team ->
+  priority class [6:3:1] -> member) with overrun penalty
 - Starvation aging, priority-scoped aged holds (never blocking higher priority), EASY shadow-time
   backfilling on unclamped deficits, and per-tick start pacing
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
@@ -3301,10 +3303,11 @@ class _Plan:
         return self._host_reason(c) or self._only_why(c) or "no-worker"
 
     def _fair_order(self, c: CandidateShard) -> tuple[Any, ...]:
-        """Stage 3's order: lower usage/weight ratio first, then priority, then ready_at."""
+        """Stage 3's order: `high` first, whatever its team has used; then lower usage/weight ratio
+        first, then priority, then ready_at."""
         return (
-            self.accounts.fair_key(team=c.team, prio=c.prio, who=c.who, cfg=self.cfg, totals=self.totals,
-                                   provisional=self.provisional),
+            (c.prio != "high", *self.accounts.fair_key(team=c.team, prio=c.prio, who=c.who, cfg=self.cfg,
+                                                       totals=self.totals, provisional=self.provisional)),
             PRIO_RANK[c.prio],
             c.ready_at,
         )
@@ -3560,7 +3563,7 @@ class _Plan:
                                c.target] for c in self.mem_refused]
 
     def _first_admitted(self, waiting: list[CandidateShard], hold: _Hold) -> tuple[int, _WorkerState] | None:
-        """Rank `waiting` in place by fair-share deficit (lower usage/weight ratio first, then
+        """Rank `waiting` in place by `_fair_order` (`high` first, then lower usage/weight ratio, then
         priority, then ready_at), the rows of the builds the held shard waits for before all others
         of its class or a lower one (a hold is never against a higher class), and the index of the first that may start now with its worker; None when none may. Records
         why each one before it may not, and in `mem_refused` the first that wait for memory."""

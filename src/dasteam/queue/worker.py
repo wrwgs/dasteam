@@ -491,8 +491,9 @@ class QueueWorker:
             self._done_tokens.add(token)
             return
 
-        # Its CPU share on a full machine: what it was admitted with, and at least one core's.
-        share = max(1.0, float(spec.get("admitted_cores") or spec.get("cores", 1)))
+        # Its CPU share on a full machine: what it was admitted with, and at least one core's, times
+        # its class's share (`QueueConfig.class_cpu_share`; an older dispatcher sends none).
+        share = max(1.0, float(spec.get("admitted_cores") or spec.get("cores", 1))) * float(spec.get("class_share", 1.0))
         # Its own CPU limit, where this machine's config sets one, is by the cores it declared.
         cpu_cap = self.qcfg.shard_cpu_cap(float(spec.get("cores", 1)))
         unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=share, cpu_cap_cores=cpu_cap)

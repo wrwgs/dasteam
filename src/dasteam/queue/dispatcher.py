@@ -1094,6 +1094,7 @@ class Dispatcher:
             "cores": cand.spec["cores"],
             "admitted_cores": round(cand.need_cores, 3),
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
+            "class_share": self.qcfg.class_cpu_share(effective_prio(job)),
             "timeout_s": timeout.effective_s,
             "tree_prepare_timeout_s": timeout.prepare_s,
             "timeout": timeout.to_record(),  # what a timeout's kill names

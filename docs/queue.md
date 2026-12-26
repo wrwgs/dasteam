@@ -123,12 +123,15 @@ message = "the inspection needs its producer in the same job"
 
 ## Priorities, approval and exclusive shards
 
-There are three classes, `high`, `medium` and `low`, shared by fair share with weights 6:3:1 and run at nice 5, 12 and 19.
+There are three classes, `high`, `medium` and `low`, shared by fair share with weights 6:3:1. A class acts in two places:
+
+- **When a shard starts.** Ready shards of approved `high` jobs are taken before `medium` and `low` ones of any team, whatever their team has used; fair share orders the `high` ones among themselves, and the `medium` and `low` ones among themselves ([scheduling.md](scheduling.md#the-scheduler), stage 3). They still need room: nothing running is stopped for them.
+- **How much CPU it gets on a busy machine.** With cgroup v2, a shard's `cpu.weight` is 100 per core it was admitted with (at least one), times its class's weight over `medium`'s: with 6:3:1, twice that for `high` and a third for `low`. So of three one-core shards that compete, one of each class, `high` gets 60%, `medium` 30% and `low` 10%; a machine with idle cores holds none of them back. Shards also run at nice 5, 12 and 19, but nice orders processes only within one cgroup, so between shards it counts only on machines without cgroup containment (macOS, or Linux without the delegated cgroup).
 
 - **High priority** needs `--reason` and an architect of the job's team. While approval is pending, or after a denial (which does not cancel the job), the job is scheduled as `medium`; `queue list` shows `high?`. It never waits for the decision. If a job ends while its approval is still pending, the request lapses (`approval = lapsed`), `queue show` reports it as lapsed in the class it ran in, and one passive (`fyi`) follow-up is appended to the request thread.
 - **Exclusive shards** (`pools = { exclusive = 1 }`, for quiet benchmarks) run alone on a machine whose config allows them (`[machine] exclusive = true`, [workers.md](workers.md#what-a-worker-is)), the coordinator's as any other; a machine that does not say so takes none (`no-exclusive`). They need `--exclusive "<reason>"` and an architect: the job is queued with approval pending, its architects are mailed, and its exclusive shards wait until `queue approve` (`queue deny` cancels the job). An architect's own job is approved at submission; a team without an architect cannot submit one.
 - Once approved, a waiting exclusive shard **drains** its machine: nothing of its priority or lower starts there until the machine is empty. A strictly higher priority still starts. While it runs, it blocks new starts only on its own host.
-- `queue prio <job> high|medium|low` moves a queued or running job to another class (its submitter, its parent for a sub-agent, or a manager or architect of its team). Shards not started are planned in the new class from the next tick; running shards keep their nice level; a raise to `high` takes the approval path above. Each change is recorded in the manifest (`queue show`) and the event log.
+- `queue prio <job> high|medium|low` moves a queued or running job to another class (its submitter, its parent for a sub-agent, or a manager or architect of its team). Shards not started are planned in the new class from the next tick; running shards keep their CPU share and nice level; a raise to `high` takes the approval path above. Each change is recorded in the manifest (`queue show`) and the event log.
 - `queue cancel <job>[/<shard>]` requires the same submitter, parent, manager or architect as a priority change. The cancellation-request event records both the job's submitter and the actor who requested it.
 - `queue hold --reason R` stops admission for the whole queue until `queue resume`. Only a manager or architect of any team may place or clear a hold, because it stops every team's work and needs the owner's approval. Both commands record the resolved actor; the hold metadata and `queue list` show who held and why, and the resume event records who had held it.
 
@@ -275,7 +278,7 @@ The runner reads the unit's cgroup when the command has ended, before its reap, 
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when its worker goes stale |
 | `aging_s`, `aging_every`, `ramp_s` | 180, 10, 30 | Aging and CPU ramp |
-| `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
+| `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class; `class_weights` sets both the fair share and the CPU share of a running shard |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
 | `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap) a machine |
