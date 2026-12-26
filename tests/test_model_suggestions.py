@@ -387,8 +387,10 @@ class TestBridgeRequest(StoreCase):
         self.session("s1", "Zeus", "claude", "m-opus-1", 300.0)
         self.assertEqual(self.get("cli=claude", None)[0], 403)
         self.assertEqual(self.get("cli=claude", "wrong")[0], 403)
-        code, res = self.get("cli=claude")
+        self.assertEqual(self.get("cli=claude&team=beta")[0], 403)   # another team's request
+        code, res = self.get("cli=claude&team=alpha")              # as the dashboard relays it
         self.assertEqual((code, res["pending"]), (200, False))
+        self.assertEqual(self.get("cli=claude"), (code, res))
         self.assertEqual(res["models"][0], {"id": "m-opus-1", "level": 6, "source": "seen", "seen": 300.0})
         self.assertEqual(set(res), {"models", "pending"})
         for bad, why in (("", "cli is one of"), ("cli=vim", "cli is one of"), ("cli=claude&proxy=elsewhere", "proxy is one of"),

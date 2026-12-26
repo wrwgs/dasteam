@@ -1327,15 +1327,15 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 /* The model field's suggestions: a list under the field, over the rows below it. */
 .taddform .tmodelbox { position: relative; display: flex; }
 .taddform .tmodelbox input { flex: 1; }
-.tmodels { position: absolute; z-index: 2; left: 0; right: 0; top: calc(100% + 3px); max-height: 216px; overflow: auto; display: grid;
+.tmodels { position: absolute; z-index: 2; left: 0; right: 0; top: calc(100% + 3px); max-height: 190px; overflow: auto; display: grid;
   padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 18px rgb(0 0 0 / .18); }
 .tmodels[hidden] { display: none; }
 .taddform .tmodels button.tmodel { display: flex; gap: 8px; align-items: baseline; width: 100%; border: 0; border-radius: 4px; padding: 3px 6px;
   background: none; text-align: left; }
 .taddform .tmodels button.tmodel:hover, .taddform .tmodels button.tmodel.on { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .tmodel .tmid { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.tmodel .tmlevel { color: var(--muted); font-variant-numeric: tabular-nums; }
-.tmodel .tmsrc { color: var(--muted); font-size: 11px; min-width: 5.5em; text-align: right; white-space: nowrap; }
+.tmodel .tmlevel { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 2em; text-align: right; }
+.tmodel .tmsrc { color: var(--muted); font-size: 11px; min-width: 8em; text-align: right; white-space: nowrap; }
 /* Shared button feedback: immediate pressed state on every button, busy/disabled spinner while a
    request runs, and visible done/fail state plus a non-blocking toast for effects elsewhere. */
 button { transition: transform 60ms ease, background-color 100ms ease, border-color 100ms ease, color 100ms ease, box-shadow 100ms ease, opacity 100ms ease; }

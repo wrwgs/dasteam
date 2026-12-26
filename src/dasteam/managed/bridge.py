@@ -2676,7 +2676,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/models":
                 try:
-                    self._json(bridge.models({k: v[0] for k, v in urllib.parse.parse_qs(query).items()}))
+                    # `team` chose the bridge (`_bridge`); the rest is the request
+                    self._json(bridge.models({k: v[0] for k, v in urllib.parse.parse_qs(query).items() if k != "team"}))
                 except (UsageError, ValueError, StoreBusy) as e:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
