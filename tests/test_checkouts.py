@@ -925,6 +925,49 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         self.assertEqual(len(prep), 1)
         self.assertIn("git fetch: fatal:", prep[0]["reason"])
 
+    def test_an_unrewritable_path_fails_the_shard_without_marking_the_host_unusable(self) -> None:
+        raw = {
+            "workspace": str(self.ws),
+            "env": {"BAD_PATH": f"{self.ws}/../{self.ws.name}"},
+            "shards": [
+                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
+                 "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
+                {"id": "T", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
+                 "cmd": [sys.executable, "-c", TASK]},
+            ],
+        }
+        manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
+                                        queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
+                                                                      cpu_limit_cores=None))
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                    max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        assert snap is not None, why
+        manifest["source"] = snap.manifest_source()
+        self.store.submit_job(job_id="j-rw", queue_name="default", who="alice", team="default", prio="medium",
+                              label="rewrite", manifest=manifest)
+        source.promote(self.git_root, snap, "j-rw")
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                self.c.tick()
+                job = self.store.get_job("j-rw")
+                if job["state"] in ("done", "failed", "cancelled") or job["tree_unusable"]:
+                    break
+                time.sleep(0.05)
+        job = self.store.get_job("j-rw")
+        self.assertEqual(job["tree_unusable"], [], "rewrite error must not mark worker unusable")
+        self.assertEqual(job["state"], "failed", json.dumps(job["shards"]))
+        b = next(sh for sh in job["shards"] if sh["shard_id"] == "B")
+        self.assertEqual((b["state"], b["exit_code"]), ("failed", 65))
+        t = next(sh for sh in job["shards"] if sh["shard_id"] == "T")
+        self.assertEqual(t["state"], "skipped")
+        self.assertIn("still names a path in the workspace", shard_log(self.store, job, "B"))
+        prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
+                if e.get("ev") == "tree_preparation" and e.get("ok") is False]
+        self.assertEqual(len(prep), 1)
+        self.assertIn("still names a path in the workspace", prep[0]["reason"])
+
 
 def _in_checkout(test: unittest.TestCase, job: dict, trees: Path) -> bool:
     """Whether job's task T ran in a checkout under `trees`; it ran on m2."""

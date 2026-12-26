@@ -120,8 +120,11 @@ KILLED_RUNS = 3
 KILLED_RUNS_AGE_S = 12 * 3600.0
 TIMEOUT_EXIT = 124
 # An attempt that could not use its checkout (the fetch or preparation failed, the checkout is
-# gone, a path into the workspace would survive the rewrite): EX_UNAVAILABLE.
+# gone): EX_UNAVAILABLE.
 TREE_UNUSABLE_EXIT = 69
+# An attempt whose run spec still names a path in the submitter's workspace after rewrite:
+# no worker's checkout can run it (`rewrite.RewriteError`). EX_DATAERR.
+TREE_REWRITE_EXIT = 65
 # An attempt whose job relies on build outputs another job's build left in a checkout here (rows
 # `via` `key`) that no checkout holds any more: a miss, the outputs are built here (`checkouts.KeysGone`).
 KEYS_GONE_EXIT = 68
