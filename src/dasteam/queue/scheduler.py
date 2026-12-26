@@ -1092,7 +1092,8 @@ APPLY_KEY = "queue-apply"
 # What an apply counts of its host's CPU budget while its row runs, whatever its runs measured: over
 # 72 h (12-22 to 12-25) 55,664 applies used 3.5 CPU-hours in 77 hours between start and end, most of
 # which is the handoff to the worker and back. It does not wait for the budget (`_over_cores`,
-# `_fits_beside`): `APPLIES_PER_HOST` bounds how many run on a host at once (reason `applies`). A
+# `_fits_beside`) or for CPU throttling (`_backpressure_holds`): `APPLIES_PER_HOST` bounds how many
+# run on a host at once (reason `applies`). A
 # place is held through the handoff, so the limit is well above what the applies' work needs: in a
 # replay of those 72 h they waited 3,054 h with a limit of 4 and 326 h with 16 (5,395 h logged).
 APPLY_CORES = 0.05
@@ -2548,6 +2549,12 @@ def _over_cores(cand: CandidateShard, worker: str | None, cpu_avail: float, runn
     return cand.est_on(worker).cores > cpu_avail and running_count > 0 and not cand.spec.get("apply")
 
 
+def _backpressure_holds(backpressure: str | None, cand: CandidateShard) -> bool:
+    """Whether worker `backpressure` holds `cand`: CPU throttling does not hold an apply, while
+    memory reclaim, swapping and preemption backpressure still do."""
+    return backpressure is not None and not (backpressure == "cpu_throttled" and cand.spec.get("apply"))
+
+
 def _check_admission(
     cand: CandidateShard,
     *,
@@ -3351,7 +3358,7 @@ class _Plan:
         While a host may take it, that host's block is the reason."""
         return next((why for w in self.worker_states
                      if (why := w.ineligible_reason(cand, cand.target) or "").startswith("only:")
-                     and w.backpressure is None and self._admission_check(w, cand) is None), None)
+                     and not _backpressure_holds(w.backpressure, cand) and self._admission_check(w, cand) is None), None)
 
     def _no_host_reason(self, c: CandidateShard) -> str:
         """Why `c` is usable (`_usable`) on no host. One that may run it (for a placed shard, the host it
@@ -3438,7 +3445,8 @@ class _Plan:
             if excl_why:
                 refuse(w, excl_why)
                 continue
-            if w.backpressure is not None:
+            if _backpressure_holds(w.backpressure, cand):
+                assert w.backpressure is not None
                 refuse(w, w.backpressure)
                 continue
             if w.max_starts > 0 and w.starts >= w.max_starts:
@@ -3904,7 +3912,7 @@ class _Placement:
         """The earliest start admission allows `c` on `w` (above)."""
         not_before = self.plan._writes_wait(c, w.host)
         ends = [r.remaining_s(self.plan.now) for r in w.running]
-        if w.backpressure is not None:
+        if _backpressure_holds(w.backpressure, c):
             not_before = max(not_before, min(ends, default=math.inf))
         if w.exclusive_running > 0:
             return max(not_before, max(ends, default=0.0))
