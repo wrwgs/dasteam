@@ -1439,7 +1439,8 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       assert.deepEqual(late, { success: [true, "addmember", "alpha"], failure: [true, "addmember", "alpha"],
                                alerts: ["Could not add a member to beta: name taken"] });
       assert.deepEqual(retained, { ...draft, cli: "codex" });
-      assert.equal(await button.getAttribute("title"), "choose a team and add a member");
+      assert.equal(await button.getAttribute("title"), "Add member");
+      assert.equal(await button.getAttribute("aria-label"), "Add member");
       await page.click("#addclose");
       assert.ok(await page.isHidden("#addcard"));
       if (width === 390) await page.click("#filterbtn");

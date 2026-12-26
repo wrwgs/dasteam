@@ -182,7 +182,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberCliText"), fn("memberModel"), fn("memberLevel"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberRole"), fn("memberSeen"), fn("memberOpen"), fn("memberSecond"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
+      fn("memberCliText"), fn("memberModel"), fn("memberLevel"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberRole"), fn("memberSeen"), fn("memberOpen"), fn("memberSecond"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",

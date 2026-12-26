@@ -385,7 +385,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
    text is cut), and only when it has gone is a name cut. */
 .tree { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto auto auto; column-gap: 8px; }
 .tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
-.tree :is(.team, .tshells) { grid-column: 1 / -1; }
+.tree :is(.teamhead, .tshells) { grid-column: 1 / -1; }
 .tree ul.kids { padding: 0; }
 .tree ul.kids > li { padding-left: 0; }
 .tree ul.kids > li::before, .tree ul.kids > li::after { display: none; }
@@ -986,9 +986,17 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
 /* Terminals of a managed team (docs/managed.md): the Team header's Add member; each member's terminal card (below). */
-.taddbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
-  font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; cursor: pointer; }
-.taddbtn:hover, .taddbtn.on { border-color: var(--accent); }
+/* Add member (the card's header) and Add terminal (a managed team's heading line): icon buttons as a
+   terminal card's header has them. On a phone the header's margin keeps its height under the 44 px button. */
+.taddbtn { display: inline-flex; align-items: center; justify-content: center; align-self: center; box-sizing: border-box; flex: none;
+  margin-left: auto; min-height: 22px; padding: 2px 7px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  border-radius: 6px; cursor: pointer; }
+.taddbtn[hidden] { display: none; }
+.taddbtn:hover, .taddbtn.on { border-color: var(--accent); color: var(--accent); }
+.taddbtn.bad { border-color: var(--red); color: var(--red); }
+.taddbtn .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
+.teamhead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.teamhead > .team { flex: 1 1 auto; min-width: 0; }
 /* Add member: a popup, as it is seldom used (the Model card's frame). */
 #addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -1081,10 +1089,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmember.asleep > .line > :not(.topen) { opacity: .5; }
 .tmember .tnote { padding: 0 0 4px; }
 .tnote:empty { display: none; }
-/* A managed team's plain shells, after its members: an entry per shell and + Terminal. */
+/* A managed team's plain shells, after its members: an entry per shell (none: no line). */
 .tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px 18px; }
-.tshells .tshellbtn { margin-left: 0; }
-.tshells .tshellbtn.bad { border-color: var(--red); color: var(--red); }
 .tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .tshellent:hover { border-color: var(--accent); }
 .tcard .x.armed { color: var(--red); font-size: 12px; }
@@ -1229,8 +1235,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
 .tchat button.tchat-send:disabled { opacity: .45; cursor: default; }
-.tchat-wait { font-size: 12px; color: var(--yellow); font-weight: 600; padding: 2px 4px; flex: none; }
-.tchat-wait:empty { display: none; }
+/* The CLI asks for something that only the terminal can answer: one line above the composer. */
+.tchat-wait { display: flex; align-items: center; gap: 8px; flex: none; margin-bottom: 6px; padding: 5px 8px 5px 10px; font-size: 12px; font-weight: 600;
+  color: var(--text); background: color-mix(in srgb, var(--yellow) 16%, var(--panel)); border: 1px solid var(--yellow); border-left-width: 4px; border-radius: 8px; }
+.tchat-wait[hidden] { display: none; }
+.tchat-wait-text { flex: 1 1 auto; min-width: 0; }
+.tchat button.tchat-wait-open { flex: none; border: 1px solid var(--tchat-edge); background: var(--panel); color: var(--text); border-radius: 6px;
+  font: inherit; font-size: 12px; font-weight: 600; padding: 2px 10px; min-height: 24px; cursor: pointer; }
+.tchat button.tchat-wait-open:hover { border-color: var(--accent); }
+/* A card that may open in its chat view shows no terminal until the bridge has said which (termHold). */
+.tterm.hold { opacity: 0; }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
@@ -1240,7 +1254,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns button.tfiles, .tbtns button.tmdbtn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
 .tbtns .tview { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
 .tbtns .tview[hidden] { display: none; }
-.tbtns .tview button { border: 0; background: transparent; color: color-mix(in srgb, var(--text) 62%, var(--muted)); border-radius: 6px; padding: 2px 10px; min-height: 20px; }
+.tbtns .tview button { display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent;
+  color: color-mix(in srgb, var(--text) 62%, var(--muted)); border-radius: 6px; padding: 2px 7px; min-width: 28px; min-height: 21px; }
 .tbtns .tview button:hover { color: var(--text); }
 .tbtns .tview button[aria-pressed="true"] { background: var(--selection); color: var(--selection-text); font-weight: 600; }
 .tbtns button.tmdbtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
@@ -1267,6 +1282,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 @media (max-width: 760px) {
   .tbtns button.tpower { min-width: 44px; min-height: 44px; padding: 6px 10px; }
   .tbtns button.tmic, .tbtns button.tfiles, .tbtns button.tmdbtn { min-width: 44px; min-height: 44px; padding: 6px 10px; }
+  .tbtns .tview button { min-width: 44px; min-height: 38px; }
+  .taddbtn { min-width: 44px; min-height: 44px; border-radius: 8px; } .taddbtn .tbtn-ico { width: 20px; height: 20px; }
+  section > h2 > .taddbtn { margin-block: -10px; }
   #powermenu { font-size: 15px; min-width: 230px; border-radius: 12px; }
   #powermenu .pmhead { font-size: 13.5px; padding: 8px 14px; }
   #powermenu button.pmitem { min-height: 44px; padding: 10px 14px; }
@@ -1412,7 +1430,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.5 13.5a4.75 4.75 0 0 1 9.5 0"/><line x1="12.75" y1="2.75" x2="12.75" y2="7.25"/><line x1="10.5" y1="5" x2="15" y2="5"/></svg></button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="modelchip" id="modelchipq" data-open-popup="model" hidden></button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -3197,7 +3215,7 @@ function renderRoster(s) {
     if (!teams.has(t)) teams.set(t, []);
     teams.get(t).push(node);
   }
-  for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its + Terminal, with no member shown
+  for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its Add terminal, with no member shown
   // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
   // shows how many sub-agents it hides: those the roster shows under the current team filter, at
   // every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
@@ -3242,7 +3260,7 @@ function renderRoster(s) {
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
       const label = nameToken(t || "(no team)", { class: "team" }, "div");
-      return { node: el("div", { class: "teamnode" }, label), label, list: el("ul", { class: "kids" }) };
+      return { node: el("div", { class: "teamnode" }), label, head: el("div", { class: "teamhead" }, label), list: el("ul", { class: "kids" }) };
     });
     const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
     let fold = [];
@@ -3258,7 +3276,9 @@ function renderRoster(s) {
       fold = [it.node, ...(open ? sleepers.map(li) : [])];
     }
     setChildren(tn.list, [...awake.map(li), ...fold]);
-    setChildren(tn.node, [tn.label, tn.list, shellsRow(t, tn)]);
+    const shells = teamShells(t, tn);
+    setChildren(tn.head, [tn.label, shells && shells.open]);
+    setChildren(tn.node, [tn.head, tn.list, shells && shells.row]);
     return tn.node;
   }));
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
@@ -3269,20 +3289,22 @@ function renderRoster(s) {
     if (b) b.focus();
   }
 }
-// A managed team's plain shells, apart from its members (they are none): an entry per shell, whose
-// click brings its card into view, and + Terminal, which opens a new one (shellOpen). Null for a team
-// that is not managed here. Kept per team (`tn.shells`), its children set in place.
-function shellsRow(topic, tn) {
+// A managed team's plain shells, apart from its members (they are none): Add terminal (`open`), in
+// the team's heading line, which opens a new one (shellOpen), and after the members a line (`row`)
+// with an entry per shell, whose click brings its card into view; no line without a shell. Null for
+// a team that is not managed here. Kept per team (`tn.shells`), its children set in place.
+function teamShells(topic, tn) {
   const t = term.teams.find(x => x.topic === topic);
   if (!t) return null;
   tn.shells ||= { node: el("div", { class: "tshells" }),
-                  open: el("button", { type: "button", class: "taddbtn tshellbtn", text: "+ Terminal", title: SHELL_OPEN_TITLE,
-                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }) };
+                  open: el("button", { type: "button", class: "taddbtn tshellbtn", title: SHELL_OPEN_TITLE, "aria-label": SHELL_OPEN_TITLE,
+                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } },
+                           cardGlyph("addterminal")) };
   tn.shells.team = t;
   const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
     .map(c => nameToken(c.name, { class: "tshellent", title: `show shell ${c.name}`, onclick: () => termShow(c) }));
-  setChildren(tn.shells.node, [...entries, tn.shells.open]);
-  return tn.shells.node;
+  setChildren(tn.shells.node, entries);
+  return { open: tn.shells.open, row: entries.length ? tn.shells.node : null };
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
@@ -4827,6 +4849,18 @@ function cardGlyph(name) {
       ["rect", { x: "1.75", y: "2.75", width: "12.5", height: "10.5", rx: "1.75" }],
       ["path", { d: "M4.5 6.25L6.75 8 4.5 9.75" }],
       ["line", { x1: "8.5", y1: "10", x2: "11.25", y2: "10" }],
+    ],
+    addterminal: [  // the window with a prompt, a plus at its corner
+      ["path", { d: "M8.5 4.5H3.25a1.5 1.5 0 0 0-1.5 1.5v6.25a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5V8.75" }],
+      ["path", { d: "M4.25 7.5L6 9 4.25 10.5" }],
+      ["line", { x1: "7.5", y1: "11", x2: "9.75", y2: "11" }],
+      ["line", { x1: "12.75", y1: "1.5", x2: "12.75", y2: "6" }],
+      ["line", { x1: "10.5", y1: "3.75", x2: "15", y2: "3.75" }],
+    ],
+    chat: [  // a speech bubble
+      ["path", { d: "M3.5 2.5h9a1.5 1.5 0 0 1 1.5 1.5v5.75a1.5 1.5 0 0 1-1.5 1.5H7.25L4.5 13.75v-2.5H3.5a1.5 1.5 0 0 1-1.5-1.5V4a1.5 1.5 0 0 1 1.5-1.5Z" }],
+      ["line", { x1: "5", y1: "5.75", x2: "11", y2: "5.75" }],
+      ["line", { x1: "5", y1: "8.25", x2: "9", y2: "8.25" }],
     ],
     source: [  // </>
       ["path", { d: "M4.75 4.5L1.25 8l3.5 3.5" }],
@@ -7283,8 +7317,22 @@ function termChatReset(c) {
   if (c.chatFlow) termChatRenderAll(c);
 }
 function termViewKey(c) { return "dasteam-term-view:" + c.id; }
+// The view chosen on this card's switch ("chat" or "terminal"), by team and member; null when none was.
+function termViewKept(c) {
+  try { return localStorage.getItem(termViewKey(c)); } catch (e) { return null; }
+}
+// A member's card opens in its chat view when the CLI has one, so its terminal is not shown before
+// the bridge has said so: the bridge sends that frame first when the card attaches, and a bridge
+// without a chat view (an older one, a CLI without a transcript) sends none, so the terminal shows
+// TERM_HOLD_MS after the link opened. Not held: a plain shell, a card whose kept choice is the terminal.
+const TERM_HOLD_MS = 300;
+function termHold(c, on) {
+  if (c.holdTimer != null) { clearTimeout(c.holdTimer); c.holdTimer = null; }
+  c.held = Boolean(on);
+  if (c.host && c.host.classList) c.host.classList.toggle("hold", c.held);
+}
 // Shows the terminal or the chat view of a card. A choice made on the switch (`remember`) is kept for
-// that card and applied again when its chat view becomes available.
+// that card; with none kept, a card whose CLI has a chat view shows it (termChatApply).
 function termSetView(c, view, remember) {
   const toChat = view === "chat" && Boolean(c.chatAvailable);
   c.view = toChat ? "chat" : "terminal";
@@ -7385,10 +7433,9 @@ function termChatApply(c, msg) {
     if (!c.chatAvailable && c.view === "chat") termSetView(c, "terminal");
     if (c.chatAvailable && !was) {
       if (!c.chatQueued || !c.chatQueued.length) termChatQueueLoad(c);
-      let kept = null;
-      try { kept = localStorage.getItem(termViewKey(c)); } catch (e) {}
-      if (kept === "chat" && c.view !== "chat") termSetView(c, "chat");
+      if (termViewKept(c) !== "terminal" && c.view !== "chat") termSetView(c, "chat");  // the default: Chat
     }
+    termHold(c, false);
   }
   if (msg.reset) termChatReset(c);
   if (Array.isArray(msg.events) && msg.events.length) {
@@ -7441,7 +7488,7 @@ function termChatApply(c, msg) {
   if (typeof msg.waiting === "boolean") {
     const wasWaiting = Boolean(c.chatWaiting);
     c.chatWaiting = msg.waiting;
-    if (c.chatWait) c.chatWait.textContent = msg.waiting ? CHAT_WAIT_TEXT : "";
+    termChatWaitShow(c, msg.waiting);
     if (msg.waiting && !wasWaiting) termNote(c, CHAT_WAIT_TEXT, true);
     else if (!msg.waiting && wasWaiting && c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
     if (typeof termDot === "function") termDot(c);
@@ -7454,20 +7501,32 @@ function termChatClear(c) {
   if (c.mic) c.mic.hidden = false;
   if (c.speech && c.speech.box) speechStop(c);
   if (c.viewSwitch) c.viewSwitch.hidden = true;
-  if (c.chatWait) c.chatWait.textContent = "";
+  termChatWaitShow(c, false);
   if (c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
   termSetView(c, "terminal");
+  termHold(c, false);
+}
+// The chat view's bar while the CLI waits for an answer that only the terminal can give (a
+// permission prompt, a question): it says so and opens the terminal, the kept choice as it was.
+function termChatWaitShow(c, on) {
+  if (!c.chatWait) return;
+  c.chatWaitText.textContent = on ? `${c.name || "The CLI"} is ${CHAT_WAIT_TEXT}` : "";
+  c.chatWait.hidden = !on;
 }
 // Builds a card's chat view and its header switch: `c.viewSwitch` (Terminal | Chat) and `c.chatPane`
 // (the transcript with its pill, and the prompt box).
 function termChatMount(c) {
-  c.viewTerm = el("button", { type: "button", text: "Terminal", "aria-pressed": "true", title: "The live terminal",
-    onclick: ev => { ev.stopPropagation(); termSetView(c, "terminal", true); } });
-  c.viewChat = el("button", { type: "button", text: "Chat", "aria-pressed": "false", title: "The conversation, read from the transcript",
-    onclick: ev => { ev.stopPropagation(); termSetView(c, "chat", true); } });
+  c.viewTerm = el("button", { type: "button", "aria-pressed": "true", title: "Terminal", "aria-label": "Terminal",
+    onclick: ev => { ev.stopPropagation(); termSetView(c, "terminal", true); } }, cardGlyph("terminal"));
+  c.viewChat = el("button", { type: "button", "aria-pressed": "false", title: "Chat", "aria-label": "Chat",
+    onclick: ev => { ev.stopPropagation(); termSetView(c, "chat", true); } }, cardGlyph("chat"));
   c.viewSwitch = el("span", { class: "tview", role: "group", "aria-label": "View", hidden: true }, c.viewTerm, c.viewChat);
   c.viewSwitch.hidden = true;
-  c.chatWait = el("div", { class: "tchat-wait", role: "status" });
+  c.chatWaitText = el("span", { class: "tchat-wait-text" });
+  c.chatWaitOpen = el("button", { type: "button", class: "tchat-wait-open", text: "Open terminal",
+    onclick: ev => { ev.stopPropagation(); termSetView(c, "terminal"); } });
+  c.chatWait = el("div", { class: "tchat-wait", role: "status", hidden: true }, c.chatWaitText, c.chatWaitOpen);
+  c.chatWait.hidden = true;
   c.chatFlow = el("div", { class: "tchat-flow" });
   c.chatWorkText = el("span", { text: "Working" });
   const spin = el("span", { class: "tchat-ico" });
@@ -7505,7 +7564,7 @@ function termChatMount(c) {
   c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
   c.chatPane = el("div", { class: "tchat", hidden: true },
-    c.chatWait, el("div", { class: "tchat-body" }, c.chatLog, c.chatPill),
+    el("div", { class: "tchat-body" }, c.chatLog, c.chatPill), c.chatWait,
     el("div", { class: "tchat-composer" }, c.chatInput,
       el("div", { class: "tchat-composer-row" }, c.chatMic, c.chatMicInfo, el("span", { class: "tchat-grow" }), c.chatHint, c.chatSendBtn)));
   c.chatPrimary = null;
@@ -7623,7 +7682,7 @@ function shellCard(topic, sh) {
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
 }
-// "+ Terminal" of a managed team: the bridge opens a plain shell, and the card comes with the
+// Add terminal of a managed team: the bridge opens a plain shell, and the card comes with the
 // snapshot that lists it (termSync), brought into view (`term.focusShell`).
 async function shellOpen(t, b) {
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
@@ -7638,7 +7697,7 @@ async function shellOpen(t, b) {
     onError: e => { b.title = String(e.message || e); b.classList.add("bad"); setTimeout(() => { b.classList.remove("bad"); b.title = SHELL_OPEN_TITLE; }, 5000); },
   });
 }
-const SHELL_OPEN_TITLE = "open a plain terminal: a login shell in $HOME of the team's host (not a member)";
+const SHELL_OPEN_TITLE = "Add terminal";  // a plain one: a login shell in $HOME of the team's host (not a member)
 // A plain shell card's x ends its shell. While a process other than the shell runs in it, the bridge
 // leaves it and names them; the x asks once more ("end?", 5 s), and a second click ends it with them.
 async function shellClose(c) {
@@ -7684,7 +7743,8 @@ function termShow(c) {
     render();
   }
   c.box.scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (c.xt) c.xt.focus();
+  if (c.view === "chat" && c.chatInput) c.chatInput.focus();
+  else if (c.xt) c.xt.focus();
 }
 // The card's x: it detaches and leaves; the member's session keeps running, other viewers stay.
 function termClose(c) {
@@ -7695,6 +7755,7 @@ function termClose(c) {
 // Attach the card's terminal (once it is placed: after the first await) and give it the keys.
 async function termAttach(c) {
   c.open = true;
+  c.viewKnown = false;
   c.altScreen = null;
   termWheelDetach(c);
   let noted = false; try { noted = !!localStorage.getItem("dasteam-term-keys"); localStorage.setItem("dasteam-term-keys", "1"); } catch (e) {}
@@ -7746,8 +7807,12 @@ function termConnect(c) {
   const attachActive = terminalActive();
   const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows, attachActive));
   ws.binaryType = "arraybuffer"; c.ws = ws;
+  // The card's first link since it opened: its terminal waits for the bridge's word on a chat view.
+  if (!c.viewKnown && !c.shell && c.chatPane && termViewKept(c) !== "terminal") termHold(c, true);
+  c.viewKnown = true;
   ws.onopen = () => {
     if (c.ws !== ws) return;
+    if (c.held) c.holdTimer = setTimeout(() => termHold(c, false), TERM_HOLD_MS);
     if (!attachActive) c.active = false;
     termActivity(c);
     termLink(c, "open");
@@ -8040,7 +8105,6 @@ function termSync(s) {
   }
   const addButton = document.getElementById("termaddbtn");
   addButton.hidden = !teams.length;
-  addButton.title = team ? "add a member to this team" : "choose a team and add a member";
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
   const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
   for (const t of teams) {

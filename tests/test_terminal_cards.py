@@ -76,7 +76,7 @@ eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_M
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberOpen", "memberSecond", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
-        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
+        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "shellCard", "teamShells", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
@@ -232,7 +232,7 @@ const two = { token: "k", t: 10, roster: [row("Ada"), row("Plain")],
               managed: [{ topic: "t", host: "h", online: true, members: [member("Ada")] },
                         { topic: "u", host: "g", online: true, members: [member("Ada")] }] };
 const teamNodes = () => ids.roster.firstElementChild.children;
-const teamOf = i => [teamNodes()[i].children[0].textContent, teamNodes()[i].children[1].children.map(nameOf)];
+const teamOf = i => [teamNodes()[i].children[0].children[0].textContent, teamNodes()[i].children[1].children.map(nameOf)];
 const header = c => c.box.children[0];
 // All teams: a card per member of each managed team, by team and member, each with its team in its
 // header; each team's roster entry leads to its own card. Only the host label needs one team.
@@ -410,25 +410,32 @@ const posted = []; let reply = null; const termPost = async (path, body) => { po
 const shell = n => ({ name: `shell-${n}`, number: n, session: { running: true, pid: 9 } });
 const team = (topic, shells, extra) => ({ topic, host: "h", online: true, members: [member("Ada")], shells, ...extra });
 const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts });
-const shellsOf = i => ids.roster.firstElementChild.children[i].children[2];  // a team node: label, members, shells
+const teamNode = i => ids.roster.firstElementChild.children[i];  // a team node: heading line, members, and shells if any
+const shellsOf = i => teamNode(i).children[2] || null;
+const addTerminal = i => teamNode(i).children[0].children[1] || null;  // the heading line: the team's name, Add terminal
+const glyphs = n => n.children.map(x => x.tag);
 // A team's shells: a card each, open while they run (attached in every browser, in the saved
 // record), by team and `_shell-<N>` (no member's key starts with "_"); not roster entries: a line of
-// their own after the members, with + Terminal.
+// their own after the members. Add terminal is a glyph button in the team's heading line.
 show(at(team("t", [shell(1), shell(2)])));
 const s1 = T.term.cards.get("term:t/_shell-1"), s2 = T.term.cards.get("term:t/_shell-2");
 assert.deepEqual([s1.shell, s1.name, s1.path, s2.path], [true, "shell-1", "term/t/shells/1", "term/t/shells/2"]);
 assert.deepEqual([attached, T.layoutRec().open], [["shell-1", "shell-2"], ["term:t/_shell-1", "term:t/_shell-2"]]);
 assert.deepEqual(names(), ["T:Ada"]);
 assert.equal(texts.rcount, "1");
-assert.deepEqual(texts_(shellsOf(0)), ["shell-1", "shell-2", "+ Terminal"]);
+assert.deepEqual(texts_(shellsOf(0)), ["shell-1", "shell-2"]);
+assert.deepEqual([teamNode(0).children[0].className, addTerminal(0).className, addTerminal(0).title, addTerminal(0).label, addTerminal(0).textContent, addTerminal(0).children.length],
+                 ["teamhead", "taddbtn tshellbtn", "Add terminal", "Add terminal", "", 1]);
+assert.equal(ids.termaddbtn.title ?? "", "", "the header's Add member has its tooltip in the page, not from the script");
 assert.ok(!texts_(s1.box).includes("Files") && !texts_(s1.box).includes("Start"));  // no member's buttons
 assert.ok(s1.box.all().includes(s1.mic));
 shellsOf(0).children[1].on.click();  // an entry brings its card into view
 assert.deepEqual([s2.box.views, s1.box.views, attached.length], [1, 0, 2]);
 
-// + Terminal opens one through the bridge; its card comes with the snapshot that lists it, in view.
+// Add terminal opens one through the bridge; its card comes with the snapshot that lists it, in view.
 reply = { name: "shell-3", number: 3 };
-await shellOpen(team("t", []), shellsOf(0).children[2]);
+addTerminal(0).on.click({ stopPropagation() {}, currentTarget: addTerminal(0) });
+await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
 assert.deepEqual(posted.pop(), ["term/t/shells", {}]);
 show(at(team("t", [shell(1), shell(2), shell(3)])));
 const s3 = T.term.cards.get("term:t/_shell-3");
@@ -468,7 +475,7 @@ await shellClose(c2);
 assert.deepEqual([posted.pop(), T.term.cards.has(c2.id), c2.open, T.layoutRec().open], [["term/t/shells/2/close", { force: true }], false, false, ["term:t/_shell-3"]]);
 // The snapshots that still list it (the host publishes every 2 s) do not bring it back.
 show(at(team("t", [shell(2), shell(3)])));
-assert.deepEqual([T.term.cards.has(c2.id), texts_(shellsOf(0))], [false, ["shell-3", "+ Terminal"]]);
+assert.deepEqual([T.term.cards.has(c2.id), texts_(shellsOf(0))], [false, ["shell-3"]]);
 show(at(team("t", [shell(3)])));
 assert.equal(T.term.closedShells.size, 0);
 // An idle shell closes at the first click.
@@ -476,16 +483,25 @@ reply = { name: "shell-3", closed: true, running: [] };
 await shellClose(T.term.cards.get("term:t/_shell-3"));
 assert.deepEqual([posted.pop()[1], T.term.cards.size], [{ force: false }, 1]);
 
-// All teams: + Terminal per managed team (one per host), each with its own shells.
+// All teams: Add terminal per managed team (one per host), each with its own shells.
 ui.topic = null;
 show(at(team("t", [shell(1)]), { ...team("u", [shell(1)]), host: "g" }));
-assert.deepEqual([texts_(shellsOf(0)), texts_(shellsOf(1))], [["shell-1", "+ Terminal"], ["shell-1", "+ Terminal"]]);
+assert.deepEqual([texts_(shellsOf(0)), texts_(shellsOf(1))], [["shell-1"], ["shell-1"]]);
+assert.ok(addTerminal(0) && addTerminal(1) && addTerminal(0) !== addTerminal(1));
+reply = { name: "shell-2", number: 2 };
+addTerminal(1).on.click({ stopPropagation() {}, currentTarget: addTerminal(1) });
+await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+assert.deepEqual(posted.pop(), ["term/u/shells", {}]);
 const u1 = T.term.cards.get("term:u/_shell-1");
 assert.deepEqual([u1.path, texts_(u1.box.children[0]).slice(0, 2)], ["term/u/shells/1", ["shell-1", "u"]]);
-// A managed team with no member shown still has its + Terminal.
+// A managed team with no member shown still has its Add terminal; with no shell, the list ends with
+// the last member: no line after it.
 ui.topic = "t";
 show({ ...at({ ...team("t", []), members: [] }), roster: [] });
-assert.deepEqual(texts_(shellsOf(0)), ["+ Terminal"]);
+assert.deepEqual([addTerminal(0).title, shellsOf(0), teamNode(0).children.length], ["Add terminal", null, 2]);
+// A team that is not managed here has no Add terminal.
+show({ token: "k", t: 10, roster: [row("Ada")], managed: [] });
+assert.equal(addTerminal(0), null);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
@@ -1036,6 +1052,22 @@ assert.equal(ok.c.onWheel, null);
             ])
             tmux.leave_copy_mode.assert_not_called()
             self.assertNotIn("S", bridge._in_copy_mode)
+
+    def test_the_glyph_buttons_have_their_sizes(self) -> None:
+        # Add member and Add terminal are icon buttons as a terminal card's header has them (22 px high,
+        # a 14 px glyph); the switch's segments are at least 28 px wide; on a phone each is 44 px, by a
+        # rule that comes after the desktop's, or the desktop's would win. No word is left on them.
+        page = PAGE.read_text()
+        phone = page.index("  .tbtns .tview button { min-width: 44px; min-height: 38px; }\n"
+                           "  .taddbtn { min-width: 44px; min-height: 44px;")
+        for needle in (".taddbtn { display: inline-flex;", ".taddbtn[hidden] { display: none; }",
+                       ".taddbtn .tbtn-ico { display: block; width: 14px; height: 14px;",
+                       "padding: 2px 7px; min-width: 28px; min-height: 21px; }", ".tterm.hold { opacity: 0; }"):
+            self.assertIn(needle, page)
+            self.assertLess(page.index(needle), phone)
+        self.assertRegex(page, r'id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico"')
+        for gone in ("+ Add member", "+ Terminal", 'text: "Terminal"', 'text: "Chat"'):
+            self.assertNotIn(gone, page)
 
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
