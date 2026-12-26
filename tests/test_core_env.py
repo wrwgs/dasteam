@@ -22,7 +22,7 @@ def shard_env(core_env: Any, cores: float, env: dict[str, str] | None = None) ->
     queue configured with `core_env`."""
     qcfg = _merge_queue_cfg("q", {"core_env": core_env})
     cand: Any = SimpleNamespace(spec={"cores": cores, "env": env or {}}, shard_id="s1")
-    return Dispatcher._build_shard_env(SimpleNamespace(qcfg=qcfg), {"id": "j1"}, cand, 1, "tok")
+    return Dispatcher._build_shard_env(SimpleNamespace(qcfg=qcfg), {"id": "j1", "manifest": {}}, cand, 1, "tok")
 
 
 class TestCoreEnv(unittest.TestCase):

@@ -43,7 +43,7 @@ from .speed import AttemptTimeout
 # in a queued suite) and would otherwise hand its own job, token or worker name down.
 SHARD_ENV = (
     "QUEUE_ID", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_JOBS", "QUEUE_TOKEN", "QUEUE_OUT", "QUEUE_WORKER",
-    "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT",
+    "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT", source.SNAPSHOT_ENV, source.SNAPSHOT_BASE_ENV,
 )
 
 

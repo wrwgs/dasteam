@@ -1086,6 +1086,8 @@ class Dispatcher:
             "VQ_ID": job["id"],
             "VQ_SHARD": cand.shard_id,
             "VQ_JOBS": jobs_s,
+            # The job's commit and its real-history base (`source.snapshot_env`): none without a commit.
+            **source.snapshot_env(job["manifest"].get("source")),
         })
         return shard_env
 

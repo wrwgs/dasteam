@@ -66,6 +66,10 @@ JOB_REFS = "refs/queue/"
 BASE_REFS = f"{JOB_REFS}base/"
 RESULT_REFS = f"{JOB_REFS}results/"  # a writing shard's result (`results.RESULT_REFS`)
 REPO_REFS = f"{JOB_REFS}repos/"  # a job's second repository's commit (`repo_ref`)
+# The variables every shard of a job gets, naming its commit and the real-history commit it was
+# made from (`snapshot_env`).
+SNAPSHOT_ENV = "QUEUE_SNAPSHOT"
+SNAPSHOT_BASE_ENV = "QUEUE_SNAPSHOT_BASE"
 INCOMING_TTL_S = 86400.0
 BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
@@ -83,7 +87,8 @@ class Snapshot:
     """A job's commit: its project (bare repository name), commit, tree, the checkout root it was
     taken of, and the incoming ref that holds it on the server until `promote` (None: nothing was
     pushed, the server had the commit). `clean`: the checkout was its `HEAD`'s tree, and the
-    commit is `HEAD` itself, real history."""
+    commit is `HEAD` itself, real history. `base`: the real-history commit the snapshot was made
+    from, `HEAD` (the snapshot's parent; `commit` itself when clean); None where it is not known."""
 
     project: str
     commit: str
@@ -91,11 +96,26 @@ class Snapshot:
     root: str
     incoming: str | None
     clean: bool = False
+    base: str | None = None
 
     def manifest_source(self) -> dict[str, Any]:
         """What the job's manifest records (`source`)."""
         return {"project": self.project, "commit": self.commit, "tree": self.tree, "root": self.root,
-                **({"clean": True} if self.clean else {})}
+                **({"clean": True} if self.clean else {}), **({"base": self.base} if self.base else {})}
+
+
+def snapshot_env(src: Mapping[str, Any] | None) -> dict[str, str]:
+    """The variables every shard of a job gets, from the job's `manifest["source"]` (`src`):
+    `QUEUE_SNAPSHOT`, the job's commit, which the shard's checkout is, and `QUEUE_SNAPSHOT_BASE`,
+    the real-history commit it was made from (the commit itself for a clean checkout, else the
+    snapshot's parent). A name is absent, not empty, where its value is not known: a job without a
+    commit sets neither, and a manifest from before the base was recorded sets the base only when
+    it is clean."""
+    if not isinstance(src, Mapping) or not src.get("commit"):
+        return {}
+    commit = str(src["commit"])
+    base = src.get("base") or (commit if src.get("clean") else None)
+    return {SNAPSHOT_ENV: commit, **({SNAPSHOT_BASE_ENV: str(base)} if base else {})}
 
 
 def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
@@ -264,7 +284,8 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
                 _push_incoming(root, url, commit, incoming, {**env, **remote_env(url, token)})
     except GitError as e:
         return None, f"git: {e}"
-    return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean), None
+    return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean,
+                    base=head), None
 
 
 def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: Mapping[str, str],
