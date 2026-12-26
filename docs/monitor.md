@@ -30,7 +30,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `managed_pane_limit`, `managed_pane_login` | a live managed pane stays at a usage-limit or signed-out screen for 2 consecutive bridge looks | its team's managers, plus an optionless owner question (with reset time when shown; withdrawn when cleared) |
 | `managed_pane_unresponsive` | a live managed pane's unrecognised screen stays unchanged across 3 consecutive bridge looks (6 min) with no live listener | its team's managers |
 | `stop_hook_giveup` | the Stop hook held a turn end three times for the same unread mail | the member's managers |
-| `scratch_orphans` | trees of an ended owner are left for 30 min | who answers for them |
+| `scratch_orphans` | trees of an ended owner that hold at least 64 MiB each are left for 30 min ([scratch.md](scratch.md#scratch-trees)) | who answers for them |
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
