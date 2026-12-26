@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..adapters.chat import ChatAdapter, get_chat_adapter
+from ..adapters.chat import ChatAdapter, ChatParser, get_chat_adapter
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
@@ -511,8 +511,9 @@ def _clear_bridge_machine(
         pass
 
 
-def _parse_chat_lines(adapter: ChatAdapter, data: bytes) -> list[dict[str, Any]]:
-    """Parse complete JSONL lines into common chat events, skipping malformed lines."""
+def _parse_chat_lines(parser: ChatParser, data: bytes) -> list[dict[str, Any]]:
+    """Parse complete JSONL lines into common chat events, skipping malformed lines. `parser` belongs
+    to this tail of the file: it may pair a record with an earlier one."""
     events: list[dict[str, Any]] = []
     for raw_line in data.splitlines():
         raw_line = raw_line.strip()
@@ -523,7 +524,7 @@ def _parse_chat_lines(adapter: ChatAdapter, data: bytes) -> list[dict[str, Any]]
         except ValueError:
             continue
         if isinstance(rec, dict):
-            events.extend(adapter.parse_record(rec))
+            events.extend(parser.feed(rec))
     return events
 
 
@@ -1612,6 +1613,7 @@ class Bridge:
         pending_questions: set[str] = set()
         last_waiting: tuple[bool, str | None] | None = None
         initialized = False
+        parser = adapter.make_parser()
         refresh_at = 0.0
 
         def send_chat(payload: dict[str, Any]) -> bool:
@@ -1663,6 +1665,8 @@ class Bridge:
                         stat_key = (st.st_dev, st.st_ino)
                         if not initialized or current_key != stat_key or st.st_size < offset:
                             reset = True
+                            # Read again from the start: the parser's pairing state starts again too.
+                            parser = adapter.make_parser()
                             pending_questions.clear()
                             offset = 0
                             skipping_line = False
@@ -1683,7 +1687,7 @@ class Bridge:
                             initialized = False
                         elif data or skipped:
                             if data:
-                                events = _parse_chat_lines(adapter, data)
+                                events = _parse_chat_lines(parser, data)
                             for _ in range(skipped):
                                 events.append(dict(_CHAT_SKIPPED_RECORD_EVENT))
                             if reset and len(events) > CHAT_HISTORY_MAX:
@@ -1802,7 +1806,7 @@ class Bridge:
         if chat_target is not None:
             adapter, sid, tpath = chat_target
             try:
-                ws.send_text(json.dumps({"chat": {"available": True, "cli": adapter.cli}}))
+                ws.send_text(json.dumps({"chat": {"available": True, "cli": adapter.cli, "input": dict(adapter.input)}}))
             except OSError:
                 pass
             chat_thread = threading.Thread(

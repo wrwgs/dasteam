@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the Claude chat-view adapter seam, bridge transcript tailing, and page JS."""
+"""Unit tests for the chat-view adapter seam (Claude Code, Codex, agy), bridge transcript tailing, and page JS."""
 
 from __future__ import annotations
 
@@ -18,9 +18,13 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.adapters.chat import (
+    CHAT_ADAPTERS,
     CLAUDE_CHAT_ADAPTER,
     claude_find_transcript,
+    agy_find_transcript,
     claude_parse_record,
+    codex_find_transcript,
+    codex_parse_record,
     get_chat_adapter,
 )
 from dasteam.managed.bridge import (
@@ -79,11 +83,25 @@ class FakeStore:
 
 
 class TestChatAdapterSeam(unittest.TestCase):
-    def test_only_claude_registered(self) -> None:
+    def test_three_clis_registered(self) -> None:
         self.assertIs(get_chat_adapter("claude"), CLAUDE_CHAT_ADAPTER)
         self.assertIs(get_chat_adapter("CLAUDE"), CLAUDE_CHAT_ADAPTER)
-        for cli in ("codex", "agy", "grok", "shell", "", None):
+        self.assertEqual(sorted(CHAT_ADAPTERS), ["agy", "claude", "codex"])
+        for cli in ("grok", "shell", "", None):
             self.assertIsNone(get_chat_adapter(cli), f"unexpected adapter for {cli!r}")
+        for cli, adapter in CHAT_ADAPTERS.items():
+            self.assertEqual(adapter.cli, cli)
+            # The capabilities go to the page as JSON, with the same keys for every CLI.
+            self.assertEqual(json.loads(json.dumps(dict(adapter.input))), dict(adapter.input))
+            self.assertEqual(sorted(adapter.input), ["edit", "queue_reported", "queues", "send_now", "stop"])
+        # What is not established for a CLI is not offered.
+        self.assertEqual(dict(CHAT_ADAPTERS["agy"].input),
+                         {"queues": None, "queue_reported": False, "send_now": None, "edit": None, "stop": None})
+        codex = CHAT_ADAPTERS["codex"].input
+        self.assertEqual(codex["send_now"], {"keys": "\x1b"})
+        self.assertIsNone(codex["edit"])
+        self.assertEqual(codex["stop"], {"keys": "\x1b", "safe_on_prompt": False})
+        self.assertEqual(CLAUDE_CHAT_ADAPTER.input["edit"], {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True})
 
     def test_find_transcript_and_security_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -460,6 +478,279 @@ class TestChatAdapterSeam(unittest.TestCase):
             self.assertEqual([(e["kind"], e["notice_kind"], e["label"]) for e in ev], [("notice", "interrupted", "Interrupted")])
 
 
+SCENE_SID = "0a1b2c3d-1111-4222-8333-444455556666"
+SCENE_ASK = "Deploy 482 once CI is green."
+SCENE_REPLY = "CI is green. Deploying."
+SCENE_DONE = "Deployed."
+SCENE_CMDS = ("gh pr checks 482", "scripts/restart --wait")
+
+
+def _iso(second: int) -> str:
+    return f"2026-12-25T10:00:{second:02d}Z"
+
+
+def _claude_scene() -> list[dict]:
+    """One turn (ask, reply, two calls of which the second fails, last reply), then an injected record."""
+    def result(tid: str, text: str, failed: bool) -> dict:
+        return {"type": "tool_result", "tool_use_id": tid, "content": text, "is_error": failed}
+    return [
+        {"type": "user", "timestamp": _iso(0), "promptSource": "typed", "message": {"content": SCENE_ASK}},
+        {"type": "assistant", "timestamp": _iso(1), "message": {"content": [
+            {"type": "text", "text": SCENE_REPLY},
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": SCENE_CMDS[0]}},
+            {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": SCENE_CMDS[1]}},
+        ]}},
+        {"type": "user", "timestamp": _iso(3), "message": {"content": [result("toolu_1", "all checks pass", False)]}},
+        {"type": "user", "timestamp": _iso(9), "message": {"content": [result("toolu_2", "Exit code 1\nnot ready", True)]}},
+        {"type": "assistant", "timestamp": _iso(10), "message": {"content": [{"type": "text", "text": SCENE_DONE}]}},
+        {"type": "system", "subtype": "turn_duration", "timestamp": _iso(10), "durationMs": 10000},
+        {"type": "user", "timestamp": _iso(20), "message": {"content": (
+            "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+            "<summary>Re-arm the listener</summary>\n</task-notification>")}},
+        {"type": "assistant", "timestamp": _iso(21), "message": {"content": [
+            {"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which host?"}]}},
+        ]}},
+    ]
+
+
+def _codex_scene() -> list[dict]:
+    def ev(second: int, payload: dict) -> dict:
+        return {"type": "event_msg", "timestamp": _iso(second), "payload": payload}
+
+    def item(second: int, body: dict) -> dict:
+        return ev(second, {"type": "item_completed", "item": body})
+
+    def resp(second: int, payload: dict) -> dict:
+        return {"type": "response_item", "timestamp": _iso(second), "payload": payload}
+
+    script = 'const r = await tools.exec_command({\n  cmd: "%s",\n  yield_time_ms: 1000,\n});\ntext(r.output);'
+    return [
+        {"type": "session_meta", "timestamp": _iso(0), "payload": {"id": SCENE_SID}},
+        ev(0, {"type": "task_started", "turn_id": "t1"}),
+        # The same text as a model input record and the injected context: neither is shown.
+        resp(0, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>x</environment_context>"}]}),
+        resp(0, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": SCENE_ASK}]}),
+        item(0, {"type": "UserMessage", "client_id": "c1", "content": [{"type": "text", "text": SCENE_ASK}]}),
+        item(1, {"type": "AgentMessage", "phase": "commentary", "content": [{"type": "Text", "text": SCENE_REPLY}]}),
+        resp(1, {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": script % SCENE_CMDS[0]}),
+        resp(1, {"type": "function_call", "call_id": "call_2", "name": "exec_command",
+                 "arguments": json.dumps({"cmd": SCENE_CMDS[1], "yield_time_ms": 1000})}),
+        resp(3, {"type": "custom_tool_call_output", "call_id": "call_1", "output": [
+            {"type": "input_text", "text": "Script completed\nWall time 0.3 seconds\nOutput:\n"}, {"type": "input_text", "text": "all checks pass"}]}),
+        item(9, {"type": "CommandExecution", "command": ["/bin/zsh", "-lc", SCENE_CMDS[1]], "exit_code": 1}),
+        resp(9, {"type": "function_call_output", "call_id": "call_2", "output": "Process exited with code 1\nOutput:\nnot ready"}),
+        resp(10, {"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"}),
+        item(10, {"type": "AgentMessage", "phase": "final_answer", "content": [{"type": "Text", "text": SCENE_DONE}]}),
+        ev(10, {"type": "task_complete", "turn_id": "t1", "duration_ms": 10000}),
+        item(20, {"type": "UserMessage", "content": [{"type": "text", "text": "Agent notification: 1 new mailbox message(s) for Mars. Run `msg check`."}]}),
+        resp(21, {"type": "function_call", "call_id": "call_q", "name": "request_user_input",
+                  "arguments": json.dumps({"questions": [{"question": "Which host?"}]})}),
+    ]
+
+
+def _agy_scene() -> list[dict]:
+    def rec(step: int, second: int, typ: str, source: str, **more: object) -> dict:
+        return {"step_index": step, "source": source, "type": typ, "status": "DONE", "created_at": _iso(second), **more}
+    note = ("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-25T10:00:20Z sender=conv/task-2 priority=MESSAGE_PRIORITY_HIGH "
+            'content=Task id "conv/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>')
+    return [
+        rec(0, 0, "USER_INPUT", "USER_EXPLICIT", content=(
+            f"<USER_REQUEST>\n{SCENE_ASK}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x.\n"
+            "</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`.\n</USER_SETTINGS_CHANGE>")),
+        rec(1, 1, "PLANNER_RESPONSE", "MODEL", content=SCENE_REPLY, thinking="plan", tool_calls=[
+            {"name": "run_command", "args": {"CommandLine": SCENE_CMDS[0], "WaitMs": 1000}},
+            {"name": "run_command", "args": {"CommandLine": SCENE_CMDS[1]}},
+        ]),
+        rec(2, 3, "GENERIC", "MODEL", content="Created At: x\nCompleted At: y\nall checks pass"),
+        {**rec(3, 9, "GENERIC", "MODEL", content="Created At: x\nCommand exited with code 1.\nnot ready"), "status": "ERROR", "error": "exit status 1"},
+        rec(4, 10, "PLANNER_RESPONSE", "MODEL", content=SCENE_DONE),
+        rec(5, 20, "SYSTEM_MESSAGE", "SYSTEM", content=note),
+        rec(6, 21, "PLANNER_RESPONSE", "MODEL", tool_calls=[{"name": "ask_question", "args": {"Question": "Which host?"}}]),
+    ]
+
+
+def _write_scene(cli: str, tmp: Path) -> tuple[dict[str, str], Path, list[dict]]:
+    """Write `cli`'s synthetic transcript where that CLI keeps it; returns (environment, file, records)."""
+    if cli == "claude":
+        env = {"CLAUDE_CONFIG_DIR": str(tmp / "claude")}
+        path = tmp / "claude" / "projects" / "proj" / f"{SCENE_SID}.jsonl"
+        records = _claude_scene()
+    elif cli == "codex":
+        env = {"CODEX_HOME": str(tmp / "codex")}
+        path = tmp / "codex" / "sessions" / "2026" / "12" / "24" / f"rollout-2026-12-24T23-59-00-{SCENE_SID}.jsonl"
+        records = _codex_scene()
+    else:
+        env = {"ANTIGRAVITY_APP_DATA_DIR": str(tmp / "agy")}
+        path = tmp / "agy" / "brain" / SCENE_SID / ".system_generated" / "logs" / "transcript_full.jsonl"
+        records = _agy_scene()
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return env, path, records
+
+
+# What each CLI's injected record becomes, and the names it gives its shell tool and its question tool.
+SCENE_PER_CLI = {
+    "claude": {"notice": ("task_notification", "Background task finished", "Re-arm the listener"), "tools": ["Bash", "Bash"]},
+    "codex": {"notice": ("wake", "Agent notification", "1 new mailbox message(s) for Mars. Run `msg check`."), "tools": ["exec", "exec_command"]},
+    "agy": {"notice": ("task", "Background task finished", "Command exited with code 0."), "tools": ["run_command", "run_command"]},
+}
+
+
+class TestChatAdaptersTable(unittest.TestCase):
+    """The same cases against every registered adapter, each with a synthetic transcript of its CLI."""
+
+    def _events(self, cli: str, tmp: Path) -> tuple[list[dict], Path]:
+        env, path, _ = _write_scene(cli, tmp)
+        adapter = CHAT_ADAPTERS[cli]
+        with mock.patch.dict(os.environ, env):
+            found = adapter.find_transcript(SCENE_SID, None)
+            self.assertEqual(found, path.resolve(), cli)
+            self.assertTrue(found.is_relative_to(adapter.transcript_root().resolve()), cli)
+            # Another session's id, an unsafe id and a file outside the root find nothing.
+            self.assertIsNone(adapter.find_transcript("ffffffff-0000-4000-8000-000000000000", None), cli)
+            self.assertIsNone(adapter.find_transcript("../" + SCENE_SID, None), cli)
+            outside = tmp / "outside.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            self.assertIsNone(adapter.find_transcript(None, str(outside)), cli)
+        return _parse_chat_lines(adapter.make_parser(), path.read_bytes()), path
+
+    def test_scene_reads_the_same_for_every_cli(self) -> None:
+        self.assertEqual(sorted(SCENE_PER_CLI), sorted(CHAT_ADAPTERS), "every registered adapter is in the table")
+        for cli, per in SCENE_PER_CLI.items():
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
+                events, _ = self._events(cli, Path(tmp))
+                kinds = [e["kind"] for e in events]
+                end = kinds.index("turn", 1)
+                turn, after = events[:end + 1], events[end + 1:]
+                calls = [e for e in turn if e["kind"] == "tool_call"]
+                results = [e for e in turn if e["kind"] == "tool_result"]
+                # One turn: it starts, the user asks, the CLI replies, calls twice, gets both results, ends.
+                self.assertEqual(
+                    [(e["kind"], e.get("state") or e.get("text") or e.get("name")) for e in turn],
+                    [("turn", "start"), ("user", SCENE_ASK), ("assistant", SCENE_REPLY),
+                     ("tool_call", per["tools"][0]), ("tool_call", per["tools"][1]),
+                     ("tool_result", None), ("tool_result", None), ("assistant", SCENE_DONE), ("turn", "end")],
+                )
+                # A call says what it runs in one line, and opens to the command itself.
+                self.assertEqual([c["summary"] for c in calls], list(SCENE_CMDS))
+                self.assertEqual(calls[0]["input"] if cli != "agy" else calls[1]["input"], SCENE_CMDS[0 if cli != "agy" else 1])
+                self.assertEqual([c["waiting"] for c in calls], [False, False])
+                # Each result belongs to its call; the failure carries its exit code.
+                self.assertEqual([r["tool_use_id"] for r in results], [c["id"] for c in calls])
+                self.assertEqual(len({c["id"] for c in calls}), 2)
+                self.assertEqual([(r["is_error"], r["exit"]) for r in results], [(False, None), (True, 1)])
+                self.assertIn("all checks pass", results[0]["content"])
+                self.assertIn("not ready", results[1]["content"])
+                # Times are seconds since the epoch, in the order written.
+                stamps = [e["ts"] for e in events]
+                self.assertTrue(all(isinstance(t, float) for t in stamps), cli)
+                self.assertEqual(stamps, sorted(stamps))
+                self.assertEqual(results[1]["ts"] - calls[1]["ts"], 8.0)
+                # The injected record is a notice, never a user bubble; the question waits for the user.
+                self.assertEqual([e["text"] for e in events if e["kind"] == "user"], [SCENE_ASK])
+                notices = [e for e in after if e["kind"] == "notice"]
+                self.assertEqual([(n["notice_kind"], n["label"], n["summary"]) for n in notices], [per["notice"]])
+                self.assertTrue(notices[0]["detail"])
+                asks = [e for e in after if e["kind"] == "tool_call"]
+                self.assertEqual([(a["waiting"], a["summary"]) for a in asks], [(True, "Which host?")])
+                pending: set[str] = set()
+                _update_pending_questions(pending, events)
+                self.assertEqual(pending, {asks[0]["id"]})
+                # Every event is JSON, as the bridge sends it.
+                self.assertEqual(json.loads(json.dumps(events)), events)
+
+    def test_a_tail_read_in_pieces_reads_the_same(self) -> None:
+        # The bridge feeds one parser the file as it grows: record by record gives what one read gives.
+        for cli in SCENE_PER_CLI:
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
+                whole, path = self._events(cli, Path(tmp))
+                parser = CHAT_ADAPTERS[cli].make_parser()
+                pieces: list[dict] = []
+                for line in path.read_bytes().splitlines(keepends=True):
+                    pieces.extend(_parse_chat_lines(parser, line))
+                self.assertEqual(pieces, whole)
+                # Records of no known kind, and values of the wrong type, are skipped without an error.
+                fresh = CHAT_ADAPTERS[cli].make_parser()
+                for junk in ({}, {"type": "unknown"}, {"type": None, "payload": 3, "message": 4, "step_index": "x"},
+                             {"type": "event_msg", "payload": {"type": "item_completed", "item": 5}},
+                             {"type": "PLANNER_RESPONSE", "tool_calls": "no", "step_index": True}):
+                    self.assertIsInstance(fresh.feed(junk), list)
+
+    def test_codex_specifics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, _ = _write_scene("codex", Path(tmp))
+            with mock.patch.dict(os.environ, env):
+                # The session row's path is taken when it is this thread's rollout inside the root.
+                self.assertEqual(codex_find_transcript(SCENE_SID, str(path)), path.resolve())
+                self.assertEqual(codex_find_transcript(None, str(path)), path.resolve())
+                other = path.with_name("rollout-2026-12-24T23-59-00-ffffffff-0000-4000-8000-000000000000.jsonl")
+                other.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(codex_find_transcript(SCENE_SID, str(other)), path.resolve())
+                link = path.parent / f"rollout-x-{'e' * 8}.jsonl"
+                (Path(tmp) / "secret.jsonl").write_text("{}\n", encoding="utf-8")
+                link.symlink_to(Path(tmp) / "secret.jsonl")
+                self.assertIsNone(codex_find_transcript("e" * 8, None))
+        ts = _iso(0)
+        # A script that runs several commands names the first and counts the rest.
+        ev = codex_parse_record({"type": "response_item", "timestamp": ts, "payload": {
+            "type": "custom_tool_call", "call_id": "c", "name": "exec",
+            "input": 'await tools.exec_command({cmd: "ls \\"a b\\""});\nawait tools.exec_command({cmd: "pwd"});'}})
+        self.assertEqual(ev[0]["summary"], 'ls "a b" (+1 more)')
+        self.assertIn("pwd", ev[0]["input"])
+        # An interrupted turn: the notice, then the end of the turn.
+        ev = codex_parse_record({"type": "event_msg", "timestamp": ts, "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        self.assertEqual([(e["kind"], e.get("notice_kind") or e.get("state")) for e in ev], [("notice", "interrupted"), ("turn", "end")])
+        ev = codex_parse_record({"type": "event_msg", "timestamp": ts, "payload": {
+            "type": "item_completed", "item": {"type": "HookPrompt", "content": [{"type": "text", "text": "Stop hook: run msg check"}]}}})
+        self.assertEqual((ev[0]["notice_kind"], ev[0]["label"], ev[0]["summary"]), ("hook", "Hook", "Stop hook: run msg check"))
+        # A call or a result without its id cannot be paired and is left out.
+        self.assertEqual(codex_parse_record({"type": "response_item", "payload": {"type": "function_call", "name": "x"}}), [])
+        self.assertEqual(codex_parse_record({"type": "response_item", "payload": {"type": "function_call_output", "output": "x"}}), [])
+
+    def test_agy_specifics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, _ = _write_scene("agy", Path(tmp))
+            with mock.patch.dict(os.environ, env):
+                # The compact file serves when the full one is missing.
+                compact = path.with_name("transcript.jsonl")
+                compact.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(agy_find_transcript(SCENE_SID, None), path.resolve())
+                path.unlink()
+                self.assertEqual(agy_find_transcript(SCENE_SID, None), compact.resolve())
+
+        def rec(step: int, typ: str, **more: object) -> dict:
+            return {"step_index": step, "type": typ, "status": "DONE", "created_at": _iso(step), **more}
+        parser = CHAT_ADAPTERS["agy"].make_parser()
+        # Calls have no id: they are numbered from their step, and results are paired by position.
+        calls = parser.feed(rec(7, "PLANNER_RESPONSE", tool_calls=[
+            {"name": "read_file", "args": {"Path": "\"a.md\""}}, {"name": "read_file", "args": {"Path": "b.md"}}, {"name": "read_file", "args": {"Path": "c.md"}}]))
+        self.assertEqual([(c["id"], c["summary"]) for c in calls], [("agy-7-0", "a.md"), ("agy-7-1", "b.md"), ("agy-7-2", "c.md")])
+        self.assertEqual(parser.feed(rec(8, "GENERIC", content="one"))[0]["tool_use_id"], "agy-7-0")
+        # A restart skips the calls that did not run: the next result is not given to them.
+        restart = parser.feed(rec(11, "USER_INPUT", content="Your session was restarted."))
+        self.assertEqual([(e["kind"], e.get("text")) for e in restart], [("turn", None), ("user", "Your session was restarted.")])
+        self.assertEqual(parser.feed(rec(12, "GENERIC", content="late")), [])
+        # A new parser starts without pairing state, as after the file is read again.
+        self.assertEqual(CHAT_ADAPTERS["agy"].make_parser().feed(rec(8, "GENERIC", content="one")), [])
+        # A reply with calls does not end the turn; one without does.
+        self.assertNotIn("turn", [e["kind"] for e in calls])
+        self.assertEqual([e["kind"] for e in parser.feed(rec(13, "PLANNER_RESPONSE", content="done"))], ["assistant", "turn"])
+        # The other injected records.
+        wrap = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n%s\n</SYSTEM_MESSAGE>"
+        for body, want in (
+            ("The following system message was injected by a SessionStart hook:\nTeam mailbox: you are Saturn.", ("hook", "Session start", "Team mailbox: you are Saturn.")),
+            ("Stop hook blocked termination: 1 unread message(s)", ("hook", "Stop hook", "1 unread message(s)")),
+            ("[Message] timestamp=x sender=other-conv priority=P content=Report: done", ("message", "Agent message", "Report: done")),
+            ("Something else", ("system", "System message", "Something else")),
+        ):
+            got = parser.feed(rec(20, "SYSTEM_MESSAGE", content=wrap % body))
+            self.assertEqual([(e["kind"], e.get("notice_kind"), e.get("label"), e.get("summary")) for e in got],
+                             [("turn", None, None, None), ("notice", *want)])
+        got = parser.feed(rec(30, "CHECKPOINT", content="# Resuming from a compaction"))
+        self.assertEqual((got[0]["kind"], got[0]["notice_kind"], got[0]["label"]), ("notice", "compaction", "Context compacted"))
+
+
 class TestBridgeChatTailing(unittest.TestCase):
     def _bare_bridge(self, member: dict | None, session: dict | None) -> Bridge:
         b = object.__new__(Bridge)
@@ -479,9 +770,12 @@ class TestBridgeChatTailing(unittest.TestCase):
         self.assertEqual(target[0].cli, "claude")
         self.assertEqual(target[1], "s1")
 
-        # Codex / agy / remote host / None all return None.
-        self.assertIsNone(self._bare_bridge({"name": "B", "cli": "codex", "host": None}, None)._chat_target("B"))
-        self.assertIsNone(self._bare_bridge({"name": "C", "cli": "agy", "host": None}, None)._chat_target("C"))
+        # Codex and agy have an adapter too; a CLI without one, a remote host and None return None.
+        for name, cli in (("B", "codex"), ("C", "agy")):
+            got = self._bare_bridge({"name": name, "cli": cli, "host": None}, None)._chat_target(name)
+            assert got is not None
+            self.assertEqual((got[0].cli, got[1], got[2]), (cli, None, None))
+        self.assertIsNone(self._bare_bridge({"name": "E", "cli": "grok", "host": None}, None)._chat_target("E"))
         self.assertIsNone(self._bare_bridge({"name": "D", "cli": "claude", "host": "remote"}, None)._chat_target("D"))
         self.assertIsNone(b_claude._chat_target(None))
 
@@ -499,7 +793,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off, len(line1.encode()))
             self.assertEqual(skipped, 0)
             self.assertFalse(skipping)
-            self.assertEqual(len(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)), 1)
+            self.assertEqual(len(_parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data)), 1)
 
             # Append a partial line without trailing newline: offset must not advance.
             partial = '{"type":"assistant","message":{"con'
@@ -521,7 +815,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertGreater(off3, off2)
             self.assertEqual(skipped3, 0)
             self.assertFalse(skipping3)
-            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data3)
+            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data3)
             self.assertEqual(len(evs), 1)
             self.assertEqual(evs[0]["text"], "two")
 
@@ -548,7 +842,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             key, off, data, skipped, skipping = _read_transcript_slice(f, root_real, 0, initial=True)
             self.assertEqual(skipped, 0)
             self.assertFalse(skipping)
-            self.assertEqual(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)[0]["text"], "before")
+            self.assertEqual(_parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data)[0]["text"], "before")
 
             with f.open("a", encoding="utf-8") as fh:
                 fh.write(big_line + normal2)
@@ -557,7 +851,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off2, f.stat().st_size)
             self.assertEqual(skipped2, 0)
             self.assertFalse(skipping2)
-            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data2)
+            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data2)
             self.assertEqual([len(e["text"]) for e in evs], [len(big_text), len("after")])
             self.assertEqual(evs[1]["text"], "after")
 
@@ -569,7 +863,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_i, f_init.stat().st_size)
             self.assertEqual(skipped_i, 0)
             self.assertFalse(skipping_i)
-            evs_i = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i)
+            evs_i = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_i)
             self.assertEqual([e["text"] for e in evs_i], ["tail-after"])
 
             # Initial tail with a smaller chunk size still lands inside big_line and recovers tail_after.
@@ -580,7 +874,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(skipped_i2, 0)
             self.assertFalse(skipping_i2)
             # First read starts inside big_line (last 64 KiB contains only the end of big_line + tail_after).
-            evs_i2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i2)
+            evs_i2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_i2)
             self.assertEqual([e["text"] for e in evs_i2], ["tail-after"])
 
             # Line exceeding the 16 MiB cap is skipped and emits skipped=1 while following line parses.
@@ -594,7 +888,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_h2, f_huge.stat().st_size)
             self.assertEqual(skipped_h2, 1)
             self.assertFalse(skipping_h2)
-            evs_h2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_h2)
+            evs_h2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_h2)
             self.assertEqual([e["text"] for e in evs_h2], ["after"])
 
             # Oversized line split across polls emits skipped=1 once and resumes cleanly on newline.
@@ -619,7 +913,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_s3, f_split.stat().st_size)
             self.assertEqual(skipped_s3, 0)
             self.assertFalse(skipping_s3)
-            evs_s3 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_s3)
+            evs_s3 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_s3)
             self.assertEqual([e["text"] for e in evs_s3], ["after"])
 
     def test_tail_chat_live_waiting_and_rotation(self) -> None:
@@ -815,9 +1109,11 @@ eval(page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, term
 
 const sent = [];
 let clock = 1000000;  // seconds
-const card = name => {
+// Each CLI's input capabilities as its adapter declares them: the page is given these, not the CLI's name.
+const INPUT = JSON.parse(process.argv[2]);
+const card = (name, cli = "claude") => {
   const c = {
-    id: "t-" + name, name, cli: "claude", view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true,
+    id: "t-" + name, name, cli, view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true,
     chatEvents: [], chatResults: Object.create(null), chatQueued: [],
     chatNow: () => clock * 1000,
     host: new Node("div"), note: new Node("div"),
@@ -835,7 +1131,7 @@ assert.equal(c.viewSwitch.hidden, true);
 assert.equal(c.viewSwitch.getAttribute("role"), "group");
 assert.deepEqual(c.viewSwitch.children.map(b => b.textContent), ["Terminal", "Chat"]);
 assert.equal(c.chatPane.hidden, true);
-T.termChatApply(c, { available: true, cli: "claude" });
+T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
 assert.equal(c.viewSwitch.hidden, false);
 assert.equal(c.view, "terminal");
 assert.equal(c.viewTerm.getAttribute("aria-pressed"), "true");
@@ -908,7 +1204,7 @@ T.termChatApply(c, {
     { kind: "tool_call", id: "t2", name: "Read", summary: "a.py", input: "a.py", ts: clock },
     { kind: "tool_call", id: "t3", name: "Bash", summary: "make", input: "make", ts: clock },
     { kind: "tool_result", tool_use_id: "t2", content: "ok", is_error: false, ts: clock + 0.1 },
-    { kind: "tool_result", tool_use_id: "t3", content: "Exit code 2\n" + Array.from({ length: 30 }, (_, i) => "line " + i).join("\n"), is_error: true, ts: clock + 31 },
+    { kind: "tool_result", tool_use_id: "t3", content: "Exit code 2\n" + Array.from({ length: 30 }, (_, i) => "line " + i).join("\n"), is_error: true, exit: 2, ts: clock + 31 },
   ],
   waiting: false,
 });
@@ -1100,7 +1396,7 @@ assert.equal(queued().length, 0);
 stored.set("dasteam-chat-queued:t-Venus", JSON.stringify([{ text: "still pending", at: clock * 1000 }, { text: "delivered meanwhile", at: clock * 1000 }]));
 stored.set("dasteam-term-view:t-Venus", "chat");
 const v = card("Venus");
-T.termChatApply(v, { available: true, cli: "claude" });
+T.termChatApply(v, { available: true, cli: "claude", input: INPUT.claude });
 assert.equal(v.view, "chat", "the kept choice is applied when the chat view becomes available");
 T.termChatApply(v, { reset: true, events: [
   { kind: "turn", state: "start", ts: clock - 5 }, { kind: "user", text: "earlier", ts: clock - 5 },
@@ -1128,8 +1424,60 @@ T.termChatClear(c);
 assert.equal(c.viewSwitch.hidden, true);
 assert.equal(c.view, "terminal");
 assert.equal(stored.get("dasteam-term-view:t-Mars"), "chat");
-T.termChatApply(c, { available: true, cli: "claude" });
+T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
 assert.equal(c.view, "chat");
+
+// Codex, by its declared capabilities: a message sent while a turn runs is held without a record of
+// it. It stays "Queued" with Send now and without Edit, however long, and Send now sends Esc alone.
+sent.length = 0;
+const x = card("Codex", "codex");
+T.termChatApply(x, { available: true, cli: "codex", input: INPUT.codex });
+x.viewChat.click();
+T.termChatApply(x, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }, { kind: "tool_call", id: "call_1", name: "exec", summary: "sleep 60", input: "sleep 60", ts: clock }], waiting: false });
+x.chatInput.value = "and the logs";
+T.termChatSend(x);
+const xq = () => find(x, "tchat-queued");
+assert.equal(xq()[0].shownText, "and the logs Queued · delivered at Codex's next step Send now");
+clock += 60;
+T.termChatTick(x);
+assert.equal(xq()[0].getAttribute("data-state"), "queued", "a held message is not reported missing while its turn runs");
+// A reload within the turn: the message is still held.
+T.termChatApply(x, { reset: true, events: [{ kind: "turn", state: "start", ts: clock - 60 }], waiting: false });
+T.termChatTick(x);
+assert.equal(xq()[0].shownText, "and the logs Queued · delivered at Codex's next step Send now");
+sent.length = 0;
+button(xq()[0], "Send now").click();
+assert.deepEqual(sent, ["\x1b"], "Esc alone: the text is never sent again");
+T.termChatApply(x, { events: [{ kind: "notice", notice_kind: "interrupted", label: "Interrupted", summary: "", detail: "", ts: clock },
+  { kind: "turn", state: "end", ts: clock }, { kind: "turn", state: "start", ts: clock }, { kind: "user", text: "and the logs", ts: clock }], waiting: false });
+assert.equal(xq().length, 0);
+// Once the turn has ended, a message the transcript does not show is reported as for every CLI.
+T.termChatApply(x, { events: [{ kind: "turn", state: "end", ts: clock }], waiting: false });
+x.chatInput.value = "idle one";
+T.termChatSend(x);
+assert.equal(xq()[0].shownText, "idle one Sending…");
+clock += 9;
+T.termChatTick(x);
+assert.equal(xq()[0].shownText, "idle one Not in the transcript yet · check the terminal Edit Dismiss");
+
+// agy: nothing is established about its input box, so nothing is offered, also while a turn runs.
+const y = card("Saturn", "agy");
+T.termChatApply(y, { available: true, cli: "agy", input: INPUT.agy });
+y.viewChat.click();
+T.termChatApply(y, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }, { kind: "tool_call", id: "agy-1-0", name: "run_command", summary: "sleep 60", input: "sleep 60", ts: clock }], waiting: false });
+y.chatInput.value = "status?";
+T.termChatSend(y);
+assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+T.termChatTick(y);
+assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+// A card whose bridge sends no capabilities offers nothing either.
+const z = card("Old");
+T.termChatApply(z, { available: true, cli: "claude" });
+z.viewChat.click();
+T.termChatApply(z, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }], waiting: false });
+z.chatInput.value = "hm";
+T.termChatSend(z);
+assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
 
 // Durations as the design writes them.
 assert.deepEqual([0.1, 2.1, 9.96, 14, 59.6, 62, 3725].map(T.termChatDur), ["0.1s", "2.1s", "10s", "14s", "1m 00s", "1m 02s", "62m 05s"]);
@@ -1140,8 +1488,9 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class TestChatViewJS(unittest.TestCase):
     def test_chat_view_behavior(self) -> None:
+        inputs = json.dumps({cli: dict(adapter.input) for cli, adapter in CHAT_ADAPTERS.items()})
         proc = subprocess.run(
-            ["node", "-e", CHAT_JS, str(PAGE)],
+            ["node", "-e", CHAT_JS, str(PAGE), inputs],
             capture_output=True,
             text=True,
             timeout=15,

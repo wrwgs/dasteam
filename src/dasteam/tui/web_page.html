@@ -6250,7 +6250,7 @@ document.addEventListener("keydown", ev => {
 });
 window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
 // Chat view over a CLI session's transcript (pushed as JSON `{chat: ...}` frames on the same WebSocket).
-// Only shown where the bridge reports `chat.available === true` (Claude Code today). The header's
+// Only shown where the bridge reports `chat.available === true` (a CLI with a chat adapter). The header's
 // `Terminal | Chat` switch chooses the view, kept per card in `localStorage`. The transcript shows the
 // user's messages as right-aligned bubbles, the CLI's text plain, consecutive tool calls as one closed
 // group, harness records as one-line notices, and a `Working` line while a turn runs. A message sent
@@ -6384,9 +6384,12 @@ function termChatCallState(c, call) {
 }
 // The non-zero exit code a failed call's result names, or "".
 function termChatExit(res) {
-  if (!res || !res.is_error) return "";
-  const m = /^Exit code (\d+)\b/.exec(String(res.content || ""));
-  return m && m[1] !== "0" ? m[1] : "";
+  return res && typeof res.exit === "number" && res.exit ? String(res.exit) : "";
+}
+// What the CLI's input box does, as its adapter declares it (the bridge sends it with the
+// chat-available frame). The page holds no rule per CLI: what is not declared is not offered.
+function termChatCaps(c) {
+  return c.chatCaps && typeof c.chatCaps === "object" ? c.chatCaps : {};
 }
 function termChatBuildGroup(c, key) {
   const group = { key, calls: [], chev: el("span", { class: "tchat-ico" }), ico: el("span", { class: "tchat-ico" }),
@@ -6476,7 +6479,8 @@ function termChatUpdateGroup(c, group) {
     if (res && typeof res.ts === "number") last = last === null ? res.ts : Math.max(last, res.ts);
     termChatSetIcon(call.mark, state === "run" ? "spin" : state, state === "run" ? "run" : "");
     const exit = termChatExit(res);
-    const took = res && typeof res.ts === "number" && typeof ev.ts === "number" ? termChatDur(Math.max(0, res.ts - ev.ts)) : "";
+    // A transcript with whole seconds can give no time for a short call: none is shown, not "0.0s".
+    const took = res && typeof res.ts === "number" && typeof ev.ts === "number" && res.ts > ev.ts ? termChatDur(res.ts - ev.ts) : "";
     call.durEl.textContent = state === "run" ? (typeof ev.ts === "number" ? termChatElapsed(Math.max(0, now - ev.ts)) : "")
       : (exit ? "exit " + exit + (took ? " · " + took : "") : took);
     const key = ev.id || call;
@@ -6544,8 +6548,14 @@ function termChatTick(c) {
   for (const group of c.chatGroups || []) if (group.live) termChatUpdateGroup(c, group);
   const nowMs = termChatNow(c) * 1000;
   let changed = false;
+  const caps = termChatCaps(c);
+  // A CLI that holds a message without writing it down: one sent within the running turn is held.
+  const heldSince = caps.queues && !caps.queue_reported && c.chatWorking
+    ? (typeof c.chatWorking.since === "number" ? c.chatWorking.since * 1000 : 0) : null;
   for (const q of c.chatQueued || []) {
-    if (q.state === "sending" && nowMs - q.since >= CHAT_UNSEEN_MS) { q.state = "unseen"; changed = true; }
+    if (q.state !== "sending") continue;
+    if (heldSince !== null && !q.now && q.at >= heldSince) { q.state = "queued"; changed = true; }
+    else if (nowMs - q.since >= CHAT_UNSEEN_MS) { q.state = "unseen"; changed = true; }
   }
   if (changed) termChatRenderQueued(c);
   termChatTimer(c);
@@ -6716,11 +6726,12 @@ function termChatRenderQueued(c) {
   for (const q of c.chatQueued || []) {
     const line = el("div", { class: "tchat-queued-line" });
     if (q.state === "queued") {
-      line.append(el("span", { text: "Queued · delivered at " + (c.name || "the member") + "'s next step" }),
-        el("button", { type: "button", class: "tchat-sendnow", text: "Send now",
-          title: "Interrupt the current step so this message is taken at once", onclick: () => termChatSendNow(c, q) }),
-        el("button", { type: "button", class: "tchat-qact", text: "Edit",
-          title: "Take the message back into the box", onclick: () => termChatEdit(c, q) }));
+      const caps = termChatCaps(c);
+      line.append(el("span", { text: "Queued · delivered at " + (c.name || "the member") + "'s next step" }));
+      if (caps.send_now) line.append(el("button", { type: "button", class: "tchat-sendnow", text: "Send now",
+        title: "Interrupt the current step so this message is taken at once", onclick: () => termChatSendNow(c, q) }));
+      if (caps.edit) line.append(el("button", { type: "button", class: "tchat-qact", text: "Edit",
+        title: "Take the message back into the box", onclick: () => termChatEdit(c, q) }));
     } else if (q.state === "unseen") {
       line.append(el("span", { text: "Not in the transcript yet · check the terminal" }),
         el("button", { type: "button", class: "tchat-qact", text: "Edit", title: "Take the text back into the box", onclick: () => termChatEdit(c, q) }),
@@ -6748,8 +6759,11 @@ function termChatType(c, text) {
 // Send now (Claude Code, seen on 2.1.358): Esc interrupts the turn and the CLI submits what it holds in
 // its queue at once, each message as its own turn input.
 function termChatSendNow(c, q) {
+  const how = termChatCaps(c).send_now;
+  if (!how || typeof how.keys !== "string") return;
   if (!c.ws || c.ws.readyState !== 1) { termNote(c, "detached: cannot send right now", true); return; }
-  c.ws.send(new TextEncoder().encode("\x1b"));
+  // Only the keys: the CLI holds the text already, and sending it again would deliver it twice.
+  c.ws.send(new TextEncoder().encode(how.keys));
   const nowMs = termChatNow(c) * 1000;
   for (const x of c.chatQueued || []) if (x.state === "queued") { x.state = "sending"; x.now = true; x.since = nowMs; }
   termChatQueueChanged(c);
@@ -6760,10 +6774,12 @@ function termChatSendNow(c, q) {
 function termChatEdit(c, q) {
   const list = c.chatQueued || [];
   if (q.state === "queued") {
+    const how = termChatCaps(c).edit;
+    if (!how || typeof how.take_back !== "string") return;
     if (!c.ws || c.ws.readyState !== 1) { termNote(c, "detached: cannot take the message back right now", true); return; }
-    const held = list.filter(x => x.state === "queued");
+    const held = how.takes_all ? list.filter(x => x.state === "queued") : [q];
     const lines = held.reduce((n, x) => n + termChatNorm(x.text).split("\n").length, 0);
-    c.ws.send(new TextEncoder().encode("\x1b[A" + "\x15\x7f".repeat(lines + 2)));
+    c.ws.send(new TextEncoder().encode(how.take_back + String(how.clear_line || "").repeat(lines + 2)));
     held.filter(x => x !== q).forEach((x, i) => {
       x.requeue = x.confirmed;
       if (typeof setTimeout === "function") setTimeout(() => termChatType(c, x.text), 250 * (i + 1));
@@ -6840,7 +6856,7 @@ function termChatSend(c) {
   c.chatInput.value = "";
   const nowMs = termChatNow(c) * 1000;
   if (!c.chatQueued) c.chatQueued = [];
-  c.chatQueued.push({ text: termChatNorm(text), at: nowMs, since: nowMs, state: c.chatWorking ? "queued" : "sending", local: true, confirmed: false, requeue: false });
+  c.chatQueued.push({ text: termChatNorm(text), at: nowMs, since: nowMs, state: c.chatWorking && termChatCaps(c).queues ? "queued" : "sending", local: true, confirmed: false, requeue: false });
   c.chatStick = true;
   termChatQueueChanged(c);
   termChatGrew(c, 0);
@@ -6850,6 +6866,7 @@ function termChatApply(c, msg) {
   if (typeof msg.available === "boolean") {
     const was = Boolean(c.chatAvailable);
     c.chatAvailable = msg.available;
+    c.chatCaps = msg.available && msg.input && typeof msg.input === "object" ? msg.input : null;
     if (c.viewSwitch) c.viewSwitch.hidden = !c.chatAvailable;
     if (!c.chatAvailable && c.view === "chat") termSetView(c, "terminal");
     if (c.chatAvailable && !was) {
