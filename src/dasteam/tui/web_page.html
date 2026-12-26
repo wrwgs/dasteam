@@ -338,6 +338,9 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .state i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .state.listening i { background: var(--green); } .state.alive i { border: 1.5px solid var(--cyan); }
 .state.silent i { border: 1.5px dashed var(--red); } .state.done i, .state.retired i { background: var(--faint); }
+.state.is-needs i { background: var(--yellow); border: 0; } .state.is-down i { background: var(--red); border: 0; }
+.state.is-stale i { background: transparent; border: 1.5px solid var(--yellow); box-sizing: border-box; }
+.tmember.is-open .name { color: var(--accent); }
 .sub { padding-left: 18px; }
 .tree { padding: 6px 12px 8px; --branch: var(--faint); --kids-pad: 6px; --kid-pad: 16px; }
 .teamnode + .teamnode { margin-top: 6px; }
@@ -353,7 +356,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
 .member .rolename { font-size: 11px; color: var(--faint); }
 .member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
-.member .age { margin-left: auto; font-size: 11px; }
+.member .age { margin-left: auto; font-size: 11px; white-space: nowrap; }
 .member .fold { flex: none; border: 1px solid var(--line); border-radius: 5px; padding: 0 6px;
   font: inherit; font-size: 11px; line-height: 16px; color: var(--muted); background: var(--panel); cursor: pointer; }
 .member .fold:hover { color: var(--text); background: var(--hover); }
@@ -372,7 +375,31 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .alert-clear:hover:not(:disabled) { color: var(--text); background: var(--hover); }
 .alert-clear:disabled { opacity: .6; cursor: progress; }
 .task .alert-error { color: var(--red); }
-.member .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
+.member .status { font-size: 12.5px; line-height: 1.45; color: color-mix(in srgb, var(--text) 35%, var(--muted)); overflow-wrap: anywhere; cursor: pointer;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.member .status.open { display: block; }
+/* The roster's grid: its columns are the tree's, handed down to every row through the nodes between
+   (subgrid), so the cells align over all members and sub-agents of all teams shown. */
+.tree { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto; column-gap: 8px; }
+.tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+.tree :is(.team, .tshells) { grid-column: 1 / -1; }
+.tree ul.kids { padding: 0; }
+.tree ul.kids > li { padding-left: 0; }
+.tree ul.kids > li::before, .tree ul.kids > li::after { display: none; }
+.tree .member > .line { align-items: center; }
+.tree .line > .state { grid-column: 1; } .tree .line > .mname { grid-column: 2; } .tree .line > .rolename { grid-column: 3; }
+.tree .line > .mmodel { grid-column: 4; } .tree .line > .mlevel { grid-column: 5; } .tree .line > .age { grid-column: 6; justify-self: end; }
+.tree .member > :not(.line) { grid-column: 2 / -1; }
+.tree .asleepfold > .line > * { grid-column: 1 / -1; justify-self: start; }
+.member .mmodel, .member .mlevel { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.member .mname { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.member .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 650; }
+.tree .member .state i { width: 9px; height: 9px; box-sizing: border-box; }
+.tree .member { padding: 4px 0; }
+.tree .member .rolename { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.tree .member .age { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
+.tree .member .status :is(.stale, .capacity, .down) { margin-right: 6px; }
+.tree ul.kids ul.kids .mname::before { content: "└ "; color: var(--faint); font-weight: 400; }
 .stale { color: var(--yellow); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .capacity { color: var(--green); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .member .status .down { color: var(--red); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
@@ -848,6 +875,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .member { padding: 7px 0 9px; }
   .member .line { flex-wrap: wrap; gap: 4px 8px; min-height: 26px; }
   .member .name { font-size: 16.5px; }
+  .tree .line > .rolename { display: none; }  /* a narrow page gives up the role */
   .member .rolename, .member .cli, .member .age { font-size: 13.5px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
@@ -1026,7 +1054,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 /* A terminal card: the member's name and session state, Files, the lifecycle buttons and its x;
    the terminal fills the card (420 px high until the card is sized). */
 .tcard .tname { font-weight: 650; }
-.tcard .tteam:empty { display: none; }
+.tcard .tteam:empty, .tcard .trole:empty, .tcard .tcli:empty { display: none; }
+.tcard .trole { font-size: 11px; font-weight: 500; }
+.tcard .tcli { display: inline-flex; gap: 5px; font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--muted); }
+.tcard > h2 > * { flex-shrink: 0; }
+.tcard .tdot { display: inline-flex; align-items: center; align-self: center; }
+.tcard > h2 > .tbtns { flex: none; }
 .tcard .cbody { display: flex; flex-direction: column; padding: 4px 8px 8px; }
 .tcard .tnote { padding: 0 0 4px; }
 .tcard:not(.sized) .tterm { height: 420px; }
@@ -2869,38 +2902,112 @@ function memberCard(r) {
 }
 // A roster entry's line, as its parts: `fold` is the entry's toggle for its sub-agents, or null when
 // it shows none. A managed member that never joined has no msg state, model level or last seen.
-function memberParts(r, fold) {
-  return [nameToken(r.agent, { class: "name", card: ["member:" + r.agent_key, () => memberCard(r)] }, "b"),
-    r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
-    el("span", { class: "state " + r.state, title: r.state }, el("i"), r.state === "not joined" ? el("span", { class: "faint", text: r.state }) : null),
-    el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
-      r.cli + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "")),
-    fold,
-    r.age_s != null ? el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) }) : null];
+//
+// The roster is one grid: every member's first line has the same cells in the same columns (status
+// dot, name with its toggle, role, model, level, and when it was last seen), so they align down the
+// card; a sub-agent is a row of the same grid. The CLI's name is not here: it is in
+// the header of the member's terminal card (termHeaderLine) and in the model's tooltip.
+function memberCliText(r) {
+  return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "");
 }
-function memberStatus(r) {
-  return r.status || r.stale_min != null || r.capacity || r.down_text ? el("div", { class: "status" },
-    r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
+function memberModel(r) {
+  const about = [r.cli, r.model_label || r.model, r.model || r.cli ? (r.cache_warm ? "prompt cache warm" : "prompt cache cold") : ""].filter(Boolean).join("\n");
+  return el("span", { class: "mmodel", title: about, text: r.model ? shortModel(r.model) : "" });
+}
+function memberLevel(r) {
+  return el("span", { class: "mlevel", title: r.level != null ? "level " + r.level : "", text: r.level != null ? "L" + r.level : "" });
+}
+// The status dot: its colour is the member's state; a red dot for a CLI that is down, a yellow ring
+// for a status older than the work, a yellow dot while its CLI waits for an answer in the terminal.
+function memberDotClass(r, needsYou) {
+  return "state " + r.state + (r.down_text ? " is-down" : needsYou ? " is-needs" : "") + (r.stale_min != null ? " is-stale" : "");
+}
+function memberDot(r, needsYou) {
+  return el("span", { class: memberDotClass(r, needsYou), title: r.state }, el("i"),
+    r.state === "not joined" ? el("span", { class: "faint", text: r.state }) : null);
+}
+function memberName(r) {
+  return nameToken(r.agent, { class: "name", card: ["member:" + r.agent_key, () => memberCard(r)] }, "b");
+}
+function memberRole(r) {
+  return el("span", { class: "rolename", text: r.role && r.role !== "member" ? r.role : "" });
+}
+function memberSeen(r) {
+  return r.age_s != null ? el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) }) : null;
+}
+function memberParts(r, fold, needsYou, more) {
+  return [memberDot(r, needsYou), el("span", { class: "mname" }, memberName(r), fold, more), memberRole(r), memberModel(r), memberLevel(r),
+    memberSeen(r) || el("span", { class: "age" })];
+}
+// A member's status, under its first line from the name's column on: the marks (stale, down, free
+// slots), then the text, cut after two lines; a click shows it whole and cuts it again.
+function memberStatusParts(r) {
+  return [r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
     r.down_text ? el("span", { class: "down", title: "its CLI stopped on this failure", text: r.down_text }) : null,
     r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
       text: r.capacity }) : null,
-    r.status || "") : null;
+    r.status || ""];
+}
+function memberStatus(r) {
+  if (!(r.status || r.stale_min != null || r.capacity || r.down_text)) return null;
+  const open = rosterView.openStatus || (rosterView.openStatus = new Set());
+  const node = el("div", { class: "status" + (open.has(r.agent_key) ? " open" : ""), title: r.status || "" }, memberStatusParts(r));
+  node.addEventListener("click", ev => {
+    ev.stopPropagation();  // in a managed member's row a click elsewhere opens its terminal
+    if (open.has(r.agent_key)) open.delete(r.agent_key); else open.add(r.agent_key);
+    node.className = "status" + (open.has(r.agent_key) ? " open" : "");
+  });
+  return node;
+}
+// The whole line as text: a row's tooltip, and the card header's.
+function memberLineText(r) {
+  return [r.agent, r.role && r.role !== "member" ? r.role : "", r.state, memberCliText(r), r.age_s != null ? "seen " + age(r.age_s) + " ago" : "",
+    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", r.capacity ? "free " + r.capacity : "", r.status || ""]
+    .filter(Boolean).join(" · ");
 }
 function memberEntry(r, fold) {
-  return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
+  const whole = memberLineText(r);
+  return el("div", { class: "member", title: whole, "aria-label": whole }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
+}
+// A terminal card's header: status dot (termDot), name, then the member's role and its CLI, model and
+// level as three small words. No state word, no timer and no status text: the status is in the team card.
+function termHeaderLine(c, r) {
+  if (!c.fields || !c.fields.cli) return;
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level]);
+  if (c.headKey !== key) {
+    c.headKey = key;
+    c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
+    const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })));
+    c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
+  }
+  c.row = r;
+  termDot(c);
+}
+// The header's status dot, in place of the word "running": the team card's dot (memberDot) while the
+// member's CLI runs, red when its session exited, faint when there is none. The state is the dot's
+// tooltip and accessible name: the header has no state word and no timer.
+function termDot(c) {
+  const f = c.fields;
+  if (!f || !f.dot) return;
+  const sess = c.sess || ["", "none"], r = c.row || null, running = sess[1] === "running";
+  const needs = running && Boolean(c.chatWaiting), down = Boolean(r && r.down_text);
+  const said = [sess[0], r && r.state ? r.state : "", needs ? "needs you" : "", down ? "down: " + r.down_text : "",
+    r && r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : ""].filter(Boolean).join(", ");
+  const key = JSON.stringify([sess, r && [r.state, r.down_text, r.stale_min], needs]);
+  if (c.dotKey === key) return;
+  c.dotKey = key;
+  const cls = running ? memberDotClass(r || { state: "listening" }, needs) : "state " + (sess[1] === "exited" ? "is-down" : "retired");
+  f.dot.replaceChildren(el("span", { class: cls, title: said, role: "img", "aria-label": said }, el("i")));
 }
 // A managed member's entry (`c`, its terminal card): the roster's line with its session state, a
 // terminal mark (filled while its terminal card is open) and, while it is asleep, Start and Remove;
 // its status; a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
 function managedEntry(c, r, fold) {
-  return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
-      onclick: () => termShow(c) },
-    el("div", { class: "line" }, memberParts(r, fold),
-      c.runHost ? nameToken(`on ${c.runHost}`, { class: "runhost faint", title: `where its CLI runs: ${c.runHost}` }) : null,
-      el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
-      el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
-                   text: c.open ? "▣" : "□" }),
-      c.asleep ? [c.rowStart, c.rowRemove] : null),
+  const whole = [memberLineText(r), c.runHost ? `on ${c.runHost}` : "", c.sess ? "session " + c.sess[0] : ""].filter(Boolean).join(" · ");
+  return el("div", { class: "member tmember" + (c.asleep ? " asleep" : "") + (c.open ? " is-open" : ""),
+      title: whole + "\n" + (c.open ? "show the terminal" : "open the terminal"), "aria-label": whole, onclick: () => termShow(c) },
+    el("div", { class: "line" }, memberParts(r, fold, Boolean(c.chatWaiting), c.asleep ? [c.rowStart, c.rowRemove] : null)),
     memberStatus(r), c.rowNote);
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
@@ -2930,6 +3037,7 @@ function renderRoster(s) {
                   model: m.model, topics: [t.topic] };
       rs.push(r); cardOf.set(r, c);
     }
+  for (const [r, c] of cardOf) if (c) termHeaderLine(c, r);
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
   if (!rs.length && !term.teams.length) {
@@ -7027,6 +7135,7 @@ function termChatApply(c, msg) {
     if (c.chatWait) c.chatWait.textContent = msg.waiting ? CHAT_WAIT_TEXT : "";
     if (msg.waiting && !wasWaiting) termNote(c, CHAT_WAIT_TEXT, true);
     else if (!msg.waiting && wasWaiting && c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
+    if (typeof termDot === "function") termDot(c);
     termChatUpdateWork(c);
   }
 }
@@ -7085,7 +7194,8 @@ function termCard(topic, name) {
               view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true, chatEvents: [], chatResults: Object.create(null), chatQueued: [],
               shell: false, open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
-  c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
+  c.fields = { team: el("span", { class: "tteam faint", title: "team" }), dot: el("span", { class: "tdot" }),
+    role: el("span", { class: "trole faint", title: "role" }), cli: el("span", { class: "tcli" }),
                runHost: el("span", { class: "runhost faint", title: "where its CLI runs" }), sess: el("span", { class: "tsess" }),
                act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
@@ -7154,7 +7264,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   termChatMount(c);
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
-    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
+    el("h2", {}, c.fields.dot, el("span", { class: "tname", text: name }), c.fields.role, c.fields.cli, c.fields.team, c.fields.runHost,
       el("span", { class: "tbtns" }, c.viewSwitch, c.mic, c.filesBtn, c.mdBtn, c.powerBtn, c.buttons.remove),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host, c.chatPane), el("div", { class: "hgrip", title: "drag to size the card" }));
@@ -7617,7 +7727,7 @@ function termSync(s) {
       c.runHost = m.host || null;
       f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";
       c.sess = sessionText(m);
-      f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
+      termDot(c);
       if (typeof powerMenu !== "undefined" && powerMenu.card === c && powerMenu.box && powerMenu.box.querySelector) {
         const head = powerMenu.box.querySelector(".pmhead");
         if (head) head.textContent = c.sess[0] ? `${c.name} · ${c.sess[0]}` : c.name;

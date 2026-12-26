@@ -182,7 +182,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
+      fn("memberCliText"), fn("memberModel"), fn("memberLevel"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberRole"), fn("memberSeen"), fn("memberStatusParts"), fn("memberLineText"), fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
       "globalThis.renderRoster = renderRoster; globalThis.section = section; globalThis.rosterView = rosterView;"].join("\n"));
@@ -241,6 +241,39 @@ assert.deepEqual(state("Priam"), ["▾", "true", "1 sub-agent"]);
 store.set("dasteam-roster-open", "{");
 fresh(); delete memo.roster; eval(load); show(roster());
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
+// Every first line has the same six cells, so the roster's grid aligns them: status dot, name, role,
+// model, level, and when the member was last seen; the toggle is beside the name. The CLI's name
+// is not shown (it is in the model's tooltip); the status is under the line, marks first.
+fresh(); delete memo.roster; eval(load);
+show([{ ...member("Hector", null, "building the thing"), role: "manager", model: "claude-fable-5-2", level: 8, stale_min: 25, capacity: "L7=1", cache_warm: true },
+      { ...member("Hector.a", "hector", ""), model: "claude-sonnet-5-6", level: 6 }, { ...member("Zed"), down_text: "down 3h" }]);
+toggle("Hector").on.click(click);
+const lines = byId.roster.all().filter(n => n.className === "line");
+const cells = l => l.children.map(c => ["state", "mname", "rolename", "mmodel", "mlevel", "age"].find(k => c.className.split(" ").includes(k)));
+assert.deepEqual(lines.map(cells), Array(3).fill(["state", "mname", "rolename", "mmodel", "mlevel", "age"]));
+assert.deepEqual(lines.map(l => l.children.slice(1).map(c => c.textContent)),
+  [["Hector▾", "manager", "fable", "L8", "5s"], ["Hector.a", "", "sonnet", "L6", "5s"], ["Zed", "", "", "", "5s"]]);
+assert.ok(!lines.some(l => l.textContent.includes("claude")));
+assert.equal(lines[0].children[3].attrs.title, "claude\nclaude-fable-5-2\nprompt cache warm");
+// The dot: a hollow ring for a stale status, red for a CLI that is down.
+assert.deepEqual(lines.map(l => l.children[0].className), ["state listening is-stale", "state listening", "state listening is-down"]);
+// The status keeps its marks, is cut to two lines by the style sheet, and a click shows it whole.
+const statuses = () => byId.roster.all().filter(n => n.className.split(" ")[0] === "status");
+assert.deepEqual(statuses().map(n => n.textContent), ["≥25mL7=1building the thing", "down 3h"]);
+assert.equal(statuses()[0].className, "status");
+statuses()[0].on.click(click);
+assert.equal(statuses()[0].className, "status open");
+render();
+assert.equal(statuses()[0].className, "status open");  // kept over a re-render
+statuses()[0].on.click(click);
+assert.equal(statuses()[0].className, "status");
+assert.ok(/\.member \.status \{[^}]*-webkit-line-clamp: 2/.test(page));
+assert.ok(/\.tree \{ display: grid; grid-template-columns: auto minmax\(0, 1fr\) auto auto auto auto/.test(page));
+assert.ok(page.includes(".tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }"));
+// The row's tooltip has the whole line, the CLI's name too.
+const hector = byId.roster.all().find(n => n.className === "member" && n.attrs.title && n.attrs.title.startsWith("Hector ·"));
+assert.equal(hector.attrs.title, "Hector · manager · listening · claude/fable L8 · seen 5s ago · status ≥25m older than the work · free L7=1 · building the thing");
+
 // On a phone the toggle is a tap target as large as the other buttons in a list.
 const query = page.match(/const narrowQuery = .*?matchMedia\("([^"]+)"\)/)[1];
 const mobile = page.slice(page.indexOf("@media " + query + " {"));
