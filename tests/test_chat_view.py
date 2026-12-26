@@ -1313,6 +1313,7 @@ const el = (tag, attrs, ...kids) => {
   n.append(...kids.flat().filter(k => k != null && typeof k === "object"));
   return n;
 };
+const cardGlyph = name => { const n = new Node("svg"); n.glyph = name; return n; };
 const notes = [];
 const termNote = (c, text, bad) => { c.note.textContent = text; notes.push([text, Boolean(bad)]); };
 const termFit = c => { c.fitted = (c.fitted || 0) + 1; };
@@ -1337,7 +1338,7 @@ class FakeRec { constructor() { recs.push(this); } start() { this.on = true; } s
 const window = { SpeechRecognition: FakeRec, isSecureContext: true };
 const speechFrom = page.indexOf("let speechLang = null"), speechTo = page.indexOf("async function termPost(");
 assert.ok(speechFrom > 0 && speechTo > speechFrom, "the speech block must be found in the page");
-eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle };");
+eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1362,16 +1363,44 @@ const card = (name, cli = "claude") => {
 const find = (c, cls) => c.chatLog.all().filter(n => n.className.split(" ").includes(cls));
 const c = card("Mars");
 
-// The header switch: hidden until the bridge offers a transcript; Terminal is the default.
+// The header switch: hidden until the bridge offers a transcript. Its two segments are glyphs, named
+// by their tooltip and accessible name.
 assert.equal(c.viewSwitch.hidden, true);
 assert.equal(c.viewSwitch.getAttribute("role"), "group");
-assert.deepEqual(c.viewSwitch.children.map(b => b.textContent), ["Terminal", "Chat"]);
+assert.deepEqual(c.viewSwitch.children.map(b => [b.textContent, b.title, b.getAttribute("aria-label"), b.children.map(g => g.glyph)]),
+                 [["", "Terminal", "Terminal", ["terminal"]], ["", "Chat", "Chat", ["chat"]]]);
 assert.equal(c.chatPane.hidden, true);
+// With no choice kept, a card whose CLI has a chat view shows it, the keys in the composer.
 T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
 assert.equal(c.viewSwitch.hidden, false);
-assert.equal(c.view, "terminal");
-assert.equal(c.viewTerm.getAttribute("aria-pressed"), "true");
-assert.equal(c.viewChat.getAttribute("aria-pressed"), "false");
+assert.deepEqual([c.view, c.host.hidden, c.chatPane.hidden, c.chatInput.focused], ["chat", true, false, true]);
+assert.equal(c.viewTerm.getAttribute("aria-pressed"), "false");
+assert.equal(c.viewChat.getAttribute("aria-pressed"), "true");
+assert.equal(stored.has("dasteam-term-view:t-Mars"), false, "the default is not a kept choice");
+// The terminal, chosen on the switch, is kept and is the card's view the next time (a reload, a new link).
+c.viewTerm.click();
+assert.deepEqual([c.view, c.host.hidden, stored.get("dasteam-term-view:t-Mars")], ["terminal", false, "terminal"]);
+T.termChatClear(c);
+T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
+assert.deepEqual([c.view, c.viewSwitch.hidden, c.viewTerm.getAttribute("aria-pressed")], ["terminal", false, "true"]);
+// No chat view (an older bridge sends no such frame, a CLI without a transcript says so): the terminal, no switch.
+{
+  const plain = card("Plain");
+  assert.deepEqual([plain.view, plain.viewSwitch.hidden, plain.host.hidden], ["terminal", true, false]);
+  T.termChatApply(plain, { available: false });
+  assert.deepEqual([plain.view, plain.viewSwitch.hidden, plain.host.hidden, plain.chatPane.hidden], ["terminal", true, false, true]);
+  // A card whose terminal waits for the bridge's word shows it again with that word, either way.
+  for (const [name, frame, view] of [["HeldA", { available: false }, "terminal"], ["HeldB", { available: true, cli: "claude", input: INPUT.claude }, "chat"]]) {
+    const h = card(name);
+    T.termHold(h, true);
+    assert.equal(h.held, true);
+    T.termChatApply(h, frame);
+    assert.deepEqual([h.held, h.view], [false, view]);
+  }
+  const h = card("HeldC");
+  T.termHold(h, true); T.termChatClear(h);
+  assert.equal(h.held, false, "a link that closed shows the terminal");
+}
 
 // A turn: the user's bubble, the CLI's plain text, one tool call.
 T.termChatApply(c, {
@@ -1646,10 +1675,18 @@ assert.deepEqual(JSON.parse(stored.get("dasteam-chat-queued:t-Venus")).map(q => 
 T.termChatApply(c, { waiting: true, wait_reason: "permission" });
 assert.equal(c.view, "chat");
 assert.equal(c.note.textContent, "waiting for you in the terminal");
-assert.equal(c.chatWait.textContent, "waiting for you in the terminal");
+// The bar above the composer names the member and opens the terminal; the kept choice stays.
+assert.deepEqual([c.chatWait.hidden, c.chatWait.shownText], [false, "Mars is waiting for you in the terminal Open terminal"]);
+assert.equal(c.chatPane.children.indexOf(c.chatWait), c.chatPane.children.length - 2, "the bar is the line above the composer");
+{
+  const kept = stored.get("dasteam-term-view:t-Mars");
+  c.chatWaitOpen.click();
+  assert.deepEqual([c.view, c.host.hidden, stored.get("dasteam-term-view:t-Mars")], ["terminal", false, kept]);
+  c.viewChat.click();
+}
 T.termChatApply(c, { waiting: false, wait_reason: null });
 assert.equal(c.note.textContent, "");
-assert.equal(c.chatWait.textContent, "");
+assert.deepEqual([c.chatWait.hidden, c.chatWaitText.textContent], [true, ""]);
 // The switch goes back; a detached card shows the terminal and hides the switch, the choice kept.
 c.viewTerm.click();
 assert.equal(c.view, "terminal");
@@ -1729,12 +1766,17 @@ assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
   T.termSetView(m, "chat");
   assert.deepEqual(viewTold, []);
   T.termChatApply(m, { available: true, cli: "claude", input: INPUT.claude });
-  assert.deepEqual(viewTold, [["Pluto", false]]);
+  assert.deepEqual(viewTold, [["Pluto", true]], "the card opens in its chat view and says so");
   T.termSetView(m, "chat", true);
   T.termSetView(m, "chat", true);
   T.termSetView(m, "terminal", true);
   T.termSetView(m, "chat", true);
-  assert.deepEqual(viewTold, [["Pluto", false], ["Pluto", true], ["Pluto", false], ["Pluto", true]]);
+  assert.deepEqual(viewTold, [["Pluto", true], ["Pluto", false], ["Pluto", true]]);
+  // A card whose kept choice is the terminal tells the bridge that its chat view is closed.
+  stored.set("dasteam-term-view:t-Charon", "terminal");
+  const n = card("Charon");
+  T.termChatApply(n, { available: true, cli: "claude", input: INPUT.claude });
+  assert.deepEqual(viewTold.filter(v => v[0] === "Charon"), [["Charon", false]]);
   const ev = (kind, ts, more) => Object.assign({ kind, ts }, more);
   T.termChatApply(m, { reset: true, events: [
     ev("assistant", 100, { text: "first" }),
