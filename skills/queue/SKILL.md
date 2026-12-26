@@ -71,7 +71,7 @@ When the queue holds more waiting work than it can start soon, `queue submit` an
 | You have no source work left | Report to whoever assigned the work and wait on `msg wait --status "..."` | Heavy work outside `queue` (`dasteam load` does not make it right) |
 
 ## Results and waiting
-A job's result is mailed to its submitter: a failure at once, successes together when your last job in the queue ends (at most 5 minutes later). So keep your `msg wait` listener and do other work.
+A job's result is mailed to its submitter: a failure at once, successes together when your last job in the queue ends (at most 60 seconds later). So keep your `msg wait` listener and do other work.
 
 | When | Do | Never |
 |---|---|---|

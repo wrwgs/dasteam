@@ -1233,5 +1233,30 @@ class TestDiscipline(unittest.TestCase):
         self.end_job(disp, j5, "done")
         self.assertEqual(len(self.queue_mail("Hector")), 1)
 
+    def test_queue_solo_success_sent_at_once_and_concurrent_held_at_most_60s(self) -> None:
+        from dasteam.queue.dispatcher import RESULT_BATCH_S, Dispatcher
+        self.assertLessEqual(RESULT_BATCH_S, 60.0)
+        solo = self.queue_job("--label", "solo")
+        disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name=solo["queue_name"])
+        # Solo job: mailed immediately in _notify_job_terminal without waiting for a later flush.
+        self.store.update_job_state(job_id=solo["id"], state="done", started_at=now_ts() - 5, ended_at=now_ts(),
+                                    shards=[{"shard_id": s["shard_id"], "state": "done"} for s in solo["shards"]])
+        disp._notify_job_terminal(self.store.get_job(solo["id"]), "done")
+        [mail] = self.queue_mail("Hector")
+        self.assertEqual(mail["subject"], f"[queue done] {solo['id']} solo (1/1)")
+        self.assertEqual(self.store.held_queue_results(queue_name=solo["queue_name"]), [])
+        # Concurrent job: held while another job is queued, then mailed within 60s.
+        c1, c2 = self.queue_job("--label", "c1"), self.queue_job("--label", "c2")
+        self.store.update_job_state(job_id=c1["id"], state="done", started_at=now_ts() - 5, ended_at=now_ts(),
+                                    shards=[{"shard_id": s["shard_id"], "state": "done"} for s in c1["shards"]])
+        disp._notify_job_terminal(self.store.get_job(c1["id"]), "done")
+        self.assertEqual(self.queue_mail("Hector"), [])
+        [held] = self.store.held_queue_results(queue_name=c1["queue_name"])
+        disp._flush_held_results(held["held_at"] + 60.0)
+        [mail] = self.queue_mail("Hector")
+        self.assertEqual(mail["subject"], f"[queue done] {c1['id']} c1 (1/1)")
+        self.assertEqual(self.store.held_queue_results(queue_name=c1["queue_name"]), [])
+        self.end_job(disp, c2, "done")
+
 if __name__ == "__main__":
     unittest.main()
