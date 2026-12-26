@@ -6330,7 +6330,9 @@ function termChatSend(c) {
     termNote(c, "detached: cannot send prompt right now", true);
     return;
   }
-  c.ws.send(new TextEncoder().encode(text + "\r"));
+  if (c.xt && typeof c.xt.paste === "function") c.xt.paste(text);
+  else c.ws.send(new TextEncoder().encode(text));
+  c.ws.send(new TextEncoder().encode("\r"));
   c.chatInput.value = "";
   c.chatStick = true;
 }

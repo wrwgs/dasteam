@@ -610,10 +610,25 @@ details = c.chatLog.all().find(n => n.tag === "details");
 assert.ok(details.all().some(n => n.textContent === "README.md"));
 assert.ok(details.all().some(n => n.textContent === "done"));
 
-// Send prompt from box -> binary WebSocket payload with trailing \r.
+// Send prompt from box -> c.xt.paste(text) then binary WebSocket "\r".
+const pasted = [];
+c.xt.paste = t => {
+  pasted.push(t);
+  c.ws.send(new TextEncoder().encode("\x1b[200~" + t + "\x1b[201~"));
+};
 c.chatInput.value = "hello claude";
 T.termChatSend(c);
-assert.deepEqual(sent, ["hello claude\r"]);
+assert.deepEqual(pasted, ["hello claude"]);
+assert.deepEqual(sent, ["\x1b[200~hello claude\x1b[201~", "\r"]);
+assert.equal(c.chatInput.value, "");
+
+// Multi-line Shift+Enter prompt goes through c.xt.paste before Enter.
+pasted.length = 0;
+sent.length = 0;
+c.chatInput.value = "line one\nline two";
+T.termChatSend(c);
+assert.deepEqual(pasted, ["line one\nline two"]);
+assert.deepEqual(sent, ["\x1b[200~line one\nline two\x1b[201~", "\r"]);
 assert.equal(c.chatInput.value, "");
 
 // Waiting signal switches back to terminal view and shows notice.
