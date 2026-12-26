@@ -1055,6 +1055,25 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-tool-body { border-top: 1px solid var(--line); padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
 .tchat-tool-label { font-size: 11px; color: var(--muted); font-weight: 600; }
 .tchat-tool-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 11.5px; max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px; }
+.tchat-notice { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+.tchat-notice > summary { cursor: pointer; display: flex; align-items: baseline; gap: 6px; padding: 2px 6px; border-radius: 4px; list-style: none; user-select: none; }
+.tchat-notice > summary::-webkit-details-marker { display: none; }
+.tchat-notice > summary:hover { background: var(--hover); }
+.tchat-notice-ico { flex: none; opacity: .75; font-size: 11px; width: 12px; text-align: center; }
+.tchat-notice-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tchat-notice-detail { margin: 2px 0 2px 18px; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 11px; color: var(--muted); max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px; }
+.tchat-tool-group { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 12px; }
+.tchat-tool-group > summary { cursor: pointer; padding: 4px 8px; display: flex; align-items: baseline; gap: 6px; list-style-position: inside; }
+.tchat-tool-group > summary:hover { background: var(--hover); border-radius: 6px; }
+.tchat-tool-group-count { font-weight: 650; flex: none; }
+.tchat-tool-group-last { font-family: var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-width: 0; }
+.tchat-tool-group-status { font-size: 11px; color: var(--muted); flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.tchat-tool-group.running > summary .tchat-tool-group-status { color: var(--accent); font-weight: 600; }
+.tchat-tool-group.running > summary .tchat-tool-group-status::before { content: ""; display: inline-block; width: 8px; height: 8px; border: 1.5px solid var(--accent); border-top-color: transparent; border-radius: 50%; animation: tchatspin .8s linear infinite; }
+.tchat-tool-group.err > summary .tchat-tool-group-status { color: var(--red); font-weight: 650; }
+.tchat-tool-group.err > summary .tchat-tool-group-status::before { content: "●"; font-size: 9px; }
+.tchat-tool-group-body { border-top: 1px solid var(--line); padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+@keyframes tchatspin { to { transform: rotate(360deg); } }
 .tchat-form { display: flex; gap: 6px; align-items: flex-end; flex: none; border-top: 1px solid var(--line); padding-top: 6px; }
 .tchat-input { flex: 1 1 auto; min-height: 36px; max-height: 120px; resize: vertical; font: inherit; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--bg); color: var(--text); }
 .tchat-send { flex: none; border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 12px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -6213,6 +6232,65 @@ function termChatUpgradeMarkdown(c) {
   if (typeof qMdReady === "undefined" || !qMdReady || typeof DOMPurify === "undefined") return;
   if (c.chatPane && !c.chatPane.hidden) termChatRenderAll(c);
 }
+function termChatNoticeIcon(kind) {
+  if (kind === "task_notification") return "⚙";
+  if (kind === "team_mail") return "✉";
+  if (kind === "command") return "/";
+  if (kind === "command_output") return "↳";
+  if (kind === "system_reminder") return "ℹ";
+  if (kind === "xml") return "◇";
+  return "•";
+}
+function termChatBuildNotice(ev) {
+  const kind = ev.notice_kind ? String(ev.notice_kind) : "";
+  const label = String(ev.label || ev.text || "");
+  const detail = String(ev.detail || "");
+  if (!kind && !detail) {
+    return el("div", { class: "tchat-empty", text: label });
+  }
+  const summary = el("summary", {},
+    el("span", { class: "tchat-notice-ico", "aria-hidden": "true", text: termChatNoticeIcon(kind) }),
+    el("span", { class: "tchat-notice-label", text: label }));
+  const attrs = { class: "tchat-notice" };
+  if (kind) attrs["data-notice-kind"] = kind;
+  if (detail) {
+    return el("details", attrs, summary, el("pre", { class: "tchat-notice-detail", text: detail }));
+  }
+  return el("details", attrs, summary);
+}
+function termChatUpdateToolGroup(group, c) {
+  if (!group) return;
+  const calls = group.calls || [];
+  let running = 0;
+  let errors = 0;
+  let lastRunning = "";
+  let lastName = calls.length ? calls[calls.length - 1].name : "";
+  for (const call of calls) {
+    const res = call.id && c.chatResults ? c.chatResults[call.id] : null;
+    if (!res) {
+      running++;
+      lastRunning = call.name;
+    } else if (res.is_error) {
+      errors++;
+    }
+  }
+  const displayName = lastRunning || lastName;
+  group.countEl.textContent = "Tool calls (" + calls.length + ")";
+  group.lastEl.textContent = displayName;
+  if (running > 0) {
+    group.node.className = "tchat-tool-group running";
+    group.statusEl.className = "tchat-tool-group-status running";
+    group.statusEl.textContent = running === 1 ? "running…" : running + " running…";
+  } else if (errors > 0) {
+    group.node.className = "tchat-tool-group err";
+    group.statusEl.className = "tchat-tool-group-status err";
+    group.statusEl.textContent = errors === 1 ? "error" : errors + " errors";
+  } else {
+    group.node.className = "tchat-tool-group";
+    group.statusEl.className = "tchat-tool-group-status done";
+    group.statusEl.textContent = "done";
+  }
+}
 function termChatBuildTool(ev, res) {
   const statusText = res ? (res.is_error ? "error" : "done") : "running…";
   const body = el("div", { class: "tchat-tool-body" });
@@ -6235,6 +6313,9 @@ function termChatScrollStick(c) {
 function termChatRenderAll(c) {
   if (!c.chatLog) return;
   c.chatTools = Object.create(null);
+  c.chatToolGroup = null;
+  c.chatToolGroupById = Object.create(null);
+  c.chatLastCommand = null;
   const events = c.chatEvents || [];
   if (!events.length) {
     c.chatLog.replaceChildren(el("div", { class: "tchat-empty", text: "No transcript messages yet." }));
@@ -6251,11 +6332,15 @@ function termChatRenderAll(c) {
 function termChatAppendNode(c, ev) {
   if (!ev || typeof ev !== "object") return null;
   if (ev.kind === "user") {
+    c.chatToolGroup = null;
+    c.chatLastCommand = null;
     return el("div", { class: "tchat-msg tchat-user" },
       el("div", { class: "tchat-role", text: "You" }),
       el("div", { class: "tchat-text", text: String(ev.text || "") }));
   }
   if (ev.kind === "assistant") {
+    c.chatToolGroup = null;
+    c.chatLastCommand = null;
     const body = termChatSafeMarkdown(ev.text);
     if (typeof qMdReady !== "undefined" && !qMdReady && typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
       loadQuestionMarkdown().then(() => termChatUpgradeMarkdown(c), () => {});
@@ -6265,13 +6350,33 @@ function termChatAppendNode(c, ev) {
       body);
   }
   if (ev.kind === "tool_call") {
+    c.chatLastCommand = null;
     const res = ev.id && c.chatResults ? c.chatResults[ev.id] : null;
     const d = termChatBuildTool(ev, res);
     if (ev.id) {
       if (!c.chatTools) c.chatTools = Object.create(null);
       c.chatTools[ev.id] = { ev, node: d };
     }
-    return d;
+    if (!c.chatToolGroupById) c.chatToolGroupById = Object.create(null);
+    let group = c.chatToolGroup;
+    if (group) {
+      group.calls.push({ id: ev.id || null, name: ev.name || "tool" });
+      if (ev.id) c.chatToolGroupById[ev.id] = group;
+      group.bodyEl.append(d);
+      termChatUpdateToolGroup(group, c);
+      return null;
+    }
+    const countEl = el("span", { class: "tchat-tool-group-count", text: "" });
+    const lastEl = el("span", { class: "tchat-tool-group-last", text: "" });
+    const statusEl = el("span", { class: "tchat-tool-group-status", text: "" });
+    const summaryEl = el("summary", {}, countEl, lastEl, statusEl);
+    const bodyEl = el("div", { class: "tchat-tool-group-body" }, d);
+    const node = el("details", { class: "tchat-tool-group" }, summaryEl, bodyEl);
+    group = { node, summaryEl, countEl, lastEl, statusEl, bodyEl, calls: [{ id: ev.id || null, name: ev.name || "tool" }] };
+    c.chatToolGroup = group;
+    if (ev.id) c.chatToolGroupById[ev.id] = group;
+    termChatUpdateToolGroup(group, c);
+    return node;
   }
   if (ev.kind === "tool_result") {
     const id = ev.tool_use_id;
@@ -6285,13 +6390,37 @@ function termChatAppendNode(c, ev) {
         if (wasOpen) replacement.open = true;
         if (entry.node.parentNode && typeof entry.node.replaceWith === "function") entry.node.replaceWith(replacement);
         entry.node = replacement;
+        const group = c.chatToolGroupById && c.chatToolGroupById[id];
+        if (group) termChatUpdateToolGroup(group, c);
         return null;
       }
     }
     return null;
   }
   if (ev.kind === "notice") {
-    return el("div", { class: "tchat-empty", text: String(ev.text || "") });
+    c.chatToolGroup = null;
+    if (ev.notice_kind === "command_output" && c.chatLastCommand) {
+      const out = String(ev.detail || ev.label || ev.text || "");
+      if (out) {
+        const lc = c.chatLastCommand;
+        if (lc.detailEl) {
+          lc.detailEl.textContent = lc.detailEl.textContent ? lc.detailEl.textContent + "\nOutput:\n" + out : "Output:\n" + out;
+        } else {
+          lc.detailEl = el("pre", { class: "tchat-notice-detail", text: "Output:\n" + out });
+          lc.node.append(lc.detailEl);
+        }
+      }
+      c.chatLastCommand = null;
+      return null;
+    }
+    const node = termChatBuildNotice(ev);
+    if (ev.notice_kind === "command") {
+      const existingDetail = node.children && node.children.find(ch => ch && ch.className === "tchat-notice-detail");
+      c.chatLastCommand = { node, detailEl: existingDetail || null };
+    } else {
+      c.chatLastCommand = null;
+    }
+    return node;
   }
   return null;
 }
@@ -6299,6 +6428,9 @@ function termChatReset(c) {
   c.chatEvents = [];
   c.chatResults = Object.create(null);
   c.chatTools = Object.create(null);
+  c.chatToolGroup = null;
+  c.chatToolGroupById = Object.create(null);
+  c.chatLastCommand = null;
   if (c.chatLog) termChatRenderAll(c);
 }
 function termSetView(c, view) {
