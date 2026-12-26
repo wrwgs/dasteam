@@ -11,8 +11,13 @@ Each adapter provides two things only:
    - `{"kind": "assistant", "text": str, "ts": float | None}`
    - `{"kind": "tool_call", "id": str, "name": str, "summary": str, "input": str, "ts": float | None, "waiting": bool}`
    - `{"kind": "tool_result", "tool_use_id": str, "content": str, "is_error": bool, "ts": float | None}`
-   - `{"kind": "notice", "notice_kind": str, "label": str, "detail": str, "ts": float | None}`
-     (or legacy `{"kind": "notice", "text": str, "ts": float | None}`)
+   - `{"kind": "notice", "notice_kind": str, "label": str, "summary": str, "detail": str, "ts": float | None}`
+     (or legacy `{"kind": "notice", "text": str, "ts": float | None}`): `label` names the notice,
+     `summary` is its one line, `detail` the text shown when it is opened.
+   - `{"kind": "queue", "op": "enqueue" | "remove" | "popAll", "text": str, "ts": float | None}`: the CLI
+     queued a message the user sent while it worked, delivered it within the turn, or gave it back to its
+     input box. Only for text that would show as a `user` event.
+   - `{"kind": "turn", "state": "start" | "end", "ts": float | None}`: the CLI began or finished a turn.
 
 Only Claude Code is registered in this prototype; other CLIs return None from `get_chat_adapter`.
 """
@@ -52,6 +57,9 @@ _TEAM_MAIL_SIMPLE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
+_INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]\n]*\]")
+_QUEUE_OPS = frozenset({"enqueue", "remove", "popAll"})
+_TURN_START_SOURCES = frozenset({"typed", "queued", "system"})
 _COMMAND_TAGS = frozenset({"command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr"})
 _TEAM_MAIL_TAGS = frozenset({"team-mail", "teammate-message", "cross-session-message"})
 
@@ -84,14 +92,29 @@ def _extract_team_mail_label(text: str) -> str | None:
     return None
 
 
-def _notice_event(notice_kind: str, label: str, detail: str, ts: float | None) -> dict[str, Any]:
+def _first_line(text: str) -> str:
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+
+
+def _notice_event(notice_kind: str, label: str, summary: str, detail: str, ts: float | None) -> dict[str, Any]:
     return {
         "kind": "notice",
         "notice_kind": notice_kind,
         "label": _one_line(label) if label else notice_kind,
+        "summary": _one_line(summary) if summary else "",
         "detail": _truncate(detail.strip(), TOOL_RESULT_MAX) if detail else "",
         "ts": ts,
     }
+
+
+_TASK_STATUS_LABELS = {
+    "": "Background task finished",
+    "completed": "Background task finished",
+    "finished": "Background task finished",
+    "failed": "Background task failed",
+    "killed": "Background task stopped",
+    "stopped": "Background task stopped",
+}
 
 
 def _parse_task_notification(body: str, ts: float | None) -> dict[str, Any]:
@@ -116,17 +139,15 @@ def _parse_task_notification(body: str, ts: float | None) -> dict[str, Any]:
 
     mail_label = _extract_team_mail_label(summary) or _extract_team_mail_label(result)
     if mail_label:
-        return _notice_event("team_mail", mail_label, detail, ts)
+        return _notice_event("team_mail", "Team mail", mail_label, detail, ts)
 
-    label = f"background task {status}: {summary}" if summary else f"background task {status}"
-    return _notice_event("task_notification", label, detail, ts)
+    label = _TASK_STATUS_LABELS.get(status.lower(), f"Background task {status}")
+    return _notice_event("task_notification", label, summary, detail, ts)
 
 
 def _parse_system_reminder(body: str, ts: float | None) -> dict[str, Any]:
     text = html.unescape(body).strip()
-    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    label = f"system reminder: {first_line}" if first_line else "system reminder"
-    return _notice_event("system_reminder", label, text, ts)
+    return _notice_event("system_reminder", "System reminder", _first_line(text), text, ts)
 
 
 def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> dict[str, Any]:
@@ -144,7 +165,6 @@ def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> di
         name = raw_name or raw_msg
         if not name.startswith("/"):
             name = "/" + name
-        label = f"{name} {raw_args}" if raw_args else name
         detail_lines: list[str] = []
         if raw_msg and raw_msg != name.lstrip("/"):
             detail_lines.append(f"Message: {raw_msg}")
@@ -154,11 +174,11 @@ def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> di
             detail_lines.append(f"Output:\n{stdout}")
         if stderr:
             detail_lines.append(f"Error:\n{stderr}")
-        return _notice_event("command", label, "\n".join(detail_lines), ts)
+        summary = raw_args or _first_line(stdout or stderr)
+        return _notice_event("command", name, summary, "\n".join(detail_lines), ts)
 
     out_text = stdout or stderr
-    label = out_text if out_text else "command output"
-    return _notice_event("command_output", label, out_text, ts)
+    return _notice_event("command_output", "Command output", _first_line(out_text), out_text, ts)
 
 
 def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float | None) -> dict[str, Any]:
@@ -169,13 +189,11 @@ def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float 
     subject = _xml_child(body, "subject") or attrs.get("subject") or ""
     if sender and recipient:
         label = f"{sender} -> {recipient}: {subject}" if subject else f"{sender} -> {recipient}"
-        return _notice_event("team_mail", label, text, ts)
+        return _notice_event("team_mail", "Team mail", label, text, ts)
     mail_label = _extract_team_mail_label(text)
     if mail_label:
-        return _notice_event("team_mail", mail_label, text, ts)
-    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    label = f"<{tag}> {first_line}" if first_line else f"<{tag}>"
-    return _notice_event("xml", label, text, ts)
+        return _notice_event("team_mail", "Team mail", mail_label, text, ts)
+    return _notice_event("xml", f"<{tag}>", _first_line(text), text, ts)
 
 
 def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
@@ -227,10 +245,9 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
                 inner = html.unescape(body).strip()
                 mail_label = _extract_team_mail_label(inner)
                 if mail_label:
-                    events.append(_notice_event("team_mail", mail_label, inner, ts))
+                    events.append(_notice_event("team_mail", "Team mail", mail_label, inner, ts))
                 else:
-                    label = f"<{tag}> {inner}" if inner else f"<{tag}>"
-                    events.append(_notice_event("xml", label, inner, ts))
+                    events.append(_notice_event("xml", f"<{tag}>", _first_line(inner), inner, ts))
         _flush_cmd()
         return events
 
@@ -245,9 +262,36 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
         m = _TEAM_MAIL_HEADER_RE.search(cleaned)
         if m and cleaned.lstrip().startswith("#"):
             sender, recipient, subject = m.group(1), m.group(2), m.group(3)
-            return [_notice_event("team_mail", f"{sender} -> {recipient}: {subject}", cleaned, ts)]
+            return [_notice_event("team_mail", "Team mail", f"{sender} -> {recipient}: {subject}", cleaned, ts)]
+
+    # The CLI's own marker of an interrupted turn, written as a user record.
+    if _INTERRUPTED_RE.fullmatch(cleaned):
+        return [_notice_event("interrupted", "Interrupted", "", "", ts)]
 
     return [{"kind": "user", "text": cleaned, "ts": ts}]
+
+
+def _parse_queue_operation(rec: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    """A queue record of the CLI, as a `queue` event when its content is a message of the user."""
+    op = rec.get("operation")
+    content = rec.get("content")
+    if op not in _QUEUE_OPS or not isinstance(content, str):
+        return []
+    parsed = _parse_user_text(content, ts)
+    if len(parsed) != 1 or parsed[0].get("kind") != "user":
+        return []
+    return [{"kind": "queue", "op": op, "text": parsed[0]["text"], "ts": ts}]
+
+
+def _parse_attachment(rec: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    """A message the CLI held in its queue and delivered within a turn (`queued_command`)."""
+    att = rec.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("isMeta"):
+        return []
+    prompt = _extract_text_content(att.get("prompt"))
+    if not prompt.strip():
+        return []
+    return _parse_user_text(prompt, _iso_ts(att.get("timestamp")) or ts)
 
 
 def _iso_ts(value: Any) -> float | None:
@@ -312,6 +356,9 @@ def _tool_summary(name: str, inp: Any) -> str:
 def _format_tool_input(inp: Any) -> str:
     if isinstance(inp, str):
         return _truncate(inp, TOOL_INPUT_MAX)
+    # A shell command reads best as the command itself; its other fields repeat it or tune the call.
+    if isinstance(inp, dict) and isinstance(inp.get("command"), str) and inp["command"].strip():
+        return _truncate(inp["command"], TOOL_INPUT_MAX)
     try:
         return _truncate(json.dumps(inp, indent=2, ensure_ascii=False), TOOL_INPUT_MAX)
     except (TypeError, ValueError):
@@ -412,16 +459,26 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     if rec.get("isSidechain") or rec.get("isMeta"):
         return []
     kind = rec.get("type")
+    ts = _iso_ts(rec.get("timestamp"))
+    if kind == "queue-operation":
+        return _parse_queue_operation(rec, ts)
+    if kind == "attachment":
+        return _parse_attachment(rec, ts)
+    if kind == "system":
+        if rec.get("subtype") == "turn_duration":
+            return [{"kind": "turn", "state": "end", "ts": ts}]
+        return []
     if kind not in ("user", "assistant"):
         return []
     msg = rec.get("message")
     if not isinstance(msg, dict):
         return []
     content = msg.get("content")
-    ts = _iso_ts(rec.get("timestamp"))
     events: list[dict[str, Any]] = []
 
     if kind == "user":
+        if rec.get("promptSource") in _TURN_START_SOURCES:
+            events.append({"kind": "turn", "state": "start", "ts": ts})
         if isinstance(content, str):
             events.extend(_parse_user_text(content, ts))
         elif isinstance(content, list):
