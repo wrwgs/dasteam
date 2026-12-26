@@ -1430,7 +1430,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.5 13.5a4.75 4.75 0 0 1 9.5 0"/><line x1="12.75" y1="2.75" x2="12.75" y2="7.25"/><line x1="10.5" y1="5" x2="15" y2="5"/></svg></button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.5 13.5a4.75 4.75 0 0 1 9.5 0"/><line x1="12.75" y1="2.75" x2="12.75" y2="7.25"/><line x1="10.5" y1="5" x2="15" y2="5"/></svg></button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="modelchip" id="modelchipq" data-open-popup="model" hidden></button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -4875,7 +4875,7 @@ function cardGlyph(name) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   for (const [k, v] of Object.entries({ class: "tbtn-ico", width: "14", height: "14", viewBox: "0 0 16 16", fill: "none",
-    stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
+    stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }))
     svg.setAttribute(k, v);
   for (const [tag, attrs] of shapes) {
     const n = document.createElementNS(ns, tag);
