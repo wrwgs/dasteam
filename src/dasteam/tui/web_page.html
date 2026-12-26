@@ -994,7 +994,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
 /* Terminals of a managed team (docs/managed.md): the Team header's Add member; each member's terminal card (below). */
-/* Add member (the card's header) and Add terminal (a managed team's heading line): icon buttons as a
+/* Add member (the card's header) and Add terminal (after a managed team's name): icon buttons as a
    terminal card's header has them. On a phone the header's margin keeps its height under the 44 px button. */
 .taddbtn { display: inline-flex; align-items: center; justify-content: center; align-self: center; box-sizing: border-box; flex: none;
   margin-left: auto; min-height: 22px; padding: 2px 7px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
@@ -1004,7 +1004,10 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .taddbtn.bad { border-color: var(--red); color: var(--red); }
 .taddbtn .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .teamhead { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.teamhead > .team { flex: 1 1 auto; min-width: 0; }
+/* Add terminal follows the team's name directly (the heading's gap); the name is centred on the button. */
+.teamhead > .team { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.teamhead > .team:has(+ .taddbtn) { padding-block: 0; }
+.teamhead > .taddbtn { margin-left: 0; }
 /* Add member: a popup, as it is seldom used (the Model card's frame). */
 #addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
