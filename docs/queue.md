@@ -293,6 +293,7 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 | `target_cpu` | 1.0 | Share of the host's cores the queue may use |
 | `cpu_limit_cores` | none | Kernel CPU cap of all shards (`cpu.max`) |
 | `shard_cpu_cap_factor` | 0 (off) | Kernel CPU cap of each shard by itself: its declared `cores` times this, at least 2 cores ([below](#a-cpu-limit-per-shard)) |
+| `core_env` | none | Table of environment variable name to floor: the dispatcher sets each in every shard to its declared `cores` rounded up, at least the floor ([below](#thread-count-variables-from-the-declared-cores)) |
 | `mem_limit_gib` | none | Kernel memory cap of all shards (cgroups) |
 | `mem_reserve_gib` | 8 | Host memory kept free of new starts |
 | `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
@@ -328,6 +329,17 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 The kernel's caps (`cpu_limit_cores`, `shard_cpu_cap_factor`, `mem_limit_gib`) are set where the shards run: each worker reads them from its own machine's `config.toml` at its start, so they are per machine.
 
 Machine-wide: `[machine] name` (this machine's name, by default its short host name: where the results of a job submitted here are applied; its worker publishes it), `[machine] checkouts`, `cache_dirs` and `cache_cap` (its worker's data, [deployment.md](deployment.md)), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [deployment.md](deployment.md#git-server-and-checkouts)). A key the code does not read is ignored and named at the dispatcher's start.
+
+### Thread-count variables from the declared cores
+
+A build tool may start one process or thread per CPU of the host whatever a shard declares, and a shard declaring 4 cores then starts as many as a shard declaring 40. If the tool reads its count from an environment variable, give the variable's name and a floor in `core_env` of the queue: the dispatcher sets each listed name in every shard to the shard's declared `cores` rounded up, but at least the floor, as a decimal integer (floor 2: `cores` 4 gives `4`, a declared 2.5 gives `3`, `cores` 1 gives `2`). The floor is there because some tools stall with a single worker thread, so it keeps at least that many. A shard whose own `env` sets the name keeps its value. The names are `[A-Za-z_][A-Za-z0-9_]*` and a floor is an integer >= 1, else the config is refused. A list of names, `core_env = ["THREADS_VAR"]`, is shorthand for floor 1 each. The default is empty: nothing is set. The queue knows no tool: the deployment's `config.toml` names the variables it needs.
+
+```toml
+[queues.default]
+core_env = { THREADS_VAR = 2 }   # each shard gets THREADS_VAR=<its declared cores, rounded up, at least 2>
+```
+
+It is read by the dispatcher, so `dasteam restart dispatcher` applies it to the shards dispatched from then on. Beside it, the default thread-pool variables ([scheduling.md](scheduling.md)) are set from the declared cores too.
 
 ### A CPU limit per shard
 

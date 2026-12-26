@@ -1073,6 +1073,9 @@ class Dispatcher:
         # full-host thread pools (explicit shard `env` overrides always win).
         for var, form in DEFAULT_THREAD_ENV_VARS.items():
             shard_env.setdefault(var, form.format(n=jobs_s))
+        # The queue's `core_env` variables: the declared cores rounded up; a shard's own `env` wins.
+        for var, value in self.qcfg.core_env_values(float(cand.spec["cores"])).items():
+            shard_env.setdefault(var, value)
         shard_env.update({
             "QUEUE_ID": job["id"],
             "QUEUE_SHARD": cand.shard_id,

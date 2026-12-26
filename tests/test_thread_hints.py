@@ -9,13 +9,14 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
+from dasteam.config import QueueConfig
 from dasteam.queue.dispatcher import Dispatcher
 
 
 def shard_env(cores: int, env: dict[str, str] | None = None) -> dict[str, str]:
     """The environment the dispatcher builds for a shard that declares `cores` and `env`."""
     cand = SimpleNamespace(spec={"cores": cores, "env": env or {}}, shard_id="s1")
-    return Dispatcher._build_shard_env(SimpleNamespace(), {"id": "j1"}, cand, 1, "tok")
+    return Dispatcher._build_shard_env(SimpleNamespace(qcfg=QueueConfig()), {"id": "j1"}, cand, 1, "tok")
 
 
 class TestThreadHints(unittest.TestCase):
