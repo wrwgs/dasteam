@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -27,6 +28,10 @@ from ..util import (
 )
 from .common import ASSIGNED_WIP_STATES
 
+# A task event that gives the task to an owner or returns it to `assigned`. These changes lead the
+# event (after a move between teams), so text that follows, such as a summary, is never read as one.
+ASSIGNMENT_EVENT_RE = re.compile(r"(?:topic \S+ -> \S+; )?(?:owner \S+ -> |state \S+ -> assigned\b)")
+
 
 class TasksMixin:
     # ------------------------------------------------------------------
@@ -39,6 +44,17 @@ class TasksMixin:
             "INSERT INTO task_events(task_id, at, actor, change) VALUES (?, ?, ?, ?)",
             (int(task_id), now_ts(), actor or "?", flatten_one_line(change, 300)),
         )
+
+    @staticmethod
+    def _assigned_at(conn: sqlite3.Connection, task: Any) -> float:
+        """When assigned `task` (its row) was given to its present owner: its last assignment event,
+        or its creation when it was created with that owner."""
+        for event in conn.execute(
+            "SELECT at, change FROM task_events WHERE task_id = ? ORDER BY id DESC", (task["id"],)
+        ):
+            if ASSIGNMENT_EVENT_RE.match(event["change"]):
+                return float(event["at"])
+        return float(task["created_at"])
 
     @staticmethod
     def _task_dict(row: Any) -> dict[str, Any]:
@@ -230,8 +246,9 @@ class TasksMixin:
         level: Any = None,
     ) -> dict[str, Any]:
         """Change a task and record it. Giving a backlog task an owner assigns it: the ACK
-        deadline starts and the owner is mailed. `pr=""` removes the PR link. `brief` sets the
-        given brief fields (an empty value removes one). `level` (`L6`): see `add_task`."""
+        deadline starts and the owner is mailed. A new owner of an unacked task gets a new deadline.
+        `pr=""` removes the PR link. `brief` sets the given brief fields (an empty value removes
+        one). `level` (`L6`): see `add_task`."""
         brief = clean_brief(brief)
         title = task_text("title", title) if title is not None else None
         summary = task_text("summary", summary) if summary is not None else None
@@ -286,8 +303,9 @@ class TasksMixin:
             if st != old["state"]:
                 new["state"] = st
                 changes.append(f"state {old['state']} -> {st}")
-                if st == "assigned":
-                    new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
+        reassigned = new.get("state", old["state"]) == "assigned" and ("state" in new or "owner" in new)
+        if reassigned:
+            new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
         if level is not None:
             lv = self._task_level(conn, level, validate_agent(actor)[0] if actor else "", old["topic"])
             if lv != old["level"]:
@@ -334,7 +352,7 @@ class TasksMixin:
                     "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
                     (validate_agent(actor)[0],),
                 )
-        if new.get("state", old["state"]) != "assigned":
+        if reassigned or new.get("state", old["state"]) != "assigned":
             conn.execute(
                 "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
                 (ts, f"ack_overdue:task:{int(task_id)}"),
@@ -424,10 +442,12 @@ class TasksMixin:
             return [self._task_dict(r) for r in rows]
 
     def overdue_tasks(self) -> list[dict[str, Any]]:
+        """The assigned tasks past their ACK deadline, each with `assigned_at`: when its present
+        owner got it."""
         ts = now_ts()
         with self._tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE state = 'assigned' AND ack_due_at IS NOT NULL AND ack_due_at < ?",
                 (ts,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [{**dict(r), "assigned_at": self._assigned_at(conn, r)} for r in rows]

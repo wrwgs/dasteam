@@ -405,6 +405,7 @@ class SessionsMixin:
     ) -> list[dict[str, Any]]:
         """Move open tasks `rows` to member `to` (key, display name), keeping their state, or with
         `to` None to the backlog (no owner, state `backlog`); each gets an event naming `reason`.
+        An unacked task's ACK deadline starts again for its new owner, as long as it was.
         With `reset`, the new owner was given work (`_reset_capacity`). Returns the tasks moved."""
         out: list[dict[str, Any]] = []
         for t in rows:
@@ -413,13 +414,16 @@ class SessionsMixin:
                 conn.execute(
                     "UPDATE tasks SET owner = '', owner_disp = '', state = 'backlog', ack_due_at = NULL, updated_at = ? "
                     "WHERE id = ?", (ts, t["id"]))
-                conn.execute("UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
-                             (ts, f"ack_overdue:task:{int(t['id'])}"))
                 change = f"owner {was} -> backlog, state {t['state']} -> backlog ({reason})"
             else:
-                conn.execute("UPDATE tasks SET owner = ?, owner_disp = ?, updated_at = ? WHERE id = ?",
-                             (to[0], to[1], ts, t["id"]))
+                due = t["ack_due_at"]
+                if t["state"] == "assigned" and due is not None:
+                    due = ts + (due - TasksMixin._assigned_at(conn, t))
+                conn.execute("UPDATE tasks SET owner = ?, owner_disp = ?, ack_due_at = ?, updated_at = ? WHERE id = ?",
+                             (to[0], to[1], due, ts, t["id"]))
                 change = f"owner {was} -> {to[1]} ({reason})"
+            conn.execute("UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                         (ts, f"ack_overdue:task:{int(t['id'])}"))
             TasksMixin._task_event(conn, int(t["id"]), actor, change)
             out.append({"id": int(t["id"]), "topic": t["topic"], "title": t["title"], "priority": t["priority"],
                         "state": "backlog" if to is None else t["state"], "was": was})
