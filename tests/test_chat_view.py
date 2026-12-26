@@ -1316,11 +1316,20 @@ const localStorage = {
 };
 const timers = [];
 const setTimeout = f => { timers.push(f); };
+let intervals = 0;
+const setInterval = () => ++intervals;
+const clearInterval = () => {};
 // Stub safe markdown helper to verify HTML is never emitted unsanitized.
 let qMdReady = null;
 const DOMPurify = undefined;
 const questionMarkdownHtml = () => "";
-eval(page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed };");
+// Speech input, for the composer's Mic: the page's own functions over a recogniser that the test drives.
+const recs = [];
+class FakeRec { constructor() { recs.push(this); } start() { this.on = true; } stop() { this.on = false; this.onend(); } abort() { this.on = false; } }
+const window = { SpeechRecognition: FakeRec, isSecureContext: true };
+const speechFrom = page.indexOf("let speechLang = null"), speechTo = page.indexOf("async function termPost(");
+assert.ok(speechFrom > 0 && speechTo > speechFrom, "the speech block must be found in the page");
+eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1332,7 +1341,7 @@ const card = (name, cli = "claude") => {
     id: "t-" + name, name, cli, view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true,
     chatEvents: [], chatResults: Object.create(null), chatQueued: [],
     chatNow: () => clock * 1000,
-    host: new Node("div"), note: new Node("div"),
+    host: new Node("div"), note: new Node("div"), heard: new Node("div"), mic: new Node("button"),
     xt: { focus() { this.focused = true; }, paste(t) { c.ws.send(new TextEncoder().encode("\x1b[200~" + t + "\x1b[201~")); } },
     ws: { readyState: 1, send(buf) {
       const text = Buffer.from(buf).toString("utf8");
@@ -1779,6 +1788,89 @@ assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
   T.termSetView(m, "chat", true);
   assert.deepEqual(find(m, "tchat-mail").map(n => n.attrs["data-mail-id"]), ["51"]);
 }
+
+// The composer. Its round button is Send, off while the box is empty; while a turn runs and the box is
+// empty it is Stop, which sends the adapter's interrupt keys and nothing else.
+const k = card("Kepler");
+const primary = () => [k.chatSendBtn.getAttribute("aria-label"), k.chatSendBtn.disabled];
+assert.equal(k.chatInput.getAttribute("placeholder"), "Message Kepler");
+assert.equal(k.chatHint.textContent, "Enter sends · Shift+Enter new line");
+assert.deepEqual(primary(), ["Send", true]);
+T.termChatApply(k, { available: true, cli: "claude", input: INPUT.claude });
+assert.equal(k.mic.hidden, true, "the Mic leaves the header on a card with a chat view");
+k.viewChat.click();
+T.termChatApply(k, { reset: true, events: [{ kind: "user", text: "hi", ts: clock - 9 }, { kind: "turn", state: "end", ts: clock - 8 }], waiting: false });
+assert.deepEqual(primary(), ["Send", true], "idle and empty: nothing to send, nothing to stop");
+k.chatInput.value = "go on";
+k.chatInput.on.input();
+assert.deepEqual(primary(), ["Send", false]);
+k.chatInput.value = "";
+k.chatInput.on.input();
+T.termChatApply(k, { events: [{ kind: "turn", state: "start", ts: clock }], waiting: false });
+assert.deepEqual(primary(), ["Stop", false]);
+assert.equal(k.chatSendBtn.className, "tchat-send is-stop");
+k.chatInput.value = "and then";
+k.chatInput.on.input();
+assert.deepEqual(primary(), ["Send", false], "with text in the box it sends (and the CLI queues)");
+sent.length = 0;
+k.chatSendBtn.click();
+assert.deepEqual(sent, ["\x1b[200~and then\x1b[201~", "\r"]);
+assert.equal(k.chatInput.value, "");
+assert.deepEqual(primary(), ["Stop", false]);
+assert.equal(find(k, "tchat-queued")[0].getAttribute("data-state"), "queued");
+// Enter in the empty box while a turn runs does not stop it: Stop is a click.
+sent.length = 0;
+k.chatInput.on.keydown({ key: "Enter", preventDefault() {} });
+assert.deepEqual(sent, []);
+k.chatSendBtn.click();
+assert.deepEqual(sent, ["\x1b"], "Stop sends the interrupt keys alone");
+assert.equal(find(k, "tchat-queued")[0].shownText, "and then Sending now…", "the same keys deliver what the CLI holds");
+// While the CLI asks for something, Stop would decline it: it is off, and says why.
+T.termChatApply(k, { waiting: true, wait_reason: "permission" });
+T.termChatTick(k);
+assert.deepEqual(primary(), ["Stop", true]);
+assert.match(k.chatSendBtn.title, /answer it in the terminal/);
+sent.length = 0;
+k.chatSendBtn.click();
+assert.deepEqual(sent, []);
+T.termChatApply(k, { waiting: false, wait_reason: null });
+T.termChatTick(k);
+assert.deepEqual(primary(), ["Stop", false]);
+T.termChatApply(k, { events: [{ kind: "turn", state: "end", ts: clock + 1 }], waiting: false });
+assert.deepEqual(primary(), ["Send", true], "the turn ended: Send again");
+// A CLI whose adapter declares no stop keys has no Stop.
+T.termChatApply(y, { events: [{ kind: "turn", state: "start", ts: clock + 2 }], waiting: false });
+assert.equal(y.chatSendBtn.getAttribute("aria-label"), "Send");
+assert.equal(y.chatSendBtn.disabled, true);
+
+// The composer's Mic: dictation goes into the box at the cursor and stays there; nothing is sent.
+sent.length = 0;
+k.chatInput.value = "Check the logs";
+k.chatInput.selectionStart = k.chatInput.selectionEnd = 5;
+assert.equal(k.chatMicInfo.hidden, true);
+k.chatMic.click();
+assert.equal(k.chatMic.className, "tchat-ib listening");
+assert.equal(k.chatMic.getAttribute("aria-pressed"), "true");
+assert.equal(k.chatMicInfo.hidden, false, "the level meter and the timer show while listening");
+assert.equal(k.chatMicTime.textContent, "0:00");
+assert.equal(k.chatHint.hidden, true);
+const rec = recs[recs.length - 1];
+const said = (text, final) => rec.onresult({ results: [Object.assign([{ transcript: text }], { isFinal: final })] });
+said("all of", false);
+assert.equal(k.chatInput.value, "Check all of the logs", "the words show in the box as they are heard");
+said("all of yesterday's", true);
+assert.equal(k.chatInput.value, "Check all of yesterday's the logs");
+k.chatMic.click();
+assert.equal(k.chatMic.className, "tchat-ib");
+assert.equal(k.chatMicInfo.hidden, true);
+assert.equal(k.chatHint.hidden, false);
+assert.equal(k.chatInput.value, "Check all of yesterday's the logs", "the text stays, to be edited");
+assert.deepEqual(sent, [], "dictation sends nothing and pastes nothing into the terminal");
+assert.equal(k.speech, null);
+assert.deepEqual(primary(), ["Send", false]);
+// The card loses its chat view: the Mic is back in the header.
+T.termChatClear(k);
+assert.equal(k.mic.hidden, false);
 
 // Durations as the design writes them.
 assert.deepEqual([0.1, 2.1, 9.96, 14, 59.6, 62, 3725].map(T.termChatDur), ["0.1s", "2.1s", "10s", "14s", "1m 00s", "1m 02s", "62m 05s"]);

@@ -238,7 +238,7 @@ eval([
   fn("togglePowerMenu"),
   fn("termControl"),
   fn("cardGlyph"),
-  fn("termChatIcon"), fn("termChatSetIcon"), fn("termChatMount"),
+  fn("termChatIcon"), fn("termChatSetIcon"), fn("termChatCaps"), fn("termChatPrimaryMode"), fn("termChatComposerSync"), fn("speechShow"), fn("termChatMount"),
   fn("termCard"),
   fn("termDetach"),
   pick(/^powerMenu\.box\.addEventListener\("keydown",.*?^\}\);/ms),
