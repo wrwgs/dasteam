@@ -144,7 +144,7 @@ SOURCE_SWEEP_S = 3600.0
 
 # A successful result held for a batch (notify policy `batch`) is mailed at the latest this long
 # after it was held, even while its submitter still has jobs in the queue.
-RESULT_BATCH_S = 300.0
+RESULT_BATCH_S = 60.0
 
 # The time between two ticks of `queue serve` when nothing wakes it (its `interval_s`).
 TICK_INTERVAL_S = 5.0
@@ -1950,6 +1950,7 @@ class Dispatcher:
             try:
                 self.store.hold_queue_result(job_id=job["id"], queue_name=self.queue_name, who=job["who"],
                                              notify_to=to, notify_topic=topic, subject=subject, line=lines[0])
+                self._flush_held_results(now_ts())
                 return
             except Exception as e:
                 print(f"queue: result of job {job['id']} not held, mailing it now: {e}", file=sys.stderr, flush=True)
