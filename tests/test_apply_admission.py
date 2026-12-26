@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The admission of apply rows (docs/scheduling.md, "CPU budget"): one counts `APPLY_CORES`, waits
-for no core, and at most `APPLIES_PER_HOST` run on a host at once; memory, write locks and
-backpressure hold it as any shard."""
+for no core or CPU throttling, and at most `APPLIES_PER_HOST` run on a host at once; memory, write
+locks, and memory reclaim, swapping and preemption backpressure hold it as any shard."""
 
 from __future__ import annotations
 
@@ -80,13 +80,19 @@ class ApplyAdmissionTest(unittest.TestCase):
         self.assertEqual({c.shard_id for c in res.starts}, {"T1", "T2", "T3"})
         self.assertEqual(res.blocked_reasons, {("a", apply_id("W", HOST)): "applies"})
 
-    def test_memory_and_backpressure_still_hold_it(self) -> None:
-        for kw, why in (({"avail_room_gib": 0.1}, "mem"), ({"backpressure": "cpu_throttled"}, "cpu_throttled"),
-                        ({"backpressure": "reclaim"}, "reclaim")):
+    def test_memory_and_non_throttle_backpressure_still_hold_it(self) -> None:
+        for kw, why in (({"avail_room_gib": 0.1}, "mem"), ({"backpressure": "reclaim"}, "reclaim"),
+                        ({"backpressure": "swap_out"}, "swap_out"), ({"backpressure": "preempted"}, "preempted")):
             with self.subTest(why=why):
                 res = _tick([_writer_job("a", {"W": "out"})], self.full(**kw))
                 self.assertEqual(res.starts, [])
                 self.assertEqual(res.blocked_reasons[("a", apply_id("W", HOST))], why)
+
+    def test_cpu_throttling_does_not_hold_it(self) -> None:
+        res = _tick([_writer_job("a", {"W": "out"}), _job("t", [_spec("T")])],
+                    self.full(backpressure="cpu_throttled"))
+        self.assertEqual([(c.job_id, c.shard_id, c.tree) for c in res.starts], [("a", apply_id("W", HOST), "home")])
+        self.assertEqual(res.blocked_reasons[("t", "T")], "cpu_throttled")
 
     def test_applies_to_one_path_of_a_workspace_run_one_after_the_other(self) -> None:
         res = _tick([_writer_job("a", {"V": "out", "W": "out/sub", "X": "other"})], self.full())
