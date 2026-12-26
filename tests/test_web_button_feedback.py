@@ -24,6 +24,7 @@ NON_BUTTON_FETCH_FUNCS = frozenset({
     "taskCard",
     "loadFull",
     "filePollNow",
+    "addModels",  # the Add member form's model suggestions: asked when a field changes, no button
 })
 
 # Every button-triggered async action function in web_page.html that must route through `runBtn`.
