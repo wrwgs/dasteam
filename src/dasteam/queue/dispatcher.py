@@ -481,6 +481,9 @@ class Dispatcher:
         self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
         self._idle_since: dict[tuple[str, str], float] = {}
+        # The host each waiting shard was last placed on, for the `replan` event only. In memory: the
+        # first plan after a restart logs none.
+        self._planned: dict[tuple[str, str], str] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
         # By job, the checkouts found broken while its shards brought their writes back, as
@@ -3230,6 +3233,7 @@ class Dispatcher:
             hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
                            for w, ws in st.worker_states.items()),
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
+            planned=self._planned,
             fn_ms=self._fn_ms,
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
@@ -3403,6 +3407,7 @@ class Dispatcher:
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
         started_keys = set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}
         with self.events.batch():
+            self._log_replans(st, started_keys)
             for j in st.active_jobs:
                 for sh in j["shards"]:
                     key = (j["id"], sh["shard_id"])
@@ -3460,6 +3465,16 @@ class Dispatcher:
         tick_ev["fn_ms"] = {name: [round(wall, 3), round(cpu_ms, 3), calls] for name, (wall, cpu_ms, calls) in self._fn_ms.items()}
         self.events.event("tick", st.now, **tick_ev)
         return tick_summary
+
+    def _log_replans(self, st: TickState, started: set[tuple[str, str]]) -> None:
+        """Log each shard the plan placed on another host than the last plan that placed it did
+        (`replan`), and keep where each one still waiting is placed for the next plan."""
+        for job_id, sid, last, host, why in st.plan_res.replans:
+            self.events.event("replan", st.now, job=job_id, shard=sid, **{"from": last, "to": host}, reason=why)
+        waiting = {(j["id"], s["shard_id"]) for j in st.active_jobs for s in j["shards"]
+                   if s["state"] == "ready" and not s.get("instance_of")} - started
+        placed = {k: str(p["host"]) for k, p in st.plan_res.placed.items()}
+        self._planned = {k: h for k, h in {**self._planned, **placed}.items() if k in waiting}
 
     def _log_host_waits(self, now: float, host_waits: dict[str, Any]) -> None:
         """Log the plan's `host_waits` when it differs from the last one logged and at least

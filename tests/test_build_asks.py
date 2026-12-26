@@ -29,7 +29,7 @@ from dasteam.store.db import LocalStore
 
 from cluster import COORDINATOR, Cluster
 from test_archive_placement import _backlog, _from_home, _plan
-from test_shard_placement import NOW, WS, _job, _running, _spec, _view
+from test_shard_placement import NOW, WS, _history, _job, _running, _spec, _view
 from test_git_source import submit_commit
 from test_host_trees import TempDirCase, _metrics
 from test_archive_transfer import _git
@@ -106,6 +106,69 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
         self.assertEqual(res.host_builds, [])
 
 
+class TestReplayCost(unittest.TestCase):
+    """The host comparison adds the replay a placement would still have to ask for, so a build once
+    asked for holds the shards that wait for it (docs/scheduling.md, "Placement")."""
+
+    @staticmethod
+    def _at(home_s: float, *rows: dict[str, Any], jobs: list[dict[str, Any]] | None = None,
+            planned: dict[tuple[str, str], str] | None = None, mac2: list[RunningShardView] | None = None) -> PlanResult:
+        """T0 (30 s) needs B (200 s), which the coordinator, full for `home_s`, has; mac2 is free but
+        for `mac2`, and its `build_hosts` rows are `rows`."""
+        job = _backlog(1)
+        job["build_hosts"] += rows
+        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=home_s)), _view("mac2", 16.0, mac2)]
+        return plan(jobs=[job, *(jobs or [])], running=[r for w in workers for r in w.running], accounts=Accounts(),
+                    history=_history(200.0), cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers,
+                    planned=planned)
+
+    @staticmethod
+    def _row(state: str) -> dict[str, Any]:
+        return {"build_id": "B", "host": "mac2", "state": state, "run": instance_id("B", "mac2")}
+
+    def test_a_new_replay_must_save_more_than_it_takes(self) -> None:
+        # mac2 would finish T0 in 230 s, 70 s sooner than the coordinator, by 200 s of replay.
+        res = self._at(270.0)
+        placed = res.placed[("j", "T0")]
+        self.assertEqual((placed["host"], placed["finish_s"], placed["replay_s"]),
+                         (COORDINATOR, {COORDINATOR: 300.0, "mac2": 230.0}, {"mac2": 200.0}))
+        self.assertEqual((res.host_builds, res.wanted), ([], set()))
+        self.assertEqual(self._at(450.0).host_builds, [("j", "B", "mac2")])
+
+    def test_a_build_asked_for_or_running_keeps_the_placement(self) -> None:
+        # The same loads once B was asked for on mac2, or runs there: the shard stays, B is still wanted.
+        run = RunningShardView(job_id="j", shard_id="B@mac2", who="alice", team="default", prio="medium", writes=[],
+                               pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
+                               expected_s=200.0, worker="mac2")
+        for state, running in (("pending", None), ("running", [run])):
+            res = self._at(270.0, self._row(state), mac2=running)
+            self.assertEqual(res.placed[("j", "T0")]["host"], "mac2", state)
+            self.assertNotIn("replay_s", res.placed[("j", "T0")], state)
+            self.assertEqual((res.host_builds, res.wanted), ([], {("j", "B", "mac2")}), state)
+        self.assertEqual(self._at(100.0, self._row("pending")).placed[("j", "T0")]["host"], COORDINATOR)
+
+    def test_a_build_asked_for_in_this_pass_is_not_charged_again(self) -> None:
+        job = _backlog(2)
+        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=450.0)), _view("mac2", 16.0)]
+        res = _plan([job], workers, build_s=200.0, fetch_from=None)
+        self.assertEqual(res.placed[("j", "T0")]["replay_s"], {"mac2": 200.0})
+        self.assertEqual(res.placed[("j", "T1")]["host"], "mac2")
+        self.assertNotIn("replay_s", res.placed[("j", "T1")])
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+
+    def test_a_shard_planned_elsewhere_than_before_is_named_with_the_reason(self) -> None:
+        key = ("j", "T0")
+        self.assertEqual(self._at(270.0).replans, [])  # planned nowhere before
+        self.assertEqual(self._at(270.0, planned={key: COORDINATOR}).replans, [])
+        self.assertEqual(self._at(270.0, planned={key: "mac2"}).replans, [(*key, "mac2", COORDINATOR, "replay")])
+        self.assertEqual(self._at(450.0, planned={key: COORDINATOR}).replans, [(*key, COORDINATOR, "mac2", "cpu")])
+        self.assertEqual(self._at(100.0, self._row("pending"), planned={key: "mac2"}).replans,
+                         [(*key, "mac2", COORDINATOR, "host-build")])
+        self.assertEqual(self._at(270.0, self._row("failed"), planned={key: "mac2"}).replans,
+                         [(*key, "mac2", COORDINATOR, "host-build-failed")])
+        self.assertEqual(self._at(270.0, planned={key: "away"}).replans, [(*key, "away", COORDINATOR, "gone")])
+
+
 class TestWithdraw(TempDirCase):
     def test_a_build_asked_for_that_no_placed_shard_needs_is_withdrawn(self) -> None:
         ws = self.tmp / "ws"
@@ -143,6 +206,17 @@ class TestWithdraw(TempDirCase):
             self.assertEqual((row["state"], row["attempt_token"]), ("cancelled", None), json.dumps(job["shards"]))
             self.assertEqual(job["build_hosts"], [])
             self.assertEqual([e["shard"] for e in c.events("host_build_withdrawn")], [iid])
+
+            # The `replan` event: B, last planned on a host that is gone, is planned on this one. It
+            # starts there, so nothing of it is kept for the next plan.
+            manifest.pop("pin")
+            submit_commit(store, git_root, manifest, job_id="k", queue_name="default", who="alice", team="default",
+                          prio="medium", label="k")
+            c.disp._planned = {("k", "B"): "away", ("k", "T"): "away"}
+            c.tick()
+            self.assertEqual([{k: e[k] for k in ("job", "shard", "from", "to", "reason")} for e in c.events("replan")],
+                             [{"job": "k", "shard": "B", "from": "away", "to": c.coordinator, "reason": "gone"}])
+            self.assertEqual(c.disp._planned, {})
         finally:
             c.close()
             store.close()

@@ -218,9 +218,9 @@ class TestFetchOrBuild(unittest.TestCase):
         self.assertEqual(_ready(res2), {round(50.0 + PACK_S + FETCH_S, 1)})
 
     def test_a_throttled_source_host_adds_floor_wait_and_external_backpressure_never_fails_shard(self) -> None:
-        # Coordinator has 1 free core but is cpu_throttled until its shards end in 100 s:
-        # 100 s + pack + fetch > 60 s local build, so mac2 builds locally.
-        throttled = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=100.0), backpressure="cpu_throttled"),
+        # Coordinator has 1 free core but is cpu_throttled until its shards end in 200 s:
+        # 200 s + pack + fetch > 60 s local build, so mac2 builds locally.
+        throttled = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=200.0), backpressure="cpu_throttled"),
                      _view("mac2", 16.0)]
         res = _plan([_backlog(1)], throttled, build_s=60.0, fetch_from=_from_home(None))
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
