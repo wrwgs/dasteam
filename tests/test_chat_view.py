@@ -30,7 +30,10 @@ from dasteam.adapters.chat import (
 from dasteam.managed.bridge import (
     Bridge,
     CHAT_HISTORY_BYTES_MAX,
+    CHAT_MAIL_BODY_MAX,
+    CHAT_MAIL_LIMIT,
     CHAT_TAIL_BYTES,
+    _chat_mail_rows,
     _parse_chat_lines,
     _read_transcript_slice,
     _update_pending_questions,
@@ -1183,6 +1186,83 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual([e["text"] for e in events], [f"reply {i}" for i in range(4920, 5000)])
             self.assertEqual(sum(1 for c in reads.call_args_list if c.kwargs.get("initial")), 1)
 
+    def test_chat_mail_rows(self) -> None:
+        def msg(mid: int, sender: str, to: list[str], *, thread: int | None = None, acks: list[str] = (), cc: list[str] = (),
+                body: str = "b", task: int | None = None) -> dict:
+            return {"id": mid, "sender": sender.lower(), "sender_disp": sender, "to": list(to), "cc": list(cc), "skipped": [],
+                    "kind": "note", "subject": f"s{mid}", "body": body, "created_at": 1000.0 + mid, "thread_id": thread or mid,
+                    "task_id": task, "acks": [{"agent": a, "acked_at": 1.0, "note": "n"} for a in acks]}
+
+        rows = _chat_mail_rows([
+            msg(1, "Venus", ["Mars"], task=7),                       # answered by 3
+            msg(2, "Venus", ["Mars", "Neptune"], acks=["Neptune"]),  # another member's ack is not Mars's
+            msg(3, "Mars", ["Venus"], thread=1),                     # went out; answered by 6
+            msg(4, "Venus", ["Neptune"], cc=["mars"], acks=["Mars"], body="x" * (CHAT_MAIL_BODY_MAX + 5)),
+            msg(5, "Mars", ["Venus", "Neptune"], acks=["Neptune"]),
+            msg(6, "Venus", ["Mars"], thread=1),
+            msg(7, "Mars", ["Saturn"]),
+            msg(8, "Venus", ["Neptune"]),                            # not Mars's mail: left out
+        ], "Mars")
+        self.assertEqual(
+            [(r["id"], r["dir"], r["who"], r["state"], r["ref"], r["by"]) for r in rows],
+            [
+                (1, "in", ["Venus"], "answered", 3, []),
+                (2, "in", ["Venus"], "waiting", None, []),
+                (3, "out", ["Venus"], "answered", 6, []),
+                (4, "in", ["Venus"], "acked", None, []),
+                (5, "out", ["Venus", "Neptune"], "acked", None, ["Neptune"]),
+                (6, "in", ["Venus"], "waiting", None, []),
+                (7, "out", ["Saturn"], "", None, []),
+            ],
+        )
+        self.assertEqual((rows[0]["task"], rows[0]["thread"], rows[0]["ts"]), (7, 1, 1001.0))
+        self.assertEqual((len(rows[3]["body"]), rows[3]["body_cut"], rows[0]["body_cut"]), (CHAT_MAIL_BODY_MAX, True, False))
+        json.dumps(rows)
+
+    def test_tail_mail_reads_only_while_the_chat_view_is_open(self) -> None:
+        calls: list[tuple[str, int]] = []
+        box = {"msgs": [{"id": 1, "sender": "venus", "sender_disp": "Venus", "to": ["Alpha"], "cc": [], "kind": "note",
+                         "subject": "s", "body": "b", "created_at": 5.0, "thread_id": 1, "task_id": None, "acks": []}]}
+
+        class MailStore:
+            def mail_of(self, *, agent: str, limit: int = 50) -> list[dict]:
+                calls.append((agent, limit))
+                if box.get("fail"):
+                    raise OSError("store away")
+                return [dict(m) for m in box["msgs"]]
+
+        bridge = self._bare_bridge({"name": "Alpha", "cli": "claude", "host": None}, {"session_id": "s"})
+        bridge.store = MailStore()
+        ws = FakeWS()
+        stop = threading.Event()
+        wanted = threading.Event()
+        th = threading.Thread(target=bridge._tail_mail, args=(ws, stop, wanted, "Alpha"), kwargs={"poll_s": 0.02}, daemon=True)
+        th.start()
+        try:
+            time.sleep(0.15)
+            self.assertEqual(calls, [])  # the chat view is not open: the store is not asked
+            wanted.set()
+            msgs = ws.wait_for(lambda ms: any("mail" in m.get("chat", {}) for m in ms))
+            self.assertEqual([r["id"] for r in msgs[-1]["chat"]["mail"]], [1])
+            self.assertEqual(calls[0], ("Alpha", CHAT_MAIL_LIMIT))
+            time.sleep(0.15)
+            self.assertEqual(len(ws.messages), 1)  # unchanged mail is not sent again
+            box["fail"] = True  # a store that is away sends nothing and ends nothing
+            time.sleep(0.1)
+            box["fail"] = False
+            box["msgs"][0]["acks"] = [{"agent": "Alpha", "acked_at": 6.0, "note": ""}]
+            msgs = ws.wait_for(lambda ms: len(ms) == 2)
+            self.assertEqual(msgs[-1]["chat"]["mail"][0]["state"], "acked")
+            wanted.clear()
+            time.sleep(0.1)
+            seen = len(calls)
+            time.sleep(0.15)
+            self.assertEqual(len(calls), seen)  # closed again: no more reads
+        finally:
+            stop.set()
+            th.join(2)
+        self.assertFalse(th.is_alive())
+
     def test_update_pending_questions(self) -> None:
         pending: set[str] = set()
         _update_pending_questions(pending, [{"kind": "tool_call", "id": "a", "waiting": True}])
@@ -1243,6 +1323,7 @@ const questionMarkdownHtml = () => "";
 eval(page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed };");
 
 const sent = [];
+const viewTold = [];  // what each card told the bridge about its chat view
 let clock = 1000000;  // seconds
 // Each CLI's input capabilities as its adapter declares them: the page is given these, not the CLI's name.
 const INPUT = JSON.parse(process.argv[2]);
@@ -1253,7 +1334,10 @@ const card = (name, cli = "claude") => {
     chatNow: () => clock * 1000,
     host: new Node("div"), note: new Node("div"),
     xt: { focus() { this.focused = true; }, paste(t) { c.ws.send(new TextEncoder().encode("\x1b[200~" + t + "\x1b[201~")); } },
-    ws: { readyState: 1, send(buf) { sent.push(Buffer.from(buf).toString("utf8")); } },
+    ws: { readyState: 1, send(buf) {
+      const text = Buffer.from(buf).toString("utf8");
+      if (text.startsWith('{"chat_view"')) viewTold.push([name, JSON.parse(text).chat_view]); else sent.push(text);
+    } },
   };
   T.termChatMount(c);
   return c;
@@ -1620,6 +1704,81 @@ T.termChatApply(z, { reset: true, events: [{ kind: "turn", state: "start", ts: c
 z.chatInput.value = "hm";
 T.termChatSend(z);
 assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
+
+// Team mail. The card tells the bridge when its chat view opens and closes; nothing before a chat view exists.
+{
+  viewTold.length = 0;
+  const m = card("Pluto");
+  T.termSetView(m, "chat");
+  assert.deepEqual(viewTold, []);
+  T.termChatApply(m, { available: true, cli: "claude", input: INPUT.claude });
+  assert.deepEqual(viewTold, [["Pluto", false]]);
+  T.termSetView(m, "chat", true);
+  T.termSetView(m, "chat", true);
+  T.termSetView(m, "terminal", true);
+  T.termSetView(m, "chat", true);
+  assert.deepEqual(viewTold, [["Pluto", false], ["Pluto", true], ["Pluto", false], ["Pluto", true]]);
+  const ev = (kind, ts, more) => Object.assign({ kind, ts }, more);
+  T.termChatApply(m, { reset: true, events: [
+    ev("assistant", 100, { text: "first" }),
+    ev("tool_call", 110, { id: "a", name: "Bash", summary: "ls", input: "ls" }),
+    ev("tool_result", 111, { tool_use_id: "a", content: "x" }),
+    ev("tool_call", 112, { id: "b", name: "Bash", summary: "msg send", input: "msg send --to Venus --kind result -" }),
+    ev("tool_result", 113, { tool_use_id: "b", content: "sent #52 [team:9]" }),
+    ev("tool_call", 114, { id: "c", name: "Bash", summary: "msg read 7", input: "msg read 7" }),
+    ev("tool_result", 115, { tool_use_id: "c", content: "#7 Venus: another mail" }),
+    ev("tool_call", 116, { id: "d", name: "Bash", summary: "echo", input: "echo '#52'" }),
+    ev("tool_result", 117, { tool_use_id: "d", content: "#52" }),
+    ev("assistant", 130, { text: "last" }),
+  ] });
+  const rows = () => m.chatFlow.children.map(n => n.className.split(" ")[0] + (n.attrs["data-mail-id"] ? "#" + n.attrs["data-mail-id"] : ""));
+  const groupN = () => find(m, "tchat-tools-n").map(n => n.textContent);
+  assert.deepEqual(rows(), ["tchat-asst", "tchat-tools", "tchat-asst"]);
+  assert.deepEqual(groupN(), ["4"]);
+  const mail = [
+    { id: 40, dir: "in", who: ["Venus"], kind: "note", subject: "too old", body: "", ts: 50, state: "acked", ref: null, by: [] },
+    { id: 51, dir: "in", who: ["Venus"], kind: "request", subject: "Second test <b>message</b>", body: "Body <img src=x onerror=1>", body_cut: true,
+      ts: 105, task: 8491, thread: 44, state: "answered", ref: 52, by: [] },
+    { id: 52, dir: "out", who: ["Venus", "Neptune"], kind: "result", subject: "Got it", body: "ok", ts: 113, thread: 44, state: "acked", ref: null, by: ["Venus"] },
+    { id: 53, dir: "in", who: ["Saturn"], kind: "review", subject: "PR 474", body: "b", ts: 140, state: "waiting", ref: null, by: [] },
+    { id: 54, dir: "out", who: ["Saturn"], kind: "note", subject: "plain", body: "b", ts: 141, state: "", ref: null, by: [] },
+  ];
+  T.termChatApply(m, { mail });
+  // By time: #51 before the tools; the `msg send` call whose result names #52 has left the group, and #52
+  // stands in its place, splitting the group; a `msg` call for a mail that is no row and a call that only
+  // prints the number stay. Mail older than the history is left out.
+  assert.deepEqual(rows(), ["tchat-asst", "tchat-mail#51", "tchat-tools", "tchat-mail#52", "tchat-tools", "tchat-asst", "tchat-mail#53", "tchat-mail#54"]);
+  assert.deepEqual(groupN(), ["1", "2"]);
+  const mails = find(m, "tchat-mail");
+  const meta = n => n.children[0].children[1].children[0].children.map(x => x.textContent);
+  assert.deepEqual(meta(mails[0]).slice(0, 3), ["From Venus", "request", "#51"]);
+  assert.deepEqual(meta(mails[1]).slice(0, 3), ["To Venus, Neptune", "result", "#52"]);
+  assert.equal(mails[0].attrs["aria-label"], "Team mail From Venus");
+  assert.deepEqual(find(m, "tchat-mail-chip").map(n => [n.textContent, n.className.includes("is-answered")]),
+    [["answered #52", true], ["acked by Venus", false], ["waiting", false]]);
+  // Subject and body are text, never markup; the body opens on a click and stays open over a new frame.
+  assert.equal(find(m, "tchat-mail-subject")[0].textContent, "Second test <b>message</b>");
+  let body = find(m, "tchat-mail-body")[0];
+  assert.equal(body.hidden, true);
+  assert.equal(body.textContent, "Body <img src=x onerror=1> …");
+  assert.equal(body.children[0].textContent, "Task 8491 · thread #44");
+  mails[0].children[0].click();
+  assert.equal(body.hidden, false);
+  assert.equal(mails[0].children[0].attrs["aria-expanded"], "true");
+  T.termChatApply(m, { mail: mail.map(x => (x.id === 53 ? Object.assign({}, x, { state: "acked" }) : x)) });
+  assert.equal(find(m, "tchat-mail-body")[0].hidden, false);
+  assert.deepEqual(find(m, "tchat-mail-chip").map(n => n.textContent), ["answered #52", "acked by Venus", "acked"]);
+  // A call whose result arrives later and names a mail row leaves its group then.
+  T.termChatApply(m, { events: [ev("tool_call", 150, { id: "e", name: "Bash", summary: "msg ack 53", input: "msg ack 53 plan" })] });
+  assert.deepEqual(groupN(), ["1", "2", "1"]);
+  T.termChatApply(m, { events: [ev("tool_result", 151, { tool_use_id: "e", content: "acked #53" })] });
+  assert.deepEqual(groupN(), ["1", "2"]);
+  // In the terminal view a mail frame draws nothing, and the rows are there when the chat view opens.
+  T.termSetView(m, "terminal", true);
+  T.termChatApply(m, { mail: mail.slice(0, 2) });
+  T.termSetView(m, "chat", true);
+  assert.deepEqual(find(m, "tchat-mail").map(n => n.attrs["data-mail-id"]), ["51"]);
+}
 
 // Durations as the design writes them.
 assert.deepEqual([0.1, 2.1, 9.96, 14, 59.6, 62, 3725].map(T.termChatDur), ["0.1s", "2.1s", "10s", "14s", "1m 00s", "1m 02s", "62m 05s"]);
