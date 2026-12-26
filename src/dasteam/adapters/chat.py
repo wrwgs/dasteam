@@ -11,12 +11,15 @@ Each adapter provides two things only:
    - `{"kind": "assistant", "text": str, "ts": float | None}`
    - `{"kind": "tool_call", "id": str, "name": str, "summary": str, "input": str, "ts": float | None, "waiting": bool}`
    - `{"kind": "tool_result", "tool_use_id": str, "content": str, "is_error": bool, "ts": float | None}`
+   - `{"kind": "notice", "notice_kind": str, "label": str, "detail": str, "ts": float | None}`
+     (or legacy `{"kind": "notice", "text": str, "ts": float | None}`)
 
 Only Claude Code is registered in this prototype; other CLIs return None from `get_chat_adapter`.
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -33,6 +36,218 @@ TOOL_RESULT_MAX = 16384
 SUMMARY_MAX = 120
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_CAVEAT_RE = re.compile(r"<local-command-caveat(?:\s[^>]*)?>.*?</local-command-caveat>", re.IGNORECASE | re.DOTALL)
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder(?:\s[^>]*)?>(.*?)</system-reminder>", re.IGNORECASE | re.DOTALL)
+_XML_BLOCK_RE = re.compile(
+    r"<([a-z][a-z0-9_-]*)(?:\s+([^>]*))?>(.*?)</\1(?:\s+[^>]*)?>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TEAM_MAIL_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*#\d+\s+\[[^\]]+\]\s+\S+(?:\s+\S+)?\s+"
+    r"([A-Za-z0-9._-]+)\s*->\s*([A-Za-z0-9._-]+)(?:\s*\([^)]*\))?:\s*(.+)",
+)
+_TEAM_MAIL_SIMPLE_RE = re.compile(
+    r"^\s*(?:team\s+mail\s*:\s*|\[team\s+mail\]\s*)?"
+    r"([A-Za-z0-9._-]+)\s*->\s*([A-Za-z0-9._-]+)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
+_COMMAND_TAGS = frozenset({"command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr"})
+_TEAM_MAIL_TAGS = frozenset({"team-mail", "teammate-message", "cross-session-message"})
+
+
+def _xml_child(body: str, tag: str) -> str:
+    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", body, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    return html.unescape(m.group(1)).strip()
+
+
+def _xml_attrs(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+    return {k.lower(): html.unescape(v).strip() for k, v in _ATTR_RE.findall(raw)}
+
+
+def _extract_team_mail_label(text: str) -> str | None:
+    s = html.unescape(text or "").strip()
+    if not s:
+        return None
+    m = _TEAM_MAIL_HEADER_RE.search(s)
+    if m:
+        sender, recipient, subject = m.group(1), m.group(2), m.group(3)
+        return _one_line(f"{sender} -> {recipient}: {subject}")
+    m = _TEAM_MAIL_SIMPLE_RE.match(s)
+    if m:
+        sender, recipient, subject = m.group(1), m.group(2), m.group(3)
+        return _one_line(f"{sender} -> {recipient}: {subject}")
+    return None
+
+
+def _notice_event(notice_kind: str, label: str, detail: str, ts: float | None) -> dict[str, Any]:
+    return {
+        "kind": "notice",
+        "notice_kind": notice_kind,
+        "label": _one_line(label) if label else notice_kind,
+        "detail": _truncate(detail.strip(), TOOL_RESULT_MAX) if detail else "",
+        "ts": ts,
+    }
+
+
+def _parse_task_notification(body: str, ts: float | None) -> dict[str, Any]:
+    task_id = _xml_child(body, "task-id")
+    output_file = _xml_child(body, "output-file")
+    status = _xml_child(body, "status") or "finished"
+    summary = _xml_child(body, "summary")
+    result = _xml_child(body, "result")
+
+    detail_lines: list[str] = []
+    if task_id:
+        detail_lines.append(f"Task ID: {task_id}")
+    if output_file:
+        detail_lines.append(f"Output file: {output_file}")
+    if status:
+        detail_lines.append(f"Status: {status}")
+    if summary:
+        detail_lines.append(f"Summary: {summary}")
+    if result:
+        detail_lines.append(f"Result: {result}")
+    detail = "\n".join(detail_lines) or html.unescape(body).strip()
+
+    mail_label = _extract_team_mail_label(summary) or _extract_team_mail_label(result)
+    if mail_label:
+        return _notice_event("team_mail", mail_label, detail, ts)
+
+    label = f"background task {status}: {summary}" if summary else f"background task {status}"
+    return _notice_event("task_notification", label, detail, ts)
+
+
+def _parse_system_reminder(body: str, ts: float | None) -> dict[str, Any]:
+    text = html.unescape(body).strip()
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    label = f"system reminder: {first_line}" if first_line else "system reminder"
+    return _notice_event("system_reminder", label, text, ts)
+
+
+def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> dict[str, Any]:
+    fields: dict[str, str] = {}
+    for tag, inner in blocks:
+        fields[tag.lower()] = html.unescape(inner).strip()
+
+    raw_name = fields.get("command-name", "")
+    raw_msg = fields.get("command-message", "")
+    raw_args = fields.get("command-args", "")
+    stdout = fields.get("local-command-stdout", "")
+    stderr = fields.get("local-command-stderr", "")
+
+    if raw_name or raw_msg:
+        name = raw_name or raw_msg
+        if not name.startswith("/"):
+            name = "/" + name
+        label = f"{name} {raw_args}" if raw_args else name
+        detail_lines: list[str] = []
+        if raw_msg and raw_msg != name.lstrip("/"):
+            detail_lines.append(f"Message: {raw_msg}")
+        if raw_args:
+            detail_lines.append(f"Args: {raw_args}")
+        if stdout:
+            detail_lines.append(f"Output:\n{stdout}")
+        if stderr:
+            detail_lines.append(f"Error:\n{stderr}")
+        return _notice_event("command", label, "\n".join(detail_lines), ts)
+
+    out_text = stdout or stderr
+    label = out_text if out_text else "command output"
+    return _notice_event("command_output", label, out_text, ts)
+
+
+def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float | None) -> dict[str, Any]:
+    attrs = _xml_attrs(attr_str)
+    text = html.unescape(body).strip()
+    sender = _xml_child(body, "sender") or _xml_child(body, "from") or attrs.get("sender") or attrs.get("from") or ""
+    recipient = _xml_child(body, "recipient") or _xml_child(body, "to") or attrs.get("recipient") or attrs.get("to") or ""
+    subject = _xml_child(body, "subject") or attrs.get("subject") or ""
+    if sender and recipient:
+        label = f"{sender} -> {recipient}: {subject}" if subject else f"{sender} -> {recipient}"
+        return _notice_event("team_mail", label, text, ts)
+    mail_label = _extract_team_mail_label(text)
+    if mail_label:
+        return _notice_event("team_mail", mail_label, text, ts)
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    label = f"<{tag}> {first_line}" if first_line else f"<{tag}>"
+    return _notice_event("xml", label, text, ts)
+
+
+def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
+    """Parse a Claude Code `type=user` text string into user and/or notice events."""
+    text = _CAVEAT_RE.sub("", raw).strip()
+    if not text:
+        return []
+
+    # Collect top-level XML blocks when the entire text is markup.
+    blocks: list[tuple[str, str | None, str]] = []
+    pos = 0
+    wholly_xml = True
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        m = _XML_BLOCK_RE.match(text, pos)
+        if not m:
+            wholly_xml = False
+            break
+        blocks.append((m.group(1), m.group(2), m.group(3)))
+        pos = m.end()
+
+    if wholly_xml and blocks:
+        events: list[dict[str, Any]] = []
+        cmd_batch: list[tuple[str, str]] = []
+
+        def _flush_cmd() -> None:
+            if cmd_batch:
+                events.append(_parse_command_blocks(cmd_batch, ts))
+                cmd_batch.clear()
+
+        for tag, attr_str, body in blocks:
+            tlow = tag.lower()
+            if tlow in _COMMAND_TAGS:
+                cmd_batch.append((tlow, body))
+                continue
+            _flush_cmd()
+            if tlow == "task-notification":
+                events.append(_parse_task_notification(body, ts))
+            elif tlow == "system-reminder":
+                events.append(_parse_system_reminder(body, ts))
+            elif tlow in _TEAM_MAIL_TAGS:
+                events.append(_parse_team_mail_block(tag, attr_str, body, ts))
+            elif tlow == "local-command-caveat":
+                continue
+            else:
+                inner = html.unescape(body).strip()
+                mail_label = _extract_team_mail_label(inner)
+                if mail_label:
+                    events.append(_notice_event("team_mail", mail_label, inner, ts))
+                else:
+                    label = f"<{tag}> {inner}" if inner else f"<{tag}>"
+                    events.append(_notice_event("xml", label, inner, ts))
+        _flush_cmd()
+        return events
+
+    # Real user text: strip embedded <system-reminder> blocks (and caveats, already removed).
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned:
+        return []
+
+    # Standalone raw dasteam mailbox header line -> compact team_mail notice.
+    if len(cleaned.splitlines()) <= 3:
+        m = _TEAM_MAIL_HEADER_RE.search(cleaned)
+        if m and cleaned.lstrip().startswith("#"):
+            sender, recipient, subject = m.group(1), m.group(2), m.group(3)
+            return [_notice_event("team_mail", f"{sender} -> {recipient}: {subject}", cleaned, ts)]
+
+    return [{"kind": "user", "text": cleaned, "ts": ts}]
 
 
 def _iso_ts(value: Any) -> float | None:
@@ -208,18 +423,14 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
 
     if kind == "user":
         if isinstance(content, str):
-            text = content.strip()
-            if text:
-                events.append({"kind": "user", "text": text, "ts": ts})
+            events.extend(_parse_user_text(content, ts))
         elif isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
                     continue
                 btype = block.get("type")
                 if btype == "text":
-                    text = str(block.get("text") or "").strip()
-                    if text:
-                        events.append({"kind": "user", "text": text, "ts": ts})
+                    events.extend(_parse_user_text(str(block.get("text") or ""), ts))
                 elif btype == "tool_result":
                     tuid = str(block.get("tool_use_id") or "")
                     if not tuid:

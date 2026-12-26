@@ -179,6 +179,201 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(claude_parse_record({"type": "user", "isSidechain": True, "message": {"content": "x"}}), [])
         self.assertEqual(claude_parse_record({"type": "user", "isMeta": True, "message": {"content": "x"}}), [])
 
+    def test_parse_harness_markup_notices(self) -> None:
+        ts = "2026-12-26T00:00:05Z"
+
+        # 1. task-notification (real format with HTML entities in summary).
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>bywy1l985</task-id>\n"
+                    "<tool-use-id>repl_982db69e</tool-use-id>\n"
+                    "<output-file>/tmp/tasks/bywy1l985.output</output-file>\n"
+                    "<status>completed</status>\n"
+                    '<summary>Background command "msg wait 2&gt;&amp;1" completed (exit code 0)</summary>\n'
+                    "</task-notification>"
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "notice")
+        self.assertEqual(ev[0]["notice_kind"], "task_notification")
+        self.assertTrue(ev[0]["label"].startswith("background task completed: "))
+        self.assertIn("2>&1", ev[0]["label"])
+        self.assertIn("Task ID: bywy1l985", ev[0]["detail"])
+        self.assertIn("Output file: /tmp/tasks/bywy1l985.output", ev[0]["detail"])
+
+        # 2. Team mail notice inside task-notification, XML tag, and raw header line.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>tm1</task-id>\n"
+                    "<output-file>/tmp/tasks/tm1.output</output-file>\n"
+                    "<status>completed</status>\n"
+                    "<summary>Venus -&gt; Mars: standby</summary>\n"
+                    "</task-notification>"
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "notice")
+        self.assertEqual(ev[0]["notice_kind"], "team_mail")
+        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+        self.assertIn("Task ID: tm1", ev[0]["detail"])
+
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<team-mail>\n"
+                    "<sender>Venus</sender>\n"
+                    "<recipient>Mars</recipient>\n"
+                    "<subject>standby</subject>\n"
+                    "Please hold deploy.\n"
+                    "</team-mail>"
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["notice_kind"], "team_mail")
+        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": "#113371 [dasteam:4834] 22:01 PST Venus -> Mars (request): standby",
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["notice_kind"], "team_mail")
+        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+
+        # 3. Slash command (combined with stdout in one record).
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<command-name>/model</command-name>\n"
+                    "            <command-message>model</command-message>\n"
+                    "            <command-args>sonnet</command-args>\n"
+                    "<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>"
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "notice")
+        self.assertEqual(ev[0]["notice_kind"], "command")
+        self.assertEqual(ev[0]["label"], "/model sonnet")
+        self.assertIn("Set model to `Sonnet 5.5`", ev[0]["detail"])
+
+        # Slash command without args + standalone stdout record.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<command-name>/design-login</command-name>\n"
+                    "            <command-message>design-login</command-message>\n"
+                    "            <command-args></command-args>"
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["notice_kind"], "command")
+        self.assertEqual(ev[0]["label"], "/design-login")
+
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": "<local-command-stdout>Set model to `Sonnet 5.5` and saved</local-command-stdout>",
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["notice_kind"], "command_output")
+        self.assertIn("Set model to `Sonnet 5.5`", ev[0]["detail"])
+
+        # 4. system-reminder standalone -> notice with first line as label.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": "<system-reminder>\nThe user named this session \"voice\".\nSecond line.\n</system-reminder>",
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "notice")
+        self.assertEqual(ev[0]["notice_kind"], "system_reminder")
+        self.assertEqual(ev[0]["label"], 'system reminder: The user named this session "voice".')
+        self.assertIn("Second line.", ev[0]["detail"])
+
+        # system-reminder inside real user text -> stripped cleanly.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "Please continue.\n\n"
+                    "<system-reminder>\n"
+                    "<tools-used-before-summary>Bash, Read</tools-used-before-summary>\n"
+                    "</system-reminder>\n\n"
+                    "Summary: keep going."
+                ),
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "user")
+        self.assertNotIn("system-reminder", ev[0]["text"])
+        self.assertNotIn("tools-used-before-summary", ev[0]["text"])
+        self.assertIn("Please continue.", ev[0]["text"])
+        self.assertIn("Summary: keep going.", ev[0]["text"])
+
+        # 5. local-command-caveat -> dropped completely.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<local-command-caveat>The command below was run directly in Claude Code, "
+                    "not sent to you as a request.</local-command-caveat>"
+                ),
+            },
+        })
+        self.assertEqual(ev, [])
+
+        # 6. Unknown XML tag -> generic folded grey line (including closing tags with attributes).
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": "<custom-harness-note id=\"42\">\nsome opaque payload\n</custom-harness-note id=\"42\">",
+            },
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "notice")
+        self.assertEqual(ev[0]["notice_kind"], "xml")
+        self.assertIn("<custom-harness-note>", ev[0]["label"])
+        self.assertEqual(ev[0]["detail"], "some opaque payload")
+
+        # Real user text mentioning an inline tag stays a user event.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {"content": "how do I fix <div> alignment?"},
+        })
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["kind"], "user")
+        self.assertEqual(ev[0]["text"], "how do I fix <div> alignment?")
+
 
 class TestBridgeChatTailing(unittest.TestCase):
     def _bare_bridge(self, member: dict | None, session: dict | None) -> Bridge:
@@ -529,7 +724,8 @@ const questionMarkdownHtml = () => "";
 eval(
   ["CHAT_WAIT_TEXT", "CHAT_STICK_PX"].map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n")
   + "\n"
-  + ["termChatSafeMarkdown", "termChatUpgradeMarkdown", "termChatBuildTool", "termChatScrollStick",
+  + ["termChatSafeMarkdown", "termChatUpgradeMarkdown", "termChatNoticeIcon", "termChatBuildNotice",
+     "termChatUpdateToolGroup", "termChatBuildTool", "termChatScrollStick",
      "termChatRenderAll", "termChatAppendNode", "termChatReset", "termSetView", "termChatSend",
      "termChatApply", "termChatClear"].map(fn).join("\n")
   + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear };"
@@ -594,8 +790,16 @@ const noticeEl = c.chatLog.all().find(n => n.className === "tchat-empty" && n.te
 assert.ok(noticeEl, "notice event must render as plain text");
 assert.equal(noticeEl.innerHTML, undefined);
 
-// Tool call starts folded (open === false) and updates in place with result.
-let details = c.chatLog.all().find(n => n.tag === "details");
+// Tool call starts folded inside a collapsed Tool calls group and updates in place with result.
+let group = c.chatLog.all().find(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
+assert.ok(group, "tool call must render inside a tool-group details element");
+assert.equal(group.open, false);
+assert.ok(group.className.includes("running"));
+assert.ok(group.all().some(n => n.textContent === "Tool calls (1)"));
+assert.ok(group.all().some(n => n.textContent === "Bash"));
+assert.ok(group.all().some(n => n.textContent === "running…"));
+
+let details = group.all().find(n => n.tag === "details" && n.className.includes("tchat-tool") && !n.className.includes("group"));
 assert.ok(details);
 assert.equal(details.open, false);
 assert.ok(details.all().some(n => n.textContent === "Bash"));
@@ -606,9 +810,75 @@ T.termChatApply(c, {
   events: [{ kind: "tool_result", tool_use_id: "t1", content: "README.md", is_error: false }],
   waiting: false,
 });
-details = c.chatLog.all().find(n => n.tag === "details");
+details = group.all().find(n => n.tag === "details" && n.className.includes("tchat-tool") && !n.className.includes("group"));
 assert.ok(details.all().some(n => n.textContent === "README.md"));
 assert.ok(details.all().some(n => n.textContent === "done"));
+assert.ok(!group.className.includes("running"));
+assert.ok(group.all().some(n => n.className.includes("tchat-tool-group-status") && n.textContent === "done"));
+
+// Consecutive tool calls append in place to the same group, preserving open state, and reflect error status on header.
+T.termChatApply(c, {
+  reset: true,
+  events: [
+    { kind: "tool_call", id: "g1", name: "Read", summary: "a.py", input: "{}" },
+  ],
+  waiting: false,
+});
+const gNode = c.chatLog.all().find(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
+assert.ok(gNode);
+assert.equal(gNode.open, false);
+gNode.open = true;
+T.termChatApply(c, {
+  events: [
+    { kind: "tool_call", id: "g2", name: "Edit", summary: "a.py", input: "{}" },
+  ],
+  waiting: false,
+});
+const gNodesAfter = c.chatLog.all().filter(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
+assert.equal(gNodesAfter.length, 1, "consecutive tool calls must share one group");
+assert.equal(gNodesAfter[0], gNode, "group node must be appended in place, not rebuilt");
+assert.equal(gNode.open, true, "open group must stay open when a new tool call appends");
+assert.ok(gNode.all().some(n => n.textContent === "Tool calls (2)"));
+assert.ok(gNode.all().some(n => n.className === "tchat-tool-group-last" && n.textContent === "Edit"));
+assert.ok(gNode.className.includes("running"));
+
+T.termChatApply(c, {
+  events: [
+    { kind: "tool_result", tool_use_id: "g1", content: "ok", is_error: false },
+    { kind: "tool_result", tool_use_id: "g2", content: "boom", is_error: true },
+  ],
+  waiting: false,
+});
+assert.ok(gNode.className.includes("err"), "group header must show error class when any call fails");
+assert.ok(gNode.all().some(n => n.className.includes("tchat-tool-group-status") && n.textContent === "error"));
+
+// Structured notices render as folded grey lines with icon and plain-text detail (no raw HTML),
+// and a notice between tool calls starts a new group.
+T.termChatApply(c, {
+  events: [
+    { kind: "notice", notice_kind: "task_notification", label: "background task completed: test", detail: "Task ID: t99\n<b>raw</b>" },
+    { kind: "notice", notice_kind: "team_mail", label: "Venus -> Mars: standby", detail: "from Venus" },
+    { kind: "notice", notice_kind: "command", label: "/model sonnet", detail: "" },
+    { kind: "notice", notice_kind: "command_output", label: "Set model", detail: "Set model to Sonnet" },
+    { kind: "notice", notice_kind: "system_reminder", label: "system reminder: note", detail: "full reminder" },
+    { kind: "notice", notice_kind: "xml", label: "<custom> hi", detail: "hi" },
+    { kind: "tool_call", id: "g3", name: "Bash", summary: "echo ok", input: "{}" },
+  ],
+  waiting: false,
+});
+const noticeEls = c.chatLog.all().filter(n => n.tag === "details" && n.className === "tchat-notice");
+assert.equal(noticeEls.length, 5, "command_output must fold into preceding command notice");
+for (const ne of noticeEls) {
+  assert.equal(ne.open, false);
+  assert.equal(ne.innerHTML, undefined);
+  assert.ok(ne.all().some(n => n.className === "tchat-notice-ico"));
+}
+const cmdNotice = noticeEls.find(n => n.getAttribute("data-notice-kind") === "command");
+assert.ok(cmdNotice && cmdNotice.all().some(n => n.className === "tchat-notice-detail" && n.textContent.includes("Set model to Sonnet")));
+const taskNotice = noticeEls.find(n => n.getAttribute("data-notice-kind") === "task_notification");
+assert.ok(taskNotice && taskNotice.all().some(n => n.className === "tchat-notice-detail" && n.textContent.includes("<b>raw</b>")));
+assert.equal(c.chatLog.all().filter(n => n.tag === "details" && n.className.includes("tchat-tool-group")).length, 2,
+  "a notice between tool calls must start a new group");
 
 // Send prompt from box -> c.xt.paste(text) then binary WebSocket "\r".
 const pasted = [];
