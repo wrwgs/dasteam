@@ -29,6 +29,8 @@ from dasteam.adapters.chat import (
 )
 from dasteam.managed.bridge import (
     Bridge,
+    CHAT_HISTORY_BYTES_MAX,
+    CHAT_TAIL_BYTES,
     _parse_chat_lines,
     _read_transcript_slice,
     _update_pending_questions,
@@ -1047,6 +1049,77 @@ class TestBridgeChatTailing(unittest.TestCase):
                 finally:
                     stop.set()
                     th.join(2)
+
+    def _first_frame(self, tfile: Path, cfg_dir: Path) -> list[dict]:
+        """The events of the first chat frame a card receives for `tfile`."""
+        bridge = self._bare_bridge(
+            {"name": "Alpha", "cli": "claude", "host": None},
+            {"session_id": tfile.stem, "transcript_path": str(tfile)},
+        )
+        ws = FakeWS()
+        stop = threading.Event()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg_dir)}):
+            th = threading.Thread(
+                target=bridge._tail_chat,
+                args=(ws, stop, "Alpha", CLAUDE_CHAT_ADAPTER, tfile.stem, str(tfile)),
+                kwargs={"poll_s": 0.03},
+                daemon=True,
+            )
+            th.start()
+            try:
+                msgs = ws.wait_for(lambda ms: any(m.get("chat", {}).get("reset") for m in ms), timeout=10.0)
+            finally:
+                stop.set()
+                th.join(5)
+        frames = [m["chat"] for m in msgs if m.get("chat", {}).get("reset")]
+        self.assertEqual(len(frames), 1)
+        return frames[0]["events"]
+
+    def test_history_is_counted_in_events_not_bytes(self) -> None:
+        # Records that are no chat event (a CLI's request logs) can fill the last 256 kB of a
+        # transcript alone. A card opened then must still get the conversation before them.
+        noise = json.dumps({"type": "api-request-blob", "blob": "x" * 60_000}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "claude"
+            proj = cfg_dir / "projects" / "p"
+            proj.mkdir(parents=True)
+
+            def text(i: int) -> str:
+                return json.dumps({"type": "assistant", "message": {"content": f"reply {i}"}}) + "\n"
+
+            # 1. 200 replies, then 600 kB of noise: the last 80 replies are the history.
+            tfile = proj / "sess_noise.jsonl"
+            tfile.write_text("".join(text(i) for i in range(200)) + noise * 10, encoding="utf-8")
+            self.assertGreater(len(noise) * 10, 2 * CHAT_TAIL_BYTES)
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events], [f"reply {i}" for i in range(120, 200)])
+
+            # 2. Noise between the replies: the window grows until it holds 80 events, no further.
+            tfile = proj / "sess_mixed.jsonl"
+            tfile.write_text("".join(text(i) + noise for i in range(300)), encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events], [f"reply {i}" for i in range(220, 300)])
+
+            # 3. A file with fewer events than the history holds: all of them, from its start.
+            tfile = proj / "sess_short.jsonl"
+            tfile.write_text(text(0) + noise * 8 + text(1), encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events], ["reply 0", "reply 1"])
+
+            # 4. The search stops at its limit: what is further back than that is not read.
+            tfile = proj / "sess_deep.jsonl"
+            tfile.write_text(text(0) + noise * (CHAT_HISTORY_BYTES_MAX // len(noise) + 2) + text(1), encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events], ["reply 1"])
+
+            # 5. The usual case is read once: 80 events in the last 256 kB.
+            tfile = proj / "sess_plain.jsonl"
+            tfile.write_text("".join(text(i) for i in range(5000)), encoding="utf-8")
+            self.assertGreater(tfile.stat().st_size, CHAT_TAIL_BYTES // 2)
+            with mock.patch("dasteam.managed.bridge._read_transcript_slice", wraps=_read_transcript_slice) as reads:
+                events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events], [f"reply {i}" for i in range(4920, 5000)])
+            self.assertEqual(sum(1 for c in reads.call_args_list if c.kwargs.get("initial")), 1)
 
     def test_update_pending_questions(self) -> None:
         pending: set[str] = set()
