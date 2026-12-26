@@ -346,16 +346,25 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .state.is-stale i { background: transparent; border: 1.5px solid var(--yellow); box-sizing: border-box; }
 .tmember.is-open .name { color: var(--accent); }
 .sub { padding-left: 18px; }
-.tree { padding: 6px 12px 8px; --branch: var(--faint); --kids-pad: 6px; --kid-pad: 16px; }
+.tree { padding: 6px 12px 8px; --branch: var(--line); --indent: 18px; --elbow: 14px; }
 .teamnode + .teamnode { margin-top: 6px; }
 .team { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 2px 0; }
-.kids { list-style: none; margin: 0; padding: 0 0 0 var(--kids-pad); }
-.kids > li { position: relative; padding-left: var(--kid-pad); }
-/* Each child: an elbow from the trunk to its first line, and the trunk on to the next sibling. */
-.kids > li::before { content: ""; position: absolute; left: 0; top: 0; width: 11px; height: 12px;
-  border-left: 1px solid var(--branch); border-bottom: 1px solid var(--branch); border-bottom-left-radius: 4px; }
-.kids > li::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 0; border-left: 1px solid var(--branch); }
-.kids > li:last-child::after { display: none; }
+.kids { list-style: none; margin: 0; padding: 0; }
+.kids > li { position: relative; }
+/* The tree: sub-agents are indented under their parent (a subgrid's padding moves only its first
+   column, the name's) and joined by guides from under the first letter of the parent's name. Each
+   child: an elbow from the trunk to its first line (`--elbow`: that line's middle), and the trunk on
+   to the next sibling. The parent's second line (.msub) and its note lie between them and carry the
+   trunk; while the sub-agents are folded, an elbow to their toggle. */
+.kids .kids { padding-left: var(--indent); }
+.kids .kids > li::before, .kids .kids > li::after, .member > .msub:has(> .fold)::before {
+  content: ""; position: absolute; left: calc(5px - var(--indent)); top: 0; box-sizing: border-box; border-left: 1px solid var(--branch); }
+.kids .kids > li::before, .member > .msub:has(> .fold)::before { width: calc(var(--indent) - 8px); height: var(--elbow); border-bottom: 1px solid var(--branch); }
+.kids .kids > li::after { top: var(--elbow); bottom: 0; }
+.kids .kids > li:last-child::after { display: none; }
+.member > .msub:has(> .fold)::before { left: 5px; height: var(--fold-elbow, 10px); }
+.member > .msub:has(> .fold[aria-expanded="true"])::before { width: 0; height: auto; bottom: -3px; border-bottom: 0; }
+.member:has(> .msub > .fold[aria-expanded="true"]) > .tnote::before { content: ""; position: absolute; left: 5px; top: 0; bottom: -3px; border-left: 1px solid var(--branch); }
 .member { padding: 2px 0 3px; }
 .member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
 .member .rolename { font-size: 11px; color: var(--faint); }
@@ -381,19 +390,16 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .task .alert-error { color: var(--red); }
 /* The roster's grid: its columns are the tree's, handed down to every row through the nodes between
    (subgrid), so the cells align over all members and sub-agents of all teams shown. The name's column
-   is as wide as the longest name; the model's takes what is left and is the first to give way (its
+   is as wide as the longest name with its indent and dot; the model's takes what is left and is the first to give way (its
    text is cut), and only when it has gone is a name cut. */
-.tree { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto auto auto; column-gap: 8px; }
+.tree { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; column-gap: 8px; }
 .tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
 .tree :is(.teamhead, .tshells) { grid-column: 1 / -1; }
-.tree ul.kids { padding: 0; }
-.tree ul.kids > li { padding-left: 0; }
-.tree ul.kids > li::before, .tree ul.kids > li::after { display: none; }
 .tree .member > .line { align-items: center; min-height: 26px; }
-.tree .line > .state { grid-column: 1; } .tree .line > .mname { grid-column: 2; } .tree .line > .rolename { grid-column: 3; }
-.tree .line > .mmodel { grid-column: 4; } .tree .line > .mlevel { grid-column: 5; } .tree .line > .age { grid-column: 6; justify-self: end; }
-.tree .line > .mopen { grid-column: 7; }
-.tree .member > :not(.line) { grid-column: 2 / -1; }
+.tree .line > .mname { grid-column: 1; } .tree .line > .rolename { grid-column: 2; }
+.tree .line > .mmodel { grid-column: 3; } .tree .line > .mlevel { grid-column: 4; } .tree .line > .age { grid-column: 5; justify-self: end; }
+.tree .line > .mopen { grid-column: 6; }
+.tree .member > :not(.line) { grid-column: 1 / -1; }
 .tree .asleepfold > .line > * { grid-column: 1 / -1; justify-self: start; }
 .member .mmodel, .member .mlevel { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 /* The model's cell shows its text cut with an ellipsis, down to four characters; with less room the
@@ -403,25 +409,27 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mmodel > span { flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
 .member .mname { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .member .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 650; }
+.member .mname > .state { flex: none; }
 .tree .member .state i { width: 9px; height: 9px; box-sizing: border-box; }
 /* A row is one line, 28 px: the member's status and the rest are in its hover card (memberHover).
-   A member with sub-agents, free slots or row buttons has a second line under its name (memberSecond). */
+   A member with sub-agents, free slots or row buttons has a second line under its name (memberSecond),
+   indented as its sub-agents are. */
 .tree .member { padding: 1px 4px; margin: 0 -4px; border-radius: 5px; outline-offset: -2px; }
 .tree .member[data-card] { cursor: default; } .tree .member[data-card]:hover { text-decoration: none; }
 .tree .tmember[data-card] { cursor: pointer; }
-.tree .member > .msub { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; padding: 0 0 3px; font-size: 11.5px; color: var(--muted); }
+.tree .member > .msub { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; padding: 0 0 3px var(--indent); font-size: 11.5px; color: var(--muted); }
 .tree .member > .msub .capacity { font-size: 11.5px; margin: 0; }
 .tree .member > .msub .fold { font-size: 11.5px; }
-/* The button that opens the member's terminal card: outlined, filled while the card is open. */
+/* The button that opens the member's terminal card: outlined; while the card is open its glyph has the
+   accent colour and its border half of it, and the contrast palette adds a line under the glyph. */
 .topen { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; box-sizing: border-box;
   border: 1px solid color-mix(in srgb, var(--muted) 55%, var(--line)); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer; }
-.topen:hover { border-color: var(--accent); color: var(--accent); }
-.topen.on { background: var(--accent); border-color: var(--accent); color: var(--panel); }
-.topen.on:hover { color: var(--panel); filter: brightness(1.1); }
+.topen.on { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); color: var(--accent); }
+:root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }
+.topen:hover, .topen.on:hover { border-color: var(--accent); color: var(--accent); }
 .topen .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
 .tree .member .rolename { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .tree .member .age { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
-.tree ul.kids ul.kids .mname::before { content: "└ "; color: var(--faint); font-weight: 400; }
 .capacity { color: color-mix(in srgb, var(--green) 65%, var(--text)); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
@@ -903,11 +911,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .hrow:last-child::after { height: 27px; }
 
   /* Team roster: large legible names and status lines. */
-  .tree { padding: 10px 14px 12px; --kids-pad: 4px; --kid-pad: 16px; }
+  .tree { padding: 10px 14px 12px; --indent: 14px; --elbow: 16px; --fold-elbow: 22px; }
   .teamnode + .teamnode { margin-top: 12px; }
   .team { font-size: 13px; padding: 4px 0 6px; }
-  .kids > li::before { height: 18px; }
-  .kids > li::after { top: 18px; }
   .member { padding: 7px 0 9px; }
   .member .line { flex-wrap: wrap; gap: 4px 8px; min-height: 26px; }
   .member .name { font-size: 16.5px; }
@@ -1087,10 +1093,10 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmark { font-size: 11px; color: var(--faint); } .tmark.on { color: var(--accent); }
 /* A member whose CLI does not run: dimmed, its Start as it is. */
 .tmember.asleep > .line > :not(.topen) { opacity: .5; }
-.tmember .tnote { padding: 0 0 4px; }
+.tmember .tnote { position: relative; padding: 0 0 4px var(--indent); }
 .tnote:empty { display: none; }
 /* A managed team's plain shells, after its members: an entry per shell (none: no line). */
-.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px 18px; }
+.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px; }
 .tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .tshellent:hover { border-color: var(--accent); }
 .tcard .x.armed { color: var(--red); font-size: 12px; }
@@ -1104,7 +1110,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tcard :is(.trole, .tteam).faint { color: var(--muted); }
 .tcard .tcli { display: inline-flex; gap: 5px; font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--muted); }
 .tcard > h2 > * { flex-shrink: 0; }
-.tcard .tdot { display: inline-flex; align-items: center; align-self: center; }
+.tcard .tdot { display: inline-flex; align-items: center; align-self: center; margin-left: -2px; }  /* 6 px after the name */
 .tcard > h2 > .tbtns { flex: none; }
 .tcard .cbody { display: flex; flex-direction: column; padding: 4px 8px 8px; }
 .tcard .tnote { padding: 0 0 4px; }
@@ -1285,6 +1291,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   .tbtns .tview button { min-width: 44px; min-height: 38px; }
   .taddbtn { min-width: 44px; min-height: 44px; border-radius: 8px; } .taddbtn .tbtn-ico { width: 20px; height: 20px; }
   section > h2 > .taddbtn { margin-block: -10px; }
+  .tcard .tdot { margin-left: -4px; }
   #powermenu { font-size: 15px; min-width: 230px; border-radius: 12px; }
   #powermenu .pmhead { font-size: 13.5px; padding: 8px 14px; }
   #powermenu button.pmitem { min-height: 44px; padding: 10px 14px; }
@@ -3049,9 +3056,9 @@ function memberHover(r, c, s) {
 // A roster entry's line, as its parts: `fold` is the entry's toggle for its sub-agents, or null when
 // it shows none. A managed member that never joined has no msg state, model level or last seen.
 //
-// The roster is one grid: every member's first line has the same cells in the same columns (status
-// dot, name with its toggle, role, model, level, and when it was last seen), so they align down the
-// card; a sub-agent is a row of the same grid, and the last cell is the button that opens the member's
+// The roster is one grid: every member's first line has the same cells in the same columns (name with
+// the status dot after it, role, model, level, and when it was last seen), so they align down the
+// card; a sub-agent is a row of the same grid, its name indented, and the last cell is the button that opens the member's
 // terminal card (memberOpen), empty for a member without one. The CLI's name is not here: it is in
 // the header of the member's terminal card (termHeaderLine) and in the hover card (memberHover),
 // which also has what the cells' tooltips had: the cells have none.
@@ -3082,8 +3089,8 @@ function memberRole(r) {
 function memberSeen(r) {
   return r.age_s != null ? el("span", { class: "num faint age", text: age(r.age_s) }) : null;
 }
-// The button that opens a managed member's terminal card (`c`), in the row's last cell: outlined, and
-// filled with the accent colour while the card is open, when a click brings the card into view.
+// The button that opens a managed member's terminal card (`c`), in the row's last cell: outlined, its
+// glyph in the accent colour while the card is open, when a click brings the card into view.
 function memberOpen(c) {
   if (!c) return el("span", { class: "mopen" });
   const say = c.open ? "Show terminal card" : "Open terminal card";
@@ -3093,12 +3100,12 @@ function memberOpen(c) {
   return b;
 }
 function memberParts(r, needsYou, c) {
-  return [memberDot(r, needsYou), el("span", { class: "mname" }, memberName(r)), memberRole(r), memberModel(r), memberLevel(r),
+  return [el("span", { class: "mname" }, memberName(r), memberDot(r, needsYou)), memberRole(r), memberModel(r), memberLevel(r),
     memberSeen(r) || el("span", { class: "age" }), memberOpen(c)];
 }
 // A member's second line, under its name, only when it has something for it: the toggle of its
 // sub-agents (`fold`), its free slots by level and a standby note, and an asleep managed member's
-// Start and Remove (`more`). The name's cell holds the name alone, so no button squeezes it.
+// Start and Remove (`more`). The name's cell holds the name and its dot, so no button squeezes it.
 function memberSecond(r, fold, more) {
   const free = r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
     text: r.capacity.replace(/,(?=L)/g, " ") }) : null;
@@ -3128,7 +3135,7 @@ function memberEntry(r, fold, s) {
   return el("div", { class: "member", ...memberRowAttrs(r, null, s, memberLineText(r)) },
     el("div", { class: "line" }, memberParts(r, false, null)), memberSecond(r, fold, null));
 }
-// A terminal card's header: status dot (termDot), name, then the member's role and its CLI, model and
+// A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
 // level as three small words. No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
@@ -3161,7 +3168,7 @@ function termDot(c) {
   f.dot.replaceChildren(el("span", { class: cls, title: said, role: "img", "aria-label": said }, el("i")));
 }
 // A managed member's entry (`c`, its terminal card): the roster's line with the button of its terminal
-// card (filled while the card is open); under it, while it is asleep, Start and Remove, and a note
+// card (marked while the card is open); under it, while it is asleep, Start and Remove, and a note
 // from its controls. A click on the row opens its terminal card or brings it into view (termShow), as
 // the button does; on touch the row's tap shows the hover card and the button opens the terminal.
 function managedEntry(c, r, fold, s) {
@@ -7651,7 +7658,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   termChatMount(c);
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
-    el("h2", {}, c.fields.dot, el("span", { class: "tname", text: name }), c.fields.role, c.fields.cli, c.fields.team, c.fields.runHost,
+    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.dot, c.fields.role, c.fields.cli, c.fields.team, c.fields.runHost,
       el("span", { class: "tbtns" }, c.viewSwitch, c.mic, c.filesBtn, c.mdBtn, c.powerBtn, c.buttons.remove),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.heard, c.host, c.chatPane), el("div", { class: "hgrip", title: "drag to size the card" }));

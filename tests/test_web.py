@@ -242,7 +242,7 @@ assert.deepEqual(state("Priam"), ["▾ 1 sub-agent", "true", "1 sub-agent"]);
 store.set("dasteam-roster-open", "{");
 fresh(); delete memo.roster; eval(load); show(roster());
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
-// Every first line has the same seven cells, so the roster's grid aligns them: status dot, name, role,
+// Every first line has the same six cells, so the roster's grid aligns them: name with its dot, role,
 // model, level, when the member was last seen, and the terminal button's cell (empty here: no member
 // has a terminal). The CLI's name is not shown, and no cell has a tooltip: the hover card has it all.
 fresh(); delete memo.roster; eval(load);
@@ -256,28 +256,35 @@ show2([{ ...member("Hector", null, "building the thing"), role: "manager", model
        { id: 3, title: "not his", state: "in_progress", owner: "zed" }, { id: 2, title: "parked", state: "backlog", owner: "hector" }]);
 toggle("Hector").on.click(click);
 const lines = byId.roster.all().filter(n => n.className === "line");
-const CELLS = ["state", "mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
+const CELLS = ["mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
 const cells = l => l.children.map(c => CELLS.find(k => c.className.split(" ").includes(k)));
 assert.deepEqual(lines.map(cells), Array(4).fill(CELLS));
-assert.deepEqual(lines.map(l => l.children.slice(1).map(c => c.textContent)),
+assert.deepEqual(lines.map(l => l.children.map(c => c.textContent)),
   [["Hector", "manager", "fable", "L8", "5s", ""], ["Hector.a", "", "sonnet", "L6", "5s", ""], ["Zed", "", "", "", "5s", ""], ["Yan", "", "", "", "5s", ""]]);
 assert.ok(!lines.some(l => l.textContent.includes("claude")));
 // No native tooltip in a row's line, but the name's own (the whole name, for one that is cut).
 assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector"], ["Hector.a"], ["Zed"], ["Yan"]]);
-// The dot: a hollow ring for a stale status, red for a CLI that is down.
-assert.deepEqual(lines.map(l => l.children[0].className), ["state listening is-stale", "state listening", "state listening is-down", "state listening"]);
-// The name's cell holds the name alone: the toggle of the sub-agents is on a second line under it,
+// The dot, after the name: a hollow ring for a stale status, red for a CLI that is down.
+assert.deepEqual(lines.map(l => l.children[0].children[1].className), ["state listening is-stale", "state listening", "state listening is-down", "state listening"]);
+// The name's cell holds the name and its dot: the toggle of the sub-agents is on a second line under it,
 // first there, then the free slots; a member with neither has one line, and no status is in the card.
 const entries = byId.roster.all().filter(n => n.className === "member");
 assert.deepEqual(entries.map(e => e.children.map(c => c.className)), [["line", "msub"], ["line"], ["line"], ["line", "msub"]]);
-assert.deepEqual(lines.map(l => l.children[1].children.map(c => c.className)), Array(4).fill(["num name"]));
+assert.deepEqual(lines.map(l => l.children[0].children.map(c => c.className.split(" ").at(-1) === "name" ? "name" : c.className.split(" ")[0])), Array(4).fill(["name", "state"]));
 assert.deepEqual(entries[0].children[1].children.map(c => [c.className, c.textContent]), [["fold", "▾ 1 sub-agent"], ["capacity", "free L7=1 L6=2"]]);
 assert.deepEqual(entries[3].children[1].children.map(c => [c.className, c.textContent, c.attrs.title]), [["capacity", "standby", "standing by (Hector: no work now)"]]);
 assert.ok(!byId.roster.all().some(n => n.className.split(" ")[0] === "status"));
 assert.ok(!byId.roster.textContent.includes("building the thing"));
 for (const gone of ["memberStatus", "openStatus", "-webkit-line-clamp: 2", "function memberCard("]) assert.ok(!page.includes(gone), gone);
 // The name's column is as wide as the longest name; the model's takes the rest and gives way first.
-assert.ok(/\.tree \{ display: grid; grid-template-columns: auto auto auto minmax\(0, 1fr\) auto auto auto;/.test(page));
+assert.ok(/\.tree \{ display: grid; grid-template-columns: auto auto minmax\(0, 1fr\) auto auto auto;/.test(page));
+// The tree: a sub-agent's branch is indented and has drawn guides, no "└" character; a phone's indent is less.
+assert.ok(page.includes(".kids .kids { padding-left: var(--indent); }"));
+assert.ok(/\.tree \{[^}]*--branch: var\(--line\); --indent: 18px;/.test(page));
+assert.ok(!/content: "[└├│]/.test(page));
+const branches = byId.roster.all().filter(n => n.tag === "ul" && n.className === "kids");
+assert.deepEqual(branches.map(u => u.children.length), [3, 1]);  // the team's members, Hector's sub-agent
+assert.equal(branches[0].children[0].children[1], branches[1]);  // inside Hector's item, after his entry
 assert.ok(/\.member \.mmodel > span \{ flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; \}/.test(page));
 assert.ok(page.includes(".tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }"));
 assert.ok(/\.tree \.member > \.line \{[^}]*min-height: 26px/.test(page));  // a row of 28 px with its padding
@@ -334,6 +341,12 @@ assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile
 // So is the terminal button; a desktop's is 26 px.
 assert.ok(/\n  \.topen \{ width: 44px; height: 44px;/.test(mobile.slice(0, mobile.indexOf("\n}\n"))));
 assert.ok(/\n\.topen \{[^}]*width: 26px; height: 26px;/.test(page));
+assert.ok(/\n  \.tree \{[^}]*--indent: 14px;/.test(mobile.slice(0, mobile.indexOf("\n}\n"))));
+// While the card is open the button is not filled: its glyph has the accent colour, its border half of
+// it, and the contrast palette adds a line.
+const on = page.match(/\n\.topen\.on \{([^}]*)\}/)[1];
+assert.ok(!on.includes("background") && on.includes("color: var(--accent);") && on.includes("color-mix(in srgb, var(--accent) 50%, var(--line))"));
+assert.ok(page.includes(':root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }'));
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 

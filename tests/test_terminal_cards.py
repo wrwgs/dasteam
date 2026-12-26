@@ -87,7 +87,7 @@ const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topi
 const show = s => { T.termSync(s); T.renderRoster(s); };
 const items = () => ids.roster.firstElementChild.children[0].children[1].children;  // the team's member items
 const entry = li => li.children[0];
-const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + (entry(li).children[0].children[1] ? entry(li).children[0].children[1].children[0] : entry(li).children[0].children[0]).textContent;  // a row: dot, name, role, model, level, last seen
+const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + (entry(li).children[0].children[0].children[0] || entry(li).children[0].children[0]).textContent;  // a row: name with its dot, role, model, level, last seen
 const names = () => items().map(nameOf);
 const item = name => items().find(li => nameOf(li) === name);
 const texts_ = n => n.all().map(x => x.textContent).filter(Boolean);
@@ -136,11 +136,11 @@ assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
 assert.equal(ids.termaddbtn.hidden, false);
 const ada = T.term.cards.get("term:t/ada");
-// A row is its dot, name, role, model, level, last seen and the button of its terminal card: the
+// A row is its name with the dot, role, model, level, last seen and the button of its terminal card: the
 // session's state is in its accessible name and its hover card, and the row has no tooltip.
-const CELLS = ["state", "mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
+const CELLS = ["mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
 assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => CELLS.find(k => n.className.split(" ").includes(k))), CELLS);
-const openBtn = name => entry(item(name)).children[0].children[6];
+const openBtn = name => entry(item(name)).children[0].children[5];
 // The button: always there for a member with a terminal, outlined; an empty cell for one without.
 assert.deepEqual([openBtn("T:Ada").tag, openBtn("T:Ada").className, openBtn("T:Ada").title, openBtn("T:Ada").label],
   ["button", "mopen topen", "Open terminal card", "Open terminal card: Ada"]);
@@ -148,7 +148,7 @@ assert.deepEqual([openBtn("Plain").tag, openBtn("Plain").className, openBtn("Pla
 assert.equal(entry(item("T:Ada")).title, "");
 assert.equal(entry(item("T:Ada")).cardKey, "member:term:t/ada");
 assert.ok(texts_(el("div", {}, entry(item("T:Ada")).cardNodes())).includes("session running"));
-assert.deepEqual(entry(item("T:Ada")).children[0].children.slice(2, 5).map(n => n.textContent), ["developer", "", ""]);
+assert.deepEqual(entry(item("T:Ada")).children[0].children.slice(1, 4).map(n => n.textContent), ["developer", "", ""]);
 assert.ok(entry(item("T:Ada")).label.includes("session running"));
 assert.ok(!entry(item("T:Ada")).className.includes("is-open"));
 assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
@@ -164,7 +164,7 @@ entry(item("T:Ada")).on.click();
 assert.deepEqual([attached, T.layoutRec().open, renders, ada.box.views], [["Ada"], ["term:t/ada"], 1, 1]);
 show(s);
 assert.ok(entry(item("T:Ada")).className.includes("is-open"));
-// Open: the button is filled, and its click brings the card into view without the row's click.
+// Open: the button is marked (.on), and its click brings the card into view without the row's click.
 assert.deepEqual([openBtn("T:Ada").className, openBtn("T:Ada").title], ["mopen topen on", "Show terminal card"]);
 let stopped = 0;
 openBtn("T:Ada").on.click({ stopPropagation() { stopped++; } });
@@ -242,10 +242,11 @@ const t = T.term.cards.get("term:t/ada"), u = T.term.cards.get("term:u/ada");
 assert.ok(t && u && t !== u);
 assert.deepEqual([t.id, t.topic, u.id, u.topic, T.term.cards.size], ["term:t/ada", "t", "term:u/ada", "u", 2]);
 assert.deepEqual([teamOf(0), teamOf(1)], [["t", ["T:Ada", "Plain"]], ["u", ["T:Ada"]]]);
-// The header: status dot (the state is its tooltip, there is no state word), name, role, CLI, then the team.
+// The header: name, status dot (the state is its tooltip, there is no state word), role, CLI, then the team.
 assert.deepEqual([texts_(header(t)), texts_(header(u))].map(x => x.filter(w => ["Ada", "developer", "claude", "t", "u", "running"].includes(w))),
   [["Ada", "developer", "claude", "t"], ["Ada", "developer", "claude", "u"]]);
 assert.ok(header(t).all().some(n => n.className.startsWith("state ") && n.title.includes("running")));
+assert.deepEqual(header(t).children.slice(0, 4).map(n => n.className.split(" ")[0]), ["tname", "tdot", "trole", "tcli"]);
 assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [false, ""]);
 // Ada of u never joined: her entry does not show the state of Ada of t, who did.
 assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
