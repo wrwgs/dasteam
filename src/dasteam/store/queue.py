@@ -365,6 +365,23 @@ class QueueMixin:
             ).fetchall()
             return [r["queue_name"] for r in rows]
 
+    def unfinished_work(self, agent: str, *, limit: int = 5) -> dict[str, Any]:
+        """What `agent` (a session's agent key) is still waiting on: its queued or running jobs
+        (`job_count`, and the newest `limit` ids in `jobs`) and its PR and run watches (`watches`).
+        One read of the jobs' and watches' own columns, no manifest. A job or watch of the agent's
+        own sub-agents counts, as it does for `list_jobs`."""
+        key = agent.lower()
+        # `_` and `%` in a name are text here, not wildcards: the prefix test is `substr`, not `LIKE`.
+        sub = f"{key}."
+        with self._tx(write=False) as conn:
+            ids = [str(r["id"]) for r in conn.execute(
+                "SELECT id FROM jobs WHERE state IN ('queued', 'running') "
+                "AND (LOWER(who) = ? OR substr(LOWER(who), 1, ?) = ?) ORDER BY rowid DESC", (key, len(sub), sub))]
+            watches = sum(int(conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE agent = ? OR substr(agent, 1, ?) = ?",
+                (key, len(sub), sub)).fetchone()[0]) for table in ("pr_watches", "run_watches"))
+        return {"job_count": len(ids), "jobs": ids[:int(limit)], "watches": watches}
+
     def list_jobs(
         self,
         *,
