@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tomllib
@@ -78,11 +79,16 @@ class QueueGraph:
         # Checked for every shard submitted under this file (`queue submit`, `queue run`).
         self.submit_rules: list[SubmitRule] = parse_submit_rules(raw.get("submit"), str(self.path))
         self.repositories: dict[str, str] = self._parse_repositories(raw.get("repositories"))
+        # The file of the workspace's tree that names the commit a second repository must be at.
+        self.repository_pins: dict[str, str] = {
+            str(n): posixpath.normpath(e["pin"]) for n, e in (raw.get("repositories") or {}).items() if "pin" in e}
 
     def _parse_repositories(self, raw: Any) -> dict[str, str]:
         """`[repositories] <name> = { env = "<VAR>" }`: the job's second repositories, each named
         by one of the project's variables (`project_env_names`), by name. At submit each becomes
-        a commit of its own (`source.snapshot`), checked out beside the workspace's on a worker."""
+        a commit of its own (`source.snapshot`), checked out beside the workspace's on a worker.
+        With `pin = "<path>"` (`repository_pins`; relative to the root of the workspace's checkout)
+        it must be at the commit that file names (`source.snapshot_repositories`)."""
         if raw is None:
             return {}
         if not isinstance(raw, dict):
@@ -93,8 +99,13 @@ class QueueGraph:
             var = entry.get("env") if isinstance(entry, dict) else None
             if not re.fullmatch(r"[A-Za-z0-9._-]+", str(name)) or name in (".", ".."):
                 raise UsageError(f"{self.path}: [repositories] name {name!r} is no ref component")
-            if not isinstance(var, str) or set(entry) != {"env"}:
-                raise UsageError(f"{self.path}: [repositories] {name} must be {{ env = \"<VAR>\" }}")
+            if not isinstance(var, str) or not {"env"} <= set(entry) <= {"env", "pin"}:
+                raise UsageError(f"{self.path}: [repositories] {name} must be {{ env = \"<VAR>\" }}, "
+                                 "with an optional pin = \"<path>\"")
+            pin = entry.get("pin", "file")
+            if not isinstance(pin, str) or not pin or posixpath.normpath(pin).split("/")[0] in ("", ".", ".."):
+                raise UsageError(f"{self.path}: [repositories] {name}: pin must be a file's path relative to the "
+                                 f"root of the workspace's checkout, not {pin!r}")
             if var not in names:
                 raise UsageError(f"{self.path}: [repositories] {name} names {var}, which [env] does not declare "
                                  "(required or optional)")

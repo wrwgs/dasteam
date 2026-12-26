@@ -606,6 +606,24 @@ def job_pin(raw: dict[str, Any], hosts: Collection[str] | None, *, team: str | N
     return {"host": host, "reason": reason}
 
 
+def job_unpinned(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """The job's `unpinned` (names of second repositories that need not be at their pin) and
+    `unpinned_reason` (top level) as `{"repositories", "reason"}`, None without either; one without
+    the other is refused."""
+    names, reason = raw.get("unpinned"), raw.get("unpinned_reason")
+    if names is None and reason is None:
+        return None
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
+        raise UsageError("manifest 'unpinned_reason' without 'unpinned': name the repositories" if names is None
+                         else "manifest 'unpinned' must be a list of queue.toml [repositories] names")
+    names = sorted({n.strip() for n in names})
+    reason = flatten_one_line(reason) if isinstance(reason, str) else ""
+    if not reason:
+        raise UsageError(f"unpinned {', '.join(names)} needs a reason (--unpinned-reason, or 'unpinned_reason' in "
+                         "the manifest)")
+    return {"repositories": names, "reason": reason}
+
+
 def no_build_job(shards: list[dict[str, Any]]) -> bool:
     """Whether a job names no build shard (it has no build outputs to transfer)."""
     return not any(s.get("kind") == "build" for s in shards)
@@ -766,6 +784,10 @@ def validate_manifest(
     the queue's `pin_teams`; with `hosts` (the queue's hosts by name) a host not among them is
     refused; the normalized manifest keeps `pin` (`{"host", "reason"}`) only when it names one.
 
+    A job may state `unpinned` with `unpinned_reason` (top level; `job_unpinned`): the second
+    repositories that need not be at the commit the workspace pins. The normalized manifest has
+    `unpinned` (`{"repositories", "reason"}`), which submit turns into the repositories' records.
+
     Returns (normalized_manifest, warnings). Raises UsageError on invalid schema/DAG/rules.
     """
     qcfg = queue_cfg or QueueConfig()
@@ -776,6 +798,7 @@ def validate_manifest(
         raise UsageError(f"unsupported manifest version {ver!r} (expected 1 or 2)")
 
     pin = job_pin(raw, hosts, team=team, pin_teams=qcfg.pin_teams)
+    unpinned = job_unpinned(raw)
     if "persistent_tree" in raw:
         warnings.append(PERSISTENT_TREE_IGNORED)  # accepted, not copied
 
@@ -1078,4 +1101,6 @@ def validate_manifest(
     }
     if pin is not None:  # its shards are placed only on that host (`scheduler.plan`)
         normalized["pin"] = pin
+    if unpinned is not None:
+        normalized["unpinned"] = unpinned
     return normalized, warnings

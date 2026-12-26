@@ -154,6 +154,11 @@ class QueueMixin:
         self._queue_event(queue_name, "submitted", ts, job=job_id, who=who, team=team, prio=prio, shards=len(shards),
                           builds=sum(1 for sh in shards if sh.get("kind") == "build"), approval=approval,
                           submit=manifest.get("submit"))
+        repositories = (manifest.get("source") or {}).get("repositories") or {}
+        for name, r in sorted(repositories.items()):
+            if r.get("pinned") is False:
+                self._queue_event(queue_name, "unpinned", ts, job=job_id, who=who, team=team, repository=name,
+                                  pin=r.get("pin"), commit=r.get("commit"), reason=r.get("unpinned_reason"))
         # The job is committed: ring the dispatcher's bell, as a worker does for a receipt, so its
         # rest ends now and not at its next tick. Every submit path (the CLI's own store, a store
         # server's) ends here. Where nobody listens, the next tick finds the job.
