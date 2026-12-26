@@ -85,7 +85,7 @@ const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "d
 const member = name => ({ name, cli: "claude", role: "developer", state_known: true, session: { running: true, activity: 1 } });
 const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topic: "t", host: "h", online: true, members }] });
 const show = s => { T.termSync(s); T.renderRoster(s); };
-const items = () => ids.roster.firstElementChild.children[0].children[1].children;  // the team's member items
+const items = () => ids.roster.firstElementChild.children[0].children[1].children.filter(li => li.children[0].className !== "tshells");  // the team's member items
 const entry = li => li.children[0];
 const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + (entry(li).children[0].children[0].children[0] || entry(li).children[0].children[0]).textContent;  // a row: name with its dot, role, model, level, last seen
 const names = () => items().map(nameOf);
@@ -411,8 +411,8 @@ const posted = []; let reply = null; const termPost = async (path, body) => { po
 const shell = n => ({ name: `shell-${n}`, number: n, session: { running: true, pid: 9 } });
 const team = (topic, shells, extra) => ({ topic, host: "h", online: true, members: [member("Ada")], shells, ...extra });
 const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts });
-const teamNode = i => ids.roster.firstElementChild.children[i];  // a team node: heading line, members, and shells if any
-const shellsOf = i => teamNode(i).children[2] || null;
+const teamNode = i => ids.roster.firstElementChild.children[i];  // a team node: heading line, and the list of its members, whose last item is the shells if any
+const shellsOf = i => { const last = teamNode(i).children[1].children.at(-1); return last && last.children[0].className === "tshells" ? last.children[0] : null; };
 const addTerminal = i => teamNode(i).children[0].children[1] || null;  // the heading line: the team's name, Add terminal
 const glyphs = n => n.children.map(x => x.tag);
 // A team's shells: a card each, open while they run (attached in every browser, in the saved
