@@ -31,7 +31,7 @@ from ..platform.metrics import mapped_file_sample, memory_sum_words, ru_maxrss_g
 from ..platform.process import started as process_started
 from ..util import atomic_write_text, host_name, now_ts
 from . import archive, checkouts, gittree, results, rewrite, source
-from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
+from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_REWRITE_EXIT, TREE_UNUSABLE_EXIT
 from .speed import AttemptTimeout
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -218,6 +218,14 @@ def run_gate(argv: list[str]) -> int:
             atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
                               "file_count": None, "reason": str(e), "ok": False}))
             return KEYS_GONE_EXIT
+        except rewrite.RewriteError as e:
+            # A path into the workspace survives the rewrite on every worker: fail the shard with
+            # the real reason instead of marking the host's checkout unusable.
+            print(f"dasteam tree: cannot rewrite run spec for a checkout of {(tree.get('source') or {}).get('commit')}: {e}",
+                  flush=True)
+            atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                              "file_count": None, "reason": str(e), "ok": False}))
+            return TREE_REWRITE_EXIT
         if isinstance(got, str):
             print(f"dasteam tree: cannot use a checkout of {(tree.get('source') or {}).get('commit')}: {got}",
                   flush=True)
@@ -371,9 +379,9 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
                                     need_keys=[str(k) for k in repo_need.get(name) or []])
             mapped = rewrite.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
             trees[str(name)] = [str(r.get("root")), str(rpath)]
-    except checkouts.KeysGone:
-        raise  # a miss, not an unusable checkout (`run_gate`)
-    except (checkouts.CheckoutError, gittree.GitError, rewrite.RewriteError, OSError) as e:
+    except (checkouts.KeysGone, rewrite.RewriteError):
+        raise  # a miss or an unrewritable spec, not an unusable checkout (`run_gate`)
+    except (checkouts.CheckoutError, gittree.GitError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
                     "ident": ident,
@@ -853,7 +861,7 @@ def run_attempt(token_path: str | Path) -> int:
         attempt_times.update({"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
                               "receipt_at": round(now_ts(), 3)})
         receipt["times"] = attempt_times
-        if isinstance(spec.get("writes_back"), dict) and exit_code not in (TREE_UNUSABLE_EXIT, KEYS_GONE_EXIT):
+        if isinstance(spec.get("writes_back"), dict) and exit_code not in (TREE_UNUSABLE_EXIT, KEYS_GONE_EXIT, TREE_REWRITE_EXIT):
             _writes_back(spec, receipt, tree_preparation, log_path)
         if spec.get("apply"):  # an apply row's outcome (`results.apply_result`), from its gate
             try:
