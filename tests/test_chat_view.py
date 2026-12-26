@@ -660,6 +660,30 @@ class TestChatAdaptersTable(unittest.TestCase):
                 # Every event is JSON, as the bridge sends it.
                 self.assertEqual(json.loads(json.dumps(events)), events)
 
+    def test_a_symlinked_root_or_parent_is_still_the_cli_s_root(self) -> None:
+        # A host may link a CLI's transcript directory, or the directory above it, into shared storage.
+        # The transcript's real path is then elsewhere, and it is still found and read: transcripts are
+        # confined to where the root really is.
+        for cli, adapter in CHAT_ADAPTERS.items():
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                env, path, _ = _write_scene(cli, base / "real")
+                (var, real_dir), = env.items()
+                root_name = path.relative_to(real_dir).parts[0]  # projects, sessions, brain
+                linked_root = base / "linked-root"
+                linked_root.mkdir()
+                (linked_root / root_name).symlink_to(Path(real_dir) / root_name)
+                linked_parent = base / "linked-parent"
+                linked_parent.symlink_to(real_dir)
+                for where in (linked_root, linked_parent):
+                    with mock.patch.dict(os.environ, {var: str(where)}):
+                        found = adapter.find_transcript(SCENE_SID, None)
+                        self.assertEqual(found, path.resolve(), where.name)
+                        root_real = adapter.transcript_root().resolve(strict=True)
+                        key, _, data, _, _ = _read_transcript_slice(found, root_real, 0, initial=True)
+                        self.assertIsNotNone(key, where.name)
+                        self.assertEqual(data, path.read_bytes(), where.name)
+
     def test_a_tail_read_in_pieces_reads_the_same(self) -> None:
         # The bridge feeds one parser the file as it grows: record by record gives what one read gives.
         for cli in SCENE_PER_CLI:
