@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the Claude chat-view adapter seam, bridge transcript tailing, and page JS."""
+"""Unit tests for the chat-view adapter seam (Claude Code, Codex, agy), bridge transcript tailing, and page JS."""
 
 from __future__ import annotations
 
@@ -18,9 +18,13 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.adapters.chat import (
+    CHAT_ADAPTERS,
     CLAUDE_CHAT_ADAPTER,
     claude_find_transcript,
+    agy_find_transcript,
     claude_parse_record,
+    codex_find_transcript,
+    codex_parse_record,
     get_chat_adapter,
 )
 from dasteam.managed.bridge import (
@@ -79,11 +83,25 @@ class FakeStore:
 
 
 class TestChatAdapterSeam(unittest.TestCase):
-    def test_only_claude_registered(self) -> None:
+    def test_three_clis_registered(self) -> None:
         self.assertIs(get_chat_adapter("claude"), CLAUDE_CHAT_ADAPTER)
         self.assertIs(get_chat_adapter("CLAUDE"), CLAUDE_CHAT_ADAPTER)
-        for cli in ("codex", "agy", "grok", "shell", "", None):
+        self.assertEqual(sorted(CHAT_ADAPTERS), ["agy", "claude", "codex"])
+        for cli in ("grok", "shell", "", None):
             self.assertIsNone(get_chat_adapter(cli), f"unexpected adapter for {cli!r}")
+        for cli, adapter in CHAT_ADAPTERS.items():
+            self.assertEqual(adapter.cli, cli)
+            # The capabilities go to the page as JSON, with the same keys for every CLI.
+            self.assertEqual(json.loads(json.dumps(dict(adapter.input))), dict(adapter.input))
+            self.assertEqual(sorted(adapter.input), ["edit", "queue_reported", "queues", "send_now", "stop"])
+        # What is not established for a CLI is not offered.
+        self.assertEqual(dict(CHAT_ADAPTERS["agy"].input),
+                         {"queues": None, "queue_reported": False, "send_now": None, "edit": None, "stop": None})
+        codex = CHAT_ADAPTERS["codex"].input
+        self.assertEqual(codex["send_now"], {"keys": "\x1b"})
+        self.assertIsNone(codex["edit"])
+        self.assertEqual(codex["stop"], {"keys": "\x1b", "safe_on_prompt": False})
+        self.assertEqual(CLAUDE_CHAT_ADAPTER.input["edit"], {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True})
 
     def test_find_transcript_and_security_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,6 +167,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(ev[0]["text"], "**bold** reply")
         self.assertEqual(ev[1]["name"], "Bash")
         self.assertEqual(ev[1]["summary"], "echo hi")
+        self.assertEqual(ev[1]["input"], "echo hi", "a shell command's input is the command itself")
+        self.assertIn('"questions"', ev[2]["input"])
         self.assertFalse(ev[1]["waiting"])
         self.assertEqual(ev[2]["name"], "AskUserQuestion")
         self.assertEqual(ev[2]["summary"], "Continue?")
@@ -201,8 +221,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "notice")
         self.assertEqual(ev[0]["notice_kind"], "task_notification")
-        self.assertTrue(ev[0]["label"].startswith("background task completed: "))
-        self.assertIn("2>&1", ev[0]["label"])
+        self.assertEqual(ev[0]["label"], "Background task finished")
+        self.assertEqual(ev[0]["summary"], 'Background command "msg wait 2>&1" completed (exit code 0)')
         self.assertIn("Task ID: bywy1l985", ev[0]["detail"])
         self.assertIn("Output file: /tmp/tasks/bywy1l985.output", ev[0]["detail"])
 
@@ -224,7 +244,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "notice")
         self.assertEqual(ev[0]["notice_kind"], "team_mail")
-        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+        self.assertEqual(ev[0]["label"], "Team mail")
+        self.assertEqual(ev[0]["summary"], "Venus -> Mars: standby")
         self.assertIn("Task ID: tm1", ev[0]["detail"])
 
         ev = claude_parse_record({
@@ -243,7 +264,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         })
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["notice_kind"], "team_mail")
-        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+        self.assertEqual(ev[0]["label"], "Team mail")
+        self.assertEqual(ev[0]["summary"], "Venus -> Mars: standby")
 
         ev = claude_parse_record({
             "type": "user",
@@ -254,7 +276,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         })
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["notice_kind"], "team_mail")
-        self.assertEqual(ev[0]["label"], "Venus -> Mars: standby")
+        self.assertEqual(ev[0]["label"], "Team mail")
+        self.assertEqual(ev[0]["summary"], "Venus -> Mars: standby")
 
         # 3. Slash command (combined with stdout in one record).
         ev = claude_parse_record({
@@ -272,7 +295,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "notice")
         self.assertEqual(ev[0]["notice_kind"], "command")
-        self.assertEqual(ev[0]["label"], "/model sonnet")
+        self.assertEqual(ev[0]["label"], "/model")
+        self.assertEqual(ev[0]["summary"], "sonnet")
         self.assertIn("Set model to `Sonnet 5.5`", ev[0]["detail"])
 
         # Slash command without args + standalone stdout record.
@@ -290,6 +314,21 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["notice_kind"], "command")
         self.assertEqual(ev[0]["label"], "/design-login")
+        self.assertEqual(ev[0]["summary"], "")
+
+        # A command with its output and no arguments: the output's first line is its one line.
+        ev = claude_parse_record({
+            "type": "user",
+            "timestamp": ts,
+            "message": {
+                "content": (
+                    "<command-name>/login</command-name>\n"
+                    "<command-message>login</command-message>\n"
+                    "<local-command-stdout>Login successful\nmore</local-command-stdout>"
+                ),
+            },
+        })
+        self.assertEqual((ev[0]["label"], ev[0]["summary"]), ("/login", "Login successful"))
 
         ev = claude_parse_record({
             "type": "user",
@@ -300,6 +339,7 @@ class TestChatAdapterSeam(unittest.TestCase):
         })
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["notice_kind"], "command_output")
+        self.assertEqual(ev[0]["summary"], "Set model to `Sonnet 5.5` and saved")
         self.assertIn("Set model to `Sonnet 5.5`", ev[0]["detail"])
 
         # 4. system-reminder standalone -> notice with first line as label.
@@ -313,7 +353,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "notice")
         self.assertEqual(ev[0]["notice_kind"], "system_reminder")
-        self.assertEqual(ev[0]["label"], 'system reminder: The user named this session "voice".')
+        self.assertEqual(ev[0]["label"], "System reminder")
+        self.assertEqual(ev[0]["summary"], 'The user named this session "voice".')
         self.assertIn("Second line.", ev[0]["detail"])
 
         # system-reminder inside real user text -> stripped cleanly.
@@ -361,7 +402,8 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "notice")
         self.assertEqual(ev[0]["notice_kind"], "xml")
-        self.assertIn("<custom-harness-note>", ev[0]["label"])
+        self.assertEqual(ev[0]["label"], "<custom-harness-note>")
+        self.assertEqual(ev[0]["summary"], "some opaque payload")
         self.assertEqual(ev[0]["detail"], "some opaque payload")
 
         # Real user text mentioning an inline tag stays a user event.
@@ -373,6 +415,340 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "user")
         self.assertEqual(ev[0]["text"], "how do I fix <div> alignment?")
+
+    def test_parse_queue_turn_and_delivery_records(self) -> None:
+        ts = "2026-12-26T00:00:05Z"
+
+        # A typed prompt starts a turn; the turn's duration record ends it.
+        ev = claude_parse_record({"type": "user", "timestamp": ts, "promptSource": "typed", "message": {"content": "go"}})
+        self.assertEqual([(e["kind"], e.get("state")) for e in ev], [("turn", "start"), ("user", None)])
+        ev = claude_parse_record({"type": "system", "subtype": "turn_duration", "timestamp": ts, "durationMs": 12})
+        self.assertEqual(ev, [{"kind": "turn", "state": "end", "ts": ev[0]["ts"]}])
+        self.assertIsInstance(ev[0]["ts"], float)
+        self.assertEqual(claude_parse_record({"type": "system", "subtype": "stop_hook_summary", "timestamp": ts}), [])
+        # A tool result is no prompt and starts nothing.
+        ev = claude_parse_record({
+            "type": "user", "timestamp": ts,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+        })
+        self.assertEqual([e["kind"] for e in ev], ["tool_result"])
+
+        # The CLI's queue: a message of the user is reported, harness content is not.
+        for op in ("enqueue", "remove", "popAll"):
+            ev = claude_parse_record({"type": "queue-operation", "operation": op, "timestamp": ts, "content": "also do X  "})
+            self.assertEqual(ev, [{"kind": "queue", "op": op, "text": "also do X", "ts": ev[0]["ts"]}])
+        self.assertEqual(claude_parse_record({"type": "queue-operation", "operation": "dequeue", "timestamp": ts}), [])
+        for content in (
+            '<event kind="repl-eval" at="x" eval="1"></event>',
+            "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>",
+        ):
+            self.assertEqual(
+                claude_parse_record({"type": "queue-operation", "operation": "enqueue", "timestamp": ts, "content": content}), [],
+            )
+
+        # A queued message delivered within the turn is an attachment record, shown as the user's message.
+        ev = claude_parse_record({
+            "type": "attachment", "timestamp": "2026-12-26T00:00:09Z", "isSidechain": False,
+            "attachment": {
+                "type": "queued_command", "prompt": "also do X", "commandMode": "prompt",
+                "origin": {"kind": "human"}, "timestamp": ts,
+            },
+        })
+        self.assertEqual(ev, [{"kind": "user", "text": "also do X", "ts": ev[0]["ts"]}])
+        self.assertEqual(ev[0]["ts"], claude_parse_record({"type": "system", "subtype": "turn_duration", "timestamp": ts})[0]["ts"])
+        # A background task's notification delivered the same way is a notice, never a user bubble.
+        ev = claude_parse_record({
+            "type": "attachment", "timestamp": ts,
+            "attachment": {
+                "type": "queued_command", "commandMode": "task-notification",
+                "prompt": "<task-notification>\n<status>completed</status>\n<summary>Re-arm the listener</summary>\n</task-notification>",
+            },
+        })
+        self.assertEqual([(e["kind"], e["label"], e["summary"]) for e in ev], [("notice", "Background task finished", "Re-arm the listener")])
+        # Other attachments and meta deliveries show nothing.
+        self.assertEqual(claude_parse_record({"type": "attachment", "timestamp": ts, "attachment": {"type": "date"}}), [])
+        self.assertEqual(claude_parse_record({
+            "type": "attachment", "timestamp": ts,
+            "attachment": {"type": "queued_command", "prompt": "hidden", "isMeta": True},
+        }), [])
+
+        # The CLI's interruption marker is a notice, in both of its forms.
+        for text in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+            ev = claude_parse_record({"type": "user", "timestamp": ts, "message": {"content": [{"type": "text", "text": text}]}})
+            self.assertEqual([(e["kind"], e["notice_kind"], e["label"]) for e in ev], [("notice", "interrupted", "Interrupted")])
+
+
+SCENE_SID = "0a1b2c3d-1111-4222-8333-444455556666"
+SCENE_ASK = "Deploy 482 once CI is green."
+SCENE_REPLY = "CI is green. Deploying."
+SCENE_DONE = "Deployed."
+SCENE_CMDS = ("gh pr checks 482", "scripts/restart --wait")
+
+
+def _iso(second: int) -> str:
+    return f"2026-12-25T10:00:{second:02d}Z"
+
+
+def _claude_scene() -> list[dict]:
+    """One turn (ask, reply, two calls of which the second fails, last reply), then an injected record."""
+    def result(tid: str, text: str, failed: bool) -> dict:
+        return {"type": "tool_result", "tool_use_id": tid, "content": text, "is_error": failed}
+    return [
+        {"type": "user", "timestamp": _iso(0), "promptSource": "typed", "message": {"content": SCENE_ASK}},
+        {"type": "assistant", "timestamp": _iso(1), "message": {"content": [
+            {"type": "text", "text": SCENE_REPLY},
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": SCENE_CMDS[0]}},
+            {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": SCENE_CMDS[1]}},
+        ]}},
+        {"type": "user", "timestamp": _iso(3), "message": {"content": [result("toolu_1", "all checks pass", False)]}},
+        {"type": "user", "timestamp": _iso(9), "message": {"content": [result("toolu_2", "Exit code 1\nnot ready", True)]}},
+        {"type": "assistant", "timestamp": _iso(10), "message": {"content": [{"type": "text", "text": SCENE_DONE}]}},
+        {"type": "system", "subtype": "turn_duration", "timestamp": _iso(10), "durationMs": 10000},
+        {"type": "user", "timestamp": _iso(20), "message": {"content": (
+            "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+            "<summary>Re-arm the listener</summary>\n</task-notification>")}},
+        {"type": "assistant", "timestamp": _iso(21), "message": {"content": [
+            {"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which host?"}]}},
+        ]}},
+    ]
+
+
+def _codex_scene() -> list[dict]:
+    def ev(second: int, payload: dict) -> dict:
+        return {"type": "event_msg", "timestamp": _iso(second), "payload": payload}
+
+    def item(second: int, body: dict) -> dict:
+        return ev(second, {"type": "item_completed", "item": body})
+
+    def resp(second: int, payload: dict) -> dict:
+        return {"type": "response_item", "timestamp": _iso(second), "payload": payload}
+
+    script = 'const r = await tools.exec_command({\n  cmd: "%s",\n  yield_time_ms: 1000,\n});\ntext(r.output);'
+    return [
+        {"type": "session_meta", "timestamp": _iso(0), "payload": {"id": SCENE_SID}},
+        ev(0, {"type": "task_started", "turn_id": "t1"}),
+        # The same text as a model input record and the injected context: neither is shown.
+        resp(0, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>x</environment_context>"}]}),
+        resp(0, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": SCENE_ASK}]}),
+        item(0, {"type": "UserMessage", "client_id": "c1", "content": [{"type": "text", "text": SCENE_ASK}]}),
+        item(1, {"type": "AgentMessage", "phase": "commentary", "content": [{"type": "Text", "text": SCENE_REPLY}]}),
+        resp(1, {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": script % SCENE_CMDS[0]}),
+        resp(1, {"type": "function_call", "call_id": "call_2", "name": "exec_command",
+                 "arguments": json.dumps({"cmd": SCENE_CMDS[1], "yield_time_ms": 1000})}),
+        resp(3, {"type": "custom_tool_call_output", "call_id": "call_1", "output": [
+            {"type": "input_text", "text": "Script completed\nWall time 0.3 seconds\nOutput:\n"}, {"type": "input_text", "text": "all checks pass"}]}),
+        item(9, {"type": "CommandExecution", "command": ["/bin/zsh", "-lc", SCENE_CMDS[1]], "exit_code": 1}),
+        resp(9, {"type": "function_call_output", "call_id": "call_2", "output": "Process exited with code 1\nOutput:\nnot ready"}),
+        resp(10, {"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"}),
+        item(10, {"type": "AgentMessage", "phase": "final_answer", "content": [{"type": "Text", "text": SCENE_DONE}]}),
+        ev(10, {"type": "task_complete", "turn_id": "t1", "duration_ms": 10000}),
+        item(20, {"type": "UserMessage", "content": [{"type": "text", "text": "Agent notification: 1 new mailbox message(s) for Mars. Run `msg check`."}]}),
+        resp(21, {"type": "function_call", "call_id": "call_q", "name": "request_user_input",
+                  "arguments": json.dumps({"questions": [{"question": "Which host?"}]})}),
+    ]
+
+
+def _agy_scene() -> list[dict]:
+    def rec(step: int, second: int, typ: str, source: str, **more: object) -> dict:
+        return {"step_index": step, "source": source, "type": typ, "status": "DONE", "created_at": _iso(second), **more}
+    note = ("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-25T10:00:20Z sender=conv/task-2 priority=MESSAGE_PRIORITY_HIGH "
+            'content=Task id "conv/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>')
+    return [
+        rec(0, 0, "USER_INPUT", "USER_EXPLICIT", content=(
+            f"<USER_REQUEST>\n{SCENE_ASK}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x.\n"
+            "</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`.\n</USER_SETTINGS_CHANGE>")),
+        rec(1, 1, "PLANNER_RESPONSE", "MODEL", content=SCENE_REPLY, thinking="plan", tool_calls=[
+            {"name": "run_command", "args": {"CommandLine": SCENE_CMDS[0], "WaitMs": 1000}},
+            {"name": "run_command", "args": {"CommandLine": SCENE_CMDS[1]}},
+        ]),
+        rec(2, 3, "GENERIC", "MODEL", content="Created At: x\nCompleted At: y\nall checks pass"),
+        {**rec(3, 9, "GENERIC", "MODEL", content="Created At: x\nCommand exited with code 1.\nnot ready"), "status": "ERROR", "error": "exit status 1"},
+        rec(4, 10, "PLANNER_RESPONSE", "MODEL", content=SCENE_DONE),
+        rec(5, 20, "SYSTEM_MESSAGE", "SYSTEM", content=note),
+        rec(6, 21, "PLANNER_RESPONSE", "MODEL", tool_calls=[{"name": "ask_question", "args": {"Question": "Which host?"}}]),
+    ]
+
+
+def _write_scene(cli: str, tmp: Path) -> tuple[dict[str, str], Path, list[dict]]:
+    """Write `cli`'s synthetic transcript where that CLI keeps it; returns (environment, file, records)."""
+    if cli == "claude":
+        env = {"CLAUDE_CONFIG_DIR": str(tmp / "claude")}
+        path = tmp / "claude" / "projects" / "proj" / f"{SCENE_SID}.jsonl"
+        records = _claude_scene()
+    elif cli == "codex":
+        env = {"CODEX_HOME": str(tmp / "codex")}
+        path = tmp / "codex" / "sessions" / "2026" / "12" / "24" / f"rollout-2026-12-24T23-59-00-{SCENE_SID}.jsonl"
+        records = _codex_scene()
+    else:
+        env = {"ANTIGRAVITY_APP_DATA_DIR": str(tmp / "agy")}
+        path = tmp / "agy" / "brain" / SCENE_SID / ".system_generated" / "logs" / "transcript_full.jsonl"
+        records = _agy_scene()
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return env, path, records
+
+
+# What each CLI's injected record becomes, and the names it gives its shell tool and its question tool.
+SCENE_PER_CLI = {
+    "claude": {"notice": ("task_notification", "Background task finished", "Re-arm the listener"), "tools": ["Bash", "Bash"]},
+    "codex": {"notice": ("wake", "Agent notification", "1 new mailbox message(s) for Mars. Run `msg check`."), "tools": ["exec", "exec_command"]},
+    "agy": {"notice": ("task", "Background task finished", "Command exited with code 0."), "tools": ["run_command", "run_command"]},
+}
+
+
+class TestChatAdaptersTable(unittest.TestCase):
+    """The same cases against every registered adapter, each with a synthetic transcript of its CLI."""
+
+    def _events(self, cli: str, tmp: Path) -> tuple[list[dict], Path]:
+        env, path, _ = _write_scene(cli, tmp)
+        adapter = CHAT_ADAPTERS[cli]
+        with mock.patch.dict(os.environ, env):
+            found = adapter.find_transcript(SCENE_SID, None)
+            self.assertEqual(found, path.resolve(), cli)
+            self.assertTrue(found.is_relative_to(adapter.transcript_root().resolve()), cli)
+            # Another session's id, an unsafe id and a file outside the root find nothing.
+            self.assertIsNone(adapter.find_transcript("ffffffff-0000-4000-8000-000000000000", None), cli)
+            self.assertIsNone(adapter.find_transcript("../" + SCENE_SID, None), cli)
+            outside = tmp / "outside.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            self.assertIsNone(adapter.find_transcript(None, str(outside)), cli)
+        return _parse_chat_lines(adapter.make_parser(), path.read_bytes()), path
+
+    def test_scene_reads_the_same_for_every_cli(self) -> None:
+        self.assertEqual(sorted(SCENE_PER_CLI), sorted(CHAT_ADAPTERS), "every registered adapter is in the table")
+        for cli, per in SCENE_PER_CLI.items():
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
+                events, _ = self._events(cli, Path(tmp))
+                kinds = [e["kind"] for e in events]
+                end = kinds.index("turn", 1)
+                turn, after = events[:end + 1], events[end + 1:]
+                calls = [e for e in turn if e["kind"] == "tool_call"]
+                results = [e for e in turn if e["kind"] == "tool_result"]
+                # One turn: it starts, the user asks, the CLI replies, calls twice, gets both results, ends.
+                self.assertEqual(
+                    [(e["kind"], e.get("state") or e.get("text") or e.get("name")) for e in turn],
+                    [("turn", "start"), ("user", SCENE_ASK), ("assistant", SCENE_REPLY),
+                     ("tool_call", per["tools"][0]), ("tool_call", per["tools"][1]),
+                     ("tool_result", None), ("tool_result", None), ("assistant", SCENE_DONE), ("turn", "end")],
+                )
+                # A call says what it runs in one line, and opens to the command itself.
+                self.assertEqual([c["summary"] for c in calls], list(SCENE_CMDS))
+                self.assertEqual(calls[0]["input"] if cli != "agy" else calls[1]["input"], SCENE_CMDS[0 if cli != "agy" else 1])
+                self.assertEqual([c["waiting"] for c in calls], [False, False])
+                # Each result belongs to its call; the failure carries its exit code.
+                self.assertEqual([r["tool_use_id"] for r in results], [c["id"] for c in calls])
+                self.assertEqual(len({c["id"] for c in calls}), 2)
+                self.assertEqual([(r["is_error"], r["exit"]) for r in results], [(False, None), (True, 1)])
+                self.assertIn("all checks pass", results[0]["content"])
+                self.assertIn("not ready", results[1]["content"])
+                # Times are seconds since the epoch, in the order written.
+                stamps = [e["ts"] for e in events]
+                self.assertTrue(all(isinstance(t, float) for t in stamps), cli)
+                self.assertEqual(stamps, sorted(stamps))
+                self.assertEqual(results[1]["ts"] - calls[1]["ts"], 8.0)
+                # The injected record is a notice, never a user bubble; the question waits for the user.
+                self.assertEqual([e["text"] for e in events if e["kind"] == "user"], [SCENE_ASK])
+                notices = [e for e in after if e["kind"] == "notice"]
+                self.assertEqual([(n["notice_kind"], n["label"], n["summary"]) for n in notices], [per["notice"]])
+                self.assertTrue(notices[0]["detail"])
+                asks = [e for e in after if e["kind"] == "tool_call"]
+                self.assertEqual([(a["waiting"], a["summary"]) for a in asks], [(True, "Which host?")])
+                pending: set[str] = set()
+                _update_pending_questions(pending, events)
+                self.assertEqual(pending, {asks[0]["id"]})
+                # Every event is JSON, as the bridge sends it.
+                self.assertEqual(json.loads(json.dumps(events)), events)
+
+    def test_a_tail_read_in_pieces_reads_the_same(self) -> None:
+        # The bridge feeds one parser the file as it grows: record by record gives what one read gives.
+        for cli in SCENE_PER_CLI:
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
+                whole, path = self._events(cli, Path(tmp))
+                parser = CHAT_ADAPTERS[cli].make_parser()
+                pieces: list[dict] = []
+                for line in path.read_bytes().splitlines(keepends=True):
+                    pieces.extend(_parse_chat_lines(parser, line))
+                self.assertEqual(pieces, whole)
+                # Records of no known kind, and values of the wrong type, are skipped without an error.
+                fresh = CHAT_ADAPTERS[cli].make_parser()
+                for junk in ({}, {"type": "unknown"}, {"type": None, "payload": 3, "message": 4, "step_index": "x"},
+                             {"type": "event_msg", "payload": {"type": "item_completed", "item": 5}},
+                             {"type": "PLANNER_RESPONSE", "tool_calls": "no", "step_index": True}):
+                    self.assertIsInstance(fresh.feed(junk), list)
+
+    def test_codex_specifics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, _ = _write_scene("codex", Path(tmp))
+            with mock.patch.dict(os.environ, env):
+                # The session row's path is taken when it is this thread's rollout inside the root.
+                self.assertEqual(codex_find_transcript(SCENE_SID, str(path)), path.resolve())
+                self.assertEqual(codex_find_transcript(None, str(path)), path.resolve())
+                other = path.with_name("rollout-2026-12-24T23-59-00-ffffffff-0000-4000-8000-000000000000.jsonl")
+                other.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(codex_find_transcript(SCENE_SID, str(other)), path.resolve())
+                link = path.parent / f"rollout-x-{'e' * 8}.jsonl"
+                (Path(tmp) / "secret.jsonl").write_text("{}\n", encoding="utf-8")
+                link.symlink_to(Path(tmp) / "secret.jsonl")
+                self.assertIsNone(codex_find_transcript("e" * 8, None))
+        ts = _iso(0)
+        # A script that runs several commands names the first and counts the rest.
+        ev = codex_parse_record({"type": "response_item", "timestamp": ts, "payload": {
+            "type": "custom_tool_call", "call_id": "c", "name": "exec",
+            "input": 'await tools.exec_command({cmd: "ls \\"a b\\""});\nawait tools.exec_command({cmd: "pwd"});'}})
+        self.assertEqual(ev[0]["summary"], 'ls "a b" (+1 more)')
+        self.assertIn("pwd", ev[0]["input"])
+        # An interrupted turn: the notice, then the end of the turn.
+        ev = codex_parse_record({"type": "event_msg", "timestamp": ts, "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        self.assertEqual([(e["kind"], e.get("notice_kind") or e.get("state")) for e in ev], [("notice", "interrupted"), ("turn", "end")])
+        ev = codex_parse_record({"type": "event_msg", "timestamp": ts, "payload": {
+            "type": "item_completed", "item": {"type": "HookPrompt", "content": [{"type": "text", "text": "Stop hook: run msg check"}]}}})
+        self.assertEqual((ev[0]["notice_kind"], ev[0]["label"], ev[0]["summary"]), ("hook", "Hook", "Stop hook: run msg check"))
+        # A call or a result without its id cannot be paired and is left out.
+        self.assertEqual(codex_parse_record({"type": "response_item", "payload": {"type": "function_call", "name": "x"}}), [])
+        self.assertEqual(codex_parse_record({"type": "response_item", "payload": {"type": "function_call_output", "output": "x"}}), [])
+
+    def test_agy_specifics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, _ = _write_scene("agy", Path(tmp))
+            with mock.patch.dict(os.environ, env):
+                # The compact file serves when the full one is missing.
+                compact = path.with_name("transcript.jsonl")
+                compact.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(agy_find_transcript(SCENE_SID, None), path.resolve())
+                path.unlink()
+                self.assertEqual(agy_find_transcript(SCENE_SID, None), compact.resolve())
+
+        def rec(step: int, typ: str, **more: object) -> dict:
+            return {"step_index": step, "type": typ, "status": "DONE", "created_at": _iso(step), **more}
+        parser = CHAT_ADAPTERS["agy"].make_parser()
+        # Calls have no id: they are numbered from their step, and results are paired by position.
+        calls = parser.feed(rec(7, "PLANNER_RESPONSE", tool_calls=[
+            {"name": "read_file", "args": {"Path": "\"a.md\""}}, {"name": "read_file", "args": {"Path": "b.md"}}, {"name": "read_file", "args": {"Path": "c.md"}}]))
+        self.assertEqual([(c["id"], c["summary"]) for c in calls], [("agy-7-0", "a.md"), ("agy-7-1", "b.md"), ("agy-7-2", "c.md")])
+        self.assertEqual(parser.feed(rec(8, "GENERIC", content="one"))[0]["tool_use_id"], "agy-7-0")
+        # A restart skips the calls that did not run: the next result is not given to them.
+        restart = parser.feed(rec(11, "USER_INPUT", content="Your session was restarted."))
+        self.assertEqual([(e["kind"], e.get("text")) for e in restart], [("turn", None), ("user", "Your session was restarted.")])
+        self.assertEqual(parser.feed(rec(12, "GENERIC", content="late")), [])
+        # A new parser starts without pairing state, as after the file is read again.
+        self.assertEqual(CHAT_ADAPTERS["agy"].make_parser().feed(rec(8, "GENERIC", content="one")), [])
+        # A reply with calls does not end the turn; one without does.
+        self.assertNotIn("turn", [e["kind"] for e in calls])
+        self.assertEqual([e["kind"] for e in parser.feed(rec(13, "PLANNER_RESPONSE", content="done"))], ["assistant", "turn"])
+        # The other injected records.
+        wrap = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n%s\n</SYSTEM_MESSAGE>"
+        for body, want in (
+            ("The following system message was injected by a SessionStart hook:\nTeam mailbox: you are Saturn.", ("hook", "Session start", "Team mailbox: you are Saturn.")),
+            ("Stop hook blocked termination: 1 unread message(s)", ("hook", "Stop hook", "1 unread message(s)")),
+            ("[Message] timestamp=x sender=other-conv priority=P content=Report: done", ("message", "Agent message", "Report: done")),
+            ("Something else", ("system", "System message", "Something else")),
+        ):
+            got = parser.feed(rec(20, "SYSTEM_MESSAGE", content=wrap % body))
+            self.assertEqual([(e["kind"], e.get("notice_kind"), e.get("label"), e.get("summary")) for e in got],
+                             [("turn", None, None, None), ("notice", *want)])
+        got = parser.feed(rec(30, "CHECKPOINT", content="# Resuming from a compaction"))
+        self.assertEqual((got[0]["kind"], got[0]["notice_kind"], got[0]["label"]), ("notice", "compaction", "Context compacted"))
 
 
 class TestBridgeChatTailing(unittest.TestCase):
@@ -394,9 +770,12 @@ class TestBridgeChatTailing(unittest.TestCase):
         self.assertEqual(target[0].cli, "claude")
         self.assertEqual(target[1], "s1")
 
-        # Codex / agy / remote host / None all return None.
-        self.assertIsNone(self._bare_bridge({"name": "B", "cli": "codex", "host": None}, None)._chat_target("B"))
-        self.assertIsNone(self._bare_bridge({"name": "C", "cli": "agy", "host": None}, None)._chat_target("C"))
+        # Codex and agy have an adapter too; a CLI without one, a remote host and None return None.
+        for name, cli in (("B", "codex"), ("C", "agy")):
+            got = self._bare_bridge({"name": name, "cli": cli, "host": None}, None)._chat_target(name)
+            assert got is not None
+            self.assertEqual((got[0].cli, got[1], got[2]), (cli, None, None))
+        self.assertIsNone(self._bare_bridge({"name": "E", "cli": "grok", "host": None}, None)._chat_target("E"))
         self.assertIsNone(self._bare_bridge({"name": "D", "cli": "claude", "host": "remote"}, None)._chat_target("D"))
         self.assertIsNone(b_claude._chat_target(None))
 
@@ -414,7 +793,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off, len(line1.encode()))
             self.assertEqual(skipped, 0)
             self.assertFalse(skipping)
-            self.assertEqual(len(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)), 1)
+            self.assertEqual(len(_parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data)), 1)
 
             # Append a partial line without trailing newline: offset must not advance.
             partial = '{"type":"assistant","message":{"con'
@@ -436,7 +815,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertGreater(off3, off2)
             self.assertEqual(skipped3, 0)
             self.assertFalse(skipping3)
-            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data3)
+            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data3)
             self.assertEqual(len(evs), 1)
             self.assertEqual(evs[0]["text"], "two")
 
@@ -463,7 +842,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             key, off, data, skipped, skipping = _read_transcript_slice(f, root_real, 0, initial=True)
             self.assertEqual(skipped, 0)
             self.assertFalse(skipping)
-            self.assertEqual(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)[0]["text"], "before")
+            self.assertEqual(_parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data)[0]["text"], "before")
 
             with f.open("a", encoding="utf-8") as fh:
                 fh.write(big_line + normal2)
@@ -472,7 +851,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off2, f.stat().st_size)
             self.assertEqual(skipped2, 0)
             self.assertFalse(skipping2)
-            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data2)
+            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data2)
             self.assertEqual([len(e["text"]) for e in evs], [len(big_text), len("after")])
             self.assertEqual(evs[1]["text"], "after")
 
@@ -484,7 +863,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_i, f_init.stat().st_size)
             self.assertEqual(skipped_i, 0)
             self.assertFalse(skipping_i)
-            evs_i = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i)
+            evs_i = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_i)
             self.assertEqual([e["text"] for e in evs_i], ["tail-after"])
 
             # Initial tail with a smaller chunk size still lands inside big_line and recovers tail_after.
@@ -495,7 +874,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(skipped_i2, 0)
             self.assertFalse(skipping_i2)
             # First read starts inside big_line (last 64 KiB contains only the end of big_line + tail_after).
-            evs_i2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i2)
+            evs_i2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_i2)
             self.assertEqual([e["text"] for e in evs_i2], ["tail-after"])
 
             # Line exceeding the 16 MiB cap is skipped and emits skipped=1 while following line parses.
@@ -509,7 +888,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_h2, f_huge.stat().st_size)
             self.assertEqual(skipped_h2, 1)
             self.assertFalse(skipping_h2)
-            evs_h2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_h2)
+            evs_h2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_h2)
             self.assertEqual([e["text"] for e in evs_h2], ["after"])
 
             # Oversized line split across polls emits skipped=1 once and resumes cleanly on newline.
@@ -534,7 +913,7 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertEqual(off_s3, f_split.stat().st_size)
             self.assertEqual(skipped_s3, 0)
             self.assertFalse(skipping_s3)
-            evs_s3 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_s3)
+            evs_s3 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER.make_parser(), data_s3)
             self.assertEqual([e["text"] for e in evs_s3], ["after"])
 
     def test_tail_chat_live_waiting_and_rotation(self) -> None:
@@ -680,28 +1059,25 @@ class TestBridgeChatTailing(unittest.TestCase):
 CHAT_JS = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const pick = re => page.match(re)[0];
-const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+const from = page.indexOf("const CHAT_WAIT_TEXT");
+const to = page.indexOf("// A member's terminal card (docs/dashboard.md");
+assert.ok(from > 0 && to > from, "the chat view's script block must be found in the page");
 class Node {
   constructor(tag) {
-    this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false;
+    this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false; this.disabled = false;
     this.textContent = ""; this.value = ""; this.title = ""; this.className = "";
-    this.attrs = {}; this.on = {}; this.open = false; this.scrollTop = 0; this.scrollHeight = 100; this.clientHeight = 50;
+    this.attrs = {}; this.on = {}; this.scrollTop = 0; this.scrollHeight = 100; this.clientHeight = 50;
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
   append(...kids) { for (const k of kids) { if (!k) continue; k.parentNode = this; this.children.push(k); } }
   replaceChildren(...kids) { this.children = []; this.append(...kids.filter(Boolean)); }
-  replaceWith(n) {
-    if (!this.parentNode) return;
-    const i = this.parentNode.children.indexOf(this);
-    if (i >= 0) { this.parentNode.children[i] = n; n.parentNode = this.parentNode; }
-    this.parentNode = null;
-  }
   addEventListener(k, f) { this.on[k] = f; }
   focus() { this.focused = true; }
   querySelectorAll() { return []; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
+  click() { this.on.click({ stopPropagation() {} }); }
+  get shownText() { return this.hidden ? "" : [this.textContent, ...this.children.map(c => c.shownText)].filter(Boolean).join(" "); }
 }
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
@@ -717,211 +1093,404 @@ const el = (tag, attrs, ...kids) => {
 const notes = [];
 const termNote = (c, text, bad) => { c.note.textContent = text; notes.push([text, Boolean(bad)]); };
 const termFit = c => { c.fitted = (c.fitted || 0) + 1; };
+const stored = new Map();
+const localStorage = {
+  getItem: k => (stored.has(k) ? stored.get(k) : null),
+  setItem: (k, v) => { stored.set(k, String(v)); },
+  removeItem: k => { stored.delete(k); },
+};
+const timers = [];
+const setTimeout = f => { timers.push(f); };
 // Stub safe markdown helper to verify HTML is never emitted unsanitized.
 let qMdReady = null;
 const DOMPurify = undefined;
 const questionMarkdownHtml = () => "";
-eval(
-  ["CHAT_WAIT_TEXT", "CHAT_STICK_PX"].map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n")
-  + "\n"
-  + ["termChatSafeMarkdown", "termChatUpgradeMarkdown", "termChatNoticeIcon", "termChatBuildNotice",
-     "termChatUpdateToolGroup", "termChatBuildTool", "termChatScrollStick",
-     "termChatRenderAll", "termChatAppendNode", "termChatReset", "termSetView", "termChatSend",
-     "termChatApply", "termChatClear"].map(fn).join("\n")
-  + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear };"
-);
+eval(page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed };");
+
 const sent = [];
-const c = {
-  cli: "claude",
-  view: "terminal",
-  chatAvailable: false,
-  chatWaiting: false,
-  chatStick: true,
-  chatEvents: [],
-  chatResults: Object.create(null),
-  chatTools: Object.create(null),
-  host: new Node("div"),
-  chatPane: el("div", { hidden: true }),
-  chatLog: new Node("div"),
-  chatWait: new Node("div"),
-  chatInput: new Node("textarea"),
-  chatBtn: el("button", { hidden: true, text: "Chat" }),
-  note: new Node("div"),
-  xt: { focus() { this.focused = true; } },
-  ws: { readyState: 1, send(buf) { sent.push(Buffer.from(buf).toString("utf8")); } },
+let clock = 1000000;  // seconds
+// Each CLI's input capabilities as its adapter declares them: the page is given these, not the CLI's name.
+const INPUT = JSON.parse(process.argv[2]);
+const card = (name, cli = "claude") => {
+  const c = {
+    id: "t-" + name, name, cli, view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true,
+    chatEvents: [], chatResults: Object.create(null), chatQueued: [],
+    chatNow: () => clock * 1000,
+    host: new Node("div"), note: new Node("div"),
+    xt: { focus() { this.focused = true; }, paste(t) { c.ws.send(new TextEncoder().encode("\x1b[200~" + t + "\x1b[201~")); } },
+    ws: { readyState: 1, send(buf) { sent.push(Buffer.from(buf).toString("utf8")); } },
+  };
+  T.termChatMount(c);
+  return c;
 };
-// Initially hidden button, terminal view active.
-assert.equal(c.chatBtn.hidden, true);
+const find = (c, cls) => c.chatLog.all().filter(n => n.className.split(" ").includes(cls));
+const c = card("Mars");
+
+// The header switch: hidden until the bridge offers a transcript; Terminal is the default.
+assert.equal(c.viewSwitch.hidden, true);
+assert.equal(c.viewSwitch.getAttribute("role"), "group");
+assert.deepEqual(c.viewSwitch.children.map(b => b.textContent), ["Terminal", "Chat"]);
 assert.equal(c.chatPane.hidden, true);
-assert.equal(c.host.hidden, false);
+T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
+assert.equal(c.viewSwitch.hidden, false);
+assert.equal(c.view, "terminal");
+assert.equal(c.viewTerm.getAttribute("aria-pressed"), "true");
+assert.equal(c.viewChat.getAttribute("aria-pressed"), "false");
 
-// Bridge reports available=true -> button becomes visible.
-T.termChatApply(c, { available: true, cli: "claude" });
-assert.equal(c.chatBtn.hidden, false);
-
-// Push a turn with unsafe text + tool call + tool result.
+// A turn: the user's bubble, the CLI's plain text, one tool call.
 T.termChatApply(c, {
   reset: true,
   events: [
-    { kind: "user", text: "run ls" },
-    { kind: "assistant", text: "<script>alert(1)</script> done" },
-    { kind: "tool_call", id: "t1", name: "Bash", summary: "ls -la", input: "{\"command\":\"ls -la\"}" },
+    { kind: "turn", state: "start", ts: clock - 42 },
+    { kind: "user", text: "run ls", ts: clock - 42 },
+    { kind: "assistant", text: "<script>alert(1)</script> done", ts: clock - 40 },
+    { kind: "tool_call", id: "t1", name: "Bash", summary: "ls -la", input: "{\"command\":\"ls -la\"}", ts: clock - 8 },
   ],
   waiting: false,
 });
-T.termSetView(c, "chat");
+c.viewChat.click();
 assert.equal(c.view, "chat");
 assert.equal(c.host.hidden, true);
 assert.equal(c.chatPane.hidden, false);
-assert.equal(c.chatBtn.textContent, "Terminal");
-assert.equal(c.chatBtn.getAttribute("aria-pressed"), "true");
+assert.equal(c.viewChat.getAttribute("aria-pressed"), "true");
+assert.equal(c.viewTerm.getAttribute("aria-pressed"), "false");
+assert.equal(stored.get("dasteam-term-view:t-Mars"), "chat", "the switch's choice is kept per card");
 
-// Check raw HTML stayed as plain text, not an innerHTML element.
-const asstText = c.chatLog.all().find(n => n.className === "tchat-text" && n.textContent.includes("<script>"));
+// No "You" and no "Claude" label: the bubble and the plain text carry an accessible name instead.
+const user = find(c, "tchat-user")[0];
+assert.equal(user.textContent, "run ls");
+assert.equal(user.getAttribute("aria-label"), "You");
+assert.equal(user.children.length, 0);
+const asst = find(c, "tchat-asst")[0];
+assert.equal(asst.getAttribute("aria-label"), "Mars");
+assert.ok(!c.chatLog.all().some(n => n.textContent === "You" || n.textContent === "Claude"), "no role labels in the transcript");
+// Raw HTML stays plain text, never innerHTML.
+const asstText = find(c, "tchat-text").find(n => n.textContent.includes("<script>"));
 assert.ok(asstText, "assistant unsafe text must be rendered as textContent");
 assert.equal(asstText.innerHTML, undefined);
 
-// Notice event renders safely as plain text.
+// The call is one closed group; while it runs the header names it and counts.
+let groups = find(c, "tchat-tools");
+assert.equal(groups.length, 1);
+let g = groups[0];
+const head = g => g.children[0];
+const rows = g => g.children[1];
+assert.equal(head(g).getAttribute("aria-expanded"), "false");
+assert.equal(rows(g).hidden, true);
+assert.ok(g.className.includes("is-running"));
+assert.equal(head(g).shownText, "Tool calls 1 Bash  ls -la running 8s");
+assert.equal(head(g).children[1].iconName, "spin");
+// The Working line counts from the turn's start.
+assert.equal(c.chatWork.hidden, false);
+assert.equal(c.chatWork.shownText, "Working · 42s");
+clock += 3;
+T.termChatTick(c);
+assert.equal(c.chatWork.shownText, "Working · 45s");
+assert.equal(head(g).shownText, "Tool calls 1 Bash  ls -la running 11s");
+
+// Its result arrives: the group stays one node, closed, and shows names and the time taken.
+T.termChatApply(c, { events: [{ kind: "tool_result", tool_use_id: "t1", content: "README.md", is_error: false, ts: clock - 0.9 }], waiting: false });
+assert.equal(find(c, "tchat-tools")[0], g);
+assert.ok(!g.className.includes("is-running"));
+assert.equal(head(g).shownText, "Tool calls 1 Bash 10s");
+assert.equal(head(g).children[1].iconName, "wrench");
+
+// Consecutive calls join the group in place; an open group stays open. A failed call is not flagged:
+// no count on the header, the same muted check on its row, its exit code as text only.
+head(g).click();
+assert.equal(rows(g).hidden, false);
 T.termChatApply(c, {
-  events: [{ kind: "notice", text: "record too large, skipped" }],
-  waiting: false,
-});
-const noticeEl = c.chatLog.all().find(n => n.className === "tchat-empty" && n.textContent === "record too large, skipped");
-assert.ok(noticeEl, "notice event must render as plain text");
-assert.equal(noticeEl.innerHTML, undefined);
-
-// Tool call starts folded inside a collapsed Tool calls group and updates in place with result.
-let group = c.chatLog.all().find(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
-assert.ok(group, "tool call must render inside a tool-group details element");
-assert.equal(group.open, false);
-assert.ok(group.className.includes("running"));
-assert.ok(group.all().some(n => n.textContent === "Tool calls (1)"));
-assert.ok(group.all().some(n => n.textContent === "Bash"));
-assert.ok(group.all().some(n => n.textContent === "running…"));
-
-let details = group.all().find(n => n.tag === "details" && n.className.includes("tchat-tool") && !n.className.includes("group"));
-assert.ok(details);
-assert.equal(details.open, false);
-assert.ok(details.all().some(n => n.textContent === "Bash"));
-assert.ok(details.all().some(n => n.textContent === "ls -la"));
-assert.ok(details.all().some(n => n.textContent === "running…"));
-
-T.termChatApply(c, {
-  events: [{ kind: "tool_result", tool_use_id: "t1", content: "README.md", is_error: false }],
-  waiting: false,
-});
-details = group.all().find(n => n.tag === "details" && n.className.includes("tchat-tool") && !n.className.includes("group"));
-assert.ok(details.all().some(n => n.textContent === "README.md"));
-assert.ok(details.all().some(n => n.textContent === "done"));
-assert.ok(!group.className.includes("running"));
-assert.ok(group.all().some(n => n.className.includes("tchat-tool-group-status") && n.textContent === "done"));
-
-// Consecutive tool calls append in place to the same group, preserving open state, and reflect error status on header.
-T.termChatApply(c, {
-  reset: true,
   events: [
-    { kind: "tool_call", id: "g1", name: "Read", summary: "a.py", input: "{}" },
+    { kind: "tool_call", id: "t2", name: "Read", summary: "a.py", input: "a.py", ts: clock },
+    { kind: "tool_call", id: "t3", name: "Bash", summary: "make", input: "make", ts: clock },
+    { kind: "tool_result", tool_use_id: "t2", content: "ok", is_error: false, ts: clock + 0.1 },
+    { kind: "tool_result", tool_use_id: "t3", content: "Exit code 2\n" + Array.from({ length: 30 }, (_, i) => "line " + i).join("\n"), is_error: true, exit: 2, ts: clock + 31 },
   ],
   waiting: false,
 });
-const gNode = c.chatLog.all().find(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
-assert.ok(gNode);
-assert.equal(gNode.open, false);
-gNode.open = true;
+groups = find(c, "tchat-tools");
+assert.equal(groups.length, 1, "consecutive tool calls must share one group");
+assert.equal(groups[0], g, "the group is appended in place, not rebuilt");
+assert.equal(rows(g).hidden, false, "an open group stays open when calls append");
+assert.equal(g.className, "tchat-tools is-open");
+assert.equal(head(g).shownText, "Tool calls 3 42s");
+assert.ok(!g.all().some(n => /failed/.test(n.textContent) || /err/.test(n.className)), "a failure is not flagged");
+const callRows = find(c, "tchat-call");
+assert.deepEqual(callRows.map(r => r.shownText), ["Bash ls -la 10s", "Read a.py 0.1s", "Bash make exit 2 · 31s"]);
+assert.deepEqual(callRows.map(r => r.children[1].iconName), ["ok", "ok", "ok"]);
+assert.deepEqual(callRows.map(r => r.children[1].className), ["tchat-ico", "tchat-ico", "tchat-ico"], "one muted mark, whatever the exit");
+// A row opens to Input, Result (first lines, then all) and Copy.
+const detail = () => rows(g).children[5];
+assert.equal(detail().hidden, true);
+callRows[2].click();
+assert.equal(detail().hidden, false);
+assert.equal(callRows[2].getAttribute("aria-expanded"), "true");
+let pres = detail().all().filter(n => n.tag === "pre");
+assert.equal(pres[0].textContent, "make");
+assert.equal(pres[1].textContent.split("\n").length, 12);
+assert.ok(detail().all().some(n => n.textContent === "Result · exit 2" && n.className === "tchat-cap"));
+assert.ok(detail().all().some(n => n.tag === "button" && n.textContent === "Copy"));
+const more = detail().all().find(n => n.tag === "button" && n.textContent === "Show all 31 lines");
+assert.ok(more);
+more.click();
+pres = detail().all().filter(n => n.tag === "pre");
+assert.equal(pres[1].textContent.split("\n").length, 31);
+assert.ok(!detail().all().some(n => n.textContent.startsWith("Show all")));
+for (const n of detail().all()) assert.equal(n.innerHTML, undefined);
+
+// Notices: one line each with label, one line of detail and the time; a command's output folds into
+// the command; a notice ends the tool group; the turn's end ends Working.
 T.termChatApply(c, {
   events: [
-    { kind: "tool_call", id: "g2", name: "Edit", summary: "a.py", input: "{}" },
+    { kind: "notice", notice_kind: "task_notification", label: "Background task finished", summary: "Re-arm the listener", detail: "Task ID: t99\n<b>raw</b>", ts: 1798263060 },
+    { kind: "notice", notice_kind: "command", label: "/login", summary: "", detail: "" },
+    { kind: "notice", notice_kind: "command_output", label: "Command output", summary: "Login successful", detail: "Login successful" },
+    { kind: "notice", notice_kind: "system_reminder", label: "System reminder", summary: "note", detail: "full reminder" },
+    { kind: "notice", text: "record too large, skipped" },
+    { kind: "tool_call", id: "t4", name: "Bash", summary: "echo ok", input: "{}", ts: clock },
+    { kind: "turn", state: "end", ts: clock + 1 },
   ],
   waiting: false,
 });
-const gNodesAfter = c.chatLog.all().filter(n => n.tag === "details" && n.className.includes("tchat-tool-group"));
-assert.equal(gNodesAfter.length, 1, "consecutive tool calls must share one group");
-assert.equal(gNodesAfter[0], gNode, "group node must be appended in place, not rebuilt");
-assert.equal(gNode.open, true, "open group must stay open when a new tool call appends");
-assert.ok(gNode.all().some(n => n.textContent === "Tool calls (2)"));
-assert.ok(gNode.all().some(n => n.className === "tchat-tool-group-last" && n.textContent === "Edit"));
-assert.ok(gNode.className.includes("running"));
+const noticeEls = find(c, "tchat-notice");
+assert.equal(noticeEls.length, 4, "command output must fold into the command's notice");
+assert.deepEqual(noticeEls.map(n => n.children[0].children.slice(1, 3).map(x => x.textContent)),
+  [["Background task finished", "Re-arm the listener"], ["/login", "Login successful"], ["System reminder", "note"], ["record too large, skipped", ""]]);
+assert.match(noticeEls[0].children[0].children[4].textContent, /^\d\d:\d\d$/);
+assert.equal(noticeEls[0].getAttribute("data-notice-kind"), "task_notification");
+assert.equal(noticeEls[0].children[1].hidden, true);
+noticeEls[0].children[0].click();
+assert.equal(noticeEls[0].children[1].hidden, false);
+assert.equal(noticeEls[0].children[1].textContent, "Task ID: t99\n<b>raw</b>");
+assert.equal(noticeEls[0].children[1].innerHTML, undefined);
+assert.equal(noticeEls[1].children[1].textContent, "Output:\nLogin successful");
+assert.equal(noticeEls[3].children[0].disabled, true, "a notice without detail does not open");
+assert.equal(find(c, "tchat-tools").length, 2, "a notice between tool calls starts a new group");
+assert.equal(c.chatWork.hidden, true, "the turn ended");
+// A call the ended turn left without a result does not spin for ever.
+const orphan = find(c, "tchat-tools")[1];
+assert.ok(!orphan.className.includes("is-running"));
+assert.equal(orphan.all().find(n => n.className.includes("tchat-call")).children[1].iconName, "none");
+// Opened rows, groups and notices survive a redraw of the transcript.
+T.termSetView(c, "terminal");
+T.termSetView(c, "chat");
+g = find(c, "tchat-tools")[0];
+assert.equal(rows(g).hidden, false);
+assert.equal(rows(g).children[5].hidden, false);
+assert.equal(find(c, "tchat-notice")[0].children[1].hidden, false);
+assert.equal(stored.get("dasteam-term-view:t-Mars"), "chat", "only the switch changes the kept choice");
 
-T.termChatApply(c, {
-  events: [
-    { kind: "tool_result", tool_use_id: "g1", content: "ok", is_error: false },
-    { kind: "tool_result", tool_use_id: "g2", content: "boom", is_error: true },
-  ],
-  waiting: false,
-});
-assert.ok(gNode.className.includes("err"), "group header must show error class when any call fails");
-assert.ok(gNode.all().some(n => n.className.includes("tchat-tool-group-status") && n.textContent === "error"));
+// Scrolled up: new items count on the pill; the pill jumps down.
+assert.equal(c.chatPill.hidden, true);
+c.chatLog.scrollHeight = 1000; c.chatLog.clientHeight = 300; c.chatLog.scrollTop = 100;
+c.chatLog.on.scroll();
+assert.equal(c.chatStick, false);
+T.termChatApply(c, { events: [{ kind: "user", text: "one" }, { kind: "assistant", text: "two" }, { kind: "turn", state: "end" }], waiting: false });
+assert.equal(c.chatLog.scrollTop, 100, "a reader scrolled up is not moved");
+assert.equal(c.chatPill.hidden, false);
+assert.equal(c.chatPill.shownText, "2 new below");
+T.termChatApply(c, { events: [{ kind: "assistant", text: "three" }, { kind: "turn", state: "end" }], waiting: false });
+assert.equal(c.chatPill.shownText, "3 new below");
+c.chatPill.click();
+assert.equal(c.chatLog.scrollTop, 1000);
+assert.equal(c.chatPill.hidden, true);
+assert.equal(c.chatStick, true);
 
-// Structured notices render as folded grey lines with icon and plain-text detail (no raw HTML),
-// and a notice between tool calls starts a new group.
-T.termChatApply(c, {
-  events: [
-    { kind: "notice", notice_kind: "task_notification", label: "background task completed: test", detail: "Task ID: t99\n<b>raw</b>" },
-    { kind: "notice", notice_kind: "team_mail", label: "Venus -> Mars: standby", detail: "from Venus" },
-    { kind: "notice", notice_kind: "command", label: "/model sonnet", detail: "" },
-    { kind: "notice", notice_kind: "command_output", label: "Set model", detail: "Set model to Sonnet" },
-    { kind: "notice", notice_kind: "system_reminder", label: "system reminder: note", detail: "full reminder" },
-    { kind: "notice", notice_kind: "xml", label: "<custom> hi", detail: "hi" },
-    { kind: "tool_call", id: "g3", name: "Bash", summary: "echo ok", input: "{}" },
-  ],
-  waiting: false,
-});
-const noticeEls = c.chatLog.all().filter(n => n.tag === "details" && n.className === "tchat-notice");
-assert.equal(noticeEls.length, 5, "command_output must fold into preceding command notice");
-for (const ne of noticeEls) {
-  assert.equal(ne.open, false);
-  assert.equal(ne.innerHTML, undefined);
-  assert.ok(ne.all().some(n => n.className === "tchat-notice-ico"));
-}
-const cmdNotice = noticeEls.find(n => n.getAttribute("data-notice-kind") === "command");
-assert.ok(cmdNotice && cmdNotice.all().some(n => n.className === "tchat-notice-detail" && n.textContent.includes("Set model to Sonnet")));
-const taskNotice = noticeEls.find(n => n.getAttribute("data-notice-kind") === "task_notification");
-assert.ok(taskNotice && taskNotice.all().some(n => n.className === "tchat-notice-detail" && n.textContent.includes("<b>raw</b>")));
-assert.equal(c.chatLog.all().filter(n => n.tag === "details" && n.className.includes("tchat-tool-group")).length, 2,
-  "a notice between tool calls must start a new group");
-
-// Send prompt from box -> c.xt.paste(text) then binary WebSocket "\r".
-const pasted = [];
-c.xt.paste = t => {
-  pasted.push(t);
-  c.ws.send(new TextEncoder().encode("\x1b[200~" + t + "\x1b[201~"));
-};
+// Sending while the CLI is idle: the message shows at once, pending, and becomes a bubble of the
+// transcript when the transcript shows it. It is never offered Send now.
+const queued = () => find(c, "tchat-queued");
 c.chatInput.value = "hello claude";
 T.termChatSend(c);
-assert.deepEqual(pasted, ["hello claude"]);
 assert.deepEqual(sent, ["\x1b[200~hello claude\x1b[201~", "\r"]);
 assert.equal(c.chatInput.value, "");
+assert.equal(queued().length, 1);
+assert.equal(queued()[0].shownText, "hello claude Sending…");
+assert.equal(queued()[0].getAttribute("data-state"), "sending");
+assert.equal(JSON.parse(stored.get("dasteam-chat-queued:t-Mars"))[0].text, "hello claude");
+T.termChatApply(c, { events: [{ kind: "turn", state: "start", ts: clock }, { kind: "user", text: "hello claude", ts: clock }], waiting: false });
+assert.equal(queued().length, 0, "the transcript's record replaces the pending bubble");
+assert.equal(find(c, "tchat-user").at(-1).textContent, "hello claude");
+assert.equal(stored.has("dasteam-chat-queued:t-Mars"), false);
 
-// Multi-line Shift+Enter prompt goes through c.xt.paste before Enter.
-pasted.length = 0;
+// Sending while a turn runs: a queued bubble with its line and both actions, at once.
 sent.length = 0;
 c.chatInput.value = "line one\nline two";
 T.termChatSend(c);
-assert.deepEqual(pasted, ["line one\nline two"]);
 assert.deepEqual(sent, ["\x1b[200~line one\nline two\x1b[201~", "\r"]);
-assert.equal(c.chatInput.value, "");
+assert.equal(queued()[0].getAttribute("data-state"), "queued");
+assert.equal(queued()[0].shownText, "line one\nline two Queued · delivered at Mars's next step Send now Edit");
+// The CLI's own queue record confirms it; a second message queues behind it.
+T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "line one\nline two", ts: clock }], waiting: false });
+assert.equal(queued().length, 1, "the CLI's queue record is the same message, not a second one");
+c.chatInput.value = "second";
+T.termChatSend(c);
+T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "second", ts: clock }], waiting: false });
+assert.equal(queued().length, 2);
+// A message queued in the terminal shows the same way, though this page did not send it.
+T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "typed in the terminal", ts: clock }], waiting: false });
+assert.deepEqual(queued().map(q => q.children[0].textContent), ["line one\nline two", "second", "typed in the terminal"]);
+assert.equal(JSON.parse(stored.get("dasteam-chat-queued:t-Mars")).length, 2, "only this page's own messages are kept for a reload");
 
-// Waiting signal switches back to terminal view and shows notice.
+// Edit takes the message back into the box: Up gives the CLI's queue back to its input box, the
+// box is cleared line by line, and the other queued messages are sent again.
+sent.length = 0;
+const button = (q, text) => q.all().find(n => n.tag === "button" && n.textContent === text);
+button(queued()[1], "Edit").click();
+assert.deepEqual(sent, ["\x1b[A" + "\x15\x7f".repeat(4 + 2)]);
+assert.equal(c.chatInput.value, "second");
+assert.equal(c.chatInput.focused, true);
+assert.deepEqual(queued().map(q => q.children[0].textContent), ["line one\nline two", "typed in the terminal"]);
+sent.length = 0;
+for (const f of timers.splice(0)) f();
+assert.deepEqual(sent, ["\x1b[200~line one\nline two\x1b[201~", "\r", "\x1b[200~typed in the terminal\x1b[201~", "\r"]);
+// The CLI reports its queue given back, then the two taken in again: they stay, the edited one is gone.
+T.termChatApply(c, { events: [
+  { kind: "queue", op: "popAll", text: "line one\nline two" }, { kind: "queue", op: "popAll", text: "second" },
+  { kind: "queue", op: "popAll", text: "typed in the terminal" },
+  { kind: "queue", op: "enqueue", text: "line one\nline two" }, { kind: "queue", op: "enqueue", text: "typed in the terminal" },
+], waiting: false });
+assert.deepEqual(queued().map(q => [q.children[0].textContent, q.getAttribute("data-state")]),
+  [["line one\nline two", "queued"], ["typed in the terminal", "queued"]]);
+c.chatInput.value = "";
+
+// Send now: Esc to the pane, nothing typed again; the bubbles wait for the transcript.
+sent.length = 0;
+button(queued()[0], "Send now").click();
+assert.deepEqual(sent, ["\x1b"]);
+assert.deepEqual(queued().map(q => q.shownText), ["line one\nline two Sending now…", "typed in the terminal Sending now…"]);
+T.termChatApply(c, { events: [
+  { kind: "notice", notice_kind: "interrupted", label: "Interrupted", summary: "", detail: "", ts: clock },
+  { kind: "turn", state: "start", ts: clock }, { kind: "user", text: "line one\nline two", ts: clock },
+  { kind: "user", text: "typed in the terminal", ts: clock },
+], waiting: false });
+assert.equal(queued().length, 0);
+assert.deepEqual(find(c, "tchat-user").slice(-2).map(n => n.textContent), ["line one\nline two", "typed in the terminal"]);
+assert.equal(stored.has("dasteam-chat-queued:t-Mars"), false);
+
+// A queued message taken back in the terminal (the CLI's popAll) is no longer shown as queued.
+T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "never mind" }, { kind: "queue", op: "popAll", text: "never mind" }], waiting: false });
+assert.equal(queued().length, 0);
+// A queued slash command is delivered as a command notice.
+T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "/model sonnet" },
+  { kind: "notice", notice_kind: "command", label: "/model", summary: "sonnet", detail: "" }], waiting: false });
+assert.equal(queued().length, 0);
+
+// A sent message the transcript never shows says so after a while, with Edit and Dismiss.
+T.termChatApply(c, { events: [{ kind: "turn", state: "end", ts: clock }], waiting: false });
+c.chatInput.value = "lost?";
+T.termChatSend(c);
+assert.equal(queued()[0].shownText, "lost? Sending…");
+// An older record with the same text is not this message.
+T.termChatApply(c, { events: [{ kind: "user", text: "lost?", ts: clock - 3600 }], waiting: false });
+assert.equal(queued().length, 1);
+clock += 9;
+T.termChatTick(c);
+assert.equal(queued()[0].shownText, "lost? Not in the transcript yet · check the terminal Edit Dismiss");
+sent.length = 0;
+button(queued()[0], "Edit").click();
+assert.deepEqual(sent, [], "a message the CLI does not hold is taken back without keys");
+assert.equal(c.chatInput.value, "lost?");
+assert.equal(queued().length, 0);
+
+// A reload: this page's pending messages come back and wait to be seen in the transcript again.
+stored.set("dasteam-chat-queued:t-Venus", JSON.stringify([{ text: "still pending", at: clock * 1000 }, { text: "delivered meanwhile", at: clock * 1000 }]));
+stored.set("dasteam-term-view:t-Venus", "chat");
+const v = card("Venus");
+T.termChatApply(v, { available: true, cli: "claude", input: INPUT.claude });
+assert.equal(v.view, "chat", "the kept choice is applied when the chat view becomes available");
+T.termChatApply(v, { reset: true, events: [
+  { kind: "turn", state: "start", ts: clock - 5 }, { kind: "user", text: "earlier", ts: clock - 5 },
+  { kind: "queue", op: "enqueue", text: "still pending", ts: clock }, { kind: "queue", op: "enqueue", text: "delivered meanwhile", ts: clock },
+  { kind: "queue", op: "remove", text: "delivered meanwhile", ts: clock + 1 }, { kind: "user", text: "delivered meanwhile", ts: clock },
+], waiting: false });
+assert.deepEqual(find(v, "tchat-queued").map(q => [q.children[0].textContent, q.getAttribute("data-state")]), [["still pending", "queued"]]);
+assert.deepEqual(JSON.parse(stored.get("dasteam-chat-queued:t-Venus")).map(q => q.text), ["still pending"]);
+
+// The CLI waits for the user: the chat view stays, with the notice; it does not jump to the terminal.
 T.termChatApply(c, { waiting: true, wait_reason: "permission" });
-assert.equal(c.view, "terminal");
-assert.equal(c.host.hidden, false);
-assert.equal(c.chatPane.hidden, true);
+assert.equal(c.view, "chat");
 assert.equal(c.note.textContent, "waiting for you in the terminal");
 assert.equal(c.chatWait.textContent, "waiting for you in the terminal");
-
-// Clearing waiting removes notice; clear hides button.
 T.termChatApply(c, { waiting: false, wait_reason: null });
 assert.equal(c.note.textContent, "");
+assert.equal(c.chatWait.textContent, "");
+// The switch goes back; a detached card shows the terminal and hides the switch, the choice kept.
+c.viewTerm.click();
+assert.equal(c.view, "terminal");
+assert.equal(c.host.hidden, false);
+assert.equal(stored.get("dasteam-term-view:t-Mars"), "terminal");
+c.viewChat.click();
 T.termChatClear(c);
-assert.equal(c.chatBtn.hidden, true);
+assert.equal(c.viewSwitch.hidden, true);
+assert.equal(c.view, "terminal");
+assert.equal(stored.get("dasteam-term-view:t-Mars"), "chat");
+T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
+assert.equal(c.view, "chat");
+
+// Codex, by its declared capabilities: a message sent while a turn runs is held without a record of
+// it. It stays "Queued" with Send now and without Edit, however long, and Send now sends Esc alone.
+sent.length = 0;
+const x = card("Codex", "codex");
+T.termChatApply(x, { available: true, cli: "codex", input: INPUT.codex });
+x.viewChat.click();
+T.termChatApply(x, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }, { kind: "tool_call", id: "call_1", name: "exec", summary: "sleep 60", input: "sleep 60", ts: clock }], waiting: false });
+x.chatInput.value = "and the logs";
+T.termChatSend(x);
+const xq = () => find(x, "tchat-queued");
+assert.equal(xq()[0].shownText, "and the logs Queued · delivered at Codex's next step Send now");
+clock += 60;
+T.termChatTick(x);
+assert.equal(xq()[0].getAttribute("data-state"), "queued", "a held message is not reported missing while its turn runs");
+// A reload within the turn: the message is still held.
+T.termChatApply(x, { reset: true, events: [{ kind: "turn", state: "start", ts: clock - 60 }], waiting: false });
+T.termChatTick(x);
+assert.equal(xq()[0].shownText, "and the logs Queued · delivered at Codex's next step Send now");
+sent.length = 0;
+button(xq()[0], "Send now").click();
+assert.deepEqual(sent, ["\x1b"], "Esc alone: the text is never sent again");
+T.termChatApply(x, { events: [{ kind: "notice", notice_kind: "interrupted", label: "Interrupted", summary: "", detail: "", ts: clock },
+  { kind: "turn", state: "end", ts: clock }, { kind: "turn", state: "start", ts: clock }, { kind: "user", text: "and the logs", ts: clock }], waiting: false });
+assert.equal(xq().length, 0);
+// Once the turn has ended, a message the transcript does not show is reported as for every CLI.
+T.termChatApply(x, { events: [{ kind: "turn", state: "end", ts: clock }], waiting: false });
+x.chatInput.value = "idle one";
+T.termChatSend(x);
+assert.equal(xq()[0].shownText, "idle one Sending…");
+clock += 9;
+T.termChatTick(x);
+assert.equal(xq()[0].shownText, "idle one Not in the transcript yet · check the terminal Edit Dismiss");
+
+// agy: nothing is established about its input box, so nothing is offered, also while a turn runs.
+const y = card("Saturn", "agy");
+T.termChatApply(y, { available: true, cli: "agy", input: INPUT.agy });
+y.viewChat.click();
+T.termChatApply(y, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }, { kind: "tool_call", id: "agy-1-0", name: "run_command", summary: "sleep 60", input: "sleep 60", ts: clock }], waiting: false });
+y.chatInput.value = "status?";
+T.termChatSend(y);
+assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+T.termChatTick(y);
+assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+// A card whose bridge sends no capabilities offers nothing either.
+const z = card("Old");
+T.termChatApply(z, { available: true, cli: "claude" });
+z.viewChat.click();
+T.termChatApply(z, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }], waiting: false });
+z.chatInput.value = "hm";
+T.termChatSend(z);
+assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
+
+// Durations as the design writes them.
+assert.deepEqual([0.1, 2.1, 9.96, 14, 59.6, 62, 3725].map(T.termChatDur), ["0.1s", "2.1s", "10s", "14s", "1m 00s", "1m 02s", "62m 05s"]);
+assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
 """
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class TestChatViewJS(unittest.TestCase):
     def test_chat_view_behavior(self) -> None:
+        inputs = json.dumps({cli: dict(adapter.input) for cli, adapter in CHAT_ADAPTERS.items()})
         proc = subprocess.run(
-            ["node", "-e", CHAT_JS, str(PAGE)],
+            ["node", "-e", CHAT_JS, str(PAGE), inputs],
             capture_output=True,
             text=True,
             timeout=15,

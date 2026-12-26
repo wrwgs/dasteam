@@ -33,6 +33,7 @@ class Node {
   setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); if (k === "title") this.title = String(v); }
   getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
   append(...kids) { this.children.push(...kids); }
+  replaceChildren(...kids) { this.children = [...kids]; }
   addEventListener(kind, f) { this.on[kind] = f; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
 }
@@ -79,7 +80,7 @@ const winListeners = [...page.matchAll(/^window\.addEventListener\("(\w+)", (spe
 eval(pick(/^let speechLang = null, speechCard = null;$/m) + "\n" + pick(/^const SPEECH_ERRORS = \{.*?^\};/ms) + "\n"
      + (page.match(/^const SPEECH_(?!ERRORS)\w+ = .*$/gm) || []).join("\n") + "\n"
      + ["speechSupport", "speechSay", "speechShow", "speechMic", "speechToggle", "speechText", "speechStart", "speechListen",
-        "speechStop", "speechEnd", "speechCancel", ...winListeners.map(m => m[2]), "cardGlyph", "termCard", "termDetach", "applySettings"].map(fn).join("\n")
+        "speechStop", "speechEnd", "speechCancel", ...winListeners.map(m => m[2]), "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatMount", "termCard", "termDetach", "applySettings"].map(fn).join("\n")
      + "\nfor (const m of winListeners) window.addEventListener(m[1], eval(m[2]));"
      + "\nglobalThis.S = { setLang: l => { speechLang = l; }, card: () => speechCard, applySettings, ERRORS: SPEECH_ERRORS,"
      + " QUICK_MS: typeof SPEECH_QUICK_MS === 'undefined' ? 0 : SPEECH_QUICK_MS, QUICK_LIMIT: typeof SPEECH_QUICK_LIMIT === 'undefined' ? 0 : SPEECH_QUICK_LIMIT };");

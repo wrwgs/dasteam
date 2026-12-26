@@ -11,10 +11,15 @@ Each adapter provides two things only:
    - `{"kind": "assistant", "text": str, "ts": float | None}`
    - `{"kind": "tool_call", "id": str, "name": str, "summary": str, "input": str, "ts": float | None, "waiting": bool}`
    - `{"kind": "tool_result", "tool_use_id": str, "content": str, "is_error": bool, "ts": float | None}`
-   - `{"kind": "notice", "notice_kind": str, "label": str, "detail": str, "ts": float | None}`
-     (or legacy `{"kind": "notice", "text": str, "ts": float | None}`)
+   - `{"kind": "notice", "notice_kind": str, "label": str, "summary": str, "detail": str, "ts": float | None}`
+     (or legacy `{"kind": "notice", "text": str, "ts": float | None}`): `label` names the notice,
+     `summary` is its one line, `detail` the text shown when it is opened.
+   - `{"kind": "queue", "op": "enqueue" | "remove" | "popAll", "text": str, "ts": float | None}`: the CLI
+     queued a message the user sent while it worked, delivered it within the turn, or gave it back to its
+     input box. Only for text that would show as a `user` event.
+   - `{"kind": "turn", "state": "start" | "end", "ts": float | None}`: the CLI began or finished a turn.
 
-Only Claude Code is registered in this prototype; other CLIs return None from `get_chat_adapter`.
+Claude Code, Codex and agy are registered; any other CLI returns None from `get_chat_adapter`.
 """
 
 from __future__ import annotations
@@ -24,11 +29,11 @@ import json
 import os
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 # Maximum characters kept in a tool call's expanded input or result text.
 TOOL_INPUT_MAX = 8192
@@ -52,6 +57,9 @@ _TEAM_MAIL_SIMPLE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
+_INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]\n]*\]")
+_QUEUE_OPS = frozenset({"enqueue", "remove", "popAll"})
+_TURN_START_SOURCES = frozenset({"typed", "queued", "system"})
 _COMMAND_TAGS = frozenset({"command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr"})
 _TEAM_MAIL_TAGS = frozenset({"team-mail", "teammate-message", "cross-session-message"})
 
@@ -84,14 +92,29 @@ def _extract_team_mail_label(text: str) -> str | None:
     return None
 
 
-def _notice_event(notice_kind: str, label: str, detail: str, ts: float | None) -> dict[str, Any]:
+def _first_line(text: str) -> str:
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+
+
+def _notice_event(notice_kind: str, label: str, summary: str, detail: str, ts: float | None) -> dict[str, Any]:
     return {
         "kind": "notice",
         "notice_kind": notice_kind,
         "label": _one_line(label) if label else notice_kind,
+        "summary": _one_line(summary) if summary else "",
         "detail": _truncate(detail.strip(), TOOL_RESULT_MAX) if detail else "",
         "ts": ts,
     }
+
+
+_TASK_STATUS_LABELS = {
+    "": "Background task finished",
+    "completed": "Background task finished",
+    "finished": "Background task finished",
+    "failed": "Background task failed",
+    "killed": "Background task stopped",
+    "stopped": "Background task stopped",
+}
 
 
 def _parse_task_notification(body: str, ts: float | None) -> dict[str, Any]:
@@ -116,17 +139,15 @@ def _parse_task_notification(body: str, ts: float | None) -> dict[str, Any]:
 
     mail_label = _extract_team_mail_label(summary) or _extract_team_mail_label(result)
     if mail_label:
-        return _notice_event("team_mail", mail_label, detail, ts)
+        return _notice_event("team_mail", "Team mail", mail_label, detail, ts)
 
-    label = f"background task {status}: {summary}" if summary else f"background task {status}"
-    return _notice_event("task_notification", label, detail, ts)
+    label = _TASK_STATUS_LABELS.get(status.lower(), f"Background task {status}")
+    return _notice_event("task_notification", label, summary, detail, ts)
 
 
 def _parse_system_reminder(body: str, ts: float | None) -> dict[str, Any]:
     text = html.unescape(body).strip()
-    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    label = f"system reminder: {first_line}" if first_line else "system reminder"
-    return _notice_event("system_reminder", label, text, ts)
+    return _notice_event("system_reminder", "System reminder", _first_line(text), text, ts)
 
 
 def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> dict[str, Any]:
@@ -144,7 +165,6 @@ def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> di
         name = raw_name or raw_msg
         if not name.startswith("/"):
             name = "/" + name
-        label = f"{name} {raw_args}" if raw_args else name
         detail_lines: list[str] = []
         if raw_msg and raw_msg != name.lstrip("/"):
             detail_lines.append(f"Message: {raw_msg}")
@@ -154,11 +174,11 @@ def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> di
             detail_lines.append(f"Output:\n{stdout}")
         if stderr:
             detail_lines.append(f"Error:\n{stderr}")
-        return _notice_event("command", label, "\n".join(detail_lines), ts)
+        summary = raw_args or _first_line(stdout or stderr)
+        return _notice_event("command", name, summary, "\n".join(detail_lines), ts)
 
     out_text = stdout or stderr
-    label = out_text if out_text else "command output"
-    return _notice_event("command_output", label, out_text, ts)
+    return _notice_event("command_output", "Command output", _first_line(out_text), out_text, ts)
 
 
 def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float | None) -> dict[str, Any]:
@@ -169,13 +189,11 @@ def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float 
     subject = _xml_child(body, "subject") or attrs.get("subject") or ""
     if sender and recipient:
         label = f"{sender} -> {recipient}: {subject}" if subject else f"{sender} -> {recipient}"
-        return _notice_event("team_mail", label, text, ts)
+        return _notice_event("team_mail", "Team mail", label, text, ts)
     mail_label = _extract_team_mail_label(text)
     if mail_label:
-        return _notice_event("team_mail", mail_label, text, ts)
-    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    label = f"<{tag}> {first_line}" if first_line else f"<{tag}>"
-    return _notice_event("xml", label, text, ts)
+        return _notice_event("team_mail", "Team mail", mail_label, text, ts)
+    return _notice_event("xml", f"<{tag}>", _first_line(text), text, ts)
 
 
 def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
@@ -227,10 +245,9 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
                 inner = html.unescape(body).strip()
                 mail_label = _extract_team_mail_label(inner)
                 if mail_label:
-                    events.append(_notice_event("team_mail", mail_label, inner, ts))
+                    events.append(_notice_event("team_mail", "Team mail", mail_label, inner, ts))
                 else:
-                    label = f"<{tag}> {inner}" if inner else f"<{tag}>"
-                    events.append(_notice_event("xml", label, inner, ts))
+                    events.append(_notice_event("xml", f"<{tag}>", _first_line(inner), inner, ts))
         _flush_cmd()
         return events
 
@@ -245,9 +262,36 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
         m = _TEAM_MAIL_HEADER_RE.search(cleaned)
         if m and cleaned.lstrip().startswith("#"):
             sender, recipient, subject = m.group(1), m.group(2), m.group(3)
-            return [_notice_event("team_mail", f"{sender} -> {recipient}: {subject}", cleaned, ts)]
+            return [_notice_event("team_mail", "Team mail", f"{sender} -> {recipient}: {subject}", cleaned, ts)]
+
+    # The CLI's own marker of an interrupted turn, written as a user record.
+    if _INTERRUPTED_RE.fullmatch(cleaned):
+        return [_notice_event("interrupted", "Interrupted", "", "", ts)]
 
     return [{"kind": "user", "text": cleaned, "ts": ts}]
+
+
+def _parse_queue_operation(rec: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    """A queue record of the CLI, as a `queue` event when its content is a message of the user."""
+    op = rec.get("operation")
+    content = rec.get("content")
+    if op not in _QUEUE_OPS or not isinstance(content, str):
+        return []
+    parsed = _parse_user_text(content, ts)
+    if len(parsed) != 1 or parsed[0].get("kind") != "user":
+        return []
+    return [{"kind": "queue", "op": op, "text": parsed[0]["text"], "ts": ts}]
+
+
+def _parse_attachment(rec: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    """A message the CLI held in its queue and delivered within a turn (`queued_command`)."""
+    att = rec.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("isMeta"):
+        return []
+    prompt = _extract_text_content(att.get("prompt"))
+    if not prompt.strip():
+        return []
+    return _parse_user_text(prompt, _iso_ts(att.get("timestamp")) or ts)
 
 
 def _iso_ts(value: Any) -> float | None:
@@ -294,12 +338,11 @@ def _tool_summary(name: str, inp: Any) -> str:
             val = inp.get(key)
             if isinstance(val, str) and val.strip():
                 return _one_line(val)
-        if name == "AskUserQuestion":
-            questions = inp.get("questions")
-            if isinstance(questions, list) and questions and isinstance(questions[0], dict):
-                q = questions[0].get("question")
-                if isinstance(q, str) and q.strip():
-                    return _one_line(q)
+        questions = inp.get("questions")
+        if isinstance(questions, list) and questions and isinstance(questions[0], dict):
+            q = questions[0].get("question")
+            if isinstance(q, str) and q.strip():
+                return _one_line(q)
         try:
             return _one_line(json.dumps(inp, ensure_ascii=False))
         except (TypeError, ValueError):
@@ -312,20 +355,71 @@ def _tool_summary(name: str, inp: Any) -> str:
 def _format_tool_input(inp: Any) -> str:
     if isinstance(inp, str):
         return _truncate(inp, TOOL_INPUT_MAX)
+    # A shell command reads best as the command itself; its other fields repeat it or tune the call.
+    if isinstance(inp, dict) and isinstance(inp.get("command"), str) and inp["command"].strip():
+        return _truncate(inp["command"], TOOL_INPUT_MAX)
     try:
         return _truncate(json.dumps(inp, indent=2, ensure_ascii=False), TOOL_INPUT_MAX)
     except (TypeError, ValueError):
         return _truncate(str(inp), TOOL_INPUT_MAX)
 
 
+class ChatParser(Protocol):
+    """Turns one tail of a transcript into common chat events, record by record. It may keep state
+    between records (agy pairs a call with its result by position); a new one is made whenever the
+    file is read again from its start."""
+
+    def feed(self, rec: dict[str, Any]) -> list[dict[str, Any]]: ...
+
+
+class _RecordParser:
+    """A parser for a CLI whose records need no state: each is converted by itself."""
+
+    def __init__(self, parse_record: Callable[[dict[str, Any]], list[dict[str, Any]]]) -> None:
+        self._parse_record = parse_record
+
+    def feed(self, rec: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._parse_record(rec)
+
+
 @dataclass(frozen=True)
 class ChatAdapter:
-    """Adapter seam for reading a CLI session's transcript as common chat events."""
+    """Adapter seam for reading a CLI session's transcript as common chat events.
+
+    `find_transcript(session_id, known_path)` takes the two fields of the session row and returns a
+    regular file inside `transcript_root()`, or None. `make_parser()` returns a `ChatParser`.
+    `input` says what the CLI's input box does, for the page to offer only that (JSON, sent with the
+    chat-available frame; the page holds no rule per CLI):
+
+    - `queues`: a message entered while a turn runs is held and delivered later (None: not established).
+    - `queue_reported`: the transcript records a held message before it is delivered.
+    - `send_now`: `{"keys"}` that deliver the held messages at once, or None.
+    - `edit`: `{"take_back", "clear_line", "takes_all"}`: the keys that return the held messages to the
+      CLI's box, the keys that clear one line of it, and whether all held messages come back; or None.
+    - `stop`: `{"keys", "safe_on_prompt"}`: the keys that interrupt a turn, and whether they are
+      harmless while the CLI asks for a permission; or None.
+    """
 
     cli: str
     transcript_root: Callable[[], Path]
     find_transcript: Callable[[str | None, str | None], Path | None]
-    parse_record: Callable[[dict[str, Any]], list[dict[str, Any]]]
+    make_parser: Callable[[], ChatParser]
+    input: Mapping[str, Any]
+
+
+_CLAUDE_EXIT_RE = re.compile(r"\AExit code (\d+)\b")
+
+
+def _exit_code(text: str, pattern: re.Pattern[str]) -> int | None:
+    """The non-zero exit code `pattern` finds in a tool result, or None."""
+    m = pattern.search(text[:2048])
+    if not m:
+        return None
+    try:
+        code = int(m.group(1))
+    except ValueError:
+        return None
+    return code or None
 
 
 def claude_transcript_root() -> Path:
@@ -412,16 +506,26 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     if rec.get("isSidechain") or rec.get("isMeta"):
         return []
     kind = rec.get("type")
+    ts = _iso_ts(rec.get("timestamp"))
+    if kind == "queue-operation":
+        return _parse_queue_operation(rec, ts)
+    if kind == "attachment":
+        return _parse_attachment(rec, ts)
+    if kind == "system":
+        if rec.get("subtype") == "turn_duration":
+            return [{"kind": "turn", "state": "end", "ts": ts}]
+        return []
     if kind not in ("user", "assistant"):
         return []
     msg = rec.get("message")
     if not isinstance(msg, dict):
         return []
     content = msg.get("content")
-    ts = _iso_ts(rec.get("timestamp"))
     events: list[dict[str, Any]] = []
 
     if kind == "user":
+        if rec.get("promptSource") in _TURN_START_SOURCES:
+            events.append({"kind": "turn", "state": "start", "ts": ts})
         if isinstance(content, str):
             events.extend(_parse_user_text(content, ts))
         elif isinstance(content, list):
@@ -436,11 +540,13 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
                     if not tuid:
                         continue
                     body = _truncate(_extract_text_content(block.get("content")), TOOL_RESULT_MAX)
+                    failed = bool(block.get("is_error"))
                     events.append({
                         "kind": "tool_result",
                         "tool_use_id": tuid,
                         "content": body,
-                        "is_error": bool(block.get("is_error")),
+                        "is_error": failed,
+                        "exit": _exit_code(body, _CLAUDE_EXIT_RE) if failed else None,
                         "ts": ts,
                     })
     elif kind == "assistant":
@@ -477,11 +583,402 @@ CLAUDE_CHAT_ADAPTER = ChatAdapter(
     cli="claude",
     transcript_root=claude_transcript_root,
     find_transcript=claude_find_transcript,
-    parse_record=claude_parse_record,
+    make_parser=lambda: _RecordParser(claude_parse_record),
+    # Observed on Claude Code 2.1.358: Esc interrupts the turn and submits what is held; Up returns
+    # every held message to the box, and Ctrl+U with Backspace clears one line of it. Esc on a
+    # permission prompt was not tried, so Stop is not declared safe there.
+    input={
+        "queues": True,
+        "queue_reported": True,
+        "send_now": {"keys": "\x1b"},
+        "edit": {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True},
+        "stop": {"keys": "\x1b", "safe_on_prompt": False},
+    },
+)
+
+
+# --- Codex: the thread's rollout file ------------------------------------------------------------
+
+CODEX_WAKE_PREFIX = "Agent notification"
+_CODEX_CMD_RE = re.compile(r'\bcmd:\s*("(?:[^"\\]|\\.)*")')
+_CODEX_EXIT_RE = re.compile(r"(?i)\b(?:exited with code|exit code:?)\s+(-?\d+)")
+_CODEX_CALL_TYPES = frozenset({"custom_tool_call", "function_call"})
+_CODEX_OUTPUT_TYPES = frozenset({"custom_tool_call_output", "function_call_output"})
+
+
+def codex_transcript_root() -> Path:
+    """Directory holding Codex rollout files: `$CODEX_HOME/sessions` (default `~/.codex/sessions`)."""
+    home = os.environ.get("CODEX_HOME", "").strip()
+    base = Path(home).expanduser() if home else Path.home() / ".codex"
+    return base / "sessions"
+
+
+def _resolved_root(root: Path) -> Path | None:
+    try:
+        real = root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return real if real.is_dir() else None
+
+
+def _clean_session_id(session_id: str | None) -> str | None:
+    """The session id when it is safe in a file name, "" when there is none, None when it is not."""
+    sid = str(session_id or "").strip()
+    if sid and (not _SESSION_ID_RE.fullmatch(sid) or sid in (".", "..")):
+        return None
+    return sid
+
+
+def _known_file(known_path: str | None, root_real: Path) -> Path | None:
+    if not (isinstance(known_path, str) and known_path.strip() and "\0" not in known_path):
+        return None
+    p = Path(known_path.strip())
+    return _is_safe_regular_under(p, root_real) if p.is_absolute() else None
+
+
+def codex_find_transcript(session_id: str | None = None, known_path: str | None = None) -> Path | None:
+    """The validated real path of a Codex thread's rollout
+    (`<sessions>/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`), or None. The day directory is
+    the thread's start day in local time, so the search by id covers every day directory."""
+    root_real = _resolved_root(codex_transcript_root())
+    sid = _clean_session_id(session_id)
+    if root_real is None or sid is None:
+        return None
+    safe = _known_file(known_path, root_real)
+    if safe is not None and safe.suffix == ".jsonl" and safe.name.startswith("rollout-"):
+        if not sid or safe.stem.endswith("-" + sid):
+            return safe
+    if not sid:
+        return None
+    best: tuple[float, Path] | None = None
+    try:
+        hits = list(root_real.glob(f"*/*/*/rollout-*-{sid}.jsonl"))
+    except OSError:
+        return None
+    for cand in hits:
+        safe = _is_safe_regular_under(cand, root_real)
+        if safe is None:
+            continue
+        try:
+            mtime = safe.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or mtime > best[0]:
+            best = (mtime, safe)
+    return best[1] if best is not None else None
+
+
+def _codex_text(content: Any) -> str:
+    """The text of a Codex content value: a string, or a list of `{type, text}` parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [str(part.get("text") or "") for part in content if isinstance(part, dict)]
+        return "\n".join(x for x in parts if x)
+    return ""
+
+
+def _codex_call(payload: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    call_id = str(payload.get("call_id") or "")
+    if not call_id:
+        return []
+    name = str(payload.get("name") or "tool")
+    commands: list[str] = []
+    if payload.get("type") == "custom_tool_call":
+        # Code mode: the input is a script that can run several commands.
+        raw = str(payload.get("input") or "")
+        for quoted in _CODEX_CMD_RE.findall(raw):
+            try:
+                commands.append(str(json.loads(quoted)))
+            except ValueError:
+                continue
+        summary = _one_line(commands[0]) if commands else _one_line(raw)
+        if len(commands) > 1:
+            summary = _one_line(f"{commands[0]} (+{len(commands) - 1} more)")
+        shown = commands[0] if len(commands) == 1 else _truncate(raw, TOOL_INPUT_MAX)
+    else:
+        raw = payload.get("arguments")
+        args: Any = raw
+        if isinstance(raw, str):
+            try:
+                args = json.loads(raw)
+            except ValueError:
+                args = raw
+        cmd = args.get("cmd") if isinstance(args, dict) else None
+        if isinstance(cmd, str) and cmd.strip():
+            summary, shown = _one_line(cmd), _truncate(cmd, TOOL_INPUT_MAX)
+        else:
+            summary, shown = _tool_summary(name, args), _format_tool_input(args)
+    return [{
+        "kind": "tool_call",
+        "id": call_id,
+        "name": name,
+        "summary": summary,
+        "input": shown,
+        "ts": ts,
+        "waiting": name == "request_user_input",
+    }]
+
+
+def _codex_output(payload: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
+    call_id = str(payload.get("call_id") or "")
+    if not call_id:
+        return []
+    body = _codex_text(payload.get("output"))
+    code = _exit_code(body, _CODEX_EXIT_RE)
+    return [{
+        "kind": "tool_result",
+        "tool_use_id": call_id,
+        "content": _truncate(body, TOOL_RESULT_MAX),
+        "is_error": code is not None,
+        "exit": code,
+        "ts": ts,
+    }]
+
+
+def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert one record of a Codex rollout into 0 or more common chat events.
+
+    A text is in the file twice (`response_item` and `event_msg`/`item_completed`): the user's and the
+    CLI's texts are taken from `item_completed`, which leaves out the injected context records; calls
+    and results from `response_item`, which pairs them by `call_id`."""
+    if not isinstance(rec, dict):
+        return []
+    payload = rec.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    ts = _iso_ts(rec.get("timestamp"))
+    kind = rec.get("type")
+    ptype = payload.get("type")
+    if kind == "response_item":
+        if ptype in _CODEX_CALL_TYPES:
+            return _codex_call(payload, ts)
+        if ptype in _CODEX_OUTPUT_TYPES:
+            return _codex_output(payload, ts)
+        return []
+    if kind != "event_msg":
+        return []
+    if ptype == "task_started":
+        return [{"kind": "turn", "state": "start", "ts": ts}]
+    if ptype == "task_complete":
+        return [{"kind": "turn", "state": "end", "ts": ts}]
+    if ptype == "turn_aborted":
+        events: list[dict[str, Any]] = []
+        if payload.get("reason") == "interrupted":
+            events.append(_notice_event("interrupted", "Interrupted", "", "", ts))
+        events.append({"kind": "turn", "state": "end", "ts": ts})
+        return events
+    if ptype != "item_completed":
+        return []
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return []
+    itype = item.get("type")
+    text = _codex_text(item.get("content")).strip()
+    if itype == "UserMessage":
+        if not text:
+            return []
+        if text.startswith(CODEX_WAKE_PREFIX):
+            # A wake written by the team's own watcher: nearly every user record of a member.
+            rest = text[len(CODEX_WAKE_PREFIX):].lstrip(": ")
+            return [_notice_event("wake", CODEX_WAKE_PREFIX, _first_line(rest), _truncate(text, TOOL_RESULT_MAX), ts)]
+        return [{"kind": "user", "text": text, "ts": ts}]
+    if itype == "AgentMessage":
+        return [{"kind": "assistant", "text": text, "ts": ts}] if text else []
+    if itype == "HookPrompt":
+        return [_notice_event("hook", "Hook", _first_line(text), _truncate(text, TOOL_RESULT_MAX), ts)]
+    return []
+
+
+CODEX_CHAT_ADAPTER = ChatAdapter(
+    cli="codex",
+    transcript_root=codex_transcript_root,
+    find_transcript=codex_find_transcript,
+    make_parser=lambda: _RecordParser(codex_parse_record),
+    # Observed on codex 0.180.0: Enter while a turn runs holds the message until the next tool call
+    # and nothing is written until it is delivered; Esc interrupts and delivers it (sending the text
+    # again would deliver it twice); a held message cannot be taken back; Esc on a permission prompt
+    # declines the request.
+    input={
+        "queues": True,
+        "queue_reported": False,
+        "send_now": {"keys": "\x1b"},
+        "edit": None,
+        "stop": {"keys": "\x1b", "safe_on_prompt": False},
+    },
+)
+
+
+# --- agy: the conversation's transcript_full.jsonl ------------------------------------------------
+
+_AGY_LOG_NAMES = ("transcript_full.jsonl", "transcript.jsonl")
+_AGY_PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
+_AGY_BLOCK_RE = re.compile(r"<(USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>(.*?)</\1>", re.DOTALL)
+_AGY_MESSAGE_RE = re.compile(r"\A\[Message\]\s.*?\bsender=(\S+)\s.*?\bcontent=(.*)\Z", re.DOTALL)
+_AGY_EXIT_RE = re.compile(r"(?i)\bexited with code (-?\d+)")
+_AGY_SESSION_START = "The following system message was injected by a SessionStart hook:"
+_AGY_STOP_HOOK = "Stop hook blocked termination:"
+
+
+def agy_transcript_root() -> Path:
+    """Directory that holds every agy conversation: `$ANTIGRAVITY_APP_DATA_DIR/brain` when that is
+    set, else `~/.gemini` (the product directories with their `brain` are inside it), as `agy_transcript_path`."""
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser() / "brain"
+    return Path.home() / ".gemini"
+
+
+def agy_find_transcript(session_id: str | None = None, known_path: str | None = None) -> Path | None:
+    """The validated real path of an agy conversation's transcript, or None: `transcript_full.jsonl`
+    (nothing cut, arguments as JSON values) and else `transcript.jsonl` beside it. The session row
+    holds the conversation id and no path, so the file is found from the id."""
+    root_real = _resolved_root(agy_transcript_root())
+    sid = _clean_session_id(session_id)
+    if root_real is None or sid is None:
+        return None
+    places: list[Path] = []
+    if sid:
+        # The roots `agy_transcript_path` searches, without its need for the compact file.
+        if os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip():
+            brains = [root_real]
+        else:
+            brains = [root_real / prod / "brain" for prod in _AGY_PRODUCTS]
+        places = [brain / sid / ".system_generated" / "logs" for brain in brains]
+    else:
+        safe = _known_file(known_path, root_real)
+        if safe is not None and safe.name in _AGY_LOG_NAMES:
+            places = [safe.parent]
+    for logs in places:
+        for name in _AGY_LOG_NAMES:
+            safe = _is_safe_regular_under(logs / name, root_real)
+            if safe is not None:
+                return safe
+    return None
+
+
+def _agy_arg(value: Any) -> Any:
+    """An argument value: `transcript.jsonl` holds each as a JSON-encoded string, the full file as itself."""
+    if isinstance(value, str) and value[:1] in ('"', "[", "{"):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _agy_system_notice(content: str, ts: float | None) -> dict[str, Any]:
+    end = content.rfind("</SYSTEM_MESSAGE>")
+    start = content.rfind("<SYSTEM_MESSAGE>", 0, end) if end >= 0 else -1
+    inner = (content[start + len("<SYSTEM_MESSAGE>"):end] if start >= 0 else content).strip()
+    detail = _truncate(inner, TOOL_RESULT_MAX)
+    if inner.startswith(_AGY_SESSION_START):
+        return _notice_event("hook", "Session start", _first_line(inner[len(_AGY_SESSION_START):].strip()), detail, ts)
+    if inner.startswith(_AGY_STOP_HOOK):
+        return _notice_event("hook", "Stop hook", _first_line(inner[len(_AGY_STOP_HOOK):].strip()), detail, ts)
+    m = _AGY_MESSAGE_RE.match(inner)
+    if m:
+        body = m.group(2).strip()
+        lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+        if body.startswith("Task id ") and lines and "finished" in lines[0]:
+            return _notice_event("task", "Background task finished", lines[1] if len(lines) > 1 else "", detail, ts)
+        return _notice_event("message", "Agent message", _first_line(body), detail, ts)
+    return _notice_event("system", "System message", _first_line(inner), detail, ts)
+
+
+class AgyChatParser:
+    """Converts the records of an agy transcript into common chat events.
+
+    A tool call has no id. The calls of the `PLANNER_RESPONSE` at step `S` get the ids `agy-S-0`,
+    `agy-S-1`, ...; their results are the `GENERIC` records at the steps `S+1`, `S+2`, ... in order.
+    Any other record ends the pairing (a restart skips the calls that did not run)."""
+
+    def __init__(self) -> None:
+        self._base: int | None = None
+        self._count = 0
+
+    def feed(self, rec: dict[str, Any]) -> list[dict[str, Any]]:
+        if not isinstance(rec, dict):
+            return []
+        typ = rec.get("type")
+        step = rec.get("step_index")
+        ts = _iso_ts(rec.get("created_at"))
+        content = rec.get("content")
+        text = content if isinstance(content, str) else ""
+        if typ == "GENERIC":
+            base = self._base
+            if base is None or not isinstance(step, int) or isinstance(step, bool) or not base < step <= base + self._count:
+                return []
+            failed = rec.get("status") == "ERROR"
+            code = _exit_code(text, _AGY_EXIT_RE)
+            return [{
+                "kind": "tool_result",
+                "tool_use_id": f"agy-{base}-{step - base - 1}",
+                "content": _truncate(text, TOOL_RESULT_MAX),
+                "is_error": failed or code is not None,
+                "exit": code,
+                "ts": ts,
+            }]
+        self._base = None
+        self._count = 0
+        if typ == "USER_INPUT":
+            blocks = _AGY_BLOCK_RE.findall(text)
+            asked = "\n\n".join(body.strip() for tag, body in blocks if tag == "USER_REQUEST")
+            if not blocks:
+                asked = text.strip()
+            events: list[dict[str, Any]] = [{"kind": "turn", "state": "start", "ts": ts}]
+            if asked:
+                events.append({"kind": "user", "text": asked, "ts": ts})
+            return events
+        if typ == "SYSTEM_MESSAGE":
+            # An injected message starts a turn, as the user's does.
+            return [{"kind": "turn", "state": "start", "ts": ts}, _agy_system_notice(text, ts)]
+        if typ == "CHECKPOINT":
+            return [_notice_event("compaction", "Context compacted", "", _truncate(text.strip(), TOOL_RESULT_MAX), ts)]
+        if typ != "PLANNER_RESPONSE":
+            return []
+        events = []
+        if text.strip():
+            events.append({"kind": "assistant", "text": text.strip(), "ts": ts})
+        calls = rec.get("tool_calls")
+        calls = [c for c in calls if isinstance(c, dict)] if isinstance(calls, list) else []
+        if calls and isinstance(step, int) and not isinstance(step, bool):
+            self._base, self._count = step, len(calls)
+            for i, call in enumerate(calls):
+                name = str(call.get("name") or "tool")
+                raw = call.get("args")
+                args = {str(k): _agy_arg(v) for k, v in raw.items()} if isinstance(raw, dict) else raw
+                # The argument names differ by tool: the first text argument says what the call is about.
+                texts = [v for v in args.values() if isinstance(v, str) and v.strip()] if isinstance(args, dict) else []
+                events.append({
+                    "kind": "tool_call",
+                    "id": f"agy-{step}-{i}",
+                    "name": name,
+                    "summary": _one_line(texts[0]) if texts else _tool_summary(name, args),
+                    "input": _truncate(texts[0], TOOL_INPUT_MAX) if len(texts) == 1 == len(args or ()) else _format_tool_input(args),
+                    "ts": ts,
+                    "waiting": name == "ask_question",
+                })
+        elif not calls:
+            # A reply that calls no tool is the last step of its turn: the transcript has no other mark.
+            events.append({"kind": "turn", "state": "end", "ts": ts})
+        return events
+
+
+AGY_CHAT_ADAPTER = ChatAdapter(
+    cli="agy",
+    transcript_root=agy_transcript_root,
+    find_transcript=agy_find_transcript,
+    make_parser=AgyChatParser,
+    # Not established for agy: whether a message entered while a turn runs is held, and what Esc
+    # does to it or to the turn. Nothing is offered until that is observed on a session of its own.
+    input={"queues": None, "queue_reported": False, "send_now": None, "edit": None, "stop": None},
 )
 
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {
     "claude": CLAUDE_CHAT_ADAPTER,
+    "codex": CODEX_CHAT_ADAPTER,
+    "agy": AGY_CHAT_ADAPTER,
 }
 
 
@@ -493,11 +990,20 @@ def get_chat_adapter(cli: str | None) -> ChatAdapter | None:
 
 
 __all__ = [
+    "AGY_CHAT_ADAPTER",
+    "AgyChatParser",
     "CHAT_ADAPTERS",
     "CLAUDE_CHAT_ADAPTER",
+    "CODEX_CHAT_ADAPTER",
     "ChatAdapter",
+    "ChatParser",
+    "agy_find_transcript",
+    "agy_transcript_root",
     "claude_find_transcript",
     "claude_parse_record",
     "claude_transcript_root",
+    "codex_find_transcript",
+    "codex_parse_record",
+    "codex_transcript_root",
     "get_chat_adapter",
 ]
