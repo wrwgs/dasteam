@@ -1031,12 +1031,45 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tcard .tnote { padding: 0 0 4px; }
 .tcard:not(.sized) .tterm { height: 420px; }
 .tcard.sized .tterm { flex: 1 1 auto; min-height: 0; }
+.tcard:not(.sized) .tchat { height: 420px; }
+.tcard.sized .tchat { flex: 1 1 auto; min-height: 0; }
+.tchat { display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; box-sizing: border-box; overflow: hidden; }
+.tchat[hidden], .tterm[hidden] { display: none !important; }
+.tchat-log { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+.tchat-empty { color: var(--muted); font-size: 12px; padding: 8px 4px; }
+.tchat-msg { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.tchat-user { align-self: flex-end; max-width: 88%; background: color-mix(in srgb, var(--accent) 12%, var(--panel)); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); }
+.tchat-asst { align-self: stretch; background: var(--bg); }
+.tchat-role { font-size: 11px; font-weight: 650; color: var(--muted); margin-bottom: 2px; }
+.tchat-text { white-space: pre-wrap; margin: 0; }
+.tchat-md p { margin: 0.35em 0; } .tchat-md p:first-child { margin-top: 0; } .tchat-md p:last-child { margin-bottom: 0; }
+.tchat-md pre { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; overflow-x: auto; font-size: 12px; margin: 0.4em 0; }
+.tchat-md code { font-family: var(--mono); font-size: 12px; }
+.tchat-tool { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 12px; }
+.tchat-tool > summary { cursor: pointer; padding: 4px 8px; display: flex; align-items: baseline; gap: 6px; list-style-position: inside; }
+.tchat-tool > summary:hover { background: var(--hover); border-radius: 6px; }
+.tchat-tool-name { font-family: var(--mono); font-weight: 650; flex: none; }
+.tchat-tool-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-width: 0; }
+.tchat-tool-status { font-size: 11px; color: var(--muted); flex: none; }
+.tchat-tool.err > summary .tchat-tool-status { color: var(--red); font-weight: 650; }
+.tchat-tool-body { border-top: 1px solid var(--line); padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+.tchat-tool-label { font-size: 11px; color: var(--muted); font-weight: 600; }
+.tchat-tool-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 11.5px; max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px; }
+.tchat-form { display: flex; gap: 6px; align-items: flex-end; flex: none; border-top: 1px solid var(--line); padding-top: 6px; }
+.tchat-input { flex: 1 1 auto; min-height: 36px; max-height: 120px; resize: vertical; font: inherit; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--bg); color: var(--text); }
+.tchat-send { flex: none; border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 12px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.tchat-send:disabled { opacity: .5; cursor: default; }
+.tchat-wait { font-size: 12px; color: var(--red); font-weight: 600; padding: 2px 4px; flex: none; }
+.tchat-wait:empty { display: none; }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 .tbtns button.tmic { display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; min-height: 22px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 .tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
 .tbtns button.tfiles, .tbtns button.tmdbtn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
+.tbtns button.tchatbtn { display: inline-flex; align-items: center; justify-content: center; padding: 2px 8px; min-height: 22px; }
+.tbtns button.tchatbtn[hidden] { display: none; }
+.tbtns button.tchatbtn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .tbtns button.tmdbtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
 .tbtns .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .tbtns .tbtn-caret { font-size: 9px; line-height: 1; opacity: .75; }
@@ -6158,6 +6191,195 @@ document.addEventListener("keydown", ev => {
   if (ev.key === "Escape" && mdMenu.card && mdMenu.box.classList.contains("on")) { ev.preventDefault(); closeMdMenu(); }
 });
 window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
+// Chat view over a CLI session's transcript (pushed as JSON `{chat: ...}` frames on the same WebSocket).
+// Only shown where the bridge reports `chat.available === true` (Claude Code in this prototype).
+const CHAT_WAIT_TEXT = "waiting for you in the terminal";
+const CHAT_STICK_PX = 48;
+function termChatSafeMarkdown(text) {
+  const s = String(text || "");
+  if (typeof qMdReady !== "undefined" && qMdReady && typeof DOMPurify !== "undefined" && typeof questionMarkdownHtml === "function") {
+    const box = el("div", { class: "tchat-md qmd" });
+    box.innerHTML = questionMarkdownHtml(qMdReady, DOMPurify, s);
+    for (const a of box.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href") || "";
+      if (/^https?:/i.test(href)) { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
+    }
+    return box;
+  }
+  return el("div", { class: "tchat-text", text: s });
+}
+function termChatUpgradeMarkdown(c) {
+  if (!c || !c.chatEvents || !c.chatLog) return;
+  if (typeof qMdReady === "undefined" || !qMdReady || typeof DOMPurify === "undefined") return;
+  if (c.chatPane && !c.chatPane.hidden) termChatRenderAll(c);
+}
+function termChatBuildTool(ev, res) {
+  const statusText = res ? (res.is_error ? "error" : "done") : "running…";
+  const body = el("div", { class: "tchat-tool-body" });
+  if (ev.input) {
+    body.append(el("div", { class: "tchat-tool-label", text: "Input" }), el("pre", { class: "tchat-tool-pre", text: ev.input }));
+  }
+  if (res) {
+    body.append(el("div", { class: "tchat-tool-label", text: res.is_error ? "Error" : "Result" }), el("pre", { class: "tchat-tool-pre", text: res.content || "(empty)" }));
+  }
+  const summary = el("summary", {},
+    el("span", { class: "tchat-tool-name", text: ev.name || "tool" }),
+    el("span", { class: "tchat-tool-summary", text: ev.summary || "" }),
+    el("span", { class: "tchat-tool-status", text: statusText }));
+  return el("details", { class: "tchat-tool" + (res && res.is_error ? " err" : "") }, summary, body);
+}
+function termChatScrollStick(c) {
+  if (!c.chatLog || !c.chatStick) return;
+  if (typeof c.chatLog.scrollHeight === "number") c.chatLog.scrollTop = c.chatLog.scrollHeight;
+}
+function termChatRenderAll(c) {
+  if (!c.chatLog) return;
+  c.chatTools = Object.create(null);
+  const events = c.chatEvents || [];
+  if (!events.length) {
+    c.chatLog.replaceChildren(el("div", { class: "tchat-empty", text: "No transcript messages yet." }));
+    return;
+  }
+  const nodes = [];
+  for (const ev of events) {
+    const node = termChatAppendNode(c, ev);
+    if (node) nodes.push(node);
+  }
+  c.chatLog.replaceChildren(...nodes);
+  termChatScrollStick(c);
+}
+function termChatAppendNode(c, ev) {
+  if (!ev || typeof ev !== "object") return null;
+  if (ev.kind === "user") {
+    return el("div", { class: "tchat-msg tchat-user" },
+      el("div", { class: "tchat-role", text: "You" }),
+      el("div", { class: "tchat-text", text: String(ev.text || "") }));
+  }
+  if (ev.kind === "assistant") {
+    const body = termChatSafeMarkdown(ev.text);
+    if (typeof qMdReady !== "undefined" && !qMdReady && typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
+      loadQuestionMarkdown().then(() => termChatUpgradeMarkdown(c), () => {});
+    }
+    return el("div", { class: "tchat-msg tchat-asst" },
+      el("div", { class: "tchat-role", text: c.cli === "claude" ? "Claude" : (c.cli || "Assistant") }),
+      body);
+  }
+  if (ev.kind === "tool_call") {
+    const res = ev.id && c.chatResults ? c.chatResults[ev.id] : null;
+    const d = termChatBuildTool(ev, res);
+    if (ev.id) {
+      if (!c.chatTools) c.chatTools = Object.create(null);
+      c.chatTools[ev.id] = { ev, node: d };
+    }
+    return d;
+  }
+  if (ev.kind === "tool_result") {
+    const id = ev.tool_use_id;
+    if (id) {
+      if (!c.chatResults) c.chatResults = Object.create(null);
+      c.chatResults[id] = ev;
+      const entry = c.chatTools && c.chatTools[id];
+      if (entry && entry.node) {
+        const wasOpen = Boolean(entry.node.open);
+        const replacement = termChatBuildTool(entry.ev, ev);
+        if (wasOpen) replacement.open = true;
+        if (entry.node.parentNode && typeof entry.node.replaceWith === "function") entry.node.replaceWith(replacement);
+        entry.node = replacement;
+        return null;
+      }
+    }
+    return null;
+  }
+  return null;
+}
+function termChatReset(c) {
+  c.chatEvents = [];
+  c.chatResults = Object.create(null);
+  c.chatTools = Object.create(null);
+  if (c.chatLog) termChatRenderAll(c);
+}
+function termSetView(c, view) {
+  const toChat = view === "chat" && Boolean(c.chatAvailable);
+  c.view = toChat ? "chat" : "terminal";
+  if (c.host) c.host.hidden = toChat;
+  if (c.chatPane) c.chatPane.hidden = !toChat;
+  if (c.chatBtn) {
+    c.chatBtn.textContent = toChat ? "Terminal" : "Chat";
+    c.chatBtn.setAttribute("aria-pressed", String(toChat));
+    c.chatBtn.title = toChat ? "Switch back to the live terminal view" : "Switch to the transcript chat view";
+  }
+  if (toChat) {
+    termChatRenderAll(c);
+    termChatScrollStick(c);
+    if (c.chatInput && typeof c.chatInput.focus === "function") c.chatInput.focus();
+  } else {
+    if (c.xt) {
+      if (typeof termFit === "function") termFit(c);
+      if (typeof c.xt.focus === "function") c.xt.focus();
+    }
+  }
+}
+function termChatSend(c) {
+  if (!c.chatInput) return;
+  const text = String(c.chatInput.value || "");
+  if (!text.trim()) return;
+  if (!c.ws || c.ws.readyState !== 1) {
+    termNote(c, "detached: cannot send prompt right now", true);
+    return;
+  }
+  c.ws.send(new TextEncoder().encode(text + "\r"));
+  c.chatInput.value = "";
+  c.chatStick = true;
+}
+function termChatApply(c, msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (typeof msg.available === "boolean") {
+    c.chatAvailable = msg.available;
+    if (c.chatBtn) c.chatBtn.hidden = !c.chatAvailable;
+    if (!c.chatAvailable && c.view === "chat") termSetView(c, "terminal");
+  }
+  if (msg.reset) termChatReset(c);
+  if (Array.isArray(msg.events) && msg.events.length) {
+    if (!c.chatEvents) c.chatEvents = [];
+    const hadEmpty = c.chatEvents.length === 0;
+    for (const ev of msg.events) {
+      if (ev && ev.kind !== "tool_result") c.chatEvents.push(ev);
+      else if (ev && ev.tool_use_id) {
+        if (!c.chatResults) c.chatResults = Object.create(null);
+        c.chatResults[ev.tool_use_id] = ev;
+      }
+    }
+    if (c.chatLog && c.chatPane && !c.chatPane.hidden) {
+      if (hadEmpty || msg.reset) termChatRenderAll(c);
+      else {
+        for (const ev of msg.events) {
+          const node = termChatAppendNode(c, ev);
+          if (node) c.chatLog.append(node);
+        }
+        termChatScrollStick(c);
+      }
+    }
+  }
+  if (typeof msg.waiting === "boolean") {
+    const wasWaiting = Boolean(c.chatWaiting);
+    c.chatWaiting = msg.waiting;
+    if (c.chatWait) c.chatWait.textContent = msg.waiting ? CHAT_WAIT_TEXT : "";
+    if (msg.waiting && !wasWaiting) {
+      termNote(c, CHAT_WAIT_TEXT, true);
+      if (c.view === "chat") termSetView(c, "terminal");
+    } else if (!msg.waiting && wasWaiting && c.note && c.note.textContent === CHAT_WAIT_TEXT) {
+      termNote(c, "");
+    }
+  }
+}
+function termChatClear(c) {
+  c.chatAvailable = false;
+  c.chatWaiting = false;
+  if (c.chatBtn) c.chatBtn.hidden = true;
+  if (c.chatWait) c.chatWait.textContent = "";
+  if (c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
+  termSetView(c, "terminal");
+}
 // A member's terminal card (docs/dashboard.md, "Layout"): its header has the member's name, its team in the
 // all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
@@ -6165,6 +6387,7 @@ window.addEventListener("resize", () => { if (mdMenu.card) closeMdMenu(); });
 function termCard(topic, name) {
   const c = { topic, name, id: termId(topic, name.toLowerCase()), path: `term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`,
               cli: null, altScreen: null, onWheel: null, wheelAcc: 0,
+              view: "terminal", chatAvailable: false, chatWaiting: false, chatStick: true, chatEvents: [], chatResults: Object.create(null), chatTools: Object.create(null),
               shell: false, open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
@@ -6223,6 +6446,10 @@ function termCard(topic, name) {
       }
     },
   }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
+  c.chatBtn = el("button", { type: "button", class: "tchatbtn", text: "Chat", "aria-pressed": "false",
+    title: "Switch to the transcript chat view", hidden: true,
+    onclick: ev => { ev.stopPropagation(); termSetView(c, c.view === "chat" ? "terminal" : "chat"); } });
+  c.chatBtn.hidden = true;
   c.filesBtn = el("button", { type: "button", class: "tfiles", "aria-label": "Files", title: "browse the member's working directory",
     onclick: () => openDir(c, "", { btn: c.filesBtn }) }, cardGlyph("files"));
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", "aria-label": ".md files", "aria-haspopup": "menu", "aria-expanded": "false",
@@ -6234,11 +6461,26 @@ function termCard(topic, name) {
   c.heard = el("div", { class: "tnote tspeech" });
   c.mic = speechMic(c);
   c.host = el("div", { class: "tterm" });
+  c.chatWait = el("div", { class: "tchat-wait", role: "status" });
+  c.chatLog = el("div", { class: "tchat-log" });
+  c.chatLog.addEventListener("scroll", () => {
+    if (typeof c.chatLog.scrollHeight === "number") {
+      c.chatStick = (c.chatLog.scrollHeight - c.chatLog.scrollTop - c.chatLog.clientHeight) < CHAT_STICK_PX;
+    }
+  });
+  c.chatInput = el("textarea", { class: "tchat-input", rows: "2", placeholder: "Message… (Enter sends, Shift+Enter newline)",
+    onkeydown: ev => {
+      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); termChatSend(c); }
+    } });
+  c.chatSendBtn = el("button", { type: "button", class: "tchat-send", text: "Send", onclick: () => termChatSend(c) });
+  c.chatPane = el("div", { class: "tchat", hidden: true },
+    c.chatWait, c.chatLog, el("div", { class: "tchat-form" }, c.chatInput, c.chatSendBtn));
+  c.chatPane.hidden = true;
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.mdBtn, c.powerBtn, c.buttons.remove),
+      el("span", { class: "tbtns" }, c.chatBtn, c.mic, c.filesBtn, c.mdBtn, c.powerBtn, c.buttons.remove),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
-    el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
+    el("div", { class: "cbody" }, c.note, c.heard, c.host, c.chatPane), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
 }
@@ -6406,19 +6648,23 @@ function termConnect(c) {
             c.altScreen = ctl.alternate_on;
             termWheelSync(c);
           }
+          if (ctl && ctl.chat && typeof ctl.chat === "object" && typeof termChatApply === "function") {
+            termChatApply(c, ctl.chat);
+          }
         } catch (_err) {}
       }
       return;
     }
     if (c.xt) c.xt.write(new Uint8Array(e.data));
   };
-  ws.onclose = () => { if (c.ws === ws) { c.ws = null; c.altScreen = null; termWheelDetach(c); termLink(c, "close"); } };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; c.altScreen = null; termWheelDetach(c); if (typeof termChatClear === "function") termChatClear(c); termLink(c, "close"); } };
 }
 function termDrop(c) {
   const ws = c.ws;
   c.ws = null;
   c.altScreen = null;
   termWheelDetach(c);
+  if (typeof termChatClear === "function") termChatClear(c);
   if (ws) try { ws.close(); } catch (e) {}
 }
 // An event of a card's link, and what it calls for; the card says while it is detached.

@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ..adapters.chat import ChatAdapter, get_chat_adapter
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
@@ -65,6 +66,10 @@ SCREEN_INTERVAL_S = 120.0
 SCREEN_SETTLE_S = 1.0
 SCREEN_MIN_INTERVAL_S = 10.0
 UNRESPONSIVE_LOOKS = 3
+# Chat transcript tailing over an attached terminal's WebSocket.
+CHAT_POLL_S = 0.25
+CHAT_TAIL_BYTES = 256 * 1024
+CHAT_HISTORY_MAX = 80
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
 FILE_MAX = 1 << 20
@@ -498,6 +503,90 @@ def _clear_bridge_machine(
         )
     except Exception:
         pass
+
+
+def _parse_chat_lines(adapter: ChatAdapter, data: bytes) -> list[dict[str, Any]]:
+    """Parse complete JSONL lines into common chat events, skipping malformed lines."""
+    events: list[dict[str, Any]] = []
+    for raw_line in data.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            events.extend(adapter.parse_record(rec))
+    return events
+
+
+def _read_transcript_slice(
+    target: Path,
+    root_real: Path,
+    offset: int,
+    *,
+    tail_bytes: int = CHAT_TAIL_BYTES,
+    initial: bool = False,
+) -> tuple[tuple[int, int] | None, int, bytes]:
+    """Open `target` without following symlinks and read new complete `\n`-terminated lines.
+
+    Returns `(file_key, new_offset, complete_bytes)` where `file_key` is `(st_dev, st_ino)`.
+    Returns `(None, 0, b"")` if the file vanished or fails safety checks.
+    """
+    parent_fd: int | None = None
+    fd: int | None = None
+    try:
+        resolved = target.resolve(strict=True)
+        if not resolved.is_relative_to(root_real):
+            return None, 0, b""
+        parent_fd = open_directory(resolved.parent)
+        fd = os.open(resolved.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, 0, b""
+        key = (st.st_dev, st.st_ino)
+        size = st.st_size
+        if initial:
+            start = max(0, size - tail_bytes)
+            skip_partial = start > 0
+        else:
+            start = offset
+            skip_partial = False
+        if start >= size:
+            return key, start, b""
+        os.lseek(fd, start, os.SEEK_SET)
+        chunk = os.read(fd, tail_bytes)
+        if not chunk:
+            return key, start, b""
+        if skip_partial:
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                return key, start + len(chunk), b""
+            start += nl + 1
+            chunk = chunk[nl + 1:]
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            # Partial line still being written; leave offset unchanged until newline arrives.
+            return key, start, b""
+        complete = chunk[: last_nl + 1]
+        return key, start + len(complete), complete
+    except OSError:
+        return None, 0, b""
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _update_pending_questions(pending: set[str], events: list[dict[str, Any]]) -> None:
+    """Track unresolved `AskUserQuestion` tool call IDs across streamed events."""
+    for ev in events:
+        if ev.get("kind") == "tool_call" and ev.get("waiting") and ev.get("id"):
+            pending.add(str(ev["id"]))
+        elif ev.get("kind") == "tool_result" and ev.get("tool_use_id"):
+            pending.discard(str(ev["tool_use_id"]))
 
 
 class Bridge:
@@ -1396,7 +1485,162 @@ class Bridge:
         """Host-level directory listing for `/host/list`, confined to `_host_read_roots()`."""
         return _host_list(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
-    def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int, *, active: bool = True) -> None:
+    def _chat_target(self, member_name: str | None) -> tuple[ChatAdapter, str | None, str | None] | None:
+        """Resolve `(adapter, session_id, transcript_path)` for a local managed member, or None."""
+        if not member_name:
+            return None
+        try:
+            member = self.mg.member(member_name)
+        except Exception:
+            return None
+        if member.get("host"):
+            return None
+        adapter = get_chat_adapter(str(member.get("cli") or ""))
+        if adapter is None:
+            return None
+        session_id: str | None = None
+        transcript_path: str | None = None
+        try:
+            sess = self.store.get_session(agent=str(member["name"]))
+            if isinstance(sess, dict):
+                sid = sess.get("session_id")
+                tpath = sess.get("transcript_path")
+                session_id = str(sid) if sid else None
+                transcript_path = str(tpath) if tpath else None
+        except Exception:
+            pass
+        return adapter, session_id, transcript_path
+
+    def _chat_pane_waiting(self, member_name: str) -> bool:
+        """True when the bridge's pane-watch tracker already sees `permission` for `member_name`."""
+        want = member_name.lower()
+        for name, info in list(self._screens.items()):
+            if name.lower() == want and isinstance(info, dict) and info.get("state") == "permission":
+                return True
+        return False
+
+    def _tail_chat(
+        self,
+        ws: websocket.WebSocket,
+        stop: threading.Event,
+        member_name: str,
+        adapter: ChatAdapter,
+        session_id: str | None,
+        known_path: str | None,
+        *,
+        poll_s: float = CHAT_POLL_S,
+    ) -> None:
+        """Tail the attached member's transcript JSONL and push safe common events over `ws`."""
+        current_path: Path | None = None
+        current_key: tuple[int, int] | None = None
+        offset = 0
+        pending_questions: set[str] = set()
+        last_waiting: tuple[bool, str | None] | None = None
+        initialized = False
+        refresh_at = 0.0
+
+        def send_chat(payload: dict[str, Any]) -> bool:
+            try:
+                ws.send_text(json.dumps({"chat": payload}))
+                return True
+            except OSError:
+                return False
+
+        def compute_waiting() -> tuple[bool, str | None]:
+            if self._chat_pane_waiting(member_name):
+                return True, "permission"
+            if pending_questions:
+                return True, "question"
+            return False, None
+
+        while not stop.is_set() and not ws.ended.is_set():
+            now_m = time.monotonic()
+            if current_path is None or now_m >= refresh_at:
+                refresh_at = now_m + 2.0
+                if not session_id or not known_path:
+                    updated = self._chat_target(member_name)
+                    if updated is not None:
+                        _, sid, tpath = updated
+                        if sid:
+                            session_id = sid
+                        if tpath:
+                            known_path = tpath
+                found = adapter.find_transcript(session_id, known_path)
+                if found != current_path:
+                    current_path = found
+                    current_key = None
+                    offset = 0
+                    pending_questions.clear()
+                    initialized = False
+
+            events: list[dict[str, Any]] = []
+            reset = False
+            if current_path is not None:
+                try:
+                    root_real = adapter.transcript_root().resolve(strict=True)
+                except (OSError, RuntimeError):
+                    root_real = None
+                if root_real is not None:
+                    # Detect rotation or truncation before reading.
+                    try:
+                        st = os.stat(current_path)
+                        stat_key = (st.st_dev, st.st_ino)
+                        if not initialized or current_key != stat_key or st.st_size < offset:
+                            reset = True
+                            pending_questions.clear()
+                            offset = 0
+                            current_key = stat_key
+                            initialized = True
+                            new_key, offset, data = _read_transcript_slice(
+                                current_path, root_real, 0, initial=True,
+                            )
+                        else:
+                            new_key, offset, data = _read_transcript_slice(
+                                current_path, root_real, offset, initial=False,
+                            )
+                        if new_key is None:
+                            current_path = None
+                            current_key = None
+                            offset = 0
+                            initialized = False
+                        elif data:
+                            events = _parse_chat_lines(adapter, data)
+                            if reset and len(events) > CHAT_HISTORY_MAX:
+                                events = events[-CHAT_HISTORY_MAX:]
+                            _update_pending_questions(pending_questions, events)
+                    except OSError:
+                        current_path = None
+                        current_key = None
+                        offset = 0
+                        initialized = False
+
+            waiting_pair = compute_waiting()
+            if reset or events or waiting_pair != last_waiting:
+                waiting, wait_reason = waiting_pair
+                payload: dict[str, Any] = {
+                    "waiting": waiting,
+                    "wait_reason": wait_reason,
+                }
+                if reset:
+                    payload["reset"] = True
+                if events or reset:
+                    payload["events"] = events
+                if not send_chat(payload):
+                    return
+                last_waiting = waiting_pair
+
+            stop.wait(poll_s)
+
+    def attach(
+        self,
+        ws: websocket.WebSocket,
+        session: str,
+        cols: int,
+        rows: int,
+        *,
+        active: bool = True,
+        member_name: str | None = None,
+    ) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
         master, slave = pty.openpty()
         slave_tty = os.ttyname(slave)
@@ -1469,6 +1713,22 @@ class Bridge:
                 ws.send_text(json.dumps({"alternate_on": alt_on}))
             except OSError:
                 pass
+        chat_target = self._chat_target(member_name)
+        chat_stop = threading.Event()
+        chat_thread: threading.Thread | None = None
+        if chat_target is not None:
+            adapter, sid, tpath = chat_target
+            try:
+                ws.send_text(json.dumps({"chat": {"available": True, "cli": adapter.cli}}))
+            except OSError:
+                pass
+            chat_thread = threading.Thread(
+                target=self._tail_chat,
+                args=(ws, chat_stop, str(member_name), adapter, sid, tpath),
+                name=f"chat-{session}",
+                daemon=True,
+            )
+            chat_thread.start()
         reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
         reader.start()
         websocket.keepalive(ws)  # a dashboard gone silent ends this client too
@@ -1527,6 +1787,7 @@ class Bridge:
         except OSError:
             pass
         finally:
+            chat_stop.set()
             if proc.poll() is None:
                 proc.send_signal(signal.SIGHUP)  # this client detaches; the session runs on
             try:
@@ -1534,6 +1795,8 @@ class Bridge:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            if chat_thread is not None:
+                chat_thread.join(2)
             reader.join(5)
             os.close(master)
 
@@ -2234,14 +2497,16 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 self._json({"error": "not found"}, 404)
                 return
             if shell:
+                member_name: str | None = None
                 session = shell_session(int(shell.group(1)))
                 if session not in bridge.mg.tmux.panes():
                     self._json({"error": f"no plain shell shell-{shell.group(1)}"}, 404)
                     return
             else:
-                session = bridge.mg.tmux.session_name(m.group(1))
+                member_name = m.group(1)
+                session = bridge.mg.tmux.session_name(member_name)
                 if session is None:
-                    self._json({"error": f"no session {m.group(1)}"}, 404)
+                    self._json({"error": f"no session {member_name}"}, 404)
                     return
             params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
             try:
@@ -2254,7 +2519,7 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             except websocket.WebSocketError as e:
                 self._json({"error": str(e)}, e.status or 400)
                 return
-            bridge.attach(ws, session, cols, rows, active=active)
+            bridge.attach(ws, session, cols, rows, active=active, member_name=member_name)
 
         def do_POST(self) -> None:  # noqa: N802 (http.server API)
             self.close_connection = True
