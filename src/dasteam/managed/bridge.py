@@ -69,7 +69,13 @@ UNRESPONSIVE_LOOKS = 3
 # Chat transcript tailing over an attached terminal's WebSocket.
 CHAT_POLL_S = 0.25
 CHAT_TAIL_BYTES = 256 * 1024
+CHAT_LINE_MAX_BYTES = 16 * 1024 * 1024
 CHAT_HISTORY_MAX = 80
+_CHAT_SKIPPED_RECORD_EVENT: dict[str, Any] = {
+    "kind": "notice",
+    "text": "record too large, skipped",
+    "ts": None,
+}
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
 FILE_MAX = 1 << 20
@@ -527,52 +533,120 @@ def _read_transcript_slice(
     offset: int,
     *,
     tail_bytes: int = CHAT_TAIL_BYTES,
+    line_max_bytes: int = CHAT_LINE_MAX_BYTES,
     initial: bool = False,
-) -> tuple[tuple[int, int] | None, int, bytes]:
+    skipping: bool = False,
+) -> tuple[tuple[int, int] | None, int, bytes, int, bool]:
     """Open `target` without following symlinks and read new complete `\n`-terminated lines.
 
-    Returns `(file_key, new_offset, complete_bytes)` where `file_key` is `(st_dev, st_ino)`.
-    Returns `(None, 0, b"")` if the file vanished or fails safety checks.
+    Lines longer than `tail_bytes` are read across multiple chunks up to `line_max_bytes`.
+    A line exceeding `line_max_bytes` is discarded up to its terminating `\n`; the caller
+    should emit one notice per skipped line and pass the returned `skipping` flag back on
+    the next poll if the oversized line has not ended yet.
+
+    Returns `(file_key, new_offset, complete_bytes, skipped_lines, still_skipping)` where
+    `file_key` is `(st_dev, st_ino)`. Returns `(None, 0, b"", 0, False)` if the file
+    vanished or fails safety checks.
     """
     parent_fd: int | None = None
     fd: int | None = None
     try:
         resolved = target.resolve(strict=True)
         if not resolved.is_relative_to(root_real):
-            return None, 0, b""
+            return None, 0, b"", 0, False
         parent_fd = open_directory(resolved.parent)
         fd = os.open(resolved.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, 0, b""
+            return None, 0, b"", 0, False
         key = (st.st_dev, st.st_ino)
         size = st.st_size
         if initial:
             start = max(0, size - tail_bytes)
             skip_partial = start > 0
+            skipping = False
         else:
             start = offset
             skip_partial = False
         if start >= size:
-            return key, start, b""
+            return key, start, b"", 0, skipping
         os.lseek(fd, start, os.SEEK_SET)
-        chunk = os.read(fd, tail_bytes)
-        if not chunk:
-            return key, start, b""
-        if skip_partial:
-            nl = chunk.find(b"\n")
-            if nl < 0:
-                return key, start + len(chunk), b""
-            start += nl + 1
-            chunk = chunk[nl + 1:]
-        last_nl = chunk.rfind(b"\n")
-        if last_nl < 0:
-            # Partial line still being written; leave offset unchanged until newline arrives.
-            return key, start, b""
-        complete = chunk[: last_nl + 1]
-        return key, start + len(complete), complete
+        read_size = max(1, tail_bytes)
+        pos = start
+        buf = b""
+        skipped = 0
+        complete_parts: list[bytes] = []
+        pending = bytearray()
+        line_start = start
+
+        # On an initial tail starting mid-file (or resuming after an oversized line),
+        # discard bytes until the next newline without buffering them.
+        if skip_partial or skipping:
+            while True:
+                chunk = os.read(fd, read_size)
+                if not chunk:
+                    return key, pos, b"", 0, skipping
+                nl = chunk.find(b"\n")
+                if nl < 0:
+                    pos += len(chunk)
+                    continue
+                pos += len(chunk)
+                buf = chunk[nl + 1:]
+                line_start = pos - len(buf)
+                skipping = False
+                break
+
+        while True:
+            if not buf:
+                buf = os.read(fd, read_size)
+                if not buf:
+                    # EOF: keep offset at line_start so a partial line under the cap is retried.
+                    return key, line_start, b"".join(complete_parts), skipped, skipping
+                pos += len(buf)
+
+            if skipping:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    line_start = pos
+                    buf = b""
+                    continue
+                skipping = False
+                line_start = pos - len(buf) + nl + 1
+                buf = buf[nl + 1:]
+                continue
+
+            nl = buf.find(b"\n")
+            if nl >= 0:
+                end_of_line = pos - len(buf) + nl + 1
+                if pending:
+                    pending.extend(buf[: nl + 1])
+                    if len(pending) > line_max_bytes:
+                        skipped += 1
+                    else:
+                        complete_parts.append(bytes(pending))
+                    pending.clear()
+                else:
+                    line = buf[: nl + 1]
+                    if len(line) > line_max_bytes:
+                        skipped += 1
+                    else:
+                        complete_parts.append(line)
+                line_start = end_of_line
+                buf = buf[nl + 1:]
+                continue
+
+            # No newline in `buf`; accumulate until newline, EOF, or cap.
+            if len(pending) + len(buf) > line_max_bytes:
+                pending.clear()
+                skipped += 1
+                skipping = True
+                line_start = pos
+                buf = b""
+                continue
+            pending.extend(buf)
+            buf = b""
     except OSError:
-        return None, 0, b""
+        return None, 0, b"", 0, False
     finally:
         if fd is not None:
             os.close(fd)
@@ -1534,6 +1608,7 @@ class Bridge:
         current_path: Path | None = None
         current_key: tuple[int, int] | None = None
         offset = 0
+        skipping_line = False
         pending_questions: set[str] = set()
         last_waiting: tuple[bool, str | None] | None = None
         initialized = False
@@ -1570,6 +1645,7 @@ class Bridge:
                     current_path = found
                     current_key = None
                     offset = 0
+                    skipping_line = False
                     pending_questions.clear()
                     initialized = False
 
@@ -1589,22 +1665,27 @@ class Bridge:
                             reset = True
                             pending_questions.clear()
                             offset = 0
+                            skipping_line = False
                             current_key = stat_key
                             initialized = True
-                            new_key, offset, data = _read_transcript_slice(
+                            new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
                                 current_path, root_real, 0, initial=True,
                             )
                         else:
-                            new_key, offset, data = _read_transcript_slice(
-                                current_path, root_real, offset, initial=False,
+                            new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
+                                current_path, root_real, offset, initial=False, skipping=skipping_line,
                             )
                         if new_key is None:
                             current_path = None
                             current_key = None
                             offset = 0
+                            skipping_line = False
                             initialized = False
-                        elif data:
-                            events = _parse_chat_lines(adapter, data)
+                        elif data or skipped:
+                            if data:
+                                events = _parse_chat_lines(adapter, data)
+                            for _ in range(skipped):
+                                events.append(dict(_CHAT_SKIPPED_RECORD_EVENT))
                             if reset and len(events) > CHAT_HISTORY_MAX:
                                 events = events[-CHAT_HISTORY_MAX:]
                             _update_pending_questions(pending_questions, events)
@@ -1612,6 +1693,7 @@ class Bridge:
                         current_path = None
                         current_key = None
                         offset = 0
+                        skipping_line = False
                         initialized = False
 
             waiting_pair = compute_waiting()

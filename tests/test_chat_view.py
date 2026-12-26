@@ -214,27 +214,33 @@ class TestBridgeChatTailing(unittest.TestCase):
             f.write_text(line1, encoding="utf-8")
 
             root_real = root.resolve()
-            key, off, data = _read_transcript_slice(f, root_real, 0, initial=True)
+            key, off, data, skipped, skipping = _read_transcript_slice(f, root_real, 0, initial=True)
             self.assertIsNotNone(key)
             self.assertEqual(off, len(line1.encode()))
+            self.assertEqual(skipped, 0)
+            self.assertFalse(skipping)
             self.assertEqual(len(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)), 1)
 
             # Append a partial line without trailing newline: offset must not advance.
             partial = '{"type":"assistant","message":{"con'
             with f.open("a", encoding="utf-8") as fh:
                 fh.write(partial)
-            key2, off2, data2 = _read_transcript_slice(f, root_real, off, initial=False)
+            key2, off2, data2, skipped2, skipping2 = _read_transcript_slice(f, root_real, off, initial=False)
             self.assertEqual(key2, key)
             self.assertEqual(off2, off)
             self.assertEqual(data2, b"")
+            self.assertEqual(skipped2, 0)
+            self.assertFalse(skipping2)
 
             # Finish the line.
             rest = 'tent":"two"}}\n'
             with f.open("a", encoding="utf-8") as fh:
                 fh.write(rest)
-            key3, off3, data3 = _read_transcript_slice(f, root_real, off2, initial=False)
+            key3, off3, data3, skipped3, skipping3 = _read_transcript_slice(f, root_real, off2, initial=False)
             self.assertEqual(key3, key)
             self.assertGreater(off3, off2)
+            self.assertEqual(skipped3, 0)
+            self.assertFalse(skipping3)
             evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data3)
             self.assertEqual(len(evs), 1)
             self.assertEqual(evs[0]["text"], "two")
@@ -244,7 +250,97 @@ class TestBridgeChatTailing(unittest.TestCase):
             outside.write_text(line1, encoding="utf-8")
             bad = root / "bad.jsonl"
             bad.symlink_to(outside)
-            self.assertEqual(_read_transcript_slice(bad, root_real, 0, initial=True), (None, 0, b""))
+            self.assertEqual(_read_transcript_slice(bad, root_real, 0, initial=True), (None, 0, b"", 0, False))
+
+    def test_read_transcript_slice_large_line_and_cap_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "projects"
+            root.mkdir()
+            root_real = root.resolve()
+
+            # 1 MiB line between two normal lines (live poll).
+            f = root / "large.jsonl"
+            normal1 = json.dumps({"type": "user", "message": {"content": "before"}}) + "\n"
+            big_text = "A" * (1024 * 1024)
+            big_line = json.dumps({"type": "assistant", "message": {"content": big_text}}) + "\n"
+            normal2 = json.dumps({"type": "user", "message": {"content": "after"}}) + "\n"
+            f.write_text(normal1, encoding="utf-8")
+            key, off, data, skipped, skipping = _read_transcript_slice(f, root_real, 0, initial=True)
+            self.assertEqual(skipped, 0)
+            self.assertFalse(skipping)
+            self.assertEqual(_parse_chat_lines(CLAUDE_CHAT_ADAPTER, data)[0]["text"], "before")
+
+            with f.open("a", encoding="utf-8") as fh:
+                fh.write(big_line + normal2)
+            key2, off2, data2, skipped2, skipping2 = _read_transcript_slice(f, root_real, off, initial=False)
+            self.assertEqual(key2, key)
+            self.assertEqual(off2, f.stat().st_size)
+            self.assertEqual(skipped2, 0)
+            self.assertFalse(skipping2)
+            evs = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data2)
+            self.assertEqual([len(e["text"]) for e in evs], [len(big_text), len("after")])
+            self.assertEqual(evs[1]["text"], "after")
+
+            # Initial tail starting inside a >256 KiB line skips to its newline and parses what follows.
+            f_init = root / "init_mid.jsonl"
+            tail_after = json.dumps({"type": "user", "message": {"content": "tail-after"}}) + "\n"
+            f_init.write_text(normal1 + big_line + tail_after, encoding="utf-8")
+            _, off_i, data_i, skipped_i, skipping_i = _read_transcript_slice(f_init, root_real, 0, initial=True)
+            self.assertEqual(off_i, f_init.stat().st_size)
+            self.assertEqual(skipped_i, 0)
+            self.assertFalse(skipping_i)
+            evs_i = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i)
+            self.assertEqual([e["text"] for e in evs_i], ["tail-after"])
+
+            # Initial tail with a smaller chunk size still lands inside big_line and recovers tail_after.
+            _, off_i2, data_i2, skipped_i2, skipping_i2 = _read_transcript_slice(
+                f_init, root_real, 0, tail_bytes=64 * 1024, initial=True,
+            )
+            self.assertEqual(off_i2, f_init.stat().st_size)
+            self.assertEqual(skipped_i2, 0)
+            self.assertFalse(skipping_i2)
+            # First read starts inside big_line (last 64 KiB contains only the end of big_line + tail_after).
+            evs_i2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_i2)
+            self.assertEqual([e["text"] for e in evs_i2], ["tail-after"])
+
+            # Line exceeding the 16 MiB cap is skipped and emits skipped=1 while following line parses.
+            f_huge = root / "huge.jsonl"
+            huge_line = json.dumps({"type": "assistant", "message": {"content": "B" * (17 * 1024 * 1024)}}) + "\n"
+            f_huge.write_text(normal1, encoding="utf-8")
+            _, off_h, _, _, _ = _read_transcript_slice(f_huge, root_real, 0, initial=True)
+            with f_huge.open("a", encoding="utf-8") as fh:
+                fh.write(huge_line + normal2)
+            _, off_h2, data_h2, skipped_h2, skipping_h2 = _read_transcript_slice(f_huge, root_real, off_h, initial=False)
+            self.assertEqual(off_h2, f_huge.stat().st_size)
+            self.assertEqual(skipped_h2, 1)
+            self.assertFalse(skipping_h2)
+            evs_h2 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_h2)
+            self.assertEqual([e["text"] for e in evs_h2], ["after"])
+
+            # Oversized line split across polls emits skipped=1 once and resumes cleanly on newline.
+            f_split = root / "split.jsonl"
+            f_split.write_text(normal1, encoding="utf-8")
+            _, off_s, _, _, _ = _read_transcript_slice(f_split, root_real, 0, initial=True)
+            with f_split.open("a", encoding="utf-8") as fh:
+                fh.write('{"type":"assistant","message":{"content":"' + ("C" * (17 * 1024 * 1024)))
+            _, off_s2, data_s2, skipped_s2, skipping_s2 = _read_transcript_slice(
+                f_split, root_real, off_s, initial=False, skipping=False,
+            )
+            self.assertEqual(off_s2, f_split.stat().st_size)
+            self.assertEqual(data_s2, b"")
+            self.assertEqual(skipped_s2, 1)
+            self.assertTrue(skipping_s2)
+
+            with f_split.open("a", encoding="utf-8") as fh:
+                fh.write('"}}\n' + normal2)
+            _, off_s3, data_s3, skipped_s3, skipping_s3 = _read_transcript_slice(
+                f_split, root_real, off_s2, initial=False, skipping=skipping_s2,
+            )
+            self.assertEqual(off_s3, f_split.stat().st_size)
+            self.assertEqual(skipped_s3, 0)
+            self.assertFalse(skipping_s3)
+            evs_s3 = _parse_chat_lines(CLAUDE_CHAT_ADAPTER, data_s3)
+            self.assertEqual([e["text"] for e in evs_s3], ["after"])
 
     def test_tail_chat_live_waiting_and_rotation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -323,6 +419,57 @@ class TestBridgeChatTailing(unittest.TestCase):
                     )
                     last_reset = [m["chat"] for m in msgs if m["chat"].get("reset")][-1]
                     self.assertEqual(last_reset["events"][0]["text"], "rotated")
+                finally:
+                    stop.set()
+                    th.join(2)
+
+    def test_tail_chat_skips_oversized_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "claude"
+            proj = cfg_dir / "projects" / "p"
+            proj.mkdir(parents=True)
+            tfile = proj / "sess_big.jsonl"
+            tfile.write_text(
+                json.dumps({"type": "user", "message": {"content": "start"}}) + "\n",
+                encoding="utf-8",
+            )
+            bridge = self._bare_bridge(
+                {"name": "Alpha", "cli": "claude", "host": None},
+                {"session_id": "sess_big", "transcript_path": str(tfile)},
+            )
+            ws = FakeWS()
+            stop = threading.Event()
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg_dir)}):
+                th = threading.Thread(
+                    target=bridge._tail_chat,
+                    args=(ws, stop, "Alpha", CLAUDE_CHAT_ADAPTER, "sess_big", str(tfile)),
+                    kwargs={"poll_s": 0.03},
+                    daemon=True,
+                )
+                th.start()
+                try:
+                    ws.wait_for(lambda ms: any(m.get("chat", {}).get("reset") for m in ms))
+                    with tfile.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({
+                            "type": "assistant",
+                            "message": {"content": "X" * (17 * 1024 * 1024)},
+                        }) + "\n")
+                        fh.write(json.dumps({
+                            "type": "user",
+                            "message": {"content": "recovered"},
+                        }) + "\n")
+                    msgs = ws.wait_for(
+                        lambda ms: any(
+                            ev.get("text") == "recovered"
+                            for m in ms
+                            for ev in m.get("chat", {}).get("events", [])
+                        )
+                    )
+                    all_events = [ev for m in msgs for ev in m.get("chat", {}).get("events", [])]
+                    notices = [ev for ev in all_events if ev.get("kind") == "notice"]
+                    self.assertEqual(len(notices), 1)
+                    self.assertEqual(notices[0]["text"], "record too large, skipped")
+                    self.assertTrue(any(ev.get("text") == "recovered" for ev in all_events))
                 finally:
                     stop.set()
                     th.join(2)
@@ -437,6 +584,15 @@ assert.equal(c.chatBtn.getAttribute("aria-pressed"), "true");
 const asstText = c.chatLog.all().find(n => n.className === "tchat-text" && n.textContent.includes("<script>"));
 assert.ok(asstText, "assistant unsafe text must be rendered as textContent");
 assert.equal(asstText.innerHTML, undefined);
+
+// Notice event renders safely as plain text.
+T.termChatApply(c, {
+  events: [{ kind: "notice", text: "record too large, skipped" }],
+  waiting: false,
+});
+const noticeEl = c.chatLog.all().find(n => n.className === "tchat-empty" && n.textContent === "record too large, skipped");
+assert.ok(noticeEl, "notice event must render as plain text");
+assert.equal(noticeEl.innerHTML, undefined);
 
 // Tool call starts folded (open === false) and updates in place with result.
 let details = c.chatLog.all().find(n => n.tag === "details");

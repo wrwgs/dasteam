@@ -6290,6 +6290,9 @@ function termChatAppendNode(c, ev) {
     }
     return null;
   }
+  if (ev.kind === "notice") {
+    return el("div", { class: "tchat-empty", text: String(ev.text || "") });
+  }
   return null;
 }
 function termChatReset(c) {
