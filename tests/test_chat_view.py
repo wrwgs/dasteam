@@ -1216,6 +1216,14 @@ class TestBridgeChatTailing(unittest.TestCase):
             ],
         )
         self.assertEqual((rows[0]["task"], rows[0]["thread"], rows[0]["ts"]), (7, 1, 1001.0))
+        # Both ends, whatever the direction: the sender, and everyone addressed (the member too, once).
+        self.assertEqual([(r["from"], r["to"], r["from_team"]) for r in rows[:5]],
+                         [("Venus", ["Mars"], None), ("Venus", ["Mars", "Neptune"], None), ("Mars", ["Venus"], None),
+                          ("Venus", ["Neptune", "mars"], None), ("Mars", ["Venus", "Neptune"], None)])
+        # A mail of another team names it; one of the member's own team does not.
+        other = _chat_mail_rows([{**msg(9, "Nestor", ["Mars"]), "topic": "alpha", "origin_topic": "perf"},
+                                 {**msg(10, "Venus", ["Mars"]), "topic": "alpha", "origin_topic": None}], "Mars")
+        self.assertEqual([r["from_team"] for r in other], ["perf", None])
         self.assertEqual((len(rows[3]["body"]), rows[3]["body_cut"], rows[0]["body_cut"]), (CHAT_MAIL_BODY_MAX, True, False))
         json.dumps(rows)
 
@@ -1751,18 +1759,33 @@ assert.equal(find(z, "tchat-queued")[0].shownText, "hm Sending…");
     { id: 52, dir: "out", who: ["Venus", "Neptune"], kind: "result", subject: "Got it", body: "ok", ts: 113, thread: 44, state: "acked", ref: null, by: ["Venus"] },
     { id: 53, dir: "in", who: ["Saturn"], kind: "review", subject: "PR 474", body: "b", ts: 140, state: "waiting", ref: null, by: [] },
     { id: 54, dir: "out", who: ["Saturn"], kind: "note", subject: "plain", body: "b", ts: 141, state: "", ref: null, by: [] },
+    // As the bridge gives them now: both ends, whatever the direction, and the sender's team when it is another.
+    { id: 55, dir: "in", who: ["Nestor"], from: "Nestor", from_team: "perf", to: ["Pluto", "Venus"], kind: "decision", subject: "ruled", body: "b", ts: 142, state: "", ref: null, by: [] },
+    { id: 56, dir: "out", who: ["Venus", "Mars", "Saturn", "Neptune", "*"], from: "Pluto", from_team: null, to: ["Venus", "Mars", "Saturn", "Neptune", "*"], kind: "note",
+      subject: "to many", body: "b", ts: 143, state: "", ref: null, by: [] },
   ];
   T.termChatApply(m, { mail });
   // By time: #51 before the tools; the `msg send` call whose result names #52 has left the group, and #52
   // stands in its place, splitting the group; a `msg` call for a mail that is no row and a call that only
   // prints the number stay. Mail older than the history is left out.
-  assert.deepEqual(rows(), ["tchat-asst", "tchat-mail#51", "tchat-tools", "tchat-mail#52", "tchat-tools", "tchat-asst", "tchat-mail#53", "tchat-mail#54"]);
+  assert.deepEqual(rows(), ["tchat-asst", "tchat-mail#51", "tchat-tools", "tchat-mail#52", "tchat-tools", "tchat-asst", "tchat-mail#53", "tchat-mail#54", "tchat-mail#55", "tchat-mail#56"]);
   assert.deepEqual(groupN(), ["1", "2"]);
   const mails = find(m, "tchat-mail");
-  const meta = n => n.children[0].children[1].children[0].children.map(x => x.textContent);
-  assert.deepEqual(meta(mails[0]).slice(0, 3), ["From Venus", "request", "#51"]);
-  assert.deepEqual(meta(mails[1]).slice(0, 3), ["To Venus, Neptune", "result", "#52"]);
-  assert.equal(mails[0].attrs["aria-label"], "Team mail From Venus");
+  const meta = n => n.children[0].children[1].children[0].children.map(x => x.textContent || x.children.map(y => y.textContent).join(""));
+  // Both ends are always named, the sender first: a mail that came in names the member as its recipient,
+  // one that went out as its sender (a row of a bridge that gives only the other end, `who`, too).
+  assert.deepEqual(meta(mails[0]).slice(0, 3), ["Venus → Pluto", "request", "#51"]);
+  assert.deepEqual(meta(mails[1]).slice(0, 3), ["Pluto → Venus, Neptune", "result", "#52"]);
+  assert.equal(mails[0].attrs["aria-label"], "Team mail Venus → Pluto");
+  // The member's own name is muted and the other party is marked; a sender of another team has its team.
+  const ends = n => n.children[0].children[1].children[0].children[0].children.filter(x => x.className).map(x => [x.className.replace("tchat-mail-", ""), x.textContent]);
+  assert.deepEqual(ends(mails[0]), [["end", "Venus"], ["arrow", " → "], ["end is-me", "Pluto"]]);
+  assert.deepEqual(ends(mails[4]), [["end", "Nestor"], ["team", " · perf"], ["arrow", " → "], ["end is-me", "Pluto"], ["end", "Venus"]]);
+  assert.equal(meta(mails[4])[0], "Nestor · perf → Pluto, Venus");
+  // More than three recipients: the first two and how many more; the tooltip and the label name them all.
+  assert.equal(meta(mails[5])[0], "Pluto → Venus, Mars +3");
+  assert.equal(mails[5].children[0].children[1].children[0].children[0].title, "Pluto → Venus, Mars, Saturn, Neptune, everyone");
+  assert.equal(mails[5].attrs["aria-label"], "Team mail Pluto → Venus, Mars, Saturn, Neptune, everyone");
   assert.deepEqual(find(m, "tchat-mail-chip").map(n => [n.textContent, n.className.includes("is-answered")]),
     [["answered #52", true], ["acked by Venus", false], ["waiting", false]]);
   // Subject and body are text, never markup; the body opens on a click and stays open over a new frame.

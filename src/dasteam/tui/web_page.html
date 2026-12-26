@@ -1126,7 +1126,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-mail-head > .tchat-ico { color: var(--cyan); flex: none; }
 .tchat-mail-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .tchat-mail-meta { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: var(--tchat-soft); white-space: nowrap; overflow: hidden; }
-.tchat-mail-who { color: color-mix(in srgb, var(--cyan) 60%, var(--text)); font-weight: 650; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-mail-who { color: var(--tchat-soft); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-mail-end { color: color-mix(in srgb, var(--accent) 80%, var(--text)); font-weight: 650; }
+.tchat-mail-end.is-me { color: var(--tchat-soft); font-weight: 500; }
 .tchat-mail-id, .tchat-mail-time { font-family: var(--mono); flex: none; }
 .tchat-mail-kind { flex: none; }
 .tchat-mail-subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -6545,9 +6547,32 @@ function termChatElapsed(sec) {
 }
 // Team mail rows (the bridge's `mail` frame: the attached member's own mail, oldest first).
 const CHAT_MSG_CALL = /(^|[\s;&|(])msg\s+(send|wait|check|read|ack)\b/;
-function termChatMailTitle(m) {
-  const who = (Array.isArray(m.who) ? m.who : []).map(String).filter(Boolean);
-  return (m.dir === "out" ? "To " : "From ") + (who.length > 3 ? who.slice(0, 3).join(", ") + " +" + (who.length - 3) : who.join(", ") || "?");
+// Both ends of a mail row, whatever its direction: the sender (with its team when it is another
+// team's) and everyone addressed. A bridge older than `from`/`to` gives only the other end (`who`):
+// the card's member is then the end it left out.
+function termChatMailEnds(c, m) {
+  const names = v => (Array.isArray(v) ? v : []).map(String).filter(Boolean), me = String((c && c.name) || "");
+  const who = names(m.who), given = typeof m.from === "string" && m.from;
+  const from = given ? m.from : m.dir === "out" ? me : who[0] || "?";
+  const to = given ? names(m.to) : m.dir === "out" ? who : [me].filter(Boolean);
+  return { from, team: given && m.from_team ? String(m.from_team) : "", to: to.length ? to : ["?"], me: me.toLowerCase() };
+}
+const termChatMailName = n => n === "*" ? "everyone" : n;
+// "Venus → Mars, Neptune": up to three recipients by name, more as the first two and how many more.
+function termChatMailTitle(c, m, all) {
+  const e = termChatMailEnds(c, m), to = e.to.map(termChatMailName);
+  return e.from + (e.team ? " · " + e.team : "") + " → " + (all || to.length <= 3 ? to.join(", ") : to.slice(0, 2).join(", ") + " +" + (to.length - 2));
+}
+// The same as nodes: the card's member muted (`is-me`), the other party in the accent colour; the
+// tooltip names every recipient.
+function termChatMailWho(c, m) {
+  const e = termChatMailEnds(c, m), end = n => el("span", { class: "tchat-mail-end" + (n.toLowerCase() === e.me ? " is-me" : ""), text: termChatMailName(n) });
+  const shown = e.to.length <= 3 ? e.to : e.to.slice(0, 2), kids = [end(e.from)];
+  if (e.team) kids.push(el("span", { class: "tchat-mail-team", text: " · " + e.team }));
+  kids.push(el("span", { class: "tchat-mail-arrow", "aria-hidden": "true", text: " → " }));
+  shown.forEach((n, i) => { if (i) kids.push(el("span", { text: ", " })); kids.push(end(n)); });
+  if (shown.length < e.to.length) kids.push(el("span", { class: "tchat-mail-more", text: " +" + (e.to.length - shown.length) }));
+  return el("span", { class: "tchat-mail-who", title: termChatMailTitle(c, m, true) }, kids);
 }
 function termChatMailChip(m) {
   if (m.state === "answered") return "answered" + (m.ref ? " #" + m.ref : "");
@@ -6585,11 +6610,11 @@ function termChatMailNode(c, m) {
     ico,
     el("span", { class: "tchat-mail-col" },
       el("span", { class: "tchat-mail-meta" },
-        el("span", { class: "tchat-mail-who", text: termChatMailTitle(m) }), el("span", { class: "tchat-mail-kind", text: String(m.kind || "") }),
+        termChatMailWho(c, m), el("span", { class: "tchat-mail-kind", text: String(m.kind || "") }),
         el("span", { class: "tchat-mail-id", text: "#" + m.id }), el("span", { class: "tchat-mail-time", text: termChatClock(m.ts) })),
       el("span", { class: "tchat-mail-subject", text: String(m.subject || "") })),
     chipText ? el("span", { class: "tchat-mail-chip" + (m.state === "answered" ? " is-answered" : ""), text: chipText }) : null);
-  const node = el("div", { class: "tchat-mail", role: "group", "aria-label": "Team mail " + termChatMailTitle(m) }, head, body);
+  const node = el("div", { class: "tchat-mail", role: "group", "aria-label": "Team mail " + termChatMailTitle(c, m, true) }, head, body);
   node.setAttribute("data-mail-id", String(m.id));
   return node;
 }
