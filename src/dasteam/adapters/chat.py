@@ -821,12 +821,17 @@ _AGY_STOP_HOOK = "Stop hook blocked termination:"
 
 
 def agy_transcript_root() -> Path:
-    """Directory that holds every agy conversation: `$ANTIGRAVITY_APP_DATA_DIR/brain` when that is
-    set, else `~/.gemini` (the product directories with their `brain` are inside it), as `agy_transcript_path`."""
+    """The directory that holds agy's conversations: `$ANTIGRAVITY_APP_DATA_DIR/brain` when that is
+    set, else the first `~/.gemini/<product>/brain` that exists, in `agy_transcript_path`'s order.
+
+    The root is the `brain` directory itself, not `~/.gemini` above it: a host may keep `brain` as a
+    symlink to shared storage, and a transcript is then under the link's target, outside `~/.gemini`.
+    Transcripts are confined to the resolved root, so the root must be what the link points to."""
     env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser() / "brain"
-    return Path.home() / ".gemini"
+    brains = [Path.home() / ".gemini" / prod / "brain" for prod in _AGY_PRODUCTS]
+    return next((b for b in brains if b.is_dir()), brains[0])
 
 
 def agy_find_transcript(session_id: str | None = None, known_path: str | None = None) -> Path | None:
@@ -839,12 +844,7 @@ def agy_find_transcript(session_id: str | None = None, known_path: str | None = 
         return None
     places: list[Path] = []
     if sid:
-        # The roots `agy_transcript_path` searches, without its need for the compact file.
-        if os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip():
-            brains = [root_real]
-        else:
-            brains = [root_real / prod / "brain" for prod in _AGY_PRODUCTS]
-        places = [brain / sid / ".system_generated" / "logs" for brain in brains]
+        places = [root_real / sid / ".system_generated" / "logs"]
     else:
         safe = _known_file(known_path, root_real)
         if safe is not None and safe.name in _AGY_LOG_NAMES:

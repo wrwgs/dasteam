@@ -719,8 +719,46 @@ class TestChatAdaptersTable(unittest.TestCase):
                 path.unlink()
                 self.assertEqual(agy_find_transcript(SCENE_SID, None), compact.resolve())
 
+        # A host may keep `~/.gemini/<product>/brain` as a symlink to shared storage: the transcript is
+        # then outside `~/.gemini`, and is still the member's (the root is the brain the link points to).
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            shared = Path(tmp) / "state" / "brain"
+            logs = shared / SCENE_SID / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            (home / ".gemini" / "antigravity-cli" / "brain").symlink_to(shared)
+            full = logs / "transcript_full.jsonl"
+            full.write_text("{}\n", encoding="utf-8")
+            outside = Path(tmp) / "elsewhere.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            (shared / "other" / ".system_generated" / "logs").mkdir(parents=True)
+            (shared / "other" / ".system_generated" / "logs" / "transcript_full.jsonl").symlink_to(outside)
+            env = {k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_APP_DATA_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("pathlib.Path.home", return_value=home):
+                root = CHAT_ADAPTERS["agy"].transcript_root()
+                self.assertEqual(root, home / ".gemini" / "antigravity-cli" / "brain")
+                found = agy_find_transcript(SCENE_SID, None)
+                self.assertEqual(found, full.resolve())
+                # What the bridge reads with: the file is inside the resolved root.
+                self.assertTrue(found.is_relative_to(root.resolve(strict=True)))
+                key, _, data, _, _ = _read_transcript_slice(found, root.resolve(strict=True), 0, initial=True)
+                self.assertIsNotNone(key)
+                self.assertEqual(data, b"{}\n")
+                # A transcript that itself links out of the brain is still refused.
+                self.assertIsNone(agy_find_transcript("other", None))
+                # Without any brain directory there is no transcript, and no error.
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("pathlib.Path.home", return_value=Path(tmp) / "nobody"):
+                self.assertIsNone(agy_find_transcript(SCENE_SID, None))
+
         def rec(step: int, typ: str, **more: object) -> dict:
             return {"step_index": step, "type": typ, "status": "DONE", "created_at": _iso(step), **more}
+        parser = CHAT_ADAPTERS["agy"].make_parser()
+        # A message typed into the CLI, as a member's log holds it: the request with metadata after it.
+        typed = parser.feed({"step_index": 21496, "type": "USER_INPUT", "status": "DONE", "source": "USER_EXPLICIT",
+                             "created_at": "2026-12-26T07:47:43Z",
+                             "content": "<USER_REQUEST>\nStatus?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26.\n</ADDITIONAL_METADATA>"})
+        self.assertEqual([(e["kind"], e.get("text")) for e in typed if e["kind"] == "user"], [("user", "Status?")])
         parser = CHAT_ADAPTERS["agy"].make_parser()
         # Calls have no id: they are numbered from their step, and results are paired by position.
         calls = parser.feed(rec(7, "PLANNER_RESPONSE", tool_calls=[
@@ -1385,7 +1423,7 @@ T.termChatApply(c, { events: [{ kind: "user", text: "lost?", ts: clock - 3600 }]
 assert.equal(queued().length, 1);
 clock += 9;
 T.termChatTick(c);
-assert.equal(queued()[0].shownText, "lost? Not in the transcript yet · check the terminal Edit Dismiss");
+assert.equal(queued()[0].shownText, "lost? Sent to the terminal; not confirmed in the session log Edit Dismiss");
 sent.length = 0;
 button(queued()[0], "Edit").click();
 assert.deepEqual(sent, [], "a message the CLI does not hold is taken back without keys");
@@ -1458,7 +1496,8 @@ T.termChatSend(x);
 assert.equal(xq()[0].shownText, "idle one Sending…");
 clock += 9;
 T.termChatTick(x);
-assert.equal(xq()[0].shownText, "idle one Not in the transcript yet · check the terminal Edit Dismiss");
+// Codex declares no way to take a message back: no Edit.
+assert.equal(xq()[0].shownText, "idle one Sent to the terminal; not confirmed in the session log Dismiss");
 
 // agy: nothing is established about its input box, so nothing is offered, also while a turn runs.
 const y = card("Saturn", "agy");
@@ -1470,6 +1509,12 @@ T.termChatSend(y);
 assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
 T.termChatTick(y);
 assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+// A message its session log never shows: said as what happened, with Dismiss and no Edit.
+clock += 9;
+T.termChatTick(y);
+assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sent to the terminal; not confirmed in the session log Dismiss");
+find(y, "tchat-qact")[0].click();
+assert.equal(find(y, "tchat-queued").length, 0);
 // A card whose bridge sends no capabilities offers nothing either.
 const z = card("Old");
 T.termChatApply(z, { available: true, cli: "claude" });
