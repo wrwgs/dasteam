@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -521,6 +523,87 @@ def _log_line(log_path: Path, line: str) -> None:
         pass
 
 
+# A failed Lake restore over a read-only artifact prints `permission denied (error code: 13)`
+# and, on the next line, `  file: <path>`. The tree is cleaned after the failure, so the state of
+# those files is recorded when the command ends (bug 8384).
+PERM_DENIED_MARK = "permission denied (error code: 13)"
+PERM_DENIED_FILE = re.compile(r"^\s+file: (.+?)\s*$")
+PERM_DENIED_MAX_PATHS = 8
+PERM_DENIED_LOG_TAIL_BYTES = 8 * 1024 * 1024
+
+
+def _log_tail(log_path: Path) -> str:
+    """The last `PERM_DENIED_LOG_TAIL_BYTES` of the attempt's log ('' where unreadable)."""
+    try:
+        with log_path.open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - PERM_DENIED_LOG_TAIL_BYTES))
+            return log.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def perm_denied_paths(text: str) -> list[str]:
+    """The distinct paths named by the `  file: <path>` lines that follow a `permission denied
+    (error code: 13)` line, in order of appearance, at most `PERM_DENIED_MAX_PATHS`."""
+    paths: list[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if PERM_DENIED_MARK not in line:
+            continue
+        for follow in lines[i + 1:]:
+            m = PERM_DENIED_FILE.match(follow)
+            if m is None:
+                break
+            if m.group(1) not in paths:
+                paths.append(m.group(1))
+                if len(paths) >= PERM_DENIED_MAX_PATHS:
+                    return paths
+    return paths
+
+
+def _lstat_record(path: str) -> dict[str, Any]:
+    """What `lstat` says of `path` (not followed): mode, links, inode, owner, mtime, size and
+    whether it is a symlink; `absent` where it does not exist; `error` where it cannot be read."""
+    if not os.path.isabs(path) or "\0" in path:
+        return {"error": "not an absolute path"}
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {"absent": True}
+    except OSError as exc:
+        return {"error": exc.strerror or errno.errorcode.get(exc.errno or 0, "unknown")}
+    return {"mode": f"{stat.S_IMODE(st.st_mode):04o}", "nlink": st.st_nlink, "ino": st.st_ino,
+            "uid": st.st_uid, "mtime": int(st.st_mtime), "size": st.st_size,
+            "symlink": stat.S_ISLNK(st.st_mode)}
+
+
+def _perm_denied_words(rec: dict[str, Any]) -> str:
+    if rec.get("absent"):
+        return "absent"
+    if "error" in rec:
+        return f"unreadable ({rec['error']})"
+    return (f"mode={rec['mode']} nlink={rec['nlink']} ino={rec['ino']} uid={rec['uid']} "
+            f"mtime={rec['mtime']} size={rec['size']} symlink={'yes' if rec['symlink'] else 'no'}")
+
+
+def record_perm_denied(log_path: Path, exit_code: int) -> list[dict[str, Any]]:
+    """For a failed command whose log has a Lake `permission denied (error code: 13)`: the state
+    of each file it names and of that file's directory, one `dasteam: perm_denied` line each in
+    the log, and the records for the receipt. Read-only and best effort: only what `lstat`
+    reports, no contents; `[]` for a command that succeeded or a log without the error."""
+    if exit_code == 0:
+        return []
+    records: list[dict[str, Any]] = []
+    for path in perm_denied_paths(_log_tail(log_path)):
+        parent = os.path.dirname(path) or "."
+        rec = {"path": path, **_lstat_record(path), "parent": {"path": parent, **_lstat_record(parent)}}
+        records.append(rec)
+        _log_line(log_path, f"dasteam: perm_denied {path} {_perm_denied_words(rec)}; "
+                            f"directory {parent} {_perm_denied_words(rec['parent'])}")
+    return records
+
+
 def _work_name(name: object) -> bool:
     return (isinstance(name, str) and name.isprintable() and name == name.strip()
             and 0 < len(name.encode("utf-8")) <= 64)
@@ -771,6 +854,8 @@ def run_attempt(token_path: str | Path) -> int:
             if sizes is None:
                 sizes = f"peak {peak_gib:.2f} GiB" + ("" if cap_gib is None else f", cap {cap_gib:.2f} GiB")
             _log_line(log_path, f"dasteam oom: killed by kernel OOM ({scope}; {sizes}, exit {exit_code})")
+        # Before the receipt is delivered and its checkout released: the files are still there.
+        perm_denied = record_perm_denied(log_path, exit_code)
 
         sampled_s = last_sample - start_mono
         outcome: dict[str, Any] = {}
@@ -802,6 +887,8 @@ def run_attempt(token_path: str | Path) -> int:
             # The unit cgroup's own kernel peak (`memory.peak`, anonymous and file pages: what
             # its `memory.max` counts); absent where the backend has none.
             **({} if cgroup_peak_gib is None else {"cgroup_peak_gib": round(cgroup_peak_gib, 4)}),
+            # Lake's `permission denied (error code: 13)`: the state of the files it names (`record_perm_denied`).
+            **({"perm_denied": perm_denied} if perm_denied else {}),
             # The cap the unit was created with, which the dispatcher reports for the attempt.
             **({} if spec.get("cap_gib") is None else {"cap_gib": float(spec["cap_gib"])}),
             # averaged over the sampled time; a run too short for a sample has none

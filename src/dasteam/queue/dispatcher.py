@@ -26,6 +26,7 @@ from .checks import result_hints
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
 from .manifest import no_build_job, normalize_cmd_tokens
+from .runner import PERM_DENIED_MAX_PATHS
 from .rundata import CLOSE_EVS, START_EV, log_files, record_from_series, run_events
 from . import capabilities as caps
 from . import speed
@@ -1000,6 +1001,16 @@ class Dispatcher:
         if type(rec.get("cgroup_peak_gib")) in (int, float):
             out["cgroup_peak_gib"] = round(float(rec["cgroup_peak_gib"]), 2)
         return out
+
+    @staticmethod
+    def _perm_denied_fields(rec: dict[str, Any]) -> dict[str, Any]:
+        """The state the runner recorded of the files a Lake `permission denied (error code: 13)`
+        named (`perm_denied`, at most 8 entries), of a failed attempt that has them."""
+        entries = rec.get("perm_denied")
+        if not isinstance(entries, list):
+            return {}
+        kept = [e for e in entries if isinstance(e, dict)][:PERM_DENIED_MAX_PATHS]
+        return {"perm_denied": kept} if kept else {}
 
     def _log_series(
         self,
@@ -2611,6 +2622,7 @@ class Dispatcher:
             **self._build_completion_fields(
                 sr.spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
             **self._memory_fields(rec),
+            **self._perm_denied_fields(rec),
             **self._work_fields(rec),
             **self._workload_fields(sr.spec),
             **({"tree": "host", "snapshot": rec.get("snapshot")} if sr.sh.get("tree") == "host" else {}),
