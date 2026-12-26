@@ -1476,6 +1476,18 @@
    ],
    [
     "store",
+    "get_queue_meta",
+    [
+     [
+      "q",
+      "build_fail_mailed"
+     ],
+     []
+    ],
+    "74234e98afe7498f"
+   ],
+   [
+    "store",
     "held_queue_results",
     [
      [],
@@ -4815,6 +4827,18 @@
    ],
    [
     "store",
+    "get_queue_meta",
+    [
+     [
+      "q",
+      "build_fail_mailed"
+     ],
+     []
+    ],
+    "74234e98afe7498f"
+   ],
+   [
+    "store",
     "held_queue_results",
     [
      [],
@@ -6909,6 +6933,18 @@
        null
       ]
      ]
+    ],
+    "74234e98afe7498f"
+   ],
+   [
+    "store",
+    "get_queue_meta",
+    [
+     [
+      "q",
+      "build_fail_mailed"
+     ],
+     []
     ],
     "74234e98afe7498f"
    ],
