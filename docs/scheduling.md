@@ -122,7 +122,7 @@ The `tick` event's `waits` counts the waiting shards by reason. For those that w
 
 ## Admission control
 
-Off by default. With `[queues.<q>] busy_core_h = 8` (and optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode.
+With `[queues.<q>] busy_core_h = 8` (default 0, off; optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode. Independently, `[queues.<q>] busy_shards = 2000` (default 2000, 0 turns it off; optionally `room_shards`, by default half) marks the queue busy when the number of blocked ready shards (the same count as the tick event's `waiting`, i.e. `len(plan_res.blocked_reasons)`, excluding `pending` shards still behind `after`, started shards, and cancelled shards) exceeds `busy_shards`, until it falls to or below `room_shards`. Each limit has its own hysteresis; the queue is busy while either is active.
 
 While busy (and its tick at most 60 s old: a stopped dispatcher refuses nothing), `queue submit` and `queue run` refuse a job with exit status 76 and subscribe its submitter; each gets one `queue_room` mail when there is room. An approved `high` job is admitted. The dispatcher reads the setting at start: `dasteam restart dispatcher` after a change.
 

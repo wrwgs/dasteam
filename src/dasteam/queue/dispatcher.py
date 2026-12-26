@@ -59,6 +59,7 @@ from .scheduler import (
     advance_dag,
     host_cpu_used,
     busy_after,
+    busy_limit_after,
     default_plan_estimate,
     effective_prio,
     extract_error_lines,
@@ -2050,14 +2051,17 @@ class Dispatcher:
         acc[1] += earned[1]
 
     def _admission(self, jobs: list[dict[str, Any]], history: History, started: set[tuple[str, str]],
-                   now: float) -> dict[str, Any]:
-        """Admission control (`queue busy`, `QueueConfig.busy_core_h`): measure the work the
-        admitted jobs have not started (`waiting_core_s`, the scheduler's estimate), move between
-        busy and room with the hysteresis of `busy_after`, and while the queue has room mail each
-        submitter it refused once (`_mail_room`). Returns the record published as `last_tick.busy`:
-        `active`, `since`, `waiting_core_h`, the thresholds, and today's `episodes`, `refusals`,
-        `rerefusals` (refused again after a room mail) and the `waiters` subscribed now. The
-        dispatcher is its only writer; `queue submit` reads it."""
+                   now: float, waiting_n: int) -> dict[str, Any]:
+        """Admission control (`queue busy`, `QueueConfig.busy_core_h` and `busy_shards`): measure
+        the work the admitted jobs have not started (`waiting_core_s`) and take the blocked ready
+        shard count (`waiting_n`, `len(plan_res.blocked_reasons)`, the same count as
+        `tick.waiting`), move between busy and room with independent hysteresis per limit
+        (`busy_limit_after`), and while the queue has room mail each submitter it refused once
+        (`_mail_room`). Returns the record published as `last_tick.busy`: `active`,
+        `active_core_h`, `active_shards`, `since`, `waiting_core_h`, `waiting_shards`, the
+        thresholds, and today's `episodes`, `refusals`, `rerefusals` (refused again after a room
+        mail) and the `waiters` subscribed now. The dispatcher is its only writer; `queue submit`
+        reads it."""
         cfg = self.qcfg
         waiting_h = waiting_core_s(jobs, history, started) / 3600.0
         rec = self._busy
@@ -2068,17 +2072,32 @@ class Dispatcher:
         if rec.get("day") != day:
             rec["day"], rec["episodes"] = day, 0
         was = bool(rec.get("active"))
-        active = busy_after(was, waiting_h, cfg)
+        was_core_h = bool(rec.get("active_core_h", was and cfg.busy_core_h > 0))
+        was_shards = bool(rec.get("active_shards", False))
+        active_core_h = busy_limit_after(was_core_h, waiting_h, cfg.busy_core_h, cfg.room_threshold_core_h())
+        active_shards = busy_limit_after(was_shards, waiting_n, cfg.busy_shards, cfg.room_threshold_shards())
+        active = active_core_h or active_shards
         if active and not was:
             rec["since"] = now
             rec["episodes"] = int(rec.get("episodes") or 0) + 1
-            self.events.event("busy", now, waiting_core_h=round(waiting_h, 2))
+            self.events.event("busy", now, waiting_core_h=round(waiting_h, 2), waiting_shards=waiting_n)
         elif was and not active:
             busy_s = now - float(rec.get("since") or now)
-            self.events.event("room", now, waiting_core_h=round(waiting_h, 2), busy_s=round(busy_s, 1))
+            self.events.event("room", now, waiting_core_h=round(waiting_h, 2), waiting_shards=waiting_n,
+                              busy_s=round(busy_s, 1))
             rec["since"] = None
-        rec.update(active=active, on=cfg.busy_core_h > 0, waiting_core_h=round(waiting_h, 2),
-                   busy_core_h=cfg.busy_core_h, room_core_h=cfg.room_threshold_core_h())
+        rec.update(
+            active=active,
+            active_core_h=active_core_h,
+            active_shards=active_shards,
+            on=cfg.busy_core_h > 0 or cfg.busy_shards > 0,
+            waiting_core_h=round(waiting_h, 2),
+            busy_core_h=cfg.busy_core_h,
+            room_core_h=cfg.room_threshold_core_h(),
+            waiting_shards=waiting_n,
+            busy_shards=cfg.busy_shards,
+            room_shards=cfg.room_threshold_shards(),
+        )
         if not active:
             self._mail_room(waiting_h)
         rec.update(self.store.room_refusal_counts(queue_name=self.queue_name, since=since_midnight))
@@ -3384,7 +3403,8 @@ class Dispatcher:
             waits[why] = waits.get(why, 0) + 1
 
         busy = self._admission(
-            st.active_jobs, st.history, set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now)
+            st.active_jobs, st.history, set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts},
+            st.now, len(st.plan_res.blocked_reasons))
 
         # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
         # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
@@ -3443,6 +3463,7 @@ class Dispatcher:
             "hold": st.hold_allow is not None,
             "drain": st.drain,
             "waiting_core_h": busy["waiting_core_h"],
+            "waiting_shards": busy["waiting_shards"],
             "busy": busy["active"],
             "est": st.est_stats,
         }

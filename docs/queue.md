@@ -316,7 +316,8 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 | `aging_s`, `aging_every`, `ramp_s` | 180, 10, 30 | Aging and CPU ramp |
 | `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class; `class_weights` sets both the fair share and the CPU share of a running shard |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
-| `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
+| `busy_core_h`, `room_core_h` | 0 (off), half | Admission control (waiting core-hours) |
+| `busy_shards`, `room_shards` | 2000, half (0: off) | Admission control (waiting shards) |
 | `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-machine-for-a-trial-a-diagnosis-or-a-stopgap) a machine |
 | `services` | `[]` | The machine's shared services (names, or `[queues.<q>.services.<name>]` tables), which its worker starts and keeps |
 | `attempt_file_cap_mib`, `attempt_job_cap_mib`, `attempt_keep_days` | 64, 1024, 7 | [Logs and out files](#logs-and-out-files) a worker delivers: per file, per job; how long they are kept after their job ended |

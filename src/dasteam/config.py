@@ -205,10 +205,14 @@ class QueueConfig:
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Admission control (`queue busy`): the queue becomes busy when the work its admitted jobs
     # have not started (expected seconds x cores, in core-hours) exceeds `busy_core_h`, and has
-    # room again at or below `room_core_h` (None: half of `busy_core_h`). While busy, `queue
-    # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
+    # room again at or below `room_core_h` (None: half of `busy_core_h`). Independently, it
+    # becomes busy when the number of waiting shards exceeds `busy_shards`, and has room again at
+    # or below `room_shards` (None: half of `busy_shards`). While busy, `queue submit` and
+    # `queue run` refuse jobs (exit 76). 0 turns a limit off.
     busy_core_h: float = 0.0
     room_core_h: float | None = None
+    busy_shards: int = 2000
+    room_shards: int | None = None
     # What answers "what will this set of shards need on this machine over the next minutes"
     # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"
     # (the learned model's weights file, the default applying while it has no valid weights).
@@ -274,6 +278,10 @@ class QueueConfig:
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
         return self.busy_core_h / 2.0 if self.room_core_h is None else float(self.room_core_h)
+
+    def room_threshold_shards(self) -> int:
+        """The waiting shards at or below which a queue busy on shards has room again."""
+        return self.busy_shards // 2 if self.room_shards is None else int(self.room_shards)
 
     def start_limit(self, queue_mem_room_gib: float | None = None) -> int:
         if self.max_starts_per_tick is not None:
@@ -742,6 +750,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.busy_core_h = max(0.0, float(raw["busy_core_h"] or 0.0))
     if "room_core_h" in raw:
         qc.room_core_h = max(0.0, float(raw["room_core_h"]))
+    if "busy_shards" in raw:
+        qc.busy_shards = max(0, int(raw["busy_shards"] or 0))
+    if "room_shards" in raw:
+        qc.room_shards = max(0, int(raw["room_shards"]))
     if "predictor" in raw:
         qc.predictor = str(raw["predictor"]).strip()
         if qc.predictor not in PREDICTORS:

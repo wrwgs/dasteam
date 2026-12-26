@@ -665,8 +665,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -679,6 +687,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -884,6 +904,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -1155,8 +1179,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -1169,6 +1201,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -1670,8 +1714,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -1684,6 +1736,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -1889,6 +1953,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -2145,8 +2213,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -2159,6 +2235,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -2994,8 +3082,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -3008,6 +3104,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -3213,6 +3321,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -3484,8 +3596,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -3498,6 +3618,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -3965,8 +4097,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -3979,6 +4119,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -4184,6 +4336,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -4440,8 +4596,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -4454,6 +4618,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -5092,8 +5268,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -5106,6 +5290,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -5311,6 +5507,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -5539,8 +5739,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -5553,6 +5761,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -5983,8 +6203,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -5997,6 +6225,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -6202,6 +6442,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -6430,8 +6674,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -6444,6 +6696,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -7205,8 +7469,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -7219,6 +7491,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -7424,6 +7708,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -7680,8 +7968,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -7694,6 +7990,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -8138,8 +8446,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -8152,6 +8468,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -8357,6 +8685,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -8613,8 +8945,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -8627,6 +8967,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -9165,8 +9517,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -9179,6 +9539,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          0
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -9269,6 +9641,10 @@
      [
       "waiting_core_h",
       0.0
+     ],
+     [
+      "waiting_shards",
+      0
      ],
      [
       "busy",
@@ -9382,8 +9758,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -9396,6 +9780,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        0
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -9978,8 +10374,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -9992,6 +10396,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          1
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -10087,6 +10503,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      1
      ],
      [
       "busy",
@@ -10200,8 +10620,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -10214,6 +10642,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        1
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -10558,8 +10998,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -10572,6 +11020,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          1
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -10667,6 +11127,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      1
      ],
      [
       "busy",
@@ -10780,8 +11244,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -10794,6 +11266,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        1
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -11385,8 +11869,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -11399,6 +11891,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          1
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -11719,6 +12223,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      1
      ],
      [
       "busy",
@@ -12057,8 +12565,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -12071,6 +12587,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        1
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",
@@ -12640,8 +13168,16 @@
           false
          ],
          [
-          "on",
+          "active_core_h",
           false
+         ],
+         [
+          "active_shards",
+          false
+         ],
+         [
+          "on",
+          true
          ],
          [
           "waiting_core_h",
@@ -12654,6 +13190,18 @@
          [
           "room_core_h",
           0.0
+         ],
+         [
+          "waiting_shards",
+          1
+         ],
+         [
+          "busy_shards",
+          2000
+         ],
+         [
+          "room_shards",
+          1000
          ],
          [
           "refusals",
@@ -12974,6 +13522,10 @@
      [
       "waiting_core_h",
       0.03
+     ],
+     [
+      "waiting_shards",
+      1
      ],
      [
       "busy",
@@ -13312,8 +13864,16 @@
         false
        ],
        [
-        "on",
+        "active_core_h",
         false
+       ],
+       [
+        "active_shards",
+        false
+       ],
+       [
+        "on",
+        true
        ],
        [
         "waiting_core_h",
@@ -13326,6 +13886,18 @@
        [
         "room_core_h",
         0.0
+       ],
+       [
+        "waiting_shards",
+        1
+       ],
+       [
+        "busy_shards",
+        2000
+       ],
+       [
+        "room_shards",
+        1000
        ],
        [
         "refusals",

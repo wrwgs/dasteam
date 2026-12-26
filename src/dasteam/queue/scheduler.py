@@ -1003,14 +1003,50 @@ def waiting_core_s(jobs: list[dict[str, Any]], history: History,
     return total
 
 
-def busy_after(active: bool, waiting_core_h: float, cfg: QueueConfig) -> bool:
-    """Whether the queue is busy after a tick that finds `waiting_core_h` of waiting work, given
-    whether it was (`active`): it becomes busy above `busy_core_h` and has room again at or below
-    `room_threshold_core_h()`, so that one crossing makes one transition. Never with
-    `busy_core_h` 0 (off)."""
-    if cfg.busy_core_h <= 0:
+def waiting_shards(jobs: list[dict[str, Any]],
+                   started: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> int:
+    """The number of `ready` shards of queued or running jobs that have not started (matching the
+    scope of the tick event's `waiting` count): excludes `pending` shards still waiting on
+    `after`, shards in `started` (begun this tick), cancelled shards, and the shards of a job
+    being cancelled."""
+    count = 0
+    for job in jobs:
+        if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
+            continue
+        cancel_shards = set(job.get("cancel_shards") or [])
+        for sh in job["shards"]:
+            sid = sh["shard_id"]
+            if sh["state"] != "ready" or sid in cancel_shards or (job["id"], sid) in started:
+                continue
+            count += 1
+    return count
+
+
+def busy_limit_after(active: bool, value: float, busy_limit: float, room_limit: float) -> bool:
+    """Whether a single admission-control limit is active after a tick that finds `value`, given
+    whether it was (`active`): it becomes busy above `busy_limit` and has room again at or below
+    `room_limit`, so that one crossing makes one transition. Never with `busy_limit` 0 (off)."""
+    if busy_limit <= 0:
         return False
-    return waiting_core_h > (cfg.room_threshold_core_h() if active else cfg.busy_core_h)
+    return value > (room_limit if active else busy_limit)
+
+
+def busy_after(
+    active: bool,
+    waiting_core_h: float,
+    cfg: QueueConfig,
+    waiting_shards_n: int | None = None,
+) -> bool:
+    """Whether the queue is busy after a tick that finds `waiting_core_h` of waiting work
+    (and `waiting_shards_n` waiting shards, when given), given whether it was (`active`): it
+    becomes busy above `busy_core_h` (or `busy_shards`) and has room again at or below
+    `room_threshold_core_h()` (and `room_threshold_shards()`), so that one crossing makes one
+    transition. Never for a limit set to 0 (off)."""
+    core_h = busy_limit_after(active, waiting_core_h, cfg.busy_core_h, cfg.room_threshold_core_h())
+    shards = waiting_shards_n is not None and busy_limit_after(
+        active, waiting_shards_n, cfg.busy_shards, cfg.room_threshold_shards()
+    )
+    return core_h or shards
 
 
 # ------------------------------------------------------------------

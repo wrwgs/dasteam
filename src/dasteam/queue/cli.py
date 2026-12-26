@@ -471,8 +471,19 @@ def _add_room_waiter(store: Any, queue_name: str, who: str, team: str, label: st
 
 
 def _busy_words(busy: dict[str, Any]) -> str:
-    return (f"{float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting "
-            f"(busy above {float(busy.get('busy_core_h') or 0.0):g}, room at {float(busy.get('room_core_h') or 0.0):g})")
+    parts: list[str] = []
+    has_flags = "active_core_h" in busy or "active_shards" in busy
+    if busy.get("active_core_h") or not has_flags:
+        parts.append(
+            f"{float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting "
+            f"(busy above {float(busy.get('busy_core_h') or 0.0):g}, room at {float(busy.get('room_core_h') or 0.0):g})"
+        )
+    if busy.get("active_shards"):
+        parts.append(
+            f"{int(busy.get('waiting_shards') or 0)} shards waiting "
+            f"(busy above {int(busy.get('busy_shards') or 0)}, room at {int(busy.get('room_shards') or 0)})"
+        )
+    return ", ".join(parts)
 
 
 def _queue_project(store: Any, queue_name: str, project: str) -> str | None:
@@ -665,7 +676,8 @@ def _waiting_words(tick: dict[str, Any]) -> str:
     if busy is None:
         return ""
     mark = " [BUSY]" if _busy_of(tick) else ""
-    return f"{mark} {float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting"
+    shards = f" ({int(busy['waiting_shards'])} shards)" if busy.get("active_shards") else ""
+    return f"{mark} {float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting{shards}"
 
 
 def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
