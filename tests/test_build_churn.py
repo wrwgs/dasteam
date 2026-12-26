@@ -336,6 +336,8 @@ class TestMultiTickReplayControls(unittest.TestCase):
         live_exec = scenario_trace(trace, execute_builds=True)
         # Under B+D, j_fetch and j_chain stay on w1 (zero rebuilds, zero packs, zero withdrawals),
         # and total withdrawals drop sharply vs PR 1 (14 -> 3 no-exec) and 1ede5a1 (33 -> 3, 12 -> 1).
+        # j_direct's 15 s build is worth a replay at the trace's loads (one of 25 s is not, once the
+        # replay is charged); without the charge it is asked 3 times and withdrawn 2.
         self.assertEqual(no_exec["by_job"].get("j_fetch", {}).get("asked_build", 0), 0, no_exec)
         self.assertEqual(no_exec["packs_asked"], 0, no_exec)
         self.assertLessEqual(no_exec["wd_total"], 3, no_exec)
