@@ -278,9 +278,12 @@ assert.ok(!byId.roster.textContent.includes("building the thing"));
 for (const gone of ["memberStatus", "openStatus", "-webkit-line-clamp: 2", "function memberCard("]) assert.ok(!page.includes(gone), gone);
 // The name's column is as wide as the longest name; the model's takes the rest and gives way first.
 assert.ok(/\.tree \{ display: grid; grid-template-columns: auto auto minmax\(0, 1fr\) auto auto auto;/.test(page));
-// The tree: a sub-agent's branch is indented and has drawn guides, no "└" character; a phone's indent is less.
-assert.ok(page.includes(".kids .kids { padding-left: var(--indent); }"));
-assert.ok(/\.tree \{[^}]*--branch: var\(--line\); --indent: 18px;/.test(page));
+// The tree: every level, the team's members too, is indented and has drawn guides, no "└" character; a
+// phone's indent is less.
+assert.ok(page.includes(".kids { list-style: none; margin: 0; padding: 0 0 0 var(--indent); }"));
+assert.ok(page.includes("\n.kids > li::before, .kids > li::after, ") && page.includes("\n.kids > li:last-child::after { display: none; }"));
+assert.ok(!page.includes(".kids .kids"));
+assert.ok(/\.tree \{[^}]*--branch: var\(--faint\); --indent: 18px;/.test(page));
 assert.ok(!/content: "[└├│]/.test(page));
 const branches = byId.roster.all().filter(n => n.tag === "ul" && n.className === "kids");
 assert.deepEqual(branches.map(u => u.children.length), [3, 1]);  // the team's members, Hector's sub-agent

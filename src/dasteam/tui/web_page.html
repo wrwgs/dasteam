@@ -346,22 +346,22 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .state.is-stale i { background: transparent; border: 1.5px solid var(--yellow); box-sizing: border-box; }
 .tmember.is-open .name { color: var(--accent); }
 .sub { padding-left: 18px; }
-.tree { padding: 6px 12px 8px; --branch: var(--line); --indent: 18px; --elbow: 14px; }
+.tree { padding: 6px 12px 8px; --branch: var(--faint); --indent: 18px; --elbow: 14px; }
 .teamnode + .teamnode { margin-top: 6px; }
 .team { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 2px 0; }
-.kids { list-style: none; margin: 0; padding: 0; }
+.kids { list-style: none; margin: 0; padding: 0 0 0 var(--indent); }
 .kids > li { position: relative; }
-/* The tree: sub-agents are indented under their parent (a subgrid's padding moves only its first
-   column, the name's) and joined by guides from under the first letter of the parent's name. Each
-   child: an elbow from the trunk to its first line (`--elbow`: that line's middle), and the trunk on
-   to the next sibling. The parent's second line (.msub) and its note lie between them and carry the
-   trunk; while the sub-agents are folded, an elbow to their toggle. */
-.kids .kids { padding-left: var(--indent); }
-.kids .kids > li::before, .kids .kids > li::after, .member > .msub:has(> .fold)::before {
+/* The tree: its root is the team's heading, under it the members, then their sub-agents. Each level is
+   indented under its parent (a subgrid's padding moves only its first column, the name's) and joined
+   by guides from under the first letter of the parent's name. Each child: an elbow from the trunk to
+   its first line (`--elbow`: that line's middle), and the trunk on to the next sibling, past the
+   child's own subtree. A parent's second line (.msub) and its note lie between it and its sub-agents
+   and carry their trunk; while the sub-agents are folded, an elbow to their toggle. */
+.kids > li::before, .kids > li::after, .member > .msub:has(> .fold)::before {
   content: ""; position: absolute; left: calc(5px - var(--indent)); top: 0; box-sizing: border-box; border-left: 1px solid var(--branch); }
-.kids .kids > li::before, .member > .msub:has(> .fold)::before { width: calc(var(--indent) - 8px); height: var(--elbow); border-bottom: 1px solid var(--branch); }
-.kids .kids > li::after { top: var(--elbow); bottom: 0; }
-.kids .kids > li:last-child::after { display: none; }
+.kids > li::before, .member > .msub:has(> .fold)::before { width: calc(var(--indent) - 8px); height: var(--elbow); border-bottom: 1px solid var(--branch); }
+.kids > li::after { top: var(--elbow); bottom: 0; }
+.kids > li:last-child::after { display: none; }
 .member > .msub:has(> .fold)::before { left: 5px; height: var(--fold-elbow, 10px); }
 .member > .msub:has(> .fold[aria-expanded="true"])::before { width: 0; height: auto; bottom: -3px; border-bottom: 0; }
 .member:has(> .msub > .fold[aria-expanded="true"]) > .tnote::before { content: ""; position: absolute; left: 5px; top: 0; bottom: -3px; border-left: 1px solid var(--branch); }
@@ -912,6 +912,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 
   /* Team roster: large legible names and status lines. */
   .tree { padding: 10px 14px 12px; --indent: 14px; --elbow: 16px; --fold-elbow: 22px; }
+  /* A line with a 44 px button (a member's terminal, the asleep toggle) has its middle lower. */
+  .kids > li:has(> .tmember, > .asleepfold)::before, .kids > li:has(> .tmember, > .asleepfold)::after { --elbow: 25px; }
   .teamnode + .teamnode { margin-top: 12px; }
   .team { font-size: 13px; padding: 4px 0 6px; }
   .member { padding: 7px 0 9px; }
@@ -1095,7 +1097,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmember.asleep > .line > :not(.topen) { opacity: .5; }
 .tmember .tnote { position: relative; padding: 0 0 4px var(--indent); }
 .tnote:empty { display: none; }
-/* A managed team's plain shells, after its members: an entry per shell (none: no line). */
+/* A managed team's plain shells, the last item of its list: an entry per shell (none: no item). */
 .tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px; }
 .tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .tshellent:hover { border-color: var(--accent); }
@@ -3282,10 +3284,10 @@ function renderRoster(s) {
       setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
       fold = [it.node, ...(open ? sleepers.map(li) : [])];
     }
-    setChildren(tn.list, [...awake.map(li), ...fold]);
     const shells = teamShells(t, tn);
+    setChildren(tn.list, [...awake.map(li), ...fold, shells && shells.row]);
     setChildren(tn.head, [tn.label, shells && shells.open]);
-    setChildren(tn.node, [tn.head, tn.list, shells && shells.row]);
+    setChildren(tn.node, [tn.head, tn.list]);
     return tn.node;
   }));
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
@@ -3297,8 +3299,8 @@ function renderRoster(s) {
   }
 }
 // A managed team's plain shells, apart from its members (they are none): Add terminal (`open`), in
-// the team's heading line, which opens a new one (shellOpen), and after the members a line (`row`)
-// with an entry per shell, whose click brings its card into view; no line without a shell. Null for
+// the team's heading line, which opens a new one (shellOpen), and after the members an item (`row`)
+// of their list with an entry per shell, whose click brings its card into view; no item without a shell. Null for
 // a team that is not managed here. Kept per team (`tn.shells`), its children set in place.
 function teamShells(topic, tn) {
   const t = term.teams.find(x => x.topic === topic);
@@ -3307,11 +3309,12 @@ function teamShells(topic, tn) {
                   open: el("button", { type: "button", class: "taddbtn tshellbtn", title: SHELL_OPEN_TITLE, "aria-label": SHELL_OPEN_TITLE,
                                        onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } },
                            cardGlyph("addterminal")) };
+  tn.shells.item ||= el("li", {}, tn.shells.node);
   tn.shells.team = t;
   const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
     .map(c => nameToken(c.name, { class: "tshellent", title: `show shell ${c.name}`, onclick: () => termShow(c) }));
   setChildren(tn.shells.node, entries);
-  return { open: tn.shells.open, row: entries.length ? tn.shells.node : null };
+  return { open: tn.shells.open, row: entries.length ? tn.shells.item : null };
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
