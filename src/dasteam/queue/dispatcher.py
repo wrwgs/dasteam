@@ -57,6 +57,7 @@ from .scheduler import (
     RunningShardView,
     WorkerView,
     advance_dag,
+    builds_not_there,
     host_cpu_used,
     busy_after,
     busy_limit_after,
@@ -525,6 +526,8 @@ class Dispatcher:
         # The last `host_waits` logged, and the ticks since.
         self._host_waits_logged: dict[str, Any] | None = None
         self._host_waits_ticks = HOST_WAITS_EVERY_TICKS
+        # The starts the last tick refused (`_refuses_start`): the host, and the builds not there.
+        self._refused_starts: dict[tuple[str, str], tuple[str, dict[str, str | None]]] = {}
         self._stop = False
         # Whether this tick changed a row that only the next tick acts on: made ready or asked for
         # after the plan, or ended after the job's DAG was advanced. Nobody rings for the
@@ -3297,6 +3300,25 @@ class Dispatcher:
             self._live_units.pop(vkey, None)
             self._lost_since.pop(vkey, None)
 
+    def _refuses_start(self, st: TickState, job: dict[str, Any], cand: CandidateShard,
+                       refused: dict[tuple[str, str], tuple[str, dict[str, str | None]]]) -> bool:
+        """Whether the planned start of `cand` is refused: outputs of a build it needs are not on its
+        host now (`builds_not_there`), whatever the plan took them for. It would run in whatever the
+        checkout there holds, and its result would mean nothing. It waits on (`host-build`), and the
+        next tick plans it again. `refused` collects this tick's; one is logged (`start_refused`)
+        when it differs from the last tick's of that shard."""
+        host = str(cand.worker)
+        missing = builds_not_there(job, cand.spec, host)
+        if not missing:
+            return False
+        key = (cand.job_id, cand.shard_id)
+        refused[key] = (host, missing)
+        st.plan_res.blocked_reasons[key] = "host-build"
+        if self._refused_starts.get(key) != refused[key]:
+            self.events.event("start_refused", st.now, job=job["id"], who=job["who"], shard=cand.shard_id,
+                              host=host, builds=missing)
+        return True
+
     def _plan_and_start(self, st: TickState) -> None:
         """3. The plan over the online workers, and the starts it admits."""
         # 3. Run the pure 4-stage planner across the online workers and launch admitted shards
@@ -3382,8 +3404,15 @@ class Dispatcher:
         jobs_by_id = {j["id"]: j for j in st.active_jobs}
         st.started_n = 0
         if not st.drain:
-            for cand in st.plan_res.starts:
+            # Every start passes here. The plan's `starts` become those not refused: the rest of
+            # the tick (withdrawals, waits, counts) sees a refused one as waiting.
+            planned, st.plan_res.starts = st.plan_res.starts, []
+            refused: dict[tuple[str, str], tuple[str, dict[str, str | None]]] = {}
+            for cand in planned:
                 j = jobs_by_id[cand.job_id]
+                if self._refuses_start(st, j, cand, refused):
+                    continue
+                st.plan_res.starts.append(cand)
                 attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 key = (j["id"], cand.shard_id)
                 machine = str(cand.worker)
@@ -3396,6 +3425,7 @@ class Dispatcher:
                 self.estimator.started(key, attempt_n, machine, predicted)
                 st.accounts.aged_dispatches += 1
                 st.started_n += 1
+            self._refused_starts = refused
             self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch, st.plan_res.wanted_since)
             self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
                                   st.now, st.plan_res.wanted_since)

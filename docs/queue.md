@@ -264,6 +264,7 @@ From its submission to the reading of its result, each step of a job is an event
 | Checkout | `tree_preparation`: `duration_s`, of it `lock_s` (waits for locks), `fetch_s`, `switch_s` |
 | A build's own steps | `end`: `work`, what its recipe measured (`quantities` in `outcome.json`) |
 | Writes applied in the workspace | `writes_applied`: `fetch_s`, `write_s` |
+| A planned start refused, its builds not done on that host | `start_refused`: `host`, `builds` |
 | A shard that never starts | `skipped`, `host_build_failed`, `too_large` |
 | End, result mail, its reading | `job_end`; `result_held`, `result_mailed`; `result_read` |
 
