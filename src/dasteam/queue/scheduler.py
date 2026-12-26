@@ -1050,6 +1050,14 @@ def pack_id(build: str, host: str) -> str:
 # `instance_host` reads it).
 APPLY_MARK = "#apply@"
 APPLY_KEY = "queue-apply"
+# What an apply counts of its host's CPU budget while its row runs, whatever its runs measured: over
+# 72 h (12-22 to 12-25) 55,664 applies used 3.5 CPU-hours in 77 hours between start and end, most of
+# which is the handoff to the worker and back. It does not wait for the budget (`_over_cores`,
+# `_fits_beside`): `APPLIES_PER_HOST` bounds how many run on a host at once (reason `applies`). A
+# place is held through the handoff, so the limit is well above what the applies' work needs: in a
+# replay of those 72 h they waited 3,054 h with a limit of 4 and 326 h with 16 (5,395 h logged).
+APPLY_CORES = 0.05
+APPLIES_PER_HOST = 16
 
 
 def apply_id(shard: str, host: str) -> str:
@@ -2494,8 +2502,8 @@ class _MemLoad(NamedTuple):
 
 def _over_cores(cand: CandidateShard, worker: str | None, cpu_avail: float, running_count: int) -> bool:
     """Whether `cand` has fewer cores free on `worker` than its estimate there. A host where nothing
-    runs takes it whatever it needs."""
-    return cand.est_on(worker).cores > cpu_avail and running_count > 0
+    runs takes it whatever it needs, and an apply never waits for cores (`APPLY_CORES`)."""
+    return cand.est_on(worker).cores > cpu_avail and running_count > 0 and not cand.spec.get("apply")
 
 
 def _check_admission(
@@ -2563,13 +2571,13 @@ def _fits_beside(
 ) -> bool:
     """Whether `held` would still find its CPU, memory and pools on this worker (`worker`, by which
     both are estimated) with `cand` running there (`worker_running_count` / `worker_exclusive`: the
-    worker's running shards and exclusive units)."""
+    worker's running shards and exclusive units). An apply is not asked for CPU (`APPLY_CORES`)."""
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
     both = load.plus(load_on(cand, worker, cfg)).plus(load_on(held, worker, cfg))
     return (
-        cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail
+        (bool(cand.spec.get("apply")) or cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail)
         and both.committed_gib <= avail_room_gib
         and _pool_conflict(
             held.spec.get("pools") or {},
@@ -2612,7 +2620,7 @@ def _shadow_time(
             [*(p.key_family for p in pending[i:]), held.key_family],
         )
         if (
-            held.est_on(worker).cores <= cpu
+            (held.est_on(worker).cores <= cpu or held.spec.get("apply"))
             and need_committed <= room
             and not any(
                 held_writes and _write_sets_conflict(held_write_scope, held_writes, p.write_scope(), p.writes)
@@ -2679,6 +2687,7 @@ class _WorkerState:
     max_starts: int
     exclusive_running: int = 0  # exclusive pool units running here, incl. starts this tick
     rows_over: int = 0  # the shards running here with `over_cores`; one that starts so leaves no core free for another
+    applies: int = 0  # the apply rows running here, incl. starts this tick (`APPLIES_PER_HOST`)
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
     checkouts: bool = False
@@ -3030,6 +3039,7 @@ class _Plan:
                 max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                 exclusive_running=_exclusive_units(w.running),
                 rows_over=sum(r.over_cores for r in w.running),
+                applies=sum(APPLY_MARK in r.shard_id for r in w.running),
                 checkouts=bool(w.checkouts),
                 capabilities=frozenset(w.capabilities),
                 only=frozenset(w.only),
@@ -3045,15 +3055,16 @@ class _Plan:
     def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
         """The estimate of `c` by worker, reserving at least what an attempt of it had reached, and
         under the CPU limit the worker sets it. None: its one `est`, which no worker limits."""
+        as_is = not self._cpu_cap_factors and not c.spec.get("apply")
         if self.estimate is None:
             est = c.est
-            if est is None or not self._cpu_cap_factors:
+            if est is None or as_is:
                 return None
             return lambda worker: self._cpu_capped(c, worker, est)
         got = functools.partial(self.estimate, c)
         reached = self.reached.of(c.job_id, c.shard_id, c.spec)
         whole = got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
-        return whole if not self._cpu_cap_factors else lambda worker: self._cpu_capped(c, worker, whole(worker))
+        return whole if as_is else lambda worker: self._cpu_capped(c, worker, whole(worker))
 
     @functools.cached_property
     def _cpu_cap_factors(self) -> dict[str | None, float]:
@@ -3061,7 +3072,10 @@ class _Plan:
         return {w.name: w.shard_cpu_cap_factor for w in self.worker_states if w.shard_cpu_cap_factor > 0}
 
     def _cpu_capped(self, c: CandidateShard, worker: str | None, est: PlanEstimate) -> PlanEstimate:
-        """`est`, an estimate of `c`, under the CPU limit `worker` sets it."""
+        """`est`, an estimate of `c`, under the CPU limit `worker` sets it; an apply's with the cores
+        every apply counts."""
+        if c.spec.get("apply"):
+            return replace(est, cores=APPLY_CORES)
         return est.cpu_capped(shard_cpu_cap(self._cpu_cap_factors.get(worker, 0.0), c.spec["cores"]))
 
     def _hosts_of(self, c: CandidateShard) -> list[_WorkerState]:
@@ -3381,6 +3395,9 @@ class _Plan:
             if w.max_starts > 0 and w.starts >= w.max_starts:
                 refuse(w, "pace")
                 continue
+            if cand.spec.get("apply") and w.applies >= APPLIES_PER_HOST:
+                refuse(w, "applies")
+                continue
             # Priority-scoped EASY backfill check only applies on workers also eligible for the held shard.
             for held_cand, held_shadow in holds:
                 if (
@@ -3428,6 +3445,7 @@ class _Plan:
         w.cpu_avail = max(0.0, w.cpu_avail - c.est_on(w.name).cores)
         w.load = w.load.plus(load_on(c, w.name, self.cfg))
         w.running_count += 1
+        w.applies += bool(c.spec.get("apply"))
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
         if c.writes:
@@ -3820,7 +3838,7 @@ class _Placement:
             events = self._core_ends(w)
             return max(0.0, events[-1][0]) if events else self._drain_s(w)
         need = c.est_on(w.name).cores
-        if need <= w.cpu_avail - placed:
+        if need <= w.cpu_avail - placed or c.spec.get("apply"):  # an apply waits for no cores (`APPLY_CORES`)
             return 0.0
         events = self._core_ends(w)
         if not events:

@@ -24,6 +24,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "drain-for-exclusive": ("◆", "an exclusive job waits for its host to empty"),
     "jobcap": ("≡", "job cap"),
     "pace": ("⋯", "start pacing"),
+    "applies": ("⋯", "as many applies as may run at once on its host"),
     "approval": ("?", "architect approval"),
     "preempted": ("↯", "preempted"),
     "host-build": ("⚒", "its builds are requested or running on its host"),
