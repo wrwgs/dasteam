@@ -11,7 +11,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
   with its shadow time; `mem_waits`: of the shards waiting for memory (`waits.mem` counts all),
   the first 50 in the plan's order, each `[job, shard, key family, GiB, host]`
-  (`scheduler.PlanResult.mem_waits`; absent when none does); `delivered`: the work delivered over
+  (`scheduler.PlanResult.mem_waits`; absent when none does); `replans`: the waiting shards planned
+  on another machine than before that log no `replan` event, counted by its reasons (absent when
+  none is); `delivered`: the work delivered over
   the trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
   commands without standards, and both by worker in `by_worker`; see `delivered.py`).
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
@@ -45,6 +47,13 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
   logged only on a change, so a wait is attributed to its reasons afterwards.
+- `replan`: a waiting shard is planned on another machine than the last plan that placed it did,
+  and a build it needs was asked for or runs on the machine it left, whatever the new one has
+  (the tick's `replans` counts the other moves): `job`, `shard`, `from`, `to`, and `reason`, why it
+  left `from` (`scheduler._Placement._left_why`):
+  what its start there waits for (`cpu`, `mem`, `host-build`, `floor`), `replay` (it would finish
+  there no later, but for the builds it would have to ask for), `sooner` (it could start there at
+  once), `builds-elsewhere`, `host-build-failed`, `mem-never` or `gone`.
 - `prio`: a job moved to another class with `queue prio`: `job`, `who` (its submitter), `by`,
   `old`, `new`, and `approval` (`pending` while a raise to high awaits an architect). Written by
   the store as it records the change, on the host that owns the database, as the dispatcher is.

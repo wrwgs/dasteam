@@ -2221,6 +2221,12 @@ class PlanResult:
     # Since when each of `wanted` is waited for: the `ready_at` of the oldest of those shards. The
     # build's row there takes it, so it is ordered and ages as that shard does.
     wanted_since: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    # For the log only: the shards placed on another host than the last plan's (`plan(planned=...)`)
+    # and away from a build asked for or running there (`_Placement._leaves_build`), each
+    # `(job id, shard id, that host, the one placed on now, why it left)` (`_Placement._left_why`);
+    # the others, counted by that reason.
+    replans: list[tuple[str, str, str, str, str]] = field(default_factory=list)
+    replans_other: dict[str, int] = field(default_factory=dict)
 
 
 def _pool_conflict(
@@ -3659,7 +3665,13 @@ class _Placement:
     # started host is lost. The least finish wins; an exact tie goes first to a host with a
     # `pending` build of the chain, then to the host with more remaining free cores (cpu_avail
     # less cores placed earlier in this pass).
-    # Nothing of it is kept: an unstarted shard is placed again next tick, a started one never moves.
+    # To the finish the comparison adds the replay the placement would still have to ask for there:
+    # the predicted time of each build the shard needs that h neither has nor runs nor was asked for
+    # (`_ready_s`), beside the wait for it that the start may hold already: a replay takes the
+    # host's time as well as the shard's. So a host without the builds must finish the shard sooner by
+    # more than it would replay, and once they are asked for the charge is gone: the placement stands
+    # until another host is ahead by as much.
+    # Nothing else is kept: an unstarted shard is placed again next tick, a started one never moves.
     # Admission's own facts bound the start from below: a shard waits until no running shard writes
     # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
     # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
@@ -3668,6 +3680,8 @@ class _Placement:
     # draining for an exclusive shard ahead of it, nothing before that shard has run there too. A
     # host that would not admit it even when empty is never chosen.
     plan: _Plan
+    # For the log only: the host each waiting shard was last placed on (`plan(planned=...)`).
+    planned: Mapping[tuple[str, str], str] = field(default_factory=dict)
     # Where the jobs' build outputs are (`build_outputs`).
     host_builds: Callable[[str, str, str], tuple[str, float | None] | None] = field(init=False)
     # Each job's `build_hosts` rows by `(job_id, build_id, host)`, once per plan.
@@ -3842,7 +3856,7 @@ class _Placement:
             got = self.before_memo[(job_id, sid)] = frozenset(acc)
         return got
 
-    def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]]]:
+    def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]], float]:
         """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each
         frontier build `w` lacks and is not building with its own finish time: 0 for those it has,
         the remaining time of one it runs, never for one that failed there, else its predicted
@@ -3850,11 +3864,13 @@ class _Placement:
         after them and its archive's pack, its fetch there (`_fetch_s`). `done_at` covers the full
         missing chain, while `missing` keeps only frontier builds whose own prerequisite builds are
         already `done` on `w`; each maps to its finish and the host it is fetched from (None: built
-        there)."""
+        there). Last, the replay still to ask for: the summed durations there of the builds `w`
+        neither has nor runs nor was asked for, in an earlier tick or in this pass."""
         need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
         done_at: dict[str, float] = {}
         done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
+        replay_s = 0.0
         for b in need:  # each after the builds before it
             o = self._shard_cand(c.job_id, b)
             state = self.host_builds(c.job_id, b, w.host)
@@ -3871,20 +3887,23 @@ class _Placement:
             else:  # not there: built after its own builds there (asked for already, or now)
                 prereqs = self._builds_before(c.job_id, b)
                 before = max((done_at[d] for d in prereqs), default=0.0)
-                done_at[b] = o.est_on(w.name).expected_s + before if self._may_build(c, o, w) else math.inf
+                own_s = o.est_on(w.name).expected_s if self._may_build(c, o, w) else math.inf
+                done_at[b] = own_s + before
                 src = None
                 if got is None:
                     fetched = self._fetch_s(c.job_id, b, w.host)
                     if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
+                        own_s = fetched[2]
+                    replay_s += own_s
                     if all(d in done for d in prereqs):
                         missing[b] = (done_at[b], src)
                 elif got == "pending" and fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
                     fetched = self._fetch_s(c.job_id, b, w.host)
                     if fetched is not None:
                         done_at[b] = max(before, fetched[1]) + fetched[2]
-        return max(done_at.values(), default=0.0), missing
+        return max(done_at.values(), default=0.0), missing, replay_s
 
     def _may_build(self, c: CandidateShard, build: CandidateShard, w: _WorkerState) -> bool:
         """Whether `c`, placed on `w`, would have `build` made there: its memory fits `w` when empty,
@@ -3972,6 +3991,40 @@ class _Placement:
             ),
         )
 
+    def _leaves_build(self, c: CandidateShard, last: str) -> bool:
+        """Whether a build `c` needs was asked for or runs on `last`, as this plan found it: when `c`
+        moves away, that run may be one no shard uses."""
+        return any((self.host_builds(c.job_id, b, last) or (None,))[0] in ("pending", "running")
+                   for b in self._builds_before(c.job_id, c.shard_id))
+
+    def _left_why(self, c: CandidateShard, last: str, host: str,
+                  options: Mapping[str, tuple[float, float, float, Any]], pick_from: list[_WorkerState]) -> str:
+        """Why `c`, last placed on `last`, is now placed on `host`, for the log: `gone` (`last` is
+        offline or may not run it), `host-build-failed` (a build it needs failed there), `mem-never`
+        (its memory does not fit there), `builds-elsewhere` (its builds have started on other hosts,
+        not there); else what its start there waits for: `cpu`, `host-build`, `mem` or `floor` (a
+        writer, backpressure, an exclusive shard); `replay` when it would finish there no later than
+        on `host`, but for the replay it would ask for; `sooner` when it could start there at once."""
+        if last not in options:
+            return "gone"
+        start_s, run_s, ready_s, _ = options[last]
+        if math.isinf(ready_s):
+            return "host-build-failed"
+        if math.isinf(run_s):
+            return "mem-never"
+        w = self.workers_by_host[last]
+        if all(x is not w for x in pick_from):
+            return "builds-elsewhere"
+        if start_s + run_s <= options[host][0] + options[host][1]:
+            return "replay"
+        if start_s <= 0.0:
+            return "sooner"
+        if ready_s >= start_s:
+            return "host-build"
+        if self._cores_wait_s(w, c) >= start_s:
+            return "cpu"
+        return "floor" if self._floor_s(w, c) >= start_s else "mem"
+
     def _ask(self, c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
         per (job, build, host) in this pass, which the placements after it see in flight; one
@@ -4035,7 +4088,7 @@ class _Placement:
                 # order, and it waits there for the builds it needs (an instance's builds before it).
                 bound = self.workers_by_host.get(c.target)
                 if bound is not None and bound.ineligible_reason(c, c.target) is None:
-                    ready_s, missing = self._ready_s(c, bound)
+                    ready_s, missing, _ = self._ready_s(c, bound)
                     if math.isinf(ready_s):
                         self.plan.res.build_failed.append(key)
                         self.plan.res.blocked_reasons[key] = "host-build-failed"
@@ -4061,8 +4114,9 @@ class _Placement:
                 continue
             # Per host: start, run, ready, and the builds missing.
             options: dict[str, tuple[float, float, float, dict[str, tuple[float, str | None]]]] = {}
+            replay: dict[str, float] = {}  # per host: the replay still to ask for there
             for w in hosts:
-                ready_s, missing = self._ready_s(c, w)
+                ready_s, missing, replay[w.host] = self._ready_s(c, w)
                 start_s = self._start_s(w, c, ready_s)
                 options[w.host] = (start_s, self._run_s(w, c, start_s), ready_s, missing)
             if all(math.isinf(v[2]) for v in options.values()):
@@ -4094,8 +4148,16 @@ class _Placement:
                         started.append(w)
                 if started:
                     pick_from = built + started
-            best = self._best(pick_from, {h: v[0] + v[1] for h, v in options.items()}, pending_hosts)
+            cost = {h: v[0] + v[1] + replay[h] for h, v in options.items()}
+            best = self._best(pick_from, cost, pending_hosts)
             start_s, run_s, ready_s, missing = options[best.host]
+            last = self.planned.get(key)
+            if last is not None and last != best.host:
+                why = self._left_why(c, last, best.host, options, pick_from)
+                if self._leaves_build(c, last):
+                    self.plan.res.replans.append((*key, last, best.host, why))
+                else:
+                    self.plan.res.replans_other[why] = self.plan.res.replans_other.get(why, 0) + 1
             self._add_ahead(best, c)
             self._record_end(best, c, start_s, run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
@@ -4110,7 +4172,8 @@ class _Placement:
             c.placed = self.targets[key] = {
                 "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
                 **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
-                "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
+                "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()},
+                **({"replay_s": {h: _secs(s) for h, s in replay.items() if s > 0}} if any(replay.values()) else {})}
         self.plan.res.placed = self.targets
         for (job_id, sid), where in self.targets.items():
             specs = self._facts(job_id)[0]
@@ -4169,6 +4232,7 @@ def plan(
     reached: Mapping[tuple[str, str], float] | None = None,
     hosts_away: bool = False,
     rooms_watched: bool = False,
+    planned: Mapping[tuple[str, str], str] | None = None,
     fn_ms: dict[str, list[float]] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
@@ -4193,6 +4257,8 @@ def plan(
     shard does not say that none can.
     `rooms_watched`: the rooms the workers have had (`WorkerView.max_room_gib`) are those of the whole
     window: only then the last runs of a command alone say that no host can hold it.
+    `planned`: for the log only, the host each waiting shard was last placed on, by `(job id, shard
+    id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions: by name, the
     wall-clock and this thread's CPU milliseconds and the number of calls. No decision reads it."""
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
@@ -4204,7 +4270,7 @@ def plan(
         return p.res
     p._admission()
     p._drop_too_large()
-    placement = _Placement(p)
+    placement = _Placement(p, planned or {})
     _timed(fn_ms, "_Placement.run", placement.run)
     held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
     if held is not None:

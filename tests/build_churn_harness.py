@@ -688,11 +688,11 @@ def scenario_s2b(
 def scenario_s3(sched: Any = default_scheduler) -> dict[str, Any]:
     """Throttled source host blocking archive pack (10 ticks)."""
     specs = [
-        make_spec("B", kind="build", expected_s=18.0),
+        make_spec("B", kind="build", expected_s=12.0),
         make_spec("T", after=["B"], expected_s=20.0),
     ]
     jobs = [make_job("j", specs, done_on={"B": "w1"})]
-    durations = {"k:B": 18.0, "k:T": 20.0, "queue-archive:pack": 2.0, "queue-archive:fetch": 2.0}
+    durations = {"k:B": 12.0, "k:T": 20.0, "queue-archive:pack": 2.0, "queue-archive:fetch": 2.0}
 
     def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
         if tick < 6:
@@ -730,7 +730,7 @@ def scenario_s4b(
 ) -> dict[str, Any]:
     """Deep 8-build serial chain with a 1-tick genuine saturation flip on w1 (12 ticks).
 
-    Tick 0: w1 (12 cores) is full for 45 s (> 32 s chain on idle w2), so T legitimately
+    Tick 0: w1 (12 cores) is full for 70 s (> twice the 32 s chain on idle w2), so T legitimately
     places on w2. Tick 1+: w1 frees 6 cores, so T flips back to w1.
     Before PR 3 (C), tick 0 asks all 8 builds B1..B8@w2 and tick 1+ domino-unwinds them
     one hop per tick (with live builds: 4 wasted starts + 4 withdrawals; without starts:
@@ -746,7 +746,7 @@ def scenario_s4b(
 
     def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
         if tick == 0:
-            w1_run = make_running(sched, "w1", 12, ends_in_s=45.0, cores=1.0, now=now, prefix="w1full")
+            w1_run = make_running(sched, "w1", 12, ends_in_s=70.0, cores=1.0, now=now, prefix="w1full")
         else:
             w1_run = make_running(sched, "w1", 6, ends_in_s=40.0, cores=1.0, now=now, prefix="w1half")
         ws = [
@@ -860,7 +860,7 @@ def scenario_trace(
     j_direct = make_job(
         "j_direct",
         [
-            make_spec("BD", kind="build", expected_s=25.0, bound_outputs=True),
+            make_spec("BD", kind="build", expected_s=15.0, bound_outputs=True),
             make_spec("Td", after=["BD"], expected_s=15.0),
         ],
         done_on={"BD": "w2"},
@@ -871,7 +871,7 @@ def scenario_trace(
         "k:Tc": 12.0,
         "k:BF": 60.0,
         "k:Tf": 15.0,
-        "k:BD": 25.0,
+        "k:BD": 15.0,
         "k:Td": 15.0,
         "queue-archive:pack": 4.0,
         "queue-archive:fetch": 4.0,
