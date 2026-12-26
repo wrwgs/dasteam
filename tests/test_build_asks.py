@@ -4,8 +4,9 @@
 
 """A build is asked for on a host only when its outputs bind the start of the shard placed there
 (docs/scheduling.md, "Build outputs per machine"): a shard that waits there longer for the work ahead, a
-core floor or memory may still be placed elsewhere, since placement is revised every tick. And a
-build asked for on a host that no shard placed in a tick needs there, not started, is withdrawn."""
+core floor or memory may still be placed elsewhere, since placement is revised every tick. A
+build asked for on a host that no shard placed in a tick needs there, not started, is withdrawn. And
+a build whose own run made no outputs is asked for nowhere: an `always` shard after it runs without."""
 
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from dasteam.queue.scheduler import (
 )
 from dasteam.store.db import LocalStore
 
-from cluster import COORDINATOR, Cluster
+from cluster import COORDINATOR, Cluster, git_workspace
 from test_archive_placement import _backlog, _from_home, _plan
 from test_shard_placement import NOW, WS, _history, _job, _running, _spec, _view
 from test_git_source import submit_commit
@@ -237,6 +238,74 @@ class TestWithdraw(TempDirCase):
         finally:
             c.close()
             store.close()
+
+
+class TestAfterABuildWithoutOutputs(TempDirCase):
+    """An `always` shard after a build that failed (#8574). Before, the plan ran the failed build again
+    with its whole chain on each other host, and then failed the shard, which never ran."""
+
+    def _job(self, state: str = "failed", hosts: tuple[str, ...] = ("h1",)) -> dict[str, Any]:
+        """`A` is done on h1; `B`, after it, ended as `state` on `hosts`; `T` runs whatever became of `B`."""
+        specs = [_spec("A", kind="build", expected_s=5.0), _spec("B", kind="build", expected_s=5.0, after=["A"]),
+                 {**_spec("T", after=["B"]), "always": True}]
+        job = _job("j", specs, states={"A": "done", "B": state}, running=True)
+        job["build_hosts"] = [{"build_id": "A", "host": "h1", "run": "A", "state": "done"},
+                              *({"build_id": "B", "host": h, "run": "B" if h == "h1" else instance_id("B", h), "state": "failed"}
+                                for h in hosts)]
+        return job
+
+    def _plan(self, job: dict[str, Any], running: list[RunningShardView] | None = None) -> PlanResult:
+        return _plan([job], [_view("h1", 8.0, running), _view("h2", 8.0)], build_s=5.0, fetch_from=None)
+
+    def test_it_starts_where_the_other_builds_are_and_nothing_runs_again(self) -> None:
+        for state, hosts in (("failed", ("h1",)), ("failed", ("h1", "h2")), ("cancelled", ()), ("skipped", ())):
+            with self.subTest(state=state, hosts=hosts):
+                res = self._plan(self._job(state, hosts))
+                self.assertEqual((res.host_builds, res.build_failed, res.wanted), ([], [], set()))
+                self.assertEqual([(c.shard_id, c.target) for c in res.starts], [("T", "h1")])
+
+    def test_placed_elsewhere_it_asks_for_the_done_build_alone(self) -> None:
+        job, busy = self._job(), _running("h1", 8, ends_in_s=5000.0)
+        res = self._plan(job, busy)
+        self.assertEqual((res.host_builds, res.wanted), ([("j", "A", "h2")], {("j", "A", "h2")}))
+        # Once `A` is there too, it starts there: `B` is not waited for.
+        job["build_hosts"].append({"build_id": "A", "host": "h2", "run": instance_id("A", "h2"), "state": "done"})
+        res = self._plan(job, busy)
+        self.assertEqual((res.host_builds, [(c.shard_id, c.target) for c in res.starts]), ([], [("T", "h2")]))
+
+    def test_a_row_asked_for_before_is_not_wanted(self) -> None:
+        # Asked for by an older plan and not started: `_withdraw_builds` cancels what is not wanted.
+        job, iid = self._job(), instance_id("B", "h2")
+        job["shards"].append({"shard_id": iid, "instance_of": "B", "state": "ready", "ready_at": NOW})
+        job["build_hosts"].append({"build_id": "B", "host": "h2", "run": iid, "state": "pending"})
+        self.assertEqual(self._plan(job).wanted, set())
+
+    def test_the_job_runs_it_and_fails_by_its_build(self) -> None:
+        ws = git_workspace(self.tmp / "ws")
+        cfg = load_config(home=self.tmp / "home")
+        qcfg = cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, git_root=str(self.tmp / "git"))
+        store = LocalStore(cfg)
+        self.addCleanup(store.close)
+        c = Cluster(store, cfg, self.tmp, lock=False)
+        self.addCleanup(c.close)
+        c.add_worker("m", cfg=c.coordinator_config())
+        raw = {"workspace": str(ws), "shards": [
+            {"id": "A", "kind": "build", "cmd": [sys.executable, "-c", "open('a', 'w')"], "outputs": ["a"], "cores": 1},
+            {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", "raise SystemExit(1)"], "outputs": ["b"], "cores": 1,
+             "after": ["A"]},
+            {"id": "T", "after": ["B"], "always": True, "cores": 1, "no_writes": True,
+             "cmd": [sys.executable, "-c", "open('a')"]}]}
+        manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)
+        submit_commit(store, self.tmp / "git", manifest, job_id="j", queue_name="default", who="alice",
+                      team="default", prio="medium", label="j")
+        c.run("j")
+        job = store.get_job("j")
+        assert job is not None
+        self.assertEqual({s["shard_id"]: s["state"] for s in job["shards"] if not s.get("instance_of")},
+                         {"A": "done", "B": "failed", "T": "done"})
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([e for e in c.events("host_build") if e["build"] == "B"], [])
+        self.assertEqual(c.events("host_build_failed"), [])
 
 
 class _ZeroRemainingRun(RunningShardView):

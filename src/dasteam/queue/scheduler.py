@@ -36,7 +36,9 @@ Core invariants:
   where the outputs of the builds before it are not waits (`host-build`) while they are built
   there, and ages and holds room meanwhile like any other; `PlanResult.host_builds` asks for each
   once per (job, build, host), and the build's instance row `B@H` (`instance_of`), bound to H,
-  runs it there like any shard, as old as the oldest shard that waits for it
+  runs it there like any shard, as old as the oldest shard that waits for it. A build whose own
+  run made no outputs is not needed by an `always` shard after it, and runs nowhere again
+  (`builds_without_outputs`)
 - Capabilities: a shard is placed only on a host whose capabilities (the installed software its
   probes found, `capabilities.py`) hold every name it `requires`; while no online host has them, it waits with the reason
   `needs:<names>` (`needs_reason`). A shard that requires nothing is placed as before
@@ -1403,9 +1405,19 @@ def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, sr
                          after=[pack_id(build, src_host)], archive_host=src_host, out_bytes=out_bytes)
 
 
+def builds_without_outputs(job: dict[str, Any]) -> frozenset[str]:
+    """The job's own builds that ended other than done. A shard after one runs all the same only by
+    `always` (its own, or that of a shard between them), so whatever the build's outcome: it needs
+    no outputs of it, and none are made for it by running the build again on another host."""
+    kind = {s["id"]: s.get("kind") for s in job["manifest"]["shards"]}
+    return frozenset(sh["shard_id"] for sh in job["shards"]
+                     if not sh.get("instance_of") and kind.get(sh["shard_id"]) == "build"
+                     and sh["state"] in TERMINAL_SHARD_STATES and sh["state"] != "done")
+
+
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
     """The builds shard `sid` comes after, directly or through other shards of any kind (`specs`:
-    `shard_specs`): the outputs it needs."""
+    `shard_specs`): the outputs it needs, but those of the `builds_without_outputs`."""
     acc: set[str] = set()
     todo = list(specs[sid].get("after") or [])
     while todo:
@@ -3273,8 +3285,9 @@ class _Plan:
         excl = [c for c in self.candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
         if excl:
             drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
-            lead_specs = shard_specs(self.jobs_by_id[drain_lead.job_id])
-            before = builds_before(lead_specs, drain_lead.shard_id)
+            lead_job = self.jobs_by_id[drain_lead.job_id]
+            lead_specs = shard_specs(lead_job)
+            before = builds_before(lead_specs, drain_lead.shard_id) - builds_without_outputs(lead_job)
             lead_builds = frozenset(sid for sid, sp in lead_specs.items() if sp.get("instance_of") in before)
             for w in self.worker_states:
                 w.draining = w.allow_exclusive and w.eligible(drain_lead)
@@ -3795,11 +3808,13 @@ class _Placement:
         self.shard_cands = {(c.job_id, c.shard_id): c for c in plan.candidates}
 
     def _facts(self, job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
-        """The job's shard specs by id and its build shards, once per plan."""
+        """The job's shard specs by id, and its build shards but those that ended without outputs
+        (`builds_without_outputs`), once per plan."""
         got = self.job_facts.get(job_id)
         if got is None:
             specs = shard_specs(self.plan.jobs_by_id[job_id])
-            got = self.job_facts[job_id] = (specs, frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
+            builds = frozenset(sid for sid, s in specs.items() if s.get("kind") == "build")
+            got = self.job_facts[job_id] = (specs, builds - builds_without_outputs(self.plan.jobs_by_id[job_id]))
         return got
 
     def _shard_cand(self, job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
@@ -3923,7 +3938,8 @@ class _Placement:
 
     def _builds_before(self, job_id: str, sid: str) -> frozenset[str]:
         """The builds shard `sid` comes after, directly or through other shards of any kind: the
-        outputs it needs (a task after a task after a build needs that build's outputs too)."""
+        outputs it needs (a task after a task after a build needs that build's outputs too), so
+        none of the builds that ended without any (`builds_without_outputs`)."""
         got = self.before_memo.get((job_id, sid))
         if got is None:
             specs, builds = self._facts(job_id)
