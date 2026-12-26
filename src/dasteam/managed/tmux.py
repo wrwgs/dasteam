@@ -31,13 +31,15 @@ from pathlib import Path
 SOCKET = "dasteam"
 SOCKET_TOPIC_MAX = 32  # a Unix socket's whole path has at most 103 bytes (macOS)
 CONF = Path(__file__).with_name("tmux.conf")
-# What `list-panes` reports per pane, tab-separated (a session has one window with one pane).
-_PANE_FORMAT = "\t".join((
+# Printable separator for tmux `-F` and `display-message -p` formats; avoids `\t` (some builds rewrite control chars).
+FIELD_SEP = "|"
+# What `list-panes` reports per pane, `|`-separated (a session has one window with one pane).
+_PANE_FORMAT = FIELD_SEP.join((
     "#{session_name}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_pid}", "#{window_activity}",
     "#{session_attached}", "#{pane_dead_signal}", "#{pid}",
 ))
 # Non-control client count lookup (`list-clients`): excludes bridge control-mode clients from `Pane.attached`.
-_CLIENT_FORMAT = "#{client_session}\t#{client_control_mode}"
+_CLIENT_FORMAT = f"#{{client_session}}{FIELD_SEP}#{{client_control_mode}}"
 # Server-wide subscription format evaluated by a read-only tmux control-mode client (`refresh-client -B`).
 # Reports changes across attached and unattached sessions without raw terminal byte flooding.
 _CONTROL_SUB_NAME = "all"
@@ -204,7 +206,7 @@ class Tmux:
             return {}
         out: dict[str, Pane] = {}
         for line in p.stdout.splitlines():
-            parts = line.split("\t")
+            parts = line.split(FIELD_SEP)
             if len(parts) != 8 or parts[0] in out:
                 continue
             if parts[1] == "1" and not parts[2] and not parts[6] and (server := _int(parts[7])):
@@ -217,10 +219,10 @@ class Tmux:
             cp = self.run("list-clients", "-F", _CLIENT_FORMAT, check=False)
             if cp.returncode == 0:
                 clines = cp.stdout.splitlines()
-                if not clines or all(len(line.split("\t")) == 2 for line in clines):
+                if not clines or all(len(line.split(FIELD_SEP)) == 2 for line in clines):
                     non_ctrl: dict[str, int] = {}
                     for cline in clines:
-                        sname, is_ctrl = cline.split("\t")
+                        sname, is_ctrl = cline.split(FIELD_SEP)
                         if is_ctrl != "1":
                             non_ctrl[sname] = non_ctrl.get(sname, 0) + 1
                     for sname, pane in list(out.items()):
@@ -308,12 +310,12 @@ class Tmux:
         if not lines:
             return False
         p = self.run(
-            "display-message", "-p", "-t", f"={name}:", "#{alternate_on}\t#{pane_in_mode}",
+            "display-message", "-p", "-t", f"={name}:", f"#{{alternate_on}}{FIELD_SEP}#{{pane_in_mode}}",
             check=False,
         )
         if p.returncode != 0:
             return False
-        parts = p.stdout.strip().split("\t")
+        parts = p.stdout.strip().split(FIELD_SEP)
         if len(parts) != 2:
             return False
         alt_on, in_mode = parts
