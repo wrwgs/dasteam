@@ -42,6 +42,7 @@ SECRET_WORDS = ("TOKEN", "PAT", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "K
 
 # A capability's name (`[capabilities]`, a shard's `requires`).
 CAPABILITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")  # an environment variable's name
 
 
 def parse_capabilities(raw: Any) -> dict[str, str]:
@@ -259,6 +260,11 @@ class QueueConfig:
     # is refused. None by
     # default: no job may pin.
     pin_teams: list[str] = field(default_factory=list)
+    # Environment variables the dispatcher sets in each shard, each with its floor: the value is the
+    # shard's declared cores rounded up, at least the floor, as a decimal integer (`core_env_values`),
+    # unless the shard's own `env` sets the name: for a tool that sizes its threads by the host's CPUs
+    # and not by the cores a shard declares. None by default.
+    core_env: dict[str, int] = field(default_factory=dict)
     # Settings of the queue's table that are no longer read (`REMOVED_QUEUE_KEYS`), with why; the
     # dispatcher says so once at its start. Like any key the parser does not know, they change
     # nothing.
@@ -284,6 +290,13 @@ class QueueConfig:
         """The CPU limit in cores of a shard that declares `declared_cores`, or None where
         `shard_cpu_cap_factor` is off."""
         return shard_cpu_cap(self.shard_cpu_cap_factor, declared_cores)
+
+    def core_env_values(self, declared_cores: float) -> dict[str, str]:
+        """The variables of `core_env` with the value each gets in a shard that declares
+        `declared_cores`: those cores, rounded up, and at least the variable's floor, as a decimal
+        integer."""
+        cores = math.ceil(declared_cores)
+        return {name: str(max(floor, cores)) for name, floor in self.core_env.items()}
 
     def class_cpu_share(self, prio: str) -> float:
         """What a shard of class `prio` gets of a contended machine's CPU per core, beside a `medium`
@@ -758,6 +771,18 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if not isinstance(raw["train_hosts"], list):
             raise ValueError(f"queues.{name}.train_hosts must be a list of host names")
         qc.train_hosts = [str(x).strip() for x in raw["train_hosts"] if str(x).strip()]
+    if "core_env" in raw:
+        core_env = raw["core_env"]
+        if isinstance(core_env, list):  # shorthand: each name with floor 1
+            core_env = {n: 1 for n in core_env}
+        if not isinstance(core_env, dict) or any(
+                not isinstance(n, str) or not ENV_NAME_RE.match(n) for n in core_env):
+            raise ValueError(f"queues.{name}.core_env must be a table of environment variable names "
+                             f"([A-Za-z_][A-Za-z0-9_]*) to floors, or a list of names, not {raw['core_env']!r}")
+        for var, floor in core_env.items():
+            if type(floor) is not int or floor < 1:
+                raise ValueError(f"queues.{name}.core_env.{var} must be an integer floor >= 1, not {floor!r}")
+        qc.core_env = dict(core_env)
     if "pin_teams" in raw:
         teams = raw["pin_teams"]
         if not isinstance(teams, list) or any(not isinstance(team, str) or not team.strip() for team in teams):
