@@ -75,8 +75,8 @@ class TestWaitingWorkAndHysteresis(unittest.TestCase):
             _job("b", [("s1", "ready")], cancel_requested=True),
             _job("c", [("s1", "ready"), ("s2", "ready")], cancel_shards=["s2"]),
         ]
-        self.assertEqual(waiting_shards(jobs), 3)  # a/s1, a/s2, c/s1
-        self.assertEqual(waiting_shards(jobs, {("a", "s1")}), 2)
+        self.assertEqual(waiting_shards(jobs), 2)  # a/s1, c/s1 (excludes pending a/s2)
+        self.assertEqual(waiting_shards(jobs, {("a", "s1")}), 1)
 
         cfg = QueueConfig()
         self.assertEqual((cfg.busy_shards, cfg.room_threshold_shards()), (2000, 1000))

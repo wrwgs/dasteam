@@ -1002,9 +1002,10 @@ def waiting_core_s(jobs: list[dict[str, Any]], history: History,
 
 def waiting_shards(jobs: list[dict[str, Any]],
                    started: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> int:
-    """The number of shards admitted jobs have not started: every shard of a queued or running job
-    that waits on `after` (`pending`) or is `ready`. Shards in `started` (begun this tick),
-    cancelled shards and the shards of a job being cancelled do not count."""
+    """The number of `ready` shards of queued or running jobs that have not started (matching the
+    scope of the tick event's `waiting` count): excludes `pending` shards still waiting on
+    `after`, shards in `started` (begun this tick), cancelled shards, and the shards of a job
+    being cancelled."""
     count = 0
     for job in jobs:
         if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
@@ -1012,7 +1013,7 @@ def waiting_shards(jobs: list[dict[str, Any]],
         cancel_shards = set(job.get("cancel_shards") or [])
         for sh in job["shards"]:
             sid = sh["shard_id"]
-            if sh["state"] not in ("pending", "ready") or sid in cancel_shards or (job["id"], sid) in started:
+            if sh["state"] != "ready" or sid in cancel_shards or (job["id"], sid) in started:
                 continue
             count += 1
     return count

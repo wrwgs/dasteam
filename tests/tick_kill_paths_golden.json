@@ -3107,7 +3107,7 @@
          ],
          [
           "waiting_shards",
-          1
+          0
          ],
          [
           "busy_shards",
@@ -3324,7 +3324,7 @@
      ],
      [
       "waiting_shards",
-      1
+      0
      ],
      [
       "busy",
@@ -3621,7 +3621,7 @@
        ],
        [
         "waiting_shards",
-        1
+        0
        ],
        [
         "busy_shards",
@@ -4122,7 +4122,7 @@
          ],
          [
           "waiting_shards",
-          1
+          0
          ],
          [
           "busy_shards",
@@ -4339,7 +4339,7 @@
      ],
      [
       "waiting_shards",
-      1
+      0
      ],
      [
       "busy",
@@ -4621,7 +4621,7 @@
        ],
        [
         "waiting_shards",
-        1
+        0
        ],
        [
         "busy_shards",

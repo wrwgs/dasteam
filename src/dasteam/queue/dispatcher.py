@@ -88,7 +88,6 @@ from .scheduler import (
     shard_specs,
     size_key,
     waiting_core_s,
-    waiting_shards,
 )
 from .worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 
@@ -2020,10 +2019,11 @@ class Dispatcher:
         acc[1] += earned[1]
 
     def _admission(self, jobs: list[dict[str, Any]], history: History, started: set[tuple[str, str]],
-                   now: float) -> dict[str, Any]:
+                   now: float, waiting_n: int) -> dict[str, Any]:
         """Admission control (`queue busy`, `QueueConfig.busy_core_h` and `busy_shards`): measure
-        the work and shards the admitted jobs have not started (`waiting_core_s`,
-        `waiting_shards`), move between busy and room with independent hysteresis per limit
+        the work the admitted jobs have not started (`waiting_core_s`) and take the blocked ready
+        shard count (`waiting_n`, `len(plan_res.blocked_reasons)`, the same count as
+        `tick.waiting`), move between busy and room with independent hysteresis per limit
         (`busy_limit_after`), and while the queue has room mail each submitter it refused once
         (`_mail_room`). Returns the record published as `last_tick.busy`: `active`,
         `active_core_h`, `active_shards`, `since`, `waiting_core_h`, `waiting_shards`, the
@@ -2032,7 +2032,6 @@ class Dispatcher:
         reads it."""
         cfg = self.qcfg
         waiting_h = waiting_core_s(jobs, history, started) / 3600.0
-        waiting_n = waiting_shards(jobs, started)
         rec = self._busy
         if rec is None:
             prev = (self.store.get_queue_meta(self.queue_name, "last_tick") or {}).get("busy")
@@ -3351,7 +3350,8 @@ class Dispatcher:
             waits[why] = waits.get(why, 0) + 1
 
         busy = self._admission(
-            st.active_jobs, st.history, set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now)
+            st.active_jobs, st.history, set() if st.drain else {(c.job_id, c.shard_id) for c in st.plan_res.starts},
+            st.now, len(st.plan_res.blocked_reasons))
 
         # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
         # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
