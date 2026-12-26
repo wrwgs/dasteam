@@ -1066,6 +1066,11 @@ assert.equal(ok.c.onWheel, null);
                        "padding: 2px 7px; min-width: 28px; min-height: 21px; }", ".tterm.hold { opacity: 0; }"):
             self.assertIn(needle, page)
             self.assertLess(page.index(needle), phone)
+        # Add terminal follows the team's name: the name does not grow, and the button has no auto margin.
+        for needle in (".teamhead > .team { flex: 0 1 auto;", ".teamhead > .team:has(+ .taddbtn) { padding-block: 0; }",
+                       ".teamhead > .taddbtn { margin-left: 0; }"):
+            self.assertIn(needle, page)
+            self.assertGreater(page.index(needle), page.index(".taddbtn { display: inline-flex;"))
         self.assertRegex(page, r'id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico"')
         for gone in ("+ Add member", "+ Terminal", 'text: "Terminal"', 'text: "Chat"'):
             self.assertNotIn(gone, page)
