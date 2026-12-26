@@ -10,15 +10,18 @@ a build whose own run made no outputs is asked for nowhere: an `always` shard af
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
+    CandidateShard,
     Accounts,
     History,
     PlanResult,
@@ -306,6 +309,28 @@ class TestAfterABuildWithoutOutputs(TempDirCase):
         self.assertEqual(job["state"], "failed")
         self.assertEqual([e for e in c.events("host_build") if e["build"] == "B"], [])
         self.assertEqual(c.events("host_build_failed"), [])
+
+
+class TestOutputsNotThere(unittest.TestCase):
+    """A build predicted to take no time on a host has still made no outputs there: the shards after
+    it wait for it. Before, they started at once in whatever the host's checkout held."""
+
+    def test_a_build_predicted_at_zero_is_waited_for(self) -> None:
+        specs = [_spec("A", kind="build", expected_s=0.0), _spec("T", after=["A"])]
+        job = _job("j", specs, states={"A": "done"}, running=True)
+        job["build_hosts"] = [{"build_id": "A", "host": "h1", "run": "A", "state": "done"}]
+        real = CandidateShard.est_on
+
+        def no_time(cand: CandidateShard, host: str) -> Any:
+            # As the learned model answers for a build it has only seen reuse everything.
+            est = real(cand, host)
+            return dataclasses.replace(est, expected_s=0.0) if cand.shard_id.startswith("A") else est
+
+        with mock.patch.object(CandidateShard, "est_on", no_time):
+            res = _plan([job], [_view("h1", 8.0, _running("h1", 8, ends_in_s=5000.0)), _view("h2", 8.0)],
+                        build_s=0.0, fetch_from=None)
+        self.assertEqual([c.shard_id for c in res.starts], [])
+        self.assertEqual(res.host_builds, [("j", "A", "h2")])
 
 
 class _ZeroRemainingRun(RunningShardView):

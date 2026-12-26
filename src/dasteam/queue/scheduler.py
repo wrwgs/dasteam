@@ -1405,6 +1405,10 @@ def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, sr
                          after=[pack_id(build, src_host)], archive_host=src_host, out_bytes=out_bytes)
 
 
+# The least a shard waits for a build whose outputs are not on its host (`_Placement._ready_s`).
+NOT_THERE_S = 1.0
+
+
 def builds_without_outputs(job: dict[str, Any]) -> frozenset[str]:
     """The job's own builds that ended other than done. A shard after one runs all the same only by
     `always` (its own, or that of a shard between them), so whatever the build's outcome: it needs
@@ -3997,7 +4001,12 @@ class _Placement:
                     fetched = self._fetch_s(c.job_id, b, w.host)
                     if fetched is not None:
                         done_at[b] = max(before, fetched[1]) + fetched[2]
-        return max(done_at.values(), default=0.0), missing, replay_s
+        ready_s = max(done_at.values(), default=0.0)
+        if len(done) < len(need):
+            # Outputs not there are waited for, however short their making is predicted: a
+            # build's estimate, or the time left of a run past its own, may be 0.
+            ready_s = max(ready_s, NOT_THERE_S)
+        return ready_s, missing, replay_s
 
     def _may_build(self, c: CandidateShard, build: CandidateShard, w: _WorkerState) -> bool:
         """Whether `c`, placed on `w`, would have `build` made there: its memory fits `w` when empty,
