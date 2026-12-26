@@ -73,6 +73,10 @@ CHAT_LINE_MAX_BYTES = 16 * 1024 * 1024
 CHAT_HISTORY_MAX = 80
 # How far back the first read of a transcript may go to find that many events.
 CHAT_HISTORY_BYTES_MAX = 8 * 1024 * 1024
+# Team mail in the chat view: the attached member's own mail, read while its chat view is open.
+CHAT_MAIL_POLL_S = 2.0
+CHAT_MAIL_LIMIT = 40
+CHAT_MAIL_BODY_MAX = 4000
 _CHAT_SKIPPED_RECORD_EVENT: dict[str, Any] = {
     "kind": "notice",
     "text": "record too large, skipped",
@@ -655,6 +659,56 @@ def _read_transcript_slice(
             os.close(fd)
         if parent_fd is not None:
             os.close(parent_fd)
+
+
+def _chat_mail_rows(msgs: list[dict[str, Any]], member: str) -> list[dict[str, Any]]:
+    """`member`'s mail (the store's `mail_of`, oldest first) as the chat view's rows.
+
+    A row: `{"id", "dir": "in" | "out", "who": [names], "kind", "subject", "body", "body_cut", "ts",
+    "task", "thread", "state", "ref", "by"}`. `who` is the sender of a mail that came in and the
+    recipients of one that went out. `state` is what the store records today:
+    - `answered`: a later mail of the same thread went the other way; `ref` is its id.
+    - `acked`: for a mail that came in, `member` acknowledged it; for one that went out, `by` did.
+    - `waiting`: a mail that came in and has neither. A mail that went out and has neither has no state.
+    A mail that is neither from nor to `member` (it was only skipped for it) is left out.
+    """
+    me = member.lower()
+    rows: list[dict[str, Any]] = []
+    for i, msg in enumerate(msgs):
+        sender = str(msg.get("sender_disp") or msg.get("sender") or "")
+        addressed = [str(n) for n in list(msg.get("to") or []) + list(msg.get("cc") or [])]
+        outgoing = sender.lower() == me
+        if not outgoing and me not in {n.lower() for n in addressed}:
+            continue
+        others = {n.lower() for n in addressed} if outgoing else {sender.lower()}
+        ref: int | None = None
+        for later in msgs[i + 1:]:
+            if later.get("thread_id") != msg.get("thread_id"):
+                continue
+            later_sender = str(later.get("sender_disp") or later.get("sender") or "").lower()
+            if (later_sender in others) if outgoing else (later_sender == me):
+                ref = int(later["id"])
+                break
+        acks = [a for a in msg.get("acks") or [] if isinstance(a, dict)]
+        by = [str(a.get("agent") or "") for a in acks if outgoing or str(a.get("agent") or "").lower() == me]
+        state = "answered" if ref is not None else "acked" if by else "" if outgoing else "waiting"
+        body = str(msg.get("body") or "")
+        rows.append({
+            "id": int(msg["id"]),
+            "dir": "out" if outgoing else "in",
+            "who": [n for n in addressed if n.lower() != me] if outgoing else [sender],
+            "kind": str(msg.get("kind") or ""),
+            "subject": str(msg.get("subject") or ""),
+            "body": body[:CHAT_MAIL_BODY_MAX],
+            "body_cut": len(body) > CHAT_MAIL_BODY_MAX,
+            "ts": msg.get("created_at") if isinstance(msg.get("created_at"), (int, float)) else None,
+            "task": msg.get("task_id") if isinstance(msg.get("task_id"), int) else None,
+            "thread": msg.get("thread_id") if isinstance(msg.get("thread_id"), int) else None,
+            "state": state,
+            "ref": ref,
+            "by": by if state == "acked" and outgoing else [],
+        })
+    return rows
 
 
 def _update_pending_questions(pending: set[str], events: list[dict[str, Any]]) -> None:
@@ -1596,6 +1650,34 @@ class Bridge:
                 return True
         return False
 
+    def _tail_mail(
+        self,
+        ws: websocket.WebSocket,
+        stop: threading.Event,
+        wanted: threading.Event,
+        member_name: str,
+        *,
+        poll_s: float = CHAT_MAIL_POLL_S,
+    ) -> None:
+        """While the card's chat view is open (`wanted`), read the attached member's own mail from the
+        store, at most once per `poll_s`, and push the rows over `ws` when they changed."""
+        sent: list[dict[str, Any]] | None = None
+        while not stop.is_set():
+            if not wanted.is_set():
+                stop.wait(min(poll_s, 0.25))
+                continue
+            try:
+                rows = _chat_mail_rows(self.store.mail_of(agent=member_name, limit=CHAT_MAIL_LIMIT), member_name)
+            except Exception:  # noqa: BLE001 - the store may be away; the transcript does not depend on it
+                rows = None
+            if rows is not None and rows != sent:
+                try:
+                    ws.send_text(json.dumps({"chat": {"mail": rows}}))
+                except OSError:
+                    return
+                sent = rows
+            stop.wait(poll_s)
+
     def _tail_chat(
         self,
         ws: websocket.WebSocket,
@@ -1814,7 +1896,9 @@ class Bridge:
                 pass
         chat_target = self._chat_target(member_name)
         chat_stop = threading.Event()
+        chat_open = threading.Event()  # set while the card shows its chat view
         chat_thread: threading.Thread | None = None
+        mail_thread: threading.Thread | None = None
         if chat_target is not None:
             adapter, sid, tpath = chat_target
             try:
@@ -1828,6 +1912,13 @@ class Bridge:
                 daemon=True,
             )
             chat_thread.start()
+            mail_thread = threading.Thread(
+                target=self._tail_mail,
+                args=(ws, chat_stop, chat_open, str(member_name)),
+                name=f"chat-mail-{session}",
+                daemon=True,
+            )
+            mail_thread.start()
         reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
         reader.start()
         websocket.keepalive(ws)  # a dashboard gone silent ends this client too
@@ -1865,6 +1956,14 @@ class Bridge:
                             needs_nudge = True
                         active = new_active
                         continue
+                    if "chat_view" in ctl:
+                        if type(ctl["chat_view"]) is not bool:
+                            raise TypeError("chat_view must be a boolean")
+                        if ctl["chat_view"]:
+                            chat_open.set()
+                        else:
+                            chat_open.clear()
+                        continue
                     if "scroll" in ctl:
                         lines = ctl["scroll"]
                         if type(lines) is not int:
@@ -1896,6 +1995,8 @@ class Bridge:
                 proc.wait()
             if chat_thread is not None:
                 chat_thread.join(2)
+            if mail_thread is not None:
+                mail_thread.join(2)
             reader.join(5)
             os.close(master)
 

@@ -1082,6 +1082,23 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-pre[hidden] { display: none; }
 .tchat button.tchat-link { border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 12px; padding: 0; cursor: pointer; align-self: flex-start; }
 .tchat button.tchat-link:hover { text-decoration: underline; }
+.tchat-mail { border: 1px solid color-mix(in srgb, var(--cyan) 28%, var(--line)); background: color-mix(in srgb, var(--cyan) 7%, var(--tchat-well));
+  border-radius: 10px; overflow: hidden; flex: none; min-width: 0; }
+.tchat-mail-head { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px; box-sizing: border-box; padding: 6px 12px;
+  border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.tchat-mail-head > .tchat-ico { color: var(--cyan); flex: none; }
+.tchat-mail-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.tchat-mail-meta { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+.tchat-mail-who { color: var(--cyan); font-weight: 650; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-mail-id, .tchat-mail-time { font-family: var(--mono); flex: none; }
+.tchat-mail-kind { flex: none; }
+.tchat-mail-subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tchat-mail-chip { flex: none; font-size: 11.5px; line-height: 18px; padding: 0 8px; border-radius: 9px; border: 1px solid var(--muted); color: var(--muted);
+  max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tchat-mail-chip.is-answered { border-color: var(--green); color: var(--green); }
+.tchat-mail-body { border-top: 1px solid color-mix(in srgb, var(--cyan) 28%, var(--line)); padding: 10px 12px 12px 38px; font-size: 13px; line-height: 1.55;
+  color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; }
+.tchat-mail-foot { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .tchat-notice { display: flex; flex-direction: column; gap: 6px; flex: none; min-width: 0; }
 .tchat-notice-line { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; box-sizing: border-box; padding: 0 2px; border: 0; background: transparent;
   color: var(--muted); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
@@ -6317,6 +6334,69 @@ function termChatElapsed(sec) {
   const whole = Math.floor(sec);
   return whole < 60 ? whole + "s" : Math.floor(whole / 60) + "m " + String(whole % 60).padStart(2, "0") + "s";
 }
+// Team mail rows (the bridge's `mail` frame: the attached member's own mail, oldest first).
+const CHAT_MSG_CALL = /(^|[\s;&|(])msg\s+(send|wait|check|read|ack)\b/;
+function termChatMailTitle(m) {
+  const who = (Array.isArray(m.who) ? m.who : []).map(String).filter(Boolean);
+  return (m.dir === "out" ? "To " : "From ") + (who.length > 3 ? who.slice(0, 3).join(", ") + " +" + (who.length - 3) : who.join(", ") || "?");
+}
+function termChatMailChip(m) {
+  if (m.state === "answered") return "answered" + (m.ref ? " #" + m.ref : "");
+  if (m.state === "acked") return m.dir === "out" && Array.isArray(m.by) && m.by.length ? "acked by " + m.by.join(", ") : "acked";
+  if (m.state === "waiting") return "waiting";
+  return "";
+}
+// A `msg` tool call that carried a mail shown as a row: its result names the mail's #id.
+function termChatCarriesMail(c, ev) {
+  if (!ev || !ev.id || !c.chatMailIds || !c.chatMailIds.size) return false;
+  const res = c.chatResults ? c.chatResults[ev.id] : null;
+  if (!res || !CHAT_MSG_CALL.test(String(ev.input || ev.summary || ""))) return false;
+  for (const hit of String(res.content || "").matchAll(/#(\d+)\b/g)) if (c.chatMailIds.has(Number(hit[1]))) return true;
+  return false;
+}
+function termChatMailNode(c, m) {
+  c.chatToolGroup = null;
+  c.chatLastCommand = null;
+  const open = Boolean(c.chatOpenMail && c.chatOpenMail.has(m.id));
+  const ico = el("span", { class: "tchat-ico" });
+  termChatSetIcon(ico, "team_mail");
+  const chipText = termChatMailChip(m);
+  const body = el("div", { class: "tchat-mail-body", text: String(m.body || "") + (m.body_cut ? " …" : "") });
+  const foot = [m.task ? "Task " + m.task : "", m.thread && m.thread !== m.id ? "thread #" + m.thread : ""].filter(Boolean).join(" · ");
+  if (foot) body.append(el("div", { class: "tchat-mail-foot", text: foot }));
+  body.hidden = !open;
+  const toggle = () => {
+    if (!c.chatOpenMail) c.chatOpenMail = new Set();
+    const now = !c.chatOpenMail.has(m.id);
+    if (now) c.chatOpenMail.add(m.id); else c.chatOpenMail.delete(m.id);
+    body.hidden = !now;
+    head.setAttribute("aria-expanded", String(now));
+  };
+  const head = el("button", { type: "button", class: "tchat-mail-head", "aria-expanded": String(open), onclick: toggle },
+    ico,
+    el("span", { class: "tchat-mail-col" },
+      el("span", { class: "tchat-mail-meta" },
+        el("span", { class: "tchat-mail-who", text: termChatMailTitle(m) }), el("span", { class: "tchat-mail-kind", text: String(m.kind || "") }),
+        el("span", { class: "tchat-mail-id", text: "#" + m.id }), el("span", { class: "tchat-mail-time", text: termChatClock(m.ts) })),
+      el("span", { class: "tchat-mail-subject", text: String(m.subject || "") })),
+    chipText ? el("span", { class: "tchat-mail-chip" + (m.state === "answered" ? " is-answered" : ""), text: chipText }) : null);
+  const node = el("div", { class: "tchat-mail", role: "group", "aria-label": "Team mail " + termChatMailTitle(m) }, head, body);
+  node.setAttribute("data-mail-id", String(m.id));
+  return node;
+}
+function termChatSetMail(c, rows) {
+  c.chatMail = rows.filter(m => m && typeof m === "object" && typeof m.id === "number");
+  c.chatMailIds = new Set(c.chatMail.map(m => m.id));
+}
+// Tells the bridge whether this card shows its chat view: it reads the member's mail only then.
+function termChatTellView(c) {
+  if (!c.ws || c.ws.readyState !== 1 || !c.chatAvailable) return;
+  const on = c.view === "chat";
+  if (c.chatViewTold === on && c.chatViewToldWs === c.ws) return;
+  c.chatViewTold = on;
+  c.chatViewToldWs = c.ws;
+  c.ws.send(JSON.stringify({ chat_view: on }));
+}
 function termChatClock(ts) {
   if (typeof ts !== "number") return "";
   const d = new Date(ts * 1000);
@@ -6578,10 +6658,18 @@ function termChatRenderAll(c) {
   c.chatLastCommand = null;
   const events = c.chatEvents || [];
   const nodes = [];
+  // Team mail is merged in by its time. Mail older than the history's first event is left out with it.
+  const mail = (c.chatMail || []).filter(m => typeof m.ts === "number");
+  const first = events.find(ev => typeof ev.ts === "number");
+  let mi = 0;
+  if (first) while (mi < mail.length && mail[mi].ts < first.ts) mi++;
   events.forEach((ev, idx) => {
+    if (typeof ev.ts === "number") while (mi < mail.length && mail[mi].ts <= ev.ts) nodes.push(termChatMailNode(c, mail[mi++]));
     const node = termChatAppendNode(c, ev, idx);
     if (node) nodes.push(node);
   });
+  while (mi < mail.length) nodes.push(termChatMailNode(c, mail[mi++]));
+  c.chatMailStale = false;
   if (!nodes.length && !(c.chatQueued || []).length) nodes.push(el("div", { class: "tchat-empty", text: "No transcript messages yet." }));
   c.chatFlow.replaceChildren(...nodes);
   termChatRenderQueued(c);
@@ -6606,6 +6694,7 @@ function termChatAppendNode(c, ev, idx) {
     return el("div", { class: "tchat-asst", role: "group", "aria-label": c.name || "Assistant" }, body);
   }
   if (ev.kind === "tool_call") {
+    if (termChatCarriesMail(c, ev)) return null;
     c.chatLastCommand = null;
     if (!c.chatCalls) c.chatCalls = Object.create(null);
     if (!c.chatGroups) c.chatGroups = [];
@@ -6628,7 +6717,11 @@ function termChatAppendNode(c, ev, idx) {
     if (!c.chatResults) c.chatResults = Object.create(null);
     c.chatResults[id] = ev;
     const entry = c.chatCalls && c.chatCalls[id];
-    if (entry) termChatUpdateGroup(c, entry.group);
+    if (entry) {
+      // The call turned out to carry a mail that has its own row: the next render leaves it out.
+      if (termChatCarriesMail(c, entry.call.ev)) c.chatMailStale = true;
+      termChatUpdateGroup(c, entry.group);
+    }
     return null;
   }
   if (ev.kind === "notice") {
@@ -6834,6 +6927,7 @@ function termSetView(c, view, remember) {
   if (c.chatPane) c.chatPane.hidden = !toChat;
   if (c.viewTerm) c.viewTerm.setAttribute("aria-pressed", String(!toChat));
   if (c.viewChat) c.viewChat.setAttribute("aria-pressed", String(toChat));
+  termChatTellView(c);
   if (toChat) {
     c.chatStick = true;
     termChatRenderAll(c);
@@ -6911,7 +7005,7 @@ function termChatApply(c, msg) {
     }
     if (pending !== JSON.stringify((c.chatQueued || []).map(q => [q.text, q.state]))) termChatQueueSave(c);
     if (shown) {
-      if (whole) termChatRenderAll(c);
+      if (whole || c.chatMailStale) termChatRenderAll(c);
       else {
         // A turn that ended leaves no call running: the groups that still count say so.
         if (wasWorking !== Boolean(c.chatWorking)) for (const group of c.chatGroups || []) termChatUpdateGroup(c, group);
@@ -6922,6 +7016,11 @@ function termChatApply(c, msg) {
       }
     }
   }
+  if (Array.isArray(msg.mail)) {
+    termChatSetMail(c, msg.mail);
+    if (c.chatFlow && c.chatPane && !c.chatPane.hidden) termChatRenderAll(c);
+  }
+  if (typeof msg.available === "boolean") termChatTellView(c);
   if (typeof msg.waiting === "boolean") {
     const wasWaiting = Boolean(c.chatWaiting);
     c.chatWaiting = msg.waiting;
