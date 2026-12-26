@@ -14,6 +14,8 @@ linked to its parent (agy), so the mailbox keys a sub-agent's session by the CLI
 - SubagentStop (Claude Code/Codex) deletes the sub-agent's session, so a finished sub-agent leaves
   the roster even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
   sub-agent that leaves scratch trees behind is first held once to clean up (`dasteam.scratch`).
+  One that has an unfinished queue job or a PR or run watch is kept registered instead: SubagentStop
+  also fires when it ends its turn to wait on them, and the CLI resumes it when they finish.
   agy has no SubagentStop event (its Stop fires after every turn), so registered agy sub-agents
   leave via `msg retire`, parent leave, the monitor's idle sweep, or the parent's `PostToolUse`
   hook on `manage_subagents` (`kill` / `kill_all`), which also clears pending `subagent_starts` rows
@@ -389,6 +391,8 @@ def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig, cli: 
             return None
         if not sess.get("parent_agent"):
             return None
+        if _waits_on_own_work(store, sess):
+            return None  # only waiting: the session stays, no block (the CLI resumes it when the work ends)
         if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
             trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
             if trees:
@@ -399,6 +403,22 @@ def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig, cli: 
     finally:
         if isinstance(store, LocalStore):
             store.close()
+
+
+def _waits_on_own_work(store: Any, sess: dict[str, Any]) -> bool:
+    """Whether the sub-agent has work it waits on: a queued or running job of its own, or a PR or run
+    watch (`LocalStore.unfinished_work`). SubagentStop also fires when it ends its turn to wait on
+    such work, and the CLI resumes it when the work finishes, so removing it then would leave a
+    resumed sub-agent that the mailbox refuses. Not blocking costs no tokens; a sub-agent that
+    abandoned its work goes by the monitor's idle sweep. Fails open (False: leave as before), and
+    `DASTEAM_STOP_HOOK=off` turns it off."""
+    if os.environ.get("DASTEAM_STOP_HOOK", "").lower() in ("off", "0", "false"):
+        return False
+    try:
+        work = store.unfinished_work(sess["agent"])
+        return bool(int(work.get("job_count") or 0) or int(work.get("watches") or 0))
+    except Exception:
+        return False
 
 
 def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:

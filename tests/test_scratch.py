@@ -109,13 +109,18 @@ class TestScratch(unittest.TestCase):
         self.assertIsNone(evaluate_subagent_stop({"agent_id": "agent-1"}, self.cfg))
         self.assertIsNone(self.store.get_session(session_id="agent-1"))
 
-        # A tree a queued job uses is not the sub-agent's to remove.
+        # A tree a queued job uses is not the sub-agent's to remove. The job itself keeps the
+        # sub-agent registered (`test_subagent_hold`); with that off, the trees are all that is checked.
         self.store.join_session(session_id="agent-2", agent="Hector.run", topics=[], status="running")
         self.tree("Hector.run-gate")
         manifest = single_shard_manifest(cmd=["true"], cwd=self.root / "Hector.run-gate" / "src", no_writes=True)
         self.store.submit_job(job_id="j1", queue_name="q", who="Hector.run", team="t", prio="medium",
                               label="gate", manifest=manifest)
         self.assertIsNone(evaluate_subagent_stop({"agent_id": "agent-2"}, self.cfg))
+        self.assertEqual(self.store.get_session(session_id="agent-2")["state"], "active")
+        with mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "off"}):
+            self.assertIsNone(evaluate_subagent_stop({"agent_id": "agent-2"}, self.cfg))
+        self.assertIsNone(self.store.get_session(session_id="agent-2"))
 
     def test_retiring_names_the_trees_kept(self) -> None:
         self.tree("Hector-wip", "Hector-old")
