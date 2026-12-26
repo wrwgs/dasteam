@@ -478,7 +478,7 @@ class TestUnreapedPane(unittest.TestCase):
         # session, dead, status, pane pid, activity, attached, signal, server pid
         rows = [("lost", "1", "", "11", "1", "0", "", "901"), ("exited", "1", "0", "12", "1", "0", "", "902"),
                 ("killed", "1", "", "13", "1", "0", "15", "903"), ("live", "0", "", "14", "1", "0", "", "904")]
-        listed = subprocess.CompletedProcess([], 0, "".join("\t".join(r) + "\n" for r in rows), "")
+        listed = subprocess.CompletedProcess([], 0, "".join("|".join(r) + "\n" for r in rows), "")
         tmux = Tmux(env={})
         with mock.patch.object(Tmux, "socket_path", return_value=Path(__file__)), \
                 mock.patch.object(Tmux, "run", return_value=listed), mock.patch.object(os, "kill") as kill:

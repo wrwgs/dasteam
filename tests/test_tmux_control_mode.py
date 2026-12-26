@@ -84,17 +84,21 @@ def _bridge_kwargs(**extra: Any) -> dict[str, Any]:
 class TestAttachedExcludesControlClientsUnit(unittest.TestCase):
     def test_panes_excludes_control_mode_clients_from_attached_count(self) -> None:
         pane_rows = "\n".join([
-            "\t".join(("Saturn", "0", "", "101", "1700000000", "1", "", "900")),
-            "\t".join(("Mars", "0", "", "102", "1700000000", "2", "", "900")),
-            "\t".join(("Venus", "0", "", "103", "1700000000", "0", "", "900")),
+            "|".join(("Saturn", "0", "", "101", "1700000000", "1", "", "900")),
+            "|".join(("Mars", "0", "", "102", "1700000000", "2", "", "900")),
+            "|".join(("Venus", "0", "", "103", "1700000000", "0", "", "900")),
         ]) + "\n"
         client_rows = "\n".join([
-            "Saturn\t1",
-            "Mars\t1",
-            "Mars\t0",
+            "Saturn|1",
+            "Mars|1",
+            "Mars|0",
         ]) + "\n"
 
+        seen_formats: list[str] = []
+
         def fake_run(self_tmux: Tmux, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if "-F" in args:
+                seen_formats.append(args[args.index("-F") + 1])
             if args and args[0] == "list-panes":
                 return subprocess.CompletedProcess(list(args), 0, pane_rows, "")
             if args and args[0] == "list-clients":
@@ -108,6 +112,8 @@ class TestAttachedExcludesControlClientsUnit(unittest.TestCase):
         self.assertEqual(panes["Saturn"].attached, 0)
         self.assertEqual(panes["Mars"].attached, 1)
         self.assertEqual(panes["Venus"].attached, 0)
+        for fmt in seen_formats:
+            self.assertNotIn("\t", fmt)
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
@@ -209,12 +215,12 @@ class TestTmuxControlModeBridge(unittest.TestCase):
         return svcs[0] if svcs else None
 
     def _control_clients(self) -> list[tuple[str, str]]:
-        p = self.tmux.run("list-clients", "-F", "#{client_session}\t#{client_control_mode}", check=False)
+        p = self.tmux.run("list-clients", "-F", "#{client_session}|#{client_control_mode}", check=False)
         if p.returncode != 0:
             return []
         out: list[tuple[str, str]] = []
         for line in p.stdout.splitlines():
-            parts = line.split("\t")
+            parts = line.split("|")
             if len(parts) == 2 and parts[1] == "1":
                 out.append((parts[0], parts[1]))
         return out

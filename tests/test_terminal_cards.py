@@ -838,41 +838,41 @@ assert.equal(ok.c.onWheel, null);
 
             # Alternate screen: scroll skips.
             seen.clear()
-            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "1\t0\n"
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")] = "1|0\n"
             self.assertFalse(tmux.scroll("S", -5))
-            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")])
 
             # Scroll up from normal mode enters copy-mode -e then scrolls up.
             seen.clear()
-            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")] = "0|0\n"
             self.assertTrue(tmux.scroll("S", -5))
             self.assertEqual(seen, [
-                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}"),
                 ("copy-mode", "-e", "-t", "=S:"),
                 ("send-keys", "-t", "=S:", "-X", "-N", "5", "scroll-up"),
             ])
 
             # Scroll up when already in copy mode does not re-enter copy-mode.
             seen.clear()
-            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")] = "0|1\n"
             self.assertTrue(tmux.scroll("S", -3))
             self.assertEqual(seen, [
-                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}"),
                 ("send-keys", "-t", "=S:", "-X", "-N", "3", "scroll-up"),
             ])
 
             # Scroll down when not in copy mode is a no-op.
             seen.clear()
-            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t0\n"
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")] = "0|0\n"
             self.assertFalse(tmux.scroll("S", 3))
-            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")])
+            self.assertEqual(seen, [("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")])
 
             # Scroll down when in copy mode scrolls down.
             seen.clear()
-            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}")] = "0\t1\n"
+            replies[("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}")] = "0|1\n"
             self.assertTrue(tmux.scroll("S", 4))
             self.assertEqual(seen, [
-                ("display-message", "-p", "-t", "=S:", "#{alternate_on}\t#{pane_in_mode}"),
+                ("display-message", "-p", "-t", "=S:", "#{alternate_on}|#{pane_in_mode}"),
                 ("send-keys", "-t", "=S:", "-X", "-N", "4", "scroll-down"),
             ])
 

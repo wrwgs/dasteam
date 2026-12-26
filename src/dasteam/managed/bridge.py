@@ -53,7 +53,7 @@ from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_number, shell_session
-from .tmux import TmuxControlWatcher, TmuxError
+from .tmux import FIELD_SEP, TmuxControlWatcher, TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
 BRIDGE_SERVICE_FRESH_S = 300.0
@@ -1769,9 +1769,10 @@ class Bridge:
                     deadline = time.monotonic() + 0.3
                     while proc.poll() is None and time.monotonic() < deadline:
                         cl = self.mg.tmux.run(
-                            "list-clients", "-t", f"={session}", "-F", "#{client_tty}\t#{client_width}", check=False,
+                            "list-clients", "-t", f"={session}", "-F", f"#{{client_tty}}{FIELD_SEP}#{{client_width}}",
+                            check=False,
                         ).stdout
-                        if any(line == f"{slave_tty}\t{nudge_cols}" for line in cl.splitlines()):
+                        if any(line == f"{slave_tty}{FIELD_SEP}{nudge_cols}" for line in cl.splitlines()):
                             break
                         time.sleep(0.01)
             set_size(master, *target)
