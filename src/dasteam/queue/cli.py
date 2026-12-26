@@ -359,7 +359,7 @@ def change_prio(store: Any, queue_name: str, *, job_id: str, prio: str, who: str
                 reason: str | None = None, as_owner: bool = False, machine: str | None = None) -> dict[str, Any]:
     """Move a queued or running job to class `prio` on behalf of `who`: `queue prio`, and the
     dashboard's job menu for the owner. The dispatcher schedules the job's shards that have not
-    started in it from its next plan; running shards keep their nice level. Raising to high asks
+    started in it from its next plan; running shards keep their CPU share. Raising to high asks
     the team's architect exactly as a submit with `--prio high` does (`_approval`,
     `_request_approval`; `reason` says why): until approved the job runs as medium; an architect
     of the team decides it alone. Lowering, and a change between medium and low, need no
@@ -1127,7 +1127,7 @@ def build_parser() -> StrictQueueParser:
     ppr = sub.add_parser("prio", help="move a queued or running job to another class",
                          description="Change the class of a queued or running job: its shards that have not "
                                      "started are scheduled in it from the next plan; running shards keep their "
-                                     "nice level. high needs --reason and an architect's approval, as at submit "
+                                     "CPU share. high needs --reason and an architect's approval, as at submit "
                                      "(until then the job runs as medium). The job's submitter, its parent "
                                      "(for a sub-agent), or a manager or architect of its team, may change it.")
     ppr.add_argument("job_id")

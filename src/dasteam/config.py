@@ -285,6 +285,12 @@ class QueueConfig:
         `shard_cpu_cap_factor` is off."""
         return shard_cpu_cap(self.shard_cpu_cap_factor, declared_cores)
 
+    def class_cpu_share(self, prio: str) -> float:
+        """What a shard of class `prio` gets of a contended machine's CPU per core, beside a `medium`
+        one's 1: the ratio of their `class_weights` (6:3:1: high 2, low 1/3)."""
+        medium, own = self.class_weights.get("medium", 1.0), self.class_weights.get(prio, 1.0)
+        return own / medium if medium > 0 and own > 0 else 1.0
+
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
         return self.max_shard_s if declared is None else min(float(declared), self.max_shard_s)

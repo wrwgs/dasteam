@@ -64,7 +64,8 @@ class ContainmentBackend:
     def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None,
                     cpu_cap_cores: float | None = None) -> dict[str, Any]:
         """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it was
-        admitted with) sets its share of the CPU when the machine is contended, where the backend can.
+        admitted with, scaled by its priority class) sets its share of the CPU when the machine is
+        contended, where the backend can.
         `cpu_cap_cores` limits its CPU even on an idle machine (None: no limit), where the backend
         can (`caps_unit_cpu`); the unit then records the limit in force as `cap_cores`."""
         raise NotImplementedError
@@ -163,7 +164,7 @@ class ContainmentBackend:
 class CgroupV2Backend(ContainmentBackend):
     """Linux cgroup v2 per-attempt containment: exact memory, a kernel memory cap, a CPU share by
     admitted cores (`cpu.weight`: a shard may use idle cores, and under contention gets CPU in
-    proportion to what it was admitted with), where asked a CPU limit of the shard's own
+    proportion to what it was admitted with, scaled by its priority class), where asked a CPU limit of the shard's own
     (`cpu.max`, `cpu_cap_cores`), and a kill that nothing escapes.
 
     It needs the cgroup `<mount>/dasteam` delegated to this user, with the cpu, memory and pids
@@ -506,7 +507,7 @@ class CgroupV2Backend(ContainmentBackend):
                 pass
         _no_swap(cg)
         if cores is not None and cores > 0:
-            try:  # the default weight, 100, is one core's share
+            try:  # the default weight, 100, is one core's share in the medium class
                 (cg / "cpu.weight").write_text(str(max(1, min(10000, round(100 * cores)))), encoding="utf-8")
             except OSError:
                 pass

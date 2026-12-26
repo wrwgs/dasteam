@@ -47,7 +47,10 @@ of running and placed-ahead work freeing them, with exact finish ties broken by 
 cores in the pass): 31 of 300 scenarios change (6 with strictly more starts, 12 with the same
 started set, and 13 where some shard starts later — 6 of them because a higher-priority shard
 now wins the free cores or slot, and the rest from accurate completion waves or remaining-free-cores
-tie-breaking)."""
+tie-breaking). It was made again when shards of approved `high` jobs came to be taken before those
+of every other class whatever their team had used: 9 scenarios change (15 of 2,064 start and wait
+entries), each with a `high` job beside one of another class; 4 start more `high` shards, none
+fewer, and 5 change only the reasons of shards that wait."""
 
 from __future__ import annotations
 
