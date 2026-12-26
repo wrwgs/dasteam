@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from types import SimpleNamespace
 from typing import Any
 
 from dasteam.config import QueueConfig, load_config
@@ -156,17 +157,37 @@ class TestReplayCost(unittest.TestCase):
         self.assertNotIn("replay_s", res.placed[("j", "T1")])
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
 
-    def test_a_shard_planned_elsewhere_than_before_is_named_with_the_reason(self) -> None:
+    def test_a_move_that_leaves_a_build_behind_is_named_and_the_others_counted(self) -> None:
         key = ("j", "T0")
-        self.assertEqual(self._at(270.0).replans, [])  # planned nowhere before
-        self.assertEqual(self._at(270.0, planned={key: COORDINATOR}).replans, [])
-        self.assertEqual(self._at(270.0, planned={key: "mac2"}).replans, [(*key, "mac2", COORDINATOR, "replay")])
-        self.assertEqual(self._at(450.0, planned={key: COORDINATOR}).replans, [(*key, COORDINATOR, "mac2", "cpu")])
-        self.assertEqual(self._at(100.0, self._row("pending"), planned={key: "mac2"}).replans,
-                         [(*key, "mac2", COORDINATOR, "host-build")])
-        self.assertEqual(self._at(270.0, self._row("failed"), planned={key: "mac2"}).replans,
-                         [(*key, "mac2", COORDINATOR, "host-build-failed")])
-        self.assertEqual(self._at(270.0, planned={key: "away"}).replans, [(*key, "away", COORDINATOR, "gone")])
+
+        def moves(home_s: float, last: str, *rows: dict[str, Any]) -> tuple[Any, Any]:
+            res = self._at(home_s, *rows, planned={key: last})
+            return res.replans, res.replans_other
+
+        self.assertEqual((self._at(270.0).replans, self._at(270.0).replans_other), ([], {}))  # planned nowhere before
+        self.assertEqual(moves(270.0, COORDINATOR), ([], {}))
+        # B is done on the coordinator, and not on mac2.
+        self.assertEqual(moves(450.0, COORDINATOR), ([(*key, COORDINATOR, "mac2", "cpu")], {}))
+        # mac2 has nothing the coordinator lacks: no B, a B that failed, or a B both have.
+        self.assertEqual(moves(270.0, "mac2"), ([], {"replay": 1}))
+        self.assertEqual(moves(270.0, "mac2", self._row("failed")), ([], {"host-build-failed": 1}))
+        self.assertEqual(moves(100.0, "mac2", self._row("pending")), ([], {"host-build": 1}))
+        self.assertEqual(moves(270.0, "away"), ([], {"gone": 1}))
+
+    def test_a_move_from_an_asked_running_or_done_build_the_new_host_lacks_is_named(self) -> None:
+        # B2 was asked for, runs or is done on mac2 alone; the coordinator is free for T.
+        for state in ("pending", "running", "done", "failed"):
+            job = _job("j", [_spec("B1", kind="build", expected_s=10.0), _spec("B2", kind="build", expected_s=10.0),
+                             _spec("T", after=["B1", "B2"])], states={"B1": "done", "B2": "done"})
+            job["build_hosts"] = [{"build_id": "B1", "host": COORDINATOR, "state": "done", "run": "B1"},
+                                  {"build_id": "B2", "host": "mac2", "state": state, "run": "B2"}]
+            workers = [_view(COORDINATOR, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=900.0))]
+            res = plan(jobs=[job], running=workers[1].running, accounts=Accounts(), history=History([]),
+                       cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers, planned={("j", "T"): "mac2"})
+            self.assertEqual(res.placed[("j", "T")]["host"], COORDINATOR, state)
+            named = [r[:4] for r in res.replans]
+            self.assertEqual(named, [] if state == "failed" else [("j", "T", "mac2", COORDINATOR)], state)
+            self.assertEqual(sum(res.replans_other.values()), 1 if state == "failed" else 0, state)
 
 
 class TestWithdraw(TempDirCase):
@@ -207,16 +228,21 @@ class TestWithdraw(TempDirCase):
             self.assertEqual(job["build_hosts"], [])
             self.assertEqual([e["shard"] for e in c.events("host_build_withdrawn")], [iid])
 
-            # The `replan` event: B, last planned on a host that is gone, is planned on this one. It
-            # starts there, so nothing of it is kept for the next plan.
+            # B, last planned on a host that is gone and had no build of it, is planned on this one: the
+            # tick counts it. It starts there, so nothing of it is kept for the next plan.
             manifest.pop("pin")
             submit_commit(store, git_root, manifest, job_id="k", queue_name="default", who="alice", team="default",
                           prio="medium", label="k")
             c.disp._planned = {("k", "B"): "away", ("k", "T"): "away"}
             c.tick()
-            self.assertEqual([{k: e[k] for k in ("job", "shard", "from", "to", "reason")} for e in c.events("replan")],
-                             [{"job": "k", "shard": "B", "from": "away", "to": c.coordinator, "reason": "gone"}])
+            self.assertEqual((c.events("replan"), c.events("tick")[-1]["replans"]), ([], {"gone": 1}))
             self.assertEqual(c.disp._planned, {})
+
+            # The `replan` event, of a move the plan named.
+            c.disp._log_replans(SimpleNamespace(  # type: ignore[arg-type]
+                now=1.0, active_jobs=[], plan_res=PlanResult(replans=[("k", "T", "mac2", c.coordinator, "cpu")])), set())
+            self.assertEqual([{k: e[k] for k in ("job", "shard", "from", "to", "reason")} for e in c.events("replan")],
+                             [{"job": "k", "shard": "T", "from": "mac2", "to": c.coordinator, "reason": "cpu"}])
         finally:
             c.close()
             store.close()

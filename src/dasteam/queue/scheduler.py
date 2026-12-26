@@ -2221,9 +2221,11 @@ class PlanResult:
     # Since when each of `wanted` is waited for: the `ready_at` of the oldest of those shards. The
     # build's row there takes it, so it is ordered and ages as that shard does.
     wanted_since: dict[tuple[str, str, str], float] = field(default_factory=dict)
-    # For the log only: the shards placed on another host than the last plan's (`plan(planned=...)`),
-    # each `(job id, shard id, that host, the one placed on now, why it left)` (`_Placement._left_why`).
+    # For the log only: the shards placed on another host than the last plan's (`plan(planned=...)`)
+    # that leave a build behind there (`_Placement._leaves_build`), each `(job id, shard id, that host,
+    # the one placed on now, why it left)` (`_Placement._left_why`); the others, counted by that reason.
     replans: list[tuple[str, str, str, str, str]] = field(default_factory=list)
+    replans_other: dict[str, int] = field(default_factory=dict)
 
 
 def _pool_conflict(
@@ -3988,6 +3990,13 @@ class _Placement:
             ),
         )
 
+    def _leaves_build(self, c: CandidateShard, last: str, host: str) -> bool:
+        """Whether a build `c` needs was asked for, runs or is done on `last` and none of these on
+        `host`, as this plan found them."""
+        def has(b: str, h: str) -> bool:
+            return (self.host_builds(c.job_id, b, h) or (None,))[0] in ("pending", "running", "done")
+        return any(has(b, last) and not has(b, host) for b in self._builds_before(c.job_id, c.shard_id))
+
     def _left_why(self, c: CandidateShard, last: str, host: str,
                   options: Mapping[str, tuple[float, float, float, Any]], pick_from: list[_WorkerState]) -> str:
         """Why `c`, last placed on `last`, is now placed on `host`, for the log: `gone` (`last` is
@@ -4144,7 +4153,11 @@ class _Placement:
             start_s, run_s, ready_s, missing = options[best.host]
             last = self.planned.get(key)
             if last is not None and last != best.host:
-                self.plan.res.replans.append((*key, last, best.host, self._left_why(c, last, best.host, options, pick_from)))
+                why = self._left_why(c, last, best.host, options, pick_from)
+                if self._leaves_build(c, last, best.host):
+                    self.plan.res.replans.append((*key, last, best.host, why))
+                else:
+                    self.plan.res.replans_other[why] = self.plan.res.replans_other.get(why, 0) + 1
             self._add_ahead(best, c)
             self._record_end(best, c, start_s, run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
@@ -4245,7 +4258,7 @@ def plan(
     `rooms_watched`: the rooms the workers have had (`WorkerView.max_room_gib`) are those of the whole
     window: only then the last runs of a command alone say that no host can hold it.
     `planned`: for the log only, the host each waiting shard was last placed on, by `(job id, shard
-    id)`: those placed on another one now are `PlanResult.replans`. No decision reads it.
+    id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions: by name, the
     wall-clock and this thread's CPU milliseconds and the number of calls. No decision reads it."""
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,

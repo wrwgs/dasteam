@@ -481,7 +481,7 @@ class Dispatcher:
         self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
         self._idle_since: dict[tuple[str, str], float] = {}
-        # The host each waiting shard was last placed on, for the `replan` event only. In memory: the
+        # The host each waiting shard was last placed on, for the log only (`_log_replans`). In memory: the
         # first plan after a restart logs none.
         self._planned: dict[tuple[str, str], str] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
@@ -3394,6 +3394,8 @@ class Dispatcher:
         }
         if st.plan_res.mem_waits:
             tick_ev["mem_waits"] = st.plan_res.mem_waits
+        if st.plan_res.replans_other:
+            tick_ev["replans"] = st.plan_res.replans_other
         if workers_summary:
             tick_ev["workers"] = workers_summary
         closed = self._delivered.add(st.now, {w: (r, u) for w, (r, u) in st.credits.items()}, len(st.running_views))
@@ -3467,8 +3469,8 @@ class Dispatcher:
         return tick_summary
 
     def _log_replans(self, st: TickState, started: set[tuple[str, str]]) -> None:
-        """Log each shard the plan placed on another host than the last plan that placed it did
-        (`replan`), and keep where each one still waiting is placed for the next plan."""
+        """Log each shard the plan placed on another host than the last plan that placed it did and
+        that leaves a build behind there (`replan`; the tick event counts the others), and keep where each one still waiting is placed for the next plan."""
         for job_id, sid, last, host, why in st.plan_res.replans:
             self.events.event("replan", st.now, job=job_id, shard=sid, **{"from": last, "to": host}, reason=why)
         waiting = {(j["id"], s["shard_id"]) for j in st.active_jobs for s in j["shards"]
