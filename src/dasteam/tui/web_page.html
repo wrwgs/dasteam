@@ -400,8 +400,8 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .tree .member .age { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
 .tree .member .status :is(.stale, .capacity, .down) { margin-right: 6px; }
 .tree ul.kids ul.kids .mname::before { content: "└ "; color: var(--faint); font-weight: 400; }
-.stale { color: var(--yellow); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
-.capacity { color: var(--green); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
+.stale { color: color-mix(in srgb, var(--yellow) 65%, var(--text)); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
+.capacity { color: color-mix(in srgb, var(--green) 65%, var(--text)); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .member .status .down { color: var(--red); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
@@ -1056,6 +1056,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tcard .tname { font-weight: 650; }
 .tcard .tteam:empty, .tcard .trole:empty, .tcard .tcli:empty { display: none; }
 .tcard .trole { font-size: 11px; font-weight: 500; }
+.tcard :is(.trole, .tteam).faint { color: var(--muted); }
 .tcard .tcli { display: inline-flex; gap: 5px; font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--muted); }
 .tcard > h2 > * { flex-shrink: 0; }
 .tcard .tdot { display: inline-flex; align-items: center; align-self: center; }
@@ -1069,6 +1070,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat { display: flex; flex-direction: column; background: var(--panel); box-sizing: border-box; min-width: 0;
   --tchat-soft: color-mix(in srgb, var(--text) 62%, var(--muted)); --tchat-edge: color-mix(in srgb, var(--muted) 42%, var(--line));
   --tchat-well: color-mix(in srgb, var(--bg) 55%, var(--panel)); }
+/* The chat view takes its colours from the page's palette only (no literal colour: a palette such as
+   `contrast` redefines every one), and a surface is a surface variable (--panel, --bg, --chip, --hover,
+   --selection): --line, --muted and --faint are a palette's ink, the text's own colour in `contrast`. */
 .tchat[hidden], .tterm[hidden] { display: none !important; }
 .tchat-body { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }
 .tchat-log { flex: 1 1 auto; min-width: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box;
@@ -1098,7 +1102,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-tools.is-open > .tchat-tools-head { border-bottom: 1px solid var(--line); }
 .tchat-tools button.tchat-tools-head:hover, .tchat-tools button.tchat-call:hover { background: var(--hover); }
 .tchat-tools-title { font-weight: 600; flex: none; }
-.tchat-tools-n { background: var(--line); border-radius: 9px; padding: 0 7px; font-family: var(--mono); font-size: 11.5px; line-height: 18px; flex: none; }
+.tchat-tools-n { background: var(--chip); color: var(--text); border-radius: 9px; padding: 0 7px; font-family: var(--mono); font-size: 11.5px; line-height: 18px; flex: none; }
 .tchat-tools-names, .tchat-call-sum { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis;
   white-space: pre; min-width: 0; flex: 1 1 auto; }
 .tchat-tools-dur, .tchat-call-dur { color: var(--muted); font-family: var(--mono); font-size: 11.5px; flex: none; }
@@ -1121,17 +1125,19 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .tchat-mail-head > .tchat-ico { color: var(--cyan); flex: none; }
 .tchat-mail-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-.tchat-mail-meta { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
-.tchat-mail-who { color: var(--cyan); font-weight: 650; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-mail-meta { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: var(--tchat-soft); white-space: nowrap; overflow: hidden; }
+.tchat-mail-who { color: var(--tchat-soft); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-mail-end { color: color-mix(in srgb, var(--accent) 80%, var(--text)); font-weight: 650; }
+.tchat-mail-end.is-me { color: var(--tchat-soft); font-weight: 500; }
 .tchat-mail-id, .tchat-mail-time { font-family: var(--mono); flex: none; }
 .tchat-mail-kind { flex: none; }
 .tchat-mail-subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tchat-mail-chip { flex: none; font-size: 11.5px; line-height: 18px; padding: 0 8px; border-radius: 9px; border: 1px solid var(--muted); color: var(--muted);
+.tchat-mail-chip { flex: none; font-size: 11.5px; line-height: 18px; padding: 0 8px; border-radius: 9px; border: 1px solid var(--muted); color: var(--tchat-soft);
   max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tchat-mail-chip.is-answered { border-color: var(--green); color: var(--green); }
+.tchat-mail-chip.is-answered { border-color: var(--green); color: color-mix(in srgb, var(--green) 55%, var(--text)); }
 .tchat-mail-body { border-top: 1px solid color-mix(in srgb, var(--cyan) 28%, var(--line)); padding: 10px 12px 12px 38px; font-size: 13px; line-height: 1.55;
   color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; }
-.tchat-mail-foot { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.tchat-mail-foot { margin-top: 8px; font-size: 12px; color: var(--tchat-soft); }
 .tchat-notice { display: flex; flex-direction: column; gap: 6px; flex: none; min-width: 0; }
 .tchat-notice-line { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; box-sizing: border-box; padding: 0 2px; border: 0; background: transparent;
   color: var(--muted); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
@@ -1174,12 +1180,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat button.tchat-ib:hover:not(:disabled) { background: var(--chip); color: var(--text); }
 .tchat button.tchat-ib:disabled { opacity: .5; cursor: default; }
 .tchat button.tchat-ib.listening { background: var(--red); color: var(--bg); }
-.tchat-mic-info { display: flex; align-items: center; gap: 8px; color: var(--red); font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.tchat-mic-info { display: flex; align-items: center; gap: 8px; color: color-mix(in srgb, var(--red) 80%, var(--text)); font-family: var(--mono); font-size: 12px; white-space: nowrap; }
 .tchat-mic-info[hidden] { display: none; }
 .tchat-meter { display: flex; align-items: center; gap: 2px; height: 18px; }
 .tchat-meter i { display: block; width: 3px; height: 3px; border-radius: 2px; background: var(--red); transition: height .08s linear; }
 .tchat-grow { flex: 1 1 auto; min-width: 0; }
-.tchat-hint { color: var(--muted); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tchat-hint { color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tchat button.tchat-send { flex: none; width: 36px; height: 36px; border-radius: 18px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
@@ -1191,13 +1197,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 .tbtns button.tmic { display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; min-height: 22px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 .tbtns button.tmic[hidden] { display: none; }
-.tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
+.tbtns button.tmic.listening { background: var(--red); border-color: var(--red); color: var(--bg); animation: micpulse 1.2s ease-in-out infinite; }
 .tbtns button.tfiles, .tbtns button.tmdbtn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 2px 7px; min-height: 22px; }
 .tbtns .tview { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
 .tbtns .tview[hidden] { display: none; }
-.tbtns .tview button { border: 0; background: transparent; color: var(--muted); border-radius: 6px; padding: 2px 10px; min-height: 20px; }
+.tbtns .tview button { border: 0; background: transparent; color: color-mix(in srgb, var(--text) 62%, var(--muted)); border-radius: 6px; padding: 2px 10px; min-height: 20px; }
 .tbtns .tview button:hover { color: var(--text); }
-.tbtns .tview button[aria-pressed="true"] { background: var(--line); color: var(--text); font-weight: 600; }
+.tbtns .tview button[aria-pressed="true"] { background: var(--selection); color: var(--selection-text); font-weight: 600; }
 .tbtns button.tmdbtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
 .tbtns .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .tbtns .tbtn-caret { font-size: 9px; line-height: 1; opacity: .75; }
@@ -6541,9 +6547,32 @@ function termChatElapsed(sec) {
 }
 // Team mail rows (the bridge's `mail` frame: the attached member's own mail, oldest first).
 const CHAT_MSG_CALL = /(^|[\s;&|(])msg\s+(send|wait|check|read|ack)\b/;
-function termChatMailTitle(m) {
-  const who = (Array.isArray(m.who) ? m.who : []).map(String).filter(Boolean);
-  return (m.dir === "out" ? "To " : "From ") + (who.length > 3 ? who.slice(0, 3).join(", ") + " +" + (who.length - 3) : who.join(", ") || "?");
+// Both ends of a mail row, whatever its direction: the sender (with its team when it is another
+// team's) and everyone addressed. A bridge older than `from`/`to` gives only the other end (`who`):
+// the card's member is then the end it left out.
+function termChatMailEnds(c, m) {
+  const names = v => (Array.isArray(v) ? v : []).map(String).filter(Boolean), me = String((c && c.name) || "");
+  const who = names(m.who), given = typeof m.from === "string" && m.from;
+  const from = given ? m.from : m.dir === "out" ? me : who[0] || "?";
+  const to = given ? names(m.to) : m.dir === "out" ? who : [me].filter(Boolean);
+  return { from, team: given && m.from_team ? String(m.from_team) : "", to: to.length ? to : ["?"], me: me.toLowerCase() };
+}
+const termChatMailName = n => n === "*" ? "everyone" : n;
+// "Venus → Mars, Neptune": up to three recipients by name, more as the first two and how many more.
+function termChatMailTitle(c, m, all) {
+  const e = termChatMailEnds(c, m), to = e.to.map(termChatMailName);
+  return e.from + (e.team ? " · " + e.team : "") + " → " + (all || to.length <= 3 ? to.join(", ") : to.slice(0, 2).join(", ") + " +" + (to.length - 2));
+}
+// The same as nodes: the card's member muted (`is-me`), the other party in the accent colour; the
+// tooltip names every recipient.
+function termChatMailWho(c, m) {
+  const e = termChatMailEnds(c, m), end = n => el("span", { class: "tchat-mail-end" + (n.toLowerCase() === e.me ? " is-me" : ""), text: termChatMailName(n) });
+  const shown = e.to.length <= 3 ? e.to : e.to.slice(0, 2), kids = [end(e.from)];
+  if (e.team) kids.push(el("span", { class: "tchat-mail-team", text: " · " + e.team }));
+  kids.push(el("span", { class: "tchat-mail-arrow", "aria-hidden": "true", text: " → " }));
+  shown.forEach((n, i) => { if (i) kids.push(el("span", { text: ", " })); kids.push(end(n)); });
+  if (shown.length < e.to.length) kids.push(el("span", { class: "tchat-mail-more", text: " +" + (e.to.length - shown.length) }));
+  return el("span", { class: "tchat-mail-who", title: termChatMailTitle(c, m, true) }, kids);
 }
 function termChatMailChip(m) {
   if (m.state === "answered") return "answered" + (m.ref ? " #" + m.ref : "");
@@ -6581,11 +6610,11 @@ function termChatMailNode(c, m) {
     ico,
     el("span", { class: "tchat-mail-col" },
       el("span", { class: "tchat-mail-meta" },
-        el("span", { class: "tchat-mail-who", text: termChatMailTitle(m) }), el("span", { class: "tchat-mail-kind", text: String(m.kind || "") }),
+        termChatMailWho(c, m), el("span", { class: "tchat-mail-kind", text: String(m.kind || "") }),
         el("span", { class: "tchat-mail-id", text: "#" + m.id }), el("span", { class: "tchat-mail-time", text: termChatClock(m.ts) })),
       el("span", { class: "tchat-mail-subject", text: String(m.subject || "") })),
     chipText ? el("span", { class: "tchat-mail-chip" + (m.state === "answered" ? " is-answered" : ""), text: chipText }) : null);
-  const node = el("div", { class: "tchat-mail", role: "group", "aria-label": "Team mail " + termChatMailTitle(m) }, head, body);
+  const node = el("div", { class: "tchat-mail", role: "group", "aria-label": "Team mail " + termChatMailTitle(c, m, true) }, head, body);
   node.setAttribute("data-mail-id", String(m.id));
   return node;
 }

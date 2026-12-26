@@ -204,7 +204,7 @@ const css = sel => (page.match(new RegExp("^" + sel.replace(/\./g, "\\.") + " \\
 const on = css(".tbtns button.tmic.listening");
 assert.match(on, /background: var\(--red\)/);
 assert.match(on, /border-color: var\(--red\)/);
-assert.match(on, /color: #fff/);
+assert.match(on, /color: var\(--bg\)/);  // the palette's own ground: readable on its red in every palette
 assert.match(on, /animation: micpulse/);
 assert.doesNotMatch(css(".tbtns button.tmic"), /--red/);
 const a = card("Ada");

@@ -664,9 +664,11 @@ def _read_transcript_slice(
 def _chat_mail_rows(msgs: list[dict[str, Any]], member: str) -> list[dict[str, Any]]:
     """`member`'s mail (the store's `mail_of`, oldest first) as the chat view's rows.
 
-    A row: `{"id", "dir": "in" | "out", "who": [names], "kind", "subject", "body", "body_cut", "ts",
-    "task", "thread", "state", "ref", "by"}`. `who` is the sender of a mail that came in and the
-    recipients of one that went out. `state` is what the store records today:
+    A row: `{"id", "dir": "in" | "out", "who": [names], "from", "from_team", "to": [names], "kind",
+    "subject", "body", "body_cut", "ts", "task", "thread", "state", "ref", "by"}`. `who` is the sender
+    of a mail that came in and the recipients of one that went out; `from` and `to` are both ends
+    whatever the direction (`to`: everyone addressed, `member` too), and `from_team` is the sender's
+    team for a mail from another team, else None. `state` is what the store records today:
     - `answered`: a later mail of the same thread went the other way; `ref` is its id.
     - `acked`: for a mail that came in, `member` acknowledged it; for one that went out, `by` did.
     - `waiting`: a mail that came in and has neither. A mail that went out and has neither has no state.
@@ -697,6 +699,9 @@ def _chat_mail_rows(msgs: list[dict[str, Any]], member: str) -> list[dict[str, A
             "id": int(msg["id"]),
             "dir": "out" if outgoing else "in",
             "who": [n for n in addressed if n.lower() != me] if outgoing else [sender],
+            "from": sender,
+            "from_team": str(origin) if (origin := msg.get("origin_topic")) and origin != msg.get("topic") else None,
+            "to": list(dict.fromkeys(addressed)),
             "kind": str(msg.get("kind") or ""),
             "subject": str(msg.get("subject") or ""),
             "body": body[:CHAT_MAIL_BODY_MAX],
