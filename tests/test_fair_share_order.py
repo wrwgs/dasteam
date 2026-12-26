@@ -182,9 +182,10 @@ class TestFairShareOrder(unittest.TestCase):
             elif got.host_waits != want.host_waits:
                 differ.append((seed, "host waits"))
         self.assertEqual(differ, [], f"{len(differ)} of {len(SEEDS)} seeds; (seed, what, reference, now)")
-        # The clusters meet every rule the loop applies.
+        # The clusters meet every rule the loop applies. (`only:<host>` is none of them: `m0` may run any
+        # shard that `lab` would skip. tests/test_same_plan.py meets it.)
         for what in ("cpu", "mem", "pace", "jobcap", "writes", "aged-hold", "aged-hold-writes", "same-key-build",
-                     "pool:gpu", "pool:licence", "pool:exclusive", "drain-for-exclusive", "only", "pinned", "held"):
+                     "pool:gpu", "pool:licence", "pool:exclusive", "drain-for-exclusive", "pinned", "held"):
             self.assertGreater(seen[what], 0, f"{what}: {dict(seen)}")
         self.assertGreater(seen["several starts and waits"], len(SEEDS) // 5, dict(seen))
 

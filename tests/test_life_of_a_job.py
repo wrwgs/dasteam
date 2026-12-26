@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -22,7 +23,7 @@ from dasteam.platform.containment import CgroupV2Backend, PosixPgidBackend
 from dasteam.platform.metrics import add_run_delay
 from dasteam.queue import eventlog
 from dasteam.queue.eventlog import QueueEventLog
-from dasteam.queue.scheduler import Accounts, History, PlanEstimate, RunningShardView, WorkerView, plan
+from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult, RunningShardView, WorkerView, plan
 from dasteam.util import EX_BUSY
 from cluster import Cluster
 from test_busy import _BusyCase
@@ -131,10 +132,11 @@ class TestJobEvents(_Case):
             self.assertEqual(sorted(p.name for p in logs.iterdir()), ["queue-q.jsonl", "queue-q.jsonl.1"])
 
 
-class TestOnlyHosts(unittest.TestCase):
-    def test_a_shard_placed_on_a_draining_host_names_the_drain(self) -> None:
-        """`big` is busy for long, so `a` is placed on `quiet`, which drains for an exclusive shard. The
-        reason names `mac`, which takes only `mac` shards; `only_hosts` says what `a` waits for."""
+class TestWaitDuringADrain(unittest.TestCase):
+    """`quiet` drains for an exclusive shard, `mac` takes only `mac` shards."""
+
+    def plan(self, *hosts: str, tree_unusable: Sequence[str] = ()) -> PlanResult:
+        """`a` of `J`, which requires nothing, beside the exclusive shard of `X`, on `hosts`."""
         def job(jid: str, prio: str, pools: dict[str, int]) -> dict[str, Any]:
             spec = {"id": "a", "kind": "task", "cmd": ["run", jid], "cwd": "/w", "cores": 1, "expected_s": 60.0, "writes": [],
                     "pools": pools, "after": [], "key_exact": f"c:{jid}", "key_family": f"f:{jid}"}
@@ -154,14 +156,30 @@ class TestOnlyHosts(unittest.TestCase):
                        capabilities=frozenset({"mac"}), only=frozenset({"mac"})),
             WorkerView(name="quiet", allow_exclusive=True, checkouts=True, cpu_budget=8.0, cpu_used=1.0, avail_room_gib=40.0,
                        running=running[1:])]
-        res = plan(jobs=[job("J", "medium", {}), job("X", "medium", {"exclusive": 1})], running=running, accounts=Accounts(),
-                   history=History(), cfg=QueueConfig(), now=200.0, workers=workers,
+        jobs = [job("J", "medium", {}), job("X", "medium", {"exclusive": 1})]
+        jobs[0]["tree_unusable"] = list(tree_unusable)
+        res = plan(jobs=jobs, running=[r for r in running if r.worker in hosts], accounts=Accounts(),
+                   history=History(), cfg=QueueConfig(), now=200.0, workers=[w for w in workers if w.name in hosts],
                    estimate=lambda cand, worker: PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=1.0,
                                                               expected_s=60.0))
         self.assertEqual((res.starts, res.draining), ([], ["quiet"]))
+        return res
+
+    def test_a_shard_placed_on_a_draining_host_names_the_drain(self) -> None:
+        """`big` is busy for long, so `a` is placed on `quiet` and waits for its drain (8463): not for
+        `mac`, which never takes it, nor, without `mac`, for a worker."""
+        for hosts in (("big", "mac", "quiet"), ("big", "quiet")):
+            with self.subTest(hosts=hosts):
+                res = self.plan(*hosts)
+                self.assertEqual(res.placed[("J", "a")]["host"], "quiet")
+                self.assertEqual((res.blocked_reasons[("J", "a")], res.only_hosts), ("drain-for-exclusive", {}))
+
+    def test_a_shard_no_host_may_run_does_not_name_the_drain(self) -> None:
+        """The checkout of `J` could not be used on `quiet`: `a` does not wait for the drain there."""
+        res = self.plan("mac", "quiet", tree_unusable=["quiet"])
         self.assertEqual(res.blocked_reasons[("J", "a")], "only:mac:mac")
-        self.assertEqual(res.only_hosts, {("J", "a"): {
-            "big": "target-other-host", "mac": "only:mac:mac", "quiet": "drain-for-exclusive"}})
+        self.assertEqual(res.only_hosts, {("J", "a"): {"mac": "only:mac:mac", "quiet": "tree-unusable"}})
+        self.assertEqual(self.plan("quiet", tree_unusable=["quiet"]).blocked_reasons[("J", "a")], "no-worker")
 
 
 class TestStallCounters(unittest.TestCase):

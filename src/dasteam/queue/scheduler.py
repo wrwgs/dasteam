@@ -2193,8 +2193,8 @@ class PlanResult:
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
     # each of the others did not start there (`_host_waits_summary`).
     host_waits: dict[str, Any] = field(default_factory=dict)
-    # For the log only: per shard whose reason is `only:<host>:<names>`, why each host does not take it
-    # (`_Plan._why_by_host`): that reason names a host that never would, not what the shard waits for.
+    # For the log only: per shard whose reason is `only:<host>:<names>`, why each host may not run it
+    # whatever the load (`_WorkerState.ineligible_reason`): that reason names one of them.
     only_hosts: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     # For the log only: of the shards whose reason is `mem`, the first `MEM_WAITS_MAX` in the order
     # the plan last checked them, each `[job id, shard id, key family, GiB, host]`: the memory it
@@ -3224,20 +3224,7 @@ class _Plan:
             self.res.draining = [w.name for w in self.worker_states if w.draining]
         self.drain_lead, self.lead_builds = drain_lead, lead_builds
 
-        if any(w.draining for w in self.worker_states):
-            kept: list[CandidateShard] = []
-            for c in self.candidates:
-                if any(self._usable(w, c) for w in self.worker_states):
-                    kept.append(c)
-                else:
-                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = self._host_reason(c) or "drain-for-exclusive"
-            self.candidates = kept
-
-        # Stage 1: Job-cap & class draining (global)
-        self.pool_cands, stage1_blocked = _stage1_jobcap_filter(self.candidates, self.running, self.cfg)
-        self.res.blocked_reasons.update(stage1_blocked)
-
-        # Track mutable global resources as we commit starts in this tick
+        # Track mutable global resources as we commit starts in this tick (`_no_host_reason` below reads them)
         self.active_writes = [(r.write_scope(), r.writes) for r in self.running if r.writes]
         # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
         self.keys_started = set()
@@ -3249,6 +3236,19 @@ class _Plan:
         self.running_count = len(self.running)
         self.totals = self.accounts.totals(self.now)
         self.provisional = {}
+
+        if any(w.draining for w in self.worker_states):
+            kept: list[CandidateShard] = []
+            for c in self.candidates:
+                if any(self._usable(w, c) for w in self.worker_states):
+                    kept.append(c)
+                else:
+                    self.res.blocked_reasons[(c.job_id, c.shard_id)] = self._no_host_reason(c)
+            self.candidates = kept
+
+        # Stage 1: Job-cap & class draining (global)
+        self.pool_cands, stage1_blocked = _stage1_jobcap_filter(self.candidates, self.running, self.cfg)
+        self.res.blocked_reasons.update(stage1_blocked)
 
     def _usable(self, w: _WorkerState, c: CandidateShard) -> bool:
         """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
@@ -3297,31 +3297,23 @@ class _Plan:
 
     def _only_why(self, cand: CandidateShard) -> str | None:
         """When no host may take `cand`: a machine with room for it that takes only shards
-        requiring one of its `only` capabilities (`ineligible_reason`, as if not weighed onto a
-        host) is the reason it names. While a host may take it, that host's block is the reason."""
-        target = None if (cand.job_id, cand.shard_id) in self.res.placed else cand.target
+        requiring one of its `only` capabilities (`ineligible_reason`) is the reason it names.
+        While a host may take it, that host's block is the reason."""
         return next((why for w in self.worker_states
-                     if (why := w.ineligible_reason(cand, target) or "").startswith("only:")
+                     if (why := w.ineligible_reason(cand, cand.target) or "").startswith("only:")
                      and w.backpressure is None and self._admission_check(w, cand) is None), None)
 
     def _no_host_reason(self, c: CandidateShard) -> str:
-        """Why no host is eligible for `c` (`_host_reason`, else an `only` host with room), else no worker."""
+        """Why `c` is usable (`_usable`) on no host. One that may run it (for a placed shard, the host it
+        was placed on) drains for an exclusive shard. When none may, whatever the load: `_host_reason`,
+        else an `only` host with room, else no worker."""
+        if any(w.eligible(c) for w in self.worker_states):
+            return "drain-for-exclusive"
         why = self._host_reason(c)
         if why is None and (why := self._only_why(c)) is not None:
-            self.res.only_hosts[(c.job_id, c.shard_id)] = self._why_by_host(c)
+            self.res.only_hosts[(c.job_id, c.shard_id)] = {
+                w.host: w.ineligible_reason(c, c.target) or "" for w in self.worker_states}
         return why or "no-worker"
-
-    def _why_by_host(self, c: CandidateShard) -> dict[str, str]:
-        """For the log only: why each host does not take `c`: it may not run there whatever the load, it
-        is placed on another one, or, where it could run, the host drains for an exclusive shard."""
-        placed = self.res.placed.get((c.job_id, c.shard_id))
-        got: dict[str, str] = {}
-        for w in self.worker_states:
-            why = w.ineligible_reason(c, None if placed is not None else c.target)
-            if why is None and placed is not None and placed["host"] != w.host:
-                why = "target-other-host"
-            got[w.host] = why or ("load" if self._usable(w, c) else "drain-for-exclusive")
-        return got
 
     def _fair_order(self, c: CandidateShard) -> tuple[Any, ...]:
         """Stage 3's order: `high` first, whatever its team has used; then lower usage/weight ratio
