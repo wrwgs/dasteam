@@ -264,6 +264,31 @@ class TestSeededPlans(unittest.TestCase):
             "admission not monotone": 1}.items() if seen[what] < least}
         self.assertEqual(few, {}, dict(seen))
 
+    def test_why_no_host_takes_a_shard_is_a_label_only(self) -> None:
+        """What `_Plan._no_host_reason` says decides nothing: with any other word in its place, every
+        other result is the same. A placed shard has a host that may run it, so it never waits for
+        one (`only:<host>:<names>`, `no-worker`): where that host drains, it says so."""
+        labels = {"blocked_reasons", "only_hosts", "host_waits"}
+        seen: collections.Counter[str] = collections.Counter()
+        for seed in range(400):
+            got = decided(plan(**case(seed)))
+            with mock.patch.object(scheduler._Plan, "_no_host_reason", lambda self, c: "a-label"):
+                want = decided(plan(**case(seed)))
+            for what in got.keys() - labels:
+                self.assertEqual(got[what], want[what], f"seed {seed}: {what}")
+            self.assertEqual(got["blocked_reasons"].keys(), want["blocked_reasons"].keys(), f"seed {seed}")
+            for key, why in got["blocked_reasons"].items():
+                if want["blocked_reasons"][key] == "a-label":
+                    placed = key in got["placed"]
+                    seen[f"{why.split(':')[0]}, {'placed' if placed else 'not placed'}"] += 1
+                    if placed:
+                        self.assertEqual(why, "drain-for-exclusive", f"seed {seed}: {key}")
+                else:
+                    self.assertEqual(why, want["blocked_reasons"][key], f"seed {seed}: {key}")
+        self.assertGreater(seen["drain-for-exclusive, placed"], 100, dict(seen))
+        self.assertGreater(seen["drain-for-exclusive, not placed"], 100, dict(seen))
+        self.assertGreater(seen["only, not placed"], 0, dict(seen))
+
 
 # ------------------------------------------------------------------
 # The ticks of a dispatcher with the learned model

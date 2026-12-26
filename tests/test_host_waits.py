@@ -50,7 +50,10 @@ now wins the free cores or slot, and the rest from accurate completion waves or 
 tie-breaking). It was made again when shards of approved `high` jobs came to be taken before those
 of every other class whatever their team had used: 9 scenarios change (15 of 2,064 start and wait
 entries), each with a `high` job beside one of another class; 4 start more `high` shards, none
-fewer, and 5 change only the reasons of shards that wait."""
+fewer, and 5 change only the reasons of shards that wait. It was made again when a shard came to wait
+for a drain (`drain-for-exclusive`) exactly when a host that may run it drains: 54 scenarios change
+(108 of 2,064 start and wait entries), all in the reason alone: 24 shards placed on a draining host
+said `no-worker`, and 84 of jobs without a commit, which no host may run, named the drain."""
 
 from __future__ import annotations
 

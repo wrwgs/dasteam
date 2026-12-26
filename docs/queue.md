@@ -247,7 +247,7 @@ From its submission to the reading of its result, each step of a job is an event
 | Submission: manifest, commit, job stored | `submitted`: `submit` (`at`, `compile_s`, `commit_s`, `recipe`), `t` |
 | Refused by a busy queue; room mail | `refused`; `room_mailed` |
 | Approval | `submitted` with `approval` `pending`; `approval` |
-| A shard is ready and waits | `start`: `ready_at`, for a build on a second host also `asked_at`; `wait`: `host`, and for `only:<host>` `hosts`, why each host did not take it |
+| A shard is ready and waits | `start`: `ready_at`, for a build on a second host also `asked_at`; `wait`: `host`, and for `only:<host>` `hosts`, why each host may not run it |
 | Another job's build outputs become usable | `build_usable` |
 | Start, run, result handoff | `start`; `end` and its `times` (above) |
 | Checkout | `tree_preparation`: `duration_s`, of it `lock_s` (waits for locks), `fetch_s`, `switch_s` |
