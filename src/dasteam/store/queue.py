@@ -730,13 +730,18 @@ class QueueMixin:
         work_done: bool | None = None,
         memory_v1: dict[str, Any] | None = None,
         cpu_contended: bool | None = None,
+        worker: str | None = None,
+        build_inputs: str | None = None,
+        outputs_there: bool | None = None,
     ) -> None:
         """One run of a shard: its peak (`anon_gib`; for a run ended by a memory path, `censored`,
         its size at the kill; `host_pressure`: the kill was for the pressure of its host, not at its
         own limit, which the column `censored` records as `KILL_HOST` rather than `KILL_OWN`), the
         typical peak admission planned it with (`typ_gib`; None when
         unknown), whether its machine's CPU was contended while it ran or its own CPU limit throttled
-        it (`cpu_contended`; None when unknown) and its other measurements."""
+        it (`cpu_contended`; None when unknown), the machine it ran on (`worker`) and its other
+        measurements. Of a build also what it was built from (`build_inputs`) and whether its machine had
+        built that before, as its start found it (`outputs_there`; `queue/build_estimates.py`)."""
         ts = recorded_at if recorded_at is not None else now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
@@ -744,15 +749,16 @@ class QueueMixin:
                 INSERT INTO shard_history(
                     queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at,
                     mean_gib, typ_gib, censored, key_workload, work_done, private_peak_v1_gib, mapped_peak_v1_gib, private_source_v1,
-                    cpu_contended
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cpu_contended, worker, build_inputs, outputs_there
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
                  (KILL_HOST if host_pressure else KILL_OWN) if censored else 0, key_workload,
                  int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
                  (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
-                 (memory_v1 or {}).get("source"), None if cpu_contended is None else int(cpu_contended)),
+                 (memory_v1 or {}).get("source"), None if cpu_contended is None else int(cpu_contended),
+                 worker, build_inputs, None if outputs_there is None else int(outputs_there)),
             )
 
     def load_shard_history(

@@ -68,6 +68,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig, shard_cpu_cap
+from .build_estimates import BuildRuns, Figures, build_runs, figures, inputs_of, work_p90_s
 from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
 from .capabilities import needs_reason
 from .gittree import joined_identity
@@ -274,10 +275,41 @@ class History:
         self._derived: dict[tuple[bool, str], dict[str, tuple[tuple[Any, ...], Any]]] = {}
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
+        self._built: collections.Counter[tuple[str, str]] = collections.Counter()  # `built_on`
         for r in self.rows:
+            self._count_build(r, 1)
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+
+    def _count_build(self, r: dict[str, Any], n: int) -> None:
+        """Count (`n` 1) or take back (-1) a run that entered or left the window for `built_on`."""
+        if r.get("build_inputs") and r.get("worker") and int(r["exit_code"]) == 0:
+            key = (r["worker"], r["build_inputs"])
+            self._built[key] += n
+            if not self._built[key]:
+                del self._built[key]
+
+    def built_on(self, worker: str | None, inputs: str | None) -> bool:
+        """Whether a run of the window built what `inputs` names (`build_estimates.stamp_inputs`) on
+        `worker`: one lookup in the runs held, no query."""
+        return (worker, inputs) in self._built
+
+    def _build_runs(self, spec: Mapping[str, Any]) -> tuple[BuildRuns, BuildRuns]:
+        def derive(rows: list[dict[str, Any]]) -> BuildRuns:
+            return build_runs(rows, TIMEOUT_EXIT)
+
+        return (self._of_runs(False, spec["key_exact"], "build_runs", derive),
+                self._of_runs(True, spec["key_family"], "build_runs", derive))
+
+    def build_figures(self, spec: Mapping[str, Any], there: bool) -> Figures | None:
+        """The seconds and cores of build `spec` where its outputs are `there`, or are not
+        (`build_estimates.figures`); None without enough runs of that kind."""
+        return figures(*self._build_runs(spec), there, spec["cores"])
+
+    def build_p90_s(self, spec: Mapping[str, Any]) -> tuple[float, int] | None:
+        """`build_estimates.work_p90_s` of build `spec`."""
+        return work_p90_s(*self._build_runs(spec))
 
     def _of_runs(self, family: bool, key: str, what: str, derive: Callable[[list[dict[str, Any]]], Any]) -> Any:
         """`derive` of the runs of command `key` (or of family `key`), kept as `what` until a run of
@@ -343,6 +375,7 @@ class History:
                 for key in self._exact_keys(r):
                     gone_exact[key] = gone_exact.get(key, 0) + 1
                 gone_family[r["key_family"]] = gone_family.get(r["key_family"], 0) + 1
+                self._count_build(r, -1)
             del self.rows[:drop]
             for by, gone in ((self._by_exact, gone_exact), (self._by_family, gone_family)):
                 for key, n in gone.items():
@@ -366,6 +399,7 @@ class History:
                 continue
             self.rows.append(r)
             appended.append(r)
+            self._count_build(r, 1)
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
@@ -1855,6 +1889,20 @@ class PlanEstimate:
     cpu_stretch: float = 1.0
     # It started where fewer than `cores` were free (`ROW_START_SHARE`).
     over_cores: bool = False
+    # Of a build (`of_build`): whether its machine has built the same inputs before, and the kind of
+    # runs its seconds and cores are of (`Figures.runs`). None: not a build; too few runs of that kind,
+    # and the seconds and cores are the predictor's.
+    outputs_there: bool | None = None
+    build_runs: str | None = None
+
+    def of_build(self, history: History, spec: Mapping[str, Any], worker: str | None) -> PlanEstimate:
+        """This estimate of build `spec` on `worker`, its seconds and cores those of the runs that found
+        its outputs there or of those that had to build (`build_estimates`); its memory as it is."""
+        there = history.built_on(worker, inputs_of(spec))
+        got = history.build_figures(spec, there)
+        if got is None:
+            return replace(self, outputs_there=there)
+        return replace(self, expected_s=got.expected_s, cores=got.cores, outputs_there=there, build_runs=got.runs)
 
     def cpu_capped(self, cap: float | None) -> PlanEstimate:
         """This estimate where the shard may use at most `cap` cores (`shard_cpu_cap`; None: no
@@ -1889,6 +1937,10 @@ class PlanEstimate:
             ev["cpu_stretch"] = self.cpu_stretch
         if self.over_cores:
             ev["over_cores"] = True
+        if self.outputs_there is not None:
+            ev["outputs_there"] = self.outputs_there
+        if self.build_runs is not None:
+            ev["build_runs"] = self.build_runs
         return ev
 
     @classmethod
@@ -1908,7 +1960,9 @@ class PlanEstimate:
                        combined_bound_gib=None if combined_bound is None else float(combined_bound),
                        combined_mean_gib=None if combined_mean is None else float(combined_mean),
                        cpu_stretch=float(est.get("cpu_stretch") or 1.0),
-                       over_cores=bool(est.get("over_cores")))
+                       over_cores=bool(est.get("over_cores")),
+                       outputs_there=None if est.get("outputs_there") is None else bool(est["outputs_there"]),
+                       build_runs=None if est.get("build_runs") is None else str(est["build_runs"]))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -2233,7 +2287,9 @@ class CandidateShard:
                             combined_bound_gib=None if est is None else est.combined_bound_gib,
                             combined_mean_gib=None if est is None else est.combined_mean_gib,
                             cpu_stretch=1.0 if est is None else est.cpu_stretch,
-                            over_cores=est is not None and est.over_cores)
+                            over_cores=est is not None and est.over_cores,
+                            outputs_there=None if est is None else est.outputs_there,
+                            build_runs=None if est is None else est.build_runs)
 
 
 @dataclass

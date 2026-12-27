@@ -37,6 +37,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.machine_names import MachineNames
 from dasteam.queue import dispatcher, estimator, scheduler
 from dasteam.queue.calibration import calibrated
+from dasteam.queue.build_estimates import is_build
 from dasteam.queue.estimator import Estimator, _Kept, model_tokens
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.model_weights import Dims, write_weights
@@ -718,7 +719,13 @@ class TestTicks(unittest.TestCase):
         def plan_estimator(pred: Any, src: str, history: History, attempts: Any, stats: Any) -> Any:
             nonlocal plain_estimate
             self.assertEqual(src, "model")
-            plain_estimate = plain.tick(pred, history, attempts)
+            predicted = plain.tick(pred, history, attempts)
+
+            def estimate(c: Any, worker: str | None) -> Any:  # as `Estimator.estimate` gives a build's
+                got = predicted(c, worker)
+                return got.of_build(history, c.spec, worker) if is_build(c.spec) else got
+
+            plain_estimate = estimate
             return real_estimator(pred, src, history, attempts, stats)
 
         def compared(**kw: Any) -> PlanResult:

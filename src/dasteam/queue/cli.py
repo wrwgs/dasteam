@@ -44,7 +44,7 @@ from ..util import (
     now_ts,
     wait_slice_s,
 )
-from . import attempt_files, blocked, cache_prune, capabilities, checks, results, source
+from . import attempt_files, blocked, build_estimates, cache_prune, capabilities, checks, results, source
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, TICK_JOBS, Dispatcher
 from .gittree import toplevel
 from .graph import QueueGraph, discover_queue_file
@@ -437,7 +437,7 @@ def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, 
         has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
         max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
         max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20), token=token,
-        pins=pins, unpinned=unpinned)
+        pins=pins, unpinned=unpinned, dirs=build_estimates.working_dirs(manifest))
 
 
 def _state_unpinned(raw: dict[str, Any], args: argparse.Namespace) -> None:
@@ -612,7 +612,8 @@ def _submit_manifest(
                                 has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
                                 max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                 max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20),
-                                token=token, read=sorted(set(pins.values())))
+                                token=token, read=sorted(set(pins.values())),
+                                dirs=build_estimates.working_dirs(manifest))
     named = rules_graph.repositories if rules_graph is not None else {}
     repos: dict[str, source.Snapshot] = {}
     if snap is not None and named:  # the second repositories' commits (`[repositories]`)
@@ -634,6 +635,7 @@ def _submit_manifest(
                 **({} if r.pin is None else {"pinned": False, "unpinned_reason": waived["reason"]}
                    if n in waived["repositories"] else {"pinned": True})}
             for n, r in repos.items()}
+    build_estimates.stamp_inputs(manifest, {d: t for s in (snap, *repos.values()) for d, t in s.trees.items()})
     try:  # which writes come back as results (`results`)
         unreturned = results.classify_writes(manifest, snap.root)
     except source.GitError as e:
@@ -936,7 +938,7 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
 
 def _timeout_words(sh: dict[str, Any]) -> str:
     """The timeout of a shard row's attempt (`speed.AttemptTimeout`), `timeout 900 s x1.47 = 1323 s
-    on adagio`, when it was scaled (`AttemptTimeout.scaled`) or its kill ended the attempt (then with `timed
+    on adagio`, when it was scaled or raised (`AttemptTimeout.scaled`) or its kill ended the attempt (then with `timed
     out:` before it); empty otherwise and for an attempt placed before the scaling, so a queue
     without a reference shows nothing more than before."""
     rec = AttemptTimeout.from_record(sh.get("attempt_timeout"))

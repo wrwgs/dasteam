@@ -193,6 +193,18 @@
        null
       ],
       [
+       "worker",
+       "w1"
+      ],
+      [
+       "build_inputs",
+       null
+      ],
+      [
+       "outputs_there",
+       null
+      ],
+      [
        "anon_gib",
        9.0
       ],
@@ -1412,7 +1424,7 @@
       ]
      ]
     ],
-    "2f1225fb5e8920f9"
+    "19dc242ee3fc85cb"
    ],
    [
     "store",
@@ -2613,6 +2625,18 @@
       ],
       [
        "key_workload",
+       null
+      ],
+      [
+       "worker",
+       "w1"
+      ],
+      [
+       "build_inputs",
+       null
+      ],
+      [
+       "outputs_there",
        null
       ],
       [
@@ -3841,7 +3865,7 @@
       ]
      ]
     ],
-    "2f1225fb5e8920f9"
+    "19dc242ee3fc85cb"
    ],
    [
     "store",
@@ -7076,6 +7100,18 @@
        null
       ],
       [
+       "worker",
+       "w1"
+      ],
+      [
+       "build_inputs",
+       null
+      ],
+      [
+       "outputs_there",
+       null
+      ],
+      [
        "anon_gib",
        9.5
       ],
@@ -8237,7 +8273,7 @@
       ]
      ]
     ],
-    "283a00d1cada02bf"
+    "2618dd646d18e34d"
    ],
    [
     "store",

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config import DasteamConfig, QueueConfig
+from ..config import DasteamConfig, QueueConfig, shard_cpu_cap
 from ..file_links import link_host, stamp_local_paths
 from ..machine_names import MachineNames
 from .checks import result_hints
@@ -41,6 +41,7 @@ from ..store.common import SHARD_HISTORY_WINDOW_S
 from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, fmt_ts, host_name, now_ts
 from . import archive, attempt_files, results
+from .build_estimates import TIMEOUT_FACTOR, inputs_of, is_build
 from .estimator import Estimator
 from .scheduler import (
     KILLED_RUNS_AGE_S,
@@ -603,16 +604,28 @@ class Dispatcher:
             self.store.set_queue_meta(self.queue_name, speed.META_KEY, table.to_record())
         self._speeds = table
 
-    def _attempt_timeout(self, spec: dict[str, Any], machine: str, cpu_stretch: float = 1.0) -> speed.AttemptTimeout:
+    def _attempt_timeout(self, spec: dict[str, Any], machine: str, cpu_stretch: float = 1.0,
+                         cap_factor: float = 0.0) -> speed.AttemptTimeout:
         """The timeout of an attempt of `spec` placed on `machine` (`speed.AttemptTimeout`): the
         declared timeout under the ceiling, in seconds of the queue's reference machine, scaled by
         `machine`'s factor and by the `cpu_stretch` its estimate there has (`PlanEstimate`); the
-        checkout preparation's limit by the factor."""
+        checkout preparation's limit by the factor. A build's declared timeout is raised to
+        `TIMEOUT_FACTOR` times the p90 of its runs that did work, under the ceiling, and its stretch is at
+        least that of the cores its runs measured under `machine`'s CPU limit (`cap_factor`): one that is
+        expected to find its outputs there, and must build after all, keeps the time to do so."""
         declared = spec.get("timeout_s")
         ref = self.qcfg.timeout_reference
+        base, raised_for = self.qcfg.shard_timeout_s(declared), None
+        if is_build(spec) and self._history is not None:
+            p90 = self._history.build_p90_s(spec)
+            if p90 is not None and (more := min(self.qcfg.max_shard_s, TIMEOUT_FACTOR * p90[0])) > base:
+                base, raised_for = more, p90
+            cap = shard_cpu_cap(cap_factor, spec["cores"])
+            if cap is not None:
+                cpu_stretch = max(cpu_stretch, self._history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"]) / cap)
         return speed.AttemptTimeout.place(
-            machine, self.qcfg.shard_timeout_s(declared), declared, self.qcfg.tree_prepare_timeout_s,
-            self._speeds.factor(machine, ref), ref, cpu_stretch)
+            machine, base, declared, self.qcfg.tree_prepare_timeout_s,
+            self._speeds.factor(machine, ref), ref, cpu_stretch, raised_for)
 
     def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
         """Log each limit a worker restored (its state's `limits_restored`, by id) as one
@@ -1116,7 +1129,8 @@ class Dispatcher:
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
         shard_env = self._build_shard_env(job, cand, attempt_n, token)
         # Its timeout there, fixed now and recorded on the attempt (`speed.py`).
-        timeout = self._attempt_timeout(cand.spec, worker_name, 1.0 if cand.est is None else cand.est.cpu_stretch)
+        timeout = self._attempt_timeout(cand.spec, worker_name, 1.0 if cand.est is None else cand.est.cpu_stretch,
+                                        float(worker_state.get("shard_cpu_cap_factor") or 0.0))
         run_spec: dict[str, Any] = {
             "token": token,
             "job_id": job["id"],
@@ -1242,10 +1256,12 @@ class Dispatcher:
         att, ticks, held = self._cpu_ticks.get(sr.key, (sr.att_n, 0, 0))
         return 2 * held >= ticks if att == sr.att_n and ticks else cpu_contended(sr.wstate or {})
 
-    def _record_shard_history(self, spec: dict[str, Any], **result: Any) -> None:
+    def _record_shard_history(self, spec: dict[str, Any], worker: str, est: PlanEstimate | None, **result: Any) -> None:
+        """Store a run of `spec` on `worker` that started with the estimate `est` (None: unknown)."""
         self.store.record_shard_history(
             queue_name=self.queue_name, key_exact=spec["key_exact"], key_family=spec["key_family"],
-            key_workload=spec.get("key_workload"), **result,
+            key_workload=spec.get("key_workload"), worker=worker, build_inputs=inputs_of(spec),
+            outputs_there=None if est is None else est.outputs_there, **result,
         )
 
     def _start_fields(self, cand: CandidateShard, bound_gib: float, attempt: int,
@@ -2526,7 +2542,7 @@ class Dispatcher:
                 bound_gib=round(sr.bound_gib, 2), ran_s=round(wall_s, 1), times=times,
                 **self._workload_fields(sr.spec),
             )
-            self._record_shard_history(sr.spec,
+            self._record_shard_history(sr.spec, sr.wname, sr.est,
                 anon_gib=peak_gib,
                 mean_cores=max(mean_cores, float(sr.spec["cores"])),
                 wall_s=wall_s,
@@ -2628,7 +2644,7 @@ class Dispatcher:
             st.worker_preempted.add(sr.wname)
             st.preempted_keys.add(sr.key)
             self._note_reached(sr.key, sr.spec, peak_gib)
-            self._record_shard_history(sr.spec,
+            self._record_shard_history(sr.spec, sr.wname, sr.est,
                 anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                 mean_cores=mean_cores,
                 wall_s=wall_s,
@@ -2715,7 +2731,7 @@ class Dispatcher:
                 + self._oom_sizes(rec, peak_gib, sr.cap_gib)
             )
             self.store.create_alert(kind="mem_kill", detail=detail)
-        self._record_shard_history(sr.spec,
+        self._record_shard_history(sr.spec, sr.wname, sr.est,
             anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
             mean_gib=rec.get("mean_gib"),
             mean_cores=mean_cores,
@@ -3232,7 +3248,8 @@ class Dispatcher:
             alone = self._was_alone(st, vkey)
             if vspec:
                 self._note_reached(vkey, vspec, float(victim["mem_gib"]))
-                self._record_shard_history(vspec,
+                vest = self._start_est.get(vkey)
+                self._record_shard_history(vspec, wname, None if vest is None else vest[1],
                     anon_gib=float(victim["mem_gib"]),
                     mean_cores=float(vspec.get("cores", 1.0)),
                     wall_s=ran_s,
@@ -3437,6 +3454,8 @@ class Dispatcher:
             fn_ms=fn_ms,
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
+        for cut in self.estimator.take_clamped():
+            self.events.event("est_clamped", st.now, **cut)
         if st.est_stats["ms"] > EST_ALERT_MS:
             self.store.create_alert(
                 kind="est_slow", dedup_key=f"est_slow:{self.queue_name}",

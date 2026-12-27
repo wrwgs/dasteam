@@ -35,11 +35,26 @@ Every finished shard is recorded in `shard_history`: its keys, private memory pe
 - **Typical peak**: the median peak of the command's last 20 runs not ended by a memory path; else of its family's; else the median of the queue's last 200 runs (once there are 20); else 2 GiB.
 - **Expected seconds**: the median wall time of the command's (else its family's) last 20 successful runs.
 - **Cores**: the CPU seconds of the command's (else its family's) last 20 runs over their wall seconds, so a real build counts for the time it runs and one with nothing to do for its second. A run whose machine's CPU was full or throttled for at least half of it, or that its own CPU limit ([queue.md](queue.md#a-cpu-limit-per-shard)) throttled for at least half of it (both `cpu_contended`), used what it was given: such runs (and older ones, of which that is not known) are averaged apart and only raise the figure. A command with no other runs, nor three in its family, counts for at least one core, or its declared cores if fewer: commands that are always starved would else count for ever less. The model's cores are at least this figure.
+- **A build's seconds and cores** are of one kind of its runs: [below](#two-estimates-for-a-build).
 - **Mean memory**: the median of the recent runs' time-averaged memory, once 3 runs have it.
 
 The dispatcher keeps the history from tick to tick: each tick it reads only the runs recorded since the last one (by primary key) and drops those that left the window. It rebuilds from the whole window only when a row was deleted or changed (counted by triggers in `shard_history_rewrites`), the last id went back, a run was recorded out of order, or the window's start went back. Cost per tick: O(new runs + runs leaving the window), instead of O(window).
 
 A tick asks the history for every waiting shard on every machine, so what an estimate needs of a command's or family's runs (its last 20 peaks, means, times and cores, its largest mapped size, its kill floor) is derived once per change of those runs and kept (`History._of_runs`), never read from the runs again per shard. A new lookup must do the same: a family holds tens of thousands of runs. Nor may a run that leaves the 7-day window cost a pass over it: a past run's private typical is kept with the oldest run it was made from (`queue/private_typicals.py`), and only the typicals and fits made from a run that left are made again (`tests/test_private_typicals.py`). `tests/test_tick_work.py` counts the history rows a plan reads and the calls it makes at a backlog of 800 shards, and fails when either grows with the backlog.
+
+### Two estimates for a build
+
+A build command's runs are of two kinds: about a second where its outputs are there already, minutes where they are not. One median over both fits neither, so a build has two estimates, chosen per host (`queue/build_estimates.py`). They replace the predictor's seconds and cores, the default's or the model's; memory stays the predictor's.
+
+- **The record** is "this host has built this command on these inputs": a successful run in the history with the same `build_inputs` on the same `worker`. `build_inputs` is a digest of the normalized command and of the Git trees of the directories the build and the builds before it work in, taken at submit from the job's commit. A run stored before these columns has none and counts as "must build", as does a host's first run, a host after a rename, and a job submitted by older code. The record does not see a cache that was pruned since. Whether it held is stored with the run (`outputs_there`).
+- **A build with `bound_outputs`** has no `build_inputs`: its outputs are in one checkout, which the host does not tell. It always counts as "must build".
+- **With the record**: the median seconds and the cores of the last 20 successful runs that used at most 10 CPU seconds (a no-op).
+- **Without it**: those of the last 20 that used more, if at least a quarter of the last 20 successful runs without the record did; else the no-op's, since many builds find nothing to do for reasons the record does not see.
+- The runs are the command's, else (fewer than 3 of that kind) its family's; with fewer than 3 there too the predictor's figures stand.
+
+A build's declared timeout is raised by the same runs ([queue.md](queue.md#a-builds-timeout)). Cost: the record is a lookup in the history the dispatcher holds, no query; the runs of each kind are derived once per change of the command's or family's runs.
+
+**No estimate is longer than a run may last**: `max_shard_s` times 3, the most a machine's timeout factor can be. The model's output is an exponential without a bound of its own, of a sum over the command's tokens, and commands of over a thousand tokens have got up to billions of seconds; an estimate above the limit is cut to it and logged once per attempt (`est_clamped`).
 
 ## Memory reservation
 

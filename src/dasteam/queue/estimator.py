@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 from ..config import DasteamConfig, QueueConfig
 from ..machine_names import MachineNames
 from . import workload_model
+from .build_estimates import clamped_s, finite, is_build
 from .calibration import Calibrator
 from .eventlog import QueueOutcomeLog
 from .manifest import normalize_cmd_tokens
@@ -32,6 +33,7 @@ from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estim
 from .rundata import NeighbourTracker
 from .scheduler import CandidateShard, History, HistoryPart, PlanEstimate, default_plan_estimate
 from .outcomes import OutcomeRecorder
+from .speed import FACTOR_MAX
 
 
 # The most kept rolls one tick makes again (`Estimator._plan_estimator`): about 40 ms of them.
@@ -82,6 +84,13 @@ class Estimator:
         self._rolled = 0  # rolls made so far: `_Kept.made`
         self._roll_failed: str | None = None
         self._plan: Any = None  # this tick's estimator (`prepare`)
+        self._history = History()  # and its history
+        # No run lasts longer than the ceiling on the slowest machine, so no estimate does.
+        self._most_s = qcfg.max_shard_s * FACTOR_MAX
+        # The estimates cut to it since the last `take_clamped`, one per attempt of a shard (`_clamped`).
+        self._clamped: set[tuple[str, str, int]] = set()
+        self._clamps: list[dict[str, Any]] = []
+        self._attempts: dict[tuple[str, str], int] = {}
 
     def observe(self, rec: dict[str, Any]) -> None:
         """A start or an outcome from the event log, for the neighbours of later rolls and records."""
@@ -98,10 +107,27 @@ class Estimator:
         predictor, est_src = self.switch.plan_predictor(history, now)
         stats.update({"src": est_src, "rolls": 0, "memo_hits": 0, "ms": 0.0})
         self._plan = self._plan_estimator(predictor, est_src, history, attempts, stats)
+        self._history, self._attempts = history, attempts
+        self._clamped = {k for k in self._clamped if attempts.get(k[:2]) == k[2]}
 
     def estimate(self, cand: CandidateShard, worker: str | None) -> PlanEstimate:
-        """The estimate `plan()` admits `cand` on `worker` with."""
-        return self._plan(cand, worker)
+        """The estimate `plan()` admits `cand` on `worker` with: the predictor's; for a build, with
+        the seconds and cores of its runs that found its outputs there, or that had to build
+        (`PlanEstimate.of_build`). Never longer than a run may last (`_most_s`)."""
+        est: PlanEstimate = self._plan(cand, worker)
+        if not est.expected_s <= self._most_s:  # also one that is not a number
+            key = (cand.job_id, cand.shard_id, self._attempts.get((cand.job_id, cand.shard_id), 1))
+            if key not in self._clamped:
+                self._clamped.add(key)
+                self._clamps.append({"job": cand.job_id, "shard": cand.shard_id, "worker": worker, "src": est.src,
+                                     "expected_s": finite(est.expected_s), "limit_s": self._most_s})
+            est = dataclasses.replace(est, expected_s=clamped_s(est.expected_s, self._most_s))
+        return est.of_build(self._history, cand.spec, worker) if is_build(cand.spec) else est
+
+    def take_clamped(self) -> list[dict[str, Any]]:
+        """The estimates cut to the longest a run may last since the last call, for the log."""
+        out, self._clamps = self._clamps, []
+        return out
 
     def on_start(self, history: History, cand: CandidateShard, key: tuple[str, str],
                  now: float) -> tuple[dict[str, Any] | None, dict[str, Any]]:
