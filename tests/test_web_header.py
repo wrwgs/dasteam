@@ -150,7 +150,7 @@ assert.deepEqual(select.children.map(o => o.value), ["", "live", "old"], "a save
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_a_selected_team_filters_every_card(self) -> None:
         # Each card's list, as its render function selects it: one team's entries while that team is
-        # selected (the machine's alerts too), every entry with none.
+        # selected (the machine's alerts too), every entry with none. The Queue card is not filtered.
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
@@ -162,7 +162,7 @@ const pick = (render, list) => {
   const stmt = fn(render).match(new RegExp("^\\s*const " + list + " = [^;]*;", "m"))[0];
   return eval("(s, g) => { " + stmt + " return " + list + "; }");
 };
-const lists = { jobs: pick("renderJobs", "jobs"), roster: pick("renderRoster", "rs"), alerts: pick("renderAlerts", "as"),
+const lists = { roster: pick("renderRoster", "rs"), alerts: pick("renderAlerts", "as"),
                 tasks: pick("renderTasks", "ts"), messages: pick("renderMessages", "ms"), prs: pick("renderPRs", "trees"),
                 terminals: pick("termSync", "teams") };
 const s = { token: "k", jobs: [{ team: "a" }, { team: "b" }], roster: [{ topics: ["a"] }, { topics: ["b"] }],
@@ -170,9 +170,41 @@ const s = { token: "k", jobs: [{ team: "a" }, { team: "b" }], roster: [{ topics:
             messages: [{ topic: "a" }, { topic: "b" }], managed: [{ topic: "a" }, { topic: "b" }] };
 const g = { trees: [{ topics: ["a"], children: [] }, { topics: ["b"], children: [] }] };
 const counts = () => Object.fromEntries(Object.entries(lists).map(([k, f]) => [k, f(s, g).length]));
-assert.deepEqual(counts(), { jobs: 2, roster: 2, alerts: 3, tasks: 2, messages: 2, prs: 2, terminals: 2 });
+assert.deepEqual(counts(), { roster: 2, alerts: 3, tasks: 2, messages: 2, prs: 2, terminals: 2 });
 ui.topic = "a";
-assert.deepEqual(counts(), { jobs: 1, roster: 1, alerts: 2, tasks: 1, messages: 1, prs: 1, terminals: 1 });
+assert.deepEqual(counts(), { roster: 1, alerts: 2, tasks: 1, messages: 1, prs: 1, terminals: 1 });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_queue_card_lists_every_team(self) -> None:
+        # The queue is shared: with a team selected both teams' jobs are listed, each with its team,
+        # and the count says how many are the selected team's.
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+eval(page.match(/^const inTopic = .*$/m)[0].replace(/^const /, "var "));
+eval(page.match(/^function renderJobs\(.*?^}/ms)[0]);
+const el = (tag, attrs, ...kids) => ({ tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(Boolean) });
+const out = {}, replace = (id, ...kids) => { out[id] = kids.flat(Infinity).filter(Boolean); };
+const setText = () => {}, nameToken = (text, attrs) => el("name", attrs, text);
+const none = () => null, cores = none, gib = none, age = none, cpuSplit = none, pinBadge = none,
+      jobWorkerBadge = none, jobState = none, exclBadge = none, PRIO = {};
+const ui = { topic: "a", openJobs: new Set() };
+const job = (id, team) => ({ id, team, who: "w" + id, prio: "medium", shards: [] });
+const s = { t: 0, queue: { running: 0, ready: 0 }, jobs: [job("1", "b"), job("2", "a")] };
+const text = n => typeof n === "string" ? n : n.kids.map(text).join("") + (n.attrs.text || "");
+const find = (n, cls) => typeof n === "string" ? [] : [...(n.attrs.class === cls ? [n] : []), ...n.kids.flatMap(k => find(k, cls))];
+const teams = () => find(out.jobs[0], "jteam").map(text);
+renderJobs(s);
+assert.deepEqual(find(out.jobs[0], "who").map(c => text(c.kids[0])), ["w1", "w2"]);
+assert.deepEqual(teams(), ["b", "a"]);
+assert.equal(out.qcount[0], "2 jobs · 1 of a · ");
+assert.equal(text(out.qbtnval.at(-1)), " (2)");
+ui.topic = null;
+renderJobs(s);
+assert.deepEqual(teams(), ["b", "a"]);
+assert.equal(out.qcount[0], "2 jobs · ");
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 
