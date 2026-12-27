@@ -83,7 +83,7 @@ A card is a section of the page with a header, a body and a size. Its width is i
 
 The user places every card.
 
-- **Columns.** The page is a row of columns, each a stack of cards. A column is as wide as the user made it, at least its widest card's minimum (and at least 340 px).
+- **Columns.** The page is a row of columns, each a stack of cards. A column is as wide as the user made it, at least its widest card's minimum (and at least 340 px). When a card's minimum widens its column (a terminal card opened in a narrower one) and the page would scroll sideways for it, the other columns give up that much, down to their own minimums; they have their widths back when the card goes.
 - **Moving a card.** Dragging a card's header moves it to any column and any place in that column (on a touch screen after a long press). A line shows where it lands. A move never fails for lack of room, since the page scrolls.
 - **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
 - **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, a file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
