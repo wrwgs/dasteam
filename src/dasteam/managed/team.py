@@ -215,9 +215,11 @@ def shell_number(session: str) -> int | None:
 
 
 def shell_entries(sessions: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The plain shells among a host state's `sessions`, by number: name, number and pane."""
+    """The plain shells among a host state's `sessions`, by number: name, number and pane, and for one
+    on an execution host that `host`."""
     found = sorted((n, s) for s in sessions if (n := shell_number(s)) is not None)
-    return [{"name": f"shell-{n}", "number": n, "session": sessions[s]} for n, s in found]
+    return [{"name": f"shell-{n}", "number": n, "session": sessions[s],
+             **({"host": sessions[s]["host"]} if sessions[s].get("host") else {})} for n, s in found]
 
 
 def session_label(session: str) -> str:
@@ -528,8 +530,13 @@ class Managed:
         command = shlex.join(["env", f"{MANAGED_ENV}={topic}/{name}", f"{MANAGED_START_ENV}={start_token}", *argv])
         if cwd is not None:
             command = f"cd -- {shlex.quote(cwd)} && exec {command}"
-        options = [opt for value in SSH_OPTIONS for opt in ("-o", value)]
-        return ["ssh", "-t", *options, remote, command]
+        return [*self._ssh_login(remote), command]
+
+    @staticmethod
+    def _ssh_login(remote: str) -> list[str]:
+        """An SSH login to `remote` (checked by `remote_host`) on a terminal: what a member there is
+        started through, with its command appended, and alone the login shell of a plain shell there."""
+        return ["ssh", "-t", *(opt for value in SSH_OPTIONS for opt in ("-o", value)), remote]
 
     def _pane_cwd(self, member: dict[str, Any]) -> str:
         """Where a member's local tmux pane starts. A member with an execution host has its working
@@ -1077,28 +1084,41 @@ class Managed:
 
     # -- plain shells -----------------------------------------------------------------------
 
-    def open_shell(self) -> dict[str, Any]:
+    def open_shell(self, host: str | None = None) -> dict[str, Any]:
         """A plain shell in the team's server (docs/managed.md, "Plain shells"): what tmux runs in a
         new window, a login shell, in the server's $HOME, in a new session `_shell-<N>` with the
         lowest number no session has. No member: no registration, start token or prompt. The
-        caller serialises opens (two could take one number; the second then fails)."""
-        self._need_server(self.team(), False)
+        caller serialises opens (two could take one number; the second then fails).
+
+        With `host` the session runs an SSH login there, in the login's home on that host. Only a
+        host that a member of the team is registered to run on, and that is configured for the team
+        as for starting that member; the answer then names the host and no `cwd`, which is not known."""
+        team = self.team()
+        if host is not None:
+            host = self.remote_host(team["topic"], host)
+            if not any(m.get("host") == host for m in self.store.list_managed_members(topic=team["topic"])):
+                raise UsageError(f"no member of {team['topic']} runs on {host}")
+        self._need_server(team, False)
         taken = {n for s in self.tmux.panes() if (n := shell_number(s)) is not None}
         number = next(n for n in range(1, len(taken) + 2) if n not in taken)
         home = self.tmux.server_env("HOME") or self.tmux.env.get("HOME") or str(Path.home())
+        if host is not None:
+            self.tmux.new_shell(shell_session(number), home, host=host, argv=self._ssh_login(host))
+            return {"name": f"shell-{number}", "number": number, "host": host}
         self.tmux.new_shell(shell_session(number), home)
         return {"name": f"shell-{number}", "number": number, "cwd": home}
 
     def close_shell(self, number: int, *, force: bool = False) -> dict[str, Any]:
         """End plain shell `number` (its session). While a process other than the shell runs in it
         (a child of the shell, in the foreground or not) it stays, and the answer names those
-        processes, unless `force`."""
+        processes, unless `force`. A shell on an execution host is closed at once: what runs
+        here is its ssh, always, and what runs there is not known here."""
         self.team()
         session = shell_session(number)
         pane = self.tmux.panes().get(session)
         if pane is None:
             raise NotFound(f"no plain shell shell-{number}")
-        busy = [name for _pid, name in children(pane.pid)] if pane.pid and not pane.dead else []
+        busy = [name for _pid, name in children(pane.pid)] if pane.pid and not pane.dead and not pane.host else []
         if busy and not force:
             return {"name": f"shell-{number}", "closed": False, "running": busy}
         self.tmux.kill_session(session)
@@ -1107,11 +1127,13 @@ class Managed:
     # -- state ------------------------------------------------------------------------------
 
     def local_state(self, tmux: Tmux | None = None) -> dict[str, Any]:
-        """What runs in the team's server (or in `tmux`): per session its pane (see `tmux.Pane`)."""
+        """What runs in the team's server (or in `tmux`): per session its pane (see `tmux.Pane`).
+        `ssh_shells`: this code opens a plain shell on a member's execution host (`open_shell`); a
+        bridge from before it would ignore the host asked for and open one here."""
         tmux = tmux or self.tmux
         running = tmux.running()
         return {"host": self.host, "os_host": host_name(), "home": str(self.config.home.resolve()),
-                "t": now_ts(), "server": running,
+                "t": now_ts(), "server": running, "ssh_shells": True,
                 "sessions": {name: p.as_dict() for name, p in (tmux.panes() if running else {}).items()}}
 
     def host_state(self, team: dict[str, Any], *, local: bool = True) -> dict[str, Any] | None:
@@ -1142,7 +1164,8 @@ class Managed:
 
     def list(self, topic: str | None = None, *, local: bool = True) -> list[dict[str, Any]]:
         """The managed teams (or `topic`'s), with per member its session's state, and apart from
-        the members the plain shells of the team's server (`shells`, as `shell_entries`)."""
+        the members the plain shells of the team's server (`shells`, as `shell_entries`), and whether
+        its bridge opens one on a member's execution host (`ssh_shells`)."""
         out = []
         for team in self.store.list_managed_teams():
             if topic is not None and team["topic"] != topic.lower():
@@ -1155,7 +1178,8 @@ class Managed:
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
                         "online": state is not None, "server": (state or {}).get("server"),
                         "bridge_code": (state or {}).get("code"), "members": members,
-                        "shells": shell_entries((state or {}).get("sessions") or {})})
+                        "shells": shell_entries((state or {}).get("sessions") or {}),
+                        "ssh_shells": bool((state or {}).get("ssh_shells"))})
         return out
 
     # -- the member's CLI -------------------------------------------------------------------
