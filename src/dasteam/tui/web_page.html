@@ -1377,6 +1377,28 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
 .tchat button.tchat-send:disabled { opacity: .45; cursor: default; }
+/* Prompt history (docs/dashboard.md, "Prompt history"): the line that says where stepping is, and the
+   list over the composer. The list is the file explorer's kind of popover: the same surface, edge,
+   shadow and rows; it grows upward from the composer's top edge and is as wide as it. */
+.tchat-composer { position: relative; }
+.tchat-hist-info { flex: 0 1 auto; min-width: 0; color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.tchat-hist-info[hidden], .tchat-hist[hidden] { display: none; }
+/* Where both do not fit, the hint gives way first, and wholly (a share of a pixel taken from the
+   line would already cut it with an ellipsis). */
+.tchat-hist-info:not([hidden]) + .tchat-hint { flex-shrink: 1000000; }
+.tchat-hist { position: absolute; z-index: 2; left: -1px; right: -1px; bottom: calc(100% + 4px); display: flex; flex-direction: column; box-sizing: border-box;
+  max-height: 234px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0; background: var(--panel); border: 1px solid var(--tchat-edge);
+  border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; animation: fexp-in 90ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .tchat-hist { animation: none; } }
+.tchat-hist-row { display: flex; align-items: center; gap: 10px; flex: none; box-sizing: border-box; height: 28px; padding: 0 12px; min-width: 0;
+  color: var(--text); cursor: pointer; }
+.tchat-hist-row:hover { background: var(--chip); }
+.tchat-hist-row.sel { background: var(--chip); box-shadow: inset 2px 0 0 var(--accent); }
+.tchat-hist-text { flex: 1 1 auto; min-width: 0; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.tchat-hist-text mark { background: color-mix(in srgb, var(--yellow) 45%, transparent); color: inherit; font-weight: 600; border-radius: 2px; }
+.tchat-hist-more, .tchat-hist-age { flex: none; color: var(--tchat-soft); font-size: 11px; white-space: nowrap; }
+.tchat-hist-none { padding: 5px 12px; color: var(--tchat-soft); }
 /* The CLI asks for something that only the terminal can answer: one line above the composer. */
 .tchat-wait { display: flex; align-items: center; gap: 8px; flex: none; margin-bottom: 6px; padding: 5px 8px 5px 10px; font-size: 12px; font-weight: 600;
   color: var(--text); background: color-mix(in srgb, var(--yellow) 16%, var(--panel)); border: 1px solid var(--yellow); border-left-width: 4px; border-radius: 8px; }
@@ -7386,6 +7408,8 @@ function termChatIcon(name, size) {
     up: [["path", { d: "M12 19V5M6 11l6-6 6 6" }]],
     stop: [["rect", { x: "7", y: "7", width: "10", height: "10", rx: "1.5", fill: "currentColor" }]],
     mic: [["rect", { x: "9", y: "3", width: "6", height: "11", rx: "3" }], ["path", { d: "M5 11a7 7 0 0 0 14 0" }], ["path", { d: "M12 18v3" }]],
+    // A clock inside an arrow that turns back: the prompt history.
+    history: [["path", { d: "M3 12a9 9 0 1 0 3-6.7L3 8" }], ["path", { d: "M3 3v5h5" }], ["path", { d: "M12 7v5l3 2" }]],
     // A document with a small pencil: the member's prompt.md.
     prompt: [["path", { d: "M10 21H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v2" }], ["path", { d: "M14 3v5h5" }], ["path", { d: "M18.5 12.5l3 3L15 22h-3v-3z" }]],
   };
@@ -8341,6 +8365,7 @@ function termChatPrimaryMode(c) {
 function termChatComposerSync(c) {
   const box = c.chatInput, b = c.chatSendBtn;
   if (!box || !b) return;
+  if (c.chatHist) termChatHistSync(c);
   if (c.chatFold) termChatFoldSync(c);
   if (box.style && typeof box.scrollHeight === "number") {
     box.style.height = "auto";
@@ -8349,7 +8374,8 @@ function termChatComposerSync(c) {
   const mode = termChatPrimaryMode(c);
   const stop = termChatCaps(c).stop;
   const unsafe = mode === "stop" && Boolean(c.chatWaiting) && !(stop && stop.safe_on_prompt);
-  const off = mode === "stop" ? unsafe : !String(box.value || "").trim();
+  // While the history list is open the box holds a query: Send is off, Stop is not.
+  const off = mode === "stop" ? unsafe : Boolean(c.chatHist && c.chatHist.search) || !String(box.value || "").trim();
   const key = mode + (off ? ":off" : "");
   if (c.chatPrimary === key) return;
   c.chatPrimary = key;
@@ -8362,6 +8388,8 @@ function termChatComposerSync(c) {
   if (b.replaceChildren) b.replaceChildren(termChatIcon(mode === "stop" ? "stop" : "up", 16));
 }
 function termChatPrimary(c) {
+  // While the history list is open the box holds a query, which is never sent.
+  if (c.chatHist && c.chatHist.search && termChatPrimaryMode(c) !== "stop") return;
   if (termChatPrimaryMode(c) === "stop") termChatStop(c); else termChatSend(c);
 }
 // Stop: the adapter's interrupt keys go to the pane. Where the same keys deliver what the CLI holds,
@@ -8389,6 +8417,7 @@ function termChatSend(c) {
   c.chatInput.value = "";
   termChatComposerSync(c);
   const nowMs = termChatNow(c) * 1000;
+  termChatHistAdd(c, text, nowMs);
   if (!c.chatQueued) c.chatQueued = [];
   c.chatQueued.push({ text: termChatNorm(text), at: nowMs, since: nowMs, state: c.chatWorking && termChatCaps(c).queues ? "queued" : "sending", local: true, confirmed: false, requeue: false });
   c.chatStick = true;
@@ -8849,6 +8878,355 @@ async function termPromptKeep(c) {
   }
   if (c.prompt === p) termPromptClose(c);
 }
+// Prompt history in the composer (docs/dashboard.md, "Prompt history"). The history of a card is the
+// prompts a person sent to that member, oldest first: what this browser sent from the composer (kept
+// in localStorage) merged by time with the typed prompts of the loaded transcript, so it also holds
+// what was typed in the terminal or sent from another browser. Mail, notices and task notifications
+// are no `user` events and so no history. Up and Down step through it, filtered by what is typed;
+// CHAT_HIST_LIST_KEY and the button beside the Mic open it as a list over the composer.
+const CHAT_HIST_MAX = 200;        // entries kept
+const CHAT_HIST_CHARS = 20000;    // an entry longer than this is kept cut, and says so
+const CHAT_HIST_ROWS = 8;         // rows the list shows before it scrolls (its max-height in the style sheet)
+const CHAT_HIST_WIDE_PX = 520;    // a card at least this wide names the history keys in its hint
+// The key that opens the list: one that no browser uses for itself.
+const CHAT_HIST_LIST_KEY = { key: "ArrowUp", alt: true, label: "Alt+↑" };
+const CHAT_HINT_TEXT = "Enter sends · Shift+Enter new line";
+const CHAT_HIST_HINT_TEXT = CHAT_HINT_TEXT + " · ↑ history · " + CHAT_HIST_LIST_KEY.label + " search";
+const CHAT_HIST_BUTTON_TEXT = "Search prompt history (" + CHAT_HIST_LIST_KEY.label + ")";
+const CHAT_HIST_PLACEHOLDER = "Search prompt history";
+const CHAT_HIST_LIST_HINT_TEXT = "↑↓ select · Enter inserts · Esc closes";
+let chatHistOpenCard = null;      // the card whose list is open: one at most
+function termChatHistStoreKey(c) { return "dasteam-chat-history:" + c.id; }
+function termChatHistCut(text) {
+  text = String(text == null ? "" : text);
+  return text.length > CHAT_HIST_CHARS ? { text: text.slice(0, CHAT_HIST_CHARS), cut: true } : { text, cut: false };
+}
+// Without immediate duplicates (the later one stays), the newest CHAT_HIST_MAX.
+function termChatHistTidy(list) {
+  const out = [];
+  for (const e of list) {
+    if (out.length && termChatNorm(out[out.length - 1].text) === termChatNorm(e.text)) out[out.length - 1] = e;
+    else out.push(e);
+  }
+  return out.slice(-CHAT_HIST_MAX);
+}
+function termChatHistLocal(c) {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(termChatHistStoreKey(c)) || "[]"); } catch (e) {}
+  return (Array.isArray(saved) ? saved : []).filter(e => e && typeof e.text === "string" && e.text.trim())
+    .map(e => ({ text: e.text, at: Number(e.at) || 0, cut: Boolean(e.cut) }));
+}
+// A prompt sent from this composer joins this browser's history of the card.
+function termChatHistAdd(c, text, atMs) {
+  if (!String(text || "").trim()) return;
+  const list = termChatHistTidy([...termChatHistLocal(c), { ...termChatHistCut(text), at: atMs }]);
+  try { localStorage.setItem(termChatHistStoreKey(c), JSON.stringify(list.map(e => (e.cut ? e : { text: e.text, at: e.at })))); } catch (e) {}
+}
+// The card's history, oldest first: `{text, at, cut}`, `at` in ms. A prompt that this browser sent
+// and that the transcript shows is one entry, at the transcript's place.
+function termChatHistList(c) {
+  const seen = [];
+  let last = 0;
+  for (const ev of c.chatEvents || []) {
+    if (!ev || typeof ev !== "object") continue;
+    if (typeof ev.ts === "number") last = ev.ts * 1000;
+    if (ev.kind !== "user" || typeof ev.text !== "string" || !ev.text.trim()) continue;
+    const e = { ...termChatHistCut(ev.text), at: last, used: false };
+    e.norm = termChatNorm(e.text);
+    seen.push(e);
+  }
+  const mine = termChatHistLocal(c).filter(e => {
+    const norm = termChatNorm(e.text);
+    const twin = seen.find(s => !s.used && s.norm === norm && s.at >= e.at - CHAT_MATCH_SKEW_MS);
+    if (twin) twin.used = true;
+    return !twin;
+  });
+  const all = [...seen.map((e, i) => [e, 0, i]), ...mine.map((e, i) => [e, 1, i])]
+    .sort((a, b) => a[0].at - b[0].at || a[1] - b[1] || a[2] - b[2])
+    .map(([e]) => ({ text: e.text, at: e.at, cut: e.cut }));
+  return termChatHistTidy(all);
+}
+const termChatHistWords = text => String(text || "").toLowerCase().split(/\s+/).filter(Boolean);
+// Every word of the query occurs, case ignored, in any order.
+function termChatHistMatches(text, words) {
+  const low = String(text).toLowerCase();
+  return words.every(w => low.includes(w));
+}
+// Where the words occur in `line`: `[[text, marked], ...]`, overlapping matches as one.
+function termChatHistMarks(line, words) {
+  const low = line.toLowerCase(), spans = [];
+  for (const w of words) for (let i = low.indexOf(w); i >= 0; i = low.indexOf(w, i + w.length)) spans.push([i, i + w.length]);
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out = [];
+  let at = 0;
+  for (const [from, to] of spans) {
+    if (to <= at) continue;
+    if (from > at) out.push([line.slice(at, from), false]);
+    out.push([line.slice(Math.max(from, at), to), true]);
+    at = to;
+  }
+  if (at < line.length) out.push([line.slice(at), false]);
+  return out;
+}
+// Whether the caret is on the first and on the last visual line of the box. A selection is on
+// neither: the arrows collapse it, as always. Lines that the box wraps count, where it can be
+// measured (a copy of the text in a block as wide as the box); else the text's own lines do.
+function termChatCaretEdge(box) {
+  const text = String(box.value || "");
+  const a = typeof box.selectionStart === "number" ? box.selectionStart : text.length;
+  const b = typeof box.selectionEnd === "number" ? box.selectionEnd : a;
+  if (a !== b) return { first: false, last: false };
+  const edge = { first: !text.slice(0, a).includes("\n"), last: !text.slice(a).includes("\n") };
+  if ((!edge.first && !edge.last) || typeof document === "undefined" || typeof getComputedStyle !== "function" || !box.clientWidth || !document.body) return edge;
+  const cs = getComputedStyle(box), line = parseFloat(cs.lineHeight) || 21;
+  const mirror = document.createElement("div"), mark = document.createElement("span");
+  Object.assign(mirror.style, { position: "absolute", visibility: "hidden", left: "-9999px", top: "0", width: box.clientWidth + "px", boxSizing: "content-box",
+    padding: "0", border: "0", whiteSpace: "pre-wrap", overflowWrap: "break-word", font: cs.font, letterSpacing: cs.letterSpacing, lineHeight: cs.lineHeight,
+    tabSize: cs.tabSize });
+  mark.textContent = "\u200b";
+  mirror.append(text.slice(0, a), mark, text.slice(a) + "\u200b");
+  document.body.append(mirror);
+  const top = mark.offsetTop, height = mirror.offsetHeight;
+  mirror.remove();
+  return { first: edge.first && top < line / 2, last: edge.last && top + line * 1.5 > height };
+}
+function termChatHistCaret(box) {
+  const n = String(box.value || "").length;
+  return { text: String(box.value || ""), a: typeof box.selectionStart === "number" ? box.selectionStart : n, b: typeof box.selectionEnd === "number" ? box.selectionEnd : n };
+}
+// Puts `text` in the box with the caret at [a, b] (the end by default), as the box's own text.
+function termChatHistPut(c, text, a, b) {
+  const box = c.chatInput;
+  box.value = text;
+  if (a == null) a = b = text.length;
+  if (typeof box.setSelectionRange === "function") { try { box.setSelectionRange(a, b); } catch (e) {} }
+  termChatComposerSync(c);
+  if (a === text.length) box.scrollTop = box.scrollHeight;
+}
+// Nothing of the history acts while the box holds a text from prompt.md under its chip, while the
+// prompt.md card is open, or while the IME composes.
+function termChatHistBlocked(c, ev) {
+  return Boolean((ev && ev.isComposing) || c.prompt || (c.chatFold && !c.chatFold.hidden) || !c.chatInput || c.chatInput.hidden);
+}
+const termChatHistQuote = q => { q = q.replace(/\s+/g, " ").trim(); return "'" + (q.length > 24 ? q.slice(0, 23) + "…" : q) + "'"; };
+// The quiet line under the box: where stepping is, or that nothing matches what is typed.
+function termChatHistInfo(c) {
+  const h = c.chatHist, info = c.chatHistInfo;
+  if (!h || !info) return;
+  let text = "";
+  if (h.step) {
+    const s = h.step, e = s.list[s.i];
+    text = `history ${s.list.length - s.i} of ${s.list.length}` + (s.query ? " matching " + termChatHistQuote(s.query) : "") + (e && e.cut ? " (cut)" : "")
+      + " · Esc returns to your draft";
+  } else if (h.miss != null) text = "no history matching " + termChatHistQuote(h.miss);
+  info.textContent = text;
+  info.hidden = !text;
+}
+// Called with every change of the box: an edited recalled entry is the new draft, and the open
+// list follows its query.
+function termChatHistSync(c) {
+  const h = c.chatHist, box = c.chatInput;
+  if (!h || !box) return;
+  const v = String(box.value || "");
+  if (h.step && v !== h.step.shown) h.step = null;
+  if (h.miss != null && v !== h.miss) h.miss = null;
+  if (h.search && v !== h.search.query) { h.search.query = v; h.search.sel = 0; termChatHistRender(c); }
+  termChatHistInfo(c);
+}
+// Up (`dir` -1) and Down (+1) in the box. Returns whether the key was the history's.
+function termChatHistStep(c, dir) {
+  const h = c.chatHist, box = c.chatInput;
+  const edge = termChatCaretEdge(box);
+  if (dir < 0 ? !edge.first : !edge.last) return false;
+  if (!h.step) {
+    if (dir > 0) return false;
+    const draft = termChatHistCaret(box), words = termChatHistWords(draft.text), norm = termChatNorm(draft.text);
+    const all = termChatHistList(c);
+    const list = words.length ? all.filter(e => termChatHistMatches(e.text, words) && termChatNorm(e.text) !== norm) : all;
+    if (!list.length) {
+      if (!words.length || !all.length) return false;
+      h.miss = draft.text;
+      termChatHistInfo(c);
+      return true;
+    }
+    h.step = { list, i: list.length, draft, query: words.length ? draft.text : "", shown: draft.text };
+  }
+  const s = h.step, i = s.i + dir;
+  if (i < 0) return true;  // the oldest: it stays
+  if (i >= s.list.length) return termChatHistLeave(c);
+  s.i = i;
+  s.shown = s.list[i].text;
+  c.chatFromPrompt = false;
+  termChatHistPut(c, s.shown);
+  return true;
+}
+// Back to the draft that was in the box when stepping began, exactly as it was.
+function termChatHistLeave(c) {
+  const h = c.chatHist, s = h && h.step;
+  if (!s) return false;
+  h.step = null;
+  termChatHistPut(c, s.draft.text, s.draft.a, s.draft.b);
+  return true;
+}
+// The list's rows for its query, newest first.
+function termChatHistRows(c) {
+  const s = c.chatHist.search, words = termChatHistWords(s.query);
+  return s.list.filter(e => termChatHistMatches(e.text, words));
+}
+function termChatHistRender(c) {
+  const h = c.chatHist, s = h && h.search, box = c.chatHistBox;
+  if (!s || !box) return;
+  const words = termChatHistWords(s.query), now = termChatNow(c) * 1000;
+  s.rows = termChatHistRows(c);
+  if (s.sel >= s.rows.length) s.sel = s.rows.length - 1;
+  if (s.sel < 0 && s.rows.length) s.sel = 0;
+  if (!s.rows.length) return void box.replaceChildren(el("div", { class: "tchat-hist-none", text: "no prompt matches" }));
+  box.replaceChildren(...s.rows.map((e, i) => {
+    const lines = termPromptLines(e.text);
+    // The first line; when no word is in it, the first line that has one follows it.
+    let line = lines[0];
+    const hit = words.length && !words.some(w => line.toLowerCase().includes(w)) ? lines.find(l => words.some(w => l.toLowerCase().includes(w))) : null;
+    if (hit != null) line = (line.length > 32 ? line.slice(0, 31) + "…" : line) + "  …  " + hit.trim();
+    const first = words.length ? Math.min(...words.map(w => line.toLowerCase().indexOf(w)).filter(n => n >= 0), line.length) : 0;
+    if (hit == null && first > 48) line = "…" + line.slice(first - 24);
+    const more = lines.length - 1;
+    const row = el("div", { class: "tchat-hist-row" + (i === s.sel ? " sel" : ""), role: "option", id: `${c.id}-hist-${i}`, "aria-selected": i === s.sel ? "true" : "false",
+      title: e.text.length > 600 ? e.text.slice(0, 600) + "…" : e.text,
+      onmousedown: ev => { if (ev && ev.preventDefault) ev.preventDefault(); },  // the box keeps the focus
+      onclick: () => { s.sel = i; termChatHistPick(c); } },
+      el("span", { class: "tchat-hist-text" }, ...termChatHistMarks(line, words).map(([text, on]) => (on ? el("mark", { text }) : el("span", { text })))),
+      more > 0 || e.cut ? el("span", { class: "tchat-hist-more", text: [more > 0 ? `+${more} line${more === 1 ? "" : "s"}` : "", e.cut ? "cut" : ""].filter(Boolean).join(" · ") }) : null,
+      e.at ? el("span", { class: "tchat-hist-age", text: (typeof age === "function" ? age : n => Math.round(n) + "s")(Math.max(0, now - e.at) / 1000) }) : null);
+    e.node = row;
+    return row;
+  }));
+  termChatHistShowSel(c);
+}
+function termChatHistShowSel(c) {
+  const s = c.chatHist.search, box = c.chatInput;
+  s.rows.forEach((e, i) => {
+    if (!e.node) return;
+    e.node.className = "tchat-hist-row" + (i === s.sel ? " sel" : "");
+    e.node.setAttribute("aria-selected", i === s.sel ? "true" : "false");
+  });
+  const row = s.rows[s.sel];
+  if (row && row.node && typeof row.node.scrollIntoView === "function") row.node.scrollIntoView({ block: "nearest" });
+  if (row) box.setAttribute("aria-activedescendant", `${c.id}-hist-${s.sel}`); else box.removeAttribute("aria-activedescendant");
+}
+// Opens the list over the composer. The box becomes the query field, starting with what it held;
+// that draft is kept aside, with its caret.
+function termChatHistOpen(c) {
+  const h = c.chatHist, box = c.chatInput;
+  if (!h || h.search || termChatHistBlocked(c)) return false;
+  if (chatHistOpenCard && chatHistOpenCard !== c) termChatHistClose(chatHistOpenCard, true);
+  if (typeof explorerClose === "function") explorerClose(false);
+  termChatHistLeave(c);
+  h.miss = null;
+  const draft = termChatHistCaret(box);
+  h.search = { draft, list: termChatHistList(c).reverse(), query: draft.text, sel: 0, rows: [], placeholder: box.getAttribute("placeholder") || "" };
+  chatHistOpenCard = c;
+  box.setAttribute("placeholder", CHAT_HIST_PLACEHOLDER);
+  box.setAttribute("aria-controls", c.id + "-hist");
+  box.setAttribute("aria-expanded", "true");
+  c.chatHistBtn.setAttribute("aria-expanded", "true");
+  c.chatHistBox.hidden = false;
+  termChatHistHint(c);
+  termChatHistRender(c);
+  termChatComposerSync(c);
+  if (typeof box.focus === "function") box.focus();
+  return true;
+}
+// Closes the list: with `restore` the draft and its caret come back, else the box keeps its text.
+function termChatHistClose(c, restore) {
+  const h = c.chatHist, s = h && h.search, box = c.chatInput;
+  if (!s) return false;
+  h.search = null;
+  if (chatHistOpenCard === c) chatHistOpenCard = null;
+  box.setAttribute("placeholder", s.placeholder);
+  box.removeAttribute("aria-activedescendant");
+  box.setAttribute("aria-expanded", "false");
+  c.chatHistBtn.setAttribute("aria-expanded", "false");
+  c.chatHistBox.hidden = true;
+  c.chatHistBox.replaceChildren();
+  termChatHistHint(c);
+  if (restore) termChatHistPut(c, s.draft.text, s.draft.a, s.draft.b);
+  termChatComposerSync(c);
+  return true;
+}
+// Enter, Tab or a click: the selected entry is the draft. It is not sent.
+function termChatHistPick(c) {
+  const s = c.chatHist.search, e = s && s.rows[s.sel];
+  if (!e) return false;
+  termChatHistClose(c, false);
+  c.chatFromPrompt = false;
+  termChatHistPut(c, e.text);
+  if (typeof c.chatInput.focus === "function") c.chatInput.focus();
+  return true;
+}
+// The box's keys that are the history's. Returns whether the key was taken (the box does nothing else with it).
+function termChatHistKeydown(c, ev) {
+  const h = c.chatHist;
+  if (!h || !ev) return false;
+  const take = () => { if (ev.preventDefault) ev.preventDefault(); if (ev.stopPropagation) ev.stopPropagation(); return true; };
+  const k = ev.key, mod = ev.ctrlKey || ev.metaKey;
+  if (h.search) {
+    if (ev.isComposing) return false;
+    const s = h.search;
+    if (k === "Escape") { termChatHistClose(c, true); return take(); }
+    if (k === "Enter" || k === "Tab") { if (!ev.shiftKey || k === "Enter") termChatHistPick(c); return take(); }
+    if ((k === "ArrowUp" || k === "ArrowDown") && !mod && !ev.shiftKey) {
+      if (s.rows.length) { s.sel = Math.max(0, Math.min(s.rows.length - 1, s.sel + (k === "ArrowDown" ? 1 : -1))); termChatHistShowSel(c); }
+      return take();
+    }
+    return false;
+  }
+  if (termChatHistBlocked(c, ev)) return false;
+  const open = CHAT_HIST_LIST_KEY;
+  if (k === open.key && Boolean(ev.altKey) === open.alt && !mod && !ev.shiftKey) { termChatHistOpen(c); return take(); }
+  if (ev.altKey || mod || ev.shiftKey) return false;
+  if (k === "Escape" && (h.step || h.miss != null)) {
+    if (!termChatHistLeave(c)) { h.miss = null; termChatHistInfo(c); }
+    return take();
+  }
+  if (k === "ArrowUp" || k === "ArrowDown") return termChatHistStep(c, k === "ArrowDown" ? 1 : -1) ? take() : false;
+  return false;
+}
+// A press outside the composer closes the open list and brings the draft back.
+function termChatHistPointer(ev) {
+  const c = chatHistOpenCard;
+  if (!c || !c.chatHist || !c.chatHist.search) return;
+  // The box, the list, its button and Stop are its own; anything else (the Mic, prompt.md) is outside.
+  for (const own of [c.chatInput, c.chatHistBox, c.chatHistBtn, c.chatSendBtn]) {
+    if (own && typeof own.contains === "function" && own.contains(ev.target)) return;
+  }
+  termChatHistClose(c, true);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("pointerdown", termChatHistPointer, true);
+// The hint under the box names the history keys on a card that has the room (`width`, when it is
+// known anew); while the list is open it names the list's keys.
+function termChatHistHint(c, width) {
+  if (typeof width === "number") c.chatHistWide = width >= CHAT_HIST_WIDE_PX;
+  if (!c.chatHint) return;
+  c.chatHint.textContent = c.chatHist && c.chatHist.search ? CHAT_HIST_LIST_HINT_TEXT : c.chatHistWide ? CHAT_HIST_HINT_TEXT : CHAT_HINT_TEXT;
+}
+// The history's parts of the composer: `button` beside the Mic, `info` left of the hint, `list` over the box.
+function termChatHistMount(c) {
+  c.chatHist = { step: null, search: null, miss: null };
+  c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT, "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
+    "aria-expanded": "false", onclick: () => {
+      if (c.chatHist.search) termChatHistClose(c, true); else termChatHistOpen(c);
+      if (c.chatInput && !c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
+    } }, termChatIcon("history", 16));
+  c.chatHistInfo = el("span", { class: "tchat-hist-info", role: "status", hidden: true });
+  c.chatHistInfo.hidden = true;
+  c.chatHistBox = el("div", { class: "tchat-hist", role: "listbox", id: c.id + "-hist", "aria-label": "Prompt history", hidden: true });
+  c.chatHistBox.hidden = true;
+  if (typeof ResizeObserver === "function") {
+    c.chatHistWatch = new ResizeObserver(() => { if (c.chatPane) termChatHistHint(c, c.chatPane.offsetWidth || 0); });
+    Promise.resolve().then(() => { if (c.chatPane && c.chatHistWatch) c.chatHistWatch.observe(c.chatPane); });
+  }
+  return { button: c.chatHistBtn, info: c.chatHistInfo, list: c.chatHistBox };
+}
 function termChatClear(c) {
   c.chatAvailable = false;
   c.chatWaiting = false;
@@ -8912,6 +9290,7 @@ function termChatMount(c) {
     placeholder: "Message " + (c.name || ""),
     oninput: () => termChatComposerSync(c),
     onkeydown: ev => {
+      if (termChatHistKeydown(c, ev)) return;
       if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (termChatPrimaryMode(c) === "send") termChatSend(c); }
     } });
   const support = typeof speechSupport === "function" && typeof window !== "undefined" ? speechSupport() : { why: "" };
@@ -8925,13 +9304,15 @@ function termChatMount(c) {
   c.chatMicTime = el("span", { text: "0:00" });
   c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
   c.chatMicInfo.hidden = true;
-  c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
+  c.chatHint = el("span", { class: "tchat-hint", text: CHAT_HINT_TEXT });
+  // The prompt history (termChatHistMount): its button, the line that says where stepping is, its list.
+  const hist = termChatHistMount(c);
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
   // The prompt.md card lies over the whole pane (it is placed, not in the pane's flow).
   c.chatPane = el("div", { class: "tchat", hidden: true }, ...prompt.pane,
     el("div", { class: "tchat-body" }, c.chatLog, c.chatCtx, c.chatPill), c.chatWait,
-    el("div", { class: "tchat-composer" }, c.chatInput, ...prompt.fold,
-      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, c.chatMicInfo, el("span", { class: "tchat-grow" }), c.chatHint, c.chatSendBtn)));
+    c.chatComposer = el("div", { class: "tchat-composer" }, hist.list, c.chatInput, ...prompt.fold,
+      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, hist.button, c.chatMicInfo, el("span", { class: "tchat-grow" }), hist.info, c.chatHint, c.chatSendBtn)));
   c.chatPrimary = null;
   termChatComposerSync(c);
   c.chatPane.hidden = true;
