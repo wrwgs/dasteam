@@ -594,6 +594,29 @@ class QueueMixin:
             row["queue_name"], "prio", ts, job=job_id, who=row["who"], by=by_disp, old=old, new=prio, approval=approval)
         return self.get_job(job_id) or {}
 
+    def remove_job_pin(self, *, job_id: str, by: str) -> dict[str, Any]:
+        """Take the pin off a queued or running job on behalf of `by` (`queue unpin`; who may:
+        `_may_change_job`): its shards not started are placed as any other from the next plan.
+        Logged as a `pin_removed` event. Returns `removed` (False: no such job, it has ended, or
+        it has no pin; nothing is changed) and the `host` it was pinned to."""
+        by_key, by_disp = validate_agent(by)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT queue_name, who, team, state, manifest FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row or row["state"] not in ("queued", "running"):
+                return {"removed": False, "host": None}
+            manifest = json.loads(row["manifest"])
+            pin = manifest.pop("pin", None)
+            if not pin:
+                return {"removed": False, "host": None}
+            if not self._may_change_job(conn, row, by_key):
+                raise UsageError(f"{self._job_change_owners(row)}, unpins job {job_id}")
+            conn.execute("UPDATE jobs SET manifest = ? WHERE id = ?", (json.dumps(manifest), job_id))
+        self._queue_event(row["queue_name"], "pin_removed", ts, job=job_id, who=row["who"], by=by_disp,
+                          host=pin["host"], reason=pin["reason"])
+        return {"removed": True, "host": pin["host"]}
+
     def _may_change_job(self, conn: sqlite3.Connection, job: sqlite3.Row, by_key: str) -> bool:
         """Whether `by_key` may change the job: its submitter, its submitter's parent (for a
         sub-agent), or a manager or architect of its team."""

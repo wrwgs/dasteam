@@ -152,6 +152,10 @@ RESULT_BATCH_S = 60.0
 # Queue meta key holding active job IDs whose first failed build was already mailed
 # (`Dispatcher._notify_early_build_failure`), so later build failures or restarts never re-mail.
 BUILD_FAIL_MAILED_KEY = "build_fail_mailed"
+# A pin costs when a shard has waited this long for its pinned host while another had room for it
+# throughout: its submitter and their managers get one mail for the job (`_mail_pin_cost`).
+PIN_COST_S = 600.0
+PIN_COST_MAILED_KEY = "pin_cost_mailed"
 
 # The time between two ticks of `queue serve` when nothing wakes it (its `interval_s`).
 TICK_INTERVAL_S = 5.0
@@ -451,6 +455,10 @@ class Dispatcher:
         # The bytes of the outputs each such run made (`output_bytes` of its receipt), likewise.
         self._run_bytes: dict[tuple[str, str], int | None] = {}
         self._build_fail_mailed: set[str] | None = None
+        self._pin_mailed: set[str] | None = None
+        # Since when each pinned shard has waited, and each other host has had room for its job.
+        self._pin_waiting: dict[tuple[str, str], float] = {}
+        self._pin_room: dict[str, dict[str, float]] = {}
         self._keys_of: dict[str, JobKeys] = {}  # `_job_keys`, cleared each tick
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
@@ -1996,6 +2004,61 @@ class Dispatcher:
                           subject=subject, body="\n".join(lines), job_id=job["id"], what=f"job {job['id']}",
                           log=("result_mailed", {"jobs": [job["id"]]}))
 
+    def _pin_mailed_ids(self) -> set[str]:
+        if self._pin_mailed is None:
+            raw = self.store.get_queue_meta(self.queue_name, PIN_COST_MAILED_KEY)
+            self._pin_mailed = {str(x) for x in raw} if isinstance(raw, list) else set()
+        return self._pin_mailed
+
+    def _save_pin_mailed(self) -> None:
+        try:
+            self.store.set_queue_meta(self.queue_name, PIN_COST_MAILED_KEY, sorted(self._pin_mailed_ids()))
+        except Exception as e:
+            print(f"queue: pin-cost mail state not saved: {e}", file=sys.stderr, flush=True)
+
+    def _note_pin_waits(self, jobs_by_id: dict[str, dict[str, Any]],
+                        pin_waits: dict[str, tuple[list[str], list[str]]], now: float) -> None:
+        """Keep since when each pinned shard of `PlanResult.pin_waits` has waited and each host has
+        had room, forgetting what did not hold this tick, and mail the jobs whose pin costs."""
+        waiting: dict[tuple[str, str], float] = {}
+        room: dict[str, dict[str, float]] = {}
+        for job_id, (sids, hosts) in pin_waits.items():
+            for sid in sids:
+                waiting[(job_id, sid)] = self._pin_waiting.get((job_id, sid), now)
+            had = self._pin_room.get(job_id, {})
+            room[job_id] = {h: had.get(h, now) for h in hosts}
+        self._pin_waiting, self._pin_room = waiting, room
+        for job_id, (sids, _) in pin_waits.items():
+            since, sid = min((waiting[(job_id, s)], s) for s in sids)
+            hosts = sorted((t, h) for h, t in room[job_id].items() if now - t >= PIN_COST_S)
+            if now - since >= PIN_COST_S and hosts:
+                self._mail_pin_cost(jobs_by_id[job_id], sid, now - since, hosts[0][1], now)
+
+    def _mail_pin_cost(self, job: dict[str, Any], sid: str, waited_s: float, host: str, now: float) -> None:
+        """Mail the submitter of a pinned `job` and its team's managers that the pin costs, once;
+        one that could not be sent is tried again next tick. Nothing is unpinned."""
+        job_id, who, topic = str(job["id"]), str(job["who"]), str(job.get("team") or "default")
+        pin = job["manifest"]["pin"]
+        body = (f"job {job_id} ({job['label']}) is pinned to {pin['host']}: {pin['reason']}\n"
+                f"shard {sid} has waited {waited_s / 60:.0f} min for cores or memory there, "
+                f"while {host} had room for it throughout.\n"
+                f"If the reason no longer holds: `queue unpin {job_id}`. Nothing is unpinned by itself.")
+        try:
+            route = self.store.route_recipients(topic=topic, agents=[who], managers=True)
+            sent = None
+            if route["to"]:
+                sent = self.store.send_message(
+                    topic=topic, sender=f"queue.{self.queue_name}", to=route["to"], kind="queue-pin-cost",
+                    subject=f"[queue] the pin of job {job_id} to {pin['host']} costs: {host} has room",
+                    body=stamp_local_paths(body, link_host()), job_id=job_id)
+        except Exception as e:
+            print(f"queue: pin-cost mail of job {job_id} not delivered: {e}", file=sys.stderr, flush=True)
+            return
+        self.events.event("pin_cost", now, job=job_id, who=who, shard=sid, pin=pin["host"], reason=pin["reason"],
+                          room=host, waited_s=round(waited_s, 1), to=route["to"], msg=(sent or {}).get("id"))
+        self._pin_mailed_ids().add(job_id)
+        self._save_pin_mailed()
+
     def _build_fail_mailed_ids(self) -> set[str]:
         if self._build_fail_mailed is None:
             raw = self.store.get_queue_meta(self.queue_name, BUILD_FAIL_MAILED_KEY)
@@ -3139,6 +3202,9 @@ class Dispatcher:
             self.events.event("job_end", st.now, job=jr.job["id"], who=jr.job["who"], state=term,
                               last=last.get("shard_id"), created_at=jr.job.get("created_at"))
             self._forget_build_fail_mailed(str(jr.job["id"]))
+            if str(jr.job["id"]) in self._pin_mailed_ids():
+                self._pin_mailed_ids().discard(str(jr.job["id"]))
+                self._save_pin_mailed()
             self._notify_job_terminal(jr.job, term)
         elif jr.shard_updates or jr.build_updates or jr.tree_unusable is not None:
             self.store.update_job_state(job_id=jr.job["id"], shards=jr.shard_updates, build_hosts=jr.build_updates,
@@ -3392,6 +3458,7 @@ class Dispatcher:
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
             planned=self._planned,
             fn_ms=self._fn_ms,
+            pin_told=self._pin_mailed_ids(),
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         if st.est_stats["ms"] > EST_ALERT_MS:
@@ -3431,6 +3498,7 @@ class Dispatcher:
                                   st.now, st.plan_res.wanted_since)
         self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
         self._fail_too_large(jobs_by_id, st.plan_res, st.now)
+        self._note_pin_waits(jobs_by_id, st.plan_res.pin_waits, st.now)
 
     def _publish_commands(self, st: TickState) -> None:
         """Each worker's command, published when it changed."""
