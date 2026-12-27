@@ -5993,10 +5993,11 @@ async function openFile(c, path, at = null, opts = {}) {
     flash: Boolean(opts.btn),
     fail: e => opts.btn ? String(e.message || e) : false,
     onError: e => {
-      if (typeof opts.onFail === "function") opts.onFail(e);  // the opener says so where it was asked
+      // A link to a directory did not fail: the explorer opens there, at the link, and no file card.
+      const isDir = !opts.restoring && c && !c.artifact && / is not a file$/.test(String((e && e.message) || ""));
+      if (!isDir && typeof opts.onFail === "function") opts.onFail(e);  // the opener says so where it was asked
       if (seq !== fc.seq || !fc.open) return;
-      // A link to a directory: the explorer opens there, where the link was, and no file card.
-      if (!opts.restoring && c && !c.artifact && / is not a file$/.test(String((e && e.message) || ""))) {
+      if (isDir) {
         fileCardClose(fc, { silent: true });
         finalFc = null;
         openDir(c, path, { anchor: opts.from || null, point, owner: opener });
@@ -7599,12 +7600,14 @@ function termChatPathEvent(c, ev, root = c.chatLog) {
     termRef.stack.push({ id, kind: a.getAttribute("data-kind") || "" });
     return void termRefShow();
   }
-  if (root === termRef.box) termRefClose(false);  // the file's card comes up in its place
+  const inOverlay = root === termRef.box;
+  if (inOverlay) termRefClose(false);  // the file's card comes up in its place
   const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), shown = path + (at ? ":" + at : "");
   a.className = "tchat-path";
   a.title = shown;
   if (typeof openFile !== "function") return;
-  openFile(c, path, at ? Number(at) : null, { onFail: e => {
+  // The link is the opener: a directory's explorer opens at it, and Esc there gives it the focus again.
+  openFile(c, path, at ? Number(at) : null, { from: inOverlay ? null : a, onFail: e => {
     const why = String((e && e.message) || e || "it did not open");
     a.className = "tchat-path is-bad";
     a.title = shown + " did not open: " + why;

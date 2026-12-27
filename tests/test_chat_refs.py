@@ -63,7 +63,8 @@ const hideCard = () => { closed.push("card"); };
 const prHref = url => url;
 const fileSize = n => n + " B";
 const opened = [];
-const openFile = (c, path, at) => { opened.push([c.name, path, at]); };
+const froms = [];  // the opener each file was asked with
+const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); froms.push(opts.from); };
 const popFrom = page.indexOf("// An anchored popover"), popTo = page.indexOf("// The file explorer (docs/dashboard.md");
 assert.ok(popFrom > 0 && popTo > popFrom, "the popover's functions must be found in the page");
 eval(pick(/^function age\(s\) \{[\s\S]*?^\}/m) + "\n" + page.slice(popFrom, popTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to)
@@ -282,7 +283,12 @@ fetch = async url => {
   assert.deepEqual([what(), x.stack.length], ["task #9502", 2]);
   x.els.back.click();
   inside("click", x.els.body.children[3].all().find(n => n.className === "tchat-path"));
-  assert.deepEqual([opened, x.open], [[["Mars", "tests/test_multi_file_cards.py", null]], false]);
+  assert.deepEqual([opened, x.open, froms], [[["Mars", "tests/test_multi_file_cards.py", null]], false, [null]], "the overlay is gone: no opener");
+  // A path in the transcript names its link as the opener, where a directory's explorer is anchored.
+  T.termChatApply(c, { waiting: false, events: [{ kind: "user", text: "look in /w/sub/dir", ts: clock - 3 }] });
+  const dirLink = c.chatLog.all().find(n => n.className === "tchat-path");
+  fire("click", dirLink);
+  assert.deepEqual([opened[1], froms[1] === dirLink], [["Mars", "/w/sub/dir", null], true]);
 
   // A mail of another team says whose it is.
   store.mails[123522] = { ...mail, topic: "verex", origin_topic: "verex" };

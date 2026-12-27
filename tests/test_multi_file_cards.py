@@ -1272,10 +1272,21 @@ class TestExplorerOverlay(unittest.TestCase):
   await flush();
   assert.deepEqual([x.open, x.box.style.left, x.box.style.top], [true, "640px", "104px"]);
   api.explorerClose();
-  // Another failure stays the file card's.
-  await api.openFile(ada, "/w/gone.txt", null);
+  // A link of the chat view names itself as the opener (`from`) and asks to be told of a failure: for
+  // a directory the explorer is anchored at the link, the link is not told that it failed, and Esc
+  // gives it the focus again.
+  const link = env.document.createElement("a");
+  link.rect = { left: 420, right: 480, top: 200, bottom: 216 };
+  const failed = [];
+  await api.openFile(ada, "/w/sub", null, { from: link, onFail: e => failed.push(e.message) });
   await flush();
-  assert.deepEqual([x.open, api.fileCards.size], [false, 1]);
+  assert.deepEqual([x.open, x.anchor === link, x.path, x.box.style.left, x.box.style.top, failed], [true, true, "/w/sub", "420px", "220px", []]);
+  api.explorerKeydown({ key: "Escape", target: x.els.filter, preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual([x.open, env.document.activeElement === link], [false, true]);
+  // Another failure stays the file card's, and the link is told.
+  await api.openFile(ada, "/w/gone.txt", null, { from: link, onFail: e => failed.push(e.message) });
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size, failed], [false, 1, ["/w/gone.txt: No such file or directory"]]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
