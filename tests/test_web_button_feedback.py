@@ -650,14 +650,21 @@ const lastToast = () => byId.toast.children.at(-1);
   assert.equal(lastToast().classList.contains("done"), true);
   assert.ok(lastToast().textContent.includes("Ada"));
 
-  // 6. shellOpen & shellClose: busy + done toast.
+  // 6. shellOpen & shellClose: busy + done toast. A second press before the answer opens a second shell:
+  // the button stays enabled, and is busy until both have answered.
   const shBtn = new Node("button");
-  const shP = shellOpen({ topic: "t1" }, shBtn);
-  assert.equal(shBtn.disabled, true);
+  const shP = shellOpen({ topic: "t1" }, shBtn), shP2 = shellOpen({ topic: "t1" }, shBtn);
+  assert.equal(pendingFetches.length, 2);
+  assert.equal(Boolean(shBtn.disabled), false);
   assert.equal(shBtn.getAttribute("aria-busy"), "true");
-  pendingFetches.shift().resolve(okResp({ name: "shell-1", number: 1 }));
+  pendingFetches.shift().resolve(okResp({ name: "shell-2", number: 2 }));
   await shP;
-  assert.equal(shBtn.disabled, false);
+  assert.equal(shBtn.getAttribute("aria-busy"), "true");
+  assert.equal(shBtn.classList.contains("btn-busy"), true);
+  pendingFetches.shift().resolve(okResp({ name: "shell-1", number: 1 }));
+  await shP2;
+  assert.equal(shBtn.classList.contains("btn-busy"), false);
+  assert.equal(Boolean(shBtn.disabled), false);
   assert.equal(shBtn.classList.contains("btn-done"), true);
   assert.equal(lastToast().classList.contains("done"), true);
   assert.ok(lastToast().textContent.includes("shell-1"));
