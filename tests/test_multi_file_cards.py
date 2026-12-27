@@ -217,7 +217,14 @@ function makeEnv(initialStorage = {}) {
   const layoutLeave = (r, id) => { layoutLeaves.push(id); return r; };
   const layoutRename = (r, a, b) => { layoutRenames.push([a, b]); return r; };
   const layoutUpdate = () => { layoutUpdates++; };
-  const term = { cards: new Map() };
+  // What the File view button asks of the layout: a place for its card, and none left when it goes.
+  const layoutForgets = [], layoutPlaces = [];
+  const layoutForget = (r, ids) => { layoutForgets.push(...ids); return r; };
+  const layoutPlace = (r, id, col, at) => { layoutPlaces.push([id, col, at]); return r; };
+  const layoutPlaceDefault = (r, id) => { layoutPlaces.push([id, "default"]); return r; };
+  const layoutShown = () => [];
+  const layoutChange = f => { layoutApply(f); layoutUpdate(); };
+  const term = { cards: new Map(), teams: [] };
   const termId = (topic, key) => `term:${topic}/${key}`;
 
   const el = (tag, attrs, ...kids) => {
@@ -345,6 +352,7 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const fileChanged = .*$/m) + "\n"
     + pick(/^const fileAnyChanged = .*$/m) + "\n"
     + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
+    + pick(/^const FILE_NEW = .*$/m) + "\n"
     + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
@@ -356,19 +364,20 @@ function makeEnv(initialStorage = {}) {
        "explorerRows", "explorerRender", "explorerSelect", "explorerOpenRow", "explorerUp", "explorerKeydown",
        "explorerPointer", "explorerClose", "openDir", "fileSize", "renderFile", "fileCanLeave",
        "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
-       "fileCopyEdit", "fileSave", "fileToggleMode",
+       "fileCopyEdit", "fileSave", "fileToggleMode", "fileSources", "fileCardPick", "fileViewAdd", "explorerSources",
        "mdClick", "mdAnchor", "mdJump"].map(fn).join("\n")
     + "\napi = { fileCards, fileState, fileNormalizePath, fileCardKey, filePersist, fileLoadSavedCards, "
     + "fileCardClose, fileCloseFocused, openFile, openMachineFile, openDir, checkFileHash, fileRestoreCards, "
     + "fileExplorer, explorerPlace, explorerPosition, explorerKeydown, explorerPointer, explorerClose, explorerOpenRow, "
     + "filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileToggleMode, mdClick, mdAnchor, "
+    + "fileSources, fileCardPick, fileViewAdd, explorerSources, FILE_NEW, "
     + "setSnap: s => { snap = s; } };"
   );
 
   return {
     api, stored, localStorage, document, location, history, replaceStateCalls, pushStateCalls,
     timers, fireTimer, remoteFiles, remoteDirs, fetchLog, window,
-    layoutLeaves, layoutRenames, term,
+    layoutLeaves, layoutRenames, layoutForgets, layoutPlaces, term,
     get detailClosed() { return detailClosed; },
     get popupClosed() { return popupClosed; },
     get layoutUpdates() { return layoutUpdates; },
@@ -625,7 +634,7 @@ class TestMultiFileCards(unittest.TestCase):
   await flush();
   assert.deepEqual([fc.mode, label(fc.els.mode), glyphOnly(fc.els.mode)], ["source", "Rendered", true]);
 
-  // Files lists the file's directory on that host, in the explorer: no card is added.
+  // Files lists the file's directory on that host, in the explorer, for this card: no card is added.
   assert.deepEqual([fc.els.files.hidden, label(fc.els.files), glyphOnly(fc.els.files)], [false, "Files", true]);
   fc.els.files.click();
   await flush();
@@ -635,7 +644,7 @@ class TestMultiFileCards(unittest.TestCase):
 
   // At the read root there is no way up: no "..", and no part of the path above it is a button.
   const entry = name => x.rows.find(r => r.name === name)?.node;
-  const links = () => x.els.crumbs.all().filter(n => n.tag === "button" && n !== x.els.moreBtn).map(n => n.textContent);
+  const links = () => x.els.crumbs.all().filter(n => n.tag === "button" && n !== x.els.moreBtn && !n.classes.has("src")).map(n => n.textContent);
   assert.equal(entry(".."), undefined);
   assert.deepEqual(links(), []);
   api.explorerKeydown({ key: "ArrowUp", altKey: true, target: x.els.filter, preventDefault() {} });
@@ -649,14 +658,14 @@ class TestMultiFileCards(unittest.TestCase):
   await flush();
   assert.equal(x.path, "/r/w");
 
-  // A file opens from the same host, in its own card, beside the card that opened the explorer.
+  // A file from the same host replaces what the card shows: the same card, no second one.
   entry("a.txt").click();
   await flush();
   const opened = api.fileCards.get("file:host:box-a:/r/w/a.txt");
-  assert.deepEqual([opened?.text, opened?.opener, x.open], ["a\n", fc.id, false]);
+  assert.deepEqual([opened === fc, opened?.text, api.fileCards.size, x.open], [true, "a\n", 1, false]);
 
-  // Nothing of the explorer is saved.
-  assert.deepEqual(api.fileLoadSavedCards().map(c => c.key).sort(), ["file:host:box-a:/r/w/a.txt", "file:host:box-a:/r/w/doc.md"]);
+  // Nothing of the explorer is saved, and nothing of the file the card showed before.
+  assert.deepEqual(api.fileLoadSavedCards().map(c => c.key).sort(), ["file:host:box-a:/r/w/a.txt"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
@@ -1287,6 +1296,225 @@ class TestExplorerOverlay(unittest.TestCase):
   await api.openFile(ada, "/w/gone.txt", null, { from: link, onFail: e => failed.push(e.message) });
   await flush();
   assert.deepEqual([x.open, api.fileCards.size, failed], [false, 1, ["/w/gone.txt: No such file or directory"]]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+
+FILE_VIEW_SETUP = EXPLORER_SETUP + r"""
+// A managed team shown on host box-a: Ada and Bob there, Cy on box-b.
+const view = () => {
+  const s = setup(), { env, api, remoteDirs, remoteFiles } = s;
+  env.term.teams = [{ topic: "t", host: "box-a", members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/home/bob" }, { name: "Cy", cwd: "/c", host: "box-b" }] }];
+  remoteDirs.set("term/t/Bob/list?", { path: "/home/bob", entries: [{ name: "todo.md", dir: false, size: 5 }] });
+  remoteDirs.set("list/box-a?/w", { path: "/w", root: "/w", entries: [{ name: "a.txt", dir: false, size: 10 }] });
+  remoteFiles.set("/term/t/Bob/file?/home/bob/todo.md", { text: "todo\n", etag: '"1"' });
+  remoteFiles.set("/file/box-a?/w/a.txt", { text: "host a\n", etag: '"1"' });
+  const back = env.document.createElement("button");
+  const crumbs = () => s.x.els.crumbs.all().filter(n => n.tag === "button" || n.classes.has("here") || n.classes.has("fixed")).filter(n => n !== s.x.els.moreBtn && !n.hidden && !(n.parentNode && n.parentNode.hidden)).map(n => n.textContent);
+  return { ...s, back, crumbs };
+};
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestFileViewFromThePalette(unittest.TestCase):
+    """File view (docs/dashboard.md, "File view"): the card first, then the explorer on it."""
+
+    def run_js(self, script: str) -> None:
+        res = subprocess.run(["node", "-e", HARNESS + FILE_VIEW_SETUP + script, str(PAGE)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_a_drop_makes_an_empty_card_with_the_explorer_open_on_it(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, x, back, names } = view();
+  const fc = api.fileViewAdd({ col: 1, at: 2 }, back);
+  await flush();
+  // One empty card, at the line of the drop: a quiet placeholder, nothing saved of it.
+  assert.deepEqual([...api.fileCards.keys()], ["file:new"]);
+  assert.deepEqual(env.layoutPlaces, [["file:new", 1, 2]]);
+  assert.deepEqual([fc.els.path.textContent, fc.els.body.children[0].textContent, fc.els.body.children[0].classes.has("fileempty"), fc.card], ["File view", "Choose a file", true, null]);
+  assert.equal(env.stored["dasteam-file-cards"], undefined);
+  assert.ok(fc.box.scrolledIntoView > 0);
+  // The explorer is open on it, at its Files button, the focus in its filter; it is the card's.
+  assert.deepEqual([x.open, x.target === fc, x.anchor === fc.els.files, x.owner, fc.els.files.hidden, fc.els.files.getAttribute("aria-expanded")], [true, true, true, "file:new", false, "true"]);
+  assert.equal(env.document.activeElement, x.els.filter);
+  // With no place used before: the working directory of the first machine's first member.
+  assert.deepEqual([x.path, names()], ["/w", ["..", "sub", ".git", "a.txt", "Notes.md", "b.txt"]]);
+  // A click on the button (no line): the card's default place. There is one empty card, never two.
+  api.fileViewAdd(null, back);
+  await flush();
+  assert.deepEqual([[...api.fileCards.keys()], env.layoutPlaces.at(-1), fc.open, x.target === api.fileCards.get("file:new")], [["file:new"], ["file:new", "default"], false, true]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_choosing_a_file_fills_the_card(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, x, back, row } = view();
+  const fc = api.fileViewAdd({ col: 0, at: 1 }, back);
+  await flush();
+  // Cmd/Ctrl+click is a click here: one card, one file.
+  row("a.txt").dispatch("click", { metaKey: true });
+  await flush();
+  assert.deepEqual([x.open, [...api.fileCards.keys()], api.fileCards.get("file:term:t/Ada:/w/a.txt") === fc], [false, ["file:term:t/Ada:/w/a.txt"], true]);
+  assert.deepEqual([fc.open, fc.els.path.textContent, fc.text, fc.card.name, [...fc.keys]], [true, "/w/a.txt", "/w/a.txt\n", "Ada", ["file:term:t/Ada:/w/a.txt"]]);
+  // The card keeps the place of the drop under its new name, and is saved as a file card; it polls.
+  assert.deepEqual([env.layoutRenames, env.layoutForgets, env.layoutLeaves], [[["file:new", "file:term:t/Ada:/w/a.txt"]], [], []]);
+  assert.deepEqual(JSON.parse(env.stored["dasteam-file-cards"]).map(c => [c.key, c.path]), [["file:term:t/Ada:/w/a.txt", "/w/a.txt"]]);
+  assert.ok(fc.pollTimer != null);
+  // The middle button too.
+  const next = api.fileViewAdd(null, back);
+  await flush();
+  row("b.txt").dispatch("auxclick", { button: 1 });
+  await flush();
+  assert.deepEqual([x.open, [...api.fileCards.keys()], next.path], [false, ["file:term:t/Ada:/w/a.txt", "file:term:t/Ada:/w/b.txt"], "/w/b.txt"]);
+  // A file that has its card: that card is shown, and the empty one goes.
+  const third = api.fileViewAdd(null, back);
+  await flush();
+  const focused = fc.box.focused;
+  row("a.txt").click();
+  await flush();
+  assert.deepEqual([third.open, api.fileCards.size, fc.box.focused > focused, env.layoutForgets], [false, 2, true, ["file:new"]]);
+  // The next one opens where a file was last looked for.
+  api.fileViewAdd(null, back);
+  await flush();
+  assert.equal(x.path, "/w");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_cancel_removes_the_card(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, x, back, key } = view();
+  const cancels = [
+    () => key("Escape"),                                                                       // Esc
+    () => x.els.close.click(),                                                                 // the explorer's x
+    () => api.explorerPointer({ target: env.document.createElement("div"), clientX: 5, clientY: 6 }),  // a press outside
+    fc => fc.els.files.click(),                                                                // its opener again
+    fc => fc.els.close.click(),                                                                // the card's own x
+    fc => { fc.els.files.isConnected = false; api.explorerPosition(); },                       // its opener went
+  ];
+  for (const [i, cancel] of cancels.entries()) {
+    const fc = api.fileViewAdd({ col: 0, at: 0 }, back);
+    await flush();
+    assert.deepEqual([x.open, api.fileCards.size], [true, 1]);
+    cancel(fc);
+    // The canvas is as before: no card, no place kept for it, nothing saved, no explorer.
+    assert.deepEqual([x.open, x.target, api.fileCards.size, fc.open, fc.box.parentNode, env.layoutForgets.length, env.layoutLeaves], [false, null, 0, false, null, i + 1, []], "cancel " + i);
+    assert.equal(env.stored["dasteam-file-cards"], "[]");
+  }
+  // Esc gives the focus back to the palette's button.
+  assert.ok(back.focused >= 2);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_a_file_cards_files_button_replaces_its_content(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, x, row, key } = view();
+  const fc = await api.openFile(ada, "/w/Notes.md", null);
+  const other = await api.openFile(ada, "/w/b.txt", null);
+  assert.equal(fc.els.files.getAttribute("title"), "Files: show another file in this card");
+  fc.els.files.click();
+  await flush();
+  // The explorer at the file's directory, the file marked; it is this card's.
+  assert.deepEqual([x.open, x.path, x.target === fc, x.rows.filter(r => r.node.classes.has("mark")).map(r => r.name)], [true, "/w", true, ["Notes.md"]]);
+  row("sub").click();
+  await flush();
+  row("c.txt").click();
+  await flush();
+  // The same card shows the other file: title, path, key, text, mode and poll; no new card.
+  assert.deepEqual([...api.fileCards.keys()], ["file:term:t/Ada:/w/sub/c.txt", "file:term:t/Ada:/w/b.txt"]);
+  assert.deepEqual([api.fileCards.get("file:term:t/Ada:/w/sub/c.txt") === fc, fc.els.path.textContent, fc.path, fc.text, fc.mode, [...fc.keys], x.open],
+                   [true, "/w/sub/c.txt", "/w/sub/c.txt", "/w/sub/c.txt\n", "source", ["file:term:t/Ada:/w/sub/c.txt"], false]);
+  assert.deepEqual(env.layoutRenames.at(-1), ["file:term:t/Ada:/w/Notes.md", "file:term:t/Ada:/w/sub/c.txt"]);
+  assert.deepEqual(JSON.parse(env.stored["dasteam-file-cards"]).map(c => c.path), ["/w/sub/c.txt", "/w/b.txt"]);
+  assert.ok(fc.pollTimer != null);
+  // Cancel leaves a card that shows a file as it is.
+  fc.els.files.click();
+  await flush();
+  key("Escape");
+  assert.deepEqual([x.open, fc.open, fc.path, api.fileCards.size], [false, true, "/w/sub/c.txt", 2]);
+  // The file another card shows: that card is shown, this one stays as it is.
+  fc.els.files.click();
+  await flush();
+  row("..").click();
+  await flush();
+  row("b.txt").click();
+  await flush();
+  assert.deepEqual([fc.path, other.path, api.fileCards.size], ["/w/sub/c.txt", "/w/b.txt", 2]);
+  // Unsaved changes are asked about, and kept when the answer is no.
+  api.fileStartEdit(other);
+  other.edit.editor.value = "mine";
+  env.setConfirmReply(false);
+  other.els.files.click();
+  await flush();
+  row("a.txt").click();
+  await flush();
+  assert.deepEqual([env.confirmCalls, other.path, other.edit.editor.value], [1, "/w/b.txt", "mine"]);
+  // A file opened from a link still makes its own card.
+  await api.openFile(ada, "/w/a.txt", null);
+  assert.equal(api.fileCards.size, 3);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_the_path_starts_at_the_source_step(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, back, names, row, crumbs, type } = view();
+  // The machines of the teams shown, each with the members there.
+  assert.deepEqual(api.fileSources(env.term.teams).map(s => [s.machine, s.members.map(m => [m.name, m.cwd, m.local])]),
+                   [["box-a", [["Ada", "/w", true], ["Bob", "/home/bob", true]]], ["box-b", [["Cy", "/c", false]]]]);
+  assert.deepEqual(api.fileSources([]), []);
+  const fc = api.fileViewAdd(null, back);
+  await flush();
+  // In a directory the path's first part is the source step.
+  assert.deepEqual(crumbs().slice(0, 3), ["Sources", "›", "Ada:"]);
+  x.els.crumbs.all().find(n => n.classes.has("src")).click();
+  // The source step: each machine, and under it its members with their working directories.
+  assert.deepEqual([x.sources, x.open, crumbs(), env.document.activeElement === x.els.filter], [true, true, ["Sources"], true]);
+  assert.deepEqual(x.rows.map(r => [r.name, Boolean(r.sub), r.node.children[2].textContent]),
+                   [["box-a", false, ""], ["Ada", true, "/w"], ["Bob", true, "/home/bob"], ["box-b", false, ""], ["Cy", true, "/c"]]);
+  assert.deepEqual(x.rows.map(r => r.node.classes.has("sub")), [false, true, true, false, true]);
+  // The filter narrows it; a machine's name keeps its members.
+  type("bob");
+  assert.deepEqual(names(), ["box-a", "Bob"]);
+  type("box-b");
+  assert.deepEqual(names(), ["box-b", "Cy"]);
+  type("");
+  // A member: its working directory, on its own route.
+  row("Bob").click();
+  await flush();
+  assert.deepEqual([x.sources, x.path, names(), crumbs().slice(0, 3), x.card.name], [false, "/home/bob", ["..", "todo.md"], ["Sources", "›", "Bob:"], "Bob"]);
+  // A machine: a working directory of a member there, on the host's route.
+  x.els.crumbs.all().find(n => n.classes.has("src")).click();
+  row("box-a").click();
+  await flush();
+  assert.deepEqual([x.path, x.card, names(), crumbs().slice(0, 3)], ["/w", { machine: "box-a" }, ["a.txt"], ["Sources", "›", "box-a:"]]);
+  assert.deepEqual(env.fetchLog.at(-1), { route: "list/box-a", path: "/w", kind: "list" });
+  // The file chosen there fills the card from that machine.
+  row("a.txt").click();
+  await flush();
+  assert.deepEqual([fc.open, fc.id, fc.els.path.textContent, fc.text, x.open], [true, "file:host:box-a:/w/a.txt", "box-a:/w/a.txt", "host a\n", false]);
+  // A machine that lists nothing says why, and the source step is one click away.
+  api.fileViewAdd(null, back);
+  await flush();
+  x.els.crumbs.all().find(n => n.classes.has("src")).click();
+  row("box-b").click();
+  await flush();
+  assert.deepEqual([x.error, crumbs()[0], api.fileCards.has("file:new")], ["no such dir", "Sources", true]);
+  api.explorerClose();
+  // With no member to start from, it opens at the source step.
+  env.term.teams = [{ topic: "t", host: "box-z", members: [] }];
+  api.fileExplorer.lastPick = null;
+  api.fileViewAdd(null, back);
+  await flush();
+  assert.deepEqual([x.open, x.sources, names()], [true, true, ["box-z"]]);
+  api.explorerClose();
+  // The explorer a terminal's Files button opens has no source step: its files open their own cards.
+  await api.openDir(ada, "/w", { anchor: btn });
+  assert.deepEqual([x.target, crumbs().includes("Sources")], [null, false]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 

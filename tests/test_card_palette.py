@@ -418,6 +418,119 @@ assert.deepEqual([plan.phone, [...planned()[0]].sort()], [true, [...ALL, "term:t
 assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);  // and it does not open it in the record
 """, DOM)
 
+    def test_file_view_is_a_button_that_adds_a_card_every_time(self) -> None:
+        self.node(r"""
+const layoutHas = new Set(ALL), term = { teams: [{ topic: "t", host: "box-a", members: [{ name: "Ada", cwd: "/w" }] }] };
+let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, updates = 0, added = [], dragged = null;
+const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); updates++; paletteRender(); };
+const setChildren = (box, nodes) => { box.children = nodes; };
+const fileViewAdd = (t, back) => { added.push([t, back]); }, cardButtonDrag = (ev, spec) => { dragged = spec; };
+eval(konst("paletteNodes") + "\n" + konst("paletteHas") + "\n" + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources"].map(fn).join("\n"));
+paletteRender();
+const box = ids.cardpalette, file = box.children.find(b => b.dataset.paletteCard === "file");
+// After the cards the page has once, set apart from them; a glyph, a title and the same aria-label.
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file"]);
+assert.deepEqual(box.children.map(b => b.classList.contains("sep")), [false, false, false, false, false, false, true]);
+assert.deepEqual([file.children[0].glyph, file.title, file.getAttribute("aria-label"), file.getAttribute("aria-disabled"), file.classList.contains("placed")],
+                 ["file", "File view: click to add the card, or drag it to its place", file.title, "false", false]);
+// A click: an empty file card at the default place, the button to return the focus to. The record is not the palette's to change.
+file.on.click();
+assert.deepEqual([added, updates], [[[null, file]], 0]);
+// A drag: the chip names it; dropped at a line, the card is made there. It is never "on the canvas": again and again.
+file.on.pointerdown(press(10, 10));
+assert.deepEqual([dragged.name, dragged.glyph, dragged.sec], ["File view", "file", undefined]);
+dragged.drop({ col: 1, at: 2 });
+file.on.click();
+paletteRender();
+assert.deepEqual([added.slice(1), file.getAttribute("aria-disabled")], [[[{ col: 1, at: 2 }, file], [null, file]], "false"]);
+// With no managed team shown there is no machine to list: unavailable, and it says why; neither a click nor a press does anything.
+term.teams = []; dragged = null;
+paletteRender();
+assert.deepEqual([file.title, file.getAttribute("aria-label"), file.getAttribute("aria-disabled")], ["File view: no machine in the team filter", "File view: no machine in the team filter", "true"]);
+file.on.click();
+file.on.pointerdown(press(10, 10));
+assert.deepEqual([added.length, dragged], [3, null]);
+// Nor before the page may read files.
+term.teams = [{ topic: "t", host: "box-a", members: [] }]; snap = { token: null };
+paletteRender();
+assert.equal(file.getAttribute("aria-disabled"), "true");
+// The palette's cards stay what they were.
+assert.deepEqual(L.paletteButtons(rec, HAS, [{ id: "file" }]).map(b => b.id), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file"]);
+""", DOM)
+
+    def test_the_prompt_button_drags_the_editor_to_a_line(self) -> None:
+        self.node(r"""
+const layoutHas = new Set(ALL), fileCards = new Map(), term = { cards: new Map() };
+let rec = L.layoutDefault(ALL, 1600), updates = 0, opened = 0;
+const layoutApply = f => { rec = f(rec); }, layoutUpdate = () => { updates++; };
+const termPromptOpen = c => { opened++; c.prompt = c.prompt || {}; c.promptPane.hidden = false; }, termPromptSay = () => {}, clearTimeout = () => {};
+eval(konst("termPromptId") + "\n" + ["layoutShown", "layoutLeave", "cardButtonDrag", "termPromptDock", "termPromptUndock", "termPromptDrag", "termPromptClose"].map(fn).join("\n"));
+const pane = new Node("div"), chat = new Node("div"), log = new Node("div");
+chat.append(pane, log);
+const ada = { id: "term:t/ada", name: "Ada", open: true, prompt: null, promptPane: pane, chatPane: chat, promptEdit: new Node("textarea"), promptView: new Node("div"), chatInput: new Node("textarea") };
+term.cards.set(ada.id, ada);
+const body = document.body, chip = ids.dragchip, line = ids.layoutline, placed = () => cols(rec).flat().filter(id => id.startsWith("prompt:"));
+// A press that does not move is the button's click: no card.
+termPromptDrag(press(100, 100), ada);
+fire("pointerup", at(101, 101));
+assert.deepEqual([placed(), ada.promptDocked, opened, listeners.length], [[], undefined, 0, 0]);
+// Moved more than 4 px: the chip says prompt.md, the line shows the place, and nothing moves before the release.
+termPromptDrag(press(100, 100), ada);
+fire("pointermove", at(105, 100));
+fire("pointermove", at(700, 190));
+assert.deepEqual([body.classList.contains("layoutdrag"), chip.hidden, chip.children.map(c => c.glyph || c.text), line.hidden, layoutState.drag.target.col, layoutState.drag.target.at, pane.parentNode === chat],
+                 [true, false, ["file", "prompt.md"], false, 1, 1, true]);
+// Released at the line: the editor is a card of its own there, the same pane, and it opens.
+fire("pointerup", at(700, 190));
+timers.splice(0).forEach(f => f());
+assert.deepEqual(cols(rec), [["team", "queue", "machines", "prs"], ["messages", "prompt:t/ada", "tasks", "alerts"]]);
+assert.deepEqual([ada.promptDocked, pane.parentNode === ada.promptBody, ada.promptBody.parentNode === ada.promptBox, opened, ada.promptBox.scrolled], [true, true, true, 1, true]);
+// Its header says whose composer Insert fills; the card is a card of the page: shown, found, sized and moved like one.
+assert.deepEqual([ada.promptBox.tag, ada.promptBox.classList.contains("pcard"), ada.promptBox.children[0].tag, ada.promptBox.children[0].children[0].text], ["section", true, "h2", "prompt.md · Ada"]);
+assert.ok(layoutShown(rec).includes("prompt:t/ada"));
+assert.deepEqual([cardMin("prompt:t/ada"), cardOwn("prompt:t/ada")], [[480, 240], true]);
+assert.match(fn("cardNode"), /if \(id\.startsWith\("prompt:"\)\) \{\s+const c = term\.cards\.get\("term:" \+ id\.slice\(7\)\);\s+return c && c\.promptDocked \? c\.promptBox : null;/);
+assert.deepEqual(cols(L.layoutLoad(JSON.stringify(rec))), cols(rec));
+// Dragged while its card is open: that card moves to the line (here a new column at the right edge); never a second one.
+termPromptDrag(press(100, 100), ada);
+fire("pointermove", at(1253, 300));
+assert.deepEqual([layoutState.drag.sec === ada.promptBox, ada.promptBox.classList.contains("dragsrc"), layoutState.drag.target.col], [true, true, null]);
+fire("pointerup", at(1253, 300));
+timers.splice(0).forEach(f => f());
+assert.deepEqual([cols(rec), placed().length, pane.parentNode === ada.promptBody], [[["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"], ["prompt:t/ada"]], 1, true]);
+// Insert and the closing buttons end in termPromptClose: the card leaves the page, the pane is the chat view's again.
+termPromptClose(ada);
+assert.deepEqual([cols(rec), ada.promptDocked, pane.parentNode === chat, pane.hidden, ada.prompt, ada.promptBox.parentNode, layoutShown(rec).includes("prompt:t/ada")],
+                 [[["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]], false, true, true, null, null, false]);
+// Open over the chat view (a click), then dragged: the open editor goes to the line with what it holds.
+ada.prompt = { base: "draft" }; pane.hidden = false; opened = 0;
+termPromptDrag(press(100, 100), ada);
+fire("pointermove", at(300, 90));
+assert.equal(layoutState.drag.sec, null);
+fire("pointerup", at(300, 90));
+timers.splice(0).forEach(f => f());
+assert.deepEqual([cols(rec)[0], ada.prompt, pane.parentNode === ada.promptBody, opened], [["prompt:t/ada", "team", "queue", "machines", "prs"], { base: "draft" }, true, 1]);
+termPromptClose(ada);
+// Esc opens nothing, and neither does a release over the page's header.
+const before = JSON.stringify(rec);
+termPromptDrag(press(100, 100), ada);
+fire("pointermove", at(700, 190));
+fire("keydown", { key: "Escape" });
+fire("pointerup", at(700, 190));
+timers.splice(0).forEach(f => f());
+termPromptDrag(press(100, 100), ada);
+fire("pointermove", at(700, 40));
+fire("pointerup", at(700, 40));
+timers.splice(0).forEach(f => f());
+assert.deepEqual([JSON.stringify(rec), ada.promptDocked, ada.prompt, pane.parentNode === chat, opened, listeners.length], [before, false, null, true, 1, 0]);
+// A finger does not drag: its tap is the click.
+termPromptDrag(press(100, 100, { pointerType: "touch" }), ada);
+assert.equal(listeners.length, 0);
+// The button: its click is what it was, and its press starts the drag with the palette's code.
+assert.match(fn("termPromptMount"), /onclick: \(\) => termPromptOpen\(c\), onpointerdown: ev => \{ if \(typeof termPromptDrag === "function"\) termPromptDrag\(ev, c\); \} \}, termChatIcon\("prompt", 16\)\)/);
+assert.match(fn("termPromptDrag"), /^function termPromptDrag\(ev, c\) \{\s+cardButtonDrag\(ev, \{ name: "prompt\.md"/);
+""", DOM)
+
 
 class TestPaletteMarkup(unittest.TestCase):
     def setUp(self) -> None:

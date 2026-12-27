@@ -1395,7 +1395,12 @@ assert.ok(pathFrom > 0 && pathTo > pathFrom, "the terminal's path rule must be f
 const opened = [];
 let openFails = "";  // the bridge's refusal of the next file, when there is one
 const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); if (openFails) opts.onFail(new Error(openFails)); };
-eval(page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
+// The page's age format, which the pinned last prompt shows.
+const ageFrom = page.indexOf("function age(s) {"), ageTo = page.indexOf("const gib =");
+assert.ok(ageFrom > 0 && ageTo > ageFrom, "the page's age format must be found in the page");
+// The pinned last prompt's observer: none (as in a browser without one) until its own test puts one here.
+var IntersectionObserver;
+eval(page.slice(ageFrom, ageTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatCtxLines, termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1418,6 +1423,105 @@ const card = (name, cli = "claude") => {
   return c;
 };
 const find = (c, cls) => c.chatLog.all().filter(n => n.className.split(" ").includes(cls));
+
+// The last prompt, pinned at the top of the transcript: the first two lines of the latest message a
+// person typed, while that message's own bubble is out of the transcript's viewport.
+{
+  const watches = [];
+  IntersectionObserver = class {
+    constructor(f, opts) { this.f = f; this.root = opts.root; this.seen = []; watches.push(this); }
+    observe(n) { this.seen.push(n); }
+    disconnect() { this.off = true; }
+    say(inView) { this.f([{ target: this.seen[0], isIntersecting: inView }]); }
+  };
+  const live = () => watches.filter(w => !w.off);
+  const p = card("Pin");
+  T.termChatApply(p, { available: true, cli: "claude", input: INPUT.claude });
+  const bar = p.chatCtx;
+  const lines = () => bar.hidden ? null : p.chatCtxText.children.map(n => n.textContent);
+  const bubbles = () => find(p, "tchat-user");
+  // It is a button over the transcript, not an item of it, so it does not scroll away; hidden at first.
+  assert.deepEqual([bar.tag, bar.getAttribute("type"), bar.title, bar.hidden], ["button", "button", "Go to this prompt", true]);
+  assert.equal(bar.parentNode, p.chatLog.parentNode);
+  assert.equal(p.chatLog.all().includes(bar), false);
+  // No prompt in the transcript: no bar, and nothing is watched.
+  T.termChatApply(p, { reset: true, waiting: false, events: [{ kind: "assistant", text: "Hello.", ts: clock - 900 }] });
+  assert.deepEqual([bar.hidden, live().length], [true, 0]);
+  // A prompt of several lines: its bubble is watched in the transcript's own viewport, by one observer.
+  T.termChatApply(p, { events: [
+    { kind: "user", text: "## Fix the **queue** tick\n\nIt is `slow`, see [the log](https://x.test/a_b) of __init__.py and *.py.\nA third line.", ts: clock - 720 },
+    { kind: "assistant", text: "On it.", ts: clock - 700 }] });
+  assert.equal(live().length, 1);
+  assert.deepEqual([live()[0].root === p.chatLog, live()[0].seen.length, live()[0].seen[0] === bubbles()[0]], [true, 1, true]);
+  // In view (and until the observer has spoken): no bar, so the prompt is never shown twice.
+  assert.equal(bar.hidden, true);
+  live()[0].say(true);
+  assert.equal(bar.hidden, true);
+  // Out of view: its first two lines, the Markdown marks left out, and its age in the page's format.
+  const before = [p.chatLog.scrollTop, p.chatStick];
+  live()[0].say(false);
+  assert.deepEqual(lines(), ["Fix the queue tick", "It is slow, see the log of __init__.py and *.py."]);
+  assert.deepEqual(p.chatCtxText.children.map(n => n.className), ["tchat-ctx-line", "tchat-ctx-line"]);
+  assert.equal(p.chatCtxAgeEl.textContent, "12m");
+  assert.deepEqual([p.chatLog.scrollTop, p.chatStick], before, "the bar comes without moving the transcript");
+  // The age keeps counting, on the chat view's timer.
+  clock += 60;
+  T.termChatTick(p);
+  assert.equal(p.chatCtxAgeEl.textContent, "13m");
+  clock -= 60;
+  // Back in view: it leaves.
+  live()[0].say(true);
+  assert.equal(lines(), null);
+  live()[0].say(false);
+  // A later notice, a later mail and a message still queued are not the last prompt. A transcript drawn
+  // again (the mail) keeps the bar up, with one observer on the prompt's new bubble.
+  T.termChatApply(p, { events: [{ kind: "notice", notice_kind: "task_notification", label: "Background task finished", summary: "Re-arm the listener", ts: clock - 300 }] });
+  T.termChatApply(p, { mail: [{ id: 61, dir: "in", who: ["Venus"], kind: "request", subject: "A later mail", body: "b", ts: clock - 200, state: "waiting", ref: null, by: [] }] });
+  assert.equal(find(p, "tchat-mail").length, 1);
+  T.termChatApply(p, { events: [{ kind: "turn", state: "start", ts: clock - 100 }, { kind: "assistant", text: "Working on it.", ts: clock - 100 }] });
+  p.chatInput.value = "Queued behind the turn";
+  T.termChatSend(p);
+  assert.equal(p.chatQueued.length, 1);
+  assert.deepEqual(lines(), ["Fix the queue tick", "It is slow, see the log of __init__.py and *.py."]);
+  assert.deepEqual([live().length, live()[0].seen[0] === bubbles()[0]], [1, true]);
+  // An older prompt that arrives later (history) does not replace it: the last prompt is by time.
+  T.termChatApply(p, { events: [{ kind: "user", text: "An old one", ts: clock - 5000 }] });
+  assert.deepEqual(lines(), ["Fix the queue tick", "It is slow, see the log of __init__.py and *.py."]);
+  assert.equal(live()[0].seen[0], bubbles()[0]);
+  // A newer prompt does, once its own bubble is out of view; one line shows as one line.
+  T.termChatApply(p, { events: [{ kind: "user", text: "Queued behind the turn", ts: clock - 5 }] });
+  assert.equal(p.chatQueued.length, 0);
+  assert.deepEqual([bar.hidden, live().length, live()[0].seen[0] === bubbles()[2]], [true, 1, true]);
+  live()[0].say(false);
+  assert.deepEqual(lines(), ["Queued behind the turn"]);
+  assert.equal(p.chatCtxAgeEl.textContent, "5s");
+  // A click (a button: Enter too) scrolls the transcript to the prompt's bubble and flashes it once.
+  const bubble = bubbles()[2];
+  bubble.getBoundingClientRect = () => ({ top: -340 });
+  p.chatLog.getBoundingClientRect = () => ({ top: 100 });
+  p.chatLog.scrollTop = 1000;
+  bar.click();
+  assert.deepEqual([p.chatLog.scrollTop, p.chatStick, bubble.className], [548, false, "tchat-user is-flash"]);
+  bar.click();
+  assert.equal(bubble.className, "tchat-user is-flash");
+  // A prompt that starts with a code fence: the fence is one line, its first line of code.
+  T.termChatApply(p, { events: [{ kind: "user", text: "```sh\n\nqueue run suite --who Mars\nqueue wait 7\n```\n> then **tell** me\nand more", ts: clock - 2 }] });
+  live()[0].say(false);
+  assert.deepEqual(lines(), ["queue run suite --who Mars", "then tell me"]);
+  assert.deepEqual(p.chatCtxText.children.map(n => n.className), ["tchat-ctx-line is-code", "tchat-ctx-line"]);
+  assert.deepEqual(T.termChatCtxLines("---\n\n- [ ] a_b_c is *not* done ~~yet~~\n1. ![shot](a.png) `x*y*z`"),
+                   [{ text: "a_b_c is not done yet", code: false }, { text: "1. shot x*y*z", code: false }]);
+  assert.deepEqual(T.termChatCtxLines("  \n\n"), []);
+  assert.equal(T.termChatCtxLines("x".repeat(900))[0].text.length, 401);
+  // The terminal view, and a transcript read again without a prompt: no bar, nothing watched.
+  T.termChatApply(p, { reset: true, waiting: false, events: [{ kind: "assistant", text: "Hello.", ts: clock - 1 }] });
+  assert.deepEqual([bar.hidden, live().length], [true, 0]);
+  // A browser without the observer: no bar (nothing says the bubble is out of view).
+  IntersectionObserver = undefined;
+  T.termChatApply(p, { events: [{ kind: "user", text: "Anyone?", ts: clock }] });
+  assert.equal(bar.hidden, true);
+  stored.clear(); sent.length = 0; viewTold.length = 0; notes.length = 0; timers.length = 0; intervals = 0;
+}
 const c = card("Mars");
 
 // The header switch: hidden until the bridge offers a transcript. Its two segments are glyphs, named
