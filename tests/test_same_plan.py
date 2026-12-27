@@ -4,10 +4,12 @@
 
 """The planner decides what its plain form decides (#6742).
 
-Placing a backlog was made cheaper four times without a change of any decision: what an estimate
+Placing a backlog was made cheaper five times without a change of any decision: what an estimate
 takes from the history is read once per shard and not once per machine; the wait for cores bisects
 running sums; the search for memory stops where the other waits decide; what a host's waits are
-computed from is kept until the next placement there (#9233). The plain forms are kept
+computed from is kept until the next placement there (#9233); what a plan finds of the builds before
+a shard is looked up once for all shards that need the same ones, and a moved margin of the
+calibrator reads no estimate again that does not depend on it (#10053). The plain forms are kept
 here as they were (`PlainPlacement`, `PlainEstimates`), and every result of a plan (starts,
 placements, wait reasons, build requests, all fields) must be theirs: over seeded plans that hold
 each kind of shard and host, and over the ticks of a dispatcher with the learned model. One thing
@@ -41,7 +43,7 @@ from dasteam.queue.build_estimates import is_build
 from dasteam.queue.estimator import Estimator, _Kept, model_tokens
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.model_weights import Dims, write_weights
-from dasteam.queue.predictor import default_estimate, weights_path
+from dasteam.queue.predictor import ModelPredictor, default_estimate, weights_path
 from dasteam.queue.scheduler import (Accounts, History, PlanEstimate, PlanResult, RunningShardView, WorkerView,
                                      instance_id, plan)
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
@@ -126,6 +128,77 @@ class PlainPlacement(scheduler._Placement):
             step = max(i for i in range(len(self._memory_walk(w))) if self._memory_walk(w).step(i)[0] <= max(0.0, others_s))
             MET["admission not monotone"] += self._admits(w, c, step)[1]
         return max(others_s, memory_s)
+
+    def _builds_before(self, job_id: str, sid: str) -> frozenset[str]:
+        specs, builds, _ = self._facts(job_id)
+        acc: set[str] = set()
+        for d in specs[sid].get("after") or []:
+            if d in specs:
+                acc |= self._builds_before(job_id, d) | ({d} if d in builds else set())
+        return frozenset(acc)
+
+    def _builds_on(self, job_id: str, need: frozenset[str], host: str) -> Any:
+        """As the placement of a shard read it: for that shard alone."""
+        states = [(b, (self.host_builds(job_id, b, host) or (None,))[0]) for b in need]
+        return scheduler._BuildsOn(
+            all(st == "done" for _, st in states), any(st == "pending" for _, st in states),
+            any(st in ("running", "done") and (self.build_rows.get((job_id, b, host)) or {}).get("via") != "key" for b, st in states), ())
+
+    def _ready_s(self, c: Any, w: Any) -> tuple[float, dict[str, tuple[float, str | None]], float]:
+        need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
+        done_at: dict[str, float] = {}
+        done: set[str] = set()
+        missing: dict[str, tuple[float, str | None]] = {}
+        replay_s = 0.0
+        for b in need:
+            o = self._shard_cand(c.job_id, b)
+            state = self.host_builds(c.job_id, b, w.host)
+            got = None if state is None else state[0]
+            if got == "done":
+                done_at[b] = 0.0
+                done.add(b)
+            elif got == "running" and state is not None and state[1] is not None:
+                done_at[b] = max(0.0, float(state[1]))
+            elif got == "failed":
+                done_at[b] = math.inf
+            elif (c.job_id, b, w.host) in self.in_flight:
+                done_at[b] = self.in_flight[(c.job_id, b, w.host)]
+            else:
+                prereqs = self._builds_before(c.job_id, b)
+                before = max((done_at[d] for d in prereqs), default=0.0)
+                own_s = o.est_on(w.name).expected_s if self._may_build(c, o, w) else math.inf
+                done_at[b] = own_s + before
+                src = None
+                if got is None:
+                    fetched = self._fetch_s(c.job_id, b, w.host)
+                    if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
+                        src = fetched[0]
+                        done_at[b] = max(before, fetched[1]) + fetched[2]
+                        own_s = fetched[2]
+                    replay_s += own_s
+                    if all(d in done for d in prereqs):
+                        missing[b] = (done_at[b], src)
+                elif got == "pending" and scheduler.fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
+                    fetched = self._fetch_s(c.job_id, b, w.host)
+                    if fetched is not None:
+                        done_at[b] = max(before, fetched[1]) + fetched[2]
+        MET["builds partly there"] += 0 < len(done) < len(need)
+        ready_s = max(done_at.values(), default=0.0)
+        return max(ready_s, scheduler.NOT_THERE_S) if len(done) < len(need) else ready_s, missing, replay_s
+
+    def _fetch_s(self, job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
+        got = self.sources[(job_id, b, host)] = self._source(job_id, b, host)  # `note_asks` reads it
+        if got is None:
+            return None
+        src, packed_in = got
+        if packed_in is None:
+            packed_in = self.packs_in_flight.get((job_id, b, src))
+            if packed_in is None:
+                packed_in = self._pack_s(job_id, b, src)
+        fetch_s = self._archive_s(job_id, b, host, src)
+        if packed_in is None or fetch_s is None or math.isinf(packed_in):
+            return None
+        return src, max(0.0, float(packed_in)), fetch_s
 
     def _pack_s(self, job_id: str, b: str, src: str) -> float | None:
         pcand = self._archive_cand(job_id, b, src, src)
@@ -526,6 +599,8 @@ class TestSeededPlans(unittest.TestCase):
             got = decided(plan(**case(seed)))
             with mock.patch.object(scheduler._Plan, "_no_host_reason", lambda self, c: "a-label"):
                 want = decided(plan(**case(seed)))
+            for res in (got, want):  # why a build's host does not take it now is such a label too
+                res["asked_by"] = {ask: {k: v for k, v in by.items() if k != "not_now"} for ask, by in res["asked_by"].items()}
             for what in got.keys() - labels:
                 self.assertEqual(got[what], want[what], f"seed {seed}: {what}")
             self.assertEqual(got["blocked_reasons"].keys(), want["blocked_reasons"].keys(), f"seed {seed}")
@@ -595,6 +670,7 @@ class PlainEstimates:
         self.est = est
         self.memo: dict[tuple[Any, ...], _Kept] = {}
         self.rolled = 0
+        self.read = 0  # kept rolls read again
 
     def tick(self, pred: Any, history: History, attempts: dict[tuple[str, str], int]) -> Any:
         neighbours: dict[str, Any] = {}
@@ -621,6 +697,7 @@ class PlainEstimates:
                 d = default_estimate(history, spec)
             if got is not None and not again:
                 memo[key] = got = got._replace(version=version, margins=margins, est=read(got.raw, spec), stale=got.default != d)
+                self.read += 1
                 return got.est
             if machine not in neighbours:
                 neighbours[machine] = self.est.neighbours.running(machine, ("", ""))
@@ -665,10 +742,11 @@ class Server:
 class TestTicks(unittest.TestCase):
     TICKS = 14
 
-    def run_ticks(self, **qcfg: Any) -> collections.Counter[str]:
+    def run_ticks(self, runs: int = 4, **qcfg: Any) -> collections.Counter[str]:
         """A working queue: runs end, new weights come and jobs are submitted while others wait. Each
         tick's plan is compared with the plain one of the same store state and `PlainEstimates`, and
-        so are the estimates kept for the next tick. Returns what was compared."""
+        so are the estimates kept for the next tick. `runs`: how often the commands with runs have run.
+        Returns what was compared."""
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root, rng = Path(td.name), random.Random(5)
@@ -714,6 +792,12 @@ class TestTicks(unittest.TestCase):
 
         seen: collections.Counter[str] = collections.Counter()
         plain, plain_estimate = PlainEstimates(est), None
+        real_read = ModelPredictor.from_roll
+
+        def read(pred: Any, *a: Any) -> PlanEstimate:
+            seen["read"] += 1
+            return real_read(pred, *a)
+
         real_plan, real_estimator = scheduler.plan, est._plan_estimator
 
         def plan_estimator(pred: Any, src: str, history: History, attempts: Any, stats: Any) -> Any:
@@ -733,14 +817,17 @@ class TestTicks(unittest.TestCase):
             res = real_plan(**kw)
             want, got = decided(plain_plan(**{**kw, "accounts": accounts, "estimate": plain_estimate})), decided(res)
             seen["marked"] += same(self, got, want)
-            self.assertEqual(est._memo, plain.memo)
+            # The plain one reads an estimate again with each new margin, and gets the same.
+            self.assertEqual(est._memo.keys(), plain.memo.keys())
+            for key, kept in plain.memo.items():
+                self.assertEqual(est._memo[key]._replace(rests=None), kept, key)
             seen.update(starts=len(want["starts"]), placed=len(want["placed"]), builds=len(want["host_builds"]), plans=1,
                         estimates=len(plain.memo), stale=sum(v.stale for v in plain.memo.values()))
             return res
 
         submit("j0", 40)
         # Runs of every other command of the shards; the others have none, some not even of their family.
-        for i, spec in enumerate(store.get_job("j0")["manifest"]["shards"] * 4):
+        for i, spec in enumerate(store.get_job("j0")["manifest"]["shards"] * runs):
             if i % 2 == 0 and spec["profile"] != FAMILIES[2]:
                 store.record_shard_history(
                     queue_name=QUEUE, key_exact=spec["key_exact"], key_family=spec["key_family"], anon_gib=rng.uniform(0.5, 4),
@@ -750,7 +837,7 @@ class TestTicks(unittest.TestCase):
         submit("j1", 30, build=True)
         submit("j2", 6, pin="m1")
         with mock.patch.object(dispatcher, "plan", compared), mock.patch.object(est, "_plan_estimator", plan_estimator), \
-                mock.patch.object(estimator, "REFRESH_ROLLS", 40):
+                mock.patch.object(estimator, "REFRESH_ROLLS", 40), mock.patch.object(ModelPredictor, "from_roll", read):
             for k in range(self.TICKS):
                 if k == 3:
                     submit("j3", 1, exclusive=True)
@@ -762,6 +849,7 @@ class TestTicks(unittest.TestCase):
                 c.disp.tick()
         self.assertEqual(seen["plans"], self.TICKS)
         seen["rolls"] = plain.rolled
+        seen["not read again"] = plain.rolled + plain.read - seen["read"]
         for what, least in {"starts": 20, "placed": 300, "builds": 2, "rolls": 300, "estimates": 1500, "stale": 10}.items():
             self.assertGreaterEqual(seen[what], least, f"{what}: {dict(seen)}")
         return seen
@@ -772,6 +860,13 @@ class TestTicks(unittest.TestCase):
 
     def test_memory_from_the_history_with_private_admission(self) -> None:
         self.run_ticks(memory_predictor="history", private_memory_admission=True)
+
+    def test_with_a_spread(self) -> None:
+        """The commands have run often enough for a spread: their reservation comes from it, and a margin
+        that moves changes no estimate of them."""
+        for qcfg in ({}, {"private_memory_admission": True}, {"memory_predictor": "history", "private_memory_admission": True}):
+            with self.subTest(**qcfg):
+                self.assertGreater(self.run_ticks(runs=20, **qcfg)["not read again"], 100)
 
 
 if __name__ == "__main__":

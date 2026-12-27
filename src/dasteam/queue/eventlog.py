@@ -13,7 +13,8 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   the first 50 in the plan's order, each `[job, shard, key family, GiB, host]`
   (`scheduler.PlanResult.mem_waits`; absent when none does); `replans`: the waiting shards planned
   on another machine than before that log no `replan` event, counted by its reasons (absent when
-  none is); `delivered`: the work delivered over
+  none is); `placed_touched`: how many ready shards its placement pass went through (rows
+  bound to a host too), and `placed_started`: how many it started (both absent when there was none); `delivered`: the work delivered over
   the trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
   commands without standards, and both by worker in `by_worker`; see `delivered.py`).
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
@@ -60,7 +61,11 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `asked_by`, `waited_s` (since it was ready), and as the plan predicted them from now, `ready_s` (when
   its builds are there), `start_s` (when it would start there) and `start_why`, what that start waits
   for (`host-build`, `cpu`, `mem`, `floor`); `least`: `start_s` is only a lower bound. A shard asks when its builds
-  bind its start (`host-build`), when it holds room, or when it is a build's own row there.
+  bind its start (`host-build`), when it holds room, or when it is a build's own row there. Of the
+  build's own row (or its fetch's): `need_cores` and `need_gib`, what it needs there, and `not_now`, why
+  the host did not take it after the starts of that plan, in the words of a `wait` (`cpu`, `mem`, `pace`,
+  `aged-hold`, a backpressure, `jobcap`, ...; `host-build`: a fetch whose archive is not packed yet;
+  null: it had room, and the next plan may start it).
 - `start_refused`: the plan started a shard on a machine that lacks outputs of a build it needs, and
   the dispatcher did not (`scheduler.builds_not_there`): `job`, `who`, `shard`, `host`, and
   `builds`, the state on that machine of each build not done there (null: not asked for there). The

@@ -8,6 +8,7 @@ manifests and results are in [queue.md](queue.md); the build servers themselves 
 ## Contents
 
 - [The scheduler](#the-scheduler)
+- [What a plan keeps](#what-a-plan-keeps)
 - [Placement](#placement)
 - [Why a machine takes no work](#why-a-machine-takes-no-work)
 - [Admission control](#admission-control)
@@ -31,6 +32,26 @@ Shards that write the same path, or an ancestor or descendant of it, never run t
 A tick works on every running job (one that has started a shard), on every job with a cancel to act on, and on the first 200 active jobs by class (`high`, `medium`, `low`; an unapproved `high` as `medium`), then by submission. A unit on a worker that belongs to none of them is an orphan and is killed, so no running job is ever left out, however many are queued. A job beyond the first 200 waits, unplanned, until jobs before it have ended; a new job of a higher class goes before it. `queue predictor` reads the same jobs. Whether a submitter's held results wait ([queue.md](queue.md)) is decided by all its active jobs, planned or not. The limit bounds the tick's time: without it, 1000 active jobs cost 0.7 to 0.9 s more per tick with one shard each, and 14 to 16 s more with eight.
 
 The dispatcher keeps the history of finished runs from tick to tick and reads only the runs recorded since its last tick; it rebuilds from the whole 7-day window only when a row was deleted or changed, the table's last id went back, a run was recorded out of order, or the clock went back.
+
+## What a plan keeps
+
+A backlog holds thousands of shards that wait for many ticks, so the planner does not compute again what has not changed. What it keeps changes no plan: each kept value is the one it would compute, which `tests/test_same_plan.py` and `tests/test_kept_estimates.py` compare with a planner that keeps less.
+
+**From tick to tick: the model's estimate** of each waiting shard, per job, shard, attempt and machine (`Estimator`; the default predictor's is not kept). It is read again when an input changes:
+
+| Input | What changes it |
+|---|---|
+| Runs of the shard's command, its family, and its tagged workload (by which its memory is planned) | A run is recorded, or leaves the 7-day window |
+| The fit of all runs (memory) | Made again once per 200 runs (`GLOBAL_EVERY`) |
+| The calibrator's margins ([prediction.md](prediction.md#the-outcome-log-and-calibration)) | A scored run. They move only the model's high values, which a plan does not read where the reservation comes from the history. Such an estimate stays, unless something else it rests on may have changed without a sign: the shard's command and family have no runs of their own (the runs of all stand for them), a run that its private typicals were made from has left the window, the history was built anew, or the shard is an instance row, whose spec may change. Then it is read again with the next margin |
+| The roll of the model | New weights, or another default estimate: rolled again, at most 100 a tick (`REFRESH_ROLLS`), the oldest first |
+| The attempt, the machine | Part of the key: another entry |
+
+Not kept, but read by every plan: the machine's CPU limit (`shard_cpu_cap_factor`), which is applied to the estimate afterwards, and for a build the record of where its key was built and the figures of its runs. The machine's speed factor is no input of an estimate.
+
+**With the job's manifest: the builds before each shard** (`builds_upstream`), since a manifest does not change.
+
+**Within one plan only: a job's builds on a machine.** Which of them are there, run or are asked for (`build_hosts`), and where a missing one would be fetched from and for how long, is found once per job, set of builds and machine. Where all are there, the shard is ready and nothing else is read. Where one is missing, the ready time is computed for each shard: it reads the time, what the plan has asked for so far, and the work placed ahead of a pack. So it is not kept from tick to tick.
 
 ## Placement
 
@@ -89,7 +110,7 @@ A build's outputs are on the machine that ran it, in that worker's checkout of t
 
 Why: binding a whole job to one machine leaves another machine idle while work is queued. With outputs kept per machine, a shard goes where it finishes first, paying for a build there when that is still sooner; the drain term is the simple, all-jobs measure of the work queued ahead of it.
 
-The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, `finish_s` per eligible machine, `replay_s`, the replay charged, per machine that has one, and `least`, the machines whose `finish_s`, and `start_s` for its own, are only lower bounds: their tail was not simulated); a build asked for on a machine is the `host_build` event (`job`, `build`, `host`, `shard`: the instance; `asked_by`, the shard that asked, `waited_s`, how long it had been ready, and its predicted `ready_s`, `start_s` and `start_why`, what that start waits for). A waiting shard planned on another machine than the last plan that placed it did is the `replan` event when a build it needs was asked for or runs on the machine it left, whatever the new one has; the other moves are counted by reason in the `tick` event (`replans`). The event has `job`, `shard`, `from`, `to`, and `reason`, why it left `from`: what its start there waits for (`cpu`, `mem`, `host-build`, `floor`: a writer, backpressure or an exclusive shard), `replay` (it would finish there no later, but for the replay), `sooner` (it could start there at once, and finishes sooner on `to`), `builds-elsewhere` (its builds started on other machines), `host-build-failed`, `mem-never` (it does not fit there) or `gone` (offline, or it may not run it). The last placements are kept in the dispatcher's memory: the first plan after a restart logs none.
+The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, `finish_s` per eligible machine, `replay_s`, the replay charged, per machine that has one, and `least`, the machines whose `finish_s`, and `start_s` for its own, are only lower bounds: their tail was not simulated); a build asked for on a machine is the `host_build` event (`job`, `build`, `host`, `shard`: the instance; `asked_by`, the shard that asked, `waited_s`, how long it had been ready, and its predicted `ready_s`, `start_s` and `start_why`, what that start waits for; then of the row asked for, a build or a fetch: `need_cores` and `need_gib`, what it needs there, and `not_now`, why the machine did not take it in this plan, by the reasons of a waiting shard (`cpu`, `mem`, ...; `host-build` for a fetch whose archive is not packed), null when it had room, so that the next plan may start it; these three are for the log only, and left out where the planner fails to find them, which never fails the plan). A waiting shard planned on another machine than the last plan that placed it did is the `replan` event when a build it needs was asked for or runs on the machine it left, whatever the new one has; the other moves are counted by reason in the `tick` event (`replans`). The event has `job`, `shard`, `from`, `to`, and `reason`, why it left `from`: what its start there waits for (`cpu`, `mem`, `host-build`, `floor`: a writer, backpressure or an exclusive shard), `replay` (it would finish there no later, but for the replay), `sooner` (it could start there at once, and finishes sooner on `to`), `builds-elsewhere` (its builds started on other machines), `host-build-failed`, `mem-never` (it does not fit there) or `gone` (offline, or it may not run it). The last placements are kept in the dispatcher's memory: the first plan after a restart logs none.
 
 ### Archive transfer
 
