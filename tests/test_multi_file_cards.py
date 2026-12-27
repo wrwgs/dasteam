@@ -903,7 +903,7 @@ const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 eval(["CARD_MIN", "cardMin", "cardFills", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "termTeam"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage",
-        "layoutReconcile", "layoutLeave", "layoutMove", "layoutAddColumn", "layoutSizeColumn", "layoutSizeCard",
+        "layoutReconcile", "layoutLeave", "layoutMove", "layoutInsertColumn", "layoutAddColumn", "layoutSizeColumn", "layoutSizeCard",
         "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone", "layoutRename"].map(fn).join("\n")
      + "\nglobalThis.L = { cardMin, cardFills, cardOwn, layoutColWidth, layoutDefault, layoutReconcile, layoutLeave, layoutMove, layoutAddColumn, layoutSizeCard, layoutOpen, layoutLoad, layoutRename };");
 

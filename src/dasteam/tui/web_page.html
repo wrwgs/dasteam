@@ -216,10 +216,12 @@ section > h2 { flex: none; }
 main section .cbody { overflow-wrap: anywhere; }
 .colgrip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -11px; width: 8px; border-radius: 4px; cursor: col-resize; touch-action: none; }
 .hgrip { position: absolute; z-index: 1; left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; touch-action: none; }
-.colgrip:hover, .colgrip.on, .hgrip:hover, .hgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+/* Above a column, in `main`'s top padding: it moves the column (layoutColumnDrag). */
+.colmove { position: absolute; z-index: 1; left: 0; right: 0; top: -11px; height: 8px; border-radius: 4px; cursor: grab; touch-action: none; }
+.colgrip:hover, .colgrip.on, .colmove:hover, .hgrip:hover, .hgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .colgrip[hidden] { display: none; }
 main section > h2 { cursor: grab; }
-main section.dragsrc { opacity: .45; }
+main section.dragsrc, .lcol.dragsrc { opacity: .45; }
 body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 #layoutline { position: fixed; z-index: 5; height: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
 #layoutline[hidden] { display: none; }
@@ -874,7 +876,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .layout { display: flex; flex-direction: column; gap: 12px;
     padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
-  .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn, .cpalbtn:not(.wide), .cpal:not(:has(.wide)), .cardclose, #dragchip { display: none; }
+  .colgrip, .colmove, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn, .cpalbtn:not(.wide), .cpal:not(:has(.wide)), .cardclose, #dragchip { display: none; }
   .cpalbtn.wide { min-height: 44px; padding: 0 12px; font-size: 13px; cursor: pointer; }
   .cpalbtn.wide.placed::after { left: 19.5px; bottom: 9px; }
   main section > h2 { cursor: auto; }
@@ -1624,7 +1626,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
     <span class="muted" id="clock"></span>
     <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
     <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button>
-    <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button></div>
+    <button type="button" class="colbtn" id="addcol" title="click to add an empty column at the right, or drag it to its place">+ Column</button></div>
 </header>
 <div id="backdrop"></div>
 <nav class="mobbar" id="mobbar" aria-label="sections">
@@ -1820,7 +1822,7 @@ function applySettings(cfg) {
 
 // The cards (docs/dashboard.md, "Layout"): the page is a row of the user's columns, each a stack of cards. The
 // arrangement is one record per browser (`dasteam-layout`): the columns in order, each with an id,
-// the width the user gave it (`w`, px) and its cards in order, each with the height the user gave
+// the width the user gave it (`w`, px, or null: a new column not sized yet) and its cards in order, each with the height the user gave
 // it (`h`, px, or null: its natural height), and `kept: true` on an empty column added with
 // "+ Column"; the last place of each card not shown (`places`: its column's id, its position there,
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
@@ -1845,10 +1847,11 @@ const layoutColWidth = col => Math.max(col.w || 0, layoutColMin(col));
 // The widths of the columns on the page (`cols`, layoutPage) in a page `width` px wide. What a card's
 // minimum adds to its column's own width (a terminal card in a narrower column) comes off the other
 // columns, the one with the most room above its minimum first, as far as the page would else scroll
-// sideways. The record keeps the user's widths: they are back when the card goes.
+// sideways; so does the whole of a new column, with its gap, until the user sizes a column. The record
+// keeps the user's widths: they are back when the card, or the new column, goes.
 function layoutFit(cols, width) {
   const out = cols.map(layoutColWidth), sum = a => a.reduce((x, y) => x + y, 0);
-  const added = sum(cols.map((c, i) => c.w ? out[i] - c.w : 0));
+  const added = sum(cols.map((c, i) => out[i] - (c.w || -LAYOUT_GAP)));
   let over = Math.min(added, sum(out) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD - width);
   const room = cols.map((c, i) => [out[i] - layoutColMin(c), i]).sort((a, b) => b[0] - a[0]);
   for (const [r, i] of room) {
@@ -2000,10 +2003,25 @@ function layoutMove(rec, id, col, at, shown = null) {
   }
   return layoutTidy(rec, true);
 }
-// "+ Column": an empty column at the right end, kept until a card lands in it or the next move ends.
-function layoutAddColumn(rec) {
+// A place between columns (`gap`: { before }, the id of the column right of it, or null: the right
+// end). Column `c` goes there, from its place when it has one (in place).
+function layoutInsertColumn(rec, c, gap) {
+  const before = gap && rec.cols.find(x => x.id === gap.before);
+  if (before === c) return;
+  rec.cols = rec.cols.filter(x => x !== c);
+  rec.cols.splice(before ? rec.cols.indexOf(before) : rec.cols.length, 0, c);
+}
+// "+ Column": an empty column at `gap`, kept until a card lands in it or the next move ends.
+function layoutAddColumn(rec, gap = null) {
   rec = layoutCopy(rec);
-  rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [], kept: true });
+  layoutInsertColumn(rec, { id: rec.next++, w: null, cards: [], kept: true }, gap);
+  return rec;
+}
+// Column `id` moved to `gap`. No card moved, so an empty column stays.
+function layoutMoveColumn(rec, id, gap) {
+  rec = layoutCopy(rec);
+  const c = rec.cols.find(c => c.id === id);
+  if (c) layoutInsertColumn(rec, c, gap);
   return rec;
 }
 // A column's width, or a card's height, as the user dragged it, never below the minimum: a column's
@@ -2051,20 +2069,21 @@ function layoutClose(rec, id) {
   rec.closed = [...layoutClosed(rec).filter(x => x !== id), id];
   return layoutTidy(rec, false);
 }
-// A card dropped at a line: card `id` into column `col` (an id; null: a new column at the right end),
-// at position `at` among that column's other cards on the page (`shown`, as in layoutMove). A card
+// A card dropped at a line: card `id` into column `col` (an id; or a gap between columns, as in
+// layoutInsertColumn: a new column there, or its own column when it holds no other card), at position `at` among that column's other cards on the page (`shown`, as in layoutMove). A card
 // already placed moves there; a closed one is no longer closed; one with a last place takes its last
 // height. When the column went meanwhile, nothing changes. A move ends (layoutTidy).
 function layoutPlace(rec, id, col, at, shown = null) {
   rec = layoutCopy(rec);
-  let to = col == null ? null : rec.cols.find(c => c.id === col);
-  if (col != null && !to) return rec;
+  const gap = col == null || typeof col === "object", want = gap && col ? col.before : col;
+  let to = want == null ? null : rec.cols.find(c => c.id === want);
+  if (want != null && !to) return rec;
   const from = layoutFind(rec, id), p = rec.places[id];
-  const card = from ? rec.cols[from[0]].cards.splice(from[1], 1)[0] : { id, h: p ? p.h : null };
+  const own = from ? rec.cols[from[0]] : null, card = own ? own.cards.splice(from[1], 1)[0] : { id, h: p ? p.h : null };
   delete rec.places[id];
   if (rec.closed) rec.closed = rec.closed.filter(x => x !== id);
   if (rec.closed && !rec.closed.length) delete rec.closed;
-  if (!to) rec.cols.push(to = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
+  if (gap) layoutInsertColumn(rec, to = own && !own.cards.length ? own : { id: rec.next++, w: null, cards: [] }, col);
   const seen = shown ? new Set(shown) : null, page = to.cards.filter(x => !seen || seen.has(x.id));
   const before = page[Math.max(0, at)];
   to.cards.splice(before ? to.cards.indexOf(before) : to.cards.length, 0, card);
@@ -2114,7 +2133,7 @@ function layoutLoad(text) {
   const num = x => Number.isFinite(x) && x > 0 ? x : null, nat = x => Number.isInteger(x) && x >= 0;
   const seen = new Set(), ids = new Set(), card = id => typeof id === "string" && Boolean(cardMin(id));
   const cols = r.cols.filter(c => c && nat(c.id) && Array.isArray(c.cards) && !ids.has(c.id) && ids.add(c.id))
-    .map(c => ({ id: c.id, w: num(c.w) || LAYOUT_COL_W, ...(c.kept === true ? { kept: true } : {}),
+    .map(c => ({ id: c.id, w: num(c.w), ...(c.kept === true ? { kept: true } : {}),
                  cards: c.cards.filter(x => x && card(x.id) && !seen.has(x.id) && seen.add(x.id)).map(x => ({ id: x.id, h: num(x.h) })) }));
   const places = {};
   for (const [id, p] of Object.entries(r.places && typeof r.places === "object" ? r.places : {}))
@@ -5159,6 +5178,11 @@ function cardGlyph(name) {
       ["path", { d: "M11.25 4.5L14.75 8l-3.5 3.5" }],
       ["line", { x1: "9.25", y1: "3", x2: "6.75", y2: "13" }],
     ],
+    column: [  // a column between two others
+      ["rect", { x: "5.25", y: "2", width: "5.5", height: "12", rx: "1" }],
+      ["line", { x1: "1.75", y1: "3", x2: "1.75", y2: "13" }],
+      ["line", { x1: "14.25", y1: "3", x2: "14.25", y2: "13" }],
+    ],
     queue: [  // a list that runs out
       ["line", { x1: "2.5", y1: "4", x2: "13.5", y2: "4" }],
       ["line", { x1: "2.5", y1: "8", x2: "10.5", y2: "8" }],
@@ -5557,10 +5581,12 @@ function setChildren(box, nodes) {
   for (const n of [...box.children]) if (!want.has(n)) n.remove();
   layoutOrder(box, nodes);
 }
-// A column's element: its grip, its box of cards, and the drop zone it shows while it is empty.
+// A column's element: its grip, its box of cards, the drop zone it shows while it is empty, and the
+// strip above it that moves it.
 function layoutColumn(id) {
   const w = el("div", { class: "lcol" }, el("div", { class: "colgrip", title: "drag to size the column" }), el("div", { class: "col" }),
-               el("div", { class: "colempty", text: "drop a card here" }));
+               el("div", { class: "colempty", text: "drop a card here" }),
+               el("div", { class: "colmove", title: "drag to move the column" }));
   return Object.assign(w, { _col: id, _grip: w.children[0], _box: w.children[1], _empty: w.children[2] });
 }
 // A card's element: a section of the page, a terminal card, or an open file card.
@@ -5655,21 +5681,30 @@ function layoutCardResize(ev) {
 }
 // Moving a card: its header drags it (on a touch screen after a long press) into any column, at any
 // place; a line shows where it lands. The column under the pointer, and the place before the first
-// card whose middle is below it. A drag from a button (`d.edge`, cardButtonDrag) also has the page's
-// right edge (the last column's last `LAYOUT_EDGE` px when no room is left beside it), where an upright
-// line stands for a new column; over the page's header it has no place (null).
+// card whose middle is below it. At a gap between columns, `LAYOUT_EDGE` px wide around its middle, at
+// the page's left edge and at its right one (the last column's last `LAYOUT_EDGE` px when no room is left
+// beside it) an upright line stands for a new column there. A drag from a button (`d.button`,
+// cardButtonDrag) has no place over the page's header (null); one that places a column (`d.column`) has
+// only the upright lines: the nearest.
 const LAYOUT_EDGE = 28;
 function layoutTarget(d, x, y) {
-  const wraps = [...document.querySelector("main").children];
-  if (d.edge) {
-    const top = document.querySelector("main").getBoundingClientRect().top, last = wraps.length ? wraps[wraps.length - 1].getBoundingClientRect() : null;
-    // The window's width less the room the page keeps for its scrollbar.
-    const room = Math.min(document.documentElement.clientWidth, (document.body && document.body.clientWidth) || Infinity);
-    // The header stays at the window's top while the page scrolls under it.
-    if (y < Math.max(top, document.querySelector("header").getBoundingClientRect().bottom)) return null;
-    if (!last || x > Math.min(last.right + LAYOUT_GAP / 2, room - LAYOUT_EDGE))
-      return { col: null, at: 0, upright: true, left: last ? Math.min(last.right + LAYOUT_GAP / 2, room - 4) - 2 : LAYOUT_PAD / 2, top: last ? last.top : top + LAYOUT_GAP,
-               height: Math.max(120, last ? Math.min(last.height, innerHeight - last.top - LAYOUT_GAP) : 0) };
+  const wraps = [...document.querySelector("main").children], rects = wraps.map(w => w.getBoundingClientRect());
+  const mainTop = document.querySelector("main").getBoundingClientRect().top, lastCol = rects[rects.length - 1] || null;
+  // The window's width less the room the page keeps for its scrollbar.
+  const room = Math.min(document.documentElement.clientWidth, (document.body && document.body.clientWidth) || Infinity);
+  // The header stays at the window's top while the page scrolls under it.
+  if (d.button && y < Math.max(mainTop, document.querySelector("header").getBoundingClientRect().bottom)) return null;
+  // The gaps: the one left of each column, then the lastCol end; each with the columns beside it.
+  const gaps = rects.map((r, i) => ({ col: { before: wraps[i]._col }, x: r.left - LAYOUT_GAP / 2, by: rects.slice(Math.max(0, i - 1), i + 1) }));
+  gaps.push({ col: null, x: lastCol ? Math.min(lastCol.right + LAYOUT_GAP / 2, room - 4) : LAYOUT_PAD / 2 + 2, by: lastCol ? [lastCol] : [] });
+  const end = gaps[gaps.length - 1];
+  const gap = d.column ? gaps.reduce((a, g) => Math.abs(g.x - x) < Math.abs(a.x - x) ? g : a)
+    : !lastCol || x > Math.min(lastCol.right + LAYOUT_GAP / 2, room - LAYOUT_EDGE) ? end
+    : gaps.find(g => g !== end && Math.abs(g.x - x) <= LAYOUT_EDGE / 2);
+  if (gap) {
+    const from = lastCol ? lastCol.top : mainTop + LAYOUT_GAP, height = Math.max(0, ...gap.by.map(r => r.height));
+    return { col: gap.col, at: 0, upright: true, left: Math.max(2, Math.min(gap.x, room - 4)) - 2, top: from,
+             height: Math.max(120, Math.min(height, innerHeight - from - LAYOUT_GAP)) };
   }
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
@@ -5693,14 +5728,15 @@ function layoutDragShow(d, x, y) {
 // (`spec.sec`, its section when it is on the page: the card moves). A chip with the card's glyph and name
 // (`spec.glyph`, `spec.name`) follows the pointer, the line shows the place, and nothing on the page moves
 // before the release. Released at a line, `spec.drop(target)` puts the card there; released over the page's
-// header, or ended with Esc, it does nothing. The window hears the pointer, so a terminal under it does not
+// header, or ended with Esc, it does nothing. "+ Column" and a column's own strip drag a column so
+// (`spec.column`), to a place between columns. The window hears the pointer, so a terminal under it does not
 // take the drag, and the button may leave the page meanwhile (the roster is rebuilt). A press that does not
 // move stays a click. A finger does not drag from a button: its tap is the click.
 const BUTTON_DRAG_PX = 4;
 function cardButtonDrag(ev, spec) {
   if (narrowLayout() || ev.button !== 0 || ev.pointerType === "touch" || layoutState.drag) return;
   const x0 = ev.clientX, y0 = ev.clientY, chip = document.getElementById("dragchip"), sec = spec.sec || null;
-  const d = { sec, card: spec.card || null, id: ev.pointerId, active: false, target: null, edge: true };
+  const d = { sec, card: spec.card || null, id: ev.pointerId, active: false, target: null, button: true, column: Boolean(spec.column) };
   const move = e => {
     if (e.pointerId !== d.id) return;
     if (!d.active) {
@@ -5834,19 +5870,37 @@ function layoutDragStart(ev) {
     layoutState.drag = null;
     sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
     document.getElementById("layoutline").hidden = true;
-    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at, layoutShown(r)));
+    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => (d.target.upright ? layoutPlace : layoutMove)(r, d.card, d.target.col, d.target.at, layoutShown(r)));
   };
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
 }
 document.querySelector("main").addEventListener("pointerdown", ev => {
   if (ev.target.closest(".colgrip")) layoutColumnResize(ev);
+  else if (ev.target.closest(".colmove")) layoutColumnDrag(ev);
   else if (ev.target.closest(".hgrip")) layoutCardResize(ev);
   else layoutDragStart(ev);
 });
 // While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
-document.getElementById("addcol").addEventListener("click", ev => { layoutChange(layoutAddColumn); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); if (typeof showToast === "function") showToast("Added column", "done", 2000); });
+// "+ Column": a click (Enter, Space) adds an empty column at the right end; dragged, where it is released.
+function layoutColumnAdd(b, gap = null) {
+  layoutChange(r => layoutAddColumn(r, gap));
+  if (typeof btnFlash === "function") btnFlash(b, "done");
+  if (typeof showToast === "function") showToast("Added column", "done", 2000);
+}
+function layoutColumnButton(ev) {
+  const b = ev.currentTarget;
+  cardButtonDrag(ev, { name: "Column", glyph: "column", column: true, drop: t => layoutColumnAdd(b, t.col) });
+}
+// The strip above a column, dragged: the whole column goes to the upright line.
+function layoutColumnDrag(ev) {
+  const w = ev.target.closest(".lcol");
+  ev.preventDefault();  // no text selection, and the terminal keeps the keys
+  cardButtonDrag(ev, { name: "Column", glyph: "column", column: true, sec: w, drop: t => layoutChange(r => layoutMoveColumn(r, w._col, t.col)) });
+}
+document.getElementById("addcol").addEventListener("click", ev => layoutColumnAdd(ev.currentTarget));
+document.getElementById("addcol").addEventListener("pointerdown", layoutColumnButton);
 document.getElementById("layoutreset").addEventListener("click", ev => { layoutChange(r => layoutReset(r, layoutShown({ ...r, closed: [] }), document.documentElement.clientWidth, layoutHeight)); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); });
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
