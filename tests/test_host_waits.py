@@ -53,7 +53,9 @@ entries), each with a `high` job beside one of another class; 4 start more `high
 fewer, and 5 change only the reasons of shards that wait. It was made again when a shard came to wait
 for a drain (`drain-for-exclusive`) exactly when a host that may run it drains: 54 scenarios change
 (108 of 2,064 start and wait entries), all in the reason alone: 24 shards placed on a draining host
-said `no-worker`, and 84 of jobs without a commit, which no host may run, named the drain."""
+said `no-worker`, and 84 of jobs without a commit, which no host may run, named the drain. It was made again when
+`aged-hold` came to name only a shard that had room: 5 scenarios change (19 of 2,064 start and wait
+entries), all in the reason alone: 12 now wait for `cpu` and 7 for `mem`."""
 
 from __future__ import annotations
 

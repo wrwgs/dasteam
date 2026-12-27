@@ -243,7 +243,9 @@ class TestBacklog(unittest.TestCase):
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.starts, [])
         self.assertEqual({p["host"] for p in res.placed.values()}, {"mac2"})
-        self.assertEqual({res.blocked_reasons[k] for k in res.placed}, {"host-build"})
+        # The first 16 wait for the build, those after them for the cores the first ones take.
+        whys = [res.blocked_reasons[k] for k in sorted(res.placed, key=lambda k: res.placed[k]["start_s"])]
+        self.assertEqual(whys, ["host-build"] * 16 + ["cpu"] * 584)
         # The first sees the build's whole time, the later ones the build in flight.
         self.assertEqual({p["ready_s"] for p in res.placed.values()}, {600.0})
 

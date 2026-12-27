@@ -52,7 +52,7 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
         self.assertEqual(res.placed[("j", "T0")]["host"], "mac2")
         self.assertEqual((res.host_builds, res.fetch, res.packs), ([], {}, []))
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
-        self.assertEqual(res.blocked_reasons[("j", "T0")], "host-build-not-requested")
+        self.assertEqual(res.blocked_reasons[("j", "T0")], "cpu")
 
     def test_a_shard_whose_start_the_outputs_bind_asks_for_them(self) -> None:
         workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 21, ends_in_s=1800.0)),
@@ -62,6 +62,9 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
         self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
         self.assertEqual(res.wanted, {("j", "B", "mac2")})
         self.assertEqual(res.blocked_reasons[("j", "T0")], "host-build")
+        by = res.asked_by[("j", "B", "mac2")]
+        self.assertEqual((by["asked_by"], by["start_why"], by["start_s"]), ("T0", "host-build", by["ready_s"]))
+        self.assertGreaterEqual(by["waited_s"], 0.0)
 
     def _behind_one_long_shard(self, *jobs: dict[str, Any], **mac2: Any) -> PlanResult:
         """T0 (1 core) of `j` and `jobs`; the coordinator, which has B's outputs, is full for
@@ -91,13 +94,18 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
             self.assertEqual(res.host_builds, asked, n)
             self.assertEqual(res.placed[("j", "T0")]["start_s"], expected_start, n)
             self.assertEqual(res.blocked_reasons[("j", "T0")],
-                             "host-build" if asked else "host-build-not-requested", n)
+                             "host-build" if asked else "cpu", n)
 
     def test_a_shard_with_free_cores_that_waits_longer_for_memory_asks_nothing_yet(self) -> None:
         res = self._behind_one_long_shard(avail_room_gib=0.2)
         self.assertEqual(res.host_builds, [])
         self.assertEqual(res.placed[("j", "T0")]["start_s"], 900.0)
-        self.assertEqual(res.blocked_reasons[("j", "T0")], "host-build-not-requested")
+        self.assertEqual(res.blocked_reasons[("j", "T0")], "mem")
+
+    def test_a_shard_that_waits_longer_for_a_throttled_host_names_the_floor(self) -> None:
+        res = self._behind_one_long_shard(backpressure="cpu_throttled")
+        self.assertEqual(res.host_builds, [])
+        self.assertEqual(res.blocked_reasons[("j", "T0")], "floor")
 
     def test_bound_instance_ahead_consumes_free_cores_for_both_start_and_ask(self) -> None:
         # A bound build instance on mac2 (12 cores, 60 s) placed earlier in the pass consumes mac2's
