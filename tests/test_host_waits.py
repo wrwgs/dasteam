@@ -55,7 +55,10 @@ for a drain (`drain-for-exclusive`) exactly when a host that may run it drains: 
 (108 of 2,064 start and wait entries), all in the reason alone: 24 shards placed on a draining host
 said `no-worker`, and 84 of jobs without a commit, which no host may run, named the drain. It was made again when
 `aged-hold` came to name only a shard that had room: 5 scenarios change (19 of 2,064 start and wait
-entries), all in the reason alone: 12 now wait for `cpu` and 7 for `mem`."""
+entries), all in the reason alone: 12 now wait for `cpu` and 7 for `mem`. It was made again when a plan
+that starts the oldest shard by its age came to hold room for the next one: 23 scenarios change, all from
+no hold to one, with the same starts in 22 (in 197 a shard says `aged-hold-writes` for `writes`). In 120 `j4/s2`
+no longer starts: it waits for the hold of the `high` `j1/s1`, as it did in a plan that starts none by age."""
 
 from __future__ import annotations
 

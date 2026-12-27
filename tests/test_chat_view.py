@@ -1386,7 +1386,8 @@ const window = { SpeechRecognition: FakeRec, isSecureContext: true };
 const Q_PURIFY_OPTS = {};
 // The page's requests, for the composer's prompt.md: the test puts a bridge here.
 let fetch = null;
-const snap = { token: "tok" };
+let snap = { token: "tok" };
+const setSnap = s => { snap = s; };  // a new snapshot, as the page gets one
 const speechFrom = page.indexOf("let speechLang = null"), speechTo = page.indexOf("async function termPost(");
 assert.ok(speechFrom > 0 && speechTo > speechFrom, "the speech block must be found in the page");
 // The terminal's rule for what is a file path, which the chat view's links use, and the file card they open.
@@ -2142,8 +2143,34 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   assert.deepEqual(parts("/top.txt and next.txt"), [["/top.txt", "/top.txt", null], ["next.txt", "/next.txt", null]]);
   // The end of a tag is no path.
   assert.equal(T.termChatPathParts("<b>bold</b> and <script>alert(1)</script>", { dir: null }), null);
-  // Two words with a slash between them are no folder for the names after them.
-  assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["client/server", "lib.rs"]);
+  // Two words or numbers with one slash between them are prose, and so is a slash command: no path,
+  // and no folder for the names after them. The terminal keeps its own rule.
+  for (const prose of ["and/or", "1/2", "/model", "read/write", "input/output", "use /model or and/or, 1/2 of read/write"]) {
+    assert.equal(T.termChatPathParts(prose, { dir: null }), null, prose);
+  }
+  assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["lib.rs"]);
+  // A member's name is no file: one the snapshot has (its roster, its managed teams), and a sub-agent's,
+  // `<Member>.<word>`, also one the page has not seen yet. A file's name still is one.
+  const known = { token: "tok", roster: [{ agent: "Venus" }, { agent: "Venus.overlay", parent: "venus" }, { agent: "Mars" }],
+                  managed: [{ topic: "alpha", members: [{ name: "Neptune" }] }] };
+  setSnap(known);
+  for (const name of ["Venus.overlay", "Mars.pinmail", "Neptune.shots", "ask Venus.overlay or Mars.pinmail, then Neptune.shots:12"]) {
+    assert.equal(T.termChatPathParts(name, { dir: null }), null, name);
+  }
+  assert.equal(T.termChatPathParts("Mars.pinmail", { dir: "/w/src" }), null, "also beside a path");
+  for (const file of ["lib.proof.lean", "README.md", "bridge.py", "mars.py", "Marsh.py"]) {
+    assert.deepEqual(parts("see " + file + " here").map(x => x[1]), [file], file);
+  }
+  setSnap({ token: "tok" });
+  assert.deepEqual(parts("Mars.pinmail").map(x => x[1]), ["Mars.pinmail"], "a page that knows no Mars has no reason");
+  // An "extension" with a capital letter is a name (`Pluto.Overlay`), unless a path before it gives it
+  // a folder.
+  assert.equal(T.termChatPathParts("Pluto.Overlay and Report.Final", { dir: null }), null);
+  assert.deepEqual(parts("in /w/src/main.rs and Makefile.PL").map(x => x[1]), ["/w/src/main.rs", "/w/src/Makefile.PL"]);
+  // An extension, an anchor with a second part, or two or more slashes: a path.
+  for (const path of ["src/lib.rs", "docs/a/b", "/home/wrw/x", "./run", "../run", "~/notes", "/top.txt", "/usr/bin"]) {
+    assert.deepEqual(parts("see " + path + " here").map(x => x[1]), [path], path);
+  }
 
   // Rendered Markdown: its text nodes in the document's order, so a code span, a fenced block and a
   // table cell have links too, in their own element; a link that is there already (a URL) is left alone.

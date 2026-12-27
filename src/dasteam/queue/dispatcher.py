@@ -51,6 +51,7 @@ from .scheduler import (
     TREE_UNUSABLE_EXIT,
     KEYS_GONE_EXIT,
     Accounts,
+    AgedHold,
     CandidateShard,
     History,
     PlanEstimate,
@@ -505,6 +506,9 @@ class Dispatcher:
         # The host each waiting shard was last placed on, for the log only (`_log_replans`). In memory: the
         # first plan after a restart logs none.
         self._planned: dict[tuple[str, str], str] = {}
+        # The shard the last plan holds room for (`plan(last_hold=...)`). In memory: the first plan after
+        # a restart chooses one anew.
+        self._aged_hold: AgedHold | None = None
         # For the log only, in memory (a restart forgets them): when each build waiting on a second host
         # was asked for there, by (job, row); and when each running attempt's command was published, by token.
         self._asked_at: dict[tuple[str, str], float] = {}
@@ -3516,11 +3520,13 @@ class Dispatcher:
             hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
                            for w, ws in st.worker_states.items()),
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
+            last_hold=self._aged_hold,
             planned=self._planned,
             fn_ms=fn_ms,
             # Read from the store only when a job is pinned.
             pin_told=self._pin_mailed_ids() if any((j["manifest"] or {}).get("pin") for j in st.plan_jobs) else (),
         )
+        self._aged_hold = st.plan_res.aged_hold
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         for cut in self.estimator.take_clamped():
             self.events.event("est_clamped", st.now, **cut)
@@ -3675,6 +3681,11 @@ class Dispatcher:
             "busy": busy["active"],
             "est": st.est_stats,
         }
+        if st.plan_res.aged_hold is not None:
+            tick_ev["aged_hold_on"] = {"host": st.plan_res.aged_hold.host,
+                                       "promised_at": round(st.plan_res.aged_hold.promised_at, 1)}
+        if st.plan_res.aged_hold_end is not None:
+            tick_ev["aged_hold_end"] = st.plan_res.aged_hold_end
         if st.plan_res.mem_waits:
             tick_ev["mem_waits"] = st.plan_res.mem_waits
         if st.plan_res.replans_other:
