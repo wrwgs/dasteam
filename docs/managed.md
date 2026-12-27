@@ -300,6 +300,22 @@ The one published terminal line is treated as untrusted data: it is shown quoted
 
 Unmanaged sessions in plain terminals have no tmux pane for the bridge to read and are not covered yet (a separate follow-up will wire Claude Code's `Notification` hook to report waiting permission prompts without text matching).
 
+### Account limits
+
+The bridge asks each CLI that has a managed member on its host how much of its account's limits is used: every 5 minutes, and at once when such a member goes down at a usage limit. It asks through the CLI's own interface, without a model turn, a session or a settings change, one CLI at a time and for at most 20 seconds:
+
+| CLI | Asked with |
+|---|---|
+| Claude Code | `claude -p "/usage" --output-format stream-json`, without settings, MCP servers or a session file |
+| Codex | `account/rateLimits/read` of the host's shared app-server, else of a short-lived `codex app-server` |
+| agy | `agy -p "/usage" --output-format json` |
+
+- **Stored** per host and CLI, each reading over the last: every window's name (`5h`, `week`, or the CLI's own), percentage used, reset time and the models it covers. No account name, id or token.
+- **Shown** in the member's hover card and its terminal card's header: the most used window (`week 82 % · resets Tue 09:00`), amber from 80%, red from 95%; the others are its tooltip. The roster has a mark beside the level from 80%. Nothing is shown when no reading of the last 20 minutes is known.
+- **Alert** `account_limit` at 90% ([monitor.md](monitor.md)).
+- **Not covered:** a member with an execution host or a gateway (`--proxy`), whose account the bridge cannot ask for. Two hosts signed in to one account are two accounts here, so each alerts.
+- A CLI that answers with a model turn (a version without the command) is not asked again until the bridge restarts.
+
 ## Out of scope
 
 - The editor for a file a terminal names: the next stage.

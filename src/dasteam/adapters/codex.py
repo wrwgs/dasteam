@@ -21,11 +21,13 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from .. import __version__
 from ..util import ServiceUnavailable
+from .limits import LIMITS_TIMEOUT_S, at, cli_env, dicts, kept, kill_group, limit, window_name
 
 MAX_WAKE_PROMPT_BYTES = 1000
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -193,12 +195,11 @@ MODEL_LIST_MAX_PAGES = 10
 MODEL_LIST_MAX = 200
 
 
-def list_models(*, socket_path: Path | None = None, timeout_s: float = 3.0) -> list[str]:
-    """The models the host's shared Codex server offers in its picker, in its order: the `model` of
-    each entry of its `model/list` answers (paged by `nextCursor`), which is what `codex --model`
-    takes. Hidden models are not asked for. `timeout_s` bounds the whole exchange. Raises `OSError`,
-    `EOFError`, `RuntimeError`, `ValueError` or `TimeoutError` when the socket cannot be reached or
-    the server refuses; the caller treats that as no list."""
+@contextmanager
+def _shared_server(client: str, socket_path: Path | None,
+                   timeout_s: float) -> Iterator[Callable[[int, str, dict[str, Any]], dict[str, Any]]]:
+    """An initialized connection to the host's shared Codex server, as a function that sends one
+    request (id from 2, method, parameters) and returns its result; `timeout_s` bounds the whole exchange."""
     sp = (socket_path or default_codex_socket()).expanduser()
     st = os.stat(sp)
     if not stat.S_ISSOCK(st.st_mode):
@@ -214,14 +215,26 @@ def list_models(*, socket_path: Path | None = None, timeout_s: float = 3.0) -> l
         sock.settimeout(left)
         return _rpc_call(sock, req_id, method, params)
 
-    models: list[str] = []
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     try:
         sock.connect(str(sp))
         _ws_handshake(sock)
-        call(1, "initialize", {"clientInfo": {"name": "dasteam-models", "version": __version__}})
+        call(1, "initialize", {"clientInfo": {"name": client, "version": __version__}})
         _ws_send_text(sock, json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        yield call
+    finally:
+        sock.close()
+
+
+def list_models(*, socket_path: Path | None = None, timeout_s: float = 3.0) -> list[str]:
+    """The models the host's shared Codex server offers in its picker, in its order: the `model` of
+    each entry of its `model/list` answers (paged by `nextCursor`), which is what `codex --model`
+    takes. Hidden models are not asked for. `timeout_s` bounds the whole exchange. Raises `OSError`,
+    `EOFError`, `RuntimeError`, `ValueError` or `TimeoutError` when the socket cannot be reached or
+    the server refuses; the caller treats that as no list."""
+    models: list[str] = []
+    with _shared_server("dasteam-models", socket_path, timeout_s) as call:
         cursor: str | None = None
         for page in range(MODEL_LIST_MAX_PAGES):
             res = call(2 + page, "model/list", {"cursor": cursor} if cursor else {})
@@ -233,8 +246,61 @@ def list_models(*, socket_path: Path | None = None, timeout_s: float = 3.0) -> l
             if not isinstance(cursor, str) or not cursor or len(models) >= MODEL_LIST_MAX:
                 break
         return models[:MODEL_LIST_MAX]
-    finally:
-        sock.close()
+
+
+def _app_server_call(method: str, params: dict[str, Any], *, cwd: Path, timeout_s: float,
+                     env: dict[str, str] | None = None) -> dict[str, Any]:
+    """The reply of a short-lived `codex app-server` to one request, `{}` when it gave none within
+    `timeout_s`; its process group is killed after it. Raises `OSError` or `ValueError`."""
+    requests = (
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "dasteam", "version": __version__}}},
+        {"method": "initialized"},
+        {"id": 2, "method": method, "params": params},
+    )
+    with subprocess.Popen(["codex", "app-server"], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, start_new_session=True) as proc:
+        assert proc.stdin and proc.stdout
+        timer = threading.Timer(timeout_s, kill_group, (proc,))
+        timer.start()
+        try:
+            proc.stdin.write("".join(json.dumps(r) + "\n" for r in requests))
+            proc.stdin.flush()  # left open: the server ends with its input
+            return next((r for r in map(json.loads, proc.stdout) if r.get("id") == 2), {})
+        finally:
+            timer.cancel()
+            kill_group(proc)
+
+
+def parse_limits(result: Any) -> list[dict[str, Any]] | None:
+    """The limits of an `account/rateLimits/read` result: each limit's windows, by their length. The
+    account's own limit (`codex`) has no scope; a further one has its name. None when it has none."""
+    by_id = at(result, "rateLimitsByLimitId")
+    limits_by_id = by_id if isinstance(by_id, dict) and by_id else {"codex": at(result, "rateLimits")}
+    found = []
+    for limit_id, entry in limits_by_id.items():
+        scope = None if limit_id == "codex" else at(entry, "limitName") or limit_id
+        for window in dicts([at(entry, "primary"), at(entry, "secondary")]):
+            resets = window.get("resetsAt")
+            found.append(limit(window_name(window.get("windowDurationMins")), window.get("usedPercent"),
+                               float(resets) if isinstance(resets, (int, float)) and resets > 0 else None, scope))
+    return kept(found)
+
+
+def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
+    """The account's limits, from the host's shared Codex server or, without one, a short-lived one."""
+    method = "account/rateLimits/read"
+    deadline = time.monotonic() + timeout_s
+    try:
+        with _shared_server("dasteam-limits", None, timeout_s / 4) as call:
+            if (found := parse_limits(call(2, method, {}))) is not None:
+                return found
+    except (OSError, EOFError, RuntimeError, ValueError):
+        pass
+    try:
+        reply = _app_server_call(method, {}, cwd=cwd, timeout_s=max(1.0, deadline - time.monotonic()), env=cli_env())
+    except (OSError, ValueError, AttributeError):
+        return None
+    return parse_limits(reply.get("result"))
 
 
 def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
@@ -242,25 +308,8 @@ def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
     with its `event`, its `source` file and its `state`. Codex runs only those `trusted` or `managed` and
     skips the others: `untrusted` (new), `modified` since the user trusted it, or `disabled`. The answer
     comes from a short-lived `codex app-server`; it changes no trust."""
-    requests = (
-        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "dasteam", "version": __version__}}},
-        {"method": "initialized"},
-        {"id": 2, "method": "hooks/list", "params": {"cwds": [str(cwd)]}},
-    )
-    reply: dict[str, Any] = {}
     try:
-        with subprocess.Popen(["codex", "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True) as proc:
-            assert proc.stdin and proc.stdout
-            limit = threading.Timer(timeout_s, proc.kill)
-            limit.start()
-            try:
-                proc.stdin.write("".join(json.dumps(r) + "\n" for r in requests))
-                proc.stdin.flush()  # left open: the server ends with its input
-                reply = next((r for r in map(json.loads, proc.stdout) if r.get("id") == 2), {})
-            finally:
-                limit.cancel()
-                proc.kill()
+        reply = _app_server_call("hooks/list", {"cwds": [str(cwd)]}, cwd=cwd, timeout_s=timeout_s)
     except (OSError, ValueError) as e:
         raise ServiceUnavailable(f"cannot ask Codex for its hooks: {e}") from e
     if "result" not in reply:
