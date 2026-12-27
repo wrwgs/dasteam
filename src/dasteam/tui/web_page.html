@@ -5661,7 +5661,8 @@ function layoutTarget(d, x, y) {
     const top = document.querySelector("main").getBoundingClientRect().top, last = wraps.length ? wraps[wraps.length - 1].getBoundingClientRect() : null;
     // The window's width less the room the page keeps for its scrollbar.
     const room = Math.min(document.documentElement.clientWidth, (document.body && document.body.clientWidth) || Infinity);
-    if (y < top) return null;
+    // The header stays at the window's top while the page scrolls under it.
+    if (y < Math.max(top, document.querySelector("header").getBoundingClientRect().bottom)) return null;
     if (!last || x > Math.min(last.right + LAYOUT_GAP / 2, room - LAYOUT_EDGE))
       return { col: null, at: 0, upright: true, left: last ? Math.min(last.right + LAYOUT_GAP / 2, room - 4) - 2 : LAYOUT_PAD / 2, top: last ? last.top : top + LAYOUT_GAP,
                height: Math.max(120, last ? Math.min(last.height, innerHeight - last.top - LAYOUT_GAP) : 0) };
@@ -6196,11 +6197,12 @@ function fileSources(teams) {
 // The explorer for a file card, at its Files button: the file chosen goes into the card. A card that
 // shows a file opens it at that file's directory; an empty one where a file was last looked for in
 // this page session, else at the working directory of the first machine's first member, else at the
-// source step.
+// source step. With `from`, a member's terminal card, it opens at that member's working directory.
 const FILE_NEW = "file:new";
-function fileCardPick(fc, back = null) {
+function fileCardPick(fc, back = null, from = null) {
   const anchor = fc.els.files, o = { anchor, owner: fc.id, target: fc, back };
   if (fc.card) return fc.card.artifact ? null : openDir(fc.card, fileDir(fc.path), { ...o, mark: fc.path });
+  if (from) return openDir(from, "", { ...o, home: true });
   const sources = fileSources(term.teams), last = fileExplorer.lastPick;
   if (last && last.c) return openDir(fileResolveSource(last.c), last.path, o);
   const first = sources.length ? sources[0].members[0] : null;
@@ -6210,7 +6212,8 @@ function fileCardPick(fc, back = null) {
 // The palette's File view button: an empty file card at the line it was dropped at (`t`), or at a
 // clicked card's default place, with the explorer open on it. The card is the page's one empty card
 // (FILE_NEW): it takes the file chosen (openFile, `into`), and goes when none is (explorerClose).
-function fileViewAdd(t = null, back = null) {
+// `from` is the member whose terminal card's Files button was dragged (termFilesDrag).
+function fileViewAdd(t = null, back = null, from = null) {
   explorerClose(false);
   if (fileCards.has(FILE_NEW)) fileCardClose(fileCards.get(FILE_NEW), { silent: true });
   const fc = createFileCard(FILE_NEW, null, null);
@@ -6221,7 +6224,7 @@ function fileViewAdd(t = null, back = null) {
   fileCardMarkActive(fc);
   layoutChange(r => t ? layoutPlace(r, FILE_NEW, t.col, t.at, layoutShown(r)) : layoutPlaceDefault(r, FILE_NEW, layoutShown(r)));
   if (typeof fc.box.scrollIntoView === "function") fc.box.scrollIntoView({ block: "nearest", inline: "nearest" });
-  fileCardPick(fc, back);
+  fileCardPick(fc, back, from);
   return fc;
 }
 // An anchored popover: the file explorer (`#fexp`) and the chat view's reference overlay (`#refp`) are
@@ -6542,7 +6545,8 @@ function explorerSources() {
   explorerRender();
 }
 // Opens the explorer at `opts.anchor` (the button or link that asked) or at `opts.point`, on `path`
-// (empty: the directory last shown for that member or host, else the member's working directory);
+// (empty: the directory last shown for that member or host, else the member's working directory; with
+// `opts.home` always the working directory);
 // `opts.mark` is a file whose row is marked, `opts.owner` the card whose closing closes it. With
 // `opts.nav` the open explorer goes to `path` in place (with `opts.source`: of `c`, another machine or
 // member). `opts.target` is the file card a chosen file fills, `opts.back` what has the focus after
@@ -6572,7 +6576,7 @@ async function openDir(c, path, opts = {}) {
       back: opts.back || anchor || document.activeElement || null, owner: opts.owner || (c.id != null ? c.id : null), mark: opts.mark || "", els,
       target: opts.target || null, sources: false,
     });
-    if (!path) path = x.last.get(explorerKey(c)) || "";
+    if (!path && !opts.home) path = x.last.get(explorerKey(c)) || "";
     x.box.replaceChildren(el("div", { class: "fexp-head" }, els.crumbs, els.close), els.filter, els.list);
     popShow(x.box, anchor);
     explorerPosition();
@@ -9757,7 +9761,8 @@ function termCard(topic, name) {
     },
   }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
   c.filesBtn = el("button", { type: "button", class: "tfiles", "aria-label": "Files", title: "browse the member's working directory",
-    "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => openDir(c, "", { anchor: c.filesBtn }) }, cardGlyph("files"));
+    "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => openDir(c, "", { anchor: c.filesBtn }),
+    onpointerdown: ev => { if (typeof termFilesDrag === "function") termFilesDrag(ev, c); } }, cardGlyph("files"));
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", "aria-label": ".md files", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
     onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } },
@@ -9932,6 +9937,11 @@ function termButtonDrag(ev, c) {
     render();
     termShow(c);
   } });
+}
+// A terminal card's Files button, dragged (cardButtonDrag): the palette's File view at the line, an empty
+// file card with the explorer open on it, which starts at this member's working directory.
+function termFilesDrag(ev, c) {
+  cardButtonDrag(ev, { name: "File view", glyph: "file", drop: t => fileViewAdd(t, c.filesBtn, c) });
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
 // open, comes into view and takes the keys.

@@ -67,14 +67,14 @@ const el = (tag, attrs, ...kids) => { const n = new Node(tag); for (const [k, v]
   n.append(...kids.filter(Boolean)); return n; };
 const cardGlyph = name => Object.assign(new Node("svg"), { glyph: name });
 // The page: two columns that fill a window 1280 px wide (16 px beside them), under a header 70 px high.
-const main = new Node("main", { left: 0, top: 70, width: 1280, height: 800 });
+const main = new Node("main", { left: 0, top: 70, width: 1280, height: 800 }), header = new Node("header", { left: 0, top: 0, width: 1280, height: 70 });
 const card = (id, left, top, height) => Object.assign(new Node("section", { left, top, width: 617, height }), { _cardId: id });
 const column = (id, left, cards) => { const w = new Node("div", { left, top: 84, width: 617, height: 600 }); w._col = id; w._box = new Node("div", w.rect); w._box.append(...cards); main.append(w); return w; };
 const team = card("team", 16, 84, 300), machines = card("machines", 16, 398, 200), messages = card("messages", 647, 84, 100), alerts = card("alerts", 647, 198, 100);
 column(0, 16, [team, machines]); column(1, 647, [messages, alerts]);
 const ids = { layoutline: new Node("div"), dragchip: new Node("div"), cardpalette: new Node("div") };
 ids.layoutline.hidden = ids.dragchip.hidden = true;
-const document = { body: new Node("body"), documentElement: { clientWidth: 1280 }, activeElement: null, querySelector: () => main, getElementById: id => ids[id] || null };
+const document = { body: new Node("body"), documentElement: { clientWidth: 1280 }, activeElement: null, querySelector: q => (q === "header" ? header : main), getElementById: id => ids[id] || null };
 document.body.clientWidth = 1280;
 const innerHeight = 900;
 let narrow = false;
@@ -321,6 +321,14 @@ assert.deepEqual([layoutState.drag.target.col, line.hidden, line.style.width, li
 // Over the page's header there is no place and no line.
 fire("pointermove", at(700, 40));
 assert.deepEqual([layoutState.drag.target, line.hidden], [null, true]);
+// Also when the page is scrolled: the header stays, and the cards are under it.
+main.rect.top = -200;
+fire("pointermove", at(700, 69));
+assert.deepEqual([layoutState.drag.target, line.hidden], [null, true]);
+fire("pointermove", at(700, 71));
+assert.equal(line.hidden, false);
+main.rect.top = 70;
+fire("pointermove", at(700, 40));
 assert.equal(mutations, 0);
 // Released there: nothing is added.
 fire("pointerup", at(700, 40));
@@ -621,6 +629,42 @@ term.opening.clear(); term.teams = [teams[0]];
 paletteRender();
 assert.deepEqual(state(), ["box-c terminal: u on box-b, which reaches box-c, is offline", "true", false]);
 })().catch(e => { console.error(e); process.exit(1); });
+""", DOM)
+
+    def test_a_terminal_cards_files_button_drags_a_file_view_to_a_line(self) -> None:
+        self.node(r"""
+const layoutHas = new Set(ALL), added = [];
+let rec = L.layoutDefault(ALL, 1600);
+const fileViewAdd = (t, back, from) => { added.push([t.col, t.at, back, from]); };
+eval(["layoutShown", "cardButtonDrag", "termFilesDrag"].map(fn).join("\n"));
+const ada = { id: "term:t/ada", name: "Ada", filesBtn: new Node("button") }, chip = ids.dragchip, line = ids.layoutline;
+// A press that moves no more than 4 px is the button's click.
+termFilesDrag(press(100, 100), ada);
+fire("pointermove", at(104, 100));
+fire("pointerup", at(104, 100));
+assert.deepEqual([added, listeners.length], [[], 0]);
+// Moved more: the chip and the line; nothing is added before the release.
+termFilesDrag(press(100, 100), ada);
+fire("pointermove", at(105, 100));
+fire("pointermove", at(700, 190));
+assert.deepEqual([chip.hidden, chip.children.map(c => c.glyph || c.text), line.hidden, added], [false, ["file", "File view"], false, []]);
+fire("pointerup", at(700, 190));
+timers.splice(0).forEach(f => f());
+assert.equal(added.length, 1);
+assert.deepEqual([added[0].slice(0, 2), added[0][2] === ada.filesBtn, added[0][3] === ada, chip.hidden, line.hidden], [[1, 1], true, true, true, true]);
+// Esc, and a release over the page's header: nothing.
+termFilesDrag(press(100, 100), ada);
+fire("pointermove", at(700, 190));
+fire("keydown", { key: "Escape" });
+fire("pointerup", at(700, 190));
+timers.splice(0).forEach(f => f());
+termFilesDrag(press(100, 100), ada);
+fire("pointermove", at(700, 40));
+fire("pointerup", at(700, 40));
+timers.splice(0).forEach(f => f());
+assert.deepEqual([added.length, listeners.length, chip.hidden], [1, 0, true]);
+// The button: its click is what it was, and its press starts the drag.
+assert.match(fn("termCard"), /onclick: \(\) => openDir\(c, "", \{ anchor: c\.filesBtn \}\),\s+onpointerdown: ev => \{ if \(typeof termFilesDrag === "function"\) termFilesDrag\(ev, c\); \} \}, cardGlyph\("files"\)\)/);
 """, DOM)
 
     def test_the_prompt_button_drags_the_editor_to_a_line(self) -> None:
