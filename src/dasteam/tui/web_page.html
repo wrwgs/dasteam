@@ -7634,6 +7634,24 @@ function termChatNorm(text) {
 // `/word` (a slash command, `/model`). With an extension, from `~/`, `./` or `../`, from `/` with a
 // second part, or with two or more slashes it is a path.
 const termChatIsPath = raw => /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(raw) || /^(?:~|\.{1,2})\//.test(raw) || raw.split("/").length !== 2;
+// A name without a directory part is no path either when it is a member's name: one the page knows
+// (the roster and the managed teams of the snapshot, as written there), or `<Member>.<word>`, a
+// sub-agent's (`Venus.overlay`). Nor when what would be its extension has a capital letter or more
+// than 8 characters (`Venus.Overlay`), unless a path before it in the message gives it a folder.
+const chatNames = { snap: null, set: new Set() };
+function termChatIsMember(raw) {
+  const s = typeof snap !== "undefined" ? snap : null;
+  if (!s) return false;
+  if (chatNames.snap !== s) {
+    const names = (Array.isArray(s.roster) ? s.roster : []).map(r => r && r.agent);
+    for (const t of Array.isArray(s.managed) ? s.managed : []) for (const m of (t && t.members) || []) names.push(m && m.name);
+    Object.assign(chatNames, { snap: s, set: new Set(names.filter(n => typeof n === "string" && n)) });
+  }
+  const dot = raw.lastIndexOf(".");
+  return chatNames.set.has(raw) || (dot > 0 && chatNames.set.has(raw.slice(0, dot)));
+}
+const termChatIsBareName = (raw, ctx) => !raw.includes("/")
+  && (termChatIsMember(raw) || (!ctx.dir && /\.(?:[^.]{9,}|[^.]*[A-Z][^.]*)$/.test(raw)));
 // Returns the text's pieces, strings and `{text, path, at}` links, or null when it has no link.
 const CHAT_LINK_MAX = 400000;
 function termChatPathParts(text, ctx) {
@@ -7653,7 +7671,7 @@ function termChatPathParts(text, ctx) {
   let parts = null, last = 0;
   for (const m of text.matchAll(TERM_PATH_RE)) {
     const raw = m[1].replace(/[.,;:]+$/, "");
-    if (!termIsPath(raw) || !termChatIsPath(raw) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
+    if (!termIsPath(raw) || !termChatIsPath(raw) || termChatIsBareName(raw, ctx) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
     const at = m[2] ? Number(m[2]) : null, len = at ? m[0].length : raw.length;
     let path = raw;
     if (raw.includes("/")) {
