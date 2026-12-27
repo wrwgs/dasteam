@@ -1361,8 +1361,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 @media (prefers-reduced-motion: reduce) { .tchat-user.is-flash { animation: none; } }
 .tchat :is(button, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tchat-tools button:focus-visible { outline-offset: -2px; }
-.tchat-composer { display: flex; flex-direction: column; gap: 6px; flex: none; border: 1px solid var(--tchat-edge); border-radius: 14px;
-  background: var(--bg); padding: 10px 10px 8px 14px; }
+.tchat-composer { display: flex; flex-direction: column; gap: 4px; flex: none; border: 1px solid var(--tchat-edge); border-radius: 14px;
+  background: var(--bg); padding: 6px 4px 4px 12px; }
 .tchat-composer:focus-within { border-color: var(--accent); }
 .tchat-composer .tchat-input { display: block; width: 100%; min-height: 21px; max-height: 168px; resize: none; overflow-y: auto; border: 0; outline: 0;
   padding: 0; margin: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; line-height: 21px; box-sizing: border-box; }
@@ -1408,8 +1408,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   background: var(--bg); color: var(--text); padding: 10px 12px; overflow: auto; }
 .tchat-prompt-edit { resize: none; font-family: var(--mono); font-size: 13px; line-height: 1.5; tab-size: 2; }
 .tchat-prompt-edit:focus-visible { outline: 0; border-color: var(--accent); }
-.tchat-composer-row { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: -6px; }
-.tchat button.tchat-ib { flex: none; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0;
+.tchat-composer-row { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: -8px; }
+.tchat button.tchat-ib { flex: none; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0;
   border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
 .tchat button.tchat-ib:hover:not(:disabled) { background: var(--chip); color: var(--text); }
 .tchat button.tchat-ib:disabled { opacity: .5; cursor: default; }
@@ -1420,10 +1420,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-meter i { display: block; width: 3px; height: 3px; border-radius: 2px; background: var(--red); transition: height .08s linear; }
 .tchat-grow { flex: 1 1 auto; min-width: 0; }
 .tchat-hint { color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.tchat button.tchat-send { flex: none; width: 36px; height: 36px; border-radius: 18px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
+.tchat button.tchat-send { flex: none; width: 24px; height: 24px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
 .tchat button.tchat-send:disabled { opacity: .45; cursor: default; }
+.tchat button.tchat-send svg { width: 14px; height: 14px; }
+/* Touch: the composer's buttons stay large enough for a finger. */
+@media (max-width: 760px), (pointer: coarse) {
+  .tchat button.tchat-ib, .tchat button.tchat-send { width: 32px; height: 32px; }
+  .tchat button.tchat-send { border-radius: 16px; }
+}
 /* Prompt history (docs/dashboard.md): the line that says where stepping is, and the
    list over the composer. The list is the file explorer's kind of popover: the same surface, edge,
    shadow and rows; it grows upward from the composer's top edge and is as wide as it. */
