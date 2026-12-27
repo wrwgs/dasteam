@@ -5,7 +5,8 @@
 """The limits of the CLI accounts of managed members (docs/managed.md, "Account limits").
 
 The bridge of a host asks each CLI that has a managed member there (`LimitPoller`), since it runs as
-the login whose accounts they use, and publishes the answer as `limits:<host>:<cli>`, overwritten by
+the login whose accounts they use. For members on an execution host it has that host ask, over their
+ssh login (`dasteam managed limits`). It publishes the answer as `limits:<host>:<cli>`, overwritten by
 the next; the dashboard and the monitor read it (`account_limits`).
 """
 
@@ -20,7 +21,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..adapters.limits import LIMIT_CLIS, SpentTokens, read_limits
-from ..util import StoreBusy, now_ts
+from ..util import StoreBusy, UsageError, now_ts
+from .team import NoLimitsCommand
 
 LIMITS_INTERVAL_S = 300.0
 # How often the poller looks for a member newly down at a usage limit, whose CLI it asks at once.
@@ -34,10 +36,10 @@ PREFIX = "limits:"
 
 
 def account_of(host: str, member: Mapping[str, Any]) -> tuple[str, str] | None:
-    """The account (host, CLI) a managed member of a team on `host` uses. None when the bridge cannot
-    ask for it: another CLI, a member that runs on another host, or one behind a gateway."""
+    """The account (host, CLI) a managed member of a team on `host` uses, on its execution host if it
+    has one. None when it cannot be asked for: another CLI, or a member behind a gateway."""
     cli = str(member.get("cli") or "")
-    return (host, cli) if cli in LIMIT_CLIS and not member.get("host") and not member.get("proxy") else None
+    return (str(member.get("host") or host), cli) if cli in LIMIT_CLIS and not member.get("proxy") else None
 
 
 def account_limits(store: Any, now: float, *, max_age_s: float = LIMITS_SHOWN_S) -> dict[tuple[str, str], list[dict[str, Any]]]:
@@ -65,53 +67,88 @@ def reset_text(resets_at: float | None, tz_name: str | None) -> str | None:
 
 
 class LimitPoller:
-    """Asks the CLIs of the managed members on `host` for their account's limits: each every
-    `interval_s`, and at once when one of its members goes down at a usage limit. One at a time."""
+    """Asks for the limits of the accounts that the managed members of `host`'s teams use: each every
+    `interval_s`, and at once when one of its members goes down at a usage limit. One at a time.
+
+    `read` asks a CLI here; `ask` has an execution host ask its own (`Managed.remote_limits`),
+    skipped while another bridge's reading of that account is younger than `interval_s`."""
 
     def __init__(self, store: Any, host: str, cwd: Path, *, interval_s: float = LIMITS_INTERVAL_S,
-                 read: Callable[[str, Path], list[dict[str, Any]] | None] = read_limits) -> None:
+                 read: Callable[[str, Path], list[dict[str, Any]] | None] = read_limits,
+                 ask: Callable[[str, str, str], list[dict[str, Any]] | None] | None = None) -> None:
         self.store = store
         self.host = host
         self.cwd = cwd
         self.interval_s = interval_s
         self.read = read
-        self._asked: dict[str, float] = {}
-        self._down: set[tuple[str, str, Any]] = set()
-        self._refused: set[str] = set()
+        self.ask = ask
+        # All by account (host, CLI).
+        self._asked: dict[tuple[str, str], float] = {}
+        self._wrote: dict[tuple[str, str], float] = {}
+        self._down: set[tuple[tuple[str, str], str, Any]] = set()
+        self._refused: set[tuple[str, str]] = set()
 
     def poll_once(self, *, stop: threading.Event | None = None) -> None:
-        clis: set[str] = set()
-        down: set[tuple[str, str, Any]] = set()
+        accounts: dict[tuple[str, str], list[str]] = {}  # and the topics that use each
+        down: set[tuple[tuple[str, str], str, Any]] = set()
         for team in self.store.list_managed_teams():
             if team["host"] != self.host:
                 continue
-            cli_of = {str(m["name"]).lower(): account[1] for m in self.store.list_managed_members(topic=team["topic"])
-                      if (account := account_of(self.host, m))}
-            clis.update(cli_of.values())
-            if cli_of:
-                down |= {(cli_of[r["agent_key"]], r["agent_key"], r.get("down_until"))
+            of = {str(m["name"]).lower(): account for m in self.store.list_managed_members(topic=team["topic"])
+                  if (account := account_of(self.host, m))}
+            for account in of.values():
+                accounts.setdefault(account, []).append(team["topic"])
+            if of:
+                down |= {(of[r["agent_key"]], r["agent_key"], r.get("down_until"))
                          for r in self.store.who(topic=team["topic"], include_all=False)
-                         if r["agent_key"] in cli_of and r.get("down") == "usage limit"}
-        hit = {cli for cli, _, _ in down - self._down}
+                         if r["agent_key"] in of and r.get("down") == "usage limit"}
+        hit = {account for account, _, _ in down - self._down}
         self._down = down
-        for cli in sorted(clis - self._refused):
+        for account in sorted(accounts.keys() - self._refused):
             if stop is not None and stop.is_set():
                 return
-            asked = self._asked.get(cli)
-            if asked is not None and cli not in hit and now_ts() - asked < self.interval_s:
+            host, cli = account
+            asked = self._asked.get(account)
+            if asked is not None and account not in hit and now_ts() - asked < self.interval_s:
                 continue
-            self._asked[cli] = now_ts()
+            if host != self.host and (self.ask is None or self._read_by_another(account)):
+                continue
+            self._asked[account] = now_ts()
             try:
-                found = self.read(cli, self.cwd)
+                found = self.read(cli, self.cwd) if host == self.host else self._ask_host(accounts[account], host, cli)
             except SpentTokens:
-                self._refused.add(cli)
-                print(f"dasteam managed serve: {cli} ran a model turn for its usage report; not asked again",
-                      file=sys.stderr, flush=True)
+                self._refuse(account, f"{cli} on {host} ran a model turn for its usage report")
+                continue
+            except NoLimitsCommand:
+                self._refuse(account, f"{host} runs older dasteam code, without `managed limits` ({cli})")
                 continue
             if found is not None:
+                self._wrote[account] = read_at = now_ts()
                 self.store.report_service(
-                    name=f"{PREFIX}{self.host}:{cli}", fresh_s=LIMITS_KEPT_S,
-                    data={"host": self.host, "cli": cli, "limits": found, "read_at": now_ts()})
+                    name=f"{PREFIX}{host}:{cli}", fresh_s=LIMITS_KEPT_S,
+                    data={"host": host, "cli": cli, "limits": found, "read_at": read_at})
+
+    def _ask_host(self, topics: list[str], host: str, cli: str) -> list[dict[str, Any]] | None:
+        """Through the first of `topics` that lists `host` as an ssh host; None when none does."""
+        assert self.ask is not None
+        for topic in topics:
+            try:
+                return self.ask(topic, host, cli)
+            except UsageError:
+                continue
+        return None
+
+    def _read_by_another(self, account: tuple[str, str]) -> bool:
+        """Whether that host's own bridge, or another team's, read `account` within the interval."""
+        for row in self.store.current_services(prefix=PREFIX):
+            if (row.get("host"), row.get("cli")) == account:
+                read_at = float(row.get("read_at") or 0.0)
+                return read_at != self._wrote.get(account) and abs(now_ts() - read_at) < self.interval_s
+        return False
+
+    def _refuse(self, account: tuple[str, str], why: str) -> None:
+        self._refused.add(account)
+        print(f"dasteam managed serve: {why}; not asked again", file=sys.stderr, flush=True)
 
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():

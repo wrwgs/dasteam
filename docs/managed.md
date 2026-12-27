@@ -302,7 +302,7 @@ Unmanaged sessions in plain terminals have no tmux pane for the bridge to read a
 
 ### Account limits
 
-The bridge asks each CLI that has a managed member on its host how much of its account's limits is used: every 5 minutes, and at once when such a member goes down at a usage limit. It asks through the CLI's own interface, without a model turn, a session or a settings change, one CLI at a time and for at most 20 seconds:
+The bridge asks each CLI that has a managed member on its host how much of its account's limits is used: every 5 minutes, and at once when such a member goes down at a usage limit. It asks through the CLI's own interface, without a model turn, a session or a settings change, one CLI at a time and for at most 20 seconds. A member with an execution host uses that host's login, so the bridge has that host ask (below).
 
 | CLI | Asked with |
 |---|---|
@@ -313,7 +313,8 @@ The bridge asks each CLI that has a managed member on its host how much of its a
 - **Stored** per host and CLI, each reading over the last: every window's name (`5h`, `week`, or the CLI's own), percentage used, reset time and the models it covers. No account name, id or token.
 - **Shown** in the member's hover card and its terminal card's header: the most used window (`week 82 % · resets Tue 09:00`), amber from 80%, red from 95%; the others are its tooltip. The roster has a mark beside the level from 80%. Nothing is shown when no reading of the last 20 minutes is known.
 - **Alert** `account_limit` at 90% ([monitor.md](monitor.md)).
-- **Not covered:** a member with an execution host or a gateway (`--proxy`), whose account the bridge cannot ask for. Two hosts signed in to one account are two accounts here, so each alerts.
+- **Execution hosts:** for each (host, CLI) of members with a host, the bridge runs `dasteam managed limits --cli CLI` there over their ssh login (no password prompt, 5 s to connect, 30 s in all, at most 1 MiB of answer), only for a host in the team's `ssh_hosts`. That command prints one JSON line and needs no store. The answer is checked again here and stored for that host. No ask while a reading of that account from another bridge (that host's own, or another team's) is under 5 minutes old, also after a usage limit. A host with older dasteam code, without the command, is not asked again until the bridge restarts: update execution hosts first.
+- **Not covered:** a member behind a gateway (`--proxy`), whose account the bridge cannot ask for. Two hosts signed in to one account are two accounts here, so each alerts.
 - A CLI that answers with a model turn (a version without the command) is not asked again until the bridge restarts.
 
 ## Out of scope

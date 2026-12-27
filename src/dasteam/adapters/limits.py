@@ -28,6 +28,7 @@ LIMITS_TIMEOUT_S = 20.0
 # What one CLI's answer may hold: windows kept, and the length of a window's or scope's name.
 LIMITS_MAX = 20
 NAME_MAX = 40
+RESETS_MAX = 1e11  # epoch seconds, some 3000 years ahead
 
 
 class SpentTokens(Exception):
@@ -57,13 +58,58 @@ def iso_time(value: Any) -> float | None:
 
 def limit(window: Any, used_percent: Any, resets_at: float | None, scope: Any = None) -> dict[str, Any] | None:
     """One limit, or None when its window or percentage is not one."""
-    if not isinstance(window, str) or not (name := sanitize_line(window, max_len=NAME_MAX)):
+    if not isinstance(window, str) or not (name := _name(window)):
         return None
-    if isinstance(used_percent, bool) or not isinstance(used_percent, (int, float)) or not math.isfinite(used_percent):
+    if (used := _number(used_percent)) is None:
         return None
-    covers = sanitize_line(scope, max_len=NAME_MAX) if isinstance(scope, str) else ""
-    return {"window": name, "used_percent": round(max(0.0, float(used_percent)), 1), "resets_at": resets_at,
+    covers = _name(scope) if isinstance(scope, str) else ""
+    return {"window": name, "used_percent": round(max(0.0, used), 1), "resets_at": resets_at,
             "scope": covers or None}
+
+
+def _name(text: str) -> str:
+    """A window's or scope's name as stored: one printable line, without what UTF-8 cannot hold."""
+    return sanitize_line(text.encode("utf-8", "ignore").decode("utf-8"), max_len=NAME_MAX)
+
+
+def _number(value: Any) -> float | None:
+    """A finite JSON number as a float; None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def reply_line(cli: str, cwd: Path) -> str:
+    """What `dasteam managed limits` prints: this host's answer for `cli`, as one JSON line."""
+    try:
+        return json.dumps({"limits": read_limits(cli, cwd)})
+    except SpentTokens:
+        return json.dumps({"spent": True})
+
+
+def parse_reply(data: bytes) -> list[dict[str, Any]] | None:
+    """Another host's `reply_line`, checked like a CLI's own answer (it is another machine's output):
+    the limits, or None when they are not known. Raises `SpentTokens` when that host says so."""
+    try:
+        reply = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(reply, dict):
+        return None
+    if reply.get("spent") is True:
+        raise SpentTokens
+    found = []
+    for w in dicts(reply.get("limits")):
+        resets_at = _number(w.get("resets_at"))
+        # A time no calendar holds would break whoever formats it.
+        if resets_at is not None and not 0 < resets_at < RESETS_MAX:
+            resets_at = None
+        found.append(limit(w.get("window"), w.get("used_percent"), resets_at, w.get("scope")))
+    return kept(found)
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:

@@ -2991,7 +2991,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
     publisher.start()
     if isinstance(bridge, HostBridge):
         # A daemon thread, not joined: a CLI it waits for ends by itself.
-        poller = LimitPoller(store, bridge.host, config.home)
+        poller = LimitPoller(store, bridge.host, config.home, ask=Managed(store, config).remote_limits)
         threading.Thread(target=poller.run, args=(bridge.stop,), name="managed-limits", daemon=True).start()
     who = "file-only" if file_only else f"teams: {', '.join(bridge.bridges) or 'none yet'}"
     try:
