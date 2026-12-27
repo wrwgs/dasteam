@@ -7434,7 +7434,11 @@ function termChatNorm(text) {
 // same pattern (TERM_PATH_RE, termIsPath), made by pattern alone. `ctx` is one message's state: a name
 // without a directory part resolves beside the nearest earlier path of the message that has one (an
 // anchored path, a relative one that names a file, or one followed by `/`, which is the directory).
-// The one addition to the terminal's rule: the end of a tag (`</b>`) is no path.
+// Two additions to the terminal's rule, for prose: the end of a tag (`</b>`) is no path, and neither is
+// what has no extension and is two plain words or numbers with one slash (`and/or`, `1/2`) or a lone
+// `/word` (a slash command, `/model`). With an extension, from `~/`, `./` or `../`, from `/` with a
+// second part, or with two or more slashes it is a path.
+const termChatIsPath = raw => /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(raw) || /^(?:~|\.{1,2})\//.test(raw) || raw.split("/").length !== 2;
 // Returns the text's pieces, strings and `{text, path, at}` links, or null when it has no link.
 const CHAT_LINK_MAX = 400000;
 function termChatPathParts(text, ctx) {
@@ -7454,7 +7458,7 @@ function termChatPathParts(text, ctx) {
   let parts = null, last = 0;
   for (const m of text.matchAll(TERM_PATH_RE)) {
     const raw = m[1].replace(/[.,;:]+$/, "");
-    if (!termIsPath(raw) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
+    if (!termIsPath(raw) || !termChatIsPath(raw) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
     const at = m[2] ? Number(m[2]) : null, len = at ? m[0].length : raw.length;
     let path = raw;
     if (raw.includes("/")) {
