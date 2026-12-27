@@ -2864,6 +2864,7 @@ class _MemWalk:
         half = self.CHUNK // 2
         self.chunks = [_WalkChunk(ends[i:i + half], loads[i:i + half]).sums() for i in range(0, len(ends), half)]
         self.times = sorted({e.at_s for e in ends})
+        self.steps: dict[int, tuple[float, float, int, _MemLoad]] = {}  # `step`, until the next `add`
         self._total()
 
     def __len__(self) -> int:
@@ -2886,6 +2887,7 @@ class _MemWalk:
 
     def add(self, end: _WorkEnd) -> None:
         """Add one end, after those at the same time."""
+        self.steps.clear()
         load = _MemLoad.one(end.mem_item, end.part, self.pf, end.family)
         t = bisect.bisect_left(self.times, end.at_s)
         if t == len(self.times) or self.times[t] != end.at_s:
@@ -2908,7 +2910,14 @@ class _MemWalk:
 
     def step(self, n: int) -> tuple[float, float, int, _MemLoad]:
         """Step `n` (0: now, else after the `n`-th distinct end): when it is, the room, how many
-        shards are left and their load."""
+        shards are left and their load. Kept until the next end is added: the searches of the
+        candidates between two placements on a host begin at the same steps."""
+        got = self.steps.get(n)
+        if got is None:
+            got = self.steps[n] = self._step(n)
+        return got
+
+    def _step(self, n: int) -> tuple[float, float, int, _MemLoad]:
         if not self.chunks:
             return 0.0, self.room_gib, 0, _MemLoad()
         at_s = self.times[n - 1] if n else 0.0
@@ -3800,6 +3809,12 @@ class _Placement:
     placed_cores: dict[str, float] = field(default_factory=dict)
     # Per host: sorted `(end_s, cores)` of running shards and earlier placements (`_cores_wait_s`).
     core_ends: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
+    # Per host: the cores free now and after each of `core_ends`, until the next placement there (`_free_cores`).
+    free_cores: dict[str, list[float]] = field(default_factory=dict)
+    # Per host: when each pack asked of it would finish, until the next placement there (`_pack_s`).
+    pack_ends: dict[str, dict[tuple[str, str], float | None]] = field(default_factory=dict)
+    # Per host: the first and the last predicted end of its running shards (`_running_ends`).
+    running_ends: dict[str, tuple[float, float]] = field(default_factory=dict)
     # Per host: the memory over the ends of its running shards and the earlier placements (`_memory_walk`).
     memory_walks: dict[str, _MemWalk] = field(default_factory=dict)
     # The placement of each candidate placed.
@@ -3809,9 +3824,10 @@ class _Placement:
     # The builds requested in this pass, and the packs asked, by when done.
     in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
     packs_in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
-    # Memos: `_builds_before`, and each job's shard specs and build shards (`_facts`).
+    # Memos: `_builds_before`, each job's shard specs and build shards (`_facts`), and the builds that travel.
     before_memo: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
     job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = field(default_factory=dict)
+    travels: dict[tuple[str, str], bool] = field(default_factory=dict)  # `outputs_travel` of each build (`_fetch_s`)
     # The builds missing for each shard placed where they are not (`_ready_s`).
     missing: dict[tuple[str, str], dict[str, tuple[float, str | None]]] = field(default_factory=dict)
 
@@ -3897,6 +3913,33 @@ class _Placement:
         if not math.isinf(end_s):
             self._memory_walk(w).add(_WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name), family=c.key_family))
             bisect.insort(self._core_ends(w), (end_s, c.est_on(w.name).cores))
+            self._host_changed(w)
+
+    def _host_changed(self, w: _WorkerState) -> None:
+        """Forget what was kept of `w` as it was before a placement there."""
+        self.free_cores.pop(w.host, None)
+        self.pack_ends.pop(w.host, None)
+
+    def _free_cores(self, w: _WorkerState) -> list[float]:
+        """The cores free on `w` now, beside what runs and was placed there, and after each of its
+        `_core_ends`. Every candidate asks each host for them and a placement changes one host's, so
+        they are summed again only after one there. They are always summed whole, in the order of the
+        ends: sums kept over parts of the list would add the cores in another order, and rounding
+        would then decide the shards that need exactly what is free."""
+        got = self.free_cores.get(w.host)
+        if got is None:
+            got = self.free_cores[w.host] = list(itertools.accumulate(
+                map(operator.itemgetter(1), self._core_ends(w)),
+                initial=w.cpu_avail_raw - self.placed_cores.get(w.host, 0.0)))
+        return got
+
+    def _running_ends(self, w: _WorkerState) -> tuple[float, float]:
+        """The first (infinity: none) and the last (0: none) predicted end of the shards running on `w`."""
+        got = self.running_ends.get(w.host)
+        if got is None:
+            ends = [r.remaining_s(self.plan.now) for r in w.running]
+            got = self.running_ends[w.host] = (min(ends, default=math.inf), max(ends, default=0.0))
+        return got
 
     def _ahead(self, w: _WorkerState) -> float:
         got = self.ahead.get(w.host)
@@ -3914,6 +3957,7 @@ class _Placement:
         e = c.est_on(w.name)
         self.ahead[w.host] = self._ahead(w) + e.cores * e.expected_s
         self.placed_cores[w.host] = self.placed_cores.get(w.host, 0.0) + e.cores
+        self._host_changed(w)
 
     def _cores_wait_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The wait for `c`'s cores on `w`: 0 when its cores are free now beside what runs there
@@ -3930,25 +3974,21 @@ class _Placement:
         events = self._core_ends(w)
         if not events:
             return self._drain_s(w)
-        # The cores free after each end, summed in the order of the ends: every candidate asks each
-        # host, so the sums are made by `accumulate`, not by a loop here. No sums are kept over parts
-        # of the list, though that would pass most ends at once: they would add the cores in another
-        # order, and rounding would then decide the shards that need exactly what is free.
-        free = list(itertools.accumulate(map(operator.itemgetter(1), events), initial=w.cpu_avail_raw - placed))
+        free = self._free_cores(w)
         i = bisect.bisect_left(free, need, 1)
         return max(0.0, events[i - 1][0]) if i < len(free) else max(events[-1][0], self._drain_s(w))
 
     def _floor_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
         not_before = self.plan._writes_wait(c, w.host)
-        ends = [r.remaining_s(self.plan.now) for r in w.running]
+        first_s, last_s = self._running_ends(w)
         if _backpressure_holds(w.backpressure, c):
-            not_before = max(not_before, min(ends, default=math.inf))
+            not_before = max(not_before, first_s)
         if w.exclusive_running > 0:
-            return max(not_before, max(ends, default=0.0))
+            return max(not_before, last_s)
         if not self.plan._usable(w, c):  # draining for an exclusive shard ahead of `c`
             assert self.plan.drain_lead is not None
-            return max(not_before, max(ends, default=0.0) + self.plan.drain_lead.est_on(w.name).expected_s)
+            return max(not_before, last_s + self.plan.drain_lead.est_on(w.name).expected_s)
         return not_before
 
     def _builds_before(self, job_id: str, sid: str) -> frozenset[str]:
@@ -4042,6 +4082,9 @@ class _Placement:
             row = self.build_rows.get((job_id, b, src))
             if row is None or not row.get("source"):
                 return None
+            got = self.shard_cands.get((job_id, sid))
+            if got is not None:  # made before: `_shard_cand` returns it whatever the spec
+                return got
             spec = archive_row_spec(specs, b, host, src, job_roots(self.plan.jobs_by_id[job_id]["manifest"]),
                                     str(row["source"]), row.get("out_bytes"))
         return self._shard_cand(job_id, sid, spec)
@@ -4058,7 +4101,15 @@ class _Placement:
     def _pack_s(self, job_id: str, b: str, src: str) -> float | None:
         """When an unstarted pack of `b`'s outputs on `src` finishes: its wait on `src` (cores,
         admission floor, memory) plus its predicted duration there, or infinity when `src` cannot
-        admit it."""
+        admit it. Every shard after `b` asks for it on each host without `b`: it is kept until the
+        next placement on `src`."""
+        kept = self.pack_ends.setdefault(src, {})
+        if (job_id, b) not in kept:
+            kept[(job_id, b)] = self._pack_end_s(job_id, b, src)
+        return kept[(job_id, b)]
+
+    def _pack_end_s(self, job_id: str, b: str, src: str) -> float | None:
+        """`_pack_s`, computed anew."""
         pcand = self._archive_cand(job_id, b, src, src)
         if pcand is None:
             return None
@@ -4074,8 +4125,13 @@ class _Placement:
         """The host build `b`'s outputs may be fetched from to `host`, when their archive is
         packed (0 packed, a running pack's remaining time, else its source-host wait plus pack
         estimate, `_pack_s`) and the fetch's estimate on `host`; None when none may."""
-        if self.plan.fetch_from is None or not outputs_travel(self._facts(job_id)[0][b],
-                                                              job_roots(self.plan.jobs_by_id[job_id]["manifest"])):
+        if self.plan.fetch_from is None:
+            return None
+        travels = self.travels.get((job_id, b))
+        if travels is None:
+            travels = self.travels[(job_id, b)] = outputs_travel(
+                self._facts(job_id)[0][b], job_roots(self.plan.jobs_by_id[job_id]["manifest"]))
+        if not travels:
             return None
         got = self.plan.fetch_from(job_id, b, host)
         if got is None:
@@ -4181,6 +4237,7 @@ class _Placement:
         there are the hold while they wait (`_Hold`)."""
         if c.builds_in_s <= 0.0 or c.target is None:
             return
+        self.pack_ends.clear()  # picking may have changed the hosts since the pass
         host = c.target
         asked = {b: m for b, m in self.missing.get((c.job_id, c.shard_id), {}).items()
                  if (c.job_id, b, host) not in self.in_flight}
