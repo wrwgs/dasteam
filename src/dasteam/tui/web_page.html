@@ -1377,7 +1377,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
 .tchat button.tchat-send:disabled { opacity: .45; cursor: default; }
-/* Prompt history (docs/dashboard.md, "Prompt history"): the line that says where stepping is, and the
+/* Prompt history (docs/dashboard.md): the line that says where stepping is, and the
    list over the composer. The list is the file explorer's kind of popover: the same surface, edge,
    shadow and rows; it grows upward from the composer's top edge and is as wide as it. */
 .tchat-composer { position: relative; }
@@ -8417,7 +8417,7 @@ function termChatSend(c) {
   c.chatInput.value = "";
   termChatComposerSync(c);
   const nowMs = termChatNow(c) * 1000;
-  termChatHistAdd(c, text, nowMs);
+  if (c.chatHist) termChatHistAdd(c, text, nowMs);
   if (!c.chatQueued) c.chatQueued = [];
   c.chatQueued.push({ text: termChatNorm(text), at: nowMs, since: nowMs, state: c.chatWorking && termChatCaps(c).queues ? "queued" : "sending", local: true, confirmed: false, requeue: false });
   c.chatStick = true;
@@ -8878,7 +8878,7 @@ async function termPromptKeep(c) {
   }
   if (c.prompt === p) termPromptClose(c);
 }
-// Prompt history in the composer (docs/dashboard.md, "Prompt history"). The history of a card is the
+// Prompt history in the composer (docs/dashboard.md). The history of a card is the
 // prompts a person sent to that member, oldest first: what this browser sent from the composer (kept
 // in localStorage) merged by time with the typed prompts of the loaded transcript, so it also holds
 // what was typed in the terminal or sent from another browser. Mail, notices and task notifications
@@ -8890,8 +8890,7 @@ const CHAT_HIST_ROWS = 8;         // rows the list shows before it scrolls (its 
 const CHAT_HIST_WIDE_PX = 520;    // a card at least this wide names the history keys in its hint
 // The key that opens the list: one that no browser uses for itself.
 const CHAT_HIST_LIST_KEY = { key: "ArrowUp", alt: true, label: "Alt+↑" };
-const CHAT_HINT_TEXT = "Enter sends · Shift+Enter new line";
-const CHAT_HIST_HINT_TEXT = CHAT_HINT_TEXT + " · ↑ history · " + CHAT_HIST_LIST_KEY.label + " search";
+const CHAT_HIST_HINT_TEXT = " · ↑ history · " + CHAT_HIST_LIST_KEY.label + " search";  // after the composer's own hint
 const CHAT_HIST_BUTTON_TEXT = "Search prompt history (" + CHAT_HIST_LIST_KEY.label + ")";
 const CHAT_HIST_PLACEHOLDER = "Search prompt history";
 const CHAT_HIST_LIST_HINT_TEXT = "↑↓ select · Enter inserts · Esc closes";
@@ -9207,11 +9206,12 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
 function termChatHistHint(c, width) {
   if (typeof width === "number") c.chatHistWide = width >= CHAT_HIST_WIDE_PX;
   if (!c.chatHint) return;
-  c.chatHint.textContent = c.chatHist && c.chatHist.search ? CHAT_HIST_LIST_HINT_TEXT : c.chatHistWide ? CHAT_HIST_HINT_TEXT : CHAT_HINT_TEXT;
+  c.chatHint.textContent = c.chatHist && c.chatHist.search ? CHAT_HIST_LIST_HINT_TEXT : c.chatHistHint + (c.chatHistWide ? CHAT_HIST_HINT_TEXT : "");
 }
 // The history's parts of the composer: `button` beside the Mic, `info` left of the hint, `list` over the box.
 function termChatHistMount(c) {
   c.chatHist = { step: null, search: null, miss: null };
+  c.chatHistHint = c.chatHint ? c.chatHint.textContent : "";  // the composer's own hint
   c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT, "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
     "aria-expanded": "false", onclick: () => {
       if (c.chatHist.search) termChatHistClose(c, true); else termChatHistOpen(c);
@@ -9290,7 +9290,7 @@ function termChatMount(c) {
     placeholder: "Message " + (c.name || ""),
     oninput: () => termChatComposerSync(c),
     onkeydown: ev => {
-      if (termChatHistKeydown(c, ev)) return;
+      if (c.chatHist && termChatHistKeydown(c, ev)) return;
       if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (termChatPrimaryMode(c) === "send") termChatSend(c); }
     } });
   const support = typeof speechSupport === "function" && typeof window !== "undefined" ? speechSupport() : { why: "" };
@@ -9304,9 +9304,9 @@ function termChatMount(c) {
   c.chatMicTime = el("span", { text: "0:00" });
   c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
   c.chatMicInfo.hidden = true;
-  c.chatHint = el("span", { class: "tchat-hint", text: CHAT_HINT_TEXT });
+  c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
   // The prompt history (termChatHistMount): its button, the line that says where stepping is, its list.
-  const hist = termChatHistMount(c);
+  const hist = typeof termChatHistMount === "function" ? termChatHistMount(c) : { button: null, info: null, list: null };
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
   // The prompt.md card lies over the whole pane (it is placed, not in the pane's flow).
   c.chatPane = el("div", { class: "tchat", hidden: true }, ...prompt.pane,
