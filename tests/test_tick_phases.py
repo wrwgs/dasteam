@@ -449,6 +449,7 @@ class TestSummaries(_Phases):
         self.assertEqual(len(ticks), 2)
         for tick in ticks:
             self.assertEqual(tick["waits"], {"mem": 1})
+            self.assertEqual((tick["placed_touched"], tick["placed_started"]), (1, 0))
             self.assertEqual(list(tick["phase_cpu_ms"]), list(tick["phase_ms"]))
             self.assertEqual(set(tick["fn_ms"]), {"_Placement.run", "_aged_hold", "_fair_share"})
             for wall, cpu, calls in tick["fn_ms"].values():
@@ -467,6 +468,7 @@ class TestSummaries(_Phases):
             self.disp.tick()
         [tick] = self.events("tick")
         self.assertEqual(tick["started"], 1)
+        self.assertEqual((tick["placed_touched"], tick["placed_started"]), (1, 1))
         fn_ms = tick["fn_ms"]
         outside = {"probes", "worker_views", "read_jobs", "shared_builds", "estimator", "fetch_sources", "candidates",
                    "admission", "drop_too_large", "placement_facts", "host_waits", "starts", "asks", "withdrawals", "failures"}
@@ -480,6 +482,7 @@ class TestSummaries(_Phases):
     def test_a_tick_with_nothing_ready_times_no_function(self) -> None:
         self.disp.tick()
         self.assertEqual(self.events("tick")[0]["fn_ms"], {})
+        self.assertNotIn("placed_touched", self.events("tick")[0])
 
     def test_waits_are_logged_and_kept_and_the_tick_is_published(self) -> None:
         job = self.submit(_spec("a"))
