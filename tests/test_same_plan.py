@@ -174,7 +174,32 @@ def same(test: unittest.TestCase, got: dict[str, Any], want: dict[str, Any], msg
     for key, plain in want["placed"].items():
         test.assertEqual(*rows(got["placed"][key], plain, key), f"{msg}: {key}")
     test.assertEqual([x[:4] for x in got["starts"]], [x[:4] for x in want["starts"]], msg)
-    for what in want.keys() - {"placed", "starts"}:  # a start's placement is its row of `placed`
+    # What a shard in a tail waits for beside its builds is told by its lower bound.
+    in_tail = {k for k, row in got["placed"].items() if row["host"] in row.get("least", ()) or "start_s" not in row}
+    start_whys, other_why = {"cpu", "mem", "floor", "host-build"}, False
+    for key, why in want["blocked_reasons"].items():
+        if got["blocked_reasons"].get(key) != why:
+            other_why = True
+            test.assertIn(key, in_tail, f"{msg}: {key}: {got['blocked_reasons'].get(key)} for {why}")
+            test.assertLessEqual({got["blocked_reasons"].get(key), why}, start_whys, f"{msg}: {key}")
+
+    def waits(res: dict[str, Any]) -> dict[str, Any]:
+        """The summary of the waits, those reasons counted as one when some differ."""
+        if not other_why:
+            return res["host_waits"]
+        hosts = {h: {**e, "why": {k: v for k, v in e["why"].items() if k not in start_whys},
+                     "start_whys": sum(v[0] for k, v in e["why"].items() if k in start_whys)}
+                 for h, e in res["host_waits"]["hosts"].items()}
+        return {**res["host_waits"], "hosts": hosts}
+
+    test.assertEqual(waits(got), waits(want), msg)
+    test.assertEqual(got["blocked_reasons"].keys(), want["blocked_reasons"].keys(), msg)
+    test.assertEqual(got["asked_by"].keys(), want["asked_by"].keys(), msg)
+    for ask, by in got["asked_by"].items():
+        if not by.get("least"):
+            test.assertEqual(by, want["asked_by"][ask], f"{msg}: {ask}")
+    # a start's placement is its row of `placed`
+    for what in want.keys() - {"placed", "starts", "blocked_reasons", "asked_by", "host_waits"}:
         test.assertEqual(got[what], want[what], f"{msg}: {what}")
     return marked
 
@@ -475,6 +500,20 @@ class TestSeededPlans(unittest.TestCase):
             "cores fit but for rounding": 20, "memory decides": 100, "memory decides a pack": 10,
             "admission not monotone": 1, "marked at once": 500}.items() if seen[what] < least}
         self.assertEqual(few, {}, dict(seen))
+
+    def test_the_timers_change_no_plan(self) -> None:
+        """A plan with its functions timed is the one without; each part's calls are what it did."""
+        cases = [lambda seed=seed: case(seed) for seed in range(60)] + [lambda: one_host_backlog(600), lambda: backlog(300)]
+        seen: collections.Counter[str] = collections.Counter()
+        for i, make in enumerate(cases):
+            fn_ms: dict[str, list[float]] = {}
+            with self.subTest(case=i):
+                self.assertEqual(decided(plan(**make(), fn_ms=fn_ms)), decided(plan(**make())))
+            for name, (wall, cpu, calls) in fn_ms.items():
+                self.assertGreaterEqual(min(wall, cpu), 0.0)
+                seen[name] += int(calls)
+        for name in ("estimates", "ready_times", "memory_walk", "core_sums", "memory_search", "tail", "tail_left"):
+            self.assertGreater(seen[name], 0, name)
 
     def test_why_no_host_takes_a_shard_is_a_label_only(self) -> None:
         """What `_Plan._no_host_reason` says decides nothing: with any other word in its place, every

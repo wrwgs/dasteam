@@ -457,6 +457,26 @@ class TestSummaries(_Phases):
             self.assertGreaterEqual(min(tick["phase_cpu_ms"].values()), 0.0)
             self.assertLessEqual(sum(wall for wall, _, _ in tick["fn_ms"].values()), tick["phase_ms"]["plan_and_start"] + 0.01)
 
+    def test_a_slow_tick_logs_the_parts_of_plan_and_start(self) -> None:
+        self.store.set_queue_meta("q", worker_state_key("w1"), {
+            "cpu_budget": 8.0, "avail_room_gib": 64.0, "checkouts": {"url": "http://x"}, "units": {}, "receipts": {}})
+        self.store.submit_job(queue_name="q", who="alice", team="default", prio="medium", manifest={
+            "workspace": WS, "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS, "writes": {}},
+            "shards": [_spec("a")]})
+        with patch("dasteam.queue.dispatcher.SLOW_TICK_MS", 0.0):
+            self.disp.tick()
+        [tick] = self.events("tick")
+        self.assertEqual(tick["started"], 1)
+        fn_ms = tick["fn_ms"]
+        outside = {"probes", "worker_views", "read_jobs", "shared_builds", "estimator", "fetch_sources", "candidates",
+                   "admission", "drop_too_large", "placement_facts", "host_waits", "starts", "asks", "withdrawals", "failures"}
+        placement = {"ready_times", "memory_walk", "memory_search", "tail_left"}
+        top = outside | {"_Placement.run", "_aged_hold", "_fair_share"}
+        self.assertEqual(set(fn_ms), top | placement | {"estimates", "events"})
+        self.assertEqual(fn_ms["events"][2], 1)  # its `start`; the tick's own come after the phase
+        self.assertEqual(fn_ms["tail_left"], [0.0, 0.0, 0])
+        self.assertLessEqual(sum(fn_ms[name][0] for name in top), tick["phase_ms"]["plan_and_start"] + 0.05)
+
     def test_a_tick_with_nothing_ready_times_no_function(self) -> None:
         self.disp.tick()
         self.assertEqual(self.events("tick")[0]["fn_ms"], {})

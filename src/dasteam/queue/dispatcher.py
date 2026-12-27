@@ -82,6 +82,7 @@ from .scheduler import (
     job_terminal_state,
     pick_memory_victim,
     plan,
+    _timed,
     mem_model_summary,
     running_charge,
     run_host,
@@ -95,6 +96,9 @@ from .worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
+# A longer tick logs the times of all parts of `plan_and_start` (`fn_ms`), any other only these.
+SLOW_TICK_MS = 1000.0
+FN_MS_ALWAYS = frozenset({"_Placement.run", "_aged_hold", "_fair_share"})
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
 # many ticks (docs/scheduling.md, "Why a machine takes no work").
 HOST_WAITS_EVERY_TICKS = 6
@@ -1354,7 +1358,8 @@ class Dispatcher:
 
     def _ask_builds(self, jobs_by_id: dict[str, dict[str, Any]], asked: list[tuple[str, str, str]],
                     now: float, fetch: dict[tuple[str, str, str], str] | None = None,
-                    since: dict[tuple[str, str, str], float] | None = None) -> None:
+                    since: dict[tuple[str, str, str], float] | None = None,
+                    asked_by: dict[tuple[str, str, str], dict[str, Any]] | None = None) -> None:
         """Run each build a placement needs on a host that has not got its outputs (the plan's
         `host_builds`) there: its instance row `B@H` is made ready (added, or, after an earlier run
         whose outputs are gone, ready again), to start like any shard on that host, and its
@@ -1364,7 +1369,9 @@ class Dispatcher:
         rows carry the source identity of the outputs on S (`archive_source`): their specs do not
         depend on S's `build_hosts` row (`shard_specs`). Each is as old as the oldest shard that
         waits for it (`since`, the plan's `wanted_since`), not as this ask: it is ordered and ages
-        as that shard, also after it was withdrawn and asked for again."""
+        as that shard, also after it was withdrawn and asked for again. `asked_by`: for the log only,
+        the plan's."""
+        asks = asked_by or {}
         fetch, since = fetch or {}, since or {}
         by_job: dict[str, list[tuple[str, str]]] = {}
         for job_id, build, host in asked:
@@ -1423,7 +1430,8 @@ class Dispatcher:
                 self._asked_at[(job_id, iid)] = now
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
                                   host=host, shard=iid,
-                                  **({"via": f"fetch:{src}"} if src is not None else {}))
+                                  **({"via": f"fetch:{src}"} if src is not None else {}),
+                                  **asks.get((job_id, build, host), {}))
             if shards or builds:
                 self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
                 self._tick_again = True  # the next plan starts them
@@ -3385,10 +3393,33 @@ class Dispatcher:
                               host=host, builds=missing)
         return True
 
-    def _plan_and_start(self, st: TickState) -> None:
-        """3. The plan over the online workers, and the starts it admits."""
-        # 3. Run the pure 4-stage planner across the online workers and launch admitted shards
-        self._publish_probes()
+    def _start_planned(self, st: TickState, jobs_by_id: dict[str, dict[str, Any]]) -> None:
+        """Start what the plan admits, but the starts refused (`_refuses_start`)."""
+        # Every start passes here. The plan's `starts` become those not refused: the rest of
+        # the tick (withdrawals, waits, counts) sees a refused one as waiting.
+        planned, st.plan_res.starts = st.plan_res.starts, []
+        refused: dict[tuple[str, str], tuple[str, dict[str, str | None]]] = {}
+        for cand in planned:
+            j = jobs_by_id[cand.job_id]
+            if self._refuses_start(st, j, cand, refused):
+                continue
+            st.plan_res.starts.append(cand)
+            attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
+            key = (j["id"], cand.shard_id)
+            machine = str(cand.worker)
+            predicted, default = self.estimator.on_start(st.history, cand, key, st.now)
+            spec_run = self._dispatch_remote_shard(
+                j, cand, cand.bound_gib, machine, st.online_workers[machine], st.now, predicted, default)
+            st.next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
+            if cand.tree == "host" and machine in st.tree_jobs:
+                st.tree_jobs[machine].add(j["id"])
+            self.estimator.started(key, attempt_n, machine, predicted)
+            st.accounts.aged_dispatches += 1
+            st.started_n += 1
+        self._refused_starts = refused
+
+    def _worker_views(self, st: TickState) -> list[WorkerView]:
+        """The online workers as the plan sees them; their capabilities also in `st.worker_caps`."""
         # Each online worker's capabilities: what it found by the current probes (else none yet).
         st.worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in st.online_workers.items()}
         worker_views: list[WorkerView] = []
@@ -3416,12 +3447,24 @@ class Dispatcher:
                     only=frozenset(wstate.get("only") or ()),
                 )
             )
+        return worker_views
 
-        st.active_jobs = self.store.tick_jobs(queue_name=self.queue_name, limit=TICK_JOBS)
+    def _plan_and_start(self, st: TickState) -> None:
+        """3. The plan over the online workers, and the starts it admits."""
+        with self.events.timed(self._fn_ms.setdefault("events", [0.0, 0.0, 0])):
+            self._plan_and_start_timed(st)
+
+    def _plan_and_start_timed(self, st: TickState) -> None:
+        """`_plan_and_start`; its parts are timed for the tick event (`_fn_ms`)."""
+        # 3. Run the pure 4-stage planner across the online workers and launch admitted shards
+        fn_ms = self._fn_ms
+        _timed(fn_ms, "probes", self._publish_probes)
+        worker_views = _timed(fn_ms, "worker_views", self._worker_views, st)
+        st.active_jobs = _timed(fn_ms, "read_jobs", self.store.tick_jobs, queue_name=self.queue_name, limit=TICK_JOBS)
         self._note_held(st.active_jobs, st.worker_states)
         active = {j["id"] for j in st.active_jobs}
         self._reached = {k: gib for k, gib in self._reached.items() if k[0] in active}
-        same_key_held = self._shared_builds(st.active_jobs, st.online_workers, st.now)
+        same_key_held = _timed(fn_ms, "shared_builds", self._shared_builds, st.active_jobs, st.online_workers, st.now)
         st.plan_jobs = st.active_jobs
         withheld = set(self._pending_remote_kills) | same_key_held
         if withheld:
@@ -3437,7 +3480,7 @@ class Dispatcher:
         # The tick plans on one source per predictor (`Estimator.prepare`).
         st.est_stats = {}
         plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in st.plan_jobs for s in j["shards"]}
-        self.estimator.prepare(st.history, st.now, plan_attempts, st.est_stats)
+        _timed(fn_ms, "estimator", self.estimator.prepare, st.history, st.now, plan_attempts, st.est_stats)
 
         # A running build's predicted remaining time, as the running shard that builds it counts it.
         remaining = {(r.job_id, r.shard_id): r.remaining_s(st.now) for r in st.running_views}
@@ -3451,13 +3494,13 @@ class Dispatcher:
             hold_allow=st.hold_allow if not st.drain else set(),
             workers=worker_views,
             estimate=self.estimator.estimate,
-            fetch_from=self._fetch_from(st.plan_jobs, remaining, st.online_workers),
+            fetch_from=_timed(fn_ms, "fetch_sources", self._fetch_from, st.plan_jobs, remaining, st.online_workers),
             reached=self._reached,
             hosts_away=any(w not in st.online_workers and st.now - float(ws.get("_updated_at") or 0.0) <= ROOM_WINDOW_S
                            for w, ws in st.worker_states.items()),
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
             planned=self._planned,
-            fn_ms=self._fn_ms,
+            fn_ms=fn_ms,
             # Read from the store only when a job is pinned.
             pin_told=self._pin_mailed_ids() if any((j["manifest"] or {}).get("pin") for j in st.plan_jobs) else (),
         )
@@ -3472,33 +3515,13 @@ class Dispatcher:
         jobs_by_id = {j["id"]: j for j in st.active_jobs}
         st.started_n = 0
         if not st.drain:
-            # Every start passes here. The plan's `starts` become those not refused: the rest of
-            # the tick (withdrawals, waits, counts) sees a refused one as waiting.
-            planned, st.plan_res.starts = st.plan_res.starts, []
-            refused: dict[tuple[str, str], tuple[str, dict[str, str | None]]] = {}
-            for cand in planned:
-                j = jobs_by_id[cand.job_id]
-                if self._refuses_start(st, j, cand, refused):
-                    continue
-                st.plan_res.starts.append(cand)
-                attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
-                key = (j["id"], cand.shard_id)
-                machine = str(cand.worker)
-                predicted, default = self.estimator.on_start(st.history, cand, key, st.now)
-                spec_run = self._dispatch_remote_shard(
-                    j, cand, cand.bound_gib, machine, st.online_workers[machine], st.now, predicted, default)
-                st.next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
-                if cand.tree == "host" and machine in st.tree_jobs:
-                    st.tree_jobs[machine].add(j["id"])
-                self.estimator.started(key, attempt_n, machine, predicted)
-                st.accounts.aged_dispatches += 1
-                st.started_n += 1
-            self._refused_starts = refused
-            self._ask_builds(jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch, st.plan_res.wanted_since)
-            self._withdraw_builds(jobs_by_id, st.plan_res.wanted, {(c.job_id, c.shard_id) for c in st.plan_res.starts},
-                                  st.now, st.plan_res.wanted_since)
-        self._fail_unbuildable(jobs_by_id, st.plan_res.build_failed, st.now)
-        self._fail_too_large(jobs_by_id, st.plan_res, st.now)
+            _timed(fn_ms, "starts", self._start_planned, st, jobs_by_id)
+            _timed(fn_ms, "asks", self._ask_builds, jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch,
+                   st.plan_res.wanted_since, st.plan_res.asked_by)
+            _timed(fn_ms, "withdrawals", self._withdraw_builds, jobs_by_id, st.plan_res.wanted,
+                   {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now, st.plan_res.wanted_since)
+        _timed(fn_ms, "failures", self._fail_unbuildable, jobs_by_id, st.plan_res.build_failed, st.now)
+        _timed(fn_ms, "failures", self._fail_too_large, jobs_by_id, st.plan_res, st.now)
         self._note_pin_waits(jobs_by_id, st.plan_res.pin_waits, st.now)
 
     def _publish_commands(self, st: TickState) -> None:
@@ -3710,7 +3733,9 @@ class Dispatcher:
         tick_ev["phase_ms"] = phase_ms
         cpu = list(self._tick_cpu_ns.items())
         tick_ev["phase_cpu_ms"] = {phase: (end - before) / 1_000_000 for (_, before), (phase, end) in zip(cpu, cpu[1:])}
-        tick_ev["fn_ms"] = {name: [round(wall, 3), round(cpu_ms, 3), calls] for name, (wall, cpu_ms, calls) in self._fn_ms.items()}
+        slow = tick_ev["duration_ms"] > SLOW_TICK_MS
+        tick_ev["fn_ms"] = {name: [round(wall, 3), round(cpu_ms, 3), calls]
+                            for name, (wall, cpu_ms, calls) in self._fn_ms.items() if slow or name in FN_MS_ALWAYS}
         self.events.event("tick", st.now, **tick_ev)
         return tick_summary
 

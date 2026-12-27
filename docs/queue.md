@@ -232,6 +232,16 @@ The `tick` event records `duration_ms`, the monotonic elapsed time from entering
 
 `phase_cpu_ms` gives, for the same phases, the CPU milliseconds of the thread the tick runs in (the whole tick runs in one). What a phase's `phase_ms` has above it, the tick spent waiting: for a core on a busy machine, for the interpreter's lock while another thread of the dispatcher held it, for the disk or the store. The CPU time of the dispatcher's other threads is not in it. `fn_ms` gives the time of the plan's longest functions, all within `plan_and_start`: `_Placement.run` (each ready shard's host), `_aged_hold` and `_fair_share`, each as `[elapsed ms, thread CPU ms, calls]` summed over the tick; a function the plan did not reach (no shard is ready) is absent. Both are for the log only: no decision reads them.
 
+In a tick of more than 1 s (`duration_ms`), `fn_ms` also has the parts of `plan_and_start`, in the same form. Each has the time of all that runs within it, so a part inside another counts in both:
+
+| Where | Parts |
+|---|---|
+| Before the plan | `probes`, `worker_views`, `read_jobs` (the active jobs from the store), `shared_builds`, `estimator` (its preparation for the tick), `fetch_sources` |
+| The plan, beside the three functions | `candidates`, `admission`, `drop_too_large`, `placement_facts`, `host_waits` (the log's summary) |
+| Within `_Placement.run` | `ready_times` (when the builds a shard needs are on a host), `memory_walk` (making and extending the memory over a host's predicted ends), `core_sums` (summing its free cores again), `memory_search` (a shard's first end with room), `tail` (shards simulated from the tail of a host, one call each; the parts above run within it, and it may run within `ready_times`), `tail_left` (no time: its calls are the shards left unsimulated) |
+| After the plan | `starts`, `asks`, `withdrawals`, `failures` (of builds and of shards too large) |
+| Within any of them | `estimates` (one call per shard and host asked, the memo's hits included), `events` (records appended to the event log) |
+
 Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval and the managed services included), `services_busy` (the managed services' part of `queue_busy`, off the CPU budget), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
 
 ### Attempt times

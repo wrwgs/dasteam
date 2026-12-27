@@ -17,6 +17,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "cpu_throttled": ("◔", "CPU throttled"),
     "mem": ("▤", "memory short"),
     "reclaim": ("▤", "memory reclaim"),
+    "floor": ("◔", "its host starts nothing like it yet (a writer, throttling or an exclusive job)"),
     "writes": ("✎", "write lock"),
     "aged-hold-writes": ("✎", "write lock held for an older job"),
     "aged-hold": ("⇠", "room held for an older job"),
