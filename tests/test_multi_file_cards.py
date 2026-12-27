@@ -224,7 +224,7 @@ function makeEnv(initialStorage = {}) {
   const layoutPlaceDefault = (r, id) => { layoutPlaces.push([id, "default"]); return r; };
   const layoutShown = () => [];
   const layoutChange = f => { layoutApply(f); layoutUpdate(); };
-  const term = { cards: new Map(), teams: [] };
+  const term = { cards: new Map(), teams: [], homes: new Map() };
   const termId = (topic, key) => `term:${topic}/${key}`;
 
   const el = (tag, attrs, ...kids) => {
@@ -353,6 +353,7 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const fileAnyChanged = .*$/m) + "\n"
     + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
     + pick(/^const FILE_NEW = .*$/m) + "\n"
+    + pick(/^const MACHINE_HOMES_KEY = .*$/m) + "\n"
     + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
@@ -364,12 +365,12 @@ function makeEnv(initialStorage = {}) {
        "explorerPointer", "explorerClose", "openDir", "fileSize", "renderFile", "fileCanLeave",
        "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
        "fileCopyEdit", "fileSave", "fileToggleMode", "fileSources", "fileCardPick", "fileViewAdd", "explorerSources",
-       "mdClick", "mdAnchor", "mdJump"].map(fn).join("\n")
+       "mdClick", "mdAnchor", "mdJump", "machineHome", "machineHomeKeep"].map(fn).join("\n")
     + "\napi = { fileCards, fileState, fileNormalizePath, fileCardKey, filePersist, fileLoadSavedCards, "
     + "fileCardClose, fileCloseFocused, openFile, openMachineFile, openDir, checkFileHash, fileRestoreCards, "
     + "fileExplorer, explorerPlace, explorerPosition, explorerKeydown, explorerPointer, explorerClose, explorerOpenRow, "
     + "filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileToggleMode, mdClick, mdAnchor, "
-    + "fileSources, fileCardPick, fileViewAdd, explorerSources, FILE_NEW, "
+    + "fileSources, fileCardPick, fileViewAdd, explorerSources, FILE_NEW, machineHome, machineHomeKeep, "
     + "setSnap: s => { snap = s; } };"
   );
 
@@ -1503,6 +1504,50 @@ class TestFileViewFromThePalette(unittest.TestCase):
   // The explorer a terminal's Files button opens has no source step: its files open their own cards.
   await api.openDir(ada, "/w", { anchor: btn });
   assert.deepEqual([x.target, crumbs().includes("Sources")], [null, false]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_a_machine_opens_at_the_logins_home_when_it_may_be_read(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, x, back, names, row, crumbs } = view();
+  const sources = () => x.els.crumbs.all().find(n => n.classes.has("src")).click();
+  // A machine's terminal told where the login's home is (shellOpen): this browser keeps it.
+  assert.equal(api.machineHome("box-a"), "");
+  api.machineHomeKeep("box-a", "/home/me");
+  api.machineHomeKeep("box-b", "/home/you");
+  assert.deepEqual(JSON.parse(env.stored["dasteam-machine-homes"]), { "box-a": "/home/me", "box-b": "/home/you" });
+  env.term.homes.clear();  // a reload
+  assert.equal(api.machineHome("box-a"), "/home/me");
+  // The host's read roots allow it: the machine's row opens there.
+  env.remoteDirs.set("list/box-a?/home/me", { path: "/home/me", root: "/home/me", entries: [{ name: "notes.md", dir: false, size: 3 }] });
+  api.fileViewAdd(null, back);
+  await flush();
+  sources();
+  row("box-a").click();
+  await flush();
+  assert.deepEqual([x.path, x.card, names(), x.error], ["/home/me", { machine: "box-a" }, ["notes.md"], ""]);
+  // The directory last shown on a machine comes before its home.
+  await api.openDir(x.card, "/w", { nav: true });
+  sources();
+  assert.equal(x.rows.find(r => r.name === "box-a").to, "/w");
+  api.explorerClose();
+  // The roots do not allow it: a working directory of a member there, as before, and no error shown.
+  env.remoteDirs.delete("list/box-a?/home/me");
+  api.fileViewAdd(null, back);
+  await flush();
+  api.fileExplorer.last.clear();
+  sources();
+  env.fetchLog.length = 0;
+  row("box-a").click();
+  await flush();
+  assert.deepEqual(env.fetchLog.map(f => f.path), ["/home/me", "/w"]);
+  assert.deepEqual([x.path, names(), x.error, crumbs().slice(0, 3)], ["/w", ["a.txt"], "", ["Sources", "›", "box-a:"]]);
+  // A machine with no member's directory of its own and a home that lists nothing says why.
+  sources();
+  row("box-b").click();
+  await flush();
+  assert.deepEqual([x.error, env.fetchLog.slice(-2).map(f => f.path)], ["no such dir", ["/home/you", "/"]]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
