@@ -376,9 +376,7 @@ let rec = L.layoutDefault(ALL, 1600), spec = null, attached = [], rendered = 0, 
 const term = { cards: new Map() }, withOpen = r => [...shown(r), ...r.open];
 const cardButtonDrag = (ev, s) => { spec = s; }, termAttach = c => { c.open = true; attached.push(c.id); }, layoutApply = f => { rec = f(rec); };
 const layoutShown = withOpen, render = () => { rendered++; }, termShow = c => { shownCard = c.id; };
-let opened = null;
-const shellOpen = (t, b, place) => { opened = [t.topic, b, place]; };
-eval(["termButtonDrag", "shellButtonDrag"].map(fn).join("\n"));
+eval(fn("termButtonDrag"));
 // A member's open button: the chip names the member; dropped, the card opens at the line.
 const ada = { id: "term:t/ada", name: "ada", open: false, box: new Node("section") };
 termButtonDrag(press(5, 5), ada);
@@ -391,17 +389,11 @@ termButtonDrag(press(5, 5), ada);
 assert.equal(spec.sec, ada.box);
 spec.drop({ col: null, at: 0 });
 assert.deepEqual([attached.length, cols(rec)], [1, [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"], ["term:t/ada"]]]);
-// Add terminal: the shell is opened with the line as its card's place.
-const shells = { team: { topic: "t" }, open: new Node("button") };
-shellButtonDrag(press(5, 5), shells);
-assert.deepEqual([spec.name, spec.glyph], ["Terminal", "addterminal"]);
-spec.drop({ col: 0, at: 2, left: 1, top: 2, width: 3 });
-assert.deepEqual(opened, ["t", shells.open, { col: 0, at: 2 }]);
-// The buttons start the drag on a press; their click stays what it was.
+// The button starts the drag on a press; its click stays what it was.
 assert.match(fn("memberOpen"), /onclick: ev => \{ ev\.stopPropagation\(\); termShow\(c\); \},\s+onpointerdown: ev => \{ if \(typeof termButtonDrag === "function"\) termButtonDrag\(ev, c\); \}/);
-assert.match(fn("teamShells"), /onpointerdown: ev => \{ if \(typeof shellButtonDrag === "function"\) shellButtonDrag\(ev, tn\.shells\); \}/);
-// The bridge's answer names the shell: its card, when the snapshot brings it, goes to the line.
-assert.match(pick(/^async function shellOpen\(.*?^}/ms), /if \(place\) layoutState\.pending\.set\(id, place\);/);
+// A team's heading has no button of its own: a terminal is its machine's, in the palette.
+assert.ok(!/button|shellOpen/.test(fn("teamShells")));
+assert.ok(!page.includes("Add terminal") && !page.includes("tshellbtn"));
 """, DOM)
 
     def test_a_shell_dropped_at_a_line_goes_there_when_it_comes(self) -> None:
@@ -428,7 +420,7 @@ layoutApply(r => L.layoutClose(r, "queue"));
 layoutUpdate();
 assert.deepEqual(planned()[0], ["team", "machines", "prs"]);
 assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);
-// A phone has no palette: its one column has every card the settings name, the closed one too.
+// A phone adds no card from the palette: its one column has every card the settings name, the closed one too.
 narrow = true;
 layoutUpdate();
 assert.deepEqual([plan.phone, [...planned()[0]].sort()], [true, [...ALL, "term:t/_shell-1"].sort()]);
@@ -473,6 +465,97 @@ paletteRender();
 assert.equal(file.getAttribute("aria-disabled"), "true");
 // The palette's cards stay what they were.
 assert.deepEqual(L.paletteButtons(rec, HAS, [{ id: "file" }]).map(b => b.id), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file"]);
+""", DOM)
+
+    def test_a_terminal_button_per_machine_opens_its_one_terminal(self) -> None:
+        self.node(r"""
+(async () => {
+const tick = () => new Promise(r => setImmediate(r));
+const layoutHas = new Set(ALL), termId = (topic, key) => `term:${topic}/${key}`;
+// Team t on box-a (Ada there, Bob on box-c, which no team's server runs on); team u on box-b, offline.
+const teams = [{ topic: "t", host: "box-a.example", online: true, members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/r", host: "box-c" }], shells: [] },
+               { topic: "u", host: "box-b", online: false, members: [], shells: [] }];
+const term = { teams, cards: new Map(), opening: new Map(), homes: new Map(), closedShells: new Set(), focusShell: null };
+let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null, forgot = [];
+const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); paletteRender(); };
+const setChildren = (box, nodes) => { box.children = nodes; };
+const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; };
+const termPost = async path => { posts.push(path); if (fail) throw new Error(fail); return { name: "shell-1", number: 1, cwd: "/home/me" }; };
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
+const termDetach = () => {}, layoutApply = f => { rec = f(rec); }, layoutForget = (r, ids) => { forgot.push(...ids); return r; }, render = () => paletteRender();
+eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "shellTitle", "MACHINE_HOMES_KEY"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
+     + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources", "machineTerminals", "machineTermOpen", "machineHome", "machineHomeKeep", "shellGone"].map(fn).join("\n")
+     + "\n" + pick(/^async function shellOpen\(.*?^}/ms));
+paletteRender();
+const box = ids.cardpalette, by = m => box.children.find(b => b.dataset.paletteCard === "mterm:" + m);
+const state = m => [by(m).title, by(m).getAttribute("aria-disabled"), by(m).classList.contains("placed")];
+// After File view, a button per machine of the teams shown: a team's host, and the hosts its members run on.
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file", "mterm:box-a.example", "mterm:box-c", "mterm:box-b"]);
+// The terminal's glyph and the machine's short name, as several look alike; the title has the full name.
+const a = by("box-a.example");
+assert.deepEqual([a.tag, a.classList.contains("wide"), a.children.map(c => c.glyph || c.text), a.getAttribute("aria-label")],
+                 ["button", true, ["terminal", "box-a"], "box-a.example terminal: click to add the card, or drag it to its place"]);
+assert.deepEqual(state("box-a.example"), ["box-a.example terminal: click to add the card, or drag it to its place", "false", false]);
+// A machine no managed team's server runs on, and one that is offline: unavailable, and the title says why.
+assert.deepEqual(state("box-c"), ["box-c terminal: no bridge on box-c (no managed team's server runs there)", "true", false]);
+assert.deepEqual(state("box-b"), ["box-b terminal: box-b is offline", "true", false]);
+for (const m of ["box-c", "box-b"]) { by(m).on.click(); by(m).on.pointerdown(press(10, 10)); }
+await tick();
+assert.deepEqual([posts, dragged], [[], null]);
+// A click: the shell opens through the bridge of the team there, on a plain shell's route.
+a.on.click();
+// At once the button is taken: a second click opens no second terminal.
+assert.deepEqual(state("box-a.example"), ["box-a.example terminal: on the canvas", "true", true]);
+a.on.click();
+a.on.pointerdown(press(10, 10));
+await tick();
+assert.deepEqual([posts, dragged, term.focusShell], [["term/t/shells"], null, "term:t/_shell-1"]);
+// The answer says where it opened, the login's home there: kept for the File view's source step.
+assert.deepEqual([machineHome("box-a.example"), JSON.parse(stored["dasteam-machine-homes"])], ["/home/me", { "box-a.example": "/home/me" }]);
+// The snapshot lists the shell (termSync): its card is the machine's terminal, and the button stays taken.
+const card = { id: "term:t/_shell-1", shell: true, machine: "box-a.example", box: new Node("section") };
+term.cards.set(card.id, card); term.opening.clear();
+paletteRender();
+assert.deepEqual(state("box-a.example"), ["box-a.example terminal: on the canvas", "true", true]);
+a.on.click();
+await tick();
+assert.equal(posts.length, 1);
+// A member's card or another machine's shell does not take it.
+assert.deepEqual(machineTerminals(teams).map(m => [m.machine, m.team && m.team.topic, m.cards.length, m.placed]),
+                 [["box-a.example", "t", 1, true], ["box-c", null, 0, false], ["box-b", "u", 0, false]]);
+// Its x ended the shell (shellGone): the card is gone, the button enabled again and focused.
+shellGone(card);
+assert.deepEqual([term.cards.size, forgot, term.closedShells.has(card.id), document.activeElement === a], [0, [card.id], true, true]);
+assert.deepEqual(state("box-a.example"), ["box-a.example terminal: click to add the card, or drag it to its place", "false", false]);
+// A drag: the chip names the machine's terminal; dropped at a line, the card comes there (layoutUpdate).
+a.on.pointerdown(press(10, 10));
+assert.deepEqual([dragged.name, dragged.glyph, dragged.sec], ["box-a.example terminal", "terminal", undefined]);
+dragged.drop({ col: 1, at: 2, left: 5, top: 6, width: 7 });
+await tick();
+assert.deepEqual([posts.length, layoutState.pending.get("term:t/_shell-1"), state("box-a.example")[1]], [2, { col: 1, at: 2 }, "true"]);
+// A shell that never comes does not take the button for good.
+assert.deepEqual(machineTerminals(teams, Date.now() + 16000)[0].placed, false);
+// The bridge refuses: the button is free again, marked for a moment with what it said.
+term.opening.clear(); fail = "the bridge of t does not answer";
+paletteRender();
+a.on.click();
+await tick();
+assert.deepEqual([posts.length, term.opening.size, a.title, a.classList.contains("bad")], [3, 0, "the bridge of t does not answer", true]);
+timers.splice(0).forEach(f => f());
+assert.deepEqual([a.classList.contains("bad"), ...state("box-a.example")], [false, "box-a.example terminal: click to add the card, or drag it to its place", "false", false]);
+// The palette follows the team filter: a machine that leaves it takes its button along.
+term.teams = [teams[1]];
+paletteRender();
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard).slice(6), ["file", "mterm:box-b"]);
+// Before the page may act (no token) there is none.
+term.teams = teams; snap = { token: null };
+paletteRender();
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard).slice(6), ["file"]);
+// The card: "<machine> terminal", a further shell there with its number; the machine's dot, as the Machines card's.
+assert.deepEqual([shellTitle("box-a", { name: "shell-1", number: 1 }), shellTitle("box-a", { name: "shell-2", number: 2 })], ["box-a terminal", "box-a terminal 2"]);
+assert.match(fn("termSync"), /shellCard\(t\.topic, sh, t\.host \|\| ""\)/);
+assert.match(fn("termSync"), /c\.fields\.machine\.replaceChildren\(stateDot\(t\.online !== false\)\)/);
+})().catch(e => { console.error(e); process.exit(1); });
 """, DOM)
 
     def test_the_prompt_button_drags_the_editor_to_a_line(self) -> None:
@@ -559,11 +642,13 @@ class TestPaletteMarkup(unittest.TestCase):
     def test_the_palette_is_in_the_team_card_above_the_trees(self) -> None:
         team = self.section("team")
         self.assertRegex(team, r'</h2><div class="cpal" id="cardpalette" role="toolbar" aria-label="Add a card"></div><div class="cbody"><div id="roster">')
-        # The row wraps and never scrolls sideways; a phone has none.
+        # The row wraps and never scrolls sideways.
         rule = re.search(r"^\.cpal \{[^}]*\}", self.page, re.M).group(0)
         self.assertIn("flex-wrap: wrap", rule)
         self.assertNotIn("overflow", rule)
-        self.assertRegex(self.page, r"\.colbtn, \.cpal, \.cardclose, #dragchip \{ display: none; \}")
+        # A phone keeps the machines' terminal buttons only: with none, the row is not there.
+        self.assertRegex(self.page, r"\.colbtn, \.cpalbtn:not\(\.wide\), \.cpal:not\(:has\(\.wide\)\), \.cardclose, #dragchip \{ display: none; \}")
+        self.assertIn("  .cpalbtn.wide { min-height: 44px;", self.page)
 
     def test_every_card_but_team_has_a_close_button(self) -> None:
         self.assertNotIn("cardclose", self.section("team"))
