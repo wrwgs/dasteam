@@ -440,12 +440,11 @@ assert.deepEqual([s2.box.views, s1.box.views, attached.length], [1, 0, 2]);
 // One opens through the bridge of a team there; its card comes with the snapshot that lists it, in view.
 // The answer's directory is the login's home on the machine.
 reply = { name: "shell-3", number: 3, cwd: "/home/me" };
-T.term.opening.set("h", Date.now());
 await shellOpen(T.term.teams[0], new Node("button"));
 assert.deepEqual([posted.pop(), T.term.homes.get("h")], [["term/t/shells", {}], "/home/me"]);
 show(at(team("t", [shell(1), shell(2), shell(3)])));
 const s3 = T.term.cards.get("term:t/_shell-3");
-assert.deepEqual([attached.at(-1), s3.box.views, T.term.focusShell, T.term.opening.size], ["h terminal 3", 1, null, 0]);
+assert.deepEqual([attached.at(-1), s3.box.views, T.term.focusShell], ["h terminal 3", 1, null]);
 
 // Layout memory: a shell card's column, place and size are kept in the record and survive a reload,
 // which re-attaches every shell the host lists.
@@ -504,10 +503,9 @@ assert.deepEqual(dot(u1), ["mdot", "online"]);
 const far = { ...shell(2), host: "dev2" }, workers = on => ({ queue: { workers: [{ name: "dev2", online: on }] } });
 for (const reload of [false, true]) {
   if (reload) { for (const c of T.term.cards.values()) c.open = false; T.term.cards.clear(); }
-  T.term.opening.set("dev2", 1); T.term.opening.set("h", 1);
   show({ ...at(team("t", [far])), ...workers(true) });
   const f = T.term.cards.get("term:t/_shell-2");
-  assert.deepEqual([f.name, f.machine, f.path, dot(f), [...T.term.opening.keys()]], ["dev2 terminal", "dev2", "term/t/shells/2", ["mdot", "online"], ["h"]]);
+  assert.deepEqual([f.name, f.machine, f.path, dot(f)], ["dev2 terminal", "dev2", "term/t/shells/2", ["mdot", "online"]]);
 }
 show({ ...at(team("t", [far])), ...workers(false) });
 assert.deepEqual(dot(T.term.cards.get("term:t/_shell-2")), ["mdot off", "offline"]);
@@ -522,7 +520,19 @@ const near = T.term.cards.get("term:t/_shell-1"), n = attached.length;
 show(at(team("t", [{ ...shell(1), host: "dev2" }])));
 const next = T.term.cards.get("term:t/_shell-1");
 assert.deepEqual([near.name, next.name, near.open, next.open, attached.slice(n)], ["h terminal", "dev2 terminal", false, true, ["dev2 terminal"]]);
-T.term.opening.clear();
+// Two terminals of one machine: closing the first leaves the other, its card and its connection. Only one
+// there, it has no number; another opened (it takes the free number) gives it back, so no two are named alike.
+const pair = [1, 2].map(k => ({ ...shell(k), host: "dev2" })), cardNames = () => [...T.term.cards.values()].filter(c => c.shell).map(c => [c.id.slice(-1), c.name, texts_(c.box.children[0])[0]]).sort();
+show(at(team("t", pair)));
+assert.deepEqual(cardNames(), [["1", "dev2 terminal", "dev2 terminal"], ["2", "dev2 terminal 2", "dev2 terminal 2"]]);
+const stays = T.term.cards.get("term:t/_shell-2"), before = attached.length;
+reply = { name: "shell-1", closed: true, running: [] };
+await shellClose(T.term.cards.get("term:t/_shell-1"));
+posted.pop();
+show(at(team("t", [pair[1]])));
+assert.deepEqual([cardNames(), T.term.cards.get("term:t/_shell-2") === stays, stays.open], [[["2", "dev2 terminal", "dev2 terminal"]], true, true]);
+show(at(team("t", pair)));
+assert.deepEqual([cardNames(), attached.slice(before)], [[["1", "dev2 terminal", "dev2 terminal"], ["2", "dev2 terminal 2", "dev2 terminal 2"]], ["dev2 terminal"]]);
 // A managed team with no member shown is still listed; with no shell, the list ends with the last
 // member: no line after it.
 ui.topic = "t";
