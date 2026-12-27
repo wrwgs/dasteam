@@ -894,7 +894,7 @@ const fetch = async (url, req) => {
 eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\n" +
      page.match(/^async function answerQuestion\(.*?^}/ms)[0] + "\n" +
      "globalThis.questionCard = questionCard; globalThis.answerQuestion = answerQuestion;");
-const card = questionCard(notice, {t: 160, tasks: []}, "panel");
+const card = questionCard(notice, {t: 160, tasks: []});
 const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
 const nodes = all(card);
 const buttons = nodes.filter(n => n.tag === "button");
@@ -909,7 +909,7 @@ quest.state.set(11, {pending: true});
 const pendingCard = questionCard(
   {id: 11, topic: "t", task_id: null, created_at: 100, time: "10:00",
    text: 'Saturn waiting', options: [], asker: "dasteam.monitor", state: "waiting_owner", thread: []},
-  {t: 160, tasks: []}, "panel");
+  {t: 160, tasks: []});
 assert.equal(all(pendingCard).find(n => n.tag === "button").attrs.disabled, true);
 quest.state.delete(11);
 (async () => {
@@ -923,14 +923,14 @@ quest.state.delete(11);
   nextResponse = {ok: false, status: 409, body: {error: "question #11 is already withdrawn"}};
   await buttons[0].attrs.onclick();
   assert.deepEqual(quest.state.get(11), {done: true});
-  const after409 = questionCard(notice, {t: 161, tasks: []}, "panel");
+  const after409 = questionCard(notice, {t: 161, tasks: []});
   assert.equal(all(after409).filter(n => n.attrs.class === "qerr").length, 0);
 
   // 3. Contrast: HTTP 409 on an optioned decision question still surfaces the error banner.
   nextResponse = {ok: false, status: 409, body: {error: "question #12 is already answered"}};
   await answerQuestion(12, "yes");
   assert.equal(quest.state.get(12).error, "Could not send. question #12 is already answered");
-  const errCard = questionCard(decision, {t: 162, tasks: []}, "panel");
+  const errCard = questionCard(decision, {t: 162, tasks: []});
   assert.equal(all(errCard).filter(n => n.attrs.class === "qerr").length, 1);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """

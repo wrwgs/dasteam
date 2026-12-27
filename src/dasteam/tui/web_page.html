@@ -563,18 +563,27 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mailbtn[hidden] { display: none; }
 .mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 .mailbtn .badge:empty { display: none; }
-/* Questions for you (`msg ask-owner`): the header badge, the panel above the sections, the popup. */
+/* Questions for you (`msg ask-owner`): the header badge, and a card per asker on the canvas. */
 .qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
   padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .qbtn[hidden] { display: none; }
 /* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
 .pageactions { display: contents; }
 .qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
-#sec-questions { margin: 12px 16px 0; border-color: var(--red); }
-#sec-questions[hidden] { display: none; }
+/* A new question: the badge pulses once. */
+.qbtn.pulse { animation: qpulse .9s ease-out 1; }
+@keyframes qpulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 70%, transparent); } 100% { box-shadow: 0 0 0 12px transparent; } }
+@media (prefers-reduced-motion: reduce) { .qbtn.pulse { animation: none; } }
+/* A question card: the attention colour around it and in its header, whose text keeps the page's own
+   colour, readable on the tint in every palette. Nord's yellow is too pale for a line on its day panel. */
+main section.qcard { --attn: color-mix(in srgb, var(--yellow) 92%, var(--text)); flex: none; overflow: hidden; border: 2px solid var(--attn); }
+:root[data-palette="nord"] main section.qcard { --attn: color-mix(in srgb, var(--yellow) 60%, var(--text)); }
+main section.qcard > h2 { cursor: default; text-transform: none; letter-spacing: 0; font-size: 13px; color: var(--text);
+  background: color-mix(in srgb, var(--yellow) 15%, var(--panel)); border-bottom-color: var(--attn); }
+.qcard > h2 .count, .qcard > h2 .extra { color: var(--text); font-size: 12px; }
 .qlist { padding: 4px 12px 10px; }
 .q { padding: 8px 0; border-top: 1px solid var(--line); }
-.team + .q { border-top: 0; }
+.q:first-child { border-top: 0; }
 .q .line { display: flex; align-items: baseline; gap: 7px; font-size: 12px; }
 .q .age { margin-left: auto; white-space: nowrap; }
 .q .qbody { margin: 6px 0 10px; overflow-wrap: anywhere; }
@@ -603,14 +612,6 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .q .qentry.owner { border-left-color: var(--accent); }
 .q .qentry .qwho { font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .qbtn .badge:empty { display: none; }
-#qmodal { position: fixed; inset: 0; z-index: 7; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
-  justify-content: center; padding: 8vh 12px 12px; }
-#qmodal[hidden] { display: none; }
-#qmodal .qmbox { background: var(--panel); border: 1px solid var(--red); border-radius: 10px; width: min(680px, 100%);
-  max-height: 82vh; overflow: auto; box-shadow: 0 10px 40px rgb(0 0 0 / .35); }
-#qmodal .qmhead { display: flex; align-items: center; padding: 10px 12px 4px; }
-#qmodal .qmhead h2 { margin: 0; font-size: 14px; }
-#qmodal .qmhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* The detail popup: one frame for a task and for a message (state, formatted text, then the updates). */
 #dsheet { position: fixed; inset: 0; z-index: 8; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
   justify-content: center; padding: 6vh 12px 12px; }
@@ -1626,7 +1627,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <div class="filters" id="filters">
     <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
     <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-    <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
+    <button type="button" class="qbtn" id="qbtn" hidden title="show the questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
     <select class="theme" id="teamselect" aria-label="Team" title="Filter by team"></select>
     <span class="muted" id="clock"></span>
     <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
@@ -1654,7 +1655,6 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
 <div class="layout">
-<section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
 <main></main>
 </div>
@@ -1699,9 +1699,6 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <div id="powermenu" role="menu" aria-label="member power controls"></div>
 <div id="fexp" role="dialog" aria-label="Files"></div>
 <div id="refp" role="dialog" aria-label="Task or mail"></div>
-<div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
-  <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
-  <div id="qmodalbody"></div></div></div>
 <div id="dsheet" hidden role="dialog" aria-modal="true" aria-label="details"><div class="dbox">
   <div class="dhead"><button type="button" id="dback" title="back" hidden>‹</button><h2 id="dtitle"></h2><button type="button" id="dclose" title="close (Esc)">×</button></div>
   <div class="dbody" id="dbody"></div></div></div>
@@ -4266,7 +4263,6 @@ document.addEventListener("keydown", e => {
     else if (powerMenu.card !== null) closePowerMenu(true);
     else if (fileExplorer.open) explorerClose(true);
     else if (fileCloseFocused()) {}
-    else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
@@ -4275,10 +4271,10 @@ document.addEventListener("keydown", e => {
 // Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team (the team
 // filter does not hide them), each with its exchange. An option answers and closes a question
 // (with the text, if any); text alone is a follow-up to the asker, and the question then waits on
-// the agent until it replies. The badge counts those waiting on you; the popup opens on load while
-// any waits on you, and when one does in a form this browser has not shown (new, or replied to).
-const quest = { shown: new Set(), loaded: false, modal: false, drafts: new Map(), state: new Map() };
-try { quest.shown = new Set(JSON.parse(localStorage.getItem("dasteam-questions-shown") || "[]")); } catch (e) {}
+// the agent until it replies. Each asker has one card on the canvas while it has an open question
+// (`quest.cards`, by asker), placed by `questionPlace`. The badge counts those waiting on you.
+const quest = { shown: new Set(), loaded: false, drafts: new Map(), state: new Map(), cards: new Map() };
+const PAGE_TITLE = document.title;
 // By agent (with its teams), the agent with the oldest question first; each one's oldest first.
 function questionGroups(qs) {
   const by = new Map();
@@ -4295,15 +4291,14 @@ function questionKey(q) {
   const last = (q.thread || []).at(-1);
   return q.id + ":" + (last ? last.id : q.id);
 }
-// The questions that open the popup: waiting on the owner, and on load all of them, later those
-// whose key this browser has not shown.
-function questionsToShow(qs, shown, onLoad) {
-  return qs.filter(q => q.state === "waiting_owner" && (onLoad || !shown.has(questionKey(q)))).map(q => q.id);
+// The questions that arrived: waiting on the owner in a form the page has not shown (`shown`).
+function questionsNew(qs, shown) {
+  return qs.filter(q => q.state === "waiting_owner" && !shown.has(questionKey(q))).map(q => q.id);
 }
-function questionCard(q, s, where) {
+function questionCard(q, s) {
   const st = quest.state.get(q.id) || {};
   const task = q.task_id ? (s.tasks || []).find(t => t.id === q.task_id) : null;
-  const text = el("textarea", { class: "qtext", "data-qid": q.id, "data-where": where, rows: 2,
+  const text = el("textarea", { class: "qtext", "data-qid": q.id, "data-qctl": "text", rows: 2,
     placeholder: "Optional with an option; alone, a follow-up to " + q.asker + " (⌘/Ctrl+Enter sends it)",
     oninput: e => quest.drafts.set(q.id, e.target.value),
     onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id, ""); } } });
@@ -4324,55 +4319,92 @@ function questionCard(q, s, where) {
     (q.options || []).length ? el("div", { class: "qacts" },
       q.options.map(o => {
         const busy = Boolean(st.pending && st.active === "opt:" + o);
-        return el("button", { type: "button", class: busy ? "qopt btn-busy" : "qopt", disabled: st.pending,
+        return el("button", { type: "button", class: busy ? "qopt btn-busy" : "qopt", disabled: st.pending, "data-qid": q.id, "data-qctl": "opt:" + o,
           "aria-busy": busy ? "true" : null, title: "answer " + o + " (with the text, if any)",
           text: o, onclick: ev => answerQuestion(q.id, o, false, ev?.currentTarget) });
       }),
-      el("button", { type: "button", class: st.pending && st.active === "discuss" ? "qopt btn-busy" : "qopt", disabled: st.pending,
+      el("button", { type: "button", class: st.pending && st.active === "discuss" ? "qopt btn-busy" : "qopt", disabled: st.pending, "data-qid": q.id, "data-qctl": "discuss",
         "aria-busy": st.pending && st.active === "discuss" ? "true" : null,
         title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: ev => discussQuestion(q.id, ev?.currentTarget) }),
       text,
-      el("button", { type: "button", class: st.pending && st.active === "send" ? "qsend btn-busy" : "qsend", disabled: st.pending,
+      el("button", { type: "button", class: st.pending && st.active === "send" ? "qsend btn-busy" : "qsend", disabled: st.pending, "data-qid": q.id, "data-qctl": "send",
         "aria-busy": st.pending && st.active === "send" ? "true" : null,
         text: st.pending ? "Sending…" : "Send follow-up",
         onclick: ev => answerQuestion(q.id, "", false, ev?.currentTarget) })) : el("div", { class: "qacts" },
-      el("button", { type: "button", class: st.pending ? "qopt btn-busy" : "qopt", disabled: st.pending,
+      el("button", { type: "button", class: st.pending ? "qopt btn-busy" : "qopt", disabled: st.pending, "data-qid": q.id, "data-qctl": "ok",
         "aria-busy": st.pending ? "true" : null,
         title: "Acknowledge and close this notice", text: st.pending ? "Closing…" : "OK",
         onclick: ev => answerQuestion(q.id, "OK", true, ev?.currentTarget) })),
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
-function questionList(qs, s, where) {
-  return el("div", { class: "qlist tasklist" }, questionGroups(qs).map(g => el("div", { class: "teamnode" },
-    el("div", { class: "team", text: g.asker + " · " + g.teams.join(", ") }),
-    g.questions.map(q => questionCard(q, s, where)))));
-}
+// The open questions, by asker (questionGroups): those answered here are gone before the next snapshot.
+function questionsOpen(s) { return questionGroups((s.questions || []).filter(q => !(quest.state.get(q.id) || {}).done)); }
 function renderQuestions(s) {
   const all = s.questions || [], ids = new Set(all.map(q => q.id));
   for (const m of [quest.drafts, quest.state]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
-  const open = all.filter(q => !(quest.state.get(q.id) || {}).done);
-  const mine = open.filter(q => q.state === "waiting_owner");
-  if (questionsToShow(open, quest.shown, !quest.loaded).length) quest.modal = true;
+  const groups = questionsOpen(s), mine = groups.flatMap(g => g.questions).filter(q => q.state === "waiting_owner");
+  const btn = document.getElementById("qbtn");
+  btn.hidden = !groups.length;
+  setText("qbadge", mine.length ? String(mine.length) : "");
+  document.title = (mine.length ? `(${mine.length}) ` : "") + PAGE_TITLE;
+  // Told once, by the badge; nothing takes the keyboard, which may be in a terminal.
+  if (quest.loaded && questionsNew(mine, quest.shown).length) {
+    btn.classList.remove("pulse"); void btn.offsetWidth; btn.classList.add("pulse");
+  }
   quest.loaded = true;
   quest.shown = new Set(mine.map(questionKey));
-  try { localStorage.setItem("dasteam-questions-shown", JSON.stringify([...quest.shown])); } catch (e) {}
-  if (!open.length) quest.modal = false;
-  setText("qbadge", mine.length ? String(mine.length) : "");
-  setText("qnum", open.length ? String(open.length) : "");
-  document.getElementById("qbtn").hidden = !open.length;
-  document.getElementById("sec-questions").hidden = !open.length;
-  // A rebuild keeps the answer being typed: its draft, and the caret where it was.
+  // A rebuild keeps the focus on its control, and in the answer being typed the caret where it was.
   const a = document.activeElement, focus = a && a.dataset && a.dataset.qid
-    ? { id: a.dataset.qid, where: a.dataset.where, start: a.selectionStart, end: a.selectionEnd } : null;
-  replace("questions", open.length ? questionList(open, s, "panel") : null);
-  replace("qmodalbody", quest.modal ? questionList(open, s, "modal") : null);
-  document.getElementById("qmodal").hidden = !quest.modal;
+    ? { id: a.dataset.qid, ctl: a.dataset.qctl, start: a.selectionStart, end: a.selectionEnd } : null;
+  const askers = new Set(groups.map(g => g.asker));
+  for (const [k, c] of quest.cards) if (!askers.has(k)) { c.box.remove(); quest.cards.delete(k); }
+  for (const g of groups) {
+    let c = quest.cards.get(g.asker);
+    if (!c) {
+      const head = el("h2", {}), list = el("div", { class: "qlist" });
+      c = { head, list, box: el("section", { class: "qcard", "data-question-card": g.asker, "aria-label": "question from " + g.asker }, head, el("div", { class: "cbody" }, list)) };
+      quest.cards.set(g.asker, c);
+    }
+    const n = g.questions.length;
+    c.head.replaceChildren(el("span", { text: "Question · " + g.asker }), ...(n > 1 ? [el("span", { class: "count", text: String(n) })] : []),
+      el("span", { class: "extra", text: g.teams.join(", ") + " · " + age(s.t - g.questions[0].created_at) }));
+    c.list.replaceChildren(...g.questions.map(q => questionCard(q, s)));
+  }
   if (focus) {
-    const t = document.querySelector(`textarea[data-qid="${focus.id}"][data-where="${focus.where}"]`);
-    if (t) { t.focus(); try { t.setSelectionRange(focus.start, focus.end); } catch (e) {} }
+    const t = [...quest.cards.values()].flatMap(c => [...c.box.querySelectorAll(`[data-qid="${focus.id}"]`)]).find(x => x.dataset.qctl === focus.ctl);
+    if (t) { t.focus({ preventScroll: true }); if (focus.ctl === "text") try { t.setSelectionRange(focus.start, focus.end); } catch (e) {} }
   }
 }
-function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
+// The question cards into the page's plan (applyLayout), which only shows them: the saved layout has
+// none. An asker's card is directly above its CLI's card, when that is on the page; else at the top
+// of the column with the Team card (the first column without one). A phone has them first.
+function questionPlace(plan, groups) {
+  if (!groups.length) return plan;
+  const cols = plan.cols.map(c => ({ ...c, cards: [...c.cards] })), top = [];
+  if (!cols.length) cols.push({ id: -2, width: 480, cards: [] });
+  for (const g of groups) {
+    const card = { id: "question:" + g.asker, h: null }, clis = g.questions.map(q => termId(q.topic, g.asker.toLowerCase()));
+    const cli = plan.phone ? null : clis.find(id => cols.some(c => c.cards.some(x => x.id === id)));
+    const col = cli && cols.find(c => c.cards.some(x => x.id === cli));
+    if (col) col.cards.splice(col.cards.findIndex(x => x.id === cli), 0, card);
+    else top.push(card);
+  }
+  (cols.find(c => c.cards.some(x => x.id === "team")) || cols[0]).cards.unshift(...top);
+  return { ...plan, cols };
+}
+// The badge: the first card with a question waiting on you comes into view, and that question's
+// first control takes the focus.
+function questionsReveal() {
+  const groups = snap ? questionsOpen(snap) : [], waits = q => q.state === "waiting_owner";
+  const g = groups.find(g => g.questions.some(waits)) || groups[0], c = g && quest.cards.get(g.asker);
+  if (!c) return;
+  if (narrowLayout() && activePopup) setPopup(null);
+  // The header stays at the window's top, over the cards.
+  c.box.style.scrollMarginTop = document.querySelector("header").getBoundingClientRect().height + 8 + "px";
+  c.box.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const q = g.questions.find(waits) || g.questions[0], t = c.box.querySelector(`[data-qid="${q.id}"]:not(:disabled)`);
+  if (t) t.focus();
+}
 // An option answers and closes (with the text, if any); no option sends the text as a follow-up.
 async function answerQuestion(id, choice, optionless, btn = null) {
   const st = quest.state.get(id) || {};
@@ -4426,9 +4458,7 @@ async function discussQuestion(id, btn = null) {
   });
   memo.questions = null; render();
 }
-document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));
-document.getElementById("qmodalclose").addEventListener("click", () => setQuestionsOpen(false));
-document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
+document.getElementById("qbtn").addEventListener("click", questionsReveal);
 
 
 // Terminals of the managed teams shown (docs/managed.md): a terminal card per root member (`termCard`),
@@ -5566,8 +5596,9 @@ function layoutUpdate() {
   const shown = layoutShown(layoutState.rec);
   // A phone has no palette and no card closed: its buttons open every card `[web] layout` names.
   const cols = layoutPage(layoutState.rec, shown), widths = layoutFit(cols, document.documentElement.clientWidth);
-  applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(layoutShown({ ...layoutState.rec, closed: [] })).map(id => ({ id, h: null })) }] }
-    : { phone: false, cols: cols.map((c, i) => ({ id: c.id, width: widths[i], cards: c.cards })) });
+  const plan = narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(layoutShown({ ...layoutState.rec, closed: [] })).map(id => ({ id, h: null })) }] }
+    : { phone: false, cols: cols.map((c, i) => ({ id: c.id, width: widths[i], cards: c.cards })) };
+  applyLayout(typeof questionPlace === "function" ? questionPlace(plan, questionsOpen(snap)) : plan);
   if (typeof paletteRender === "function") paletteRender();
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
@@ -5597,8 +5628,9 @@ function layoutColumn(id) {
                el("div", { class: "colmove", title: "drag to move the column" }));
   return Object.assign(w, { _col: id, _grip: w.children[0], _box: w.children[1], _empty: w.children[2] });
 }
-// A card's element: a section of the page, a terminal card, or an open file card.
+// A card's element: a section of the page, a terminal card, an open file card, or a question card.
 function cardNode(id) {
+  if (id.startsWith("question:")) return quest.cards.get(id.slice(9))?.box || null;
   if (id.startsWith("term:")) {
     const c = term.cards.get(id);
     return c ? c.box : null;
@@ -5716,10 +5748,14 @@ function layoutTarget(d, x, y) {
   }
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
-  const box = wraps[i]._box, others = [...box.children].filter(s => s !== d.sec);
+  const box = wraps[i]._box, all = [...box.children].filter(s => s !== d.sec), asks = s => Boolean(s && s._cardId && s._cardId.startsWith("question:"));
+  // A question card has no place of its own: it stays with the card below it, so the line is above both.
+  const others = all.filter(s => !asks(s));
   const before = others.find(s => { const r = s.getBoundingClientRect(); return r.height > 0 && y < r.top + r.height / 2; }) || null;
   const at = before ? others.indexOf(before) : others.length;
-  const br = (others.length ? box : wraps[i]).getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
+  let lead = before;
+  while (lead && asks(all[all.indexOf(lead) - 1])) lead = all[all.indexOf(lead) - 1];
+  const br = (others.length ? box : wraps[i]).getBoundingClientRect(), r = before ? lead.getBoundingClientRect() : null;
   const shown = others.filter(s => s.getBoundingClientRect().height > 0), last = shown.length ? shown[shown.length - 1].getBoundingClientRect() : null;
   const top = r ? r.top - LAYOUT_GAP / 2 : last ? last.bottom + LAYOUT_GAP / 2 : br.top;
   return { col: wraps[i]._col, at, left: br.left, width: br.width, top };
@@ -5859,7 +5895,7 @@ document.addEventListener("click", ev => {
 });
 function layoutDragStart(ev) {
   const h = ev.target.closest("section > h2"), sec = h && h.parentNode;
-  if (!h || !sec._cardId || narrowLayout() || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
+  if (!h || !sec._cardId || sec._cardId.startsWith("question:") || narrowLayout() || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
   const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
   const d = { sec, card: sec._cardId, id: ev.pointerId, active: false, target: null };
   if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
@@ -10559,9 +10595,9 @@ function render() {
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
-  layoutUpdate();  // after the settings and the terminals: the cards shown follow them
+  section("questions", [s.questions, s.tasks, Math.floor(s.t / 60)], () => renderQuestions(s));
+  layoutUpdate();  // after the settings, the terminals and the questions: the cards shown follow them
   section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
-  section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,

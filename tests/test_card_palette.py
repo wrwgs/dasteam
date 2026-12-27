@@ -498,6 +498,21 @@ assert.ok(!/button|shellOpen/.test(fn("teamShells")));
 assert.ok(!page.includes("Add terminal") && !page.includes("tshellbtn"));
 """, DOM)
 
+    def test_a_question_card_is_no_place_for_a_drop(self) -> None:
+        self.node(r"""
+// A question card above Machines: the places are those of the saved cards, and the line for the one
+// above Machines is above the question card, which stays with it.
+const ask = card("question:Ada", 16, 398, 100);
+machines.rect.top = 512;
+main.children[0]._box.insertBefore(ask, machines);
+const d = { sec: null };
+assert.deepEqual([420, 490, 520].map(y => { const t = layoutTarget(d, 300, y); return [t.col, t.at, t.top]; }), [[0, 1, 391], [0, 1, 391], [0, 1, 391]]);
+assert.equal(layoutTarget(d, 300, 700).at, 2);
+assert.equal(layoutTarget(d, 300, 100).at, 0);
+// Its header drags nothing.
+assert.ok(fn("layoutDragStart").includes('sec._cardId.startsWith("question:")'));
+""", DOM)
+
     def test_a_shell_dropped_at_a_line_goes_there_when_it_comes(self) -> None:
         self.node(r"""
 const snap = {}, layoutHas = new Set(ALL), fileCards = new Map(), term = { cards: new Map() }, ui = { topic: null };

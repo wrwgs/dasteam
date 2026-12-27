@@ -992,7 +992,7 @@ class TestExplorerOverlay(unittest.TestCase):
         css = html[html.index("<style>"):html.index("</style>")]
         z = lambda sel: int(re.search(re.escape(sel) + r" \{[^}]*z-index: (\d+)", css).group(1))
         self.assertGreater(z("#fexp"), z("  .fcard.ffocus"))
-        self.assertLess(z("#fexp"), z("#qmodal"))
+        self.assertLess(z("#fexp"), z("#dsheet"))
         self.assertIn("@media (prefers-reduced-motion: reduce) { #fexp.on { animation: none; } }", css)
         self.assertIn(".fent { display: grid;", css)
         self.assertRegex(css, r"\.fent \{[^}]*height: 28px")
