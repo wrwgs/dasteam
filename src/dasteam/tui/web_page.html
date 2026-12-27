@@ -1017,7 +1017,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-/* File cards (`.fcard`, one per open file or directory explorer): placed and sized like
+/* File cards (`.fcard`, one per open file): placed and sized like
    terminal cards (docs/dashboard.md, "Layout"). */
 .fcard { outline: none; }
 .fcard:focus-visible, .fcard.ffocus { border-color: var(--accent); }
@@ -1041,14 +1041,49 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .fedit:focus { outline: 2px solid var(--accent); }
 .feditstatus { padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .feditstatus .fbtn { margin: 4px 8px 0 0; }
-.fcard .filepath a { color: var(--accent); text-decoration: none; } .fcard .filepath a:hover { text-decoration: underline; }
-/* The file explorer. */
+/* The file explorer: one popover at the point it was opened, above the cards and below the dialogs
+   (docs/dashboard.md, "File explorer"). Its place and width are set by `explorerPosition`. */
+#fexp { position: fixed; z-index: 6; display: none; flex-direction: column; box-sizing: border-box; width: min(380px, calc(100vw - 16px));
+  max-height: min(70vh, 560px); overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; }
+#fexp.on { display: flex; animation: fexp-in 90ms ease-out; }
+@keyframes fexp-in { from { opacity: 0; transform: translateY(4px); } }
+/* A narrow page: a sheet over the lower part of the page, full width. */
+#fexp.sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 70vh; border-radius: 14px 14px 0 0; border-width: 1px 0 0;
+  box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
+@media (prefers-reduced-motion: reduce) { #fexp.on { animation: none; } }
+.fexp-head { display: flex; align-items: center; gap: 4px; padding: 6px 6px 4px 10px; }
+.fexp-crumbs { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap;
+  font-family: var(--mono); font-size: 12.5px; }
+.fexp-crumbs .part { display: inline-flex; align-items: center; flex: none; }
+.fexp-crumbs .part.last { flex: 0 1 auto; min-width: 0; }
+.fexp-crumbs [hidden] { display: none; }
+.fexp-crumbs button { flex: none; border: 0; background: none; color: var(--accent); font: inherit; padding: 2px 3px; border-radius: 4px; cursor: pointer; }
+.fexp-crumbs button:hover:not(:disabled) { background: var(--hover); }
+.fexp-crumbs button:disabled { color: var(--muted); cursor: default; }
+.fexp-crumbs .fixed { flex: none; color: var(--muted); padding: 2px 1px; }
+.fexp-crumbs .here { color: var(--text); font-weight: 600; padding: 2px 3px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#fexp .x { flex: none; border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+  padding: 2px 6px; border-radius: 4px; }
+#fexp .x:hover { color: var(--text); background: var(--hover); }
+.fexp-filter { flex: none; box-sizing: border-box; margin: 2px 8px 8px; padding: 4px 8px; min-width: 0; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--text); font: inherit; }
+.fexp-filter:focus-visible { outline: 0; border-color: var(--accent); }
+#fexp :is(button, .x):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fexp-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+.fexp-note { padding: 6px 12px; color: var(--muted); overflow-wrap: anywhere; }
 .flist { display: flex; flex-direction: column; padding: 4px 0; }
-.fent { display: grid; grid-template-columns: 1.4em minmax(0, 1fr) auto; gap: 6px; align-items: baseline; border: 0; background: none;
-  color: var(--text); font: inherit; font-family: var(--mono); font-size: 12.5px; text-align: left; padding: 3px 14px; cursor: pointer; }
-.fent:hover { background: var(--hover); }
-.fent .fico { color: var(--muted); } .fent.dir .fname { font-weight: 600; } .fent.hid .fname { color: var(--muted); }
-.fent .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .fent .fsize { color: var(--faint); }
+.fent { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: center; flex: none; box-sizing: border-box;
+  height: 28px; border: 0; border-radius: 0; background: none; color: var(--text); font: inherit; font-family: var(--mono); font-size: 12.5px;
+  text-align: left; padding: 0 12px; cursor: pointer; }
+.fent:hover, .fent.sel { background: var(--hover); }
+.fent.mark { box-shadow: inset 2px 0 0 var(--accent); } .fent.mark .fname { color: var(--accent); }
+.fent .fico { display: flex; color: var(--muted); } .fent.dir .fico { color: var(--accent); }
+.fent.dir .fname { font-weight: 600; } .fent.hid .fname { color: var(--muted); }
+.fent .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fent .fmeta { color: var(--faint); font-family: inherit; font-size: 11.5px; white-space: nowrap; }
+:is(.tbtns button.tfiles, .fcard .filefiles).on { border-color: var(--accent); color: var(--accent); }
+@media (pointer: coarse) { .fent { height: 40px; } #fexp .x { padding: 8px 12px; } }
 /* A rendered Markdown file (GitHub's look, in the page's colours). */
 .mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
 .mdview > :first-child { margin-top: 8px; }
@@ -1523,6 +1558,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <div id="jobmenu" role="menu" aria-label="job"></div>
 <div id="mdmenu" role="menu" aria-label="member markdown files"></div>
 <div id="powermenu" role="menu" aria-label="member power controls"></div>
+<div id="fexp" role="dialog" aria-label="Files"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
@@ -4003,6 +4039,7 @@ document.addEventListener("keydown", e => {
     else if (card.key?.startsWith("machine:")) hideCard();
     else if (jobMenu.id !== null) closeJobMenu();
     else if (powerMenu.card !== null) closePowerMenu(true);
+    else if (fileExplorer.open) explorerClose(true);
     else if (fileCloseFocused()) {}
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
@@ -4898,6 +4935,13 @@ function cardGlyph(name) {
       ["line", { x1: "5.5", y1: "8.25", x2: "10.5", y2: "8.25" }],
       ["line", { x1: "5.5", y1: "11", x2: "9.25", y2: "11" }],
     ],
+    folder: [
+      ["path", { d: "M1.75 4.25a1 1 0 0 1 1-1h3.1l1.4 1.5h6a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z" }],
+    ],
+    file: [
+      ["path", { d: "M3.75 2h5.5l3 3V14h-8.5Z" }],
+      ["path", { d: "M9.25 2v3h3" }],
+    ],
     md: [
       ["path", { d: "M11.1 2.4a1.5 1.5 0 0 1 2.12 2.12L6.22 11.52 2.96 12.66 4.1 9.4Z" }],
       ["path", { d: "M9.5 4l2.12 2.12" }],
@@ -4941,8 +4985,8 @@ function cardGlyph(name) {
   }
   return svg;
 }
-// File cards (`.fcard`, one per open file or directory explorer): each card reads either from a
-// host's confined file bridge (`/file/<machine>`, `/list/<machine>`) or a managed member's terminal bridge
+// File cards (`.fcard`, one per open file): each card reads either from a
+// host's confined file bridge (`/file/<machine>`) or a managed member's terminal bridge
 // (`/term/<topic>/<NAME>/file`), polls live independently on ETag while visible, closes only on
 // its own × (or Esc while focused), and survives page reloads via `localStorage`.
 const FILE_POLL_MS = 2500;
@@ -4966,13 +5010,11 @@ function fileNormalizePath(p) {
   if (abs) return "/" + out.join("/");
   return out.join("/");
 }
-function fileCardKey(source, path, kind = "file") {
+function fileCardKey(source, path) {
   if (source && source.artifact) return `file:artifact:${source.artifactId != null ? source.artifactId : fileNormalizePath(path)}`;
-  if (source && source.machine && kind === "dir") return `file:dir:host:${source.machine}`;
   if (source && source.machine) return `file:host:${source.machine}:${fileNormalizePath(path)}`;
   const topic = source ? source.topic : "";
   const name = source ? source.name : "";
-  if (kind === "dir") return `file:dir:${topic}/${name}`;
   return `file:term:${topic}/${name}:${fileNormalizePath(path)}`;
 }
 function fileSourceSpec(c) {
@@ -4989,7 +5031,6 @@ function fileSerializeCards() {
     out.push({
       key: fc.id,
       source,
-      kind: fc.kind,
       path: fc.path || fc.rawPath || "",
       at: fc.at ?? null,
       mode: fc.mode || "source",
@@ -5018,16 +5059,15 @@ function fileLoadSavedCards() {
       source = { artifact: true, ...(Number.isInteger(src.artifactId) && src.artifactId > 0 ? { artifactId: src.artifactId } : {}) };
     } else if (typeof src.machine === "string" && FILE_MACHINE_RE.test(src.machine)) source = { machine: src.machine };
     else if (typeof src.topic === "string" && src.topic && typeof src.name === "string" && src.name) source = { topic: src.topic, name: src.name };
-    if (!source) continue;
-    const kind = source.artifact ? "file" : (item.kind === "dir" ? "dir" : "file");
+    if (!source || item.kind === "dir") continue;  // an explorer card of an earlier page: the explorer is no card
     const path = typeof item.path === "string" ? item.path : "";
-    if ((kind === "file" || source.machine) && !path && !(source.artifact && source.artifactId)) continue;
-    const key = fileCardKey(source, path, kind);
+    if (!path && !(source.artifact && source.artifactId)) continue;
+    const key = fileCardKey(source, path);
     if (seen.has(key)) continue;
     seen.add(key);
     const at = Number.isInteger(item.at) && item.at > 0 ? item.at : null;
     const mode = item.mode === "rendered" || item.mode === "source" ? item.mode : null;
-    out.push({ key, source, kind, path, at, mode });
+    out.push({ key, source, path, at, mode });
   }
   return out;
 }
@@ -5055,7 +5095,7 @@ function fileFocusCard(fc) {
   }
 }
 function fileApplyLine(fc, at, anchor = null) {
-  if (!fc || fc.kind !== "file" || fc.edit) return;
+  if (!fc || fc.edit) return;
   fc.at = at ?? null;
   if (!fc.res) return;
   const md = isMarkdown(fc.path);
@@ -5071,9 +5111,8 @@ function fileApplyLine(fc, at, anchor = null) {
   }
   fileUpdateInfo(fc);
 }
-function createFileCard(key, source, kind, opener = null) {
+function createFileCard(key, source, opener = null) {
   const els = {
-    back: el("button", { type: "button", class: "fbtn fileback", title: "back to the previous directory", text: "‹ Back" }),
     path: el("span", { class: "filepath" }),
     info: el("span", { class: "faint fileinfo" }),
     dirty: el("span", { class: "filedirty", role: "status", text: "Unsaved changes" }),
@@ -5087,13 +5126,13 @@ function createFileCard(key, source, kind, opener = null) {
     body: el("div", { class: "cbody filebody" }),
   };
   els.actions = el("span", { class: "fileactions" }, els.save, els.discard);
-  for (const node of [els.back, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions]) node.hidden = true;
-  const h2 = el("h2", {}, els.back, els.path, els.info, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions, els.close);
+  for (const node of [els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions]) node.hidden = true;
+  const h2 = el("h2", {}, els.path, els.info, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions, els.close);
   const grip = el("div", { class: "hgrip", title: "drag to size the card" });
-  const box = el("section", { class: "fcard", "data-file-card": key, "aria-label": kind === "dir" ? "files" : "file", tabindex: "-1" }, h2, els.body, grip);
+  const box = el("section", { class: "fcard", "data-file-card": key, "aria-label": "file", tabindex: "-1" }, h2, els.body, grip);
   const fc = {
-    id: key, keys: new Set([key]), open: true, card: source, opener, seq: 0, kind, path: "", rawPath: "", text: "", res: null,
-    etag: null, at: null, mode: "source", history: [], edit: null, pollTimer: null, polling: false,
+    id: key, keys: new Set([key]), open: true, card: source, opener, seq: 0, path: "", rawPath: "", text: "", res: null,
+    etag: null, at: null, mode: "source", edit: null, pollTimer: null, polling: false,
     diskNotice: "", box, els,
   };
   els.edit.addEventListener("click", () => fileStartEdit(fc));
@@ -5104,8 +5143,7 @@ function createFileCard(key, source, kind, opener = null) {
     fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag, { pollNow });
   });
   els.mode.addEventListener("click", () => fileToggleMode(fc));
-  els.back.addEventListener("click", () => fileGoBack(fc));
-  els.files.addEventListener("click", () => { if (fc.card) openDir(fc.card, fileDir(fc.path), { opener: fc.id, btn: els.files }); });
+  els.files.addEventListener("click", () => { if (fc.card) openDir(fc.card, fileDir(fc.path), { anchor: els.files, owner: fc.id, mark: fc.path }); });
   els.close.addEventListener("click", () => fileCardClose(fc));
   box.addEventListener("keydown", e => {
     if (!fc.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
@@ -5124,14 +5162,15 @@ function fileCardClose(fc, opts = {}) {
   const keys = fc.keys ? new Set(fc.keys) : new Set([id]);
   keys.add(id);
   if (fc.card && fc.card.machine) {
-    if (fc.rawPath) keys.add(fileCardKey(fc.card, fc.rawPath, "file"));
-    if (fc.path) keys.add(fileCardKey(fc.card, fc.path, "file"));
+    if (fc.rawPath) keys.add(fileCardKey(fc.card, fc.rawPath));
+    if (fc.path) keys.add(fileCardKey(fc.card, fc.path));
   }
   Object.assign(fc, { open: false, edit: null, res: null, etag: null, diskNotice: "", seq: fc.seq + 1 });
   fileCards.delete(id);
+  if (typeof fileExplorer !== "undefined" && fileExplorer.owner === id) explorerClose(false);
   if (!opts.keepHash && typeof location !== "undefined" && location.hash && typeof parseFileHash === "function") {
     const parsed = parseFileHash(location.hash);
-    if (parsed && keys.has(fileCardKey({ machine: parsed.machine }, parsed.path, "file"))) {
+    if (parsed && keys.has(fileCardKey({ machine: parsed.machine }, parsed.path))) {
       fileState.lastHash = null;
       fileState.pendingHash = null;
       if (typeof history !== "undefined" && typeof history.replaceState === "function") {
@@ -5163,14 +5202,14 @@ function fileCloseFocused() {
   }
   return false;
 }
-function fileFindOpen(source, path, kind = "file") {
-  const key = fileCardKey(source, path, kind);
+function fileFindOpen(source, path) {
+  const key = fileCardKey(source, path);
   const direct = fileCards.get(key);
   if (direct) return direct;
-  if (kind === "file" && source && !source.machine && !source.artifact) {
+  if (source && !source.machine && !source.artifact) {
     const norm = fileNormalizePath(path);
     for (const fc of fileCards.values()) {
-      if (fc.kind === "file" && fc.card && !fc.card.machine && !fc.card.artifact && fc.card.topic === source.topic && fc.card.name === source.name
+      if (fc.card && !fc.card.machine && !fc.card.artifact && fc.card.topic === source.topic && fc.card.name === source.name
           && (fc.rawPath === path || fc.path === norm)) return fc;
     }
   }
@@ -5464,7 +5503,7 @@ function fileSameResponse(a, b) {
                  && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null));
 }
 function fileShouldPoll(fc) {
-  return Boolean(fc && fc.open && fc.kind === "file" && fc.card && !fc.card.artifact && fc.res
+  return Boolean(fc && fc.open && fc.card && !fc.card.artifact && fc.res
                  && snap && snap.token && document.visibilityState === "visible");
 }
 function filePollStop(fc) {
@@ -5485,7 +5524,7 @@ function fileConflictActions(fc, edit) {
   ];
 }
 function fileUpdateInfo(fc) {
-  if (!fc || fc.kind !== "file" || !fc.res) return;
+  if (!fc || !fc.res) return;
   const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   fc.els.info.textContent = `${lines.length} ${lines.length === 1 ? "line" : "lines"}`
@@ -5505,7 +5544,7 @@ async function filePollNow(fc) {
   fc.polling = true;
   try {
     const got = await fileFetch(card, path, etag);
-    if (seq !== fc.seq || !fc.open || fc.kind !== "file" || fc.edit !== edit || edit?.busy) return;
+    if (seq !== fc.seq || !fc.open || fc.edit !== edit || edit?.busy) return;
     if (got.notModified) {
       if (edit) {
         edit.diskEtag = got.etag;
@@ -5574,7 +5613,7 @@ async function filePollNow(fc) {
     Object.assign(fc, { path: res.path, text: res.text, res, etag: got.etag, diskNotice: "" });
     await renderFile(fc, null, { keepScroll: true });
   } catch (e) {
-    if (seq !== fc.seq || !fc.open || fc.kind !== "file" || fc.edit !== edit || edit?.busy) return;
+    if (seq !== fc.seq || !fc.open || fc.edit !== edit || edit?.busy) return;
     if (e && (e.status === 404 || e.status === 400)) {
       if (edit) {
         const changed = fileChanged(fc);
@@ -5615,9 +5654,9 @@ function fileVisibilityChanged() {
   }
 }
 async function openFile(c, path, at = null, opts = {}) {
-  const existing = fileFindOpen(c, path, "file");
+  const existing = fileFindOpen(c, path);
   if (existing) {
-    if (existing.keys) existing.keys.add(fileCardKey(c, path, "file"));
+    if (existing.keys) existing.keys.add(fileCardKey(c, path));
     if (!existing.edit && (at != null || opts.anchor)) {
       fileApplyLine(existing, at, opts.anchor || null);
       filePersist();
@@ -5625,9 +5664,10 @@ async function openFile(c, path, at = null, opts = {}) {
     fileFocusCard(existing);
     return existing;
   }
-  const key = fileCardKey(c, path, "file");
+  const key = fileCardKey(c, path);
   const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
-  const fc = createFileCard(key, c, "file", opener);
+  const point = opts.point || (typeof fileExplorer !== "undefined" ? fileExplorer.pointer : null);  // where it was asked
+  const fc = createFileCard(key, c, opener);
   fc.rawPath = path;
   fc.path = fileNormalizePath(path);
   fc.at = at ?? null;
@@ -5646,7 +5686,7 @@ async function openFile(c, path, at = null, opts = {}) {
     const got = await fileFetch(c, path);
     if (seq !== fc.seq || !fc.open) return;
     const res = got.res;
-    const canonicalKey = fileCardKey(c, res.path, "file");
+    const canonicalKey = fileCardKey(c, res.path);
     if (canonicalKey !== fc.id) {
       const dup = fileCards.get(canonicalKey);
       if (dup && dup !== fc) {
@@ -5666,7 +5706,7 @@ async function openFile(c, path, at = null, opts = {}) {
       fileRekeyCard(fc, canonicalKey);
     }
     Object.assign(fc, {
-      kind: "file", path: res.path, text: res.text, res, etag: got.etag, diskNotice: "", at: at ?? null,
+      path: res.path, text: res.text, res, etag: got.etag, diskNotice: "", at: at ?? null,
       mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source"),
     });
     filePersist();
@@ -5677,6 +5717,13 @@ async function openFile(c, path, at = null, opts = {}) {
     fail: e => opts.btn ? String(e.message || e) : false,
     onError: e => {
       if (seq !== fc.seq || !fc.open) return;
+      // A link to a directory: the explorer opens there, where the link was, and no file card.
+      if (!opts.restoring && c && !c.artifact && / is not a file$/.test(String((e && e.message) || ""))) {
+        fileCardClose(fc, { silent: true });
+        finalFc = null;
+        openDir(c, path, { anchor: opts.from || null, point, owner: opener });
+        return;
+      }
       if (e && e.res && e.res.binary && c && c.artifact) {
         fc.els.info.textContent = fileSize(e.res.size);
         const dl = artifactRawHref({ id: c.artifactId, path: e.res.path || path }, true);
@@ -5733,9 +5780,7 @@ function fileRestoreCards() {
   const promises = [];
   try {
     for (const item of saved) {
-      if (item.kind === "dir") {
-        promises.push(openDir(fileResolveSource(item.source), item.path, { restoring: true }));
-      } else if (item.source.artifact) {
+      if (item.source.artifact) {
         promises.push(openArtifact({ id: item.source.artifactId ?? null, path: item.path }, { mode: item.mode || undefined, restoring: true }));
       } else if (item.source.machine) {
         promises.push(openMachineFile(item.source.machine, item.path, item.at, { fromHash: true, mode: item.mode || undefined, restoring: true }));
@@ -5748,94 +5793,301 @@ function fileRestoreCards() {
   }
   return promises;
 }
-// The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
-// member's working directory, or on the host of a machine link (`/list/<machine>`, within its read roots); a directory opens in place in the explorer card, a file opens in its
-// own independent file card.
-async function openDir(c, path, opts = {}) {
-  const key = fileCardKey(c, path, "dir");
-  let fc = fileCards.get(key);
-  if (fc) {
-    const norm = path ? fileNormalizePath(path) : "";
-    if (!opts.back && !opts.push && norm && fc.path === norm && fc.res) {
-      fileFocusCard(fc);
-      return fc;
+// The file explorer (docs/dashboard.md, "File explorer"): one popover at the point it was opened, never
+// a card: it takes no place in the layout and nothing of it is saved. It lists a directory on the
+// team's host (`/term/<topic>/<NAME>/list`, from the member's working directory) or on the host of a
+// machine link (`/list/<machine>`, within its read roots). A directory opens in place; a file opens
+// in its own file card.
+const fileExplorer = {
+  box: document.getElementById("fexp"), open: false, card: null, path: "", res: null, root: "", error: "", loading: false, seq: 0,
+  anchor: null, point: null, back: null, owner: null, mark: "", asked: "", filter: "", sel: -1, rows: [], els: null,
+  last: new Map(),  // the directory last shown, by member or host, in this page session
+  pointer: null,    // where the pointer last went down: where a link was clicked
+};
+const EXPLORER_WIDTH = 380, EXPLORER_NARROW = 520;
+const explorerKey = c => (c.machine ? "host:" + c.machine : `${c.topic}/${c.name}`);
+const explorerPointOf = ev => (ev && typeof ev.clientX === "number" ? { x: ev.clientX, y: ev.clientY } : null);
+// Where the explorer goes for the rect it was opened at, in a viewport of vw×vh: its top left at the
+// rect's bottom left, 4 px below; above the rect when its full height does not fit below and there
+// is clearly more room above;
+// shifted left to stay inside the viewport, and never wider than it less 16 px. The side is chosen
+// for the full height, so it does not change with the directory shown. A narrow page gets a sheet.
+function explorerPlace(rect, vw, vh) {
+  if (vw < EXPLORER_NARROW) return { sheet: true };
+  const m = 8, gap = 4, width = Math.min(EXPLORER_WIDTH, vw - 2 * m), full = Math.min(560, Math.round(vh * 0.7));
+  const left = Math.max(m, Math.min(rect.left, vw - width - m));
+  const below = vh - m - (rect.bottom + gap), above = rect.top - gap - m;
+  const flip = below < full && above > below * 1.25;
+  return { sheet: false, left, width, flip, top: flip ? null : rect.bottom + gap, bottom: flip ? vh - rect.top + gap : null,
+           maxHeight: Math.max(120, Math.min(full, flip ? above : below)) };
+}
+function explorerPosition() {
+  const x = fileExplorer, b = x.box;
+  if (!x.open || !b) return;
+  if (x.anchor && x.anchor.isConnected === false) return void explorerClose(false);
+  const vw = window.innerWidth || 1024, vh = window.innerHeight || 768;
+  let r = x.anchor && typeof x.anchor.getBoundingClientRect === "function" ? x.anchor.getBoundingClientRect() : null;
+  if (r && (r.bottom < 0 || r.top > vh)) return void explorerClose(false);  // its opener was scrolled away
+  if (!r && x.point) r = { left: x.point.x, right: x.point.x, top: x.point.y - 10, bottom: x.point.y + 10 };
+  if (!r) r = { left: (vw - EXPLORER_WIDTH) / 2, right: (vw + EXPLORER_WIDTH) / 2, top: 64, bottom: 64 };
+  const p = explorerPlace(r, vw, vh), px = v => (v == null ? "" : Math.round(v) + "px");
+  b.classList.toggle("sheet", p.sheet);
+  b.classList.toggle("flip", Boolean(p.flip));
+  Object.assign(b.style, { left: px(p.left), top: px(p.top), bottom: px(p.bottom), width: px(p.width), maxHeight: px(p.maxHeight), minHeight: "" });
+  explorerFitCrumbs();
+}
+// The path as a breadcrumb: each part goes there, but those above a host's read root (`res.root`),
+// which it does not list. When it does not fit, the middle parts give way to "…", the last ones stay.
+function explorerCrumbs() {
+  const x = fileExplorer, c = x.card, parts = x.path.split("/").filter(Boolean);
+  const root = x.root ? x.root.split("/").filter(Boolean).length : 0;
+  const part = (text, to, depth, last) => (depth < root || last
+    ? el("span", { class: last ? "here" : "fixed", "aria-current": last ? "location" : null, text })
+    : el("button", { type: "button", title: to, text, onclick: () => openDir(c, to, { nav: true }) }));
+  const kids = [];
+  if (c.machine) kids.push(el("span", { class: "fixed", text: c.machine + ":" }));
+  if (!x.path) kids.push(el("span", { class: "fixed", text: x.error ? x.asked : "…" }));
+  else kids.push(part("/", "/", 0, !parts.length));
+  // What stands for the parts left out; it goes to the last of them.
+  x.els.moreBtn = el("button", { type: "button", text: "…", onclick: () => { if (x.els.moreTo) openDir(c, x.els.moreTo, { nav: true }); } });
+  x.els.more = el("span", { class: "part" }, x.els.moreBtn, el("span", { class: "fixed", text: "/" }));
+  x.els.more.hidden = true;
+  kids.push(x.els.more);
+  x.els.mid = [];
+  x.els.here = null;
+  parts.forEach((name, i) => {
+    const last = i === parts.length - 1;
+    const to = "/" + parts.slice(0, i + 1).join("/");
+    const node = el("span", { class: "part" + (last ? " last" : "") }, part(name, to, i + 1, last));
+    if (last) x.els.here = node;
+    else {
+      node._to = i + 1 < root ? null : to;
+      node.append(el("span", { class: "fixed", text: "/" }));
+      x.els.mid.push(node);
     }
-    if (opts.back) fc.history.pop();
-    else if ((opts.push || (norm && fc.path && fc.path !== norm)) && fc.path) fc.history.push({ kind: "dir", card: fc.card, path: fc.path });
-    else if (!opts.push && !opts.back) fc.history = [];
-    fc.card = c;
-    fc.res = null;
-    fc.els.back.hidden = !fc.history.length;
-    if (!opts.restoring) fileFocusCard(fc);
-  } else {
-    const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
-    fc = createFileCard(key, c, "dir", opener);
-    fc.path = path ? fileNormalizePath(path) : "";
-    fileCards.set(key, fc);
-    if (!opts.restoring) fileCardMarkActive(fc);
-    filePersist();
-    layoutUpdate();
+    kids.push(node);
+  });
+  x.els.crumbs.replaceChildren(...kids);
+  x.els.crumbs.title = (c.machine ? c.machine + ":" : "") + x.path;
+  explorerFitCrumbs();
+}
+function explorerFitCrumbs() {
+  const x = fileExplorer, els = x.els;
+  if (!els || !els.mid) return;
+  const box = els.crumbs, here = els.here && els.here.firstChild;  // the last part is cut only when it alone does not fit
+  const over = () => box.scrollWidth > box.clientWidth + 1 || Boolean(here && here.scrollWidth > here.clientWidth + 1);
+  for (const n of els.mid) n.hidden = false;
+  els.more.hidden = true;
+  for (const n of els.mid) {
+    if (!over()) break;
+    els.more.hidden = false;
+    n.hidden = true;
+    els.moreTo = n._to;
+    els.moreBtn.disabled = !n._to;
+    els.moreBtn.title = n._to || "";
   }
-  const seq = ++fc.seq;
-  fc.els.path.textContent = path || "…";
-  fc.els.info.textContent = "loading…";
-  fc.els.body.replaceChildren();
+}
+// The rows shown: `..` (not under a filter, and not at a read root), then directories, then files.
+function explorerRows() {
+  const x = fileExplorer, q = x.filter.trim().toLowerCase(), parts = x.path.split("/").filter(Boolean);
+  const root = x.root ? x.root.split("/").filter(Boolean).length : 0;
+  const rows = [];
+  if (!q && x.path && parts.length > root) rows.push({ up: true, dir: true, name: "..", to: "/" + parts.slice(0, -1).join("/") });
+  const entries = x.res ? x.res.entries : [];
+  for (const dir of [true, false]) {
+    for (const e of entries) {
+      if (Boolean(e.dir) !== dir || (q && !e.name.toLowerCase().includes(q))) continue;
+      rows.push({ dir, name: e.name, to: fileJoin(x.path, e.name), size: e.size, mtime: e.mtime });
+    }
+  }
+  return rows;
+}
+function explorerRender() {
+  const x = fileExplorer, els = x.els;
+  if (!x.open || !els) return;
+  // No jump in size once it has had one: it grows with a longer list, and does not shrink.
+  const had = x.box.offsetHeight;
+  if (had) x.box.style.minHeight = had + "px";
+  explorerCrumbs();
+  if (x.loading) {
+    x.rows = [];
+    return void els.list.replaceChildren(el("div", { class: "fexp-note", text: "loading…" }));
+  }
+  x.rows = explorerRows();
+  const note = x.error ? el("div", { class: "fexp-note tnote bad", role: "alert", text: x.error })
+    : x.res && x.res.truncated ? el("div", { class: "fexp-note", text: "more entries are not shown" })
+    : !x.rows.some(r => !r.up) ? el("div", { class: "fexp-note", text: x.filter.trim() ? "no match" : "empty" }) : null;
+  if (x.sel >= x.rows.length) x.sel = x.rows.length - 1;
+  const now = Date.now() / 1000;
+  let marked = null;
+  const kids = x.rows.map((row, i) => {
+    const mark = !row.dir && row.to === x.mark;
+    const meta = row.dir ? "" : [fileSize(row.size), typeof row.mtime === "number" ? age(now - row.mtime) : ""].filter(Boolean).join(" · ");
+    row.node = el("button", {
+      type: "button", title: row.up ? "the directory above" : row.name, "aria-current": mark ? "true" : null,
+      class: "fent" + (row.dir ? " dir" : "") + (!row.up && row.name.startsWith(".") ? " hid" : "") + (mark ? " mark" : "") + (i === x.sel ? " sel" : ""),
+      onclick: ev => explorerOpenRow(row, ev),
+      onmousedown: ev => { if (ev.button === 1) ev.preventDefault(); },
+      onauxclick: ev => { if (ev.button === 1) { ev.preventDefault(); explorerOpenRow(row, ev, true); } },
+    }, el("span", { class: "fico" }, cardGlyph(row.dir ? "folder" : "file")), el("span", { class: "fname", text: row.name }),
+       el("span", { class: "fmeta", text: meta }));
+    if (mark) marked = row.node;
+    return row.node;
+  });
+  els.list.replaceChildren(...kids, ...(note ? [note] : []));
+  els.list.scrollTop = 0;
+  if (marked && typeof marked.scrollIntoView === "function") marked.scrollIntoView({ block: "nearest" });
+}
+function explorerSelect(i) {
+  const x = fileExplorer;
+  if (!x.rows.length) return;
+  const onRow = x.rows.some(r => r.node === document.activeElement);
+  x.sel = Math.max(0, Math.min(i, x.rows.length - 1));
+  x.rows.forEach((r, k) => { if (r.node) r.node.classList.toggle("sel", k === x.sel); });
+  const node = x.rows[x.sel].node;
+  if (!node) return;
+  if (typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "nearest" });
+  if (onRow) node.focus({ preventScroll: true });
+}
+// A directory opens in place. A file opens in its own file card and closes the explorer; with Cmd or
+// Ctrl held, or the middle button (`keep`), the explorer stays, to open several.
+function explorerOpenRow(row, ev = null, keep = false) {
+  const x = fileExplorer, c = x.card;
+  if (!row || !c) return;
+  if (row.dir) return void openDir(c, row.to, { nav: true });
+  keep = keep || Boolean(ev && (ev.metaKey || ev.ctrlKey));
+  const opts = { opener: x.owner };
+  if (!keep) explorerClose(false);
+  if (c.machine) openMachineFile(c.machine, row.to, null, opts);
+  else openFile(c, row.to, null, opts);
+  if (keep && x.open && x.els) x.els.filter.focus({ preventScroll: true });
+}
+function explorerUp() {
+  const x = fileExplorer, parts = x.path.split("/").filter(Boolean), root = x.root ? x.root.split("/").filter(Boolean).length : 0;
+  if (x.path && parts.length > root) openDir(x.card, "/" + parts.slice(0, -1).join("/"), { nav: true });
+}
+function explorerKeydown(ev) {
+  const x = fileExplorer;
+  if (!x.open || !x.els) return;
+  const k = ev.key, inFilter = ev.target === x.els.filter;
+  if (k === "Escape") {
+    ev.preventDefault(); ev.stopPropagation();
+    explorerClose(true);
+  } else if (k === "ArrowUp" && ev.altKey) {
+    ev.preventDefault();
+    explorerUp();
+  } else if (k === "ArrowDown" || k === "ArrowUp") {
+    ev.preventDefault();
+    const n = x.rows.length;
+    explorerSelect(x.sel < 0 ? (k === "ArrowDown" ? 0 : n - 1) : x.sel + (k === "ArrowDown" ? 1 : -1));
+  } else if (k === "Backspace" && inFilter && !x.els.filter.value) {
+    ev.preventDefault();
+    explorerUp();
+  } else if (k === "Enter" && inFilter) {
+    // The row moved to; else, under a filter, the first match.
+    ev.preventDefault();
+    explorerOpenRow(x.rows[x.sel] || (x.filter.trim() ? x.rows[0] : null), ev);
+  } else if (k === "Tab") {
+    // Tab stays inside while it is open.
+    const items = [...x.box.querySelectorAll("button:not([disabled]), input")].filter(n => !n.closest || !n.closest("[hidden]"));
+    const i = items.indexOf(document.activeElement), n = items.length;
+    if (!n) return;
+    if (ev.shiftKey ? i <= 0 : i === n - 1) {
+      ev.preventDefault();
+      items[ev.shiftKey ? n - 1 : 0].focus({ preventScroll: true });
+    }
+  }
+}
+// A press outside closes it; one on its opener is the opener's own (it closes it again).
+function explorerPointer(ev) {
+  const x = fileExplorer, t = ev.target;
+  x.pointer = explorerPointOf(ev);
+  if (!x.open || !x.box || x.box.contains(t)) return;
+  if (x.anchor && typeof x.anchor.contains === "function" && x.anchor.contains(t)) return;
+  explorerClose(false);
+}
+function explorerClose(restoreFocus = false) {
+  const x = fileExplorer;
+  if (!x.open) return;
+  const anchor = x.anchor, back = x.back;
+  x.seq++;
+  Object.assign(x, { open: false, card: null, path: "", res: null, root: "", error: "", loading: false, anchor: null, point: null,
+                     back: null, owner: null, mark: "", filter: "", sel: -1, rows: [], els: null });
+  x.box.classList.remove("on");
+  x.box.classList.remove("sheet");
+  x.box.classList.remove("flip");
+  x.box.replaceChildren();
+  if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "false"); anchor.classList.remove("on"); }
+  if (restoreFocus && back && back.isConnected !== false && typeof back.focus === "function") back.focus({ preventScroll: true });
+}
+// Opens the explorer at `opts.anchor` (the button or link that asked) or at `opts.point`, on `path`
+// (empty: the directory last shown for that member or host, else the member's working directory);
+// `opts.mark` is a file whose row is marked, `opts.owner` the card whose closing closes it. With
+// `opts.nav` the open explorer goes to `path` in place.
+async function openDir(c, path, opts = {}) {
+  const x = fileExplorer;
+  if (!c || !x.box) return null;
+  if (!opts.nav) {
+    const anchor = opts.anchor || null;
+    if (x.open && anchor && x.anchor === anchor) { explorerClose(true); return null; }
+    explorerClose(false);
+    if (typeof hideCard === "function") hideCard();
+    if (typeof closeJobMenu === "function") closeJobMenu();
+    if (typeof closePowerMenu === "function") closePowerMenu(false);
+    const els = {
+      crumbs: el("nav", { class: "fexp-crumbs", "aria-label": "directory" }),
+      close: el("button", { type: "button", class: "x", "aria-label": "Close", title: "close (Esc)", text: "×", onclick: () => explorerClose(true) }),
+      filter: el("input", { type: "text", class: "fexp-filter", placeholder: "Filter", "aria-label": "Filter", autocomplete: "off", spellcheck: "false" }),
+      list: el("div", { class: "fexp-list flist" }),
+    };
+    els.filter.addEventListener("input", () => {
+      x.filter = els.filter.value;
+      x.sel = x.filter.trim() ? 0 : -1;
+      explorerRender();
+    });
+    Object.assign(x, {
+      open: true, card: c, path: "", res: null, root: "", anchor, point: anchor ? null : (opts.point || x.pointer),
+      back: anchor || document.activeElement || null, owner: opts.owner || (c.id != null ? c.id : null), mark: opts.mark || "", els,
+    });
+    if (!path) path = x.last.get(explorerKey(c)) || "";
+    x.box.replaceChildren(el("div", { class: "fexp-head" }, els.crumbs, els.close), els.filter, els.list);
+    x.box.classList.add("on");
+    if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "true"); anchor.classList.add("on"); }
+    explorerPosition();
+  }
+  if (!x.open || x.card !== c) return null;
+  x.els.filter.focus({ preventScroll: true });  // also after a row, which the new list replaces
+  const seq = ++x.seq;
+  Object.assign(x, { loading: true, error: "", filter: "", sel: -1, asked: path });
+  x.els.filter.value = "";
+  explorerRender();
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
-  await run(opts.btn || null, async () => {
+  await run(null, async () => {
     const res = await termGet(fileRoute(c, "list"), { path });
-    if (seq !== fc.seq || !fc.open) return;
-    Object.assign(fc, { kind: "dir", path: res.path, res });
-    filePersist();
-    renderDir(fc);
+    if (seq !== x.seq || !x.open) return;
+    Object.assign(x, { loading: false, path: res.path, res, root: res.root || "" });
+    x.last.set(explorerKey(c), res.path);
+    explorerRender();
   }, {
-    flash: Boolean(opts.btn),
-    fail: e => opts.btn ? String(e.message || e) : false,
+    flash: false, fail: false,
     onError: e => {
-      if (seq !== fc.seq || !fc.open) return;
-      fc.els.info.textContent = "";
-      fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
+      if (seq !== x.seq || !x.open) return;
+      // The path asked for stays in the breadcrumb, to go up from.
+      Object.assign(x, { loading: false, res: null, error: String((e && e.message) || e) });
+      if (path.startsWith("/")) x.path = fileNormalizePath(path);
+      explorerRender();
     },
   });
-  return fc;
+  return x;
 }
+if (fileExplorer.box) fileExplorer.box.addEventListener("keydown", explorerKeydown);
+document.addEventListener("pointerdown", explorerPointer, true);
+window.addEventListener("resize", explorerPosition);
+window.addEventListener("scroll", ev => { if (fileExplorer.open && !fileExplorer.box.contains(ev.target)) explorerPosition(); }, true);
 const fileJoin = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
 function fileSize(n) {
   if (n == null) return "";
   return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
-}
-function renderDir(fc) {
-  const c = fc.card, parts = fc.path.split("/").filter(Boolean);
-  // The path as a breadcrumb: each part opens that directory in place, but those above a host's read
-  // root (`res.root`), which it does not list.
-  const root = fc.res.root ? fc.res.root.split("/").filter(Boolean).length : 0;
-  const crumb = (text, to, depth) => depth < root ? text
-    : el("a", { href: "#", text, onclick: ev => { ev.preventDefault(); openDir(c, to, { push: true }); } });
-  const crumbs = [c.machine ? `${c.machine}:` : "", crumb("/", "/", 0)];
-  parts.forEach((part, i) => {
-    const to = "/" + parts.slice(0, i + 1).join("/");
-    crumbs.push(crumb(part, to, i + 1), i < parts.length - 1 ? "/" : "");
-  });
-  fc.els.path.replaceChildren(...crumbs);
-  fc.els.info.textContent = `${fc.res.entries.length} entries` + (fc.res.truncated ? " (more not shown)" : "");
-  fileEditControls(fc);
-  fc.els.back.hidden = !fc.history.length;
-  fc.els.mode.hidden = true;
-  fc.els.files.hidden = true;
-  const up = parts.length > root ? el("button", { type: "button", class: "fent dir", onclick: ev => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true, btn: ev?.currentTarget }) },
-                               el("span", { class: "fico", text: "↰" }), el("span", { class: "fname", text: ".." }), el("span")) : null;
-  fc.els.body.replaceChildren(el("div", { class: "flist" }, up, fc.res.entries.map(e => {
-    const to = fileJoin(fc.path, e.name);
-    return el("button", { type: "button", class: "fent" + (e.dir ? " dir" : "") + (e.name.startsWith(".") ? " hid" : ""),
-                          onclick: ev => {
-                            const btn = ev?.currentTarget;
-                            if (e.dir) openDir(c, to, { push: true, btn });
-                            else if (c.machine) openMachineFile(c.machine, to, null, { opener: fc.id, btn });
-                            else openFile(c, to, null, { opener: fc.id, btn });
-                          } },
-              el("span", { class: "fico", text: e.dir ? "▸" : "" }), el("span", { class: "fname", text: e.name }),
-              el("span", { class: "fsize", text: e.dir ? "" : fileSize(e.size) }));
-  })));
-  fc.els.body.scrollTop = 0;
 }
 async function renderFile(fc, anchor = null, opts = {}) {
   const seq = fc.seq, md = isMarkdown(fc.path), keepScroll = Boolean(opts && opts.keepScroll);
@@ -5845,7 +6097,6 @@ async function renderFile(fc, anchor = null, opts = {}) {
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   fc.els.path.textContent = fc.card && fc.card.artifact ? `artifact: ${fc.path}` : fc.card && fc.card.machine ? `${fc.card.machine}:${fc.path}` : fc.path;
   fileUpdateInfo(fc);
-  fc.els.back.hidden = !fc.history.length;
   fc.els.mode.hidden = !md;
   const toSource = fc.mode === "rendered";  // the button shows, and names, the view a click opens
   fc.els.mode.title = toSource ? "Source: show the file's text" : "Rendered: show the formatted document";
@@ -5900,7 +6151,7 @@ window.addEventListener("beforeunload", e => {
   e.returnValue = true;
 });
 function fileEditReason(fc) {
-  if (fc.kind !== "file" || fc.edit || !fc.res) return "";
+  if (fc.edit || !fc.res) return "";
   const raw = fc.res.edit_error || (fc.res.truncated ? "File is too large to edit" : "");
   if (!raw) return "";
   return fc.path && raw.startsWith(fc.path + " ")
@@ -5911,7 +6162,7 @@ function fileEditControls(fc) {
   const edit = fc.edit, changed = fileChanged(fc);
   const reason = fileEditReason(fc);
   fc.box.classList.toggle("editing", Boolean(edit));
-  fc.els.edit.hidden = Boolean(edit) || fc.kind !== "file" || fc.mode !== "source" || !fc.res?.version || fc.res.truncated;
+  fc.els.edit.hidden = Boolean(edit) || fc.mode !== "source" || !fc.res?.version || fc.res.truncated;
   fc.els.editReason.textContent = reason;
   fc.els.editReason.title = fc.res?.edit_error || reason;
   fc.els.editReason.hidden = !reason;
@@ -6034,11 +6285,6 @@ function fileToggleMode(fc) {
   renderFile(fc);
   if (pollNow) filePollNow(fc);
   else filePollSchedule(fc);
-}
-function fileGoBack(fc) {
-  if (!fc || fc.kind !== "dir" || !fc.history.length) return;
-  const prev = fc.history.at(-1);
-  if (prev) openDir(prev.card || fc.card, prev.path, { back: true, btn: fc.els.back });
 }
 // highlight.js loads with the first file shown in a language it knows, markdown-it and DOMPurify
 // with the first Markdown file.
@@ -8042,7 +8288,7 @@ function termCard(topic, name) {
     },
   }, powerGlyph, el("span", { class: "tpower-caret", "aria-hidden": "true", text: "▾" }));
   c.filesBtn = el("button", { type: "button", class: "tfiles", "aria-label": "Files", title: "browse the member's working directory",
-    onclick: () => openDir(c, "", { btn: c.filesBtn }) }, cardGlyph("files"));
+    "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => openDir(c, "", { anchor: c.filesBtn }) }, cardGlyph("files"));
   c.mdBtn = el("button", { type: "button", class: "tmdbtn", "aria-label": ".md files", "aria-haspopup": "menu", "aria-expanded": "false",
     title: "Markdown files written or read by this member and its sub-agents",
     onclick: ev => { ev.stopPropagation(); if (typeof toggleMdMenu === "function") toggleMdMenu(c); } },
@@ -8151,6 +8397,7 @@ function termShow(c) {
 }
 // The card's x: it detaches and leaves; the member's session keeps running, other viewers stay.
 function termClose(c) {
+  if (typeof fileExplorer !== "undefined" && fileExplorer.owner === c.id) explorerClose(false);
   termDetach(c);
   layoutApply(r => layoutOpen(r, c.id, false));
   render();
