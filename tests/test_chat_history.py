@@ -260,6 +260,47 @@ v.prompt = null;
 assert.equal(key(v, "ArrowUp").taken, true);
 key(v, "Escape");
 
+// A recalled entry of several lines: Up and Down step on at once, the caret at its end, as in a shell.
+const m = open("Multi");
+send(m, "first");
+send(m, "second\nhas three\nlines");
+send(m, "third\ntwo lines");
+key(m, "ArrowUp");
+assert.deepEqual(state(m), ["third\ntwo lines", 15, "history 1 of 3" + ESC]);
+assert.equal(key(m, "ArrowUp").taken, true, "not on the first line, and yet the entry before");
+assert.deepEqual(state(m), ["second\nhas three\nlines", 22, "history 2 of 3" + ESC]);
+key(m, "ArrowUp");
+assert.deepEqual(state(m), ["first", 5, "history 3 of 3" + ESC]);
+key(m, "ArrowDown"); key(m, "ArrowDown");
+assert.deepEqual(state(m), ["third\ntwo lines", 15, "history 1 of 3" + ESC]);
+key(m, "ArrowUp");
+// The caret was moved (a click, Left or Right): the arrows move the caret again, but on the edge lines.
+m.chatInput.selectionStart = m.chatInput.selectionEnd = 10;
+assert.equal(key(m, "ArrowUp").taken, false);
+assert.equal(key(m, "ArrowDown").taken, false);
+assert.deepEqual(state(m), ["second\nhas three\nlines", 10, "history 2 of 3" + ESC]);
+m.chatInput.selectionStart = m.chatInput.selectionEnd = 3;
+assert.equal(key(m, "ArrowDown").taken, false, "on the first line Down is the caret's");
+assert.equal(key(m, "ArrowUp").taken, true, "and Up steps");
+assert.deepEqual(state(m), ["first", 5, "history 3 of 3" + ESC]);
+// An edit makes it the draft: no stepping from the middle of it.
+key(m, "ArrowDown");
+type(m, "second\nhas three\nlines, edited");
+assert.equal(key(m, "ArrowDown").taken, false);
+assert.deepEqual(state(m), ["second\nhas three\nlines, edited", 30, ""]);
+type(m, "");
+// While the line shows where stepping is, the hint is hidden: neither is cut for the other.
+assert.equal(m.chatHint.hidden, false);
+key(m, "ArrowUp");
+assert.deepEqual([m.chatHistInfo.hidden, m.chatHint.hidden], [false, true]);
+key(m, "Escape");
+assert.deepEqual([m.chatHistInfo.hidden, m.chatHint.hidden], [true, false]);
+type(m, "nothing has this");
+key(m, "ArrowUp");
+assert.deepEqual([m.chatHistInfo.textContent, m.chatHint.hidden], ["no history matching 'nothing has this'", true]);
+type(m, "");
+assert.equal(m.chatHint.hidden, false);
+
 // The hint names the keys only on a card with the room.
 assert.equal(v.chatHint.textContent, "Enter sends · Shift+Enter new line");
 termChatHistHint(v, 520);
