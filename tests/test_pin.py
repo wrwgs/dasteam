@@ -461,7 +461,7 @@ assert.ok(!("pinned" in rows(api.jobCard(plain))));
 
 class TestPinInTheJobRow(unittest.TestCase):
     def test_the_job_row_shows_the_badge_beside_the_submitter(self) -> None:
-        self.assertIn('el("td", { class: "who" }, nameToken(j.who), pinBadge(j), jobWorkerBadge(j))',
+        self.assertIn('el("td", { class: "who" }, nameToken(j.who), nameToken(j.team, { class: "jteam" }), pinBadge(j), jobWorkerBadge(j))',
                       PAGE.read_text(encoding="utf-8"))
 
 
