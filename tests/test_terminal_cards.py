@@ -1314,13 +1314,13 @@ const el = (tag, attrs = {}, ...kids) => {
   return n;
 };
 const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => makeNode("div");
-const fileStartEdit = () => {}, fileSave = () => {}, fileEndEdit = () => {}, fileToggleMode = () => {}, fileGoBack = () => {}, openDir = () => {}, fileCardClose = () => {}, fileCardMarkActive = () => {};
+const fileStartEdit = () => {}, fileSave = () => {}, fileEndEdit = () => {}, fileToggleMode = () => {}, openDir = () => {}, fileCardClose = () => {}, fileCardMarkActive = () => {};
 eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
      + fn("cardGlyph") + "\n" + fn("createFileCard") + "\n" + fn("fileUpdateInfo") + "\n"
      + fn("fileEditReason") + "\n" + fn("fileEditControls") + "\n" + fn("renderFile")
      + "\nglobalThis.F = { createFileCard, fileEditReason, fileEditControls, renderFile };");
 
-const fc = F.createFileCard("file:term:t/Ada:/w/note.txt", { topic: "t", name: "Ada" }, "file");
+const fc = F.createFileCard("file:term:t/Ada:/w/note.txt", { topic: "t", name: "Ada" });
 const h2Kids = fc.box.children[0].children;
 const filesIdx = h2Kids.indexOf(fc.els.files);
 const editIdx = h2Kids.indexOf(fc.els.edit);
@@ -1381,12 +1381,6 @@ assert.ok(filesIdx > 0 && editIdx > filesIdx && reasonIdx === editIdx + 1 && act
   await F.renderFile(fc);
   assert.equal(fc.els.editReason.hidden, false);
   assert.equal(fc.els.editReason.textContent, "Set [web] as to edit files");
-
-  // 6. Directory view hides both Edit and reason.
-  Object.assign(fc, { kind: "dir", res: { path: "/w", entries: [] } });
-  F.fileEditControls(fc);
-  assert.equal(fc.els.edit.hidden, true);
-  assert.equal(fc.els.editReason.hidden, true);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 

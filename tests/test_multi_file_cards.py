@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Multiple independent file cards (.fcard), dedup/focus, independent live ETag polling,
-markdown relative links opening their own cards, layout placement, and reload survival."""
+markdown relative links opening their own cards, layout placement, and reload survival; and the
+file explorer, one overlay at the point it was opened."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import unittest
@@ -53,15 +55,17 @@ class Node {
     this.focused = 0;
     this.scrolledIntoView = 0;
     this.classes = new Set();
+    this.rect = null;
     const self = this;
     this.classList = {
       add(k) { self.classes.add(k); },
-      remove(k) { self.classes.delete(k); },
+      remove(...ks) { for (const k of ks) self.classes.delete(k); },
       toggle(k, on) { if (on === undefined) on = !self.classes.has(k); on ? self.classes.add(k) : self.classes.delete(k); },
       contains(k) { return self.classes.has(k); },
     };
   }
   get firstChild() { return this.children[0] || null; }
+  getBoundingClientRect() { return this.rect || { left: 0, right: 0, top: 0, bottom: 0 }; }
   setAttribute(k, v) {
     this.attrs[k] = String(v);
     if (k === "id") this.id = String(v);
@@ -192,6 +196,7 @@ function makeEnv(initialStorage = {}) {
   let confirmReply = true;
   let confirmCalls = 0;
   const window = {
+    innerWidth: 1280, innerHeight: 800,
     confirm: () => { confirmCalls++; return confirmReply; },
     addEventListener: () => {},
     open: () => {},
@@ -270,7 +275,7 @@ function makeEnv(initialStorage = {}) {
   const termGet = async (route, params) => {
     const p = params.path || "";
     fetchLog.push({ route, path: p, kind: "list" });
-    const entry = remoteDirs.get(route + "?" + p) || remoteDirs.get(route + "?");
+    const entry = remoteDirs.get(route + "?" + p);
     if (!entry) throw Object.assign(new Error("no such dir"), { status: 404 });
     return entry;
   };
@@ -333,6 +338,10 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const fileRoute = .*$/m) + "\n"
     + pick(/^const fileUrl = .*$/m) + "\n"
     + pick(/^const fileJoin = .*$/m) + "\n"
+    + pick(/^const fileExplorer = \{.*?^\};/ms) + "\n"
+    + pick(/^const EXPLORER_WIDTH = .*$/m) + "\n"
+    + pick(/^const explorerKey = .*$/m) + "\n"
+    + pick(/^const explorerPointOf = .*$/m) + "\n"
     + pick(/^const fileChanged = .*$/m) + "\n"
     + pick(/^const fileAnyChanged = .*$/m) + "\n"
     + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
@@ -342,19 +351,22 @@ function makeEnv(initialStorage = {}) {
        "fileResolve", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
        "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice",
        "filePollNow", "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash",
-       "fileRestoreCards", "openDir", "fileSize", "renderDir", "renderFile", "fileCanLeave",
+       "fileRestoreCards", "age", "explorerPlace", "explorerPosition", "explorerCrumbs", "explorerFitCrumbs",
+       "explorerRows", "explorerRender", "explorerSelect", "explorerOpenRow", "explorerUp", "explorerKeydown",
+       "explorerPointer", "explorerClose", "openDir", "fileSize", "renderFile", "fileCanLeave",
        "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
-       "fileCopyEdit", "fileSave", "fileToggleMode", "fileGoBack",
+       "fileCopyEdit", "fileSave", "fileToggleMode",
        "mdClick", "mdAnchor", "mdJump"].map(fn).join("\n")
     + "\napi = { fileCards, fileState, fileNormalizePath, fileCardKey, filePersist, fileLoadSavedCards, "
     + "fileCardClose, fileCloseFocused, openFile, openMachineFile, openDir, checkFileHash, fileRestoreCards, "
+    + "fileExplorer, explorerPlace, explorerPosition, explorerKeydown, explorerPointer, explorerClose, explorerOpenRow, "
     + "filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileToggleMode, mdClick, mdAnchor, "
     + "setSnap: s => { snap = s; } };"
   );
 
   return {
     api, stored, localStorage, document, location, history, replaceStateCalls, pushStateCalls,
-    timers, fireTimer, remoteFiles, remoteDirs, fetchLog,
+    timers, fireTimer, remoteFiles, remoteDirs, fetchLog, window,
     layoutLeaves, layoutRenames, term,
     get detailClosed() { return detailClosed; },
     get popupClosed() { return popupClosed; },
@@ -530,7 +542,7 @@ class TestMultiFileCards(unittest.TestCase):
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
-    def test_md_relative_link_opens_own_card_and_dir_explorer_opens_file_cards(self) -> None:
+    def test_md_relative_link_opens_own_card(self) -> None:
         self.run_js(r"""
 (async () => {
   const env = makeEnv();
@@ -589,34 +601,6 @@ class TestMultiFileCards(unittest.TestCase):
   assert.equal(docHeading.scrolledIntoView, docScrollBefore, "must not scroll heading in another card");
   assert.equal(sibHeading.scrolledIntoView, sibScrollBefore + 1, "must scroll heading inside target card");
 
-  // Directory explorer card navigates subdirs in-place with Back, and opens files in their own cards.
-  const termAda = { topic: "t", name: "Ada", id: "term:t/ada" };
-  remoteDirs.set("term/t/Ada/list?", { path: "/w", entries: [{ name: "sub", dir: true }, { name: "a.txt", dir: false, size: 10 }] });
-  remoteDirs.set("term/t/Ada/list?/w/sub", { path: "/w/sub", entries: [{ name: "b.txt", dir: false, size: 20 }] });
-  remoteFiles.set("/term/t/Ada/file?/w/sub/b.txt", { text: "from sub\n", etag: '"sb1"' });
-
-  const fcDir = await api.openDir(termAda, "", {});
-  assert.equal(fcDir.id, "file:dir:t/Ada");
-  assert.equal(api.fileCards.size, 4);
-  assert.equal(fcDir.els.back.hidden, true);
-
-  // Click `sub` directory entry -> navigates in-place inside the SAME explorer card.
-  const subBtn = fcDir.els.body.all().find(n => n.tag === "button" && n.classes.has("dir") && n.all().some(x => x.textContent === "sub"));
-  assert.ok(subBtn);
-  subBtn.click();
-  await flush();
-  assert.equal(api.fileCards.size, 4, "subdir navigation stays in explorer card");
-  assert.equal(fcDir.path, "/w/sub");
-  assert.equal(fcDir.els.back.hidden, false);
-
-  // Click `b.txt` file entry -> opens b.txt in its OWN file card, keeping explorer open!
-  const fileBtn = fcDir.els.body.all().find(n => n.tag === "button" && !n.classes.has("dir") && n.all().some(x => x.textContent === "b.txt"));
-  assert.ok(fileBtn);
-  fileBtn.click();
-  await flush();
-  assert.equal(api.fileCards.size, 5, "clicking file in explorer opens its own file card");
-  assert.ok(api.fileCards.has("file:term:t/Ada:/w/sub/b.txt"));
-  assert.ok(api.fileCards.has("file:dir:t/Ada"), "explorer card stays open");
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
@@ -640,35 +624,38 @@ class TestMultiFileCards(unittest.TestCase):
   await flush();
   assert.deepEqual([fc.mode, label(fc.els.mode), glyphOnly(fc.els.mode)], ["source", "Rendered", true]);
 
-  // Files lists the file's directory on that host.
+  // Files lists the file's directory on that host, in the explorer: no card is added.
   assert.deepEqual([fc.els.files.hidden, label(fc.els.files), glyphOnly(fc.els.files)], [false, "Files", true]);
   fc.els.files.click();
   await flush();
-  const dir = api.fileCards.get("file:dir:host:box-a");
-  assert.ok(dir, "one explorer card per host");
+  const x = api.fileExplorer;
+  assert.deepEqual([x.open, x.path, x.anchor === fc.els.files, x.owner, api.fileCards.size], [true, "/r/w", true, fc.id, 1]);
   assert.deepEqual(fetchLog.at(-1), { route: "list/box-a", path: "/r/w", kind: "list" });
 
-  // At the read root there is no way up: no "..", and only the root itself is a link.
-  const entry = name => dir.els.body.all().find(n => n.tag === "button" && n.all().some(x => x.textContent === name));
-  const links = () => dir.els.path.all().filter(n => n.tag === "a").map(n => n.textContent);
+  // At the read root there is no way up: no "..", and no part of the path above it is a button.
+  const entry = name => x.rows.find(r => r.name === name)?.node;
+  const links = () => x.els.crumbs.all().filter(n => n.tag === "button" && n !== x.els.moreBtn).map(n => n.textContent);
   assert.equal(entry(".."), undefined);
-  assert.deepEqual(links(), ["w"]);
+  assert.deepEqual(links(), []);
+  api.explorerKeydown({ key: "ArrowUp", altKey: true, target: x.els.filter, preventDefault() {} });
+  await flush();
+  assert.equal(x.path, "/r/w", "Alt+Up does not leave the read root");
   entry("sub").click();
   await flush();
-  assert.equal(dir.path, "/r/w/sub");
-  assert.deepEqual(links(), ["w", "sub"]);
+  assert.equal(x.path, "/r/w/sub");
+  assert.deepEqual(links(), ["w"]);
   entry("..").click();
   await flush();
-  assert.equal(dir.path, "/r/w");
+  assert.equal(x.path, "/r/w");
 
-  // A file opens from the same host, in its own card.
+  // A file opens from the same host, in its own card, beside the card that opened the explorer.
   entry("a.txt").click();
   await flush();
-  assert.equal(api.fileCards.get("file:host:box-a:/r/w/a.txt")?.text, "a\n");
+  const opened = api.fileCards.get("file:host:box-a:/r/w/a.txt");
+  assert.deepEqual([opened?.text, opened?.opener, x.open], ["a\n", fc.id, false]);
 
-  // The explorer is restored after a reload.
-  const saved = api.fileLoadSavedCards().find(s => s.kind === "dir");
-  assert.deepEqual([saved.key, saved.source, saved.path], ["file:dir:host:box-a", { machine: "box-a" }, "/r/w"]);
+  // Nothing of the explorer is saved.
+  assert.deepEqual(api.fileLoadSavedCards().map(c => c.key).sort(), ["file:host:box-a:/r/w/a.txt", "file:host:box-a:/r/w/doc.md"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
@@ -951,6 +938,345 @@ assert.deepEqual(cols(rec)[0], ["team", ada, f1, f3, "queue", "prs"], "other fil
 """
         res = subprocess.run(["node", "-e", script, str(PAGE)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+
+EXPLORER_SETUP = r"""
+const setup = () => {
+  const env = makeEnv(), { api, remoteFiles, remoteDirs, document } = env;
+  api.setSnap({ token: "tok1" });
+  const ada = { topic: "t", name: "Ada", id: "term:t/ada" };
+  remoteDirs.set("term/t/Ada/list?", { path: "/w", entries: [
+    { name: "sub", dir: true }, { name: ".git", dir: true }, { name: "a.txt", dir: false, size: 10 },
+    { name: "Notes.md", dir: false, size: 2048 }, { name: "b.txt", dir: false, size: 20 }] });
+  remoteDirs.set("term/t/Ada/list?/w", remoteDirs.get("term/t/Ada/list?"));
+  remoteDirs.set("term/t/Ada/list?/w/sub", { path: "/w/sub", entries: [{ name: "c.txt", dir: false, size: 3 }] });
+  remoteDirs.set("term/t/Ada/list?/", { path: "/", entries: [{ name: "w", dir: true }] });
+  for (const f of ["/w/a.txt", "/w/b.txt", "/w/Notes.md", "/w/sub/c.txt"]) remoteFiles.set("/term/t/Ada/file?" + f, { text: f + "\n", etag: '"1"' });
+  const btn = document.createElement("button");
+  btn.rect = { left: 300, right: 330, top: 100, bottom: 122 };
+  const x = api.fileExplorer;
+  const names = () => x.rows.map(r => r.name);
+  const row = name => x.rows.find(r => r.name === name).node;
+  const key = (k, more = {}) => api.explorerKeydown({ key: k, target: x.els.filter, preventDefault() {}, stopPropagation() {}, ...more });
+  const type = text => { x.els.filter.value = text; x.els.filter.dispatch("input"); };
+  return { env, api, remoteFiles, remoteDirs, document, ada, btn, x, names, row, key, type };
+};
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestExplorerOverlay(unittest.TestCase):
+    """The file explorer is one overlay at the point it was opened, not a layout card."""
+
+    def run_js(self, script: str) -> None:
+        res = subprocess.run(["node", "-e", HARNESS + EXPLORER_SETUP + script, str(PAGE)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_no_explorer_card_is_left_in_the_page(self) -> None:
+        html = PAGE.read_text(encoding="utf-8")
+        for gone in ("renderDir", "fileGoBack", "fileback", "file:dir:", "fc.kind"):
+            self.assertNotIn(gone, html)
+        self.assertIn('<div id="fexp" role="dialog" aria-label="Files"></div>', html)
+        # Above the cards and their headers, below the dialogs; no open animation with reduced motion.
+        css = html[html.index("<style>"):html.index("</style>")]
+        z = lambda sel: int(re.search(re.escape(sel) + r" \{[^}]*z-index: (\d+)", css).group(1))
+        self.assertGreater(z("#fexp"), z("  .fcard.ffocus"))
+        self.assertLess(z("#fexp"), z("#qmodal"))
+        self.assertIn("@media (prefers-reduced-motion: reduce) { #fexp.on { animation: none; } }", css)
+        self.assertIn(".fent { display: grid;", css)
+        self.assertRegex(css, r"\.fent \{[^}]*height: 28px")
+
+    def test_opens_anchored_to_its_opener_and_is_no_card(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, names } = setup();
+  const updates = env.layoutUpdates;
+  await api.openDir(ada, "", { anchor: btn });
+  assert.equal(x.open, true);
+  assert.equal(api.fileCards.size, 0, "the explorer is no file card");
+  assert.equal(env.layoutUpdates, updates, "and takes no place in the layout");
+  assert.equal(env.stored["dasteam-file-cards"], undefined, "and nothing of it is saved");
+  // Its top left at the opener's bottom left, 4 px below.
+  assert.deepEqual([x.box.style.left, x.box.style.top, x.box.style.width], ["300px", "126px", "380px"]);
+  assert.equal(x.box.classes.has("on"), true);
+  assert.equal(btn.getAttribute("aria-expanded"), "true");
+  assert.equal(env.document.activeElement, x.els.filter, "the filter has the focus");
+  assert.equal(x.els.filter.getAttribute("placeholder"), "Filter");
+  // `..`, then directories, then files; a file with its size.
+  assert.deepEqual(names(), ["..", "sub", ".git", "a.txt", "Notes.md", "b.txt"]);
+  const meta = x.rows.map(r => r.node.children[2].textContent);
+  assert.deepEqual(meta, ["", "", "", "10 B", "2.0 KB", "20 B"]);
+  // A second one replaces it: there is one explorer.
+  const other = env.document.createElement("button");
+  other.rect = { left: 40, right: 60, top: 300, bottom: 320 };
+  await api.openDir(ada, "/w/sub", { anchor: other });
+  assert.deepEqual([x.anchor === other, x.path, btn.getAttribute("aria-expanded"), x.box.style.left, x.box.style.top], [true, "/w/sub", "false", "40px", "324px"]);
+  // Its opener closes it again.
+  await api.openDir(ada, "", { anchor: other });
+  assert.equal(x.open, false);
+  // It opens again where it was last, for that member.
+  await api.openDir(ada, "", { anchor: btn });
+  assert.equal(x.path, "/w/sub");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_placement_flips_shifts_and_becomes_a_sheet(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x } = setup();
+  const place = api.explorerPlace;
+  // Below, at the opener's left edge.
+  assert.deepEqual(place({ left: 300, right: 330, top: 100, bottom: 122 }, 1280, 800),
+    { sheet: false, left: 300, width: 380, flip: false, top: 126, bottom: null, maxHeight: 560 });
+  // At the page's lower edge it goes above the opener.
+  const low = place({ left: 300, right: 330, top: 740, bottom: 762 }, 1280, 800);
+  assert.deepEqual([low.flip, low.top, low.bottom, low.maxHeight], [true, null, 64, 560]);
+  // At the right edge it is shifted left, inside the viewport.
+  assert.equal(place({ left: 1200, right: 1230, top: 100, bottom: 122 }, 1280, 800).left, 1280 - 380 - 8);
+  // Never wider than the viewport less 16 px.
+  assert.deepEqual([place({ left: 10, right: 30, top: 10, bottom: 30 }, 520, 800).width, place({ left: 10, right: 30, top: 10, bottom: 30 }, 520, 800).left], [380, 10]);
+  assert.equal(place({ left: 300, right: 330, top: 10, bottom: 30 }, 530, 800).left, 530 - 380 - 8);
+  // A short viewport: the side with more room, and no taller than that room.
+  const tight = place({ left: 10, right: 30, top: 150, bottom: 170 }, 800, 400);
+  assert.deepEqual([tight.flip, tight.maxHeight], [false, 400 - 8 - 174]);
+  // A narrow page: a sheet.
+  assert.deepEqual(place({ left: 10, right: 30, top: 10, bottom: 30 }, 519, 800), { sheet: true });
+
+  env.window.innerWidth = 400;
+  await api.openDir(ada, "", { anchor: btn });
+  assert.deepEqual([x.box.classes.has("sheet"), x.box.style.left, x.box.style.top], [true, "", ""]);
+  // A resize that moves the opener moves it too.
+  env.window.innerWidth = 1280;
+  btn.rect = { left: 500, right: 530, top: 740, bottom: 762 };
+  api.explorerPosition();
+  assert.deepEqual([x.box.classes.has("sheet"), x.box.style.left, x.box.style.top, x.box.style.bottom], [false, "500px", "", "64px"]);
+  // An opener that is gone closes it.
+  btn.isConnected = false;
+  api.explorerPosition();
+  assert.equal(x.open, false);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_directory_navigates_in_place_and_file_opens_a_card(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, names, row } = setup();
+  await api.openDir(ada, "", { anchor: btn });
+  const place = [x.box.style.left, x.box.style.top];
+  // A directory: the same overlay, at the same place, no card.
+  row("sub").click();
+  assert.equal(x.els.list.children[0].textContent, "loading…");
+  await flush();
+  assert.deepEqual([x.open, x.path, names(), api.fileCards.size], [true, "/w/sub", ["..", "c.txt"], 0]);
+  assert.equal(env.document.activeElement, x.els.filter, "the filter has the focus again");
+  assert.deepEqual([x.box.style.left, x.box.style.top], place);
+  // The breadcrumb's parts go there.
+  const crumb = text => x.els.crumbs.all().find(n => n.tag === "button" && n.textContent === text);
+  assert.deepEqual(x.els.crumbs.all().filter(n => n.tag === "button" && n !== x.els.moreBtn).map(n => n.textContent), ["/", "w"]);
+  assert.equal(x.els.crumbs.all().find(n => n.classes.has("here")).textContent, "sub");
+  assert.equal(x.els.more.hidden, true, "nothing is left out of a path that fits");
+  crumb("w").click();
+  await flush();
+  assert.equal(x.path, "/w");
+  // A file: one new file card, beside the card that opened the explorer, and the overlay closes.
+  row("a.txt").click();
+  await flush();
+  assert.deepEqual([...api.fileCards.keys()], ["file:term:t/Ada:/w/a.txt"]);
+  assert.equal(api.fileCards.get("file:term:t/Ada:/w/a.txt").opener, "term:t/ada");
+  assert.deepEqual([x.open, x.box.classes.has("on"), x.box.children.length, btn.getAttribute("aria-expanded")], [false, false, 0, "false"]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_cmd_click_and_middle_click_keep_it_open(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, row } = setup();
+  await api.openDir(ada, "", { anchor: btn });
+  row("a.txt").dispatch("click", { metaKey: true });
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size], [true, 1]);
+  row("b.txt").dispatch("click", { ctrlKey: true });
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size], [true, 2]);
+  row("Notes.md").dispatch("auxclick", { button: 1 });
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size, env.document.activeElement === x.els.filter], [true, 3, true]);
+  // Another button's auxclick opens nothing.
+  row("a.txt").dispatch("auxclick", { button: 2 });
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size], [true, 3]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_keys_esc_returns_focus_to_the_opener(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, names, key } = setup();
+  await api.openDir(ada, "/w/sub", { anchor: btn });
+  // Backspace in the empty filter, and Alt+Up, go to the directory above.
+  key("Backspace");
+  await flush();
+  assert.equal(x.path, "/w");
+  key("ArrowUp", { altKey: true });
+  await flush();
+  assert.equal(x.path, "/");
+  key("ArrowUp", { altKey: true });
+  await flush();
+  assert.equal(x.path, "/", "there is nothing above the root");
+  // Down and Up move, Enter opens.
+  assert.deepEqual(names(), ["w"]);
+  key("ArrowDown");
+  assert.deepEqual([x.sel, x.rows[0].node.classes.has("sel")], [0, true]);
+  key("Enter");
+  await flush();
+  assert.equal(x.path, "/w");
+  key("ArrowUp");
+  assert.equal(x.rows[x.sel].name, "b.txt", "Up from nothing is the last row");
+  key("ArrowUp"); key("ArrowUp"); key("ArrowDown");
+  assert.equal(x.rows[x.sel].name, "Notes.md");
+  // Esc closes it and the opener has the focus again.
+  const focused = btn.focused;
+  let stopped = 0;
+  key("Escape", { stopPropagation() { stopped++; } });
+  assert.deepEqual([x.open, btn.focused, env.document.activeElement === btn, stopped], [false, focused + 1, true, 1]);
+  // A press outside closes it without moving the focus; one inside or on the opener does not.
+  await api.openDir(ada, "", { anchor: btn });
+  api.explorerPointer({ target: x.els.list, clientX: 1, clientY: 2 });
+  api.explorerPointer({ target: btn, clientX: 1, clientY: 2 });
+  assert.equal(x.open, true);
+  const before = btn.focused;
+  api.explorerPointer({ target: env.document.createElement("div"), clientX: 5, clientY: 6 });
+  assert.deepEqual([x.open, btn.focused, x.pointer], [false, before, { x: 5, y: 6 }]);
+  // The × closes it.
+  await api.openDir(ada, "", { anchor: btn });
+  x.els.close.click();
+  assert.equal(x.open, false);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_filter_narrows_and_enter_opens_the_first_match(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, names, key, type } = setup();
+  await api.openDir(ada, "", { anchor: btn });
+  type("TXT");
+  assert.deepEqual(names(), ["a.txt", "b.txt"], "by substring, case ignored, and without ..");
+  type("note");
+  assert.deepEqual(names(), ["Notes.md"]);
+  type("zzz");
+  assert.deepEqual([names(), x.els.list.children[0].textContent], [[], "no match"]);
+  type("");
+  assert.deepEqual(names(), ["..", "sub", ".git", "a.txt", "Notes.md", "b.txt"], "clearing shows all");
+  key("Enter");
+  await flush();
+  assert.deepEqual([x.open, x.path, api.fileCards.size], [true, "/w", 0], "Enter on an empty filter with no row chosen opens nothing");
+  // Enter opens the first match: a directory in place, with the filter cleared.
+  type("su");
+  key("Enter");
+  await flush();
+  assert.deepEqual([x.path, x.els.filter.value, names()], ["/w/sub", "", ["..", "c.txt"]]);
+  // A file: its card, and the overlay closes.
+  type("c.");
+  key("Enter");
+  await flush();
+  assert.deepEqual([x.open, [...api.fileCards.keys()]], [false, ["file:term:t/Ada:/w/sub/c.txt"]]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_error_from_the_list_route_shows_in_the_overlay(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, btn, x, names } = setup();
+  await api.openDir(ada, "", { anchor: btn });
+  // A directory that the bridge refuses: the reason in the list, in the page's bad-note style.
+  await api.openDir(ada, "/w/secret", { nav: true });
+  const note = x.els.list.all().find(n => n.classes.has("bad"));
+  assert.deepEqual([x.open, note.textContent, note.classes.has("tnote"), note.getAttribute("role")], [true, "no such dir", true, "alert"]);
+  // The breadcrumb still works, and so does `..`, to go up.
+  assert.equal(x.els.crumbs.all().find(n => n.classes.has("here")).textContent, "secret");
+  assert.deepEqual(names(), [".."]);
+  x.els.crumbs.all().find(n => n.tag === "button" && n.textContent === "w").click();
+  await flush();
+  assert.deepEqual([x.path, x.error, names().length], ["/w", "", 6]);
+  // An answer for a directory left meanwhile is dropped.
+  let late;
+  env.remoteDirs.set("term/t/Ada/list?/w/slow", { path: "/w/slow", entries: [] });
+  const slow = api.openDir(ada, "/w/slow", { nav: true });
+  await api.openDir(ada, "/w/sub", { nav: true });
+  await slow;
+  assert.equal(x.path, "/w/sub");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_saved_explorer_cards_are_dropped_on_load(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const saved = [
+    { key: "file:dir:t/Ada", source: { topic: "t", name: "Ada" }, kind: "dir", path: "/w", at: null, mode: "source" },
+    { key: "file:dir:host:box-a", source: { machine: "box-a" }, kind: "dir", path: "/r/w", at: null, mode: "source" },
+    { key: "file:term:t/Ada:/w/a.txt", source: { topic: "t", name: "Ada" }, kind: "file", path: "/w/a.txt", at: 2, mode: "source" },
+  ];
+  const env = makeEnv({ "dasteam-file-cards": JSON.stringify(saved) }), { api } = env;
+  api.setSnap({ token: "tok1" });
+  env.remoteFiles.set("/term/t/Ada/file?/w/a.txt", { text: "one\ntwo\n", etag: '"1"' });
+  assert.deepEqual(api.fileLoadSavedCards().map(c => c.key), ["file:term:t/Ada:/w/a.txt"]);
+  await Promise.all(api.fileRestoreCards());
+  await flush();
+  // The file card is back; no explorer card, no empty card, no explorer, and no list request.
+  assert.deepEqual([...api.fileCards.keys()], ["file:term:t/Ada:/w/a.txt"]);
+  assert.equal(api.fileExplorer.open, false);
+  assert.equal(env.fetchLog.some(f => f.kind === "list"), false);
+  // The next save no longer holds them.
+  api.filePersist();
+  assert.deepEqual(JSON.parse(env.stored["dasteam-file-cards"]).map(c => [c.key, c.kind]), [["file:term:t/Ada:/w/a.txt", undefined]]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_file_cards_files_button_marks_the_file_and_closes_with_its_card(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, x } = setup();
+  const fc = await api.openFile(ada, "/w/Notes.md", null);
+  fc.els.files.rect = { left: 700, right: 724, top: 40, bottom: 62 };
+  fc.els.files.click();
+  await flush();
+  assert.deepEqual([x.open, x.path, x.anchor === fc.els.files, x.owner], [true, "/w", true, fc.id]);
+  assert.deepEqual([x.box.style.left, x.box.style.top], ["700px", "66px"]);
+  const marked = x.rows.filter(r => r.node.classes.has("mark"));
+  assert.deepEqual(marked.map(r => r.name), ["Notes.md"]);
+  assert.deepEqual([marked[0].node.getAttribute("aria-current"), marked[0].node.scrolledIntoView], ["true", 1]);
+  assert.equal(api.fileCards.size, 1, "no card for the directory");
+  // Closing the card that opened it closes it.
+  api.fileCardClose(fc);
+  assert.equal(x.open, false);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_a_link_to_a_directory_opens_the_explorer_where_it_was_clicked(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, x, names } = setup();
+  env.remoteFiles.set("/term/t/Ada/file?/w/sub", { error: "/w/sub is not a file", status: 400 });
+  env.remoteFiles.set("/term/t/Ada/file?/w/gone.txt", { error: "/w/gone.txt: No such file or directory", status: 404 });
+  const res = await api.openFile(ada, "/w/sub", null, { point: { x: 200, y: 300 } });
+  await flush();
+  assert.equal(res, null);
+  assert.equal(api.fileCards.size, 0, "no file card is left for a directory");
+  assert.deepEqual([x.open, x.path, names(), x.owner], [true, "/w/sub", ["..", "c.txt"], "term:t/ada"]);
+  assert.deepEqual([x.box.style.left, x.box.style.top], ["200px", "314px"], "under the point of the click");
+  // Without a point given, where the pointer last went down.
+  api.explorerClose();
+  api.explorerPointer({ target: env.document.createElement("div"), clientX: 640, clientY: 90 });
+  await api.openFile(ada, "/w/sub", null);
+  await flush();
+  assert.deepEqual([x.open, x.box.style.left, x.box.style.top], [true, "640px", "104px"]);
+  api.explorerClose();
+  // Another failure stays the file card's.
+  await api.openFile(ada, "/w/gone.txt", null);
+  await flush();
+  assert.deepEqual([x.open, api.fileCards.size], [false, 1]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
 
 
 if __name__ == "__main__":
