@@ -2282,6 +2282,9 @@ class PlanResult:
     # The builds this tick's placements need on a host that has not got their outputs and is not
     # building them: each `(job id, build shard id, host)` once.
     host_builds: list[tuple[str, str, str]] = field(default_factory=list)
+    # For the log only: of each of `host_builds`, the shard that asked for it, how long that one has
+    # been ready, and what its start there waits for (`_Placement._note_wait`).
+    asked_by: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     # The ready shards that can never start: a build they need failed on every host that may run
     # them (`host_builds` "failed"); each `(job id, shard id)`, its reason `host-build-failed`.
     build_failed: list[tuple[str, str]] = field(default_factory=list)
@@ -3853,6 +3856,9 @@ class _Placement:
     travels: dict[tuple[str, str], bool] = field(default_factory=dict)  # `outputs_travel` of each build (`_fetch_s`)
     # The builds missing for each shard placed where they are not (`_ready_s`).
     missing: dict[tuple[str, str], dict[str, tuple[float, str | None]]] = field(default_factory=dict)
+    # Each shard placed where its builds are not: when they are there, when it would start, and
+    # what that start waits for (`_note_wait`).
+    start_waits: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     # For the log only: the times of its parts (`plan(fn_ms=...)`).
     fn_ms: dict[str, list[float]] | None = None
 
@@ -4254,6 +4260,11 @@ class _Placement:
             return "replay"
         if start_s <= 0.0:
             return "sooner"
+        return self._start_why(w, c, start_s, ready_s)
+
+    def _start_why(self, w: _WorkerState, c: CandidateShard, start_s: float, ready_s: float) -> str:
+        """What the start of `c` on `w` in `start_s` waits for: `host-build` (its builds, there in
+        `ready_s`), `cpu`, `floor` (a writer, backpressure, an exclusive shard) or `mem`."""
         if ready_s >= start_s:
             return "host-build"
         if self._cores_wait_s(w, c) >= start_s:
@@ -4267,6 +4278,9 @@ class _Placement:
         `B#pack@S`) asks that pack once."""
         for b, (done_at, src) in missing.items():
             self.in_flight[(c.job_id, b, host)] = done_at
+            self.plan.res.asked_by[(c.job_id, b, host)] = {
+                "asked_by": c.shard_id, "waited_s": _secs(self.plan.now - c.ready_at),
+                **self.start_waits.get((c.job_id, c.shard_id), {})}
             self.plan.res.host_builds.append((c.job_id, b, host))
             if src is None:
                 continue
@@ -4281,9 +4295,23 @@ class _Placement:
                 self.packs_in_flight[pk] = pack_s
                 self.plan.res.packs.append(pk)
 
+    def _note_wait(self, w: _WorkerState, c: CandidateShard, start_s: float, ready_s: float, *, least: bool) -> None:
+        """Keep what the start of `c` on `w`, where its builds are not, waits for, as the work ahead
+        stands before it is placed. `least`: `c` joins the tail of `w` and `start_s` is a lower bound
+        (`_least_s`), so its builds bind the start only when they come after the work simulated there."""
+        why = self._start_why(w, c, start_s, ready_s)
+        if least and why == "host-build" and ready_s < self._drain_s(w):
+            why = "cpu"
+        self.start_waits[(c.job_id, c.shard_id)] = {
+            "ready_s": _secs(ready_s), "start_s": _secs(start_s), "start_why": why, **({"least": True} if least else {})}
+
     def _build_wait_reason(self, c: CandidateShard) -> str:
-        """`host-build` when every missing frontier build `c` needs on its host is already
-        requested or running there, else `host-build-not-requested`."""
+        """What `c`, whose builds are not on its host, waits for: `cpu`, `mem` or `floor` while its start
+        there waits longer for that than for them (`_start_why`); else `host-build` when every missing
+        frontier build it needs there is already requested or running, else `host-build-not-requested`."""
+        why = self.start_waits.get((c.job_id, c.shard_id), {}).get("start_why", "host-build")
+        if why != "host-build":
+            return str(why)
         host = c.target
         missing = self.missing.get((c.job_id, c.shard_id))
         if host is not None and missing and any((c.job_id, b, host) not in self.in_flight for b in missing):
@@ -4291,7 +4319,7 @@ class _Placement:
         return "host-build"
 
     def _mark_build_waits(self) -> None:
-        """Set each waiting build-dependent candidate's reason (`host-build` vs `host-build-not-requested`)."""
+        """Set each waiting build-dependent candidate's reason (`_build_wait_reason`)."""
         for c in self.plan.pool_cands:
             if 0.0 < c.builds_in_s < math.inf:
                 self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = self._build_wait_reason(c)
@@ -4333,11 +4361,15 @@ class _Placement:
                         is_pack = PACK_MARK in c.shard_id and bool(c.spec.get("instance_of"))
                         if not is_pack and self._is_tail(bound):
                             c.est_on(bound.name)  # asked for all the same: the estimates kept do not depend on the tail
+                            if ready_s > 0.0:
+                                self._note_wait(bound, c, self._least_s(bound, c, ready_s), ready_s, least=True)
                             self.tails.setdefault(bound.host, collections.deque()).append((c, ready_s))
                         else:
                             self._simulate(bound)
                             start_s = self._start_s(bound, c, ready_s)
                             run_s = self._run_s(bound, c, start_s)
+                            if ready_s > 0.0:
+                                self._note_wait(bound, c, start_s, ready_s, least=False)
                             if is_pack:
                                 self.packs_in_flight.setdefault(
                                     (c.job_id, str(c.spec["instance_of"]), bound.host), start_s + run_s,
@@ -4418,6 +4450,8 @@ class _Placement:
                 else:
                     self.plan.res.replans_other[why] = self.plan.res.replans_other.get(why, 0) + 1
             least = sorted(h for h in options if self.tails.get(h) or (in_tail and h == best.host))
+            if missing or ready_s > 0.0:
+                self._note_wait(best, c, start_s, ready_s, least=in_tail)
             if in_tail:
                 self.tails.setdefault(best.host, collections.deque()).append((c, ready_s))
             else:

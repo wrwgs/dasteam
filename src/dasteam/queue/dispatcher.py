@@ -1350,7 +1350,8 @@ class Dispatcher:
 
     def _ask_builds(self, jobs_by_id: dict[str, dict[str, Any]], asked: list[tuple[str, str, str]],
                     now: float, fetch: dict[tuple[str, str, str], str] | None = None,
-                    since: dict[tuple[str, str, str], float] | None = None) -> None:
+                    since: dict[tuple[str, str, str], float] | None = None,
+                    asked_by: dict[tuple[str, str, str], dict[str, Any]] | None = None) -> None:
         """Run each build a placement needs on a host that has not got its outputs (the plan's
         `host_builds`) there: its instance row `B@H` is made ready (added, or, after an earlier run
         whose outputs are gone, ready again), to start like any shard on that host, and its
@@ -1360,7 +1361,9 @@ class Dispatcher:
         rows carry the source identity of the outputs on S (`archive_source`): their specs do not
         depend on S's `build_hosts` row (`shard_specs`). Each is as old as the oldest shard that
         waits for it (`since`, the plan's `wanted_since`), not as this ask: it is ordered and ages
-        as that shard, also after it was withdrawn and asked for again."""
+        as that shard, also after it was withdrawn and asked for again. `asked_by`: for the log only,
+        the plan's."""
+        asks = asked_by or {}
         fetch, since = fetch or {}, since or {}
         by_job: dict[str, list[tuple[str, str]]] = {}
         for job_id, build, host in asked:
@@ -1419,7 +1422,8 @@ class Dispatcher:
                 self._asked_at[(job_id, iid)] = now
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
                                   host=host, shard=iid,
-                                  **({"via": f"fetch:{src}"} if src is not None else {}))
+                                  **({"via": f"fetch:{src}"} if src is not None else {}),
+                                  **asks.get((job_id, build, host), {}))
             if shards or builds:
                 self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
                 self._tick_again = True  # the next plan starts them
@@ -3445,7 +3449,7 @@ class Dispatcher:
         if not st.drain:
             _timed(fn_ms, "starts", self._start_planned, st, jobs_by_id)
             _timed(fn_ms, "asks", self._ask_builds, jobs_by_id, st.plan_res.host_builds, st.now, st.plan_res.fetch,
-                   st.plan_res.wanted_since)
+                   st.plan_res.wanted_since, st.plan_res.asked_by)
             _timed(fn_ms, "withdrawals", self._withdraw_builds, jobs_by_id, st.plan_res.wanted,
                    {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now, st.plan_res.wanted_since)
         _timed(fn_ms, "failures", self._fail_unbuildable, jobs_by_id, st.plan_res.build_failed, st.now)

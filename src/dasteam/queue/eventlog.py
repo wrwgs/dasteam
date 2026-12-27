@@ -49,6 +49,12 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   logged only on a change, so a wait is attributed to its reasons afterwards. `host`: the host the
   plan has it wait for (absent: none). With an `only:<host>:<names>` reason, `hosts`: why each online host
   may not run it (`PlanResult.only_hosts`), since that reason names only one of them.
+- `host_build`: a build was asked for on a machine that lacks its outputs: `job`, `who`, `build`, `host`,
+  `shard` (its row there), `via` (`fetch:<host>`: they come from there), and the shard that asked:
+  `asked_by`, `waited_s` (since it was ready), and as the plan predicted them from now, `ready_s` (when
+  its builds are there), `start_s` (when it would start there) and `start_why`, what that start waits
+  for (`host-build`, `cpu`, `mem`, `floor`); `least`: `start_s` is only a lower bound. A shard asks when its builds
+  bind its start (`host-build`), when it holds room, or when it is a build's own row there.
 - `start_refused`: the plan started a shard on a machine that lacks outputs of a build it needs, and
   the dispatcher did not (`scheduler.builds_not_there`): `job`, `who`, `shard`, `host`, and
   `builds`, the state on that machine of each build not done there (null: not asked for there). The

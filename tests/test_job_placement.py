@@ -676,6 +676,10 @@ class TestBuildsPerHost(_Split):
                             and e["shard"].startswith("T")))
         self.assertEqual([(e["build"], e["host"]) for e in self.events("host_build")], [("B", "mac2")])
         (asked,) = self.events("host_build")
+        self.assertTrue(asked["asked_by"].startswith("T"))
+        self.assertEqual(asked["start_why"], "host-build")
+        self.assertGreaterEqual(asked["ready_s"], asked["start_s"])
+        self.assertGreaterEqual(asked["waited_s"], 0.0)
         self.assertEqual([(e["shard"], e["asked_at"]) for e in self.events("start") if "asked_at" in e],
                          [("B@mac2", asked["t"])])
         self.assertIn("mac2", [e.get("host") for e in self.events("wait") if e["new"] == "host-build"])
