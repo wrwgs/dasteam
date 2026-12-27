@@ -1833,6 +1833,22 @@ const layoutCopy = rec => JSON.parse(JSON.stringify(rec));
 // least that.
 const layoutColMin = col => Math.max(LAYOUT_COL_W, ...col.cards.map(c => cardMin(c.id)[0]));
 const layoutColWidth = col => Math.max(col.w || 0, layoutColMin(col));
+// The widths of the columns on the page (`cols`, layoutPage) in a page `width` px wide. What a card's
+// minimum adds to its column's own width (a terminal card in a narrower column) comes off the other
+// columns, the one with the most room above its minimum first, as far as the page would else scroll
+// sideways. The record keeps the user's widths: they are back when the card goes.
+function layoutFit(cols, width) {
+  const out = cols.map(layoutColWidth), sum = a => a.reduce((x, y) => x + y, 0);
+  const added = sum(cols.map((c, i) => c.w ? out[i] - c.w : 0));
+  let over = Math.min(added, sum(out) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD - width);
+  const room = cols.map((c, i) => [out[i] - layoutColMin(c), i]).sort((a, b) => b[0] - a[0]);
+  for (const [r, i] of room) {
+    const cut = Math.max(0, Math.min(r, over));
+    out[i] -= cut;
+    over -= cut;
+  }
+  return out;
+}
 // Empty columns (in place): one goes at once, whatever emptied it, but a column added with "+ Column"
 // is kept while it is empty until a card lands in it or a move ends (`ended`).
 function layoutTidy(rec, ended) {
@@ -5518,8 +5534,9 @@ function layoutUpdate() {
   }
   const shown = layoutShown(layoutState.rec);
   // A phone has no palette and no card closed: its buttons open every card `[web] layout` names.
+  const cols = layoutPage(layoutState.rec, shown), widths = layoutFit(cols, document.documentElement.clientWidth);
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(layoutShown({ ...layoutState.rec, closed: [] })).map(id => ({ id, h: null })) }] }
-    : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
+    : { phone: false, cols: cols.map((c, i) => ({ id: c.id, width: widths[i], cards: c.cards })) });
   if (typeof paletteRender === "function") paletteRender();
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
@@ -5610,11 +5627,13 @@ function layoutGripDrag(ev, grip, size, done) {
 }
 function layoutColumnResize(ev) {
   // The column as the page shows it: its minimum is that of the cards on the page (layoutPage).
-  const w = ev.target.closest(".lcol"), c = layoutPage(layoutRec(), layoutShown(layoutRec())).find(c => c.id === w._col);
+  const w = ev.target.closest(".lcol"), cols = layoutPage(layoutRec(), layoutShown(layoutRec())), c = cols.find(c => c.id === w._col);
   if (!c) return;
+  // The other columns keep the widths they have on the page (layoutFit), so none moves when the grip is let go.
+  const fit = layoutFit(cols, document.documentElement.clientWidth);
   const w0 = w.getBoundingClientRect().width, x0 = ev.clientX, min = layoutColMin(c);
   layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, w0 + e.clientX - x0); w.style.width = v + "px"; return v; },
-                 v => layoutChange(r => layoutSizeColumn(r, c.id, v, min)));
+                 v => layoutChange(r => cols.reduce((r, o, i) => o === c ? r : layoutSizeColumn(r, o.id, fit[i], fit[i]), layoutSizeColumn(r, c.id, v, min))));
 }
 // The lowest a card can be dragged to: its table minimum, or its content's own height when that is
 // less (a short list is not held open with empty space below it). The content's height is the

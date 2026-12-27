@@ -481,7 +481,7 @@ const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getIt
 eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "layoutState"]
        .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutReset", "layoutShown", "layoutRec",
-        "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutLoad", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
+        "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutLoad", "layoutFit", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
        .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
      + "\n" + pick(/^function layoutChange\(.*$/m) + "\n" + pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m));
 // What applyLayout set, with the gaps between the columns and main's padding on both sides, as the
@@ -497,6 +497,27 @@ layoutUpdate();
 assert.ok(used() > 1585);
 resetButton.click();
 assert.deepEqual({ fresh, reset: [main.children.length, used()] }, { fresh: [2, 1585], reset: [2, 1585] });
+// A terminal card (660 px) in a narrower column: the other column gives up what it adds, so the page
+// is no wider than the window; the record keeps the user's widths, which are back without the card.
+const widths = () => main.children.map(w => parseFloat(w.style.width));
+document.documentElement.clientWidth = 1280;
+resetButton.click();
+assert.deepEqual(widths(), [617, 617]);
+const own = layoutState.rec.cols[1].cards;
+layoutState.rec.cols[1].cards = [...own, { id: ada.id, h: null }];
+layoutState.rec.open = [ada.id];
+layoutUpdate();
+assert.deepEqual([widths(), used(), layoutState.rec.cols.map(c => c.w)], [[574, 660], 1280, [617, 617]]);
+layoutState.rec.cols[1].cards = own;
+layoutState.rec.open = [];
+layoutUpdate();
+assert.deepEqual(widths(), [617, 617]);
+// It takes no more than the card adds, and no column below its minimum; the roomiest gives first.
+const col = (w, ...ids) => ({ w, cards: ids.map(id => ({ id })) });
+assert.deepEqual(layoutFit([col(900, "team"), col(617, ada.id)], 1280), [857, 660]);  // the user's own width still scrolls
+assert.deepEqual(layoutFit([col(400, "queue"), col(400, ada.id)], 900), [390, 660]);
+assert.deepEqual(layoutFit([col(400, "team"), col(480, "tasks"), col(500, ada.id)], 1440), [380, 340, 660]);
+assert.deepEqual(layoutFit([col(700, "team"), col(700, "tasks")], 1280), [700, 700]);
 // The room is the page's without its scrollbar, which the page keeps reserved, so that it does not
 // change when the cards come to need the scrollbar.
 assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);

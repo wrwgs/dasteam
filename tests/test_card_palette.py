@@ -410,7 +410,7 @@ const snap = {}, layoutHas = new Set(ALL), fileCards = new Map(), term = { cards
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, layoutHeight = () => 0;
 let plan = null;
 const applyLayout = p => { plan = p; }, layoutPhone = eval("(" + fn("layoutPhone").replace("function layoutPhone", "function") + ")");
-eval(konst("layoutKey") + "\n" + ["layoutShown", "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutUpdate"].map(fn).join("\n"));
+eval(konst("layoutKey") + "\n" + ["layoutShown", "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutFit", "layoutUpdate"].map(fn).join("\n"));
 const planned = () => plan.cols.map(c => c.cards.map(x => x.id));
 layoutUpdate();
 assert.deepEqual(planned(), [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]]);
