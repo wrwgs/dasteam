@@ -289,6 +289,7 @@ table.jobs td { padding: 3px 5px; vertical-align: middle; }
 table.jobs tr.job td { padding-bottom: 0; }
 table.jobs td.who { white-space: normal; overflow-wrap: anywhere; }
 table.jobs td.wrap { min-width: 0; }
+.jteam { font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 5px; }
 table.jobs tr.joblabel td { padding-top: 0; padding-bottom: 4px; font-size: 11.5px; line-height: 1.3; color: var(--muted); }
 tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .shardcell { line-height: 1; }
@@ -923,6 +924,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .sbar { width: 76px; height: 8px; border-radius: 4px; }
   .pn { font-size: 13.5px; }
   .shardcell .sub { padding-left: 0; margin-top: 0; font-size: 13.5px; color: var(--muted); }
+  .jteam { font-size: 13px; margin-left: 6px; }
   table.jobs tr.joblabel { display: flex; align-items: baseline; gap: 8px; padding: 2px 14px 12px; }
   table.jobs tr.joblabel td.jstate { display: block; padding: 0; font-size: 20px; }
   table.jobs tr.joblabel td.jstate:empty { display: none; }
@@ -2963,8 +2965,10 @@ function renderMachines(s) {
 }
 
 function renderJobs(s) {
-  const jobs = s.jobs.filter(j => inTopic(j.team));
-  replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
+  // The queue is shared by all teams: every job is listed, whatever the team filter.
+  const jobs = s.jobs;
+  const own = ui.topic ? ` · ${jobs.filter(j => inTopic(j.team)).length} of ${ui.topic}` : "";
+  replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"}${own} · `,
     el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
   if (s.queue.running || s.queue.ready || jobs.length) {
@@ -3009,7 +3013,7 @@ function renderJobs(s) {
             el("span", { class: "run", style: `width:${pct(j.running)}` })),
           j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
         el("div", { class: "num sub", text: `${j.done}/${j.shards.length}` })),
-      el("td", { class: "who" }, nameToken(j.who), pinBadge(j), jobWorkerBadge(j))));
+      el("td", { class: "who" }, nameToken(j.who), nameToken(j.team, { class: "jteam" }), pinBadge(j), jobWorkerBadge(j))));
     // Underneath: under CPU, what the job is doing (running, and what its waiting shards wait for);
     // from the memory column on, the label, small.
     rows.push(el("tr", { class: "click joblabel", "data-job": j.id, onclick: toggle }, jobState(j),
