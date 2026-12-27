@@ -421,6 +421,52 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(ev[0]["kind"], "user")
         self.assertEqual(ev[0]["text"], "how do I fix <div> alignment?")
 
+    def test_pasted_content_is_unwrapped(self) -> None:
+        def paste(text: str, pid: str = "9b1f") -> str:
+            return f'<pasted_content id="{pid}">\n{text}\n</pasted_content id="{pid}">'
+
+        def parse(content: object) -> list[dict]:
+            return claude_parse_record({"type": "user", "timestamp": "2026-12-26T00:00:05Z", "message": {"content": content}})
+
+        links = "Links like this are not clickable.\n\n- Local copy: /work/src/lib.spec\n- Proofs: lib.proof, in the same folder."
+        notification = "<task-notification>\n<status>completed</status>\n</task-notification>"
+        reminder = "<system-reminder>quoted</system-reminder>"
+        ab, cd = paste("a\nb"), paste("c\nd")
+        cases = [
+            # The two forms Claude Code 2.1.358 records for a multi-line message sent from the chat view.
+            ("wrapped", f"\n\n{paste(links)}\n", links),
+            ("not wrapped", "Links do not work\n- Local copy: /work/src/lib.spec", "Links do not work\n- Local copy: /work/src/lib.spec"),
+            ("typed text around", f"Missed this: \n\n{ab}\n\n can you see it?", "Missed this: \n\na\nb\n\n can you see it?"),
+            ("two blocks, one id", f"{ab}\n and \n\n{cd}\n", "a\nb\n and \n\nc\nd"),
+            ("two blocks, two ids", f"{paste('a', '1')}\n{paste('b', '2')}", "a\nb"),
+            ("blank lines kept", paste("a\n\n\n\nb"), "a\n\n\n\nb"),
+            ("blank lines kept, not wrapped", "a\n\n\n\nb", "a\n\n\n\nb"),
+            # What was pasted is the user's text, also when it looks like the harness's.
+            ("markup pasted", paste(notification), notification),
+            ("reminder pasted", f"{paste(reminder)}\n<system-reminder>real</system-reminder>", reminder),
+            ("mail header pasted", paste("#12 [t:1] 10:00 A -> B: hi"), "#12 [t:1] 10:00 A -> B: hi"),
+        ]
+        # Only the exact form is a paste.
+        cases += [(f"mention {i}", text, text) for i, text in enumerate((
+            "what does <pasted_content id=\"9b1f\"> mean?",
+            'the log has <pasted_content id="9b1f">x</pasted_content id="9b1f"> in it',
+            'ids differ: <pasted_content id="1">\nx\n</pasted_content id="2">',
+            'no id at the end: <pasted_content id="1">\nx\n</pasted_content>',
+        ))]
+        for name, raw, want in cases:
+            with self.subTest(name):
+                self.assertEqual([(e["kind"], e.get("text")) for e in parse(raw)], [("user", want)])
+                self.assertEqual([e.get("text") for e in parse([{"type": "text", "text": raw}])], [want])
+
+        # A message held in the queue is recorded in the same form, and so is its delivery.
+        ev = claude_parse_record({"type": "queue-operation", "operation": "enqueue", "content": paste(links)})
+        self.assertEqual([(e["kind"], e["text"]) for e in ev], [("queue", links)])
+        ev = claude_parse_record({"type": "attachment", "attachment": {"type": "queued_command", "prompt": paste(links)}})
+        self.assertEqual([(e["kind"], e["text"]) for e in ev], [("user", links)])
+        # A paste quoted inside the harness's own markup does not make that a message of the user.
+        ev = parse(f"<task-notification>\n<status>completed</status>\n<result>{paste('x')}</result>\n</task-notification>")
+        self.assertEqual([e["kind"] for e in ev], ["notice"])
+
     def test_parse_queue_turn_and_delivery_records(self) -> None:
         ts = "2026-12-26T00:00:05Z"
 
