@@ -483,6 +483,87 @@ class TestSubmitWithoutPinTeams(_SubmitCase):
             self.assertEqual(self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10), [])
 
 
+class TestPinThatCosts(_PinCase):
+    """The coordinator has 1 core, mac2 8: of two 1-core shards pinned to the coordinator one waits
+    for its core while mac2 has room."""
+
+    def costs(self) -> list[dict]:
+        return [m for m in self.store.recent_messages(limit=100) if m["kind"] == "queue-pin-cost"]
+
+    def two_pinned(self) -> None:
+        self.store.create_topic("default")
+        self.store.join_session(session_id="h", agent="Hector", topics=["default"], status="testing")
+        self.store.join_session(session_id="m", agent="Mira", topics=["default"], role="manager", status="managing")
+        self.submit_pinned("j", NO_BUILD_JOB, self.c.coordinator)
+
+    def test_one_mail_per_job_to_submitter_and_manager(self) -> None:
+        self.two_pinned()
+        with mock.patch("dasteam.queue.dispatcher.PIN_COST_S", 0.0):
+            self.c.tick()
+            self.c.tick()
+            self.disp._pin_mailed = None  # as after a restart
+            self.c.tick()
+        [mail] = self.costs()
+        self.assertEqual((mail["sender"], sorted(mail["to"])), (f"queue.{QUEUE}", ["Hector", "Mira"]))
+        for words in (f"pinned to {self.c.coordinator}: {WHY}", "mac2 had room", "`queue unpin j`"):
+            self.assertIn(words, mail["body"])
+        [event] = self.events("pin_cost")
+        self.assertEqual((event["job"], event["room"]), ("j", "mac2"))
+        self.assertEqual(self.store.get_job("j")["manifest"]["pin"]["host"], self.c.coordinator)
+
+    def test_not_before_ten_minutes(self) -> None:
+        self.two_pinned()
+        self.c.tick()
+        self.c.tick()
+        self.assertEqual(self.costs(), [])
+        self.assertEqual(list(self.disp._pin_room["j"]), ["mac2"])
+
+    def test_room_must_hold_in_every_tick(self) -> None:
+        self.two_pinned()
+        jobs = {"j": self.store.get_job("j")}
+        note = self.disp._note_pin_waits
+        note(jobs, {"j": (["t2"], ["mac2"])}, 0.0)
+        note(jobs, {"j": (["t2"], [])}, 300.0)  # no room in one tick: the room's time starts again
+        note(jobs, {"j": (["t2"], ["mac2"])}, 310.0)
+        note(jobs, {"j": (["t2"], ["mac2"])}, 900.0)
+        self.assertEqual(self.costs(), [])
+        note(jobs, {"j": (["t2"], ["mac2"])}, 910.0)
+        self.assertIn("has waited 15 min", self.costs()[0]["body"])
+
+    def test_the_shards_wait_must_be_unbroken(self) -> None:
+        self.two_pinned()
+        jobs = {"j": self.store.get_job("j")}
+        note = self.disp._note_pin_waits
+        note(jobs, {"j": (["t1"], ["mac2"])}, 0.0)
+        note(jobs, {"j": (["t2"], ["mac2"])}, 500.0)  # t1 started; t2 has waited from here
+        note(jobs, {"j": (["t2"], ["mac2"])}, 1000.0)
+        self.assertEqual(self.costs(), [])
+
+    def test_no_mail_when_the_other_host_has_no_room(self) -> None:
+        self.worker.avail_room_gib = 0.0
+        self.worker.tick()
+        self.two_pinned()
+        with mock.patch("dasteam.queue.dispatcher.PIN_COST_S", 0.0):
+            self.c.tick()
+            self.c.tick()
+        self.assertEqual((self.costs(), self.disp._pin_room["j"]), ([], {}))
+
+    def test_unpin_takes_the_pin_off(self) -> None:
+        self.two_pinned()
+        self.c.tick()
+        with self.assertRaisesRegex(UsageError, "unpins job j"):
+            self.store.remove_job_pin(job_id="j", by="Priam")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli(["--home", str(self.root / "home"), "unpin", "j", "--who", "Mira"]), 0)
+        self.assertEqual(out.getvalue(), f"j is no longer pinned to {self.c.coordinator}\n")
+        self.assertNotIn("pin", self.store.get_job("j")["manifest"])
+        self.assertEqual(self.events("pin_removed")[0]["by"], "Mira")
+        self.c.tick()
+        self.worker.tick()
+        self.assertEqual(self.worker.started, ["t2"])
+
+
 class TestPinTeamsConfig(unittest.TestCase):
     def test_pin_teams_is_a_list_of_team_names(self) -> None:
         self.assertEqual(QueueConfig().pin_teams, [])

@@ -84,7 +84,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 
 The life of a job, from its submission to the reading of its result (`docs/queue.md`, "The life of a
 job in the log"), is in these and in fields of `start`, `end`, `wait`, `tree_preparation` and
-`writes_applied`. The store writes `submitted`, `unpinned`, `refused`, `approval` and `result_read`, on the host
+`writes_applied`. The store writes `submitted`, `unpinned`, `pin_removed`, `refused`, `approval` and `result_read`, on the host
 that owns the database; the dispatcher the others:
 - `submitted`: a job was stored: `job`, `who`, `team`, `prio`, `shards` (how many), `builds` (of them),
   `approval` (`pending`, `approved` or null) and, from `queue run` and `queue submit`, `submit`: `at` (the
@@ -92,6 +92,9 @@ that owns the database; the dispatcher the others:
   workspace's commit made and pushed), and the `recipe` of `queue run`.
 - `unpinned`: a stored job takes a second repository without holding it to the commit its tree pins:
   `job`, `who`, `team`, `repository` (its name), `pin`, `commit` (the one taken), `reason`.
+- `pin_removed`: `by` took the pin of `job` to `host` off (`queue unpin`): `job`, `who`, `by`, `host`, `reason`.
+- `pin_cost`: the pin of `job` to `pin` costs: `shard` had waited `waited_s` there while `room` could have
+  taken it; its mail went to `to` as message `msg`. `who`, `reason` (the pin's).
 - `refused`: the busy queue refused a submission (`who`, `label`, `after_room`, `waiting`; see
   `add_room_waiter`); `room_mailed`: its submitter got the room mail (`who`, `refusals`, `msg`).
 - `approval`: an architect decided a job (`job`, `who`, `by`, `state`: `approved`, `denied` or `refused`).

@@ -1168,9 +1168,13 @@ def build_parser() -> StrictQueueParser:
     pap.add_argument("--diff", action="store_true",
                      help="print the result as `git diff --binary` (for `git apply --3way`), apply nothing")
 
-    # unpin: no effect since every shard may run on every worker; accepted for old scripts, not listed
-    pun = sub.add_parser("unpin", description=REMOTE_IGNORED)
-    pun.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+    # unpin
+    pun = sub.add_parser("unpin", help="take a pinned job's pin off",
+                         description="Take the pin (--pin) off a queued or running job: its shards that have not "
+                                     "started are placed on any host from the next plan. The job's submitter, its "
+                                     "parent (for a sub-agent), or a manager or architect of its team, may do it. "
+                                     "Of a job without a pin, or of a shard, it has no effect.")
+    pun.add_argument("target", help="JOB_ID")
     pun.add_argument("--note", default="")
     pun.add_argument("--who")
 
@@ -1296,7 +1300,6 @@ def build_parser() -> StrictQueueParser:
     pte.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pte.add_argument("--seed", type=int, default=0, help="seed of the model, the shuffle and the replay (default: 0)")
 
-    sub.metavar = "{" + ",".join(name for name in sub.choices if name != "unpin") + "}"
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1714,7 +1717,12 @@ def cmd_apply(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 
 def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
-    """`unpin`."""
+    """`unpin`: take a job's pin off (`--pin`); of anything else, no effect, for old scripts."""
+    if (((store.get_job(job_id=args.target) if "/" not in args.target else None) or {}).get("manifest") or {}).get("pin"):
+        res = store.remove_job_pin(job_id=args.target, by=_resolve_who(store, args.who))
+        if res["removed"]:
+            print(f"{args.target} is no longer pinned to {res['host']}")
+            return 0
     print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
     return 0
 

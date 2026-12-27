@@ -151,6 +151,9 @@ MEM_WAITS_MAX = 50
 
 # The reasons a shard waits for that room held for it would end (`_Plan._aged_hold`).
 ROOM_WAITS = ("cpu", "mem", "writes")
+# The reasons a pinned shard waits for cores or memory on its host (`PlanResult.pin_waits`); `pace`
+# is one of them, as the host then starts others.
+PIN_WAITS = ("cpu", "mem", "aged-hold", "pace")
 
 # Error-line extractor tuned to skip common false positives ('0 failed', '0 errors', '... ok')
 ERROR_RE = re.compile(r"\b(error|fail(?:ed|ure)?|panic|exception|traceback|abort(?:ed)?|killed|fatal)\b", re.I)
@@ -2272,6 +2275,10 @@ class PlanResult:
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
     # each of the others did not start there (`_host_waits_summary`).
     host_waits: dict[str, Any] = field(default_factory=dict)
+    # Per pinned job with shards that wait for cores or memory on its host (`PIN_WAITS`): those
+    # shards, and the other hosts that could run them but for the pin and have room, after this
+    # plan's starts, for the one ready longest.
+    pin_waits: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
     # For the log only: per shard whose reason is `only:<host>:<names>`, why each host may not run it
     # whatever the load (`_WorkerState.ineligible_reason`): that reason names one of them.
     only_hosts: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
@@ -2805,9 +2812,10 @@ class _WorkerState:
     def eligible(self, cand: CandidateShard) -> bool:
         return self.ineligible_reason(cand, cand.target) is None
 
-    def ineligible_reason(self, cand: CandidateShard, target: str | None) -> str | None:
+    def ineligible_reason(self, cand: CandidateShard, target: str | None, *, pins: bool = True) -> str | None:
         """Why `cand`, to start on `target` (None: anywhere), may not start here whatever the
-        load, None when it may (the reasons `PlanResult.host_waits` counts)."""
+        load, None when it may (the reasons `PlanResult.host_waits` counts). Not `pins`: as if
+        its job had no pin."""
         # On a worker every shard runs in a checkout of its job's commit.
         if not cand.has_commit:
             return "no-commit"
@@ -2821,7 +2829,7 @@ class _WorkerState:
             return "no-exclusive"
         if target is not None:  # bound here: a build a shard placed here needs, whatever `only` says
             return None if self.host == target else "bound-to-other-host"
-        if cand.pin is not None and self.host != cand.pin:
+        if pins and cand.pin is not None and self.host != cand.pin:
             return "pinned-to-other-host"
         if self.only and not cand.requires & self.only:
             return f"only:{self.host}:" + ",".join(sorted(self.only))
@@ -3388,6 +3396,11 @@ class _Plan:
 
     def _admission_check(self, w: _WorkerState, cand: CandidateShard) -> str | None:
         """Why `w`'s load does not admit `cand` now (`_check_admission`), None when it does."""
+        return self._admission_check_room(w, cand, self._oversize)
+
+    def _admission_check_room(self, w: _WorkerState, cand: CandidateShard,
+                              oversize: Callable[[CandidateShard, str | None], bool] | None = None) -> str | None:
+        """`_admission_check`; without `oversize`, only room that is there counts."""
         return _check_admission(
             cand,
             cpu_avail=w.cpu_avail,
@@ -3402,7 +3415,7 @@ class _Plan:
             rows_over=w.rows_over,
             cfg=self.cfg,
             worker=w.name,
-            oversize=self._oversize,
+            oversize=oversize,
         )
 
     def _only_why(self, cand: CandidateShard) -> str | None:
@@ -3651,6 +3664,36 @@ class _Plan:
                         self.res.shadow_s = round(shadow_time, 1)
                         break
         return held, shadow_time
+
+    def _pin_waits(self, held: CandidateShard | None, shadow_time: float, told: Collection[str]) -> None:
+        """`PlanResult.pin_waits`, but for the jobs `told`: one room check per job and host."""
+        waiting: dict[str, list[CandidateShard]] = {}
+        for c in self.ready_cands:
+            if c.pin is not None and c.job_id not in told \
+                    and self.res.blocked_reasons.get((c.job_id, c.shard_id)) in PIN_WAITS:
+                waiting.setdefault(c.job_id, []).append(c)
+        for job_id, cands in waiting.items():
+            first = min(cands, key=lambda c: (c.ready_at, c.shard_id))
+            rooms = [w.name for w in self.worker_states
+                     if w.host != first.pin and self._room_without_pin(w, first, held, shadow_time)]
+            self.res.pin_waits[job_id] = ([c.shard_id for c in cands], rooms)
+
+    def _room_without_pin(self, w: _WorkerState, c: CandidateShard, held: CandidateShard | None,
+                          shadow_time: float) -> bool:
+        """Whether `w` could start `c` now if its job had no pin: its machine rules, drain,
+        backpressure, load and aged hold."""
+        if w.ineligible_reason(c, None, pins=False) is not None or _backpressure_holds(w.backpressure, c):
+            return False
+        if w.draining and self.drain_lead is not None and PRIO_RANK[c.prio] >= PRIO_RANK[self.drain_lead.prio]:
+            return False
+        if self._admission_check_room(w, c) is not None:
+            return False
+        return not (
+            held is not None and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio] and self._usable(w, held)
+            and c.est_on(w.name).expected_s > shadow_time
+            and not _fits_beside(c, held, cpu_avail=w.cpu_avail, avail_room_gib=w.avail_room_gib, load=w.load,
+                                 running_pools=self.running_pools, worker_running_count=w.running_count,
+                                 worker_exclusive=w.exclusive_running, cfg=self.cfg, worker=w.name))
 
     def _fair_share(self, held: CandidateShard | None, shadow_time: float) -> None:
         """Stages 3 and 4 (below), under the hold `_aged_hold` set (`held`, `shadow_time`)."""
@@ -4535,6 +4578,7 @@ def plan(
     rooms_watched: bool = False,
     planned: Mapping[tuple[str, str], str] | None = None,
     fn_ms: dict[str, list[float]] | None = None,
+    pin_told: Collection[str] = (),
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `workers`: the capacity views of the build servers (`queue worker`s, the coordinator's
@@ -4562,7 +4606,8 @@ def plan(
     id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions and their parts
     (docs/queue.md, "Host CPU in the tick event"): by name, the wall-clock and this thread's CPU
-    milliseconds and the number of calls. No decision reads it."""
+    milliseconds and the number of calls. No decision reads it.
+    `pin_told`: the jobs `PlanResult.pin_waits` leaves out."""
     if fn_ms is not None and estimate is not None:
         estimate = functools.partial(_timed, fn_ms, "estimates", estimate)
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
@@ -4580,6 +4625,7 @@ def plan(
     if held is not None:
         placement.hold(held)
     _timed(fn_ms, "_fair_share", p._fair_share, held, shadow_time)
+    p._pin_waits(held, shadow_time, pin_told)
     p.res.host_waits = _timed(fn_ms, "host_waits", _host_waits_summary, p.ready_cands, p.worker_states, p.res,
                               p.res.placed, p.host_why, p._usable)
     return p.res

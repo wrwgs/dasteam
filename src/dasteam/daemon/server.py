@@ -162,6 +162,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "claim_result_apply",
     "record_result_apply",
     "change_job_prio",
+    "remove_job_pin",
     "update_job_state",
     "record_shard_history",
     "load_shard_history",
@@ -200,6 +201,7 @@ NOTIFY_METHODS = frozenset({
     "claim_result_apply",
     "record_result_apply",
     "change_job_prio",
+    "remove_job_pin",
     "set_queue_meta",
     "create_alert",
 })

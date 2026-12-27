@@ -170,9 +170,6 @@ class TestUnpin(_Base):
             rc, out, err = self.q("unpin", target, "--who", "Priam", "--note", "mac2 is idle")
             self.assertEqual((rc, out, err), (0, "", f"queue: {NOTICE}\n"))
         self.assertEqual(self.store.get_job(job["id"]), before)
-        rc, out, _ = self.q("--help")
-        self.assertEqual(rc, 0)
-        self.assertNotIn("unpin", out)
 
     def test_an_older_clients_unpin_rpc_is_a_usage_error(self) -> None:
         srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0, token="tok")
