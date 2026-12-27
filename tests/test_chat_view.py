@@ -1985,7 +1985,7 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   // A bare name with no path before it is left to the member's working directory.
   assert.deepEqual(parts("open README.md"), [["README.md", "README.md", null]]);
   // The nearest earlier path with a directory part gives the folder; a path followed by `/` is the folder.
-  assert.deepEqual(parts("/a/x.rs then b/y.rs then z.rs:7"), [["/a/x.rs", "/a/x.rs", null], ["b/y.rs", "b/y.rs", null], ["z.rs:7", "b/z.rs", 7]]);
+  assert.deepEqual(parts("/a/x.rs then b/y.rs then zeta.rs:7"), [["/a/x.rs", "/a/x.rs", null], ["b/y.rs", "b/y.rs", null], ["zeta.rs:7", "b/zeta.rs", 7]]);
   assert.deepEqual(parts("in ~/work/src/: main.rs"), [["~/work/src", "~/work/src", null], ["main.rs", "~/work/src/main.rs", null]]);
   assert.deepEqual(parts("/top.txt and next.txt"), [["/top.txt", "/top.txt", null], ["next.txt", "/next.txt", null]]);
   // The end of a tag is no path.
