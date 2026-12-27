@@ -491,6 +491,14 @@ class MemSpread:
         """Whether the runs of typicals made from none older than `oldest` are all held."""
         return self.typicals is None or oldest >= self.typicals().first
 
+    def oldest(self, key: str, command: str, key_family: str) -> float:
+        """The oldest run (`PrivateTypicals.oldest`) of the typicals that the kept fits and bounds of the
+        memory key `key`, its command and its family were made from; infinite without `typicals`.
+        While it is held and their versions are the same, asking for them again gives the same."""
+        kept = (self._fam.get(key_family), self._cmd.get(key), self._bound.get((W_CMD, command)),
+                self._bound.get((W_FAM, key_family)))
+        return min(self._global_oldest, *(k[-1] for k in kept if k is not None), math.inf)
+
     def forget(self, key_exact: Iterable[str] = (), key_family: Iterable[str] = ()) -> None:
         """Drop the fits of commands and families that left the history."""
         for k in key_exact:

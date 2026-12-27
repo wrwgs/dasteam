@@ -61,11 +61,12 @@ import operator
 import os
 import re
 import statistics
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, ClassVar, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig, shard_cpu_cap
 from .build_estimates import BuildRuns, Figures, build_runs, figures, inputs_of, work_p90_s
@@ -281,6 +282,7 @@ class History:
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
         self._built: collections.Counter[tuple[str, str]] = collections.Counter()  # `built_on`
+        self._globals: tuple[Any, ...] | None = None  # the versions of the global fits, until `advance`
         for r in self.rows:
             self._count_build(r, 1)
             for key in self._exact_keys(r):
@@ -411,6 +413,7 @@ class History:
         if new_rows:
             self._has_adjusted = None
         if dropped_rows or appended:
+            self._globals = None
             self._global_sample_cache.clear()
             self._private.advance(dropped_rows, appended)
         return True
@@ -424,10 +427,26 @@ class History:
         out: list[Any] = []
         for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)):
             out.extend((len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None))
-        out.append(self._global_spread()[0])
-        if self.cfg.private_memory_admission:
-            out.append(self.private_spread.global_fit(self.rows, self._private_scored)[0])
-        return tuple(out)
+        if self._globals is None:
+            self._globals = (self._global_spread()[0], *(
+                (self.private_spread.global_fit(self.rows, self._private_scored)[0],) if self.cfg.private_memory_admission else ()))
+        return (*out, *self._globals)
+
+    def rests_on(self, spec: dict[str, Any]) -> float | None:
+        """What an estimate of `spec` just read from this history rests on beside what
+        `shard_inputs_version` names: the oldest run its private typicals were made from. While that run
+        is held (`holds_from`) and the version is the same, reading it again gives the same, whatever the
+        calibrator's margins: they move only the high peak, which is no reservation once there is a
+        spread. None when it may rest on more: without a spread; of a command without runs of its own or
+        enough of its family (the runs of all, `_global_samples`)."""
+        key, command, family = self.memory_key(spec), spec["key_exact"], spec["key_family"]
+        if self._global_spread()[1] is None or not all(self._recent(k, family, typical=True)[0] for k in {key, command}):
+            return None
+        return self.private_spread.oldest(key, command, family) if self.cfg.private_memory_admission else math.inf
+
+    def holds_from(self, oldest: float) -> bool:
+        """Whether the run `oldest` (`rests_on`) and all after it are in the window."""
+        return oldest >= self._private.first
 
     @staticmethod
     def _censored(r: dict[str, Any]) -> bool:
@@ -1479,6 +1498,28 @@ def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
     return frozenset(acc)
 
 
+def builds_upstream(manifest: dict[str, Any]) -> dict[str, frozenset[str]]:
+    """The builds each shard of the manifest comes after (`builds_before`), whatever became of them. It
+    follows from the manifest alone, so it is made once per kept manifest (`derive`); equal sets are one."""
+    def make() -> dict[str, frozenset[str]]:
+        after = {s["id"]: s.get("after") or [] for s in manifest["shards"]}
+        builds = {s["id"]: frozenset((s["id"],)) for s in manifest["shards"] if s.get("kind") == "build"}
+        got: dict[str, frozenset[str]] = {}
+        one: dict[frozenset[str], frozenset[str]] = {}
+        for sid in after:
+            todo = [sid]
+            while todo:
+                before = [d for d in after[todo[-1]] if d in after]
+                if missing := [d for d in before if d not in got]:
+                    todo += missing
+                    continue
+                acc = frozenset().union(*(got[d] | builds.get(d, frozenset()) for d in before))
+                got[todo.pop()] = one.setdefault(acc, acc)
+        return got
+
+    return derive(manifest, "builds_upstream", make)
+
+
 def builds_not_there(job: dict[str, Any], spec: dict[str, Any], host: str) -> dict[str, str | None]:
     """The builds the shard of `spec` needs (`builds_before`, but the `builds_without_outputs`) whose
     outputs are not on `host`, each with the state of its run there (None: none). Read from the
@@ -2363,7 +2404,8 @@ class PlanResult:
     # building them: each `(job id, build shard id, host)` once.
     host_builds: list[tuple[str, str, str]] = field(default_factory=list)
     # For the log only: of each of `host_builds`, the shard that asked for it, how long that one has
-    # been ready, and what its start there waits for (`_Placement._note_wait`).
+    # been ready, and what its start there waits for (`_Placement._note_wait`); and of the build's own
+    # row what it needs there and why that host does not take it now (`_Placement.note_asks`).
     asked_by: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     # The ready shards that can never start: a build they need failed on every host that may run
     # them (`host_builds` "failed"); each `(job id, shard id)`, its reason `host-build-failed`.
@@ -2397,6 +2439,8 @@ class PlanResult:
     # the others, counted by that reason.
     replans: list[tuple[str, str, str, str, str]] = field(default_factory=list)
     replans_other: dict[str, int] = field(default_factory=dict)
+    # For the log only: how many ready shards the placement pass went through.
+    placed_touched: int = 0
 
 
 def _pool_conflict(
@@ -3947,9 +3991,22 @@ class _Hold:
         return () if self.held is None else ((self.held, self.shadow_s),)
 
 
+class _BuildsOn(NamedTuple):
+    """What a plan finds of the builds a shard needs on one host, which it does not change while it
+    places: the same for every shard of the job that needs the same builds (`_Placement._builds_on`)."""
+
+    there: bool  # each is `done` there
+    pending: bool  # one is asked for there
+    started: bool  # one runs or is done there, not as another job's build of the same key
+    # Each build after those before it: its id, its candidate, its state there (`build_outputs`), its own builds.
+    steps: tuple[tuple[str, CandidateShard, tuple[str, float | None] | None, frozenset[str]], ...]
+
+
 @dataclass
 class _Placement:
     """The placement pass of one plan (`run`, below), with what it keeps while it places."""
+
+    asks_failed: ClassVar[bool] = False  # whether this process has said that `note_asks` left notes out
 
     # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order, every ready shard that
     # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
@@ -4023,10 +4080,14 @@ class _Placement:
     # The builds requested in this pass, and the packs asked, by when done.
     in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
     packs_in_flight: dict[tuple[str, str, str], float] = field(default_factory=dict)
-    # Memos: `_builds_before`, each job's shard specs and build shards (`_facts`), and the builds that travel.
+    # Memos: `_builds_before`, each job's `_facts`, and what the plan does not change of the builds on
+    # a host: `_builds_on` by (job, builds, host), and by (job, build, host) where a fetch would come
+    # from (`_source`) and its estimate (`_fetch_s`).
     before_memo: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
-    job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = field(default_factory=dict)
-    travels: dict[tuple[str, str], bool] = field(default_factory=dict)  # `outputs_travel` of each build (`_fetch_s`)
+    job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str], dict[str, frozenset[str]]]] = field(default_factory=dict)
+    builds_on: dict[tuple[str, frozenset[str], str], _BuildsOn] = field(default_factory=dict)
+    sources: dict[tuple[str, str, str], tuple[str, float | None] | None] = field(default_factory=dict)
+    fetch_ests: dict[tuple[str, str, str], float | None] = field(default_factory=dict)
     # The builds missing for each shard placed where they are not (`_ready_s`).
     missing: dict[tuple[str, str], dict[str, tuple[float, str | None]]] = field(default_factory=dict)
     # Each shard placed where its builds are not: when they are there, when it would start, and
@@ -4042,14 +4103,16 @@ class _Placement:
         self.workers_by_host = {w.host: w for w in plan.worker_states}
         self.shard_cands = {(c.job_id, c.shard_id): c for c in plan.candidates}
 
-    def _facts(self, job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
-        """The job's shard specs by id, and its build shards but those that ended without outputs
-        (`builds_without_outputs`), once per plan."""
+    def _facts(self, job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str], dict[str, frozenset[str]]]:
+        """The job's shard specs by id, its build shards but those that ended without outputs
+        (`builds_without_outputs`), and the builds before each shard of its manifest
+        (`builds_upstream`), once per plan."""
         got = self.job_facts.get(job_id)
         if got is None:
-            specs = shard_specs(self.plan.jobs_by_id[job_id])
+            job = self.plan.jobs_by_id[job_id]
+            specs = shard_specs(job)
             builds = frozenset(sid for sid, s in specs.items() if s.get("kind") == "build")
-            got = self.job_facts[job_id] = (specs, builds - builds_without_outputs(self.plan.jobs_by_id[job_id]))
+            got = self.job_facts[job_id] = (specs, builds - builds_without_outputs(job), builds_upstream(job["manifest"]))
         return got
 
     def _shard_cand(self, job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
@@ -4059,7 +4122,7 @@ class _Placement:
         got = self.shard_cands.get((job_id, sid))
         if got is None:
             job = self.plan.jobs_by_id[job_id]
-            specs, _ = self._facts(job_id)
+            specs = self._facts(job_id)[0]
             spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
             reached = self.plan.reached.of(job_id, sid, spec)
             got = self.shard_cands[(job_id, sid)] = CandidateShard(
@@ -4230,12 +4293,29 @@ class _Placement:
         none of the builds that ended without any (`builds_without_outputs`)."""
         got = self.before_memo.get((job_id, sid))
         if got is None:
-            specs, builds = self._facts(job_id)
-            acc: set[str] = set()
-            for d in specs[sid].get("after") or []:
-                if d in specs:
-                    acc |= self._builds_before(job_id, d) | ({d} if d in builds else set())
-            got = self.before_memo[(job_id, sid)] = frozenset(acc)
+            specs, builds, upstream = self._facts(job_id)
+            if sid in upstream:
+                got = upstream[sid] if upstream[sid] <= builds else upstream[sid] & builds
+            else:  # a row the plan's shards added (an instance, a pack, a fetch)
+                before = [d for d in specs[sid].get("after") or [] if d in specs]
+                got = frozenset().union(*(self._builds_before(job_id, d) | (builds & {d}) for d in before))
+            self.before_memo[(job_id, sid)] = got
+        return got
+
+    def _builds_on(self, job_id: str, need: frozenset[str], host: str) -> _BuildsOn:
+        """The builds `need` of the job on `host`, as this plan found them. A backlog holds thousands of
+        shards that need one of a few sets of builds: each set is looked up on a host once per plan."""
+        got = self.builds_on.get((job_id, need, host))
+        if got is None:
+            order = sorted(need, key=lambda b: (len(self._builds_before(job_id, b)), b))
+            steps = tuple((b, self._shard_cand(job_id, b), self.host_builds(job_id, b, host), self._builds_before(job_id, b))
+                          for b in order)
+            states = [(b, None if state is None else state[0]) for b, _, state, _ in steps]
+            got = self.builds_on[(job_id, need, host)] = _BuildsOn(
+                there=all(st == "done" for _, st in states), pending=any(st == "pending" for _, st in states),
+                started=any(st in ("running", "done") and (self.build_rows.get((job_id, b, host)) or {}).get("via") != "key"
+                            for b, st in states),
+                steps=steps)
         return got
 
     def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]], float]:
@@ -4247,15 +4327,18 @@ class _Placement:
         missing chain, while `missing` keeps only frontier builds whose own prerequisite builds are
         already `done` on `w`; each maps to its finish and the host it is fetched from (None: built
         there). Last, the replay still to ask for: the summed durations there of the builds `w`
-        neither has nor runs nor was asked for, in an earlier tick or in this pass."""
-        need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
+        neither has nor runs nor was asked for, in an earlier tick or in this pass.
+        Where all are done nothing else is read. Where one is not, the answer holds for this shard
+        only: it changes with the time, with what this pass asked for so far and with the work placed
+        ahead of a pack on its host."""
+        on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
+        if on.there:
+            return 0.0, {}, 0.0
         done_at: dict[str, float] = {}
         done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
         replay_s = 0.0
-        for b in need:  # each after the builds before it
-            o = self._shard_cand(c.job_id, b)
-            state = self.host_builds(c.job_id, b, w.host)
+        for b, o, state, prereqs in on.steps:  # each after the builds before it
             got = None if state is None else state[0]
             if got == "done":
                 done_at[b] = 0.0
@@ -4267,7 +4350,6 @@ class _Placement:
             elif (c.job_id, b, w.host) in self.in_flight:
                 done_at[b] = self.in_flight[(c.job_id, b, w.host)]
             else:  # not there: built after its own builds there (asked for already, or now)
-                prereqs = self._builds_before(c.job_id, b)
                 before = max((done_at[d] for d in prereqs), default=0.0)
                 own_s = o.est_on(w.name).expected_s if self._may_build(c, o, w) else math.inf
                 done_at[b] = own_s + before
@@ -4286,11 +4368,9 @@ class _Placement:
                     if fetched is not None:
                         done_at[b] = max(before, fetched[1]) + fetched[2]
         ready_s = max(done_at.values(), default=0.0)
-        if len(done) < len(need):
-            # Outputs not there are waited for, however short their making is predicted: a
-            # build's estimate, or the time left of a run past its own, may be 0.
-            ready_s = max(ready_s, NOT_THERE_S)
-        return ready_s, missing, replay_s
+        # Outputs not there are waited for, however short their making is predicted: a
+        # build's estimate, or the time left of a run past its own, may be 0.
+        return max(ready_s, NOT_THERE_S), missing, replay_s
 
     def _may_build(self, c: CandidateShard, build: CandidateShard, w: _WorkerState) -> bool:
         """Whether `c`, placed on `w`, would have `build` made there: its memory fits `w` when empty,
@@ -4360,15 +4440,10 @@ class _Placement:
         """The host build `b`'s outputs may be fetched from to `host`, when their archive is
         packed (0 packed, a running pack's remaining time, else its source-host wait plus pack
         estimate, `_pack_s`) and the fetch's estimate on `host`; None when none may."""
-        if self.plan.fetch_from is None:
-            return None
-        travels = self.travels.get((job_id, b))
-        if travels is None:
-            travels = self.travels[(job_id, b)] = outputs_travel(
-                self._facts(job_id)[0][b], job_roots(self.plan.jobs_by_id[job_id]["manifest"]))
-        if not travels:
-            return None
-        got = self.plan.fetch_from(job_id, b, host)
+        key = (job_id, b, host)
+        if key not in self.sources:
+            self.sources[key] = self._source(job_id, b, host)
+        got = self.sources[key]
         if got is None:
             return None
         src, packed_in = got
@@ -4376,10 +4451,20 @@ class _Placement:
             packed_in = self.packs_in_flight.get((job_id, b, src))
             if packed_in is None:
                 packed_in = self._pack_s(job_id, b, src)
-        fetch_s = self._archive_s(job_id, b, host, src)
+        if key not in self.fetch_ests:
+            self.fetch_ests[key] = self._archive_s(job_id, b, host, src)
+        fetch_s = self.fetch_ests[key]
         if packed_in is None or fetch_s is None or math.isinf(packed_in):
             return None
         return src, max(0.0, float(packed_in)), fetch_s
+
+    def _source(self, job_id: str, b: str, host: str) -> tuple[str, float | None] | None:
+        """Where build `b`'s outputs may be fetched from to `host` (`plan(fetch_from=...)`), None from
+        nowhere: also when they do not travel (`outputs_travel`)."""
+        if self.plan.fetch_from is None or not outputs_travel(
+                self._facts(job_id)[0][b], job_roots(self.plan.jobs_by_id[job_id]["manifest"])):
+            return None
+        return self.plan.fetch_from(job_id, b, host)
 
     def _option(self, w: _WorkerState, c: CandidateShard, ready_s: float, missing: dict[str, tuple[float, str | None]],
                 *, exact: bool = False) -> tuple[float, float, float, dict[str, tuple[float, str | None]]]:
@@ -4512,6 +4597,45 @@ class _Placement:
             self._mark_build_waits()
         self.plan.held_builds = frozenset(instance_id(b, host) for b in self._builds_before(c.job_id, c.shard_id))
 
+    def note_asks(self, held: CandidateShard | None, shadow_s: float) -> None:
+        """For the log only: notes on each build this plan asks for on a host what its row there needs, and
+        why that host does not take it now (`_asked_needs`). It cannot fail the plan: a build whose
+        notes raise has none, said once per process."""
+        for (job_id, b, host), by in self.plan.res.asked_by.items():
+            try:
+                by.update(self._asked_needs(job_id, b, host, held, shadow_s))
+            except Exception as e:  # never fail a plan over a log field
+                if not _Placement.asks_failed:
+                    print(f"queue: the needs of a build asked for are left out of the log: {e!r}", file=sys.stderr, flush=True)
+                _Placement.asks_failed = True
+
+    def _asked_needs(self, job_id: str, b: str, host: str, held: CandidateShard | None, shadow_s: float) -> dict[str, Any]:
+        """The cores and memory build `b`'s row on `host` needs, and why that host does not take it now,
+        after this plan's starts and beside the room held for `held`: the reason picking would give the
+        row (`_aged_check`); `host-build` for a fetch whose archive is not packed; None when the host has
+        room, and the next plan may start it. Empty when the plan does not know the row or its archive.
+        It asks no new estimate: placement has weighed each of these builds on that host."""
+        plan = self.plan
+        src = plan.res.fetch.get((job_id, b, host))
+        made = self._shard_cand(job_id, b) if src is None else self._archive_cand(job_id, b, host, src)
+        source = None if src is None else self.sources.get((job_id, b, host))
+        w = self.workers_by_host.get(host)
+        if made is None or w is None or (src is not None and source is None):
+            return {}
+        iid = instance_id(b, host)
+        row = replace(made, shard_id=iid, spec={**made.spec, "id": iid, "instance_of": b}, target=host, build_key=None)
+        why = w.ineligible_reason(row, host)
+        if why is None and source is not None and source != (src, 0.0):
+            why = "host-build"
+        if why is None:
+            own = held is not None and held.job_id == job_id and iid in plan.held_builds
+            try:
+                why = plan._aged_check(row, () if held is None or own else ((held, shadow_s),))[1]
+            finally:
+                plan.host_why.pop((job_id, iid), None)  # the check's own notes: the row is no candidate yet
+        return {"need_cores": round(row.est_on(w.name).cores, 2),
+                "need_gib": round(load_on(row, w.name, plan.cfg).committed_gib, 2), "not_now": why}
+
     def run(self) -> None:
         """Place the candidates that may start (above): their targets, the builds they ask for,
         and those no host may run (out of `pool_cands`)."""
@@ -4520,6 +4644,7 @@ class _Placement:
             key = (c.job_id, c.shard_id)
             if key in self.targets:
                 continue
+            self.plan.res.placed_touched += 1
             if c.target is not None:
                 # Bound to its host (an instance row): its work holds that host from here in this
                 # order, and it waits there for the builds it needs (an instance's builds before it).
@@ -4588,18 +4713,14 @@ class _Placement:
                 built: list[_WorkerState] = []
                 started: list[_WorkerState] = []
                 for w in hosts:
-                    states = [(b, (self.host_builds(c.job_id, b, w.host) or (None,))[0]) for b in need]
-                    if any(st == "pending" for _, st in states):
+                    on = self._builds_on(c.job_id, need, w.host)
+                    if on.pending:
                         pending_hosts.add(w.host)
                     if math.isinf(options[w.host][0] + options[w.host][1]):
                         continue
-                    if all(st == "done" for _, st in states):
+                    if on.there:
                         built.append(w)
-                    elif any(
-                        st in ("running", "done")
-                        and (self.build_rows.get((c.job_id, b, w.host)) or {}).get("via") != "key"
-                        for b, st in states
-                    ):
+                    elif on.started:
                         started.append(w)
                 if started:
                     pick_from = built + started
@@ -4761,6 +4882,7 @@ def plan(
     if held is not None and any(c is held for c in p.res.starts):  # there was room for it at its turn
         p.res.aged_hold, p.res.aged_hold_end = None, p.res.aged_hold_end or (last_hold and "started")
     p._pin_waits(held, shadow_time, pin_told)
+    placement.note_asks(held if p.res.aged_hold is not None else None, shadow_time)
     p.res.host_waits = _timed(fn_ms, "host_waits", _host_waits_summary, p.ready_cands, p.worker_states, p.res,
                               p.res.placed, p.host_why, p._usable)
     return p.res

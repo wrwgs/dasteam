@@ -54,6 +54,9 @@ class _Kept(NamedTuple):
     margins: Any
     est: PlanEstimate
     stale: bool
+    # What `est` rests on beside `version` (`History.rests_on`) in the history it was read from
+    # (`Estimator._histories`); None when that may be more: then it stands only with `margins`.
+    rests: tuple[int, float] | None = None
 
 
 def model_tokens(spec: dict[str, Any]) -> list[str]:
@@ -85,6 +88,7 @@ class Estimator:
         self._roll_failed: str | None = None
         self._plan: Any = None  # this tick's estimator (`prepare`)
         self._history = History()  # and its history
+        self._histories = 0  # how many histories it had: one is moved forward in place, or built anew
         # No run lasts longer than the ceiling on the slowest machine, so no estimate does.
         self._most_s = qcfg.max_shard_s * FACTOR_MAX
         # The estimates cut to it since the last `take_clamped`, one per attempt of a shard (`_clamped`).
@@ -106,6 +110,7 @@ class Estimator:
         the source and counts the rolls, the memo's hits and their milliseconds."""
         predictor, est_src = self.switch.plan_predictor(history, now)
         stats.update({"src": est_src, "rolls": 0, "memo_hits": 0, "ms": 0.0})
+        self._histories += history is not self._history
         self._plan = self._plan_estimator(predictor, est_src, history, attempts, stats)
         self._history, self._attempts = history, attempts
         self._clamped = {k for k in self._clamped if attempts.get(k[:2]) == k[2]}
@@ -178,7 +183,9 @@ class Estimator:
         The default is the same on every worker. The model rolls beside
         the shards running on the worker in the tick of the roll; the calibrator's margins are
         applied after the memo (a change of them recalibrates the kept roll, without a new
-        roll). A roll that raises gives that shard the default's estimate (`default (error)`),
+        roll), and only where they count: they move in about every second tick, and an estimate whose
+        reservation comes from the history rests on its version and the runs held alone (`_Kept.rests`).
+        A roll that raises gives that shard the default's estimate (`default (error)`),
         said once. What a shard's estimates take from the history is the same on every machine and is
         read once per shard and tick (`defaults`, `parts`): a run that ends has the estimates of most
         waiting shards read anew, each on every machine. It is not kept for the next tick: the
@@ -217,6 +224,27 @@ class Estimator:
         # read against (`from_roll`).
         defaults: dict[tuple[str, str], tuple[float, ...]] = {}
         parts: dict[tuple[str, str], HistoryPart] = {}
+        rests: dict[tuple[str, str], tuple[int, float] | None] = {}
+        made_of = self._histories
+
+        def read(raw: Any, cand: CandidateShard, shard: tuple[str, str], part: HistoryPart) -> dict[str, Any]:
+            """The estimate of a roll read against the history now, and what it rests on, which is the
+            same on every machine. The spec of an instance row may change while the shard waits."""
+            est = pred.from_roll(raw, cand.spec, part)
+            if shard not in rests:
+                oldest = None if cand.spec.get("instance_of") else history.rests_on(cand.spec)
+                rests[shard] = None if oldest is None else (made_of, oldest)
+            return {"est": est, "margins": margins, "rests": rests[shard]}
+
+        def stands(key: tuple[Any, ...], got: _Kept) -> bool:
+            """Whether the kept estimate, of this version, is what reading its roll again would give:
+            also with new margins, which it then has, as if it had been read."""
+            if got.margins == margins:
+                return True
+            if got.rests is None or got.rests[0] != made_of or not history.holds_from(got.rests[1]):
+                return False
+            memo[key] = got._replace(margins=margins)
+            return True
 
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             machine = str(worker)
@@ -227,7 +255,7 @@ class Estimator:
                 version = history.shard_inputs_version(spec)
                 got = memo.get(key)
                 again = got is None or key in refresh
-                if got is not None and not again and got.version == version and got.margins == margins:
+                if got is not None and not again and got.version == version and stands(key, got):
                     stats["memo_hits"] += 1
                     return got.est
                 if got is not None and got.version == version and not got.stale:
@@ -238,8 +266,7 @@ class Estimator:
                     part = parts[shard] = HistoryPart.of(history, spec)
                 if got is not None and not again:
                     stats["memo_hits"] += 1
-                    memo[key] = got = got._replace(version=version, margins=margins, est=pred.from_roll(got.raw, spec, part),
-                                                   stale=got.default != d)
+                    memo[key] = got = got._replace(version=version, stale=got.default != d, **read(got.raw, cand, shard, part))
                     return got.est
                 if machine not in neighbours:
                     neighbours[machine] = self.neighbours.running(machine, ("", ""))
@@ -251,9 +278,8 @@ class Estimator:
                     stats["ms"] += (time.perf_counter() - t0) * 1000.0
                 refresh.discard(key)
                 self._rolled += 1
-                est = pred.from_roll(raw, spec, part)
-                memo[key] = _Kept(stamp, d, self._rolled, raw, version, margins, est, False)
-                return est
+                memo[key] = got = _Kept(stamp, d, self._rolled, raw, version, stale=False, **read(raw, cand, shard, part))
+                return got.est
             except Exception as e:  # never fail a tick over a prediction
                 if str(e) != self._roll_failed:
                     print(f"queue {self.queue_name}: model estimate failed, the default applies: {e!r}",
