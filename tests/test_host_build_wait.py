@@ -152,6 +152,8 @@ class TestHold(unittest.TestCase):
         self.assertEqual(res.host_builds, [("j", "B", HOST)])
         self.assertEqual(res.wanted_since, {("j", "B", HOST): self.OLD})
         self.assertEqual(res.blocked_reasons[("j", "big")], "cpu")
+        # Those behind it are short of cores as well: only one with room waits for the hold (below).
+        self.assertEqual({why for (jid, _), why in res.blocked_reasons.items() if jid == "k"}, {"cpu"})
         by = res.asked_by[("j", "B", HOST)]
         self.assertEqual((by["asked_by"], by["waited_s"], by["start_why"]), ("big", NOW - self.OLD, "cpu"))
         self.assertLess(by["ready_s"], by["start_s"])

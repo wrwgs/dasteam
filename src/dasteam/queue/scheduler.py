@@ -3508,7 +3508,12 @@ class _Plan:
             if cand.spec.get("apply") and w.applies >= APPLIES_PER_HOST:
                 refuse(w, "applies")
                 continue
+            why = self._admission_check(w, cand)
+            if why is not None:
+                refuse(w, why)
+                continue
             # Priority-scoped EASY backfill check only applies on workers also eligible for the held shard.
+            # It comes after admission, so that `aged-hold` names only a shard that had room.
             for held_cand, held_shadow in holds:
                 if (
                     (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
@@ -3531,11 +3536,7 @@ class _Plan:
                     refuse(w, "aged-hold")
                     break
             else:
-                why = self._admission_check(w, cand)
-                if why is None:
-                    admitting.append(w)
-                else:
-                    refuse(w, why)
+                admitting.append(w)
 
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
