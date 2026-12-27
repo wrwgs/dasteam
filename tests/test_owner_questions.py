@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""Questions for the owner: the record (store), `msg ask-owner`, and the dashboard panel and answer."""
+"""Questions for the owner: the record (store), `msg ask-owner`, and the dashboard's cards and answer."""
 
 from __future__ import annotations
 
@@ -35,6 +35,47 @@ from dasteam.util import EX_USAGE, Conflict, NotFound, UsageError
 ROOT = Path(__file__).resolve().parents[1]
 BIN_MSG = ROOT / "bin" / "msg"
 PAGE = ROOT / "src/dasteam/tui/web_page.html"
+
+# The page's question cards on a small DOM: `canvas` holds the columns' cards, `show` renders a snapshot's questions.
+QUESTION_DOM = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const konst = name => page.match(new RegExp("^const " + name + " = .*$", "m"))[0].replace("const", "var");
+class Node {
+  constructor(tag) { Object.assign(this, { tag, children: [], parentNode: null, hidden: false, style: {}, dataset: {}, disabled: false }); const set = new Set();
+    this.classList = { add: c => set.add(c), remove: c => set.delete(c), contains: c => set.has(c), toggle: (c, v) => { v ? set.add(c) : set.delete(c); } }; }
+  append(...kids) { for (const k of kids) { k.remove(); k.parentNode = this; this.children.push(k); } }
+  insertBefore(k, ref) { k.remove(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+  replaceChildren(...kids) { for (const k of [...this.children]) k.remove(); this.append(...kids); }
+  all() { return this.children.flatMap(k => [k, ...k.all()]); }
+  contains(n) { return this === n || this.all().includes(n); }
+  querySelectorAll(sel) { const id = (sel.match(/data-qid="(\d+)"/) || [])[1];
+    return this.all().filter(n => id ? n.dataset.qid === id && !(sel.includes(":disabled") && n.disabled) : n.tag === sel); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getBoundingClientRect() { return { height: 70 }; }
+  scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; }
+  focus() { document.activeElement = this; }
+  setSelectionRange(a, b) { this.range = [a, b]; }
+}
+const el = (tag, attrs, ...kids) => { const n = new Node(tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (k.startsWith("data-q")) n.dataset[k.slice(5)] = String(v); else if (k === "text" || k === "disabled") n[k] = v;
+  n.append(...kids.flat(Infinity).filter(k => k instanceof Node)); return n; };
+const ids = {}, main = new Node("main"), hidden = ids["area-hidden"] = new Node("div"), header = new Node("header");
+for (const id of ["qbtn", "qbadge", "sec-team", "sec-prs", "sec-tasks", "sec-alerts"]) ids[id] = new Node("div");
+const document = { title: "dasteam", activeElement: null, getElementById: id => ids[id], querySelector: q => q === "header" ? header : main };
+const setText = (id, t) => { ids[id].text = t; }, age = s => `${s}s`, md = t => [t], taskCard = t => t, narrowLayout = () => phone, setPopup = () => {};
+const term = { cards: new Map([["term:t/ada", { box: new Node("section") }]]) };
+let snap = null, phone = false, activePopup = null, canvas = [["team", "prs"], ["tasks", "term:t/ada", "alerts"]];
+eval(["termId", "quest", "PAGE_TITLE"].map(konst).join("\n") + "\n"
+     + ["questionGroups", "questionKey", "questionsNew", "questionCard", "questionsOpen", "renderQuestions", "questionPlace", "questionsReveal",
+        "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"].map(fn).join("\n"));
+const place = () => applyLayout(questionPlace({ phone, cols: canvas.map((c, i) => ({ id: i, width: 400, cards: c.map(id => ({ id, h: null })) })) }, questionsOpen(snap)));
+const show = questions => { snap = { t: 100, tasks: [], questions }; renderQuestions(snap); place(); };
+const shape = () => main.children.map(w => w._box.children.map(n => n._cardId));
+const ask = (id, asker, created_at, more = {}) => ({ id, asker, created_at, topic: "t", text: "Ship?", options: ["yes", "no"], state: "waiting_owner", thread: [], ...more });
+"""
 
 
 def _home(root: Path, owner: str | None = "Wolf") -> Path:
@@ -905,31 +946,30 @@ eval(page.match(/^async function discussQuestion\(.*?^}/ms)[0] + "\nglobalThis.d
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_page_groups_and_popup(self) -> None:
+    def test_page_groups_and_card(self) -> None:
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const fn = name => eval(page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0] + "\n" + name);
-const groups = fn("questionGroups"), fresh = fn("questionsToShow"), questionKey = fn("questionKey");
+const groups = fn("questionGroups"), fresh = fn("questionsNew"), questionKey = fn("questionKey");
 const q = (id, asker, created_at, topic = "t1", state = "waiting_owner", thread = []) =>
   ({id, asker, created_at, topic, state, thread});
 // By agent, the agent with the oldest question first; each agent's questions oldest first.
 const g = groups([q(3, "Zed", 30), q(1, "Ann", 20), q(2, "Zed", 10), q(4, "Ann", 5, "t2")]);
 assert.deepEqual(g.map(x => [x.asker, x.questions.map(y => y.id)]), [["Ann", [4, 1]], ["Zed", [2, 3]]]);
 assert.deepEqual(g[0].teams, ["t1", "t2"]);
-// The popup: on load while any waits on the owner, then for one the page has not shown in that
-// form: a new question, or one the agent replied to (back to waiting on the owner).
+// New: waiting on the owner in a form the page has not shown: a new question, or one the agent
+// replied to (back to waiting on the owner).
 const k1 = questionKey(q(1, "A", 1));
-assert.deepEqual(fresh([q(1, "A", 1)], new Set(), true), [1]);
-assert.deepEqual(fresh([q(1, "A", 1)], new Set([k1]), true), [1]);
-assert.deepEqual(fresh([q(1, "A", 1)], new Set([k1]), false), []);
-assert.deepEqual(fresh([q(1, "A", 1), q(2, "B", 2)], new Set([k1]), false), [2]);
-assert.deepEqual(fresh([], new Set(), true), []);
+assert.deepEqual(fresh([q(1, "A", 1)], new Set()), [1]);
+assert.deepEqual(fresh([q(1, "A", 1)], new Set([k1])), []);
+assert.deepEqual(fresh([q(1, "A", 1), q(2, "B", 2)], new Set([k1])), [2]);
+assert.deepEqual(fresh([], new Set()), []);
 const asked = q(1, "A", 1, "t1", "waiting_agent", [{id: 5, author: "owner"}]);
-assert.deepEqual(fresh([asked], new Set([k1]), false), []);  // waiting on the agent: no popup
-assert.deepEqual(fresh([asked], new Set(), true), []);
+assert.deepEqual(fresh([asked], new Set([k1])), []);  // waiting on the agent: not told
+assert.deepEqual(fresh([asked], new Set()), []);
 const replied = q(1, "A", 1, "t1", "waiting_owner", [{id: 5, author: "owner"}, {id: 6, author: "agent"}]);
-assert.deepEqual(fresh([replied], new Set([k1, questionKey(asked)]), false), [1]);  // pops up again
+assert.deepEqual(fresh([replied], new Set([k1, questionKey(asked)])), [1]);  // told again
 assert.notEqual(questionKey(replied), k1);
 // A question's card: its text, task link and age, one button per option, a text field and Submit.
 const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
@@ -939,7 +979,7 @@ const card = eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\nquestion
   {id: 7, topic: "t1", task_id: 3, created_at: 100, time: "10:00", text: "Ship it?", options: ["yes", "no"],
    asker: "Hector", state: "waiting_agent", thread: [{id: 8, author: "owner", who: "Wolf", text: "Which release?", created_at: 120},
                                                      {id: 9, author: "agent", who: "Hector", text: "The next one.", created_at: 150}]},
-  {t: 160, tasks: [{id: 3, title: "land"}]}, "panel");
+  {t: 160, tasks: [{id: 3, title: "land"}]});
 const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
 const nodes = all(card), texts = nodes.map(n => n.attrs && n.attrs.text);
 // One button per option (answers and closes, with the text), the text field and a follow-up button.
@@ -952,7 +992,8 @@ assert.deepEqual(entries.map(n => [n.attrs.class, all(n).flatMap(x => x.kids || 
                  [["qentry owner", ["Which release?"]], ["qentry agent", ["The next one."]]]);
 assert.equal(nodes.find(n => n.tag === "textarea").value, "draft");
 assert.ok(nodes.find(n => n.attrs.class === "qbody md").kids.includes("Ship it?"));
-for (const id of ["qbtn", "qbadge", "sec-questions", "qmodal"]) assert.ok(page.includes(`id="${id}"`), id);
+for (const id of ["qbtn", "qbadge"]) assert.ok(page.includes(`id="${id}"`), id);
+for (const gone of ["qmodal", "sec-questions"]) assert.ok(!page.includes(gone), gone);  // no popup, no panel
 // Mail and Questions are one set of elements (ids unique in the page), served in the page's row of
 // controls before the team selector: mail, then questions, then the teamselect; that row is in the header.
 const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
@@ -1071,7 +1112,7 @@ questionCard(
    asker: "Hector", state: "waiting_owner",
    thread: [{id: 12, author: "owner", who: "Wolf", text: "What about **CI**?", created_at: 110},
             {id: 13, author: "agent", who: "Hector", text: "- All green\n- Zero flakes", created_at: 120}]},
-  {t: 130, tasks: []}, "panel");
+  {t: 130, tasks: []});
 assert.deepEqual(renderedCalls, [
   ["qbody md", structured],
   ["md", "What about **CI**?"],
@@ -1079,6 +1120,97 @@ assert.deepEqual(renderedCalls, [
 ]);
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    def node_cards(self, script: str) -> None:
+        subprocess.run(["node", "-e", QUESTION_DOM + script, str(PAGE)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_question_card_is_above_the_askers_cli_or_the_team_card(self) -> None:
+        self.node_cards(r"""
+// Two askers, two cards: Ada's CLI card is on the canvas, Bob's is not.
+show([ask(2, "Bob", 20), ask(1, "Ada", 10), ask(3, "Ada", 30)]);
+assert.deepEqual(shape(), [["question:Bob", "team", "prs"], ["tasks", "question:Ada", "term:t/ada", "alerts"]]);
+const ada = quest.cards.get("Ada");
+assert.deepEqual(ada.box.querySelectorAll("textarea").map(n => n.dataset.qid), ["1", "3"]);  // oldest first
+assert.deepEqual(ada.head.children.map(n => n.text), ["Question · Ada", "2", "t · 90s"]);
+assert.deepEqual(quest.cards.get("Bob").head.children.map(n => n.text), ["Question · Bob", "t · 80s"]);
+// It follows the CLI card: moved, closed (above the Team card then), opened again. The other cards stay.
+canvas = [["term:t/ada", "team", "prs"], ["tasks", "alerts"]]; place();
+assert.deepEqual(shape(), [["question:Bob", "question:Ada", "term:t/ada", "team", "prs"], ["tasks", "alerts"]]);
+canvas = [["prs"], ["team", "tasks"]]; place();
+assert.deepEqual(shape(), [["prs"], ["question:Ada", "question:Bob", "team", "tasks"]]);
+// The plan it is placed in is not changed (the saved layout has no question card).
+const plan = { phone: false, cols: [{ id: 0, width: 5, cards: [{ id: "team", h: null }] }] }, before = JSON.stringify(plan);
+questionPlace(plan, questionsOpen(snap));
+assert.equal(JSON.stringify(plan), before);
+// No Team card: the first column. No column at all: one for the questions.
+canvas = [["prs"], ["tasks"]]; place();
+assert.deepEqual(shape(), [["question:Ada", "question:Bob", "prs"], ["tasks"]]);
+canvas = []; place();
+assert.deepEqual(shape(), [["question:Ada", "question:Bob"]]);
+// A question of a team the filter hides: its CLI card is not on the canvas; the card is.
+canvas = [["team"], ["term:t/ada"]];
+show([ask(9, "Ada", 5, { topic: "other" })]);
+assert.deepEqual(shape(), [["question:Ada", "team"], ["term:t/ada"]]);
+// A phone: first of all, also with the CLI card open.
+phone = true; canvas = [["team", "term:t/ada", "prs"]];
+show([ask(1, "Ada", 10), ask(2, "Bob", 20)]);
+assert.deepEqual(shape(), [["question:Ada", "question:Bob", "team", "term:t/ada", "prs"]]);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_question_card_goes_when_its_last_question_does(self) -> None:
+        self.node_cards(r"""
+show([ask(1, "Ada", 10), ask(3, "Ada", 30), ask(2, "Bob", 20)]);
+const box = quest.cards.get("Ada").box;
+assert.deepEqual([ids.qbtn.hidden, ids.qbadge.text, document.title], [false, "3", "(3) dasteam"]);
+// Answered here: gone before the next snapshot; the card stays, the same element, for its other question.
+quest.state.set(1, { done: true }); show(snap.questions);
+assert.deepEqual([quest.cards.get("Ada").box === box, box.querySelectorAll("textarea").map(n => n.dataset.qid)], [true, ["3"]]);
+// One waiting on the agent stays, and is not counted.
+show([ask(3, "Ada", 30, { state: "waiting_agent" }), ask(2, "Bob", 20)]);
+assert.deepEqual([shape()[1], ids.qbadge.text, document.title], [["tasks", "question:Ada", "term:t/ada", "alerts"], "1", "(1) dasteam"]);
+// Withdrawn, or gone from the snapshot: the card leaves the page, not into the hidden area.
+show([ask(2, "Bob", 20)]);
+assert.deepEqual([shape()[1], box.parentNode, hidden.children.length], [["tasks", "term:t/ada", "alerts"], null, 0]);
+show([]);
+assert.deepEqual([shape(), ids.qbtn.hidden, ids.qbadge.text, document.title], [canvas, true, "", "dasteam"]);
+assert.equal(quest.cards.size, 0);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_question_arrival_pulses_the_badge_and_a_click_goes_to_the_card(self) -> None:
+        self.node_cards(r"""
+// What is there on load does not pulse; an arrival does once; a rebuild (age, tasks) does not again.
+const terminal = document.activeElement = new Node("textarea");
+let pulses = 0;
+const add = ids.qbtn.classList.add; ids.qbtn.classList.add = c => { if (c === "pulse") pulses++; add(c); };
+show([ask(1, "Ada", 10, { state: "waiting_agent" })]); assert.equal(pulses, 0);
+show([ask(1, "Ada", 10, { state: "waiting_agent" }), ask(2, "Bob", 20)]); assert.equal(pulses, 1);
+show(snap.questions); assert.equal(pulses, 1);
+// The focus stays where the owner types.
+assert.equal(document.activeElement, terminal);
+// A click: the first card with a question waiting on the owner, below the header; its first control.
+questionsReveal();
+const bob = quest.cards.get("Bob").box;
+assert.deepEqual([bob.scrolled, bob.style.scrollMarginTop, quest.cards.get("Ada").box.scrolled], [1, "78px", undefined]);
+assert.deepEqual([document.activeElement.dataset.qid, document.activeElement.dataset.qctl], ["2", "opt:yes"]);
+// A rebuild keeps the focus on its control, and the caret in the answer being typed.
+show(snap.questions);
+assert.deepEqual([document.activeElement.dataset.qctl, bob.contains(document.activeElement)], ["opt:yes", true]);
+const text = bob.querySelectorAll("textarea")[0];
+document.activeElement = Object.assign(text, { selectionStart: 2, selectionEnd: 4 });
+show([ask(4, "Ada", 1), ...snap.questions]);
+assert.notEqual(document.activeElement, text);
+assert.deepEqual([document.activeElement.dataset.qctl, document.activeElement.range, pulses], ["text", [2, 4], 2]);
+// Only one waiting on the agent: its card all the same.
+show([ask(1, "Ada", 10, { state: "waiting_agent" })]);
+questionsReveal();
+assert.equal(quest.cards.get("Ada").box.scrolled, 1);
+assert.match(page, /getElementById\("qbtn"\)\.addEventListener\("click", questionsReveal\)/);
+// The browser's record of the popup is neither read nor written.
+assert.ok(!page.includes("dasteam-questions-shown"));
+""")
 
 
 if __name__ == "__main__":
