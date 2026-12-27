@@ -1652,11 +1652,13 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
 # by its admitted cores, on a full machine it still gets two thirds of them.
 ADMITTED_PER_BUDGET = 1.5
 # A build's instance row starts where fewer cores are free than it is priced with, but at least
-# `ROW_START_CORES`; of the rows that started so at most `ROWS_OVER_CORES` run on one host at a time
+# `ROW_START_SHARE` of them, rounded up to whole cores (`_row_start_cores`); of the rows that started so at most `ROWS_OVER_CORES` run on one host at a time
 # (`_check_admission`). Most such rows end within seconds, all the shards placed there
 # wait for them, and which row is one of them is not known before it runs. It counts with all its
-# cores once it runs, so nothing else is admitted for what it takes too much.
-ROW_START_CORES = 1.0
+# cores once it runs, so nothing else is admitted for what it takes too much. Not on one free core:
+# on 12-26, 14 such rows that did build ran 1,392 s longer than usual in all, for at most 495 s of
+# wait saved; those with less than half their cores free made 986 s of it and saved 15 s by its lower bound.
+ROW_START_SHARE = 0.5
 ROWS_OVER_CORES = 2
 
 
@@ -1846,7 +1848,7 @@ class PlanEstimate:
     # How many times longer it runs than without the CPU limit its machine sets it (`cpu_capped`):
     # `cores` and `expected_s` are those under the limit. 1: no limit binds.
     cpu_stretch: float = 1.0
-    # It started where fewer than `cores` were free (`ROW_START_CORES`).
+    # It started where fewer than `cores` were free (`ROW_START_SHARE`).
     over_cores: bool = False
 
     def cpu_capped(self, cap: float | None) -> PlanEstimate:
@@ -2576,6 +2578,12 @@ def _over_cores(cand: CandidateShard, worker: str | None, cpu_avail: float, runn
     return cand.est_on(worker).cores > cpu_avail and running_count > 0 and not cand.spec.get("apply")
 
 
+def _row_start_cores(cores: float) -> float:
+    """The free cores on which a build's instance row priced with `cores` starts: half of them,
+    rounded up, at least 1 (`ROW_START_SHARE`)."""
+    return max(1.0, float(math.ceil(cores * ROW_START_SHARE)))
+
+
 def _backpressure_holds(backpressure: str | None, cand: CandidateShard) -> bool:
     """Whether worker `backpressure` holds `cand`: CPU throttling does not hold an apply, while
     memory reclaim, swapping and preemption backpressure still do."""
@@ -2626,7 +2634,7 @@ def _check_admission(
         if w_count > 0 or oversize is None or not oversize(cand, worker):
             return "mem"
     if _over_cores(cand, worker, cpu_avail, w_count) and not (
-            cpu_avail >= ROW_START_CORES and rows_over < ROWS_OVER_CORES
+            cpu_avail >= _row_start_cores(cand.est_on(worker).cores) and rows_over < ROWS_OVER_CORES
             and cand.spec.get("instance_of") and cand.spec.get("kind") == "build" and not cand.spec.get("archive")):
         return "cpu"
     return None
