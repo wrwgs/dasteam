@@ -60,6 +60,67 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_identifier_tokens_never_split_in_narrow_cards(self) -> None:
         subprocess.run(["node", "-e", IDENTIFIER_BROWSER, str(PAGE), str(Path(__file__).resolve().parents[1] / "src/dasteam/tui/static")], check=True, env=os.environ)
 
+    def test_chat_transcript_is_as_wide_as_its_card(self) -> None:
+        subprocess.run(["node", "-e", CHAT_WIDTH_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
+CHAT_WIDTH_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+const LONG = "averyveryverylongunbrokentokenwithoutanyspacesatall_0123456789_".repeat(4);
+const table = cell => `| File | Change |\n|---|---|\n| a.py | ${cell} |\n`;
+const turns = {
+  prose: [{ kind: "assistant", text: `${LONG} \`${LONG}\`\n\n# ${LONG}\n\n> ${LONG}` }],
+  code: [{ kind: "assistant", text: "```\n" + LONG + LONG + "\n```" }],
+  table: [{ kind: "assistant", text: table("some words of a cell ".repeat(30)) }],
+  "table of many columns": [{ kind: "assistant", text: `|${" heading |".repeat(30)}\n|${"---|".repeat(30)}\n|${" value |".repeat(30)}\n` }],
+  user: [{ kind: "user", text: LONG }],
+  tools: [{ kind: "tool_call", id: "t1", name: "Bash", summary: LONG, input: { command: LONG } }, { kind: "tool_result", tool_use_id: "t1", text: LONG }],
+  notice: [{ kind: "notice", notice_kind: "command", label: LONG, summary: LONG, detail: LONG }],
+};
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const seen = await page.evaluate(async turns => {
+      await loadQuestionMarkdown();
+      const c = { name: "M", view: "chat", chatAvailable: true, chatStick: true, chatEvents: [], chatResults: Object.create(null), chatQueued: [] };
+      termChatMount(c);
+      c.chatPane.hidden = false;
+      const card = el("section", { class: "tcard" }, el("div", { class: "cbody" }, c.chatPane));
+      card.style.cssText = "position: fixed; left: 0; top: 0; width: 560px";
+      document.querySelector("main").append(card);
+      return Object.entries(turns).map(([name, events]) => {
+        c.chatEvents = events;
+        termChatRenderAll(c);
+        for (const b of c.chatFlow.querySelectorAll("button")) b.click();
+        const t = c.chatFlow.querySelector("table");
+        return { name, shown: c.chatFlow.textContent.length, width: c.chatLog.clientWidth, content: c.chatLog.scrollWidth,
+                 table: t && { width: t.clientWidth, content: t.scrollWidth } };
+      });
+    }, turns);
+    for (const s of seen) assert.ok(s.shown > 0 && s.width > 0 && s.content <= s.width, `the transcript does not scroll sideways: ${JSON.stringify(s)}`);
+    const [words, columns] = seen.filter(s => s.table).map(s => s.table);
+    assert.ok(words.content <= words.width, "a table's cells wrap: " + JSON.stringify(words));
+    assert.ok(columns.content > columns.width, "a table too wide to wrap scrolls in its own box: " + JSON.stringify(columns));
+  } finally { await browser.close(); server.close(); }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
 IDENTIFIER_BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
