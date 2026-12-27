@@ -245,7 +245,6 @@ body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: n
    several look alike. A failed open marks the button for a moment (`bad`). */
 .cpalbtn.wide { width: auto; max-width: 100%; gap: 4px; padding: 0 6px; font: inherit; font-size: 11px; line-height: 1.3; }
 .cpalbtn.wide .cpallabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cpalbtn.wide.placed::after { left: 13.5px; }  /* the dot under the glyph, not under the name */
 .cpalbtn.bad, .cpalbtn.bad:hover { border-color: var(--red); color: var(--red); }
 #dragchip { position: fixed; z-index: 6; left: 0; top: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--accent);
   border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, .25); }
@@ -876,7 +875,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
   .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn, .cpalbtn:not(.wide), .cpal:not(:has(.wide)), .cardclose, #dragchip { display: none; }
   .cpalbtn.wide { min-height: 44px; padding: 0 12px; font-size: 13px; cursor: pointer; }
-  .cpalbtn.wide.placed::after { left: 19.5px; bottom: 9px; }
   main section > h2 { cursor: auto; }
   main section, main section.sized { max-height: none; height: auto !important; overflow: visible; }
   main .cbody { overflow: visible; }
@@ -2217,16 +2215,18 @@ function btnFlash(btn, kind, ms = null) {
   const ttl = ms ?? (kind === "fail" ? 1600 : 1200);
   timers.set(btn, setTimeout(() => { btn.classList.remove(cls); timers.delete(btn); }, ttl));
 }
+// While a button's request runs, another press does nothing; with `opts.again` each press is a request of
+// its own: the button stays enabled, and is busy until the last one ends.
 async function runBtn(btn, fn, opts = {}) {
-  const busy = (runBtn._busy ||= new WeakSet());
-  if (btn && busy.has(btn)) return;
-  const manageDisabled = opts.manageDisabled !== false;
+  const busy = (runBtn._busy ||= new WeakMap());
+  if (btn && busy.has(btn) && !opts.again) return;
+  const manageDisabled = opts.manageDisabled !== false && !opts.again;
   const restoreDisabled = opts.restoreDisabled !== false;
   const group = (opts.group || []).filter(x => x && x !== btn);
   const prevBtn = btn ? Boolean(btn.disabled) : false;
   const prevGroup = group.map(x => [x, Boolean(x.disabled)]);
   if (btn) {
-    busy.add(btn);
+    busy.set(btn, (busy.get(btn) || 0) + 1);
     if (manageDisabled) btn.disabled = true;
     if (btn.setAttribute) btn.setAttribute("aria-busy", "true");
     if (btn.classList) {
@@ -2242,7 +2242,8 @@ async function runBtn(btn, fn, opts = {}) {
   } catch (e) {
     err = e;
   } finally {
-    if (btn) {
+    if (btn && busy.get(btn) > 1) busy.set(btn, busy.get(btn) - 1);
+    else if (btn) {
       busy.delete(btn);
       if (btn.removeAttribute) btn.removeAttribute("aria-busy");
       if (btn.classList) btn.classList.remove("btn-busy");
@@ -4412,7 +4413,7 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
 const TERM_IDLE_MS = 120000;
-const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null, opening: new Map(), homes: new Map(), lastInput: -Infinity, lastPointer: null };
+const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null, homes: new Map(), lastInput: -Infinity, lastPointer: null };
 function terminalActive(now = Date.now()) {
   return document.visibilityState === 'visible' && document.hasFocus()
     && Number.isFinite(term.lastInput) && now - term.lastInput < TERM_IDLE_MS;
@@ -5756,13 +5757,15 @@ function paletteRender() {
   if (!box) return;
   setChildren(box, paletteButtons(layoutRec(), layoutHas, typeof paletteMore === "function" ? paletteMore() : []).map(p => {
     if (!paletteNodes.has(p.id)) {
-      const b = el("button", { type: "button", class: "cpalbtn" + (p.label ? " wide" : ""), onclick: () => paletteAdd(p.id), onpointerdown: ev => palettePress(ev, p.id) },
+      const b = el("button", { type: "button", class: "cpalbtn" + (p.label ? " wide" : ""), onclick: () => paletteAdd(p.id), onpointerdown: ev => palettePress(ev, p.id),
+        onkeydown: ev => { if (ev.repeat && ev.key === "Enter") ev.preventDefault(); } },  // Enter held is one click
         cardGlyph(p.glyph || p.id), p.label ? el("span", { class: "cpallabel", text: p.label }) : null);
       b.dataset.paletteCard = p.id;
       paletteNodes.set(p.id, b);
     }
     const b = paletteNodes.get(p.id);
-    const say = p.why ? `${p.name}: ${p.why}` : p.placed ? `${p.name}: on the canvas` : `${p.name}: click to add the card, or drag it to its place`;
+    const say = p.why ? `${p.name}: ${p.why}` : p.placed ? `${p.name}: on the canvas` 
+      : p.open ? `${p.name}: ${p.open} open; click to add another, or drag it to its place` : `${p.name}: click to add the card, or drag it to its place`;
     if (b.title !== say) {
       b.title = say;
       b.setAttribute("aria-label", say);
@@ -5792,14 +5795,14 @@ function palettePress(ev, id) {
 }
 // The palette's cards that can be added any number of times: File view (docs/dashboard.md, "File view"),
 // unavailable (`why`) while no managed team is shown, whose machines and members it would list. `add`
-// makes its card: at the line of a drop, or with none at a clicked card's default place. Then a terminal
-// per machine of the teams shown (machineTerminals), each on the page once: `placed` while its shell runs.
+// makes its card: at the line of a drop, or with none at a clicked card's default place. Then a button per
+// machine of the teams shown (machineTerminals), each use of which opens another terminal there; `open`: how many are.
 function paletteMore() {
   const live = Boolean(typeof snap !== "undefined" && snap && snap.token), ok = live && fileSources(term.teams).length > 0;
   const terminals = live && typeof machineTerminals === "function" ? machineTerminals(term.teams) : [];
   return [{ id: "file", name: "File view", placed: false, sep: true, why: ok ? "" : "no machine in the team filter", add: (t, back) => fileViewAdd(t, back) },
           ...terminals.map(m => ({ id: MACHINE_TERM + m.machine, name: `${m.machine} terminal`, label: machineShort(m.machine), glyph: "terminal",
-                                   placed: m.placed, why: m.why, add: (t, back) => machineTermOpen(m.machine, back, t) }))];
+                                   placed: false, open: m.cards.length, why: m.why, add: (t, back) => machineTermOpen(m.machine, back, t) }))];
 }
 // A card's x: the card leaves the page (layoutClose) and its palette button, enabled again, has the focus.
 function cardClose(id) {
@@ -9805,7 +9808,7 @@ function shellCard(topic, sh, host = "", all = []) {
               cli: null, altScreen: null, onWheel: null, wheelAcc: 0,
               shell: true, open: false, ws: null, xt: null, fit: null, busy: false, asleep: false, runHost: null, sess: ["", "none"],
               heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
-  c.fields = { team: el("span", { class: "tteam faint", title: "team" }), machine: el("span", { class: "tmach" }) };
+  c.fields = { name: el("span", { class: "tname", text: c.name }), team: el("span", { class: "tteam faint", title: "team" }), machine: el("span", { class: "tmach" }) };
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
   c.heard = el("div", { class: "tnote tspeech" });
@@ -9813,7 +9816,7 @@ function shellCard(topic, sh, host = "", all = []) {
   c.host = el("div", { class: "tterm" });
   c.close = el("button", { type: "button", class: "x", text: "×", title: "close: ends the shell", onclick: () => shellClose(c) });
   c.box = el("section", { class: "tcard tshell", "aria-label": host ? `terminal on ${host} (${sh.name} in ${topic})` : `plain shell ${sh.name} in ${topic}` },
-    el("h2", {}, c.fields.machine, el("span", { class: "tname", text: c.name }), c.fields.team, el("span", { class: "faint", text: sh.name }),
+    el("h2", {}, c.fields.machine, c.fields.name, c.fields.team, el("span", { class: "faint", text: sh.name }),
       el("span", { class: "tbtns" }, c.mic), c.close),
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
@@ -9823,7 +9826,8 @@ function shellCard(topic, sh, host = "", all = []) {
 // the snapshot that lists it (termSync), brought into view (`term.focusShell`); at the line the button was
 // dragged to (`place`, a drag's target: `layoutState.pending`, layoutUpdate), else where a shell opens.
 // The answer's `cwd` is the login's home on that machine (machineHome). With `host` the shell is an ssh
-// login to that host, which a member of `t` runs on; its home is not told.
+// login to that host, which a member of `t` runs on; its home is not told. The button can be used again
+// before the answer: each use is a shell of its own.
 async function shellOpen(t, b, place = null, host = "") {
   const machine = host || t.host || "";
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
@@ -9836,42 +9840,36 @@ async function shellOpen(t, b, place = null, host = "") {
     if (!host && t.host && typeof res.cwd === "string" && res.cwd.startsWith("/")) machineHomeKeep(t.host, res.cwd);
     return res;
   }, {
+    again: true,
     done: res => `Opened ${shellTitle(machine, res, t.shells || [])}`,
     onError: e => {
-      if (machine) term.opening.delete(machine);
-      if (typeof paletteRender === "function") paletteRender();  // free again; then, for a moment, what was said
       b.title = String(e.message || e); b.classList.add("bad");
       setTimeout(() => { b.classList.remove("bad"); if (typeof paletteRender === "function") paletteRender(); }, 5000);
     },
   });
 }
 // Machine terminals (docs/dashboard.md, "Machine terminals"). The machines of the managed teams shown
-// (fileSources: a team's host, and the hosts its members run on), each with one terminal: `team`, the
-// first team shown whose server is on that machine, through whose bridge its shell opens, else (`ssh`) the
+// (fileSources: a team's host, and the hosts its members run on), each with any number of terminals: `team`, the
+// first team shown whose server is on that machine, through whose bridge its shells open, else (`ssh`) the
 // first online one with a member that runs there over ssh, whose server's shell logs in there; `cards`, the
-// plain shells that run there; `placed` while one does or is being opened (`term.opening`, until a
-// snapshot lists it, at most MACHINE_OPEN_WAIT_MS); `why` it cannot be opened, when it cannot.
-const MACHINE_TERM = "mterm:", MACHINE_OPEN_WAIT_MS = 15000;
+// plain shells that run there; `why` none can be opened, when none can.
+const MACHINE_TERM = "mterm:";
 const machineShort = machine => String(machine).split(".")[0];
-function machineTerminals(teams, now = Date.now()) {
+function machineTerminals(teams) {
   return fileSources(teams).map(s => {
     const hosted = (teams || []).filter(t => t.host === s.machine), remote = hosted.length ? [] : (teams || []).filter(t => (t.members || []).some(m => m.host === s.machine));
     const over = remote.filter(t => t.online), team = hosted.find(t => t.online) || hosted[0] || over.find(t => t.ssh_shells) || over[0] || remote[0] || null;
     const cards = [...term.cards.values()].filter(c => c.shell && c.machine === s.machine);
-    const asked = term.opening.get(s.machine);
-    const opening = asked != null && now - asked < MACHINE_OPEN_WAIT_MS;
-    const why = cards.length || opening ? "" : !team ? `no bridge on ${s.machine} (no managed team's server runs there)`
+    const why = !team ? `no bridge on ${s.machine} (no managed team's server runs there)`
       : !team.online ? (hosted.length ? `${s.machine} is offline` : `${team.topic} on ${team.host}, which reaches ${s.machine}, is offline`)
       : !hosted.length && !team.ssh_shells ? `the bridge of ${team.topic} on ${team.host} runs older code: restart it` : "";
-    return { machine: s.machine, team, ssh: !hosted.length, cards, placed: Boolean(cards.length || opening), why };
+    return { machine: s.machine, team, ssh: !hosted.length, cards, why };
   });
 }
-// A machine's palette button, clicked (`place` null) or dragged to a line: its terminal opens.
+// A machine's palette button, clicked (`place` null) or dragged to a line: another terminal opens there.
 function machineTermOpen(machine, b, place = null) {
   const m = machineTerminals(term.teams).find(x => x.machine === machine);
-  if (!m || m.placed || m.why || !m.team) return null;
-  term.opening.set(machine, Date.now());
-  if (typeof paletteRender === "function") paletteRender();
+  if (!m || m.why || !m.team) return null;
   return shellOpen(m.team, b, place ? { col: place.col, at: place.at } : null, m.ssh ? machine : "");
 }
 // The login's home on a machine, as its terminal's opening told it; kept by this browser, for the File
@@ -9924,7 +9922,6 @@ function shellGone(c) {
   c.box.remove();
   term.cards.delete(c.id);
   term.closedShells.add(c.id);
-  if (c.machine) term.opening.delete(c.machine);
   layoutApply(r => layoutForget(r, [c.id]));
   render();
   const b = c.machine && typeof paletteNodes !== "undefined" ? paletteNodes.get(MACHINE_TERM + c.machine) : null;
@@ -10431,11 +10428,13 @@ function termSync(s) {
       if (old && old.machine !== machine) { termDetach(old); old.box.remove(); term.cards.delete(id); }
       if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh, machine, t.shells));
       const c = term.cards.get(id);
+      // Its number shows while it is a further one: that changes when the first one closes and another opens.
+      const title = shellTitle(machine, sh, t.shells);
+      if (c.name !== title) { c.name = title; c.fields.name.textContent = title; }
       c.fields.team.textContent = ui.topic ? "" : t.topic;
       // An ssh shell's machine has no team state here: its worker's, as the Machines card has it, when it is one.
       const w = sh.host ? ((s.queue || {}).workers || []).find(x => x.name === sh.host || x.machine === sh.host) : null, on = w ? Boolean(w.online) : t.online;
       if (c.machineOn !== on) { c.machineOn = on; c.fields.machine.replaceChildren(stateDot(on !== false)); }
-      if (c.machine) term.opening.delete(c.machine);  // the terminal asked for is here
       if (!layoutRec().open.includes(id)) layoutApply(r => layoutOpen(r, id, true));
     }
     const known = id => t.online || !id.slice(prefix.length).startsWith("_");
