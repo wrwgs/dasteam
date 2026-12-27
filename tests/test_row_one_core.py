@@ -2,9 +2,10 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""A build's instance row starts on one free core and counts with all of its own (docs/scheduling.md,
+"""A build's instance row starts on half its cores, rounded up, and counts with all of its own (docs/scheduling.md,
 "CPU budget"). Over 15 hours 80 rows waited more than a minute for cores, 46 of them for a run of
-less than 10 s, while every shard placed there waited for them."""
+less than 10 s, while every shard placed there waited for them. On one free core, as they first
+started, those that did build ran longer by more than the wait they saved (#9233)."""
 
 from __future__ import annotations
 
@@ -62,8 +63,8 @@ def _started(res: PlanResult) -> list[str]:
 
 
 class TestPlan(unittest.TestCase):
-    def test_a_row_starts_where_one_core_is_free_and_counts_with_all_of_its_own(self) -> None:
-        row = _plan([_rows("B")], [_run("r", CORES - 1.0)]).starts[0]
+    def test_a_row_starts_where_half_its_cores_are_free_and_counts_with_all_of_its_own(self) -> None:
+        row = _plan([_rows("B")], [_run("r", CORES - ROW_CORES / 2)]).starts[0]
         self.assertEqual((row.shard_id, row.need_cores), (ROW, ROW_CORES))
         est = row.start_estimate(row.bound_gib)
         self.assertEqual((est.cores, est.over_cores), (ROW_CORES, True))
@@ -75,9 +76,14 @@ class TestPlan(unittest.TestCase):
             self.assertFalse(est.over_cores)
             self.assertNotIn("over_cores", est.to_event())
 
-    def test_with_less_than_a_core_free_it_waits(self) -> None:
-        res = _plan([_rows("B")], [_run("r", CORES - 0.9)])
-        self.assertEqual((_started(res), res.blocked_reasons), ([], {("j", ROW): "cpu"}))
+    def test_with_less_than_half_its_cores_free_it_waits(self) -> None:
+        for free in (0.9, 1.0, ROW_CORES / 2 - 0.1):
+            res = _plan([_rows("B")], [_run("r", CORES - free)])
+            self.assertEqual((_started(res), res.blocked_reasons), ([], {("j", ROW): "cpu"}), free)
+
+    def test_the_half_is_rounded_up_and_at_least_one_core(self) -> None:
+        for cores, least in ((0.5, 1.0), (1.5, 1.0), (2.0, 1.0), (2.1, 2.0), (5.0, 3.0), (6.0, 3.0), (6.1, 4.0)):
+            self.assertEqual(scheduler._row_start_cores(cores), least, cores)
 
     def test_any_other_shard_but_an_apply_waits_for_its_cores(self) -> None:
         running = [_run("r", CORES - 5.0)]
@@ -110,7 +116,7 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(_started(_plan([_rows("C"), tasks], running)), [])
 
     def test_its_memory_is_admitted_as_before(self) -> None:
-        res = _plan([_rows("B")], [_run("r", CORES - 1.0)], avail_room_gib=1.0)
+        res = _plan([_rows("B")], [_run("r", CORES - ROW_CORES / 2)], avail_room_gib=1.0)
         self.assertEqual((_started(res), res.blocked_reasons), ([], {("j", ROW): "mem"}))
 
     def test_a_throttled_host_takes_none(self) -> None:
