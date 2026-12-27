@@ -480,7 +480,8 @@ assert.deepEqual(L.paletteButtons(rec, HAS, [{ id: "file" }]).map(b => b.id), ["
 (async () => {
 const tick = () => new Promise(r => setImmediate(r));
 const layoutHas = new Set(ALL), termId = (topic, key) => `term:${topic}/${key}`;
-// Team t on box-a (Ada there, Bob on box-c, which no team's server runs on); team u on box-b, offline.
+// Team t on box-a (Ada there, Bob on box-c, which no team's server runs on); team u on box-b, offline. The
+// bridge of t is from before a shell could be opened over ssh (no `ssh_shells`).
 const teams = [{ topic: "t", host: "box-a.example", online: true, members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/r", host: "box-c" }], shells: [] },
                { topic: "u", host: "box-b", online: false, members: [], shells: [] }];
 const term = { teams, cards: new Map(), opening: new Map(), homes: new Map(), closedShells: new Set(), focusShell: null };
@@ -491,8 +492,8 @@ const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; }
 const termPost = async path => { posts.push(path); if (fail) throw new Error(fail); return { name: "shell-1", number: 1, cwd: "/home/me" }; };
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
 const termDetach = () => {}, layoutApply = f => { rec = f(rec); }, layoutForget = (r, ids) => { forgot.push(...ids); return r; }, render = () => paletteRender();
-eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "shellTitle", "MACHINE_HOMES_KEY"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
-     + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources", "machineTerminals", "machineTermOpen", "machineHome", "machineHomeKeep", "shellGone"].map(fn).join("\n")
+eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "MACHINE_HOMES_KEY"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
+     + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources", "machineTerminals", "machineTermOpen", "machineHome", "machineHomeKeep", "shellTitle", "shellGone"].map(fn).join("\n")
      + "\n" + pick(/^async function shellOpen\(.*?^}/ms));
 paletteRender();
 const box = ids.cardpalette, by = m => box.children.find(b => b.dataset.paletteCard === "mterm:" + m);
@@ -505,7 +506,7 @@ assert.deepEqual([a.tag, a.classList.contains("wide"), a.children.map(c => c.gly
                  ["button", true, ["terminal", "box-a"], "box-a.example terminal: click to add the card, or drag it to its place"]);
 assert.deepEqual(state("box-a.example"), ["box-a.example terminal: click to add the card, or drag it to its place", "false", false]);
 // A machine no managed team's server runs on, and one that is offline: unavailable, and the title says why.
-assert.deepEqual(state("box-c"), ["box-c terminal: no bridge on box-c (no managed team's server runs there)", "true", false]);
+assert.deepEqual(state("box-c"), ["box-c terminal: the bridge of t on box-a.example runs older code: restart it", "true", false]);
 assert.deepEqual(state("box-b"), ["box-b terminal: box-b is offline", "true", false]);
 for (const m of ["box-c", "box-b"]) { by(m).on.click(); by(m).on.pointerdown(press(10, 10)); }
 await tick();
@@ -530,7 +531,7 @@ await tick();
 assert.equal(posts.length, 1);
 // A member's card or another machine's shell does not take it.
 assert.deepEqual(machineTerminals(teams).map(m => [m.machine, m.team && m.team.topic, m.cards.length, m.placed]),
-                 [["box-a.example", "t", 1, true], ["box-c", null, 0, false], ["box-b", "u", 0, false]]);
+                 [["box-a.example", "t", 1, true], ["box-c", "t", 0, false], ["box-b", "u", 0, false]]);
 // Its x ended the shell (shellGone): the card is gone, the button enabled again and focused.
 shellGone(card);
 assert.deepEqual([term.cards.size, forgot, term.closedShells.has(card.id), document.activeElement === a], [0, [card.id], true, true]);
@@ -560,9 +561,73 @@ term.teams = teams; snap = { token: null };
 paletteRender();
 assert.deepEqual(box.children.map(b => b.dataset.paletteCard).slice(6), ["file"]);
 // The card: "<machine> terminal", a further shell there with its number; the machine's dot, as the Machines card's.
-assert.deepEqual([shellTitle("box-a", { name: "shell-1", number: 1 }), shellTitle("box-a", { name: "shell-2", number: 2 })], ["box-a terminal", "box-a terminal 2"]);
-assert.match(fn("termSync"), /shellCard\(t\.topic, sh, t\.host \|\| ""\)/);
-assert.match(fn("termSync"), /c\.fields\.machine\.replaceChildren\(stateDot\(t\.online !== false\)\)/);
+// The shells of a server on two machines (one here, one over ssh) are each their machine's only one.
+const sh1 = { name: "shell-1", number: 1 }, sh2 = { name: "shell-2", number: 2 }, far = { name: "shell-2", number: 2, host: "box-c" };
+assert.deepEqual([shellTitle("box-a", sh1, [sh1, sh2]), shellTitle("box-a", sh2, [sh1, sh2]), shellTitle("box-c", far, [sh1, far])],
+                 ["box-a terminal", "box-a terminal 2", "box-c terminal"]);
+})().catch(e => { console.error(e); process.exit(1); });
+""", DOM)
+
+    def test_a_machine_reached_over_ssh_has_a_terminal_too(self) -> None:
+        self.node(r"""
+(async () => {
+const tick = () => new Promise(r => setImmediate(r));
+const layoutHas = new Set(ALL), termId = (topic, key) => `term:${topic}/${key}`;
+// Bob of team t runs on box-c over ssh from box-a; so does Eve of team u, from box-b.
+const teams = [{ topic: "u", host: "box-b", online: false, ssh_shells: false, members: [{ name: "Eve", cwd: "/r", host: "box-c" }], shells: [] },
+               { topic: "t", host: "box-a", online: true, ssh_shells: true, members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/r", host: "box-c" }], shells: [] }];
+const term = { teams, cards: new Map(), opening: new Map(), homes: new Map(), closedShells: new Set(), focusShell: null };
+let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null;
+const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); paletteRender(); };
+const setChildren = (box, nodes) => { box.children = nodes; };
+const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; };
+const termPost = async (path, body) => { posts.push([path, body]); if (fail) throw new Error(fail); return { name: "shell-2", number: 2, ...body }; };
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
+const termDetach = () => {}, layoutApply = f => { rec = f(rec); }, layoutForget = r => r, render = () => paletteRender();
+eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "MACHINE_HOMES_KEY"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
+     + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources", "machineTerminals", "machineTermOpen", "machineHome", "machineHomeKeep", "shellTitle", "shellGone"].map(fn).join("\n")
+     + "\n" + pick(/^async function shellOpen\(.*?^}/ms));
+paletteRender();
+const c = ids.cardpalette.children.find(b => b.dataset.paletteCard === "mterm:box-c");
+const state = () => [c.title, c.getAttribute("aria-disabled"), c.classList.contains("placed")];
+const free = ["box-c terminal: click to add the card, or drag it to its place", "false", false], taken = ["box-c terminal: on the canvas", "true", true];
+// Enabled by the online team with a member there; a click opens a shell of that team's server on the host, once.
+assert.deepEqual(state(), free);
+c.on.click();
+assert.deepEqual(state(), taken);
+c.on.click();
+await tick();
+assert.deepEqual([posts, term.focusShell], [[["term/t/shells", { host: "box-c" }]], "term:t/_shell-2"]);
+// The home on that machine is not told, and none is made up for it or for the team's host.
+assert.deepEqual([machineHome("box-c"), machineHome("box-a"), stored], ["", "", {}]);
+// The snapshot lists it: the machine's one terminal; the team's own host is still free.
+const card = { id: "term:t/_shell-2", shell: true, machine: "box-c", box: new Node("section") };
+term.cards.set(card.id, card); term.opening.clear();
+paletteRender();
+assert.deepEqual([state(), machineTerminals(teams).map(m => [m.machine, m.placed])], [taken, [["box-b", false], ["box-c", true], ["box-a", false]]]);
+// Its x ended it: free again, with the focus.
+shellGone(card);
+assert.deepEqual([state(), document.activeElement === c], [free, true]);
+// Dragged: at the line. Refused: free again, saying why.
+c.on.pointerdown(press(10, 10));
+dragged.drop({ col: 1, at: 2 });
+await tick();
+assert.deepEqual([posts.length, layoutState.pending.get("term:t/_shell-2")], [2, { col: 1, at: 2 }]);
+term.opening.clear(); fail = "'box-c' is not a configured SSH host for t";
+paletteRender();
+c.on.click();
+await tick();
+assert.deepEqual([c.title, c.classList.contains("bad"), term.opening.size], [fail, true, 0]);
+timers.splice(0).forEach(f => f());
+// The host itself opens as before: no host is sent.
+fail = null;
+ids.cardpalette.children.find(b => b.dataset.paletteCard === "mterm:box-a").on.click();
+await tick();
+assert.deepEqual(posts.at(-1), ["term/t/shells", {}]);
+// No online team reaches it: unavailable, saying so.
+term.opening.clear(); term.teams = [teams[0]];
+paletteRender();
+assert.deepEqual(state(), ["box-c terminal: u on box-b, which reaches box-c, is offline", "true", false]);
 })().catch(e => { console.error(e); process.exit(1); });
 """, DOM)
 

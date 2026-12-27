@@ -1472,7 +1472,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._json(res, code)
                     return
                 if shell_open:
-                    code, res = dash.bridge_call(shell_open.group(1).lower(), "/shells", {}, timeout=60.0)
+                    # The bridge checks the host: one that a member of the team is configured to run on.
+                    fields = {k: req[k] for k in ("host",) if k in req}
+                    code, res = dash.bridge_call(shell_open.group(1).lower(), "/shells", fields, timeout=60.0)
                     self._json(res, code)
                     return
                 if shell_close:

@@ -84,9 +84,9 @@ def _bridge_kwargs(**extra: Any) -> dict[str, Any]:
 class TestAttachedExcludesControlClientsUnit(unittest.TestCase):
     def test_panes_excludes_control_mode_clients_from_attached_count(self) -> None:
         pane_rows = "\n".join([
-            "|".join(("Saturn", "0", "", "101", "1700000000", "1", "", "900")),
-            "|".join(("Mars", "0", "", "102", "1700000000", "2", "", "900")),
-            "|".join(("Venus", "0", "", "103", "1700000000", "0", "", "900")),
+            "|".join(("Saturn", "0", "", "101", "1700000000", "1", "", "900", "")),
+            "|".join(("Mars", "0", "", "102", "1700000000", "2", "", "900", "")),
+            "|".join(("Venus", "0", "", "103", "1700000000", "0", "", "900", "")),
         ]) + "\n"
         client_rows = "\n".join([
             "Saturn|1",

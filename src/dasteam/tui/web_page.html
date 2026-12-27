@@ -9784,13 +9784,19 @@ function termCard(topic, name) {
 // A machine's terminal card (docs/dashboard.md, "Machine terminals"): a plain shell (docs/managed.md,
 // "Plain shells"), a login shell in the login's home in its own session of a team's server on that
 // machine, `_shell-<N>`; no member. Its header has the machine's dot as the Machines card shows it, its
-// name ("<machine> terminal"; a further shell of the machine has its number), its team in the all-teams
+// name ("<machine> terminal"; a further shell of the machine, `all` being its team's, has its number), its team in the all-teams
 // view, Mic and the x, which ends the shell (shellClose); the terminal fills its body as in a member's
 // card, with copy, paste and the Mic alike, but no Files and no file links (a member's directory is what
-// the file card reads). It is open while its shell runs, in every browser.
-const shellTitle = (host, sh) => (host ? `${host} terminal` + (sh.number > 1 ? ` ${sh.number}` : "") : sh.name);
-function shellCard(topic, sh, host = "") {
-  const c = { topic, name: shellTitle(host, sh), machine: host, number: sh.number, id: termId(topic, "_" + sh.name), path: `term/${encodeURIComponent(topic)}/shells/${sh.number}`,
+// the file card reads). It is open while its shell runs, in every browser. A shell with a `host` of its
+// own is an ssh login to that machine, in the same server; where a server has one, only a shell after
+// another on the same machine has its number.
+function shellTitle(host, sh, all = []) {
+  if (!host) return sh.name;
+  const further = sh.host || all.some(o => o.host) ? all.some(o => o.number < sh.number && (o.host || "") === (sh.host || "")) : sh.number > 1;
+  return `${host} terminal` + (further ? ` ${sh.number}` : "");
+}
+function shellCard(topic, sh, host = "", all = []) {
+  const c = { topic, name: shellTitle(host, sh, all), machine: host, number: sh.number, id: termId(topic, "_" + sh.name), path: `term/${encodeURIComponent(topic)}/shells/${sh.number}`,
               cli: null, altScreen: null, onWheel: null, wheelAcc: 0,
               shell: true, open: false, ws: null, xt: null, fit: null, busy: false, asleep: false, runHost: null, sess: ["", "none"],
               heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
@@ -9811,21 +9817,23 @@ function shellCard(topic, sh, host = "") {
 // A machine's terminal opened: the bridge of team `t` there opens a plain shell, and the card comes with
 // the snapshot that lists it (termSync), brought into view (`term.focusShell`); at the line the button was
 // dragged to (`place`, a drag's target: `layoutState.pending`, layoutUpdate), else where a shell opens.
-// The answer's `cwd` is the login's home on that machine (machineHome).
-async function shellOpen(t, b, place = null) {
+// The answer's `cwd` is the login's home on that machine (machineHome). With `host` the shell is an ssh
+// login to that host, which a member of `t` runs on; its home is not told.
+async function shellOpen(t, b, place = null, host = "") {
+  const machine = host || t.host || "";
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   await run(b, async () => {
-    const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, {});
+    const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, host ? { host } : {});
     const id = termId(t.topic, "_" + res.name);
     term.closedShells.delete(id);  // its number may be one closed a moment ago
     term.focusShell = id;
     if (place) layoutState.pending.set(id, place);
-    if (t.host && typeof res.cwd === "string" && res.cwd.startsWith("/")) machineHomeKeep(t.host, res.cwd);
+    if (!host && t.host && typeof res.cwd === "string" && res.cwd.startsWith("/")) machineHomeKeep(t.host, res.cwd);
     return res;
   }, {
-    done: res => `Opened ${shellTitle(t.host || "", res)}`,
+    done: res => `Opened ${shellTitle(machine, res, t.shells || [])}`,
     onError: e => {
-      if (t.host) term.opening.delete(t.host);
+      if (machine) term.opening.delete(machine);
       if (typeof paletteRender === "function") paletteRender();  // free again; then, for a moment, what was said
       b.title = String(e.message || e); b.classList.add("bad");
       setTimeout(() => { b.classList.remove("bad"); if (typeof paletteRender === "function") paletteRender(); }, 5000);
@@ -9834,19 +9842,23 @@ async function shellOpen(t, b, place = null) {
 }
 // Machine terminals (docs/dashboard.md, "Machine terminals"). The machines of the managed teams shown
 // (fileSources: a team's host, and the hosts its members run on), each with one terminal: `team`, the
-// first team shown whose server is on that machine, through whose bridge its shell opens; `cards`, the
+// first team shown whose server is on that machine, through whose bridge its shell opens, else (`ssh`) the
+// first online one with a member that runs there over ssh, whose server's shell logs in there; `cards`, the
 // plain shells that run there; `placed` while one does or is being opened (`term.opening`, until a
 // snapshot lists it, at most MACHINE_OPEN_WAIT_MS); `why` it cannot be opened, when it cannot.
 const MACHINE_TERM = "mterm:", MACHINE_OPEN_WAIT_MS = 15000;
 const machineShort = machine => String(machine).split(".")[0];
 function machineTerminals(teams, now = Date.now()) {
   return fileSources(teams).map(s => {
-    const hosted = (teams || []).filter(t => t.host === s.machine), team = hosted.find(t => t.online) || hosted[0] || null;
+    const hosted = (teams || []).filter(t => t.host === s.machine), remote = hosted.length ? [] : (teams || []).filter(t => (t.members || []).some(m => m.host === s.machine));
+    const over = remote.filter(t => t.online), team = hosted.find(t => t.online) || hosted[0] || over.find(t => t.ssh_shells) || over[0] || remote[0] || null;
     const cards = [...term.cards.values()].filter(c => c.shell && c.machine === s.machine);
     const asked = term.opening.get(s.machine);
     const opening = asked != null && now - asked < MACHINE_OPEN_WAIT_MS;
-    const why = cards.length || opening ? "" : !team ? `no bridge on ${s.machine} (no managed team's server runs there)` : !team.online ? `${s.machine} is offline` : "";
-    return { machine: s.machine, team, cards, placed: Boolean(cards.length || opening), why };
+    const why = cards.length || opening ? "" : !team ? `no bridge on ${s.machine} (no managed team's server runs there)`
+      : !team.online ? (hosted.length ? `${s.machine} is offline` : `${team.topic} on ${team.host}, which reaches ${s.machine}, is offline`)
+      : !hosted.length && !team.ssh_shells ? `the bridge of ${team.topic} on ${team.host} runs older code: restart it` : "";
+    return { machine: s.machine, team, ssh: !hosted.length, cards, placed: Boolean(cards.length || opening), why };
   });
 }
 // A machine's palette button, clicked (`place` null) or dragged to a line: its terminal opens.
@@ -9855,7 +9867,7 @@ function machineTermOpen(machine, b, place = null) {
   if (!m || m.placed || m.why || !m.team) return null;
   term.opening.set(machine, Date.now());
   if (typeof paletteRender === "function") paletteRender();
-  return shellOpen(m.team, b, place ? { col: place.col, at: place.at } : null);
+  return shellOpen(m.team, b, place ? { col: place.col, at: place.at } : null, m.ssh ? machine : "");
 }
 // The login's home on a machine, as its terminal's opening told it; kept by this browser, for the File
 // view's source step.
@@ -10409,10 +10421,15 @@ function termSync(s) {
       here.add(id);
       if (term.closedShells.has(id)) continue;
       seen.add(id);
-      if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh, t.host || ""));
+      // A number taken again by a shell on another machine: the card of the one before is not its card.
+      const machine = sh.host || t.host || "", old = term.cards.get(id);
+      if (old && old.machine !== machine) { termDetach(old); old.box.remove(); term.cards.delete(id); }
+      if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh, machine, t.shells));
       const c = term.cards.get(id);
       c.fields.team.textContent = ui.topic ? "" : t.topic;
-      if (c.machineOn !== t.online) { c.machineOn = t.online; c.fields.machine.replaceChildren(stateDot(t.online !== false)); }
+      // An ssh shell's machine has no team state here: its worker's, as the Machines card has it, when it is one.
+      const w = sh.host ? ((s.queue || {}).workers || []).find(x => x.name === sh.host || x.machine === sh.host) : null, on = w ? Boolean(w.online) : t.online;
+      if (c.machineOn !== on) { c.machineOn = on; c.fields.machine.replaceChildren(stateDot(on !== false)); }
       if (c.machine) term.opening.delete(c.machine);  // the terminal asked for is here
       if (!layoutRec().open.includes(id)) layoutApply(r => layoutOpen(r, id, true));
     }

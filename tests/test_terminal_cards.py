@@ -72,11 +72,11 @@ const speechMic = () => new Node("button"), speechCancel = () => {};  // the spe
 const openDir = () => {}, addCard = (team, choice) => ({ team, choice, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
-       "shellTitle", "MACHINE_HOMES_KEY"]
+       "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberOpen", "memberSecond", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
-        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellCard", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
+        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
@@ -499,6 +499,30 @@ assert.deepEqual(posted.pop(), ["term/u/shells", {}]);
 const u1 = T.term.cards.get("term:u/_shell-1");
 assert.deepEqual([u1.path, u1.machine, texts_(u1.box.children[0]).slice(0, 3)], ["term/u/shells/1", "g", ["g terminal", "u", "shell-1"]]);
 assert.deepEqual(dot(u1), ["mdot", "online"]);
+// A shell over ssh is its host's terminal, not the team's host's: the only one there, so without a number,
+// with the dot of that machine's worker. It is so after a reload too: the snapshot names the host.
+const far = { ...shell(2), host: "dev2" }, workers = on => ({ queue: { workers: [{ name: "dev2", online: on }] } });
+for (const reload of [false, true]) {
+  if (reload) { for (const c of T.term.cards.values()) c.open = false; T.term.cards.clear(); }
+  T.term.opening.set("dev2", 1); T.term.opening.set("h", 1);
+  show({ ...at(team("t", [far])), ...workers(true) });
+  const f = T.term.cards.get("term:t/_shell-2");
+  assert.deepEqual([f.name, f.machine, f.path, dot(f), [...T.term.opening.keys()]], ["dev2 terminal", "dev2", "term/t/shells/2", ["mdot", "online"], ["h"]]);
+}
+show({ ...at(team("t", [far])), ...workers(false) });
+assert.deepEqual(dot(T.term.cards.get("term:t/_shell-2")), ["mdot off", "offline"]);
+// Its x closes it as any other.
+reply = { name: "shell-2", closed: true, running: [] };
+await shellClose(T.term.cards.get("term:t/_shell-2"));
+assert.deepEqual([posted.pop(), T.term.cards.has("term:t/_shell-2")], [["term/t/shells/2/close", { force: false }], false]);
+// A number taken again by a shell on another machine gets a card of its own, attached anew.
+show(at(team("t", [])));
+show(at(team("t", [shell(1)])));
+const near = T.term.cards.get("term:t/_shell-1"), n = attached.length;
+show(at(team("t", [{ ...shell(1), host: "dev2" }])));
+const next = T.term.cards.get("term:t/_shell-1");
+assert.deepEqual([near.name, next.name, near.open, next.open, attached.slice(n)], ["h terminal", "dev2 terminal", false, true, ["dev2 terminal"]]);
+T.term.opening.clear();
 // A managed team with no member shown is still listed; with no shell, the list ends with the last
 // member: no line after it.
 ui.topic = "t";
