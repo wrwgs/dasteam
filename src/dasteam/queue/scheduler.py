@@ -152,6 +152,8 @@ MEM_WAITS_MAX = 50
 
 # The reasons a shard waits for that room held for it would end (`_Plan._aged_hold`).
 ROOM_WAITS = ("cpu", "mem", "writes")
+# Those it holds room for (`_Plan._aged_hold`): these, and builds that are not on its host yet.
+HOLD_WAITS = (*ROOM_WAITS, "host-build")
 # The reasons a pinned shard waits for cores or memory on its host (`PlanResult.pin_waits`); `pace`
 # is one of them, as the host then starts others.
 PIN_WAITS = ("cpu", "mem", "aged-hold", "pace")
@@ -2320,12 +2322,27 @@ class WorkerView:
     shard_cpu_cap_factor: float = 0.0
 
 
+@dataclass(frozen=True)
+class AgedHold:
+    """The shard one plan holds room for, as the next plan takes it on (`plan(last_hold=...)`)."""
+
+    job_id: str
+    shard_id: str
+    host: str  # where its room is held
+    # When it was expected to start, as predicted when it became the holder. For the log only.
+    promised_at: float
+
+
 @dataclass
 class PlanResult:
     starts: list[CandidateShard] = field(default_factory=list)
     blocked_reasons: dict[tuple[str, str], str] = field(default_factory=dict)
     aged_hold_for: tuple[str, str] | None = None
     shadow_s: float | None = None  # under an aged hold: when the held shard is expected to fit
+    # The hold of `aged_hold_for`, for the next plan (`plan(last_hold=...)`).
+    aged_hold: AgedHold | None = None
+    # For the log only: why the last plan's hold ended in this one (`_Plan._go_on_holding`).
+    aged_hold_end: str | None = None
     # The hosts (worker names) draining for a waiting exclusive shard this tick.
     draining: list[str | None] = field(default_factory=list)
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
@@ -2745,6 +2762,19 @@ def _fits_beside(
     )
 
 
+def _as_running(c: CandidateShard, worker: str, now: float) -> RunningShardView:
+    """`c`, which starts on `worker` now, as a running shard there: it uses no memory yet."""
+    est = c.est_on(worker)
+    checkout, mapped_gib, _ = candidate_mapped(c, worker=worker)
+    return RunningShardView(
+        job_id=c.job_id, shard_id=c.shard_id, who=c.who, team=c.team, prio=c.prio, writes=c.writes,
+        pools=dict(c.spec.get("pools") or {}), bound_gib=est.bound_gib, typical_gib=est.typical_gib, mean_gib=est.mean_gib,
+        combined_typical_gib=est.combined_typical_gib, combined_bound_gib=est.combined_bound_gib,
+        combined_mean_gib=est.combined_mean_gib, checkout=checkout, mapped_gib=mapped_gib, mem_gib=0.0,
+        counted_cores=est.cores, started_at=now, expected_s=est.expected_s, worker=worker, checkout_key=c.checkout_key,
+        key_family=c.key_family)
+
+
 def _shadow_time(
     held: CandidateShard,
     running: list[RunningShardView],
@@ -2845,6 +2875,8 @@ class _WorkerState:
     applies: int = 0  # the apply rows running here, incl. starts this tick (`APPLIES_PER_HOST`)
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
+    # The shards this plan starts here, as running ones: a hold's shadow time counts them.
+    started: list[RunningShardView] = field(default_factory=list)
     checkouts: bool = False
     capabilities: frozenset[str] = frozenset()
     only: frozenset[str] = frozenset()
@@ -3628,6 +3660,7 @@ class _Plan:
         w.applies += bool(c.spec.get("apply"))
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
+        w.started.append(_as_running(c, w.name, self.now))
         if c.writes:
             self.active_writes.append((c.write_scope(w.host), c.writes))
         for pk, pv in (c.spec.get("pools") or {}).items():
@@ -3652,9 +3685,9 @@ class _Plan:
                 self._writes_wait(holder, w.host),
                 _shadow_time(
                     holder,
-                    w.running,
+                    [*w.running, *w.started],
                     self.now,
-                    cpu_avail_raw=w.cpu_avail_raw,
+                    cpu_avail_raw=w.cpu_avail_raw - sum(r.counted_cores for r in w.started),
                     avail_room_gib=w.avail_room_gib,
                     cfg=self.cfg,
                     worker=w.name,
@@ -3665,9 +3698,63 @@ class _Plan:
             for w in elig
         )
 
-    def _aged_hold(self) -> tuple[CandidateShard | None, float]:
-        """Stage 2 (below): start the oldest aged shard, or hold for one; the shard held and its
-        shadow time (None, 0.0: none)."""
+    def _may_hold(self, c: CandidateShard) -> bool:
+        """Whether room may be held for `c`, an aged shard: a `high` one, or a `medium` one after
+        twice `aging_s`; `low` never holds. Room held for one whose memory no host takes now, even
+        when empty, would never be used."""
+        return ((c.prio == "high" or (c.prio == "medium" and (self.now - c.ready_at) >= 2.0 * self.cfg.aging_s))
+                and self._memory_hosts(c) != (frozenset(), None))
+
+    def _aged_check(
+        self, c: CandidateShard, holds: Collection[tuple[CandidateShard, float]] = (),
+    ) -> tuple[_WorkerState | None, str | None]:
+        """Where the aged `c` may start now, or why it may not (`_pick_worker`), beside what
+        `_aged_hold` started. One whose builds are not there (`builds_in_s`) starts nowhere."""
+        if _at_job_cap(self.running_jobs, self.cfg) and c.job_id not in self.running_jobs:
+            return None, "jobcap"
+        w, why = self._pick_worker(c, holds=holds)
+        if c.builds_in_s <= 0.0:
+            return w, why
+        self.host_why.pop((c.job_id, c.shard_id), None)  # its reason stays `host-build`
+        return None, why or "host-build"
+
+    def _start_aged(self, c: CandidateShard, w: _WorkerState) -> None:
+        """Start `c` on `w` by its age, before the fair share picks."""
+        self._commit(c, w)
+        self.pool_cands = [x for x in self.pool_cands if x is not c]
+
+    def _go_on_holding(self, last: AgedHold, aged: list[CandidateShard]) -> CandidateShard | None:
+        """The shard of the last plan's hold `last`, when this plan still holds for it. It is started as
+        soon as it may start: the room was freed for it, and shards before it in the fair share
+        would take it. The hold also ends (`PlanResult.aged_hold_end`) when its shard no longer is
+        an aged candidate that may hold (it left the queue, no host may run it), is placed on
+        another host than the one its room was held on, waits for something other than room, its
+        builds or its host's backpressure, or when one of a higher class has to hold."""
+        c = next((c for c in aged if (c.job_id, c.shard_id) == (last.job_id, last.shard_id)), None)
+        why: str | None
+        if c is None or not self._may_hold(c):
+            why = "gone"
+        elif c.target != last.host:
+            why = "host"
+        elif any(PRIO_RANK[h.prio] < PRIO_RANK[c.prio] and self._may_hold(h) and self._aged_check(h)[1] in HOLD_WAITS
+                 for h in aged):
+            why = "class"
+        else:
+            w, why = self._aged_check(c)
+            if w is None:
+                if why in HOLD_WAITS or why in [x.backpressure for x in self.worker_states if x.host == last.host]:
+                    return c
+            elif any(PRIO_RANK[h.prio] < PRIO_RANK[c.prio] and self._aged_check(h)[0] is w for h in self.pool_cands):
+                return c  # a hold is never against a higher class: that one goes first, `c` when room is left
+            else:
+                self._start_aged(c, w)
+                why = "started"
+        self.res.aged_hold_end = why
+        return None
+
+    def _aged_hold(self, last: AgedHold | None = None) -> tuple[CandidateShard | None, float]:
+        """Stage 2 (below): go on with the last plan's hold `last`, start the oldest aged shard, or hold
+        for one; the shard held and its shadow time (None, 0.0: none)."""
         # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
         # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
         # only blocking medium/low, never high); low never holds. A shard whose builds are not on
@@ -3677,48 +3764,34 @@ class _Plan:
             [c for c in self.pool_cands if (self.now - c.ready_at) >= self.cfg.aging_s],
             key=lambda c: (PRIO_RANK[c.prio], c.ready_at, not c.spec.get("instance_of")),
         )
-
-        def may_hold(c: CandidateShard) -> bool:
-            # Room held for one whose memory no host takes now, even when empty, would never be used.
-            return ((c.prio == "high" or (c.prio == "medium" and (self.now - c.ready_at) >= 2.0 * self.cfg.aging_s))
-                    and self._memory_hosts(c) != (frozenset(), None))
-
-        def check(c: CandidateShard) -> tuple[_WorkerState | None, str | None]:
-            w, why = self._pick_worker(c)
-            if c.builds_in_s <= 0.0:
-                return w, why
-            self.host_why.pop((c.job_id, c.shard_id), None)  # its reason stays `host-build`
-            return None, why or "host-build"
-
-        holding = (*ROOM_WAITS, "host-build")
-        held: CandidateShard | None = None
-        shadow_time = 0.0
-        # One that waits for its builds and holds nothing does not stand before the oldest that may start.
-        while aged and aged[0].builds_in_s > 0.0 and not (may_hold(aged[0]) and check(aged[0])[1] in holding):
-            aged.pop(0)
-        if aged:
-            oldest = aged[0]
-            w_old, why = check(oldest)
-            if w_old is not None and (self.accounts.aged_dispatches % max(1, self.cfg.aging_every) == 0
-                                      or len(self.running) == 0):
-                self._commit(oldest, w_old)
-                self.pool_cands = [c for c in self.pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
-            else:
-                # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
-                # that is actually blocked on cpu/mem/writes (a pool-blocked shard must not mask others).
-                for holder in aged:
-                    if not may_hold(holder):
-                        continue
-                    if holder is oldest:
-                        h_why = why
-                    else:
-                        _, h_why = check(holder)
-                    if h_why in holding:
-                        self.res.aged_hold_for = (holder.job_id, holder.shard_id)
-                        held = holder
-                        shadow_time = max(self._shadow_time_multi(holder), holder.builds_in_s)
-                        self.res.shadow_s = round(shadow_time, 1)
-                        break
+        # A hold lasts until its shard starts. Chosen anew in each plan it went to an older shard
+        # whenever one was short of room, and ended in the plan that found the room: others took it.
+        held = None if last is None else self._go_on_holding(last, aged)
+        shadow_time = 0.0 if held is None else max(self._shadow_time_multi(held), held.builds_in_s)
+        holds = () if held is None else ((held, shadow_time),)
+        if self.res.starts:  # the last plan's hold: it started by its age, and no other does now
+            aged = [c for c in aged if c is not self.res.starts[0]]
+        elif self.accounts.aged_dispatches % max(1, self.cfg.aging_every) == 0 or len(self.running) == 0:
+            # One that waits for its builds and holds nothing does not stand before the oldest that may start.
+            oldest = next((c for c in aged if c.builds_in_s <= 0.0 or c is held
+                           or (self._may_hold(c) and self._aged_check(c)[1] in HOLD_WAITS)), None)
+            w = None if oldest is None or oldest is held else self._aged_check(oldest, holds)[0]
+            if oldest is not None and w is not None:
+                self._start_aged(oldest, w)
+                aged = [c for c in aged if c is not oldest]
+        if held is None:
+            # The highest-priority aged shard that may hold and is actually blocked on cpu/mem/writes
+            # or its builds (a pool-blocked shard must not mask others).
+            held = next((c for c in aged if self._may_hold(c) and self._aged_check(c)[1] in HOLD_WAITS), None)
+            if held is None:
+                return None, 0.0
+            shadow_time = max(self._shadow_time_multi(held), held.builds_in_s)
+        self.res.aged_hold_for = (held.job_id, held.shard_id)
+        self.res.shadow_s = round(shadow_time, 1)
+        if last is None or self.res.aged_hold_end is not None:
+            assert held.target is not None  # placement gave every candidate its host
+            last = AgedHold(held.job_id, held.shard_id, held.target, self.now + shadow_time)
+        self.res.aged_hold = last
         return held, shadow_time
 
     def _pin_waits(self, held: CandidateShard | None, shadow_time: float, told: Collection[str]) -> None:
@@ -4632,6 +4705,7 @@ def plan(
     reached: Mapping[tuple[str, str], float] | None = None,
     hosts_away: bool = False,
     rooms_watched: bool = False,
+    last_hold: AgedHold | None = None,
     planned: Mapping[tuple[str, str], str] | None = None,
     fn_ms: dict[str, list[float]] | None = None,
     pin_told: Collection[str] = (),
@@ -4658,6 +4732,8 @@ def plan(
     shard does not say that none can.
     `rooms_watched`: the rooms the workers have had (`WorkerView.max_room_gib`) are those of the whole
     window: only then the last runs of a command alone say that no host can hold it.
+    `last_hold`: the last plan's hold (`PlanResult.aged_hold`), which this one goes on with until its
+    shard starts (`_Plan._go_on_holding`). None: there was none, or it is not known (a restart).
     `planned`: for the log only, the host each waiting shard was last placed on, by `(job id, shard
     id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions and their parts
@@ -4671,16 +4747,19 @@ def plan(
                  rooms_watched=rooms_watched)
     _timed(fn_ms, "candidates", p._candidates)
     if not p.candidates:
+        p.res.aged_hold_end = last_hold and "gone"
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)
         return p.res
     _timed(fn_ms, "admission", p._admission)
     _timed(fn_ms, "drop_too_large", p._drop_too_large)
     placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, fn_ms=fn_ms)
     _timed(fn_ms, "_Placement.run", placement.run)
-    held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
+    held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold, last_hold)
     if held is not None:
         placement.hold(held)
     _timed(fn_ms, "_fair_share", p._fair_share, held, shadow_time)
+    if held is not None and any(c is held for c in p.res.starts):  # there was room for it at its turn
+        p.res.aged_hold, p.res.aged_hold_end = None, p.res.aged_hold_end or (last_hold and "started")
     p._pin_waits(held, shadow_time, pin_told)
     p.res.host_waits = _timed(fn_ms, "host_waits", _host_waits_summary, p.ready_cands, p.worker_states, p.res,
                               p.res.placed, p.host_why, p._usable)
