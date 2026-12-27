@@ -27,10 +27,7 @@ def chat_harness() -> str:
 
 
 HISTORY_JS = r"""
-// The page's own `age`, which the list's rows use.
-const ageFrom = page.indexOf("function age(s) {"), ageTo = page.indexOf("const gib = ");
-assert.ok(ageFrom > 0 && ageTo > ageFrom, "the page's age function must be found");
-eval(page.slice(ageFrom, ageTo));
+assert.equal(typeof age, "function", "the harness brings the page's own `age`, which the list's rows use");
 const open = name => {
   const c = card(name);
   T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
