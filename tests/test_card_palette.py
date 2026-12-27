@@ -418,6 +418,46 @@ assert.deepEqual([plan.phone, [...planned()[0]].sort()], [true, [...ALL, "term:t
 assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);  // and it does not open it in the record
 """, DOM)
 
+    def test_file_view_is_a_button_that_adds_a_card_every_time(self) -> None:
+        self.node(r"""
+const layoutHas = new Set(ALL), term = { teams: [{ topic: "t", host: "box-a", members: [{ name: "Ada", cwd: "/w" }] }] };
+let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, updates = 0, added = [], dragged = null;
+const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); updates++; paletteRender(); };
+const setChildren = (box, nodes) => { box.children = nodes; };
+const fileViewAdd = (t, back) => { added.push([t, back]); }, cardButtonDrag = (ev, spec) => { dragged = spec; };
+eval(konst("paletteNodes") + "\n" + konst("paletteHas") + "\n" + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources"].map(fn).join("\n"));
+paletteRender();
+const box = ids.cardpalette, file = box.children.find(b => b.dataset.paletteCard === "file");
+// After the cards the page has once, set apart from them; a glyph, a title and the same aria-label.
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file"]);
+assert.deepEqual(box.children.map(b => b.classList.contains("sep")), [false, false, false, false, false, false, true]);
+assert.deepEqual([file.children[0].glyph, file.title, file.getAttribute("aria-label"), file.getAttribute("aria-disabled"), file.classList.contains("placed")],
+                 ["file", "File view: click to add the card, or drag it to its place", file.title, "false", false]);
+// A click: an empty file card at the default place, the button to return the focus to. The record is not the palette's to change.
+file.on.click();
+assert.deepEqual([added, updates], [[[null, file]], 0]);
+// A drag: the chip names it; dropped at a line, the card is made there. It is never "on the canvas": again and again.
+file.on.pointerdown(press(10, 10));
+assert.deepEqual([dragged.name, dragged.glyph, dragged.sec], ["File view", "file", undefined]);
+dragged.drop({ col: 1, at: 2 });
+file.on.click();
+paletteRender();
+assert.deepEqual([added.slice(1), file.getAttribute("aria-disabled")], [[[{ col: 1, at: 2 }, file], [null, file]], "false"]);
+// With no managed team shown there is no machine to list: unavailable, and it says why; neither a click nor a press does anything.
+term.teams = []; dragged = null;
+paletteRender();
+assert.deepEqual([file.title, file.getAttribute("aria-label"), file.getAttribute("aria-disabled")], ["File view: no machine in the team filter", "File view: no machine in the team filter", "true"]);
+file.on.click();
+file.on.pointerdown(press(10, 10));
+assert.deepEqual([added.length, dragged], [3, null]);
+// Nor before the page may read files.
+term.teams = [{ topic: "t", host: "box-a", members: [] }]; snap = { token: null };
+paletteRender();
+assert.equal(file.getAttribute("aria-disabled"), "true");
+// The palette's cards stay what they were.
+assert.deepEqual(L.paletteButtons(rec, HAS, [{ id: "file" }]).map(b => b.id), ["queue", "machines", "prs", "messages", "tasks", "alerts", "file"]);
+""", DOM)
+
 
 class TestPaletteMarkup(unittest.TestCase):
     def setUp(self) -> None:
