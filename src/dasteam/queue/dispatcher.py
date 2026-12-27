@@ -3202,7 +3202,7 @@ class Dispatcher:
             self.events.event("job_end", st.now, job=jr.job["id"], who=jr.job["who"], state=term,
                               last=last.get("shard_id"), created_at=jr.job.get("created_at"))
             self._forget_build_fail_mailed(str(jr.job["id"]))
-            if str(jr.job["id"]) in self._pin_mailed_ids():
+            if jr.job["manifest"].get("pin") and str(jr.job["id"]) in self._pin_mailed_ids():
                 self._pin_mailed_ids().discard(str(jr.job["id"]))
                 self._save_pin_mailed()
             self._notify_job_terminal(jr.job, term)
@@ -3458,7 +3458,8 @@ class Dispatcher:
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
             planned=self._planned,
             fn_ms=self._fn_ms,
-            pin_told=self._pin_mailed_ids(),
+            # Read from the store only when a job is pinned.
+            pin_told=self._pin_mailed_ids() if any((j["manifest"] or {}).get("pin") for j in st.plan_jobs) else (),
         )
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         if st.est_stats["ms"] > EST_ALERT_MS:

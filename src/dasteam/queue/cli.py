@@ -1718,7 +1718,7 @@ def cmd_apply(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_unpin(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`unpin`: take a job's pin off (`--pin`); of anything else, no effect, for old scripts."""
-    if "/" not in args.target:
+    if (((store.get_job(job_id=args.target) if "/" not in args.target else None) or {}).get("manifest") or {}).get("pin"):
         res = store.remove_job_pin(job_id=args.target, by=_resolve_who(store, args.who))
         if res["removed"]:
             print(f"{args.target} is no longer pinned to {res['host']}")
