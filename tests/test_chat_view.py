@@ -1341,7 +1341,13 @@ let fetch = null;
 const snap = { token: "tok" };
 const speechFrom = page.indexOf("let speechLang = null"), speechTo = page.indexOf("async function termPost(");
 assert.ok(speechFrom > 0 && speechTo > speechFrom, "the speech block must be found in the page");
-eval(page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
+// The terminal's rule for what is a file path, which the chat view's links use, and the file card they open.
+const pathFrom = page.indexOf("const TERM_PATH_RE"), pathTo = page.indexOf("// Whether buffer row");
+assert.ok(pathFrom > 0 && pathTo > pathFrom, "the terminal's path rule must be found in the page");
+const opened = [];
+let openFails = "";  // the bridge's refusal of the next file, when there is one
+const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); if (openFails) opts.onFail(new Error(openFails)); };
+eval(page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatPathParts, termChatPathTree, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1946,6 +1952,118 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
 
 // The composer's prompt.md button: the member's draft file in a card over the chat view; closing the
 // card puts its text into the composer and empties the file.
+// File paths in the transcript's text are links that open the member's file card, as in the terminal.
+{
+  const p = card("Paths");
+  T.termChatApply(p, { available: true, cli: "claude", input: INPUT.claude });
+  const links = n => n.all().filter(x => x.className === "tchat-path");
+  const shape = n => links(n).map(a => [a.textContent, a.getAttribute("data-path"), a.getAttribute("data-at"), a.title]);
+  const spec = "/home/wrw/work/state/verex-main/examples/slab/upstream/src/lib.spec.lean";
+  const proof = "/home/wrw/work/state/verex-main/examples/slab/upstream/src/lib.proof.lean";
+  const owner = "Links like this are not clickable in chat view.\n- Local copy: " + spec + "\n- Proofs: lib.proof.lean, in the same folder.";
+  T.termChatApply(p, { reset: true, waiting: false, events: [
+    { kind: "user", text: owner, ts: clock - 9 }, { kind: "assistant", text: owner, ts: clock - 8 },
+    { kind: "user", text: "no link here: version 1.2.3, e.g. this", ts: clock - 7 }] });
+  // The owner's two lines, in his message and in the member's: both are links, and the bare name is
+  // the file beside the path before it. The title says what a click opens; the text is unchanged.
+  for (const box of [find(p, "tchat-user")[0], find(p, "tchat-text")[0]]) {
+    assert.deepEqual(shape(box), [[spec, spec, "", spec], ["lib.proof.lean", proof, "", proof]]);
+    assert.equal(box.children.map(k => k.textContent).join(""), owner, "the message's text is what it was");
+    assert.deepEqual(links(box).map(a => [a.tag, a.getAttribute("role"), a.getAttribute("tabindex")]), [["a", "link", "0"], ["a", "link", "0"]]);
+  }
+  // A text without a path is the element it was: its text, no children.
+  const plain = find(p, "tchat-user")[1];
+  assert.deepEqual([plain.textContent, plain.children.length], ["no link here: version 1.2.3, e.g. this", 0]);
+
+  // What is a path is the terminal's rule: a line and column, the trailing full stop left out.
+  const parts = (text, ctx = { dir: null }) => (T.termChatPathParts(text, ctx) || []).filter(x => typeof x !== "string").map(x => [x.text, x.path, x.at]);
+  assert.deepEqual(parts("error in src/dasteam/cli.py:12:3: bad"), [["src/dasteam/cli.py:12:3", "src/dasteam/cli.py", 12]]);
+  assert.deepEqual(parts("see ~/notes/plan.md."), [["~/notes/plan.md", "~/notes/plan.md", null]]);
+  assert.equal(T.termChatPathParts("version 1.2.3, e.g. nothing, i.e. none", { dir: null }), null);
+  // A path inside a URL is not one.
+  assert.deepEqual(parts("at https://example.com/docs/guide.html and docs/guide.md"), [["docs/guide.md", "docs/guide.md", null]]);
+  // A bare name with no path before it is left to the member's working directory.
+  assert.deepEqual(parts("open README.md"), [["README.md", "README.md", null]]);
+  // The nearest earlier path with a directory part gives the folder; a path followed by `/` is the folder.
+  assert.deepEqual(parts("/a/x.rs then b/y.rs then z.rs:7"), [["/a/x.rs", "/a/x.rs", null], ["b/y.rs", "b/y.rs", null], ["z.rs:7", "b/z.rs", 7]]);
+  assert.deepEqual(parts("in ~/work/src/: main.rs"), [["~/work/src", "~/work/src", null], ["main.rs", "~/work/src/main.rs", null]]);
+  assert.deepEqual(parts("/top.txt and next.txt"), [["/top.txt", "/top.txt", null], ["next.txt", "/next.txt", null]]);
+  // Two words with a slash between them are no folder for the names after them.
+  assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["client/server", "lib.rs"]);
+
+  // Rendered Markdown: its text nodes in the document's order, so a code span, a fenced block and a
+  // table cell have links too, in their own element; a link that is there already (a URL) is left alone.
+  const tx = v => ({ nodeType: 3, nodeValue: v, className: "", all() { return [this]; } });
+  const E = (tag, ...kids) => {
+    const n = new Node(tag); n.nodeType = 1; n.tagName = tag.toUpperCase(); n.append(...kids);
+    Object.defineProperty(n, "childNodes", { get() { return this.children; } });
+    return n;
+  };
+  const url = E("a", tx("https://example.com/docs/guide.html"));
+  const doc = E("div",
+    E("p", tx("Local copy: "), E("code", tx("/w/src/lib.spec.lean")), tx(" (v1.2.3, e.g. this)")),
+    E("p", tx("and Aux.lean"), E("em", tx("too")), tx(", e.g. this")),
+    E("pre", E("code", tx("error: lib.proof.lean:12:3: unsolved goals\n"))),
+    E("table", E("tr", E("td", tx("main.lean")), E("td", tx("ok")))),
+    E("p", url, tx(" is the guide")));
+  T.termChatPathTree(doc, { dir: null });
+  assert.deepEqual(links(doc).map(a => [a.textContent, a.getAttribute("data-path"), a.getAttribute("data-at"), a.parentNode.tag, a.parentNode.parentNode.tag]), [
+    ["/w/src/lib.spec.lean", "/w/src/lib.spec.lean", "", "code", "p"],
+    ["Aux.lean", "/w/src/Aux.lean", "", "p", "div"],
+    ["lib.proof.lean:12:3", "/w/src/lib.proof.lean", "12", "code", "pre"],
+    ["main.lean", "/w/src/main.lean", "", "td", "tr"]]);
+  assert.deepEqual([url.children.length, url.children[0].nodeValue], [1, "https://example.com/docs/guide.html"]);
+  assert.equal(links(doc)[2].title, "/w/src/lib.proof.lean:12");
+  assert.deepEqual(doc.children[1].children.map(k => k.nodeValue || k.textContent || k.tag), ["and ", "Aux.lean", "em", ", e.g. this"]);
+
+  // A click opens the file in this member's file card; Enter on a focused link does too.
+  const [a1, a2] = links(find(p, "tchat-user")[0]);
+  const fire = (type, target, more = {}) => { let stopped = false; p.chatLog.on[type]({ type, target, preventDefault() { stopped = true; }, ...more }); return stopped; };
+  opened.length = 0;
+  assert.equal(fire("click", a2), true);
+  assert.deepEqual(opened, [["Paths", proof, null]]);
+  assert.equal(fire("keydown", a1, { key: "Tab" }), false);
+  assert.equal(fire("keydown", a1, { key: "Enter" }), true);
+  assert.deepEqual(opened[1], ["Paths", spec, null]);
+  assert.equal(fire("click", find(p, "tchat-user")[1]), false, "a click beside a link opens nothing");
+  assert.equal(opened.length, 2);
+  // A drag over the message selects its text: the click that ends it opens nothing.
+  window.getSelection = () => ({ isCollapsed: false, toString: () => "Local copy" });
+  assert.equal(fire("click", a1), false);
+  assert.equal(opened.length, 2);
+  window.getSelection = () => ({ isCollapsed: true, toString: () => "" });
+  assert.equal(fire("click", a1), true);
+  assert.equal(opened.length, 3);
+  delete window.getSelection;
+  // A file the bridge does not give (here: not there on the member's host) says so where the click was:
+  // the link is marked, its tooltip and the card's note give the bridge's reason. The next click asks again.
+  openFails = proof + ": No such file or directory (on dev3)";
+  fire("click", a2);
+  assert.deepEqual([a2.className, a2.title], ["tchat-path is-bad", proof + " did not open: " + openFails]);
+  assert.deepEqual(notes[notes.length - 1], [openFails, true]);
+  openFails = "dev3 does not answer: no complete reply within 5 s";
+  fire("click", a2);
+  assert.deepEqual(notes[notes.length - 1], [proof + ": " + openFails, true]);
+  openFails = "";
+  fire("click", a2);
+  assert.deepEqual([a2.className, a2.title, opened.length], ["tchat-path", proof, 6]);
+  opened.length = 3;
+
+  // A folded tool call's input and result have their links once the call is opened: one message, so a
+  // name in the result is beside the input's path. The line number goes to the file card.
+  T.termChatApply(p, { waiting: false, events: [
+    { kind: "tool_call", id: "p1", name: "Bash", summary: "lake build", input: "lake build /w/proj/src/Main.lean", ts: clock - 5 },
+    { kind: "tool_result", tool_use_id: "p1", content: "Aux.lean:4:2: error", is_error: true, ts: clock - 4 }] });
+  const tools = find(p, "tchat-tools")[0];
+  assert.equal(links(tools).length, 0, "a closed call's text is not scanned");
+  tools.children[0].click();
+  find(p, "tchat-call")[0].click();
+  assert.deepEqual(shape(tools), [["/w/proj/src/Main.lean", "/w/proj/src/Main.lean", "", "/w/proj/src/Main.lean"],
+    ["Aux.lean:4:2", "/w/proj/src/Aux.lean", "4", "/w/proj/src/Aux.lean:4"]]);
+  fire("click", links(tools)[1]);
+  assert.deepEqual(opened[3], ["Paths", "/w/proj/src/Aux.lean", 4]);
+}
+
 (async () => {
   const sha = t => require("node:crypto").createHash("sha256").update(t).digest("hex");
   const disk = { text: "saved earlier\n", path: "/home/prompts/dasteam/pluto/prompt.md", log: [], down: false };
