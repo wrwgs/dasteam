@@ -36,7 +36,7 @@ Run the full test suite with strict warnings before committing:
 ```bash
 PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -t . -v
 ```
-The tests that run Node (the dashboard JavaScript), PyTorch, or the opt-in headless browser skip on a host without them. Submit the whole suite through the repository's sharded recipe; the rule is no unexplained skip—`scripts/suite-shards --run` groups skips by undefined `[capabilities]` (`node`, `torch`, `browser`) or other platform and exits non-zero on any unexplained skip (on our cluster the expected total today is 15 skipped, all `browser: not defined`):
+The tests that run Node (the dashboard JavaScript), PyTorch, or the opt-in headless browser skip on a host without them. Submit the whole suite through the repository's sharded recipe; the rule is no unexplained skip—`scripts/suite-shards --run` groups skips by undefined `[capabilities]` (`node`, `torch`, `browser`) or other platform and exits non-zero on any unexplained skip (on our cluster the expected total today is 16 skipped, all `browser: not defined`):
 ```bash
 queue run dasteam-suite --who <name>
 ```

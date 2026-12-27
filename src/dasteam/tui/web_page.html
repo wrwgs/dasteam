@@ -1205,6 +1205,10 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-md code { font-family: var(--mono); font-size: 12.5px; background: var(--chip); border-radius: 4px; padding: 1px 5px; }
 .tchat-md pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
 .tchat-md pre code { background: transparent; padding: 0; font-size: 12px; }
+/* A table's cells wrap between words (the page's own cells do not wrap at all); one that is still too
+   wide scrolls in its own box, so the transcript never gets wider than its card. */
+.tchat-md table { display: block; max-width: 100%; overflow-x: auto; }
+.tchat-md :is(td, th) { white-space: normal; overflow-wrap: break-word; }
 /* A file path in the transcript's text: the text as it is, marked as a link by a dotted underline. */
 .tchat a.tchat-path { color: inherit; font: inherit; cursor: pointer; border-radius: 2px;
   text-decoration: underline dotted var(--faint); text-decoration-thickness: 1px; text-underline-offset: 3px; }
