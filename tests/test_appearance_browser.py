@@ -2081,27 +2081,25 @@ const server = http.createServer((req, res) => {
       }
     }
     if (await page.locator("#dsheet").isVisible()) await page.locator("#dclose").click();
-    // The Mail entry and the task link of a question (also inside the questions modal) open the same popup.
+    // The Mail entry and the task link of a question (in its question card) open the same popup.
     await page.setViewportSize({ width: 1200, height: 800 });
     const withMail = { ...snapshot, t: 2001,
       mail: { as: "Viewer", messages: [{ ...msg(31, { subject: "Mail for you", body: "mail body", to: ["Viewer"] }), time: "12:02", body_cut: false }] },
       questions: [{ id: 41, topic: "t", asker: "Priam", asker_key: "priam", subject: "Ship?", text: "Ship it?", options: ["yes", "no"],
                     task_id: 7, created_at: 1950, state: "waiting_owner", thread: [] }] };
     await page.evaluate(s => accept(s), withMail);
-    await page.locator("#qmodal").waitFor({ state: "visible" });
-    const chipBox = await page.evaluate(() => { const n = [...document.querySelectorAll("#qmodalbody .q span")].find(x => x.textContent === "task #7");
+    await page.locator(".qcard").waitFor({ state: "visible" });
+    const chipBox = await page.evaluate(() => { const n = [...document.querySelectorAll(".qcard .q span")].find(x => x.textContent === "task #7");
       const r = n.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; });
     await page.mouse.click(chipBox.x + chipBox.width / 2, chipBox.y + chipBox.height / 2);
     await page.waitForFunction(() => document.getElementById("dbody").innerText.toLowerCase().includes("goal"));
     const top = await page.evaluate(() => { const r = document.querySelector("#dsheet .dbox").getBoundingClientRect();
       return !!document.elementFromPoint(r.x + r.width / 2, r.y + 20).closest("#dsheet"); });
-    check(top, "the popup opened from the questions modal is above the modal");
+    check(top, "the popup opened from a question card is above the cards");
     await page.keyboard.press("Escape");
-    check(await page.locator("#dsheet").isHidden() && await page.locator("#qmodal").isVisible(), "Esc closes the popup first, the modal stays");
-    await page.keyboard.press("Escape");
-    check(await page.locator("#qmodal").isHidden(), "the second Esc closes the modal");
-    await page.locator("#qbtn").click().catch(() => {});
-    await page.keyboard.press("Escape");
+    check(await page.locator("#dsheet").isHidden() && await page.locator(".qcard").isVisible(), "Esc closes the popup, the question card stays");
+    await page.locator("#qbtn").click();
+    check(await page.evaluate(() => document.activeElement.dataset.qctl) === "opt:yes", "the badge goes to the question card's first control");
     await page.locator("#mailbtn").click();
     await page.locator("#maillist .m").first().click();
     await page.waitForFunction(() => document.getElementById("dbody").innerText.includes("mail body"));
