@@ -16,6 +16,7 @@ from pathlib import Path
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import hook_trust, wake_codex_thread
 from .adapters.install import install_cli_integrations
+from .adapters.limits import reply_line
 from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
 from .adapters.rm_guard import run_rm_guard_cli
 from .adapters.stop_hook import run_stop_hook_cli
@@ -352,6 +353,10 @@ def _run(args: argparse.Namespace) -> int:
             return serve(config)
         finally:
             singleton.release(lock)
+
+    if args.cmd == "managed" and args.managed_cmd == "limits":  # no store: another host's bridge asks over ssh
+        print(reply_line(args.cli, config.home))
+        return 0
 
     store = open_store(config)
     if args.cmd == "recovery":

@@ -31,6 +31,7 @@ from typing import Any
 from ..adapters import codex
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.launch import MANAGED_CLIS, adapter
+from ..adapters.limits import kill_group, parse_reply
 from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
@@ -79,6 +80,8 @@ SSH_DIRS_TIMEOUT_S = 10.0
 SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
 SSH_READ_MAX_BYTES = 16 << 20  # a 10 MiB image in base64, or a 1 MiB file with every byte escaped
 DIR_LIST_MAX = 200  # directory names one listing returns
+# `dasteam managed limits` on an execution host: its CLI has `LIMITS_TIMEOUT_S` (20 s) there.
+SSH_LIMITS_TIMEOUT_S = 30.0
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
 # How long `add` waits for a running member to come between turns before it gives up.
@@ -273,6 +276,10 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
         return (f"{team['topic']} is a managed team: its member {agent} joins from its own session ({where}), "
                 f"not from here")
     return None
+
+
+class NoLimitsCommand(Exception):
+    """An execution host runs older dasteam code, without `managed limits`."""
 
 
 class Managed:
@@ -547,20 +554,24 @@ class Managed:
     @staticmethod
     def run_bounded(argv: list[str], timeout_s: float, cap: int) -> tuple[int | None, bytes, str]:
         """Run `argv` without input: its exit code (None: killed at `timeout_s`, or its output passed
-        `cap` bytes), the first `cap` bytes of its output and the first line of its error output."""
+        `cap` bytes), the first `cap` bytes of its output and the first line of its error output.
+        It runs as a process group of its own, which is killed as one."""
         with tempfile.TemporaryFile() as err:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                    start_new_session=True)
             fired = threading.Event()
-            timer = threading.Timer(timeout_s, lambda: (fired.set(), proc.kill()))
+            timer = threading.Timer(timeout_s, lambda: (fired.set(), kill_group(proc)))
             timer.start()
             try:
                 assert proc.stdout is not None
                 out = proc.stdout.read(cap + 1)
                 if len(out) > cap:
-                    proc.kill()
+                    kill_group(proc)
                 rc = proc.wait()
             finally:
                 timer.cancel()
+                if proc.returncode is None:  # interrupted: nothing is left running
+                    kill_group(proc)
                 if proc.stdout is not None:
                     proc.stdout.close()
             over = len(out) > cap
@@ -600,6 +611,21 @@ class Managed:
         if not isinstance(res, dict) or not all(isinstance(res.get(k), v) for k, v in shape.items()):
             raise UsageError(f"{host} answered `managed read` with something else")
         return {k: res[k] for k in shape}
+
+    def remote_limits(self, topic: str, host: str, cli: str) -> list[dict[str, Any]] | None:
+        """The limits of the account `cli` is signed in to on the execution host `host`: one bounded
+        `ssh HOST dasteam managed limits`. None when the host does not tell them; raises `UsageError`
+        for a host `topic` does not list, `NoLimitsCommand` for older code there and `SpentTokens`."""
+        host = self.remote_host(topic, host)
+        command = shlex.join(["dasteam", "managed", "limits", "--cli", cli])
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        try:
+            rc, out, _ = self.run_bounded(["ssh", *options, host, command], SSH_LIMITS_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
+        except OSError:
+            return None
+        if rc in (2, 64):
+            raise NoLimitsCommand
+        return parse_reply(out) if rc == 0 else None
 
     def remote_dirs(self, topic: str, host: str, path: str) -> dict[str, Any]:
         """The subdirectories of `path` (empty: the home directory) on the execution host `host`: one

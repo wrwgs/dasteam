@@ -7,11 +7,13 @@ request, the bridge's poller, the dashboard's fields and figure, and the monitor
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import shlex
 import threading
 import time
 import unittest
@@ -20,10 +22,12 @@ from typing import Any
 from unittest import mock
 
 from dasteam.adapters import agy, claude, codex
-from dasteam.adapters.limits import SpentTokens, read_limits, window_name
+from dasteam.adapters.limits import SpentTokens, parse_reply, read_limits, window_name
+from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.monitor import LIMIT_ALERT_KIND, TeamMonitor
-from dasteam.managed.limits import LimitPoller, account_limits, reset_text
+from dasteam.managed.limits import LimitPoller, account_limits, account_of, reset_text
+from dasteam.managed.team import Managed, NoLimitsCommand
 from dasteam.store.db import LocalStore
 from dasteam.tui.web import Dashboard
 
@@ -214,6 +218,125 @@ class TestPoller(StoreCase):
         stop.set()
         self.poller.poll_once(stop=stop)
         self.assertEqual(self.asked, [])
+
+
+class TestAccount(unittest.TestCase):
+    def test_a_member_uses_the_account_of_the_host_it_runs_on(self) -> None:
+        member = {"cli": "claude"}
+        self.assertEqual([account_of("h1", member), account_of("h1", {**member, "host": "box"}),
+                          account_of("h1", {**member, "host": "box", "proxy": "prod"}),
+                          account_of("h1", {**member, "proxy": "prod"}), account_of("h1", {"cli": "grok"})],
+                         [("h1", "claude"), ("box", "claude"), None, None, None])
+
+
+class TestCommand(unittest.TestCase):
+    """`dasteam managed limits`, what another host's bridge runs here."""
+
+    def test_prints_one_line_and_opens_no_store(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for answer, said in (([row("week", 5.0)], {"limits": [row("week", 5.0)]}), (None, {"limits": None}),
+                             (SpentTokens(), {"spent": True})):
+            with self.subTest(said=said), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    mock.patch("dasteam.cli.open_store", side_effect=AssertionError("store opened")), \
+                    mock.patch("dasteam.adapters.limits.read_limits", side_effect=[answer]) as read:
+                self.assertEqual(run_cli(["--home", tmp.name, "managed", "limits", "--cli", "codex"]), 0)
+                self.assertEqual(out.getvalue(), json.dumps(said) + "\n")
+                self.assertEqual(read.call_args.args, ("codex", load_config(home=tmp.name, allow_unsafe_fs=True).home))
+
+
+class TestRemote(StoreCase):
+    """The ssh ask, with a fake ssh runner."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg.managed["ssh_hosts"] = ["box"]
+        self.add("Bea", "claude", host="box")
+        self.ssh: list[tuple[list[str], float, int]] = []
+        self.reply: tuple[int | None, bytes] = (0, json.dumps({"limits": [row("week", 60.0)]}).encode())
+        self.now = time.time()
+        clock = mock.patch("dasteam.managed.limits.now_ts", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        run = mock.patch.object(Managed, "run_bounded", side_effect=self.run_ssh)
+        run.start()
+        self.addCleanup(run.stop)
+        self.poller = LimitPoller(self.store, "h1", self.home, read=lambda cli, cwd: [row("week", 10.0)],
+                                  ask=Managed(self.store, self.cfg, host="h1").remote_limits)
+
+    def run_ssh(self, argv: list[str], timeout_s: float, cap: int) -> tuple[int | None, bytes, str]:
+        self.ssh.append((argv, timeout_s, cap))
+        return (*self.reply, "")
+
+    def poll(self, after: float = 0.0) -> int:
+        self.now += after
+        self.ssh.clear()
+        self.poller.poll_once()
+        return len(self.ssh)
+
+    def stored(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        return account_limits(self.store, self.now)
+
+    def test_stores_under_the_execution_hosts_key(self) -> None:
+        self.assertEqual(self.poll(), 1)
+        argv, timeout_s, cap = self.ssh[0]
+        self.assertEqual((argv[0], argv[-2], shlex.split(argv[-1]), timeout_s, cap),
+                         ("ssh", "box", ["dasteam", "managed", "limits", "--cli", "claude"], 30.0, 1 << 20))
+        self.assertTrue({"BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5"} <= set(argv))
+        self.assertEqual(self.stored(), {("h1", "claude"): [row("week", 10.0)], ("box", "claude"): [row("week", 60.0)]})
+        self.assertEqual([self.poll(30), self.poll(270)], [0, 1])  # its own reading does not hold it back
+
+    def test_skips_a_reading_another_bridge_made_lately(self) -> None:
+        self.store.report_service(name="limits:box:claude", fresh_s=1e6, data={
+            "host": "box", "cli": "claude", "limits": [row("week", 1.0)], "read_at": self.now - 100})
+        self.assertEqual([self.poll(), self.poll(150), self.poll(60)], [0, 0, 1])
+
+    def test_refuses_a_host_outside_ssh_hosts(self) -> None:
+        self.cfg.managed["ssh_hosts"] = ["other"]
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(list(self.stored()), [("h1", "claude")])
+
+    def test_nothing_is_stored_without_an_answer_and_it_is_asked_again(self) -> None:
+        for reply in ((None, b""), (255, b""), (0, b"motd"), (0, b'{"limits": null}')):
+            with self.subTest(reply=reply):
+                self.reply = reply
+                self.assertEqual(self.poll(300), 1)
+                self.assertNotIn(("box", "claude"), self.stored())
+
+    def test_an_old_or_spending_host_is_said_once_and_not_asked_again(self) -> None:
+        for reply, word in (((64, b""), "older dasteam"), ((0, b'{"spent": true}'), "model turn")):
+            with self.subTest(reply=reply):
+                self.setUpPoller()
+                self.reply = reply
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual([self.poll(300), self.poll(300)], [1, 0])
+                self.assertEqual((err.getvalue().count("\n"), word in err.getvalue()), (1, True))
+
+    def setUpPoller(self) -> None:
+        self.poller = LimitPoller(self.store, "h1", self.home, read=lambda cli, cwd: None, ask=self.poller.ask)
+
+    def test_the_answer_is_another_machines_output(self) -> None:
+        hostile = [{**row("w" * 99, 50.0, scope="\x1b[31mred\nline\ud800"), "account": "someone"},
+                   row("week", 1.0, 1e300), {"window": "5h", "used_percent": 10 ** 400}, "x",
+                   {"window": 3, "used_percent": 1}, *(row("d", 1.0) for _ in range(40))]
+        self.reply = (0, json.dumps({"limits": hostile, "email": "someone"}).encode())
+        self.poll()
+        found = self.stored()["box", "claude"]
+        self.assertEqual(found[:2], [row("w" * 40, 50.0, scope="red line"), row("week", 1.0, None)])
+        self.assertEqual((len(found), {k for w in found for k in w}), (20, set(row("", 0))))
+        for data in (b"[" * 100000, b"\xff", b"[1]", b'{"limits": "x"}', b'{"limits": []}'):
+            self.assertIsNone(parse_reply(data))
+        with self.assertRaises(NoLimitsCommand):
+            self.reply = (2, b"")
+            Managed(self.store, self.cfg, host="h1").remote_limits("t", "box", "claude")
+
+
+class TestBounded(unittest.TestCase):
+    def test_a_timeout_kills_the_process_group(self) -> None:
+        began = time.monotonic()
+        rc, out, _ = Managed.run_bounded(["sh", "-c", "sleep 60 & echo started; wait"], 1.0, 100)
+        self.assertEqual((rc, out), (None, b"started\n"))  # the child holds the pipe: only the group ends it
+        self.assertLess(time.monotonic() - began, 20.0)
 
 
 class TestSnapshot(StoreCase):
