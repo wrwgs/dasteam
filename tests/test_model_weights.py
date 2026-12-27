@@ -96,7 +96,7 @@ class TestWeightsFile(unittest.TestCase):
         # more; the input size: 3 x 48 more; the peak's differences to the history: 2 x (48 + 1) more)
         self.assertEqual((d.param_count, d.param_count_of(7)), (20170, 20072))
         write_weights(self.path, d, [0.0] * d.param_count, written_at=NOW, steps=0)
-        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 20170)
+        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * (20170 + 8))  # and the 8 limits
 
     def test_forward_pass_follows_the_definition(self) -> None:
         p = _params(TINY, 1)
@@ -252,6 +252,128 @@ class TestWeightsFile(unittest.TestCase):
             self.assertNotEqual(want[6:], shard[3][:2])
         self.assertEqual(old.roll(["cargo"], None, [["lake"]], "mac1", D, S), rolled[:6] + D[:2])
 
+    # --- the trained range -----------------------------------------------------------------
+
+    def test_the_limits_are_written_read_and_a_quantity_is_answered_only_when_both_quantiles_are(self) -> None:
+        limits = [struct.unpack("<f", struct.pack("<f", v))[0] for v in (1.0, 1.0, 3.0, 3.0, 5.0, 5.0, 7.0, 7.0)]
+        write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1, limits=limits)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.limits), (9, tuple(limits)))
+        at = [math.expm1(v) for v in limits]
+        self.assertEqual(w.answered(at), (True,) * 8)  # at its limit is within it
+        for k in range(8):  # one output out of range: its quantity (the pair 0-1, 2-3, 4-5, 6-7) is no answer
+            out = list(at)
+            out[k] = math.expm1(limits[k] + 1e-6)
+            self.assertEqual(w.answered(out), tuple(i // 2 != k // 2 for i in range(8)), k)
+        out = list(at)
+        out[1], out[6] = math.expm1(limits[1] + 1), math.expm1(limits[6] + 1)
+        self.assertEqual(w.answered(out), (False, False, True, True, True, True, False, False))
+        self.assertEqual(w.answered([0.0] * 8), (True,) * 8)
+        with self.assertRaises(ValueError):
+            w.answered([0.0] * 7)
+
+    def test_a_limit_is_stored_rounded_up_to_float32(self) -> None:
+        for v in (3.822207701105782, 7.946390715152625, 0.1, 1e-9, 0.0, 12.0):
+            up = model_weights.float32_up(v)
+            self.assertGreaterEqual(up, v)
+            self.assertEqual(struct.unpack("<f", struct.pack("<f", up))[0], up)
+            self.assertLess(up - v, abs(v) * 2e-7 + 1e-45)
+        self.assertEqual(model_weights.float32_up(math.inf), math.inf)
+        write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1, limits=[3.822207701105782] * 8)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertTrue(all(m >= 3.822207701105782 for m in w.limits or ()))
+
+    def _same_but_the_range(self, old: bytes, new: bytes, version: int) -> None:
+        """`new` is `old` with the header's version, payload length and checksum changed and the limits
+        added or replaced: the parameters and the machine names are the same bytes."""
+        h = model_weights._HEADER
+        f_old, f_new = h.unpack_from(old, 0), h.unpack_from(new, 0)
+        n_old = 32 if f_old[1] >= 9 else 0
+        self.assertEqual(f_new[1], 9)
+        self.assertEqual(f_new[16], f_old[16] - n_old + 32)
+        self.assertEqual([x for i, x in enumerate(f_old) if i not in (1, 16, 17)],
+                         [x for i, x in enumerate(f_new) if i not in (1, 16, 17)])  # dims, flags, time, steps...
+        self.assertEqual(old[HEADER_SIZE:HEADER_SIZE + f_old[16] - n_old], new[HEADER_SIZE:HEADER_SIZE + f_old[16] - n_old])
+        self.assertEqual(old[HEADER_SIZE + f_old[16]:], new[HEADER_SIZE + f_new[16]:])
+
+    def test_a_version_8_file_gets_a_range_with_every_other_byte_the_same(self) -> None:
+        dims = replace(TINY, per_machine=True)
+        write_weights(self.path, dims, _params(dims, 5), written_at=NOW, steps=9, machine_rows={"mac1": 1})
+        kept = rewrite_as(self.path, 8)
+        old = self.path.read_bytes()
+        before = ModelWeights(self.path)
+        shards = [(["cargo", "build"], "rust", 12.0, D, S), (["lake"], None, 0.0, D, None)]
+        outs = (before.predict(shards, "mac1"), before.roll(["cargo"], None, [["lake"]], "mac1", D, S))
+        self.assertEqual((before.version, before.limits), (8, None))
+        before.close()
+        limits = [0.5, 0.5, 1.5, 1.5, 6.0, 6.0, 2.5, 2.5]
+        new = model_weights.with_limits(self.path, limits)
+        self._same_but_the_range(old, new, 8)
+        self.path.write_bytes(new)
+        after = ModelWeights(self.path)
+        self.addCleanup(after.close)
+        self.assertEqual((after.version, after.steps, after.written_at, after.machine_rows), (9, 9, NOW, {"mac1": 1}))
+        self.assertEqual(after.params(), kept)
+        self.assertEqual(after.limits, tuple(limits))
+        self.assertTrue(all(math.isfinite(m) for m in after.limits or ()))
+        self.assertEqual((after.predict(shards, "mac1"), after.roll(["cargo"], None, [["lake"]], "mac1", D, S)), outs)
+
+    def test_a_version_9_files_range_is_replaced_and_older_files_are_refused(self) -> None:
+        write_weights(self.path, TINY, _params(TINY, 5), written_at=NOW, steps=9, limits=[1.0] * 8)
+        old = self.path.read_bytes()
+        new = model_weights.with_limits(self.path, [2.0] * 8)
+        self._same_but_the_range(old, new, 9)
+        self.path.write_bytes(new)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual(w.limits, (2.0,) * 8)
+        for bad in ([1.0] * 7, [-1.0] + [1.0] * 7):
+            with self.assertRaises(ValueError):
+                model_weights.with_limits(self.path, bad)
+        write_weights(self.path, TINY, _params(TINY, 5), written_at=NOW, steps=9)
+        rewrite_as(self.path, 7)  # without the peak's differences: not a version 9 file's parameters
+        with self.assertRaises(WeightsInvalid):
+            model_weights.with_limits(self.path, [1.0] * 8)
+
+    def test_a_file_without_limits_is_unbounded(self) -> None:
+        for limits in (None, [math.inf] * 8):
+            write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1, limits=limits)
+            w = ModelWeights(self.path)
+            self.assertEqual(w.limits, model_weights.UNBOUNDED)
+            self.assertEqual(w.answered([1e300] * 8), (True,) * 8)
+            w.close()
+        write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1)
+        kept = rewrite_as(self.path, 8)  # a version 8 file: no range
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.limits, w.params()), (8, None, kept))
+        self.assertEqual(w.answered([1e300] * 8), (True,) * 8)
+
+    def test_limits_are_checked_when_written(self) -> None:
+        for bad in ([1.0] * 7, [1.0] * 9, [-1.0] + [1.0] * 7, [math.nan] + [1.0] * 7):
+            with self.assertRaises(ValueError, msg=bad):
+                write_weights(self.path, TINY, _params(TINY, 3), written_at=NOW, steps=1, limits=bad)
+
+    def test_the_limits_change_no_output_and_follow_a_machine_rename(self) -> None:
+        dims = replace(TINY, per_machine=True)
+        shards = [(["cargo", "build"], "rust", 12.0, D, S), (["lake"], None, 0.0, D, None)]
+        outs = []
+        for limits in (None, [0.5] * 8):
+            write_weights(self.path, dims, _params(dims, 5), written_at=NOW, steps=2, machine_rows={"mac1": 1},
+                          limits=limits)
+            w = ModelWeights(self.path)
+            outs.append((w.predict(shards, "mac1"), w.roll(["cargo"], None, [], "mac1", D, S)))
+            w.close()
+        self.assertEqual(outs[0], outs[1])  # the range only says which outputs to believe
+        renamed = model_weights.renamed_machine(self.path, "mac1", "mac2")
+        assert renamed is not None
+        self.path.write_bytes(renamed)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.machine_rows, w.limits), ({"mac2": 1}, (0.5,) * 8))
+
     def test_a_command_without_history_is_a_difference_to_the_defaults_fallback(self) -> None:
         # the fallbacks of `History.mem_profile_gib`: 2 and 4 GiB before 20 runs of the queue are
         # known, then the median and the 90th percentile of its recent runs
@@ -372,7 +494,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual([tuple(vars(n).values()) for n in pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1")],
                          pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
         self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
-        self.assertIn("model: weights v8 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        self.assertIn("model: weights v9 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile (as its family names it), not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -441,7 +563,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v8 per machine", sw.status(NOW))
+            self.assertIn("v9 per machine", sw.status(NOW))
         finally:
             sw.close()
 

@@ -10,12 +10,13 @@ import hashlib
 import struct
 from pathlib import Path
 
-from dasteam.queue.model_weights import _HEADER, HEADER_SIZE, ModelWeights
+from dasteam.queue.model_weights import _HEADER, HEADER_SIZE, OUTPUTS, ModelWeights
 
 
 def rewrite_as(path: Path, version: int) -> list[float]:
-    """Rewrite the weights file at `path` as version 6 or 7 wrote it: without the differences, the
-    last blocks (`Dims.sections`), and for 6 without machine names. The parameters it then holds."""
+    """Rewrite the weights file at `path` as version 6, 7 or 8 wrote it: without the trained range
+    (the 8 limits after the parameters), for 6 and 7 without the differences, the last blocks
+    (`Dims.sections`), and for 6 without machine names. The parameters it then holds."""
     w = ModelWeights(path)
     try:
         dims, count = w.dims, w.dims.param_count_of(version)
@@ -26,7 +27,7 @@ def rewrite_as(path: Path, version: int) -> list[float]:
     fields = list(_HEADER.unpack_from(raw, 0))
     names = b"" if version < 7 else raw[HEADER_SIZE + fields[16]:]
     payload = struct.pack(f"<{count}f", *params)
-    assert len(payload) == fields[16] - 4 * 2 * (dims.hidden + 1)
+    assert len(payload) == fields[16] - 4 * (dims.param_count - count) - 4 * OUTPUTS
     fields[1], fields[16], fields[17], fields[18] = (version, len(payload), hashlib.sha256(payload + names).digest(),
                                                      len(names))
     path.write_bytes(_HEADER.pack(*fields).ljust(HEADER_SIZE, b"\0") + payload + names)

@@ -150,11 +150,11 @@ class TestQueueRemote(TempDirCase):
         self.assertEqual(json.loads(self.q("run-data", "show", "--json")), [])
 
         # The training commands use client files only. Exercise their CLI without starting PyTorch.
-        trainers = {"train-serve": "serve", "train-init": "init", "train-eval": "holdout"}
+        trainers = {"train-serve": "serve", "train-init": "init", "train-range": "init", "train-eval": "holdout"}
         modules, functions = {}, {}
         for cmd, module in trainers.items():
             name = f"dasteam.train.{module}"
-            modules[name] = ModuleType(name)
+            modules.setdefault(name, ModuleType(name))
             functions[cmd] = mock.Mock(return_value=0)
             setattr(modules[name], f"run_{cmd.replace('-', '_')}", functions[cmd])
         with mock.patch.dict(sys.modules, modules):

@@ -666,7 +666,7 @@ class TestOldDaemonCommands(_SubmitCase):
         self.assertEqual(err.count("restart the store daemon"), 1, err)
 
     def test_a_conclusion_from_a_logged_name_is_refused(self) -> None:
-        for argv in (("run-data", "rebuild"), ("train-serve",), ("train-init",), ("train-eval",)):
+        for argv in (("run-data", "rebuild"), ("train-serve",), ("train-init",), ("train-range",), ("train-eval",)):
             rc, _, err = self.q(*argv)
             self.assertEqual(rc, EX_USAGE, (argv, err))
             self.assertIn("restart it on the current dasteam", err, argv)

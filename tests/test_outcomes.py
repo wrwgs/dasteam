@@ -37,7 +37,7 @@ from dasteam.tui.snapshot import collect
 from dasteam.queue import source
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
-from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
+from dasteam.queue.model_weights import FORMAT_VERSION, Dims, ModelWeights, bucket, write_weights
 from dasteam.queue.predictor import (
     DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate, weights_path,
 )
@@ -219,7 +219,7 @@ class TestOutcomeLog(unittest.TestCase):
                                                                           d.peak_hi_gib)])
                     self.assertEqual(len(x["model"]), 8)
                     # the model's peak (typical, high) is there next to the history's, and which form it has
-                    self.assertEqual((x["model_version"], x["default"][6:]), (8, [2.0, 4.0]))
+                    self.assertEqual((x["model_version"], x["default"][6:]), (FORMAT_VERSION, [2.0, 4.0]))
                     self.assertNotEqual(x["raw"][6:], x["default"][6:])
             finally:
                 w.close()

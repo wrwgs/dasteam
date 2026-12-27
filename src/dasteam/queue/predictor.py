@@ -171,8 +171,11 @@ class ModelPredictor:
 
     def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any], part: HistoryPart | None = None) -> PlanEstimate:
         """The plan estimate from a raw roll: calibrated by the margins at `now`, the reservation
-        from the command's spread in the history (`model_plan_estimate`, which takes `part`)."""
-        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec), self.history, part)
+        from the command's spread in the history (`model_plan_estimate`, which takes `part`). An output
+        of the raw roll above the range the model was fitted to (`ModelWeights.answered`) is no
+        answer: its figure is the history's."""
+        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec), self.history, part,
+                                   self.weights.answered(raw))
 
     def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
                       neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
