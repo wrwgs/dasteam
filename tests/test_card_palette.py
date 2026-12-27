@@ -483,7 +483,7 @@ const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; }
 const termPost = async path => { posts.push(path); if (fail) throw new Error(fail); return { name: "shell-1", number: 1, cwd: "/home/me" }; };
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
 const termDetach = () => {}, layoutApply = f => { rec = f(rec); }, layoutForget = (r, ids) => { forgot.push(...ids); return r; }, render = () => paletteRender();
-eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "shellTitle", "MACHINE_HOMES_KEY"].map(konst).join("\n") + "\n"
+eval(["paletteNodes", "paletteHas", "MACHINE_TERM", "machineShort", "shellTitle", "MACHINE_HOMES_KEY"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
      + ["paletteRender", "paletteAdd", "palettePress", "paletteMore", "fileSources", "machineTerminals", "machineTermOpen", "machineHome", "machineHomeKeep", "shellGone"].map(fn).join("\n")
      + "\n" + pick(/^async function shellOpen\(.*?^}/ms));
 paletteRender();
