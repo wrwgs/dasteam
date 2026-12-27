@@ -51,6 +51,7 @@ Core invariants:
 from __future__ import annotations
 
 import bisect
+import collections
 import functools
 import hashlib
 import itertools
@@ -1408,6 +1409,10 @@ def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, sr
 
 # The least a shard waits for a build whose outputs are not on its host (`_Placement._ready_s`).
 NOT_THERE_S = 1.0
+# The work placed on a host and not started, in seconds of the whole host, from which a shard that only
+# that host may run joins its tail, and how many shards of a tail are simulated at a time (`_Placement`).
+TAIL_S = 600.0
+TAIL_STEP = 32
 
 
 def builds_without_outputs(job: dict[str, Any]) -> frozenset[str]:
@@ -3802,6 +3807,12 @@ class _Placement:
     # outside); one running an exclusive shard, nothing before its running shards have ended; one
     # draining for an exclusive shard ahead of it, nothing before that shard has run there too. A
     # host that would not admit it even when empty is never chosen.
+    #
+    # The tail: a shard that only one host may run has no host to choose, and once `TAIL_S` of work
+    # not started is placed there, when it starts there decides nothing this tick. It is placed there
+    # without its start being simulated (`tails`): its predicted start is then a lower bound
+    # (`_least_s`), marked `least`. Whatever needs that host's work ahead exactly simulates its tail
+    # first, in order (`_simulate`), and only as far as it needs: so nothing else a plan decides differs.
     plan: _Plan
     # For the log only: the host each waiting shard was last placed on (`plan(planned=...)`).
     planned: Mapping[tuple[str, str], str] = field(default_factory=dict)
@@ -3825,6 +3836,10 @@ class _Placement:
     running_ends: dict[str, tuple[float, float]] = field(default_factory=dict)
     # Per host: the memory over the ends of its running shards and the earlier placements (`_memory_walk`).
     memory_walks: dict[str, _MemWalk] = field(default_factory=dict)
+    # Per host: the core-seconds of the shards placed on it earlier in this pass, not started (`_is_tail`).
+    placed_work: dict[str, float] = field(default_factory=dict)
+    # Per host: its tail, the shards placed there but not simulated yet, in order, each with its `ready_s` (`_simulate`).
+    tails: dict[str, collections.deque[tuple[CandidateShard, float]]] = field(default_factory=dict)
     # The placement of each candidate placed.
     targets: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     # Each shard as a candidate for its estimates: the plan's candidates, and others as asked (`_shard_cand`).
@@ -3897,6 +3912,29 @@ class _Placement:
         return max(others_s, _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg, others_s=others_s,
                                        oversize=self.plan._oversize))
 
+    def _is_tail(self, w: _WorkerState) -> bool:
+        """Whether a shard placed on `w` now, which no other host may run, joins its tail (above)."""
+        return self.placed_work.get(w.host, 0.0) > TAIL_S * w.cpu_budget
+
+    def _least_s(self, w: _WorkerState, c: CandidateShard, ready_s: float) -> float:
+        """A lower bound of `_start_s` while `w` has a tail: its waits but the one for memory, by the
+        work simulated there. What the tail adds only takes cores until it ends."""
+        return max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
+
+    def _place_on(self, w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
+        """Count `c`, placed on `w`, for the candidates placed after it."""
+        self._add_ahead(w, c)
+        self._record_end(w, c, start_s, run_s)
+
+    def _simulate(self, w: _WorkerState, most: int | None = None) -> None:
+        """Simulate the tail of `w`, in the order it was placed: all of it, or its first `most`."""
+        tail = self.tails.get(w.host)
+        while tail and (most is None or most > 0):
+            c, ready_s = tail.popleft()
+            start_s = self._start_s(w, c, ready_s)
+            self._place_on(w, c, start_s, self._run_s(w, c, start_s))
+            most = None if most is None else most - 1
+
     def _run_s(self, w: _WorkerState, c: CandidateShard, start_s: float) -> float:
         """The predicted duration of `c` on `w`, infinite where its memory never lets it start. A
         predicted start says that admission took its memory at some end (`_memory_s`): only one
@@ -3964,6 +4002,7 @@ class _Placement:
         """Count `c`, placed on `w`, as work ahead of the candidates placed after it."""
         e = c.est_on(w.name)
         self.ahead[w.host] = self._ahead(w) + e.cores * e.expected_s
+        self.placed_work[w.host] = self.placed_work.get(w.host, 0.0) + e.cores * e.expected_s
         self.placed_cores[w.host] = self.placed_cores.get(w.host, 0.0) + e.cores
         self._host_changed(w)
 
@@ -4111,6 +4150,8 @@ class _Placement:
         admission floor, memory) plus its predicted duration there, or infinity when `src` cannot
         admit it. Every shard after `b` asks for it on each host without `b`: it is kept until the
         next placement on `src`."""
+        if self.tails.get(src):
+            self._simulate(self.workers_by_host[src])
         kept = self.pack_ends.setdefault(src, {})
         if (job_id, b) not in kept:
             kept[(job_id, b)] = self._pack_end_s(job_id, b, src)
@@ -4153,6 +4194,15 @@ class _Placement:
         if packed_in is None or fetch_s is None or math.isinf(packed_in):
             return None
         return src, max(0.0, float(packed_in)), fetch_s
+
+    def _option(self, w: _WorkerState, c: CandidateShard, ready_s: float, missing: dict[str, tuple[float, str | None]],
+                *, exact: bool = False) -> tuple[float, float, float, dict[str, tuple[float, str | None]]]:
+        """`c` on `w`: its start, run and ready time there, and the builds missing. While `w` has a
+        tail the start is its lower bound (`_least_s`), unless `exact`, or `w` may never admit it."""
+        if exact or not self.plan._admits_when_empty(c, w):
+            self._simulate(w)
+        start_s = self._least_s(w, c, ready_s) if self.tails.get(w.host) else self._start_s(w, c, ready_s)
+        return start_s, self._run_s(w, c, start_s), ready_s, missing
 
     def _best(
         self,
@@ -4273,14 +4323,19 @@ class _Placement:
                         self.plan.res.blocked_reasons[key] = "host-build-failed"
                         unplaceable.add(key)
                     else:
-                        start_s = self._start_s(bound, c, ready_s)
-                        run_s = self._run_s(bound, c, start_s)
-                        if PACK_MARK in c.shard_id and c.spec.get("instance_of"):
-                            self.packs_in_flight.setdefault(
-                                (c.job_id, str(c.spec["instance_of"]), bound.host), start_s + run_s,
-                            )
-                        self._add_ahead(bound, c)
-                        self._record_end(bound, c, start_s, run_s)
+                        is_pack = PACK_MARK in c.shard_id and bool(c.spec.get("instance_of"))
+                        if not is_pack and self._is_tail(bound):
+                            c.est_on(bound.name)  # asked for all the same: the estimates kept do not depend on the tail
+                            self.tails.setdefault(bound.host, collections.deque()).append((c, ready_s))
+                        else:
+                            self._simulate(bound)
+                            start_s = self._start_s(bound, c, ready_s)
+                            run_s = self._run_s(bound, c, start_s)
+                            if is_pack:
+                                self.packs_in_flight.setdefault(
+                                    (c.job_id, str(c.spec["instance_of"]), bound.host), start_s + run_s,
+                                )
+                            self._place_on(bound, c, start_s, run_s)
                         self._ask(c, bound.host, missing)
                         if ready_s > 0:
                             self.targets[key] = {"host": bound.host, "ready_s": _secs(ready_s)}
@@ -4294,10 +4349,19 @@ class _Placement:
             # Per host: start, run, ready, and the builds missing.
             options: dict[str, tuple[float, float, float, dict[str, tuple[float, str | None]]]] = {}
             replay: dict[str, float] = {}  # per host: the replay still to ask for there
+            in_tail = False
+            # All ready times first: a pack asked for may simulate the tail of its host (`_pack_s`).
+            ready = {w.host: self._ready_s(c, w) for w in hosts}
             for w in hosts:
-                ready_s, missing, replay[w.host] = self._ready_s(c, w)
-                start_s = self._start_s(w, c, ready_s)
-                options[w.host] = (start_s, self._run_s(w, c, start_s), ready_s, missing)
+                ready_s, missing, replay[w.host] = ready[w.host]
+                if len(hosts) == 1 and self._is_tail(w):
+                    # Its builds are asked for only when they bind its start (below): then it is simulated.
+                    in_tail = not missing or ready_s < self._least_s(w, c, 0.0)
+                if in_tail:
+                    start_s = self._least_s(w, c, ready_s)
+                    options[w.host] = (start_s, self._run_s(w, c, start_s), ready_s, missing)
+                else:
+                    options[w.host] = self._option(w, c, ready_s, missing, exact=len(hosts) == 1)
             if all(math.isinf(v[2]) for v in options.values()):
                 self.plan.res.build_failed.append(key)
                 self.plan.res.blocked_reasons[key] = "host-build-failed"
@@ -4327,18 +4391,30 @@ class _Placement:
                         started.append(w)
                 if started:
                     pick_from = built + started
-            cost = {h: v[0] + v[1] + replay[h] for h, v in options.items()}
-            best = self._best(pick_from, cost, pending_hosts)
+            while True:
+                cost = {h: v[0] + v[1] + replay[h] for h, v in options.items()}
+                best = self._best(pick_from, cost, pending_hosts)
+                if in_tail or not self.tails.get(best.host):
+                    break
+                # The least cost is a lower bound: simulate more of the tail there, until another
+                # host is ahead of the bound or it is exact.
+                self._simulate(best, TAIL_STEP)
+                options[best.host] = self._option(best, c, *options[best.host][2:])
             start_s, run_s, ready_s, missing = options[best.host]
             last = self.planned.get(key)
             if last is not None and last != best.host:
+                if last in options and self.tails.get(last):  # the log names what its start there waits for
+                    options[last] = self._option(self.workers_by_host[last], c, *options[last][2:], exact=True)
                 why = self._left_why(c, last, best.host, options, pick_from)
                 if self._leaves_build(c, last):
                     self.plan.res.replans.append((*key, last, best.host, why))
                 else:
                     self.plan.res.replans_other[why] = self.plan.res.replans_other.get(why, 0) + 1
-            self._add_ahead(best, c)
-            self._record_end(best, c, start_s, run_s)
+            least = sorted(h for h in options if self.tails.get(h) or (in_tail and h == best.host))
+            if in_tail:
+                self.tails.setdefault(best.host, collections.deque()).append((c, ready_s))
+            else:
+                self._place_on(best, c, start_s, run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
             # there for cores, a core floor or memory longer, its placement may still change (it is
             # revised every tick), and a build asked for now would be one it does not need. Once
@@ -4352,7 +4428,8 @@ class _Placement:
                 "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
                 **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
                 "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()},
-                **({"replay_s": {h: _secs(s) for h, s in replay.items() if s > 0}} if any(replay.values()) else {})}
+                **({"replay_s": {h: _secs(s) for h, s in replay.items() if s > 0}} if any(replay.values()) else {}),
+                **({"least": least} if least else {})}
         self.plan.res.placed = self.targets
         for (job_id, sid), where in self.targets.items():
             specs = self._facts(job_id)[0]

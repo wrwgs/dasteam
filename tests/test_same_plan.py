@@ -10,7 +10,9 @@ running sums; the search for memory stops where the other waits decide; what a h
 computed from is kept until the next placement there (#9233). The plain forms are kept
 here as they were (`PlainPlacement`, `PlainEstimates`), and every result of a plan (starts,
 placements, wait reasons, build requests, all fields) must be theirs: over seeded plans that hold
-each kind of shard and host, and over the ticks of a dispatcher with the learned model.
+each kind of shard and host, and over the ticks of a dispatcher with the learned model. One thing
+may differ: where the plan did not simulate the shards queued behind one host (its tail, #9335), a
+predicted start is a lower bound and says so (`same`).
 
 To change a decision on purpose, change its plain form here too, and say so in the PR."""
 
@@ -21,6 +23,7 @@ import copy
 import dataclasses
 import heapq
 import math
+import os
 import random
 import tempfile
 import time
@@ -31,6 +34,7 @@ from unittest import mock
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
+from dasteam.machine_names import MachineNames
 from dasteam.queue import dispatcher, estimator, scheduler
 from dasteam.queue.calibration import calibrated
 from dasteam.queue.estimator import Estimator, _Kept, model_tokens
@@ -49,7 +53,10 @@ MET: collections.Counter[str] = collections.Counter()
 
 
 class PlainPlacement(scheduler._Placement):
-    """The placement pass with each wait computed by itself, in a plain walk."""
+    """The placement pass with each wait computed by itself, in a plain walk, and no tail left unsimulated."""
+
+    def _is_tail(self, w: Any) -> bool:
+        return False
 
     def _cores_wait_s(self, w: Any, c: Any) -> float:
         placed = self.placed_cores.get(w.host, 0.0)
@@ -140,6 +147,36 @@ def decided(res: PlanResult) -> dict[str, Any]:
     out = {f.name: getattr(res, f.name) for f in dataclasses.fields(res)}
     out["starts"] = [(c.job_id, c.shard_id, c.worker, c.est, c.placed) for c in res.starts]
     return out
+
+
+def same(test: unittest.TestCase, got: dict[str, Any], want: dict[str, Any], msg: str = "") -> int:
+    """Every result `got` is the plain `want`, but the predicted starts marked as lower bounds
+    (`least`), which are none later. Returns how many placements were marked."""
+    marked = 0
+
+    def rows(placed: dict[str, Any], plain: dict[str, Any], key: Any) -> tuple[Any, Any]:
+        nonlocal marked
+        least = placed.get("least")
+        if not least:
+            return placed, plain
+        marked += 1
+        for h in least:
+            a, b = placed["finish_s"][h], plain["finish_s"][h]
+            test.assertTrue(b is None or (a is not None and a <= b), f"{msg}: {key} on {h}: {a} is no lower bound of {b}")
+        bound = {"least"} | ({"start_s"} if placed["host"] in least else set())
+
+        def rest(row: dict[str, Any]) -> dict[str, Any]:
+            return {**{k: v for k, v in row.items() if k not in bound},
+                    "finish_s": {h: v for h, v in row["finish_s"].items() if h not in least}}
+        return rest(placed), rest(plain)
+
+    test.assertEqual(got["placed"].keys(), want["placed"].keys(), msg)
+    for key, plain in want["placed"].items():
+        test.assertEqual(*rows(got["placed"][key], plain, key), f"{msg}: {key}")
+    test.assertEqual([x[:4] for x in got["starts"]], [x[:4] for x in want["starts"]], msg)
+    for what in want.keys() - {"placed", "starts"}:  # a start's placement is its row of `placed`
+        test.assertEqual(got[what], want[what], f"{msg}: {what}")
+    return marked
 
 
 def plain_plan(**kw: Any) -> PlanResult:
@@ -324,14 +361,107 @@ class TestBacklog(unittest.TestCase):
         self.assertLessEqual(met["summed"], self.WAITING + 3, dict(met))
 
 
+def one_host_backlog(waiting: int) -> dict[str, Any]:
+    """The arguments of a plan of the shape of a measured one (#9335): 89 % of the waiting shards may run on
+    one of three hosts only (their jobs are pinned to it), three jobs hold nearly all, each shard comes after two
+    builds and is a command of its own, and some of the shards any host may run come between and after them."""
+    kw = backlog(0)
+    rng, hosts = random.Random(9335), HOSTS[:3]
+    builds = ["B0", "B1"]
+    free = waiting // 9
+    for j, (n, pin) in enumerate([((waiting - free) * 58 // 100, "m0"), ((waiting - free) * 42 // 100, "m0"), (free, None)]):
+        job = _job(f"big{j}", [*(_spec(b, kind="build", writes=[f"{WS}/{b}"], after=builds[:i]) for i, b in enumerate(builds)),
+                               *({**_spec(f"T{i}", after=builds), "cmd": ["test", str(j), str(i)], "profile": f"suite{j}",
+                                  "key_exact": f"cmd:{j}:{i}", "key_family": f"fam:{j}"} for i in range(n))],
+                   states=dict.fromkeys(builds, "done"))
+        job.update(created_at=NOW - 100.0, build_hosts=[
+            {"build_id": b, "host": h, "run": instance_id(b, h), "state": "done", "source": "tree1", "out_bytes": 10**6}
+            for b in builds for h in (hosts if pin is None else [pin])])
+        if pin is not None:
+            job["manifest"]["pin"] = {"host": pin, "reason": "test"}
+        for sh in job["shards"]:
+            sh["ready_at"] = NOW - rng.uniform(1.0, 100.0)
+        kw["jobs"].append(job)
+    kw["fetch_from"] = None
+    return kw
+
+
+class TestOneHostBacklog(unittest.TestCase):
+    WAITING = 2500
+    TICKS = 3
+
+    def test_with_the_learned_model(self) -> None:
+        """The same over ticks with the queue's own estimator: a warm memo, runs of half the commands in the
+        history, new weights and moved margins each tick. The estimates kept for the next tick are the
+        plain plan's too. Set `BENCH` to print the time of placement, plain and not."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        rng, spent = random.Random(9335), collections.defaultdict(list)
+        cfg = load_config(home=Path(td.name), allow_unsafe_fs=True)
+        qcfg = cfg.queues[QUEUE] = QueueConfig(predictor="model", ramp_s=0.0, max_starts_per_tick=0)
+        kw = one_host_backlog(self.WAITING)
+        history = History([
+            {"key_exact": s["key_exact"], "key_family": s["key_family"], "anon_gib": rng.uniform(0.5, 4), "mean_gib": 0.8, "typ_gib": 1.2,
+             "mean_cores": rng.uniform(0.3, 3), "wall_s": rng.uniform(5, 200), "exit_code": 0, "id": i, "recorded_at": NOW - 5000 + i}
+            for i, s in enumerate(s for j in kw["jobs"] for s in j["manifest"]["shards"][::2])], qcfg)
+        attempts = {(j["id"], s["shard_id"]): 1 for j in kw["jobs"] for s in j["shards"]}
+        tiny_weights(cfg.home, rng, 1)
+        ests = [Estimator(cfg, qcfg, QUEUE, MachineNames()) for _ in range(2)]
+        for e in ests:
+            self.addCleanup(e.close)
+        marked = 0
+        for tick in range(self.TICKS):
+            scores = [(rng.uniform(1, 2), rng.uniform(1, 2), rng.uniform(60, 120)) for _ in range(60)]
+            tiny_weights(cfg.home, rng, 2 + tick)
+            results = []
+            for name, e, planner in (("plain", ests[0], plain_plan), ("placed", ests[1], plan)):
+                for i, score in enumerate(scores):
+                    e.switch.calibrator.add(NOW - 300 + 60 * tick + i, (1.0, 2.0, 1.0, 2.0, 60.0, 120.0, 1.0, 2.0), score)
+                fn_ms: dict[str, list[float]] = {}
+                stats: dict[str, Any] = {}
+                e.prepare(history, NOW, attempts, stats)
+                self.assertEqual(stats["src"], "model")
+                results.append(decided(planner(**{**one_host_backlog(self.WAITING), "history": history, "cfg": qcfg,
+                                                  "estimate": e.estimate, "fn_ms": fn_ms})))
+                spent[name].append(round(fn_ms["_Placement.run"][0]))
+            marked += same(self, results[1], results[0], f"tick {tick}")
+            self.assertEqual({k: v.est for k, v in ests[1]._memo.items()}, {k: v.est for k, v in ests[0]._memo.items()})
+        self.assertGreater(marked, 0.5 * self.TICKS * self.WAITING)
+        if os.environ.get("BENCH"):
+            print(f"placement of {self.WAITING} waiting, ms by tick: {dict(spent)}")
+
+    def test_the_tail_behind_one_host_is_not_simulated(self) -> None:
+        """Most of a backlog waits for one host: what a plan decides is the plain one's, but only the first of
+        those shards, `TAIL_S` of work, extend the host's memory and cores ahead (it was all of them)."""
+        met: collections.Counter[str] = collections.Counter()
+
+        class Counted(scheduler._Placement):
+            def _record_end(self, w: Any, c: Any, start_s: float, run_s: float) -> None:
+                met[w.host] += 1
+                super()._record_end(w, c, start_s, run_s)
+
+        with mock.patch.object(scheduler, "_Placement", Counted):
+            got = decided(plan(**one_host_backlog(self.WAITING)))
+        want = decided(plain_plan(**one_host_backlog(self.WAITING)))
+        marked = same(self, got, want)
+        on = collections.Counter(p["host"] for p in want["placed"].values())
+        self.assertGreater(on["m0"], 0.85 * self.WAITING)
+        self.assertGreater(on["m1"] + on["m2"], 100)
+        self.assertGreater(len(want["starts"]), 3)
+        self.assertGreater(marked, 0.5 * self.WAITING, dict(met))
+        self.assertLess(met["m0"], 0.35 * self.WAITING, dict(met))
+
+
 class TestSeededPlans(unittest.TestCase):
     def test_every_plan_is_the_plain_one(self) -> None:
         seen: collections.Counter[str] = collections.Counter()
         MET.clear()
         for seed in range(400):
             got, want = decided(plan(**case(seed))), decided(plain_plan(**case(seed)))
-            for what, value in want.items():
-                self.assertEqual(got[what], value, f"seed {seed}: {what}")
+            seen["marked"] += same(self, got, want, f"seed {seed}")
+            # The same with a tail from the first shard placed on, simulated one at a time.
+            with mock.patch.object(scheduler, "TAIL_S", 0.0), mock.patch.object(scheduler, "TAIL_STEP", 1):
+                seen["marked at once"] += same(self, decided(plan(**case(seed))), want, f"seed {seed}, tail at once")
             seen.update({k: len(want[k]) for k in ("starts", "placed", "host_builds", "fetch", "packs", "wanted", "build_failed",
                                                    "draining")})
             seen.update(why.split(":")[0] for why in want["blocked_reasons"].values())
@@ -343,7 +473,7 @@ class TestSeededPlans(unittest.TestCase):
             "starts": 500, "placed": 5000, "host_builds": 80, "fetch": 20, "packs": 10, "wanted": 100, "draining": 50, "aged": 10,
             "cpu": 100, "mem": 100, "host-build": 100, "pinned": 100, "writes": 50, "drain-for-exclusive": 100,
             "cores fit but for rounding": 20, "memory decides": 100, "memory decides a pack": 10,
-            "admission not monotone": 1}.items() if seen[what] < least}
+            "admission not monotone": 1, "marked at once": 500}.items() if seen[what] < least}
         self.assertEqual(few, {}, dict(seen))
 
     def test_why_no_host_takes_a_shard_is_a_label_only(self) -> None:
@@ -379,6 +509,18 @@ class TestSeededPlans(unittest.TestCase):
 QUEUE = "default"
 TINY = Dims(buckets=16, embed=3, profiles=4, machines=4, machine_dim=2, hidden=5)
 FAMILIES = ("lean", "suite", "bench")
+
+
+def tiny_weights(home: Path, rng: random.Random, steps: int) -> None:
+    """New weights of a tiny model, as the trainer writes them."""
+    # the peak: 1.2 and 2 GiB, as differences to the history's 2 and 4 GiB of a new command
+    out = {"b2": [math.log1p(v) for v in (0.8, 1.2, 1.0, 1.6, 60.0, 120.0, 1.2, 2.0)],
+           "b3": [math.log1p(1.2) - math.log1p(2.0), math.log1p(2.0) - math.log1p(4.0)]}
+    blocks: dict[str, list[float]] = {}
+    for name, n in TINY.sections():
+        blocks[name] = (blocks["w2"][6 * TINY.hidden:] if name == "w3"
+                        else out.get(name) or [rng.uniform(-0.3, 0.3) for _ in range(n)])
+    write_weights(weights_path(home, QUEUE), TINY, [v for b in blocks.values() for v in b], written_at=time.time(), steps=steps)
 
 
 def plain_model_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
@@ -498,15 +640,7 @@ class TestTicks(unittest.TestCase):
         cfg.home.mkdir(parents=True, exist_ok=True)
 
         def weights(steps: int) -> None:
-            # the peak: 1.2 and 2 GiB, as differences to the history's 2 and 4 GiB of a new command
-            out = {"b2": [math.log1p(v) for v in (0.8, 1.2, 1.0, 1.6, 60.0, 120.0, 1.2, 2.0)],
-                   "b3": [math.log1p(1.2) - math.log1p(2.0), math.log1p(2.0) - math.log1p(4.0)]}
-            blocks: dict[str, list[float]] = {}
-            for name, n in TINY.sections():
-                blocks[name] = (blocks["w2"][6 * TINY.hidden:] if name == "w3"
-                                else out.get(name) or [rng.uniform(-0.3, 0.3) for _ in range(n)])
-            write_weights(weights_path(cfg.home, QUEUE), TINY, [v for b in blocks.values() for v in b],
-                          written_at=time.time(), steps=steps)
+            tiny_weights(cfg.home, rng, steps)
 
         weights(1)
         store = LocalStore(cfg)
@@ -552,8 +686,7 @@ class TestTicks(unittest.TestCase):
             accounts = copy.deepcopy(kw["accounts"])
             res = real_plan(**kw)
             want, got = decided(plain_plan(**{**kw, "accounts": accounts, "estimate": plain_estimate})), decided(res)
-            for what, value in want.items():
-                self.assertEqual(got[what], value, what)
+            seen["marked"] += same(self, got, want)
             self.assertEqual(est._memo, plain.memo)
             seen.update(starts=len(want["starts"]), placed=len(want["placed"]), builds=len(want["host_builds"]), plans=1,
                         estimates=len(plain.memo), stale=sum(v.stale for v in plain.memo.values()))
@@ -588,7 +721,8 @@ class TestTicks(unittest.TestCase):
         return seen
 
     def test_memory_from_the_model(self) -> None:
-        self.run_ticks()
+        with mock.patch.object(scheduler, "TAIL_S", 0.0):  # with a tail behind the pinned job's host
+            self.assertGreater(self.run_ticks()["marked"], 10)
 
     def test_memory_from_the_history_with_private_admission(self) -> None:
         self.run_ticks(memory_predictor="history", private_memory_admission=True)

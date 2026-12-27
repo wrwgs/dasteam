@@ -34,7 +34,7 @@ from dasteam.queue.scheduler import Accounts, History, PlanEstimate, PlanResult,
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
 from test_git_source import submit_commit, worker_config
-from test_same_plan import case, decided, plain_plan
+from test_same_plan import case, decided, plain_plan, same
 from test_shard_placement import NOW, _job, _running, _spec, _view
 from test_timeout_reference import REF, _Measured
 
@@ -141,7 +141,7 @@ class TestPlan(unittest.TestCase):
                                    for i, w in enumerate(args["workers"])]
                 return args
             got = decided(plan(**capped()))
-            self.assertEqual(got, decided(plain_plan(**capped())), seed)
+            same(self, got, decided(plain_plan(**capped())), f"seed {seed}")
             differ += got != decided(plan(**case(seed)))
         self.assertGreater(differ, 0)  # the limits bind in these plans
 
