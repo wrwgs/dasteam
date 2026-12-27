@@ -63,6 +63,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_chat_transcript_is_as_wide_as_its_card(self) -> None:
         subprocess.run(["node", "-e", CHAT_WIDTH_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_question_card_table_is_as_wide_as_its_card(self) -> None:
+        subprocess.run(["node", "-e", QUESTION_TABLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
 CHAT_WIDTH_BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
@@ -115,6 +118,53 @@ const turns = {
     }, turns);
     for (const s of seen) assert.ok(s.shown > 0 && s.width > 0 && s.content <= s.width, `the transcript does not scroll sideways: ${JSON.stringify(s)}`);
     const [words, columns] = seen.filter(s => s.table).map(s => s.table);
+    assert.ok(words.content <= words.width, "a table's cells wrap: " + JSON.stringify(words));
+    assert.ok(columns.content > columns.width, "a table too wide to wrap scrolls in its own box: " + JSON.stringify(columns));
+  } finally { await browser.close(); server.close(); }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+QUESTION_TABLE_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+const table = cell => `| File | Change |\n|---|---|\n| a.py | ${cell} |\n`;
+const tables = {
+  words: table("some words of a cell ".repeat(30)),
+  columns: `|${" heading |".repeat(30)}\n|${"---|".repeat(30)}\n|${" value |".repeat(30)}\n`,
+};
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const seen = await page.evaluate(async tables => {
+      await loadQuestionMarkdown();
+      const card = el("div", { class: "q" });
+      card.style.cssText = "position: fixed; left: 0; top: 0; width: 560px";
+      document.querySelector("main").append(card);
+      return Object.entries(tables).map(([name, text]) => {
+        const box = renderQuestionMarkdown(text, "qbody md");
+        card.replaceChildren(box);
+        const t = box.querySelector("table");
+        return { name, box: { width: box.clientWidth, content: box.scrollWidth }, table: t && { width: t.clientWidth, content: t.scrollWidth } };
+      });
+    }, tables);
+    for (const s of seen) assert.ok(s.table && s.box.width > 0 && s.box.content <= s.box.width, `the question text does not scroll sideways: ${JSON.stringify(s)}`);
+    const [words, columns] = seen.map(s => s.table);
     assert.ok(words.content <= words.width, "a table's cells wrap: " + JSON.stringify(words));
     assert.ok(columns.content > columns.width, "a table too wide to wrap scrolls in its own box: " + JSON.stringify(columns));
   } finally { await browser.close(); server.close(); }

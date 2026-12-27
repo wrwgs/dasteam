@@ -1255,9 +1255,10 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-md pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
 .tchat-md pre code { background: transparent; padding: 0; font-size: 12px; }
 /* A table's cells wrap between words (the page's own cells do not wrap at all); one that is still too
-   wide scrolls in its own box, so the transcript never gets wider than its card. */
-.tchat-md table { display: block; max-width: 100%; overflow-x: auto; }
-.tchat-md :is(td, th) { white-space: normal; overflow-wrap: break-word; }
+   wide scrolls in its own box, so the transcript never gets wider than its card. The same rule serves a
+   question card's markdown (.q .qmd), which is as wide as its card likewise. */
+:is(.tchat-md, .q .qmd) table { display: block; max-width: 100%; overflow-x: auto; }
+:is(.tchat-md, .q .qmd) :is(td, th) { white-space: normal; overflow-wrap: break-word; }
 /* A file path in the transcript's text, and a reference to a task or a mail (`#9502`): the text as it
    is, marked as a link by a dotted underline. The reference overlay's text has the same links. */
 :is(.tchat, #refp) a:is(.tchat-path, .tchat-ref) { color: inherit; font: inherit; cursor: pointer; border-radius: 2px;
