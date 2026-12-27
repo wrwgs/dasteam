@@ -264,6 +264,18 @@ class _JsonlLog:
         self._append_lock = threading.Lock()
         self._batch: list[str] | None = None  # the lines of `batch`, by the thread `_batch_of`
         self._batch_of = 0
+        self._timed: list[float] | None = None  # where `timed` adds up, for the thread `_timed_of`
+        self._timed_of = 0
+
+    @contextlib.contextmanager
+    def timed(self, into: list[float]) -> Iterator[None]:
+        """Adds to `into` the wall-clock and CPU milliseconds this thread spends appending within
+        it, and the number of records."""
+        self._timed, self._timed_of = into, threading.get_ident()
+        try:
+            yield
+        finally:
+            self._timed = None
 
     @contextlib.contextmanager
     def batch(self) -> Iterator[None]:
@@ -281,6 +293,18 @@ class _JsonlLog:
         raise NotImplementedError
 
     def _append(self, record: dict[str, Any]) -> dict[str, Any]:
+        into = self._timed
+        if into is None or self._timed_of != threading.get_ident():
+            return self._append_now(record)
+        wall, cpu = time.perf_counter(), time.thread_time()
+        try:
+            return self._append_now(record)
+        finally:
+            into[0] += 1000.0 * (time.perf_counter() - wall)
+            into[1] += 1000.0 * (time.thread_time() - cpu)
+            into[2] += 1
+
+    def _append_now(self, record: dict[str, Any]) -> dict[str, Any]:
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         if self._batch is not None and self._batch_of == threading.get_ident():
             self._batch.append(line)

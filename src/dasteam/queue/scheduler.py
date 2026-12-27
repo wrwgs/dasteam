@@ -3853,6 +3853,8 @@ class _Placement:
     travels: dict[tuple[str, str], bool] = field(default_factory=dict)  # `outputs_travel` of each build (`_fetch_s`)
     # The builds missing for each shard placed where they are not (`_ready_s`).
     missing: dict[tuple[str, str], dict[str, tuple[float, str | None]]] = field(default_factory=dict)
+    # For the log only: the times of its parts (`plan(fn_ms=...)`).
+    fn_ms: dict[str, list[float]] | None = None
 
     def __post_init__(self) -> None:
         plan = self.plan
@@ -3900,7 +3902,8 @@ class _Placement:
         on it earlier in this pass (`_record_end`)."""
         got = self.memory_walks.get(w.host)
         if got is None:
-            got = self.memory_walks[w.host] = _MemWalk(
+            got = self.memory_walks[w.host] = _timed(
+                self.fn_ms, "memory_walk", _MemWalk,
                 w.avail_room_gib,
                 (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item, r.mapped_part, r.mem_gib, r.key_family) for r in w.running),
                 self.plan.cfg.mem_pending_factor)
@@ -3909,8 +3912,8 @@ class _Placement:
     def _start_s(self, w: _WorkerState, c: CandidateShard, ready_s: float) -> float:
         """When `c`, whose builds are on `w` in `ready_s`, would start there (above)."""
         others_s = max(self._cores_wait_s(w, c), ready_s, self._floor_s(w, c))
-        return max(others_s, _memory_s(w, c, walk=self._memory_walk(w), cfg=self.plan.cfg, others_s=others_s,
-                                       oversize=self.plan._oversize))
+        return max(others_s, _timed(self.fn_ms, "memory_search", _memory_s, w, c, walk=self._memory_walk(w),
+                                    cfg=self.plan.cfg, others_s=others_s, oversize=self.plan._oversize))
 
     def _is_tail(self, w: _WorkerState) -> bool:
         """Whether a shard placed on `w` now, which no other host may run, joins its tail (above)."""
@@ -3930,10 +3933,13 @@ class _Placement:
         """Simulate the tail of `w`, in the order it was placed: all of it, or its first `most`."""
         tail = self.tails.get(w.host)
         while tail and (most is None or most > 0):
-            c, ready_s = tail.popleft()
-            start_s = self._start_s(w, c, ready_s)
-            self._place_on(w, c, start_s, self._run_s(w, c, start_s))
+            _timed(self.fn_ms, "tail", self._simulate_one, w, *tail.popleft())
             most = None if most is None else most - 1
+
+    def _simulate_one(self, w: _WorkerState, c: CandidateShard, ready_s: float) -> None:
+        """Simulate `c`, the first of the tail of `w`."""
+        start_s = self._start_s(w, c, ready_s)
+        self._place_on(w, c, start_s, self._run_s(w, c, start_s))
 
     def _run_s(self, w: _WorkerState, c: CandidateShard, start_s: float) -> float:
         """The predicted duration of `c` on `w`, infinite where its memory never lets it start. A
@@ -3957,7 +3963,8 @@ class _Placement:
         """Record one chosen placement once, for the candidates placed after it."""
         end_s = start_s + run_s
         if not math.isinf(end_s):
-            self._memory_walk(w).add(_WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name), family=c.key_family))
+            _timed(self.fn_ms, "memory_walk", self._memory_walk(w).add,
+                   _WorkEnd(end_s, c.item_on(w.name), candidate_mapped(c, worker=w.name), family=c.key_family))
             bisect.insort(self._core_ends(w), (end_s, c.est_on(w.name).cores))
             self._host_changed(w)
 
@@ -3974,7 +3981,7 @@ class _Placement:
         would then decide the shards that need exactly what is free."""
         got = self.free_cores.get(w.host)
         if got is None:
-            got = self.free_cores[w.host] = list(itertools.accumulate(
+            got = self.free_cores[w.host] = _timed(self.fn_ms, "core_sums", list, itertools.accumulate(
                 map(operator.itemgetter(1), self._core_ends(w)),
                 initial=w.cpu_avail_raw - self.placed_cores.get(w.host, 0.0)))
         return got
@@ -4317,7 +4324,7 @@ class _Placement:
                 # order, and it waits there for the builds it needs (an instance's builds before it).
                 bound = self.workers_by_host.get(c.target)
                 if bound is not None and bound.ineligible_reason(c, c.target) is None:
-                    ready_s, missing, _ = self._ready_s(c, bound)
+                    ready_s, missing, _ = _timed(self.fn_ms, "ready_times", self._ready_s, c, bound)
                     if math.isinf(ready_s):
                         self.plan.res.build_failed.append(key)
                         self.plan.res.blocked_reasons[key] = "host-build-failed"
@@ -4351,7 +4358,7 @@ class _Placement:
             replay: dict[str, float] = {}  # per host: the replay still to ask for there
             in_tail = False
             # All ready times first: a pack asked for may simulate the tail of its host (`_pack_s`).
-            ready = {w.host: self._ready_s(c, w) for w in hosts}
+            ready = {w.host: _timed(self.fn_ms, "ready_times", self._ready_s, c, w) for w in hosts}
             for w in hosts:
                 ready_s, missing, replay[w.host] = ready[w.host]
                 if len(hosts) == 1 and self._is_tail(w):
@@ -4430,6 +4437,8 @@ class _Placement:
                 "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()},
                 **({"replay_s": {h: _secs(s) for h, s in replay.items() if s > 0}} if any(replay.values()) else {}),
                 **({"least": least} if least else {})}
+        if self.fn_ms is not None:
+            self.fn_ms["tail_left"] = [0.0, 0.0, sum(map(len, self.tails.values()))]
         self.plan.res.placed = self.targets
         for (job_id, sid), where in self.targets.items():
             specs = self._facts(job_id)[0]
@@ -4460,12 +4469,13 @@ class _Placement:
             self.plan.pool_cands = [c for c in self.plan.pool_cands if (c.job_id, c.shard_id) not in unplaceable]
 
 
-def _timed(fn_ms: dict[str, list[float]] | None, name: str, fn: Callable[..., Any], *args: Any) -> Any:
-    """`fn(*args)`; its time is added to `fn_ms[name]` (`plan(fn_ms=...)`)."""
+def _timed(fn_ms: dict[str, list[float]] | None, name: str, fn: Callable[..., Any], /, *args: Any,
+           **kwargs: Any) -> Any:
+    """`fn(*args, **kwargs)`; its time is added to `fn_ms[name]` (`plan(fn_ms=...)`)."""
     if fn_ms is None:
-        return fn(*args)
+        return fn(*args, **kwargs)
     wall, cpu = time.perf_counter(), time.thread_time()
-    got = fn(*args)
+    got = fn(*args, **kwargs)
     into = fn_ms.setdefault(name, [0.0, 0.0, 0])
     into[0] += 1000.0 * (time.perf_counter() - wall)
     into[1] += 1000.0 * (time.thread_time() - cpu)
@@ -4515,24 +4525,28 @@ def plan(
     window: only then the last runs of a command alone say that no host can hold it.
     `planned`: for the log only, the host each waiting shard was last placed on, by `(job id, shard
     id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
-    `fn_ms`: for the log only, filled with the time of the plan's longest functions: by name, the
-    wall-clock and this thread's CPU milliseconds and the number of calls. No decision reads it."""
+    `fn_ms`: for the log only, filled with the time of the plan's longest functions and their parts
+    (docs/queue.md, "Host CPU in the tick event"): by name, the wall-clock and this thread's CPU
+    milliseconds and the number of calls. No decision reads it."""
+    if fn_ms is not None and estimate is not None:
+        estimate = functools.partial(_timed, fn_ms, "estimates", estimate)
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
                  hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, reached=reached, hosts_away=hosts_away,
                  rooms_watched=rooms_watched)
-    p._candidates()
+    _timed(fn_ms, "candidates", p._candidates)
     if not p.candidates:
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)
         return p.res
-    p._admission()
-    p._drop_too_large()
-    placement = _Placement(p, planned or {})
+    _timed(fn_ms, "admission", p._admission)
+    _timed(fn_ms, "drop_too_large", p._drop_too_large)
+    placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, fn_ms=fn_ms)
     _timed(fn_ms, "_Placement.run", placement.run)
     held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
     if held is not None:
         placement.hold(held)
     _timed(fn_ms, "_fair_share", p._fair_share, held, shadow_time)
-    p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, p.res.placed, p.host_why, p._usable)
+    p.res.host_waits = _timed(fn_ms, "host_waits", _host_waits_summary, p.ready_cands, p.worker_states, p.res,
+                              p.res.placed, p.host_why, p._usable)
     return p.res
 
 

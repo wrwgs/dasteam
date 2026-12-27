@@ -476,6 +476,20 @@ class TestSeededPlans(unittest.TestCase):
             "admission not monotone": 1, "marked at once": 500}.items() if seen[what] < least}
         self.assertEqual(few, {}, dict(seen))
 
+    def test_the_timers_change_no_plan(self) -> None:
+        """A plan with its functions timed is the one without; each part's calls are what it did."""
+        cases = [lambda seed=seed: case(seed) for seed in range(60)] + [lambda: one_host_backlog(600), lambda: backlog(300)]
+        seen: collections.Counter[str] = collections.Counter()
+        for i, make in enumerate(cases):
+            fn_ms: dict[str, list[float]] = {}
+            with self.subTest(case=i):
+                self.assertEqual(decided(plan(**make(), fn_ms=fn_ms)), decided(plan(**make())))
+            for name, (wall, cpu, calls) in fn_ms.items():
+                self.assertGreaterEqual(min(wall, cpu), 0.0)
+                seen[name] += int(calls)
+        for name in ("estimates", "ready_times", "memory_walk", "core_sums", "memory_search", "tail", "tail_left"):
+            self.assertGreater(seen[name], 0, name)
+
     def test_why_no_host_takes_a_shard_is_a_label_only(self) -> None:
         """What `_Plan._no_host_reason` says decides nothing: with any other word in its place, every
         other result is the same. A placed shard has a host that may run it, so it never waits for
