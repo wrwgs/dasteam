@@ -28,8 +28,9 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.queue import dispatcher as dispatcher_mod
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
+from dasteam.queue.calibration import Calibrator
 from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
-from dasteam.queue.predictor import default_estimate, weights_path
+from dasteam.queue.predictor import ModelPredictor, default_estimate, weights_path
 from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
@@ -38,6 +39,7 @@ from dasteam.queue.estimator import model_tokens
 from dasteam.queue.workload_model import LEGACY_PREFIX, model_profile
 from dasteam.store.db import LocalStore
 from cluster import Cluster
+from old_weights import rewrite_as
 
 QUEUE = "default"
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
@@ -512,6 +514,87 @@ class TestDeclaredMemory(unittest.TestCase):
         tiny = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 0.1, 0.2)
         m = model_plan_estimate(tiny, tiny, {**spec, "mem_gib": None}, History())
         self.assertEqual((m.typical_gib, m.bound_gib), (0.25, 0.5))  # the floors
+
+
+class TestOutOfRange(unittest.TestCase):
+    """An output above the range the model was fitted to is no answer: its figure is the history's."""
+
+    SPEC = {"key_exact": "p|tool x", "key_family": "p|tool", "mem_gib": None, "expected_s": 30.0, "cores": 1}
+    # a command whose runs took 3.5 s on 1.5 cores and held 1.5 GiB (the history says what it needs)
+    RUNS = History([{"key_exact": "p|tool x", "key_family": "p|tool", "anon_gib": 1.5, "mean_cores": 1.5, "wall_s": 3.5,
+                     "exit_code": 0} for _ in range(5)])
+    WILD = (538.0, 2100.0, 14.0, 4_989_948.0, 2_499_691_172.0, 121_715_416_456.0, 40.0, 90.0)
+
+    def test_each_output_out_of_range_gives_its_figure_from_the_history(self) -> None:
+        default = default_plan_estimate(self.RUNS, self.SPEC)
+        mem = self.RUNS.mem_mean_gib(self.RUNS.memory_key(self.SPEC), self.SPEC["key_family"])
+        every = model_plan_estimate(self.WILD, self.WILD, self.SPEC, self.RUNS)
+        self.assertEqual((every.expected_s, every.cores, every.typical_gib), (2_499_691_172.0, 14.0, 40.0))  # as before
+        for k in range(8):
+            ok = tuple(i != k for i in range(8))
+            got = model_plan_estimate(self.WILD, self.WILD, self.SPEC, self.RUNS, None, ok)
+            self.assertEqual(got.expected_s, default.expected_s if k == 4 else every.expected_s, k)
+            self.assertEqual(got.cores, default.cores if k == 2 else every.cores, k)
+            if k in (6, 7):  # the peak: the memory is the history's, as with `memory_predictor = "history"`
+                self.assertEqual((got.typical_gib, got.bound_gib, got.mean_gib, got.src),
+                                 (default.typical_gib, default.bound_gib, default.mean_gib, "model (history memory)"), k)
+            else:
+                self.assertEqual((got.typical_gib, got.bound_gib), (every.typical_gib, every.bound_gib), k)
+                self.assertEqual(got.mean_gib, mem if k == 0 else every.mean_gib, k)
+        none = model_plan_estimate(self.WILD, self.WILD, self.SPEC, self.RUNS, None, (False,) * 8)
+        self.assertEqual((none.expected_s, none.cores, none.typical_gib, none.bound_gib, none.mean_gib),
+                         (default.expected_s, default.cores, default.typical_gib, default.bound_gib, default.mean_gib))
+        self.assertNotEqual(default.expected_s, every.expected_s)
+        self.assertEqual(model_plan_estimate(self.WILD, self.WILD, self.SPEC, self.RUNS, None, (True,) * 8), every)
+
+    @staticmethod
+    def _growing() -> list[float]:
+        """Parameters whose every output grows with the sum of the command's token vectors, as the
+        outputs of a trained model do over the commands it has seen: the more tokens, the more of each."""
+        value = {"tokens": 0.1, "w1": 0.1, "w2": 0.2, "w3": 0.05}
+        out: list[float] = []
+        for name, n in TINY.sections():
+            out += [struct.unpack("<f", struct.pack("<f", value.get(name, 0.0)))[0]] * n
+        return out
+
+    def _weights(self, td: str, limits: Any, version: int = 9) -> ModelWeights:
+        path = Path(td) / "w.bin"
+        write_weights(path, TINY, self._growing(), written_at=1.0, steps=3, limits=limits)
+        if version == 8:
+            rewrite_as(path, 8)
+        w = ModelWeights(path)
+        self.addCleanup(w.close)
+        return w
+
+    def test_a_1440_token_command_is_planned_from_the_history_and_a_short_one_as_before(self) -> None:
+        long = [f"legacy:module-{i}" for i in range(1440)]
+        short = ["legacy:lake", "legacy:build"]
+        default = (2.0, 4.0, 1.0, 60.0)
+        with tempfile.TemporaryDirectory() as td:
+            free = self._weights(td, None)
+            rolls = {n: free.roll(t, None, [], "w", default, None) for n, t in (("long", long), ("short", short))}
+            # a range that holds the short roll's outputs and not the long one's: what the trainer's would
+            limits = [math.log1p(max(0.0, v)) + 0.5 for v in rolls["short"]]
+            self.assertTrue(all(free.answered(rolls["short"])))
+            for v, m in zip(rolls["long"], limits):
+                self.assertGreater(math.log1p(max(0.0, v)), m)
+            ranged = self._weights(td, limits)
+            old = self._weights(td, None, 8)
+            self.assertEqual(ranged.answered(rolls["short"]), (True,) * 8)
+            self.assertEqual(ranged.answered(rolls["long"]), (False,) * 8)
+            est = {}
+            for name, w in (("free", free), ("ranged", ranged), ("old", old)):
+                pred = ModelPredictor(w, self.RUNS, Calibrator(), 10.0)
+                est[name] = {n: pred.from_roll(w.roll(t, None, [], "w", default, None), self.SPEC)
+                             for n, t in (("long", long), ("short", short))}
+            history = default_plan_estimate(self.RUNS, self.SPEC)
+            long_est = est["ranged"]["long"]
+            self.assertEqual((long_est.expected_s, long_est.cores, long_est.typical_gib, long_est.bound_gib),
+                             (history.expected_s, history.cores, history.typical_gib, history.bound_gib))
+            self.assertEqual((history.expected_s, history.cores), (3.5, 1.5))  # what its runs took
+            self.assertGreater(est["free"]["long"].expected_s, 1e6)  # not what the unbounded model says
+            self.assertEqual(est["ranged"]["short"], est["free"]["short"])  # inside the range: bit for bit
+            self.assertEqual(est["old"], est["free"])  # a version 8 file: unchanged, as unbounded
 
 
 class TestRolls(unittest.TestCase):

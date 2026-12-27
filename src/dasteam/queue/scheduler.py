@@ -2025,7 +2025,7 @@ class HistoryPart:
 
 
 def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History,
-                        part: HistoryPart | None = None) -> PlanEstimate:
+                        part: HistoryPart | None = None, answered: Sequence[bool] | None = None) -> PlanEstimate:
     """The plan estimate from the model's calibrated roll `pred` (a P: memory, memory high, CPU, CPU
     high, remaining s, remaining high s, peak, peak high) made of its raw roll `raw`: the typical
     peak P[6] and as the reservation the command's spread on it (`History.shard_reservation_gib`;
@@ -2038,18 +2038,29 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     memory numbers and caps that reservation by this combined bound: the model was fitted
     to combined peaks, and a private peak cannot exceed the overall peak. The charge key is
     the git checkout, or the job workspace when `cwd` is outside one.
-    `part`: what it takes from `history` alone, when the caller has read it already."""
+    `part`: what it takes from `history` alone, when the caller has read it already.
+    `answered`: whether each of the model's 8 outputs is an answer (`ModelWeights.answered`: a quantity's
+    two outputs, both within the range it was fitted to; None: all are). A figure made of one that is not is the history's, as
+    where there is no model: the expected seconds (P[4]) and the cores (P[2]) those of `History.shard_estimate`,
+    the mean memory (P[0]) the history's mean, and the peaks (P[6], P[7]) the history's memory as for
+    `memory_predictor = "history"`."""
     if part is None:
         part = HistoryPart.of(history, spec)
+    ok = (True,) * len(pred) if answered is None else tuple(answered)
     memory = part.memory
+    if memory is None and not (ok[6] and ok[7]):
+        memory = _history_memory(history, spec, "model (history memory)")
     if memory is None:
         typical = max(0.25, float(pred[6]))
         reserved = history.shard_reservation_gib(spec, typical)
         bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
         typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
         bound = max(bound, history.censored_floor_gib(spec))
-        memory = _memory_fields(history, spec, typical, bound, float(pred[0]), "model")
-    return PlanEstimate(cores=max(float(pred[2]), part.measured_cores), expected_s=float(pred[4]),
+        mean = float(pred[0]) if ok[0] else history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+        memory = _memory_fields(history, spec, typical, bound, mean, "model")
+    default_s, default_cores = history.shard_estimate(spec) if not (ok[2] and ok[4]) else (0.0, 0.0)
+    return PlanEstimate(cores=max(float(pred[2]), part.measured_cores) if ok[2] else default_cores,
+                        expected_s=float(pred[4]) if ok[4] else default_s,
                         raw=tuple(float(v) for v in raw), **memory)
 
 

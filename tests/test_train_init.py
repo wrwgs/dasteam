@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import math
 import random
 import tempfile
 import unittest
@@ -20,12 +21,13 @@ from pathlib import Path
 from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog, QueueTrainLog
-from dasteam.queue.model_weights import Dims, ModelWeights
+from dasteam.queue.model_weights import HEADER_SIZE, UNBOUNDED, Dims, ModelWeights
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.rundata import log_files, records_from_logs
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
 from dasteam.queue.workload_model import model_tokens
+from old_weights import rewrite_as
 from dasteam.queue.train_status import read_status, status_path
 
 ALLEGRO = MachineNames(coordinators={"qm": "allegro"})  # the queue's runs without a worker ran on allegro
@@ -36,7 +38,7 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch  # noqa: F401
     from dasteam.queue.cli import run_cli
-    from dasteam.train.init import run_train_init, train_init
+    from dasteam.train.init import run_train_init, run_train_range, train_init
     from dasteam.train.model import Trainer, decay_weight
     from dasteam.train.serve import TrainerLock, lock_path
 
@@ -144,6 +146,88 @@ class TestTrainInit(unittest.TestCase):
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("moderato: 10 used, 0 before the event log, 10 excluded", err.getvalue())
         self.assertTrue(weights_path(self.home, "qm").exists())
+
+    def range_(self) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = run_train_range(self.home, self.logs, "qm", ALLEGRO, self.qcfg)
+        return rc, err.getvalue()
+
+    def test_train_range_gives_version_8_weights_their_range_and_changes_nothing_else(self) -> None:
+        rc, err = self.init()
+        self.assertEqual(rc, 0, err)
+        trained = ModelWeights(weights_path(self.home, "qm"))
+        want = trained.limits  # what train-init recorded over the runs it learned from
+        trained.close()
+        path = weights_path(self.home, "qm")
+        kept = rewrite_as(path, 8)  # the live weights: version 8, no range
+        old = path.read_bytes()
+        w = ModelWeights(path)
+        self.assertEqual((w.version, w.limits), (8, None))
+        steps, written, rows = w.steps, w.written_at, dict(w.machine_rows)
+        w.close()
+        rc, err = self.range_()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("allegro: 40 used", err)
+        self.assertIn("moderato: 10 used", err)
+        self.assertIn("version 9 with the range of 50 runs", err)
+        new = path.read_bytes()
+        w = ModelWeights(path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.steps, w.written_at, dict(w.machine_rows)), (9, steps, written, rows))
+        self.assertEqual(w.params(), kept)  # the parameters, equal
+        n = 4 * w.dims.param_count  # and byte for byte
+        self.assertEqual(new[HEADER_SIZE:HEADER_SIZE + n], old[HEADER_SIZE:HEADER_SIZE + n])
+        self.assertEqual(new[HEADER_SIZE + n + 32:], old[HEADER_SIZE + n:])  # the machine names
+        self.assertTrue(w.limits is not None and all(math.isfinite(m) and m > 0 for m in w.limits))
+        self.assertEqual(w.limits, want)  # the range of the same runs, as train-init takes it
+        self.assertEqual(w.limits[0::2], w.limits[1::2])
+        # a trainer resumed from it keeps the range, which a version 8 file would not give it
+        trainer = Trainer(path, exclude=self.qcfg.train_exclude)
+        self.assertEqual(trainer.limits, list(w.limits))
+        # taking it again from the same logs changes nothing
+        rc, _ = self.range_()
+        self.assertEqual((rc, path.read_bytes()), (0, new))
+
+    def test_train_range_refuses_what_it_cannot_do(self) -> None:
+        rc, err = self.range_()  # no weights
+        self.assertEqual(rc, 1)
+        self.assertIn("no weights", err)
+        rc, err = self.init()
+        path = weights_path(self.home, "qm")
+        before = path.read_bytes()
+        with TrainerLock(lock_path(self.home, "qm")):
+            rc, err = self.range_()
+        self.assertEqual(rc, 1)
+        self.assertIn("another trainer holds", err)
+        rewrite_as(path, 7)  # not a version 9 file's parameters
+        old = path.read_bytes()
+        rc, err = self.range_()
+        self.assertEqual(rc, 1)
+        self.assertIn("not changed", err)
+        self.assertEqual(path.read_bytes(), old)
+        path.write_bytes(b"not weights" * 20)
+        rc, err = self.range_()
+        self.assertEqual(rc, 1)
+        self.assertIn("not changed", err)
+        self.assertNotEqual(before, old)
+        path.unlink()
+        empty = Path(self._td.name) / "empty"
+        rc = run_train_range(empty, empty / "logs", "qm", ALLEGRO, self.qcfg)  # no weights, no logs
+        self.assertEqual(rc, 1)
+
+    def test_cli_train_range(self) -> None:
+        (self.home / "config.toml").write_text('[queue]\nlocal_name = "allegro"\n')
+        self.init()
+        rewrite_as(weights_path(self.home, "qm"), 8)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = run_cli(["--home", str(self.home), "--queue", "qm", "train-range"])
+        self.assertEqual(rc, 0, err.getvalue())
+        w = ModelWeights(weights_path(self.home, "qm"))
+        self.addCleanup(w.close)
+        self.assertEqual(w.version, 9)
+        self.assertNotEqual(w.limits, UNBOUNDED)
 
     def test_a_tagged_run_trains_the_one_model_from_the_logs(self) -> None:
         spec = {"profile": "example|route", "key_workload": "workload:v1:new", "key_exact": "profile:example|route|x",
