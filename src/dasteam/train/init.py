@@ -36,6 +36,7 @@ activations: 42 inputs, 2 x 48 hidden, 8 outputs). Threads: the queue's `train_t
 
 from __future__ import annotations
 
+import math
 import random
 import sys
 import time
@@ -48,12 +49,12 @@ from typing import Callable
 from ..config import QueueConfig, exclusion_text
 from ..machine_names import MachineNames
 from ..queue.eventlog import QueueTrainLog
-from ..queue.model_weights import Dims
+from ..queue.model_weights import FORMAT_VERSION, OUTPUTS, Dims, WeightsInvalid, replace_weights, with_limits
 from ..queue.predictor import weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.train_status import TrainStatus, status_path
-from .model import TRAINED_STATUSES, Trainer, decay_weight
+from .model import TRAINED_STATUSES, Exclusion, Trainer, decay_weight, run_limits
 from .serve import TrainerLock, TrainerRunning, limit_resources, lock_path
 
 EPOCHS = 3
@@ -89,9 +90,10 @@ class Counts:
                 "unfinished": dict(self.unfinished), "no_default": dict(self.no_default), "key_tokens": self.key_tokens}
 
 
-def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float | None, include_unmatched: bool,
-             counts: Counts | None) -> Iterator[RunRecord]:
-    """The runs the first pass learns from (see the module docstring), counted into `counts`."""
+def selected(records: Iterator[RunRecord], trainer: Trainer | Exclusion, covered_from: float | None,
+             include_unmatched: bool, counts: Counts | None) -> Iterator[RunRecord]:
+    """The runs the first pass learns from (see the module docstring; `trainer` or the queue's
+    `Exclusion` says which are excluded), counted into `counts`."""
     for rec in records:
         if trainer.excluded(rec):
             reason = "excluded"
@@ -239,6 +241,53 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, names: MachineNa
             status_of(counts, trainer, now, qcfg.train_half_life_h).write(status_path(home, queue_name), now)
             say(f"{counts.summary()}")
             say(f"weights {wpath}: {trainer.steps} steps")
+    except TrainerRunning as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_train_range(home: Path, logs_dir: Path, queue_name: str, names: MachineNames, qcfg: QueueConfig) -> int:
+    """`queue train-range`: give the queue's weights the trained range of the runs `train-init` would
+    learn from in its logs (`selected`, as `train-init` reads them), without training: the file is
+    rewritten as a version 9 file whose parameters, machine names, step count and time are byte for
+    byte those it had (`with_limits`), and whose limits are the largest `log1p` target of each output
+    over those runs (`run_limits`). For weights of version 8, which has no range and whose trainer
+    would keep it unbounded for ever, and to take the range anew. Under the queue's trainer lock
+    (refused while `train-serve` runs); reads the logs read-only. Prints the limits and what they are
+    in each quantity's units."""
+    say = lambda line: print(f"queue {queue_name}: train-range: {line}", file=sys.stderr, flush=True)  # noqa: E731
+    wpath = weights_path(home, queue_name)
+    try:
+        with TrainerLock(lock_path(home, queue_name)):
+            limit_resources(qcfg)
+            if not wpath.exists():
+                print(f"queue: train-range: no weights at {wpath}: nothing to give a range", file=sys.stderr)
+                return 1
+            try:
+                archive = logs_dir / "archive"
+                events = log_files(logs_dir / f"queue-{queue_name}.jsonl", archive)
+                series = log_files(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
+                covered_from = first_t(events)
+                counts = Counts()
+                limits = [0.0] * OUTPUTS
+                for rec in selected(records_from_logs(events, series, names, queue_name), Exclusion(qcfg.train_exclude),
+                                    covered_from, False, counts):
+                    got = run_limits(rec)
+                    if got is not None:
+                        limits = [max(a, b) for a, b in zip(limits, got)]
+                if not sum(counts.used.values()):
+                    print(f"queue: train-range: no run to take a range from ({counts.summary()}); weights not changed",
+                          file=sys.stderr)
+                    return 1
+                replace_weights(wpath, with_limits(wpath, limits))
+            except (WeightsInvalid, ValueError) as e:
+                print(f"queue: train-range: weights {wpath}: {e}; not changed", file=sys.stderr)
+                return 1
+            say(f"{counts.summary()}")
+            say(f"weights {wpath}: version {FORMAT_VERSION} with the range of {sum(counts.used.values())} runs: "
+                + ", ".join(f"{name} {math.expm1(limits[i]):.4g}" for i, name in
+                            ((0, "memory GiB"), (2, "cores"), (4, "remaining s"), (6, "peak GiB"))))
     except TrainerRunning as e:
         print(f"queue: {e}", file=sys.stderr)
         return 1

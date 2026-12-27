@@ -1280,6 +1280,9 @@ def build_parser() -> StrictQueueParser:
     pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pti.add_argument("--include-unmatched", action="store_true",
                      help="also learn from runs that started before the event log (with no neighbours)")
+    ptr = sub.add_parser("train-range", help="give the queue's weights the trained range of the runs of its logs, "
+                                             "without training (parameters unchanged; needs the extra "
+                                             "dasteam[train]; refused while train-serve runs)")
     pte = sub.add_parser("train-eval", help="score a training setting on the most recent runs of the queue's logs, "
                                             "read-only (needs the extra dasteam[train])")
     pte.add_argument("--half-life", type=float, default=None,
@@ -2123,7 +2126,7 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 
 def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
-    """`train-serve`, `train-init`, `train-eval`. The logs' machine names are read through the
+    """`train-serve`, `train-init`, `train-range`, `train-eval`. The logs' machine names are read through the
     store's renames; train-serve refuses a run-data file made before the newest rename."""
     names = read_names(store)
     if args.cmd == "train-serve":
@@ -2133,13 +2136,15 @@ def cmd_train(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             return 1
     try:  # imports PyTorch: only here
         from ..train.holdout import run_train_eval
-        from ..train.init import run_train_init
+        from ..train.init import run_train_init, run_train_range
         from ..train.serve import run_train_serve
     except ImportError as e:
         print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
         return EX_UNAVAILABLE
     if args.cmd == "train-serve":
         return run_train_serve(config.home, config.logs_dir, qcfg, names, interval_s=args.interval)
+    if args.cmd == "train-range":
+        return run_train_range(config.home, config.logs_dir, queue_name, names, qcfg)
     if args.cmd == "train-eval":
         return run_train_eval(
             Path(args.logs) if args.logs else config.logs_dir, queue_name, names, qcfg,
@@ -2181,6 +2186,7 @@ COMMANDS = {
     "predictor": cmd_predictor,
     "train-serve": cmd_train,
     "train-init": cmd_train,
+    "train-range": cmd_train,
     "train-eval": cmd_train,
 }
 

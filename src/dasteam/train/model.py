@@ -23,7 +23,8 @@ import torch
 from torch import nn
 
 from ..queue.model_weights import (
-    PEAK, PEAK_DIFFS, Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, size_scalars, write_weights,
+    OUTPUTS, PEAK, PEAK_DIFFS, UNBOUNDED, Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs,
+    size_scalars, write_weights,
 )
 from ..queue.workload_model import VOCABULARY, token_terms
 from ..queue.runrecord import RunRecord
@@ -63,6 +64,20 @@ def peak_target(rec: RunRecord, n: int) -> list[float]:
     return out
 
 
+def run_limits(rec: RunRecord) -> list[float] | None:
+    """The largest `log1p` target of each of the 8 outputs over a run's slots (a quantity's two
+    quantiles are fitted to the same target, so its pair of outputs holds one value): the memory
+    (`memory_target`), the CPU, the time the run still had at its first slot (its wall time) and the
+    peak memory over the rest of the run (`peak_target`). The same targets as `ShardModel.targets`,
+    in plain Python, so that `queue train-range` takes them over every run of the logs without a
+    tensor each. None where `ShardModel.run_losses` learns nothing (no series, no default's estimate)."""
+    n = min(len(rec.mem_gib), len(rec.cpu_cores))
+    if n == 0 or rec.interval_s <= 0 or rec.default is None:
+        return None
+    per_quantity = [max(memory_target(rec, n)), max(rec.cpu_cores[:n]), float(rec.wall_s), max(peak_target(rec, n))]
+    return [math.log1p(max(0.0, float(v))) for v in per_quantity for _ in range(2)]
+
+
 def start_weights(n: int) -> list[float]:
     """The weight of each of a run's `n` slots in the loss of what is predicted at a run's start
     (remaining time, peak over the remaining run): the start counts as much as all the other
@@ -87,6 +102,20 @@ def run_default_inputs(rec: RunRecord) -> list[float]:
     if rec.default is None:
         raise ValueError(f"run of {rec.key_exact!r} at {rec.start} has no default estimate")
     return default_inputs(rec.default)
+
+
+class Exclusion:
+    """The runs a queue's `train_exclude` names: by machine, all of its runs (bound None) or those
+    started before the machine's bound."""
+
+    def __init__(self, exclude: Mapping[str, float | None]) -> None:
+        self.exclude = dict(exclude)
+
+    def excluded(self, rec: RunRecord) -> bool:
+        if rec.machine not in self.exclude:
+            return False
+        bound = self.exclude[rec.machine]
+        return bound is None or rec.start < bound
 
 
 class ShardModel(nn.Module):
@@ -203,6 +232,17 @@ class ShardModel(nn.Module):
         losses = self.run_losses(rec)
         return None if losses is None else losses[0]
 
+    @staticmethod
+    def targets(rec: RunRecord, n: int, t: torch.Tensor) -> torch.Tensor:
+        """The `log1p` of what the model learns at each of the run's first `n` slots, starting at
+        seconds `t`: its memory, CPU, remaining time and peak memory over the rest of the run, `[n, 4]`."""
+        return torch.log1p(torch.stack([
+            torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
+            torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
+            (float(rec.wall_s) - t).clamp(min=0.0),
+            torch.tensor(peak_target(rec, n), dtype=torch.float32).clamp(min=0.0),
+        ], 1))
+
     def run_losses(self, rec: RunRecord) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Two losses that share no parameter's gradient: of the network's outputs, and of the peak
         from the history's estimate, which trains its differences alone. Quantile loss of predicting each sample of the run's series from the time it starts
@@ -218,6 +258,7 @@ class ShardModel(nn.Module):
         if n == 0 or rec.interval_s <= 0 or rec.default is None:
             return None
         t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
+        target = self.targets(rec, n, t)
         shard = self.token_sum(rec.tokens)
         if rec.profile:
             shard = shard + self.profiles[bucket(rec.profile, self.dims.profiles)]
@@ -234,12 +275,6 @@ class ShardModel(nn.Module):
         default = torch.tensor(run_default_inputs(rec), dtype=torch.float32).expand(n, -1)
         size = torch.tensor(size_scalars(rec.input_size), dtype=torch.float32).expand(n, -1)
         y, peak = self.net(shard, neigh, t, count, default, size, rec.machine)
-        target = torch.log1p(torch.stack([
-            torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
-            torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
-            (float(rec.wall_s) - t).clamp(min=0.0),
-            torch.tensor(peak_target(rec, n), dtype=torch.float32).clamp(min=0.0),
-        ], 1))  # [n, 4]
         q = torch.tensor([self.dims.q_lo, self.dims.q_hi])
         target = target.repeat_interleave(2, dim=1)  # [n, 8]: each quantity at q_lo, q_hi
         err = target - y
@@ -276,11 +311,13 @@ class ShardModel(nn.Module):
                 off += n
 
 
-def read_params(path: Path) -> tuple[Dims, list[float], int, dict[str, int]]:
-    """(dimensions, parameters, steps, machine rows) of a valid weights file, to resume training from it."""
+def read_params(path: Path) -> tuple[Dims, list[float], int, dict[str, int], list[float]]:
+    """(dimensions, parameters, steps, machine rows, limits) of a valid weights file, to resume training
+    from it. A file without a trained range (before format 9) gives it unbounded: what it was trained on
+    is not known."""
     w = ModelWeights(path)
     try:
-        return w.dims, w.params(), w.steps, dict(w.machine_rows)
+        return w.dims, w.params(), w.steps, dict(w.machine_rows), list(UNBOUNDED if w.limits is None else w.limits)
     finally:
         w.close()
 
@@ -303,6 +340,9 @@ class Trainer:
         self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
         self.steps = 0
+        # Per output the largest `log1p` target the model was fitted to (infinity: unknown, as of weights
+        # resumed from before format 9), widened by every run it learns from; saved with the weights.
+        self.limits: list[float] = [0.0] * OUTPUTS
         self.say = say
         self.switched = False
         self._rowless: set[str] = set()  # machines the full table has no row for
@@ -322,6 +362,7 @@ class Trainer:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]
             self.model.machine_rows = resumed[3]
+            self.limits = resumed[4]
             self.resume_note = f"resumed at step {self.steps}"
             if per_machine and not self.model.dims.per_machine:
                 self.switch_per_machine()
@@ -372,10 +413,7 @@ class Trainer:
 
     def excluded(self, rec: RunRecord) -> bool:
         """Whether `exclude` names the run: its machine's, started before the machine's bound."""
-        if rec.machine not in self.exclude:
-            return False
-        bound = self.exclude[rec.machine]
-        return bound is None or rec.start < bound
+        return Exclusion(self.exclude).excluded(rec)
 
     def step(self, rec: RunRecord) -> float | None:
         """One gradient step on a finished run; its loss before the step, None when skipped."""
@@ -385,8 +423,15 @@ class Trainer:
         losses = self.model.run_losses(rec)
         if losses is None or not math.isfinite(float(losses[0].detach())):
             return None
+        self._widen(rec)
         self._update(*losses)
         return float(losses[0].detach())
+
+    def _widen(self, rec: RunRecord) -> None:
+        """Take the run's targets into the range the model was fitted to (`limits`)."""
+        got = run_limits(rec)
+        if got is not None:
+            self.limits = [max(a, b) for a, b in zip(self.limits, got)]
 
     def _update(self, loss: torch.Tensor, diff_loss: torch.Tensor) -> None:
         """One step: the network's parameters on `loss`, the peak's differences on `diff_loss`, each
@@ -413,6 +458,7 @@ class Trainer:
             self.assign_row(rec.machine)
             x = self.model.run_losses(rec)
             if x is not None and math.isfinite(float(x[0].detach())):
+                self._widen(rec)
                 losses.append(x[0])
                 diff_losses.append(x[1])
                 ws.append(1.0 if weights is None else float(weights[i]))
@@ -432,4 +478,4 @@ class Trainer:
 
     def save(self, now: float) -> None:
         write_weights(self.weights_path, self.model.dims, self.model.params(), written_at=now, steps=self.steps,
-                      machine_rows=self.model.machine_rows)
+                      machine_rows=self.model.machine_rows, limits=self.limits)

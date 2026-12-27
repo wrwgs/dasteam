@@ -141,6 +141,21 @@ moving the checkout, and start it again only once the dispatcher runs the new co
 first write is version 8, which the old code refuses. To return to the old code, restore the backup
 before its trainer and dispatcher start; on a version 8 file its trainer would start afresh.
 
+**Version 9 of the weights format** (the trained range)
+adds per output the largest `log1p` target the model was fitted to ([prediction.md](prediction.md#the-trained-range)). It reads version 8 weights as unbounded, so nothing changes until a range is recorded, and a trainer that resumes a version 8 file keeps it unbounded. The live weights get their range **without a retrain** by `queue train-range`, which rewrites the file as version 9 with the parameters byte for byte the same.
+
+**Who reads the weights file** (all must run the new code before the file is version 9): the dispatcher (`Estimator`, `PredictorSwitch`; also logging the outcome predictions), `queue predictor` (on any host that can read the file), the trainer (`train-serve`, `train-init`, `train-eval`: `Trainer`, `read_params`), and `dasteam rename-machine` (`renamed_machine`, which copies the payload, so it handles version 9). Workers do not read it.
+
+**Order:**
+1. Merge; update the checkout on every host that runs a dispatcher, the trainer or `queue predictor`, and restart the dispatcher and the trainer on the new code. The trainer stays on the version 8 file: nothing changes yet.
+2. Stop the trainer (`dasteam down trainer`; `queue train-range` is refused while `train-serve` holds the trainer lock). Back up `<home>/queue-<queue>-weights.bin`.
+3. On the trainer's host, with the live state as home (the queue's weights and logs: `<home>/queue-default-weights.bin`, `<home>/logs`): `queue --queue default train-range` (`queue --home <home> --queue default train-range` off the default home). Needs PyTorch (a host with the `torch` capability). It reads the event and series logs once, read-only, as `train-init` does (about 25 minutes for 650,000 runs, one core; the trainer is stopped for that long and the dispatcher plans on the last weights, which stay valid for `predictor_max_age_s`), prints the runs it used by machine and the range in each quantity's units, and replaces the file atomically; run again over the same logs it changes nothing.
+4. Start the trainer (`dasteam up trainer`): it resumes the version 9 file with its range and widens it with the runs it learns. The dispatcher reads the new file on its next tick (it compares inode, mtime and size).
+
+**An old reader must never meet a version 9 file.** What each does if it does: the dispatcher of code before version 9 refuses it (`ModelWeights._parse`: `unknown format version 9`; `PredictorSwitch._current` returns `weights invalid: unknown format version 9`) and plans by the history (`PredictorSwitch.predictor` gives the `DefaultPredictor`, and `est.src` `default (weights invalid: ...)`; each tick event says so, once in the log); the model's predictions are not logged beside the outcomes. No shard fails. An old **trainer** meeting it is worse: `Trainer` takes the refusal for an unusable file, starts afresh and the first save replaces the live weights with a new untrained model; so never start an old trainer once the file is version 9 (restore the backup to return to the old code). `queue predictor` of old code says the weights are invalid.
+
+The weights' time (`written_at`) is unchanged by the rewrite, so the dispatcher's age limit (`predictor_max_age_s`) counts from the trainer's last write before the stop: start the trainer again within it.
+
 **A change of the model's weights format** (its version in `model_weights.py`) that the new code
 cannot read across makes the old weights invalid, so the plan uses the default until new
 ones are trained and calibrated (`est.src` says so in each tick). With the steps above: back up the weights and the trainer's status files

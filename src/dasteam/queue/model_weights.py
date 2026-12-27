@@ -46,7 +46,7 @@ the parameters as float32 in this order: token table `buckets x embed`, profile 
 `profiles x embed`, machine table `machines x machine_dim` (unused, zero, in a machine-generic
 model), `w1` (`hidden x inputs`, row per
 hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`, the differences' `w3` (`PEAK_DIFFS x
-hidden`) and `b3`; then the machine names, a JSON object
+hidden`) and `b3`, from version 9 the `limits` (`OUTPUTS` float32); then the machine names, a JSON object
 `{name: row of the machine table}`, absent when no machine has a row. The dimensions are read from the header,
 so a resized model is a new file, not a code change. Format version 2 added the flags, version
 3 the peak output, version 4 the default's estimate as input, version 5 the input size as input
@@ -58,8 +58,13 @@ from it, so a version 5 file is never read with version 6 tokens, and the defaul
 until the trainer writes a new one. Version 7 added the machine names; a version 6 file, the same
 without them, is read as one in which no machine has a row. Version 8 added the differences `w3`
 and `b3`; an older file, the same without them, is read with zero ones: its memory, CPU and
-remaining time are unchanged, its peak is the history's estimate. Readers map the file read-only; the
-trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
+remaining time are unchanged, its peak is the history's estimate. Version 9 added the trained range:
+after the parameters, one float32 per output, the largest `log1p` target the trainer fitted that output
+to (`limits`; infinity: unbounded). An output above its maximum is outside what the model was fitted
+to and is not an answer (`ModelWeights.answered`): the caller plans that figure from the history, then
+the default, as when there is no model. A version 8 file has no range and reads as unbounded. Readers
+map the file read-only; the trainer, its one writer, replaces it whole (`write_weights`: write, fsync,
+rename).
 """
 
 from __future__ import annotations
@@ -78,9 +83,10 @@ from typing import Any, Mapping, Sequence
 from .workload_model import token_terms
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 8
+FORMAT_VERSION = 9
 OLDEST_VERSION = 6  # the oldest version read: without the machine names and the differences
 DIFFS_VERSION = 8  # the first version with the differences (`PEAK_DIFFS`)
+LIMITS_VERSION = 9  # the first version with the trained range (`ModelWeights.limits`)
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
 # outputs, flags, q_lo, q_hi, written_at, steps, length of the parameters, SHA-256 of all after the
@@ -205,27 +211,34 @@ def size_scalars(size: InputSize) -> list[float]:
     return [math.log1p(max(0, files)), math.log1p(max(0, nbytes) / MIB), 0.0]
 
 
-def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int,
-                  machine_rows: Mapping[str, int] | None = None) -> None:
-    """Replace the weights file at `path` whole: header, `params` (all blocks, in file order) and
-    `machine_rows` (machine name -> its row of the machine table), written to a temporary file
-    beside it, synced, and renamed over it."""
-    if len(params) != dims.param_count:
-        raise ValueError(f"{len(params)} parameters for dimensions needing {dims.param_count}")
-    names = json.dumps(dict(machine_rows), sort_keys=True).encode() if machine_rows else b""
-    if names and _machine_rows(names, dims.machines) is None:
-        raise ValueError(f"bad machine rows {machine_rows} for a table of {dims.machines}")
-    payload = struct.pack(f"<{len(params)}f", *params)
-    header = _HEADER.pack(MAGIC, FORMAT_VERSION, HEADER_SIZE, dims.buckets, dims.embed, dims.profiles,
-                          dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs, dims.flags,
-                          dims.q_lo, dims.q_hi, float(written_at), int(steps), len(payload),
-                          hashlib.sha256(payload + names).digest(), len(names))
+UNBOUNDED = (math.inf,) * OUTPUTS  # the limits of a model without a trained range
+
+
+def float32_up(v: float) -> float:
+    """The least float32 value that is at least `v` (a limit is stored in float32 and must not be
+    rounded below the target it holds)."""
+    f = struct.unpack("<f", struct.pack("<f", v))[0]
+    if f >= v or math.isnan(f):
+        return f
+    bits = struct.unpack("<I", struct.pack("<f", f))[0]
+    return struct.unpack("<f", struct.pack("<I", bits + 1 if f >= 0.0 else bits - 1))[0]
+
+
+def _limits_bytes(limits: Sequence[float]) -> bytes:
+    """`limits` as the file holds them, each rounded up to float32 (`float32_up`); ValueError unless
+    there are `OUTPUTS` values, none below 0 (also refuses NaN)."""
+    if len(limits) != OUTPUTS or not all(v >= 0.0 for v in limits):
+        raise ValueError(f"limits {tuple(limits)}: need {OUTPUTS} values, none below 0")
+    return struct.pack(f"<{OUTPUTS}f", *(float32_up(float(v)) for v in limits))
+
+
+def replace_weights(path: Path, data: bytes) -> None:
+    """Replace the weights file at `path` whole with `data`: written to a temporary file beside it,
+    synced, and renamed over it, so a reader sees the old file or the new, never a part."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with open(tmp, "wb") as f:
-        f.write(header.ljust(HEADER_SIZE, b"\0"))
-        f.write(payload)
-        f.write(names)
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -234,6 +247,51 @@ def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int,
+                  machine_rows: Mapping[str, int] | None = None, limits: Sequence[float] | None = None) -> None:
+    """Replace the weights file at `path` whole: header, `params` (all blocks, in file order),
+    the `limits` (per output the largest `log1p` target it was fitted to; None: unbounded) and
+    `machine_rows` (machine name -> its row of the machine table), written to a temporary file
+    beside it, synced, and renamed over it."""
+    if len(params) != dims.param_count:
+        raise ValueError(f"{len(params)} parameters for dimensions needing {dims.param_count}")
+    limit_bytes = _limits_bytes(UNBOUNDED if limits is None else limits)
+    names = json.dumps(dict(machine_rows), sort_keys=True).encode() if machine_rows else b""
+    if names and _machine_rows(names, dims.machines) is None:
+        raise ValueError(f"bad machine rows {machine_rows} for a table of {dims.machines}")
+    payload = struct.pack(f"<{len(params)}f", *params) + limit_bytes
+    header = _HEADER.pack(MAGIC, FORMAT_VERSION, HEADER_SIZE, dims.buckets, dims.embed, dims.profiles,
+                          dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs, dims.flags,
+                          dims.q_lo, dims.q_hi, float(written_at), int(steps), len(payload),
+                          hashlib.sha256(payload + names).digest(), len(names))
+    replace_weights(path, header.ljust(HEADER_SIZE, b"\0") + payload + names)
+
+
+def with_limits(path: Path, limits: Sequence[float]) -> bytes:
+    """The bytes of the weights file at `path` as a version 9 file holding `limits`, everything else
+    byte for byte the same: the header (its version, the length of the parameters and the checksum
+    changed), the parameters, the machine names; so the model answers exactly as before and a
+    range is added to it (`queue train-range`). A file of version 9 has its limits replaced. Raises
+    WeightsInvalid for a file that is not valid weights or is older than version 8 (which lacks the
+    peak's differences, so its parameters are not a version 9 file's), and ValueError for bad limits."""
+    new = _limits_bytes(limits)
+    w = ModelWeights(path)
+    try:
+        version = w.version
+    finally:
+        w.close()
+    if version < DIFFS_VERSION:
+        raise WeightsInvalid(f"format version {version} has no peak differences: it cannot be given a range")
+    raw = Path(path).read_bytes()
+    fields = list(_HEADER.unpack_from(raw, 0))
+    n_old = OUTPUTS if version >= LIMITS_VERSION else 0
+    params = raw[HEADER_SIZE:HEADER_SIZE + fields[16] - 4 * n_old]
+    names = raw[HEADER_SIZE + fields[16]:]
+    payload = params + new
+    fields[1], fields[16], fields[17] = LIMITS_VERSION, len(payload), hashlib.sha256(payload + names).digest()
+    return _HEADER.pack(*fields).ljust(HEADER_SIZE, b"\0") + payload + names
 
 
 def renamed_machine(path: Path, old: str, new: str) -> bytes | None:
@@ -312,7 +370,8 @@ class ModelWeights:
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
             raise WeightsInvalid(f"bad dimensions {dims}")
         count = dims.param_count_of(version)
-        if payload_len != 4 * count or size != HEADER_SIZE + payload_len + names_len:
+        n_limits = OUTPUTS if version >= LIMITS_VERSION else 0
+        if payload_len != 4 * (count + n_limits) or size != HEADER_SIZE + payload_len + names_len:
             raise WeightsInvalid(f"payload of {size - HEADER_SIZE} bytes does not fit dimensions {dims}")
         if hashlib.sha256(self._map[HEADER_SIZE:]).digest() != digest:
             raise WeightsInvalid("bad checksum")
@@ -322,6 +381,10 @@ class ModelWeights:
         self.dims = dims
         self.version = int(version)
         self._count = count  # parameters in the file
+        # Per output the largest `log1p` the trainer fitted it to (infinity: no bound); None in a file
+        # before `LIMITS_VERSION`, which has no range.
+        self.limits: tuple[float, ...] | None = (
+            struct.unpack_from(f"<{OUTPUTS}f", self._map, HEADER_SIZE + 4 * count) if n_limits else None)
         self.machine_rows = rows  # machine name -> its row of the machine table
         self.written_at = float(written_at)
         self.steps = int(steps)
@@ -363,6 +426,22 @@ class ModelWeights:
             for k in range(self.dims.embed):
                 acc[k] += row[k] * weight
         return acc
+
+    def answered(self, outputs: Sequence[float]) -> tuple[bool, ...]:
+        """Whether each of the 8 `outputs` (a roll's or a prediction's values, in their units) is an
+        answer. A quantity is answered only when both its quantiles are within the range they were
+        fitted to (`limits`; `log1p` at most the maximum): with the high quantile of a quantity beyond
+        anything the model has seen (4,989,948 cores), the median of the same quantity is no answer
+        either. The quantities are the pairs (0, 1) memory, (2, 3) CPU, (4, 5) remaining time and
+        (6, 7) peak memory, and both outputs of a pair give the same answer. One above its maximum is
+        no answer however near the maximum it is: the caller takes what it takes where there is no
+        model. All are answers without a range (a file before `LIMITS_VERSION`, or an unbounded one)."""
+        if len(outputs) != OUTPUTS:
+            raise ValueError(f"{len(outputs)} outputs, not {OUTPUTS}")
+        if self.limits is None:
+            return (True,) * OUTPUTS
+        within = [math.log1p(max(0.0, float(v))) <= m for v, m in zip(outputs, self.limits)]
+        return tuple(within[i - i % 2] and within[i - i % 2 + 1] for i in range(OUTPUTS))
 
     def machine_vector(self, machine: str) -> tuple[float, ...]:
         """The machine's input vector: its learned row per machine, zero for a machine without a row

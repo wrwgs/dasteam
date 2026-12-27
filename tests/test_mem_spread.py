@@ -23,6 +23,13 @@ SPEC_C = {"key_exact": "p|tool c", "key_family": "p|tool", "expected_s": 30.0, "
 ROLL = (3.0, 4.4, 1.0, 1.0, 30.0, 30.0, 4.0, 4.4)
 
 
+class Unbounded:
+    """The weights of a model with no trained range: every output is an answer."""
+
+    def answered(self, outputs: object) -> tuple[bool, ...]:
+        return (True,) * 8
+
+
 def _row(i: int, key: str, fam: str, peak: float, typ: float | None, censored: bool = False) -> dict:
     return {"id": i, "queue_name": "q", "key_exact": key, "key_family": fam, "anon_gib": peak, "mean_gib": None,
             "mean_cores": 1.0, "wall_s": 10.0, "exit_code": MEMORY_KILL_EXIT if censored else 0,
@@ -65,7 +72,7 @@ class TestKillWidensTheBound(unittest.TestCase):
         self.kill = _row(9000, "p|tool c", "p|tool", 9.0, 4.0, censored=True)
 
     def _model(self, history: History):
-        return ModelPredictor(None, history, Calibrator(), 0.0).from_roll(ROLL, SPEC_C)  # type: ignore[arg-type]
+        return ModelPredictor(Unbounded(), history, Calibrator(), 0.0).from_roll(ROLL, SPEC_C)  # type: ignore[arg-type]
 
     def test_a_kill_widens_its_commands_bound_and_leaves_its_typical(self) -> None:
         before, after = History(self.base), History([*self.base, self.kill])
@@ -488,7 +495,7 @@ class TestFallbackChain(unittest.TestCase):
         h = History(rows)
         self.assertIsNone(h.mem_spread("p|tool c", "p|tool"))
         self.assertIsNone(h.mem_reservation_gib("p|tool c", "p|tool", 4.0))
-        self.assertEqual(ModelPredictor(None, h, Calibrator(), 0.0).from_roll(ROLL, SPEC_C).bound_gib, 4.4)  # type: ignore[arg-type]
+        self.assertEqual(ModelPredictor(Unbounded(), h, Calibrator(), 0.0).from_roll(ROLL, SPEC_C).bound_gib, 4.4)  # type: ignore[arg-type]
 
 
 class TestExceedanceTarget(unittest.TestCase):

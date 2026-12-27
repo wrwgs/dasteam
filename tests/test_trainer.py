@@ -21,7 +21,7 @@ from unittest import mock
 from dasteam.machine_names import MachineNames
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
-from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
+from dasteam.queue.model_weights import UNBOUNDED, Dims, ModelWeights, float32_up, write_weights
 from old_weights import rewrite_as
 from dasteam.queue.predictor import ModelPredictor, PredictorSwitch, ShardQuery, weights_path
 from dasteam.queue.runrecord import Neighbour, RunRecord
@@ -36,7 +36,7 @@ if HAVE_TORCH:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
-    from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, start_weights
+    from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, run_limits, start_weights
     from dasteam.train import serve as serve_module
     from dasteam.train.serve import (ReplayPool, StoreFollower, TrainerLock, TrainerRunning, lock_path, resumed_status,
                                      serve, weighted_sample)
@@ -351,7 +351,7 @@ class TestTrainer(unittest.TestCase):
             self.assertGreater(abs(diff), 1e-3)
             self.assertAlmostEqual(math.log1p(value) - math.log1p(base), diff, delta=TOLERANCE)
 
-    def test_the_trainer_resumes_a_version_7_file_and_writes_version_8(self) -> None:
+    def test_the_trainer_resumes_a_version_7_file_and_writes_version_9(self) -> None:
         self._generic_weights(7)
         w = ModelWeights(self.path)
         kept = w.params()
@@ -364,7 +364,82 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(self._outputs("mac1"), before)
         w = ModelWeights(self.path)
         self.addCleanup(w.close)
-        self.assertEqual((w.version, w.steps, w.params()), (8, 20, kept))
+        self.assertEqual((w.version, w.steps, w.params()), (9, 20, kept))
+        self.assertEqual(w.limits, UNBOUNDED)  # a file without a trained range gives no bound
+
+    @staticmethod
+    def _targets(rec: RunRecord) -> list[float]:
+        """The largest `log1p` target of each output of a run, from the definitions in plain Python:
+        memory (`memory_target`), CPU, the time left at the first slot, the peak (`peak_target`)."""
+        n = min(len(rec.mem_gib), len(rec.cpu_cores))
+        per_quantity = [math.log1p(max(memory_target(rec, n))), math.log1p(max(rec.cpu_cores[:n])),
+                        math.log1p(rec.wall_s), math.log1p(max(peak_target(rec, n)))]
+        return [v for v in per_quantity for _ in range(2)]
+
+    def test_the_trainer_records_the_range_its_runs_were_fitted_to_and_saves_it(self) -> None:
+        rng = random.Random(5)
+        small, big = _run("test", rng), _run("build", rng)
+        trainer = Trainer(self.path, seed=0)
+        self.assertEqual(trainer.limits, [0.0] * 8)
+        trainer.consume([small])
+        for got, want in zip(trainer.limits, self._targets(small)):
+            self.assertAlmostEqual(got, want, delta=TOLERANCE)
+        self.assertEqual(trainer.limits[0::2], trainer.limits[1::2])  # a quantity's quantiles share a target
+        trainer.step_batch([big, small])
+        for got, want in zip(trainer.limits, [max(a, b) for a, b in zip(self._targets(small), self._targets(big))]):
+            self.assertAlmostEqual(got, want, delta=TOLERANCE)
+        trainer.save(NOW)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual(w.limits, tuple(float32_up(v) for v in trainer.limits))  # stored as float32, rounded up
+        # it resumes with the range, and a smaller run leaves it, a larger one widens it
+        again = Trainer(self.path, seed=0)
+        self.assertEqual(again.limits, list(w.limits))
+        before = list(again.limits)
+        again.consume([small])
+        self.assertEqual(again.limits, before)
+        longer = replace(big, wall_s=big.wall_s * 10)
+        again.consume([longer])
+        self.assertEqual(again.limits[:4] + again.limits[6:], before[:4] + before[6:])
+        self.assertGreater(again.limits[4], before[4])
+        self.assertAlmostEqual(again.limits[4], math.log1p(longer.wall_s), delta=TOLERANCE)
+
+    def test_the_range_of_a_run_is_the_largest_target_the_model_is_fitted_to(self) -> None:
+        rng = random.Random(8)
+        for kind in ("build", "test"):
+            rec = _run(kind, rng)
+            n = min(len(rec.mem_gib), len(rec.cpu_cores))
+            t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
+            want = ShardModel.targets(rec, n, t).max(0).values.repeat_interleave(2).tolist()
+            got = run_limits(rec)
+            assert got is not None
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, delta=TOLERANCE)
+        self.assertIsNone(run_limits(replace(rec, default=None)))
+        self.assertIsNone(run_limits(replace(rec, mem_gib=())))
+
+    def test_a_run_that_is_not_learned_from_does_not_widen_the_range(self) -> None:
+        rng = random.Random(6)
+        trainer = Trainer(self.path, seed=0, exclude={"mac1": None})
+        trainer.consume([_run("build", rng), replace(_run("build", rng), machine="mac1", status="cancelled")])
+        self.assertEqual((trainer.steps, trainer.limits), (0, [0.0] * 8))
+        trainer = Trainer(self.path, seed=0)
+        trainer.consume([_run("build", rng, status="cancelled"), replace(_run("build", rng), vocabulary=None),
+                         replace(_run("build", rng), default=None)])
+        self.assertEqual((trainer.steps, trainer.limits), (0, [0.0] * 8))
+
+    def test_a_trainer_resumed_from_a_file_without_a_range_gives_none(self) -> None:
+        rng = random.Random(7)
+        self._generic_weights(8)  # a version 8 file: trained, but its range was not kept
+        trainer = Trainer(self.path, seed=0)
+        self.assertEqual(trainer.limits, [math.inf] * 8)
+        trainer.consume([_run("build", rng)])
+        self.assertEqual(trainer.limits, [math.inf] * 8)  # what the file was trained on is unknown
+        trainer.save(NOW)
+        w = ModelWeights(self.path)
+        self.addCleanup(w.close)
+        self.assertEqual((w.version, w.limits), (9, UNBOUNDED))
+        self.assertEqual(w.answered([1e30] * 8), (True,) * 8)
 
     def test_excluded_runs_take_no_step(self) -> None:
         rng = random.Random(4)
