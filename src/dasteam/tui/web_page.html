@@ -224,6 +224,30 @@ main section.dragsrc { opacity: .45; }
 body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 #layoutline { position: fixed; z-index: 5; height: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
 #layoutline[hidden] { display: none; }
+/* The palette (docs/dashboard.md, "The palette"): a row of glyph buttons at the top of the Team card, one per
+   card a user can add. A button is pressed and dragged to the place of its card (the chip follows the
+   pointer, `#layoutline` shows the place), or clicked. A card on the page has its button disabled: faint,
+   a dot under its glyph, `aria-disabled`. The row wraps; it never scrolls sideways. */
+.cpal { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+.cpal:empty { display: none; }
+.cpalbtn { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0;
+  box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--muted) 55%, var(--line)); border-radius: 6px; background: var(--panel);
+  color: var(--text); cursor: grab; }
+.cpalbtn .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
+.cpalbtn:hover { border-color: var(--accent); color: var(--accent); }
+.cpalbtn[aria-disabled="true"], .cpalbtn[aria-disabled="true"]:hover { border-color: var(--line); color: var(--faint); cursor: default; }
+.cpalbtn.placed .tbtn-ico { transform: translateY(-2px); }
+.cpalbtn.placed::after { content: ""; position: absolute; left: 50%; bottom: 2px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor; }
+:root[data-palette="contrast"] .cpalbtn[aria-disabled="true"] { border-style: dashed; color: var(--muted); }
+#dragchip { position: fixed; z-index: 6; left: 0; top: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--accent);
+  border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, .25); }
+#dragchip[hidden] { display: none; }
+#dragchip .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
+/* A card's own x (every card but Team): it takes the card off the page; its palette button brings it back. */
+.cardclose { align-self: center; margin-left: auto; border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; font-weight: 400;
+  line-height: 1; letter-spacing: 0; cursor: pointer; padding: 0 4px; }
+.cardclose:hover { color: var(--text); }
+section > h2 .extra ~ .cardclose { margin-left: 0; }
 button.colbtn { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
@@ -841,7 +865,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .layout { display: flex; flex-direction: column; gap: 12px;
     padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
-  .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn { display: none; }
+  .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn, .cpal, .cardclose, #dragchip { display: none; }
   main section > h2 { cursor: auto; }
   main section, main section.sized { max-height: none; height: auto !important; overflow: visible; }
   main .cbody { overflow: visible; }
@@ -1528,15 +1552,16 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.5 13.5a4.75 4.75 0 0 1 9.5 0"/><line x1="12.75" y1="2.75" x2="12.75" y2="7.25"/><line x1="10.5" y1="5" x2="15" y2="5"/></svg></button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="modelchip" id="modelchipq" data-open-popup="model" hidden></button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
-<section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.5 13.5a4.75 4.75 0 0 1 9.5 0"/><line x1="12.75" y1="2.75" x2="12.75" y2="7.25"/><line x1="10.5" y1="5" x2="15" y2="5"/></svg></button></h2><div class="cpal" id="cardpalette" role="toolbar" aria-label="Add a card"></div><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="cardclose" data-close-card="prs" title="Close the card" aria-label="Close the Pull requests card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="cardclose" data-close-card="tasks" title="Close the card" aria-label="Close the Tasks card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="modelchip" id="modelchipq" data-open-popup="model" hidden></button><button type="button" class="cardclose" data-close-card="queue" title="Close the card" aria-label="Close the Queue card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="cardclose" data-close-card="machines" title="Close the card" aria-label="Close the Machines card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="cardclose" data-close-card="alerts" title="Close the card" aria-label="Close the Alerts card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="cardclose" data-close-card="messages" title="Close the card" aria-label="Close the Messages card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 </div>
 <div id="layoutline" hidden></div>
+<div id="dragchip" hidden></div>
 <aside id="modelcard" aria-label="the model's status">
   <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
   <div id="modelbody"></div>
@@ -1894,8 +1919,53 @@ function layoutForget(rec, ids) {
   rec.open = rec.open.filter(x => !gone.has(x));
   return layoutTidy(rec, false);
 }
+// The palette's cards (docs/dashboard.md, "The palette"): every card but Team, which a user closes and adds; each
+// is on the page once. In the palette's order, with the name its button says.
+const CARD_PALETTE = [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"]];
+// The palette's cards a user closed (`closed`, their ids; no such field while there is none, so a record
+// saved before the palette reads and saves as it was).
+const layoutClosed = rec => rec.closed || [];
+// A palette card closed: off the page, its place forgotten, until its button adds it again.
+function layoutClose(rec, id) {
+  rec = layoutCopy(rec);
+  for (const c of rec.cols) c.cards = c.cards.filter(x => x.id !== id);
+  delete rec.places[id];
+  rec.closed = [...layoutClosed(rec).filter(x => x !== id), id];
+  return layoutTidy(rec, false);
+}
+// A card dropped at a line: card `id` into column `col` (an id; null: a new column at the right end),
+// at position `at` among that column's other cards on the page (`shown`, as in layoutMove). A card
+// already placed moves there; a closed one is no longer closed; one with a last place takes its last
+// height. When the column went meanwhile, nothing changes. A move ends (layoutTidy).
+function layoutPlace(rec, id, col, at, shown = null) {
+  rec = layoutCopy(rec);
+  let to = col == null ? null : rec.cols.find(c => c.id === col);
+  if (col != null && !to) return rec;
+  const from = layoutFind(rec, id), p = rec.places[id];
+  const card = from ? rec.cols[from[0]].cards.splice(from[1], 1)[0] : { id, h: p ? p.h : null };
+  delete rec.places[id];
+  if (rec.closed) rec.closed = rec.closed.filter(x => x !== id);
+  if (rec.closed && !rec.closed.length) delete rec.closed;
+  if (!to) rec.cols.push(to = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
+  const seen = shown ? new Set(shown) : null, page = to.cards.filter(x => !seen || seen.has(x.id));
+  const before = page[Math.max(0, at)];
+  to.cards.splice(before ? to.cards.indexOf(before) : to.cards.length, 0, card);
+  return layoutTidy(rec, true);
+}
+// A card added with a click: on top of the column right of the Team card's on the page (`shown`); a new
+// column when there is none (the first column when Team is not on the page).
+function layoutPlaceDefault(rec, id, shown) {
+  const want = new Set(shown), page = rec.cols.filter(c => layoutOnPage(c, want));
+  const team = layoutFind(rec, "team"), to = page[team ? page.indexOf(rec.cols[team[0]]) + 1 : 0];
+  return layoutPlace(rec, id, to ? to.id : null, 0, shown);
+}
+// The palette's buttons: one per card `[web] layout` names (`has`), `placed` while the card is on the page.
+function paletteButtons(rec, has) {
+  const closed = new Set(layoutClosed(rec));
+  return CARD_PALETTE.filter(([id]) => has.has(id)).map(([id, name]) => ({ id, name, placed: !closed.has(id) }));
+}
 // Reset layout: the default arrangement of the cards shown, the open terminal cards kept open and
-// placed as when they open (layoutShow).
+// placed as when they open (layoutShow); no card is closed.
 function layoutReset(rec, shown, width, height) {
   return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
 }
@@ -1915,6 +1985,7 @@ function layoutMigration(rec) {
   return [[layoutKey(null), rec], ...teams.map(t => [layoutKey(t), layoutForget(rec, others(t))])];
 }
 // A saved record, or null when there is none or it is not of this form (an older one: the default).
+// A record saved before the palette has no closed card and loads as it is.
 // Cards it does not know, repeated ones and malformed entries are left out, and with them a column
 // they leave empty (layoutTidy).
 function layoutLoad(text) {
@@ -1930,7 +2001,9 @@ function layoutLoad(text) {
   for (const [id, p] of Object.entries(r.places && typeof r.places === "object" ? r.places : {}))
     if (card(id) && !seen.has(id) && p && nat(p.col) && nat(p.at)) places[id] = { col: p.col, at: p.at, h: num(p.h) };
   const open = [...new Set(Array.isArray(r.open) ? r.open.filter(id => card(id) && id.startsWith("term:")) : [])];
-  return layoutTidy({ v: 2, next: Math.max(nat(r.next) ? r.next : 0, ...cols.map(c => c.id + 1)), places, open, cols }, false);
+  // The closed cards: those of the palette that are neither placed nor remembered.
+  const closed = [...new Set(Array.isArray(r.closed) ? r.closed.filter(id => CARD_PALETTE.some(c => c[0] === id) && !seen.has(id) && !places[id]) : [])];
+  return layoutTidy({ v: 2, next: Math.max(nat(r.next) ? r.next : 0, ...cols.map(c => c.id + 1)), places, open, cols, ...(closed.length ? { closed } : {}) }, false);
 }
 // A phone's one column: the roster, the open terminal cards under it, then the other cards.
 function layoutPhone(shown) {
@@ -3182,12 +3255,14 @@ function memberSeen(r) {
   return r.age_s != null ? el("span", { class: "num faint age", text: age(r.age_s) }) : null;
 }
 // The button that opens a managed member's terminal card (`c`), in the row's last cell: outlined, its
-// glyph in the accent colour while the card is open, when a click brings the card into view.
+// glyph in the accent colour while the card is open, when a click brings the card into view. Dragged, it
+// puts the card at the line (termButtonDrag).
 function memberOpen(c) {
   if (!c) return el("span", { class: "mopen" });
   const say = c.open ? "Show terminal card" : "Open terminal card";
   const b = el("button", { type: "button", class: "mopen topen" + (c.open ? " on" : ""), title: say, "aria-label": `${say}: ${c.name}`,
-    "aria-pressed": String(Boolean(c.open)), onclick: ev => { ev.stopPropagation(); termShow(c); } }, cardGlyph("terminal"));
+    "aria-pressed": String(Boolean(c.open)), onclick: ev => { ev.stopPropagation(); termShow(c); },
+    onpointerdown: ev => { if (typeof termButtonDrag === "function") termButtonDrag(ev, c); } }, cardGlyph("terminal"));
   b._open = c.id;
   return b;
 }
@@ -3397,7 +3472,8 @@ function teamShells(topic, tn) {
   if (!t) return null;
   tn.shells ||= { node: el("div", { class: "tshells" }),
                   open: el("button", { type: "button", class: "taddbtn tshellbtn", title: SHELL_OPEN_TITLE, "aria-label": SHELL_OPEN_TITLE,
-                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } },
+                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); },
+                                       onpointerdown: ev => { if (typeof shellButtonDrag === "function") shellButtonDrag(ev, tn.shells); } },
                            cardGlyph("addterminal")) };
   tn.shells.item ||= el("li", {}, tn.shells.node);
   tn.shells.team = t;
@@ -4975,6 +5051,35 @@ function cardGlyph(name) {
       ["path", { d: "M11.25 4.5L14.75 8l-3.5 3.5" }],
       ["line", { x1: "9.25", y1: "3", x2: "6.75", y2: "13" }],
     ],
+    queue: [  // a list that runs out
+      ["line", { x1: "2.5", y1: "4", x2: "13.5", y2: "4" }],
+      ["line", { x1: "2.5", y1: "8", x2: "10.5", y2: "8" }],
+      ["line", { x1: "2.5", y1: "12", x2: "7.5", y2: "12" }],
+    ],
+    machines: [  // a screen on its foot
+      ["rect", { x: "1.75", y: "2.5", width: "12.5", height: "8", rx: "1.25" }],
+      ["line", { x1: "8", y1: "10.5", x2: "8", y2: "13.5" }],
+      ["line", { x1: "5.25", y1: "13.5", x2: "10.75", y2: "13.5" }],
+    ],
+    prs: [  // a branch that comes back
+      ["circle", { cx: "4.25", cy: "3.75", r: "1.5" }],
+      ["circle", { cx: "4.25", cy: "12.25", r: "1.5" }],
+      ["circle", { cx: "11.75", cy: "12.25", r: "1.5" }],
+      ["line", { x1: "4.25", y1: "5.25", x2: "4.25", y2: "10.75" }],
+      ["path", { d: "M11.75 10.75V7.25a2 2 0 0 0-2-2H7.5" }],
+    ],
+    messages: [  // an envelope
+      ["rect", { x: "1.75", y: "3.25", width: "12.5", height: "9.5", rx: "1.5" }],
+      ["path", { d: "M2.25 4.5L8 8.75l5.75-4.25" }],
+    ],
+    tasks: [  // a ticked box
+      ["rect", { x: "2.25", y: "2.25", width: "11.5", height: "11.5", rx: "2" }],
+      ["path", { d: "M5 8.25l2.1 2.1L11 6" }],
+    ],
+    alerts: [  // a bell
+      ["path", { d: "M4 11V7.25a4 4 0 0 1 8 0V11l1.25 1.5H2.75Z" }],
+      ["path", { d: "M6.75 14a1.4 1.4 0 0 0 2.5 0" }],
+    ],
     rendered: [  // an eye
       ["path", { d: "M1.25 8S3.75 3.5 8 3.5 14.75 8 14.75 8 12.25 12.5 8 12.5 1.25 8 1.25 8Z" }],
       ["circle", { cx: "8", cy: "8", r: "2" }],
@@ -5244,7 +5349,7 @@ function fileRekeyCard(fc, newKey) {
 // whose column or position changed move, so an open terminal keeps its connection and scrollback.
 // A phone (the narrow layout) has one column, whose cards its stylesheet shows in the flow or as
 // popups; it neither changes nor uses the record's places.
-const layoutState = { key: null, rec: null, saved: null, drag: null };
+const layoutState = { key: null, rec: null, saved: null, drag: null, pending: new Map() };
 function layoutRead(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
 // The browser's single record of before (`dasteam-layout`) into the views' records (layoutMigration),
 // once: a view that has its own record keeps it; the old record goes when every one was written.
@@ -5263,11 +5368,12 @@ function layoutView() {
   if (key === layoutState.key && text === layoutState.saved) return;
   Object.assign(layoutState, { key, rec: layoutLoad(text), saved: text });
 }
-// The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
+// The cards shown: those `[web] layout` names in the default order, less those the user closed (the
+// palette adds them again), the open terminal cards of the
 // managed teams shown, and every open file card (`.fcard`).
 function layoutShown(rec) {
-  const open = new Set(rec.open);
-  return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)),
+  const open = new Set(rec.open), closed = new Set(rec.closed || []);
+  return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id) && !closed.has(id)),
           ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
           ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : [])];
 }
@@ -5309,9 +5415,17 @@ function layoutUpdate() {
   const openers = {};
   if (typeof fileCards !== "undefined") for (const [id, fc] of fileCards) if (fc.opener) openers[id] = fc.opener;
   layoutApply(r => layoutReconcile(r, layoutShown(r), layoutHeight, openers));
+  // A card dropped at a line before it was there (a shell the bridge opened since) goes to the line.
+  for (const [id, t] of layoutState.pending || []) {
+    if (!layoutFind(layoutState.rec, id)) continue;
+    layoutState.pending.delete(id);
+    layoutApply(r => layoutPlace(r, id, t.col, t.at, layoutShown(r)));
+  }
   const shown = layoutShown(layoutState.rec);
-  applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
+  // A phone has no palette and no card closed: its buttons open every card `[web] layout` names.
+  applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(layoutShown({ ...layoutState.rec, closed: [] })).map(id => ({ id, h: null })) }] }
     : { phone: false, cols: layoutPage(layoutState.rec, shown).map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
+  if (typeof paletteRender === "function") paletteRender();
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
 // run already in order stays, and only the others move or are inserted.
@@ -5424,9 +5538,21 @@ function layoutCardResize(ev) {
 }
 // Moving a card: its header drags it (on a touch screen after a long press) into any column, at any
 // place; a line shows where it lands. The column under the pointer, and the place before the first
-// card whose middle is below it.
+// card whose middle is below it. A drag from a button (`d.edge`, cardButtonDrag) also has the page's
+// right edge (the last column's last `LAYOUT_EDGE` px when no room is left beside it), where an upright
+// line stands for a new column; over the page's header it has no place (null).
+const LAYOUT_EDGE = 28;
 function layoutTarget(d, x, y) {
   const wraps = [...document.querySelector("main").children];
+  if (d.edge) {
+    const top = document.querySelector("main").getBoundingClientRect().top, last = wraps.length ? wraps[wraps.length - 1].getBoundingClientRect() : null;
+    // The window's width less the room the page keeps for its scrollbar.
+    const room = Math.min(document.documentElement.clientWidth, (document.body && document.body.clientWidth) || Infinity);
+    if (y < top) return null;
+    if (!last || x > Math.min(last.right + LAYOUT_GAP / 2, room - LAYOUT_EDGE))
+      return { col: null, at: 0, upright: true, left: last ? Math.min(last.right + LAYOUT_GAP / 2, room - 4) - 2 : LAYOUT_PAD / 2, top: last ? last.top : top + LAYOUT_GAP,
+               height: Math.max(120, last ? Math.min(last.height, innerHeight - last.top - LAYOUT_GAP) : 0) };
+  }
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
   const box = wraps[i]._box, others = [...box.children].filter(s => s !== d.sec);
@@ -5439,9 +5565,115 @@ function layoutTarget(d, x, y) {
 }
 function layoutDragShow(d, x, y) {
   const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline");
-  line.hidden = false;
-  Object.assign(line.style, { left: t.left + "px", width: t.width + "px", top: (t.top - 2) + "px" });
+  line.hidden = !t;
+  if (!t) return;
+  if (t.upright) Object.assign(line.style, { left: t.left + "px", width: "4px", top: t.top + "px", height: t.height + "px" });
+  else Object.assign(line.style, { left: t.left + "px", width: t.width + "px", top: (t.top - 2) + "px", height: "" });
 }
+// A button that adds a card also drags it there (docs/dashboard.md, "The palette"): pressed and moved more than
+// `BUTTON_DRAG_PX`, with no delay, it starts the drag a card's header starts, for the card it stands for
+// (`spec.sec`, its section when it is on the page: the card moves). A chip with the card's glyph and name
+// (`spec.glyph`, `spec.name`) follows the pointer, the line shows the place, and nothing on the page moves
+// before the release. Released at a line, `spec.drop(target)` puts the card there; released over the page's
+// header, or ended with Esc, it does nothing. The window hears the pointer, so a terminal under it does not
+// take the drag, and the button may leave the page meanwhile (the roster is rebuilt). A press that does not
+// move stays a click. A finger does not drag from a button: its tap is the click.
+const BUTTON_DRAG_PX = 4;
+function cardButtonDrag(ev, spec) {
+  if (narrowLayout() || ev.button !== 0 || ev.pointerType === "touch" || layoutState.drag) return;
+  const x0 = ev.clientX, y0 = ev.clientY, chip = document.getElementById("dragchip"), sec = spec.sec || null;
+  const d = { sec, card: spec.card || null, id: ev.pointerId, active: false, target: null, edge: true };
+  const move = e => {
+    if (e.pointerId !== d.id) return;
+    if (!d.active) {
+      if (Math.hypot(e.clientX - x0, e.clientY - y0) <= BUTTON_DRAG_PX) return;
+      d.active = true;
+      document.body.classList.add("layoutdrag");
+      if (sec) sec.classList.add("dragsrc");
+      chip.replaceChildren(cardGlyph(spec.glyph), el("span", { text: spec.name }));
+      chip.hidden = false;
+    }
+    // Right of the pointer, and left of it where the window's edge would cut it.
+    const w = chip.offsetWidth || 0, right = e.clientX + 12 + w <= document.documentElement.clientWidth - 20;
+    chip.style.transform = `translate(${right ? e.clientX + 12 : e.clientX - 12 - w}px, ${e.clientY + 14}px)`;
+    layoutDragShow(d, e.clientX, e.clientY);
+  };
+  const end = e => {
+    if (e && e.pointerId !== d.id) return;
+    for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end], ["keydown", key]]) window.removeEventListener(k, f, true);
+    layoutState.drag = null;
+    if (!d.active) return;
+    document.body.classList.remove("layoutdrag");
+    if (sec) sec.classList.remove("dragsrc");
+    chip.hidden = true;
+    document.getElementById("layoutline").hidden = true;
+    // The release is not also a click on what is under the pointer (the button itself, when it ends
+    // there): the click that follows it at once is dropped, and no later one (the next key or press).
+    // After Esc the release is still to come.
+    const hush = () => {
+      const quiet = c => { c.stopPropagation(); c.preventDefault(); };
+      const off = () => { for (const k of ["click", "keydown", "pointerdown"]) window.removeEventListener(k, k === "click" ? quiet : off, true); };
+      window.addEventListener("click", quiet, true);
+      for (const k of ["keydown", "pointerdown"]) window.addEventListener(k, off, true);
+      setTimeout(off, 0);
+    };
+    if (e) hush(); else window.addEventListener("pointerup", hush, { capture: true, once: true });
+    if (e && e.type === "pointerup" && d.target) spec.drop(d.target);
+  };
+  const key = e => {
+    if (e.key !== "Escape") return;
+    e.preventDefault(); e.stopPropagation();
+    end(null);
+  };
+  layoutState.drag = d;
+  for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end], ["keydown", key]]) window.addEventListener(k, f, true);
+}
+// The palette in the Team card: a button per card of `paletteButtons`, kept by its card, with the card's
+// glyph; its title and aria-label name the card and say what the button does. A card on the page has its
+// button disabled (`aria-disabled`: it stays in the tab order, so its title can be read).
+const paletteNodes = new Map();
+function paletteRender() {
+  const box = document.getElementById("cardpalette");
+  if (!box) return;
+  setChildren(box, paletteButtons(layoutRec(), layoutHas).map(p => {
+    if (!paletteNodes.has(p.id)) {
+      const b = el("button", { type: "button", class: "cpalbtn", onclick: () => paletteAdd(p.id), onpointerdown: ev => palettePress(ev, p) }, cardGlyph(p.id));
+      b.dataset.paletteCard = p.id;
+      paletteNodes.set(p.id, b);
+    }
+    const b = paletteNodes.get(p.id), say = p.placed ? `${p.name}: on the canvas` : `${p.name}: click to add the card, or drag it to its place`;
+    if (b.title !== say) {
+      b.title = say;
+      b.setAttribute("aria-label", say);
+      b.setAttribute("aria-disabled", String(p.placed));
+      b.classList.toggle("placed", p.placed);
+    }
+    return b;
+  }));
+}
+const paletteHas = id => paletteButtons(layoutRec(), layoutHas).some(p => p.id === id && !p.placed);
+// A click (Enter or Space on the button, a tap): the card at its default place (layoutPlaceDefault), in view.
+function paletteAdd(id) {
+  if (!paletteHas(id)) return;
+  layoutChange(r => layoutPlaceDefault(r, id, layoutShown(r)));
+  const n = cardNode(id);
+  if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function palettePress(ev, p) {
+  if (!paletteHas(p.id)) return;
+  cardButtonDrag(ev, { name: p.name, glyph: p.id, drop: t => layoutChange(r => layoutPlace(r, p.id, t.col, t.at, layoutShown(r))) });
+}
+// A card's x: the card leaves the page (layoutClose) and its palette button, enabled again, has the focus.
+function cardClose(id) {
+  if (!CARD_PALETTE.some(c => c[0] === id)) return;
+  layoutChange(r => layoutClose(r, id));
+  const b = paletteNodes.get(id);
+  if (b) b.focus();
+}
+document.addEventListener("click", ev => {
+  const b = ev.target && ev.target.closest ? ev.target.closest(".cardclose") : null;
+  if (b) cardClose(b.dataset.closeCard);
+});
 function layoutDragStart(ev) {
   const h = ev.target.closest("section > h2"), sec = h && h.parentNode;
   if (!h || !sec._cardId || narrowLayout() || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
@@ -5478,7 +5710,7 @@ document.querySelector("main").addEventListener("pointerdown", ev => {
 // While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
 document.getElementById("addcol").addEventListener("click", ev => { layoutChange(layoutAddColumn); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); if (typeof showToast === "function") showToast("Added column", "done", 2000); });
-document.getElementById("layoutreset").addEventListener("click", ev => { layoutChange(r => layoutReset(r, layoutShown(r), document.documentElement.clientWidth, layoutHeight)); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); });
+document.getElementById("layoutreset").addEventListener("click", ev => { layoutChange(r => layoutReset(r, layoutShown({ ...r, closed: [] }), document.documentElement.clientWidth, layoutHeight)); if (typeof btnFlash === "function") btnFlash(ev?.currentTarget, "done"); });
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
@@ -8495,14 +8727,16 @@ function shellCard(topic, sh) {
   return c;
 }
 // Add terminal of a managed team: the bridge opens a plain shell, and the card comes with the
-// snapshot that lists it (termSync), brought into view (`term.focusShell`).
-async function shellOpen(t, b) {
+// snapshot that lists it (termSync), brought into view (`term.focusShell`); at the line the button was
+// dragged to (`place`, a drag's target: `layoutState.pending`, layoutUpdate), else where a shell opens.
+async function shellOpen(t, b, place = null) {
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   await run(b, async () => {
     const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, {});
     const id = termId(t.topic, "_" + res.name);
     term.closedShells.delete(id);  // its number may be one closed a moment ago
     term.focusShell = id;
+    if (place) layoutState.pending.set(id, place);
     return res;
   }, {
     done: res => `Opened ${res.name}`,
@@ -8545,6 +8779,22 @@ function shellGone(c) {
   term.closedShells.add(c.id);
   layoutApply(r => layoutForget(r, [c.id]));
   render();
+}
+// The team tree's buttons dragged (cardButtonDrag). A member's open button: its terminal card opens at the
+// line, or, open, moves there. Add terminal: the new shell's card comes at the line.
+function termButtonDrag(ev, c) {
+  cardButtonDrag(ev, { name: c.name, glyph: "terminal", sec: c.open ? c.box : null, card: c.id, drop: t => {
+    if (!c.open) {
+      termAttach(c);
+      layoutApply(r => layoutOpen(r, c.id, true));
+    }
+    layoutApply(r => layoutPlace(r, c.id, t.col, t.at, layoutShown(r)));
+    render();
+    termShow(c);
+  } });
+}
+function shellButtonDrag(ev, shells) {
+  cardButtonDrag(ev, { name: "Terminal", glyph: "addterminal", drop: t => shellOpen(shells.team, shells.open, { col: t.col, at: t.at }) });
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
 // open, comes into view and takes the keys.

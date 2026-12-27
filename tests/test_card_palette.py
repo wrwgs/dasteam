@@ -1,0 +1,461 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
+"""The dashboard's palette (docs/dashboard.md, "The palette"): Team is the only card the page always has; every
+other card of the default set has an x that closes it and a button in the palette, at the top of the Team
+card, that adds it again, dragged to a line or clicked. A record saved before the palette is used as it is.
+The team tree's buttons drag their cards too."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+CARDS = {"queue": "Queue", "machines": "Machines", "prs": "Pull requests", "messages": "Messages", "tasks": "Tasks", "alerts": "Alerts"}
+
+# The page's functions of the record, evaluated in Node.
+MODEL = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+const konst = name => pick(new RegExp("^const " + name + " = .*$", "m"));
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "CARD_PALETTE", "layoutClosed"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
+     + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutMove", "layoutOpen",
+        "layoutReset", "layoutLoad", "layoutClose", "layoutPlace", "layoutPlaceDefault", "paletteButtons"].map(fn).join("\n")
+     + "\nglobalThis.L = { layoutDefault, layoutReconcile, layoutMove, layoutOpen, layoutReset, layoutLoad, layoutClose, layoutPlace, layoutPlaceDefault, paletteButtons, layoutPage, CARD_PALETTE };");
+const ALL = ["team", "queue", "machines", "prs", "messages", "tasks", "alerts"], HAS = new Set(ALL);
+const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
+const flat = () => 0;
+// The cards the page shows of a record: those named, less the closed ones (layoutShown).
+const shown = rec => ALL.filter(id => !(rec.closed || []).includes(id));
+const settle = rec => L.layoutReconcile(rec, shown(rec), flat);
+"""
+
+# A small page for the functions that drag and draw: a window that keeps its listeners, and elements with
+# a rectangle, a class list, a style and attributes.
+DOM = MODEL + r"""
+const listeners = [];
+const window = { addEventListener: (k, f, o) => listeners.push([k, f, o]),
+                 removeEventListener: (k, f) => { const i = listeners.findIndex(l => l[0] === k && l[1] === f); if (i >= 0) listeners.splice(i, 1); } };
+const fire = (k, e = {}) => { const ev = { type: k, pointerId: 1, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...e };
+                              for (const l of listeners.filter(l => l[0] === k)) { l[1](ev); if (l[2] && l[2].once) window.removeEventListener(k, l[1]); } return ev; };
+let mutations = 0;
+class Node {
+  constructor(tag, rect) { this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.attrs = {}; this.dataset = {}; this.title = "";
+    this.on = {}; this.rect = rect || { left: 0, top: 0, width: 0, height: 0 }; const set = this.classes = new Set();
+    this.classList = { add: (...c) => c.forEach(x => set.add(x)), remove: (...c) => c.forEach(x => set.delete(x)), contains: c => set.has(c), toggle: (c, v) => { v ? set.add(c) : set.delete(c); } }; }
+  getBoundingClientRect() { const r = this.rect; return { ...r, right: r.left + r.width, bottom: r.top + r.height }; }
+  append(...kids) { for (const k of kids) { k.remove(); k.parentNode = this; this.children.push(k); mutations++; } }
+  insertBefore(k, ref) { k.remove(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); mutations++; }
+  remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); mutations++; } this.parentNode = null; }
+  replaceChildren(...kids) { this.children = kids; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(k, f) { this.on[k] = f; }
+  focus() { document.activeElement = this; }
+  scrollIntoView() { this.scrolled = true; }
+  get offsetWidth() { return 70; }
+}
+const el = (tag, attrs, ...kids) => { const n = new Node(tag); for (const [k, v] of Object.entries(attrs || {})) {
+  if (k === "class") v.split(" ").forEach(c => n.classList.add(c)); else if (k === "text") n.text = v; else if (k.startsWith("on")) n.on[k.slice(2)] = v; else n.setAttribute(k, v); }
+  n.append(...kids.filter(Boolean)); return n; };
+const cardGlyph = name => Object.assign(new Node("svg"), { glyph: name });
+// The page: two columns that fill a window 1280 px wide (16 px beside them), under a header 70 px high.
+const main = new Node("main", { left: 0, top: 70, width: 1280, height: 800 });
+const card = (id, left, top, height) => Object.assign(new Node("section", { left, top, width: 617, height }), { _cardId: id });
+const column = (id, left, cards) => { const w = new Node("div", { left, top: 84, width: 617, height: 600 }); w._col = id; w._box = new Node("div", w.rect); w._box.append(...cards); main.append(w); return w; };
+const team = card("team", 16, 84, 300), machines = card("machines", 16, 398, 200), messages = card("messages", 647, 84, 100), alerts = card("alerts", 647, 198, 100);
+column(0, 16, [team, machines]); column(1, 647, [messages, alerts]);
+const ids = { layoutline: new Node("div"), dragchip: new Node("div"), cardpalette: new Node("div") };
+ids.layoutline.hidden = ids.dragchip.hidden = true;
+const document = { body: new Node("body"), documentElement: { clientWidth: 1280 }, activeElement: null, querySelector: () => main, getElementById: id => ids[id] || null };
+document.body.clientWidth = 1280;
+const innerHeight = 900;
+let narrow = false;
+const narrowLayout = () => narrow, setTimeout = f => { timers.push(f); }, timers = [];
+const layoutState = { key: null, rec: null, saved: null, drag: null, pending: new Map() };
+eval(["LAYOUT_EDGE", "BUTTON_DRAG_PX"].map(n => konst(n).replace("const", "var")).join("\n") + "\n" + ["layoutTarget", "layoutDragShow"].map(fn).join("\n"));
+const press = (x, y, extra = {}) => ({ button: 0, pointerType: "mouse", pointerId: 1, clientX: x, clientY: y, ...extra });
+const at = (x, y) => ({ clientX: x, clientY: y });
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestCardPalette(unittest.TestCase):
+    def node(self, script: str, prelude: str = MODEL) -> None:
+        subprocess.run(["node", "-e", prelude + script, str(PAGE)], check=True)
+
+    def test_a_saved_layout_loads_unchanged(self) -> None:
+        self.node(r"""
+// Records as a browser saved them before the palette: the default, and one the user arranged (cards
+// moved and sized, a column added, a terminal card open, a card `[web] layout` did not name remembered).
+const before = [
+  L.layoutDefault(ALL, 1600),
+  { v: 2, next: 5, places: { prs: { col: 0, at: 2, h: 310 } }, open: ["term:t/ada"],
+    cols: [{ id: 0, w: 700, cards: [{ id: "alerts", h: null }, { id: "team", h: 420 }, { id: "term:t/ada", h: 500 }] },
+           { id: 3, w: 520, cards: [{ id: "queue", h: 260 }, { id: "machines", h: null }] },
+           { id: 4, w: 340, cards: [{ id: "tasks", h: null }, { id: "messages", h: 333 }] }] },
+];
+for (const rec of before) {
+  const text = JSON.stringify(rec), loaded = L.layoutLoad(text);
+  // The record is the same to the byte: nothing is added, nothing is removed, nothing moves.
+  assert.equal(JSON.stringify(loaded), text);
+  assert.ok(!("closed" in loaded));
+  // Every card the record places is still shown, and its palette button says so.
+  assert.ok(L.paletteButtons(loaded, HAS).every(b => b.placed));
+}
+// The page's first pass over it (layoutReconcile, with the cards it showed then) leaves it as it is.
+const shownThen = ["team", "queue", "machines", "messages", "tasks", "alerts", "term:t/ada"];
+assert.equal(JSON.stringify(L.layoutReconcile(L.layoutLoad(JSON.stringify(before[1])), shownThen, flat)), JSON.stringify(before[1]));
+assert.equal(JSON.stringify(settle(L.layoutLoad(JSON.stringify(before[0])))), JSON.stringify(before[0]));
+""")
+
+    def test_closing_a_card_takes_it_off_and_forgets_its_place(self) -> None:
+        self.node(r"""
+let rec = L.layoutDefault(ALL, 1600);
+rec.cols[0].cards[1].h = 444;  // Queue, sized
+rec = L.layoutClose(rec, "queue");
+assert.deepEqual(cols(rec), [["team", "machines", "prs"], ["messages", "tasks", "alerts"]]);
+assert.deepEqual([rec.closed, rec.places], [["queue"], {}]);  // no last place: it is forgotten
+// The page does not bring it back: it is not among the cards shown.
+assert.deepEqual(cols(settle(rec)), [["team", "machines", "prs"], ["messages", "tasks", "alerts"]]);
+// Its palette button is enabled again, the others are not.
+assert.deepEqual(L.paletteButtons(rec, HAS).filter(b => !b.placed).map(b => b.id), ["queue"]);
+// The record keeps it over a reload.
+assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
+// A column its last card leaves goes at once.
+for (const id of ["messages", "tasks", "alerts"]) rec = L.layoutClose(rec, id);
+assert.deepEqual([cols(rec), rec.closed], [[["team", "machines", "prs"]], ["queue", "messages", "tasks", "alerts"]]);
+// A card hidden by `[web] layout` and then closed has no last place either.
+rec = L.layoutReconcile(L.layoutDefault(ALL, 1600), ALL.filter(id => id !== "prs"), flat);
+assert.ok(rec.places.prs);
+assert.deepEqual(L.layoutClose(rec, "prs").places, {});
+// A saved record names as closed only palette cards that are not placed.
+const odd = L.layoutLoad(JSON.stringify({ ...L.layoutDefault(ALL, 1600), closed: ["team", "queue", "nope", "term:t/ada"] }));
+assert.ok(!("closed" in odd));
+""")
+
+    def test_a_card_dropped_at_a_line_lands_there(self) -> None:
+        self.node(r"""
+let rec = L.layoutClose(L.layoutClose(L.layoutDefault(ALL, 1600), "queue"), "tasks");
+// In a column, at the place of the line: before the card at that position among those on the page.
+rec = L.layoutPlace(rec, "queue", 1, 1, shown(rec));
+assert.deepEqual(cols(rec), [["team", "machines", "prs"], ["messages", "queue", "alerts"]]);
+assert.deepEqual(rec.closed, ["tasks"]);
+assert.deepEqual(rec.cols[1].cards[1], { id: "queue", h: null });
+// After the column's last card.
+rec = L.layoutPlace(rec, "tasks", 0, 9, shown(rec));
+assert.deepEqual(cols(rec), [["team", "machines", "prs", "tasks"], ["messages", "queue", "alerts"]]);
+assert.ok(!("closed" in rec));  // none is closed: the record has no such field again
+// At the page's right edge: a new column at the right end, a new column's width.
+rec = L.layoutPlace(L.layoutClose(rec, "alerts"), "alerts", null, 0, shown(rec));
+assert.deepEqual([cols(rec), rec.cols[2].id, rec.cols[2].w, rec.next], [[["team", "machines", "prs", "tasks"], ["messages", "queue"], ["alerts"]], 2, 340, 3]);
+// A card on the page moves to the line (a member's open terminal card), from a column it leaves empty too.
+rec = L.layoutPlace(rec, "alerts", 1, 0, shown(rec));
+assert.deepEqual(cols(rec), [["team", "machines", "prs", "tasks"], ["alerts", "messages", "queue"]]);
+// The position counts the cards on the page: an open terminal card of a team not shown is passed over.
+rec = L.layoutReconcile(L.layoutOpen(rec, "term:t/ada", true), [...shown(rec), "term:t/ada"], flat);
+assert.deepEqual(cols(rec)[0], ["team", "term:t/ada", "machines", "prs", "tasks"]);
+rec = L.layoutPlace(rec, "queue", 0, 1, shown(rec));
+assert.deepEqual(cols(rec)[0], ["team", "term:t/ada", "queue", "machines", "prs", "tasks"]);
+// A terminal card that was open before comes at its last height.
+let t = L.layoutReconcile(L.layoutOpen(rec, "term:t/ada", false), shown(rec), flat);
+t.places["term:t/ada"].h = 512;
+t = L.layoutPlace(L.layoutOpen(t, "term:t/ada", true), "term:t/ada", 1, 0, [...shown(t), "term:t/ada"]);
+assert.deepEqual([t.cols[1].cards[0], t.places], [{ id: "term:t/ada", h: 512 }, {}]);
+// The column went while the card was on its way: nothing changes.
+const closed = L.layoutClose(rec, "machines");
+assert.deepEqual(L.layoutPlace(closed, "machines", 77, 0, shown(closed)), closed);
+""")
+
+    def test_a_click_adds_the_card_right_of_the_team_card(self) -> None:
+        self.node(r"""
+let rec = L.layoutClose(L.layoutDefault(ALL, 1600), "prs");
+// On top of the column right of the Team card's column.
+rec = L.layoutPlaceDefault(rec, "prs", shown(rec));
+assert.deepEqual(cols(rec), [["team", "queue", "machines"], ["prs", "messages", "tasks", "alerts"]]);
+// Team in the last column: a new column at the right end.
+rec = L.layoutMove(rec, "team", 1, 0);
+rec = L.layoutClose(rec, "queue");
+rec = L.layoutPlaceDefault(rec, "queue", shown(rec));
+assert.deepEqual(cols(rec), [["machines"], ["team", "prs", "messages", "tasks", "alerts"], ["queue"]]);
+// The column right of it on the page: one that holds only a terminal card of a team not shown is passed over.
+rec = L.layoutDefault(ALL, 1600);
+rec.cols.splice(1, 0, { id: 7, w: 660, cards: [{ id: "term:other/bob", h: null }] });
+rec.open = ["term:other/bob"]; rec.next = 8;
+rec = L.layoutClose(rec, "tasks");
+rec = L.layoutPlaceDefault(rec, "tasks", shown(rec));
+assert.deepEqual(cols(rec), [["team", "queue", "machines", "prs"], ["term:other/bob"], ["tasks", "messages", "alerts"]]);
+// Team alone on the page: a new column.
+rec = L.layoutDefault(["team"], 1600);
+rec.closed = ["queue"];
+assert.deepEqual(cols(L.layoutPlaceDefault(rec, "queue", ["team"])), [["team"], ["queue"]]);
+""")
+
+    def test_reset_layout_brings_every_card_back(self) -> None:
+        self.node(r"""
+let rec = L.layoutClose(L.layoutClose(L.layoutDefault(ALL, 1600), "queue"), "alerts");
+rec = L.layoutReset(rec, ALL, 1600, flat);
+assert.deepEqual(cols(rec), [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]]);
+assert.ok(!("closed" in rec));
+// The button asks for all of them, not for those shown now.
+assert.ok(pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m).includes("layoutReset(r, layoutShown({ ...r, closed: [] }),"));
+""")
+
+    def test_the_palette_has_a_button_per_card_the_settings_name(self) -> None:
+        self.node(r"""
+// In the palette's order, with the card's name; Team has none.
+assert.deepEqual(L.CARD_PALETTE, [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"]]);
+const rec = L.layoutClose(L.layoutDefault(ALL, 1600), "tasks");
+assert.deepEqual(L.paletteButtons(rec, new Set(["team", "queue", "tasks", "alerts"])),
+                 [{ id: "queue", name: "Queue", placed: true }, { id: "tasks", name: "Tasks", placed: false }, { id: "alerts", name: "Alerts", placed: true }]);
+""")
+
+    def test_the_palette_shows_what_is_on_the_canvas_and_adds_on_a_click(self) -> None:
+        self.node(r"""
+const layoutHas = new Set(ALL), sections = Object.fromEntries(ALL.map(id => [id, new Node("section")]));
+const cardNode = id => sections[id];
+let rec = L.layoutClose(L.layoutDefault(ALL, 1600), "tasks"), updates = 0;
+const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); updates++; paletteRender(); };
+const setChildren = (box, nodes) => { box.children = nodes; };
+let dragged = null;
+const cardButtonDrag = (ev, spec) => { dragged = spec; };
+eval(konst("paletteNodes") + "\n" + konst("paletteHas") + "\n" + ["paletteRender", "paletteAdd", "palettePress", "cardClose"].map(fn).join("\n"));
+paletteRender();
+const box = ids.cardpalette, by = id => box.children.find(b => b.dataset.paletteCard === id);
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "machines", "prs", "messages", "tasks", "alerts"]);
+// Every button is a button with its card's glyph, a title and the same aria-label; no text.
+for (const b of box.children) {
+  assert.deepEqual([b.tag, b.getAttribute("type"), b.children[0].glyph, b.text], ["button", "button", b.dataset.paletteCard, undefined]);
+  assert.equal(b.getAttribute("aria-label"), b.title);
+}
+// On the canvas: disabled for every reader, with a dot (the class) and a title that says so.
+assert.deepEqual([by("queue").title, by("queue").getAttribute("aria-disabled"), by("queue").classList.contains("placed")], ["Queue: on the canvas", "true", true]);
+assert.deepEqual([by("tasks").title, by("tasks").getAttribute("aria-disabled"), by("tasks").classList.contains("placed")],
+                 ["Tasks: click to add the card, or drag it to its place", "false", false]);
+// A click on a card that is on the canvas adds nothing, and its press starts no drag.
+by("queue").on.click();
+by("queue").on.pointerdown(press(10, 10));
+assert.deepEqual([updates, dragged], [0, null]);
+// A click (Enter and Space make one on a button) adds the card at its default place, in view.
+by("tasks").on.click();
+assert.deepEqual([cols(rec), sections.tasks.scrolled, by("tasks").getAttribute("aria-disabled"), by("tasks").title],
+                 [[["team", "queue", "machines", "prs"], ["tasks", "messages", "alerts"]], true, "true", "Tasks: on the canvas"]);
+// The buttons are kept: a state change does not replace the one that has the focus.
+const kept = by("alerts");
+cardClose("alerts");
+assert.equal(by("alerts"), kept);
+// The card's x: off the page, its button enabled and focused.
+assert.deepEqual([cols(rec)[1], rec.closed, kept.getAttribute("aria-disabled"), document.activeElement === kept], [["tasks", "messages"], ["alerts"], "false", true]);
+// Team cannot be closed.
+cardClose("team");
+assert.deepEqual(rec.closed, ["alerts"]);
+// A press on an enabled button starts the drag with the card's name and glyph; its drop places the card at the line.
+by("alerts").on.pointerdown(press(10, 10));
+assert.deepEqual([dragged.name, dragged.glyph, dragged.sec], ["Alerts", "alerts", undefined]);
+dragged.drop({ col: 0, at: 1 });
+assert.deepEqual(cols(rec)[0], ["team", "alerts", "queue", "machines", "prs"]);
+dragged.drop({ col: 0, at: 0 });  // it is on the canvas now: dropped again, it only moves... never twice
+assert.equal(cols(rec).flat().filter(id => id === "alerts").length, 1);
+// A card `[web] layout` no longer names has no button.
+layoutHas.delete("machines");
+paletteRender();
+assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "prs", "messages", "tasks", "alerts"]);
+""", DOM)
+
+    def test_a_button_drags_its_card_to_a_line(self) -> None:
+        self.node(r"""
+eval(fn("cardButtonDrag"));
+let dropped = [];
+const spec = { name: "Queue", glyph: "queue", drop: t => dropped.push(t) };
+const chip = ids.dragchip, line = ids.layoutline, body = document.body;
+// A press that moves no more than 4 px is not a drag: the release is the button's click.
+cardButtonDrag(press(100, 100), spec);
+fire("pointermove", at(103, 102));
+assert.deepEqual([body.classList.contains("layoutdrag"), chip.hidden, line.hidden], [false, true, true]);
+fire("pointerup", at(103, 102));
+assert.deepEqual([dropped, listeners.length, layoutState.drag], [[], 0, null]);
+// More than 4 px, with no delay: the drag a card's header starts. The chip has the glyph and the name, the
+// line shows the place, and nothing on the page moves before the release.
+cardButtonDrag(press(100, 100), spec);
+assert.ok(listeners.every(l => l[2] === true));  // the window hears it first: a terminal under the pointer does not take it
+mutations = 0;
+fire("pointermove", at(105, 100));
+assert.deepEqual([body.classList.contains("layoutdrag"), chip.hidden, chip.children.map(c => c.glyph || c.text)], [true, false, ["queue", "Queue"]]);
+fire("pointermove", at(700, 190));  // the second column, between Messages and Alerts
+assert.deepEqual([line.hidden, line.style.left, line.style.width, line.style.top, line.style.height], [false, "647px", "617px", "189px", ""]);
+assert.deepEqual([layoutState.drag.target.col, layoutState.drag.target.at, chip.style.transform], [1, 1, "translate(712px, 204px)"]);
+// Near the window's right edge the chip is left of the pointer.
+fire("pointermove", at(1240, 500));
+assert.equal(chip.style.transform, "translate(1158px, 514px)");
+fire("pointermove", at(300, 90));  // the first column, above Team
+assert.deepEqual([layoutState.drag.target.col, layoutState.drag.target.at], [0, 0]);
+// The page's right edge: an upright line, a new column (the last 28 px of a window the columns fill).
+fire("pointermove", at(1251, 300));
+assert.deepEqual([layoutState.drag.target.col, layoutState.drag.target.at], [1, 2]);
+fire("pointermove", at(1253, 300));
+assert.deepEqual([layoutState.drag.target.col, line.hidden, line.style.width, line.style.height, line.style.left, line.style.top], [null, false, "4px", "600px", "1269px", "84px"]);
+// Over the page's header there is no place and no line.
+fire("pointermove", at(700, 40));
+assert.deepEqual([layoutState.drag.target, line.hidden], [null, true]);
+assert.equal(mutations, 0);
+// Released there: nothing is added.
+fire("pointerup", at(700, 40));
+assert.deepEqual([dropped, body.classList.contains("layoutdrag"), chip.hidden, line.hidden, layoutState.drag], [[], false, true, true, null]);
+// The release is not also a click (it may end on the button); the next press or key is heard again.
+assert.deepEqual(fire("click").stopped, true);
+fire("pointerdown");
+assert.equal(fire("click").stopped, undefined);
+assert.equal(listeners.length, 0);
+// Released on a line: the card is dropped there, once.
+cardButtonDrag(press(100, 100), spec);
+fire("pointermove", at(700, 190));
+fire("pointermove", { ...at(300, 90), pointerId: 2 });  // another pointer is not this drag
+fire("pointerup", { ...at(300, 90), pointerId: 2 });
+assert.deepEqual(dropped, []);
+fire("pointerup", at(700, 190));
+assert.deepEqual(dropped.map(t => [t.col, t.at]), [[1, 1]]);
+timers.splice(0).forEach(f => f());
+assert.equal(listeners.length, 0);
+// Esc ends it with nothing added; the release that follows is no click either.
+dropped = [];
+cardButtonDrag(press(100, 100), spec);
+fire("pointermove", at(700, 190));
+const esc = fire("keydown", { key: "Escape" });
+assert.deepEqual([esc.prevented, dropped, body.classList.contains("layoutdrag"), chip.hidden, line.hidden, layoutState.drag], [true, [], false, true, true, null]);
+fire("pointerup", at(100, 100));
+assert.deepEqual([dropped, fire("click").stopped], [[], true]);
+timers.splice(0).forEach(f => f());
+assert.equal(listeners.length, 0);
+// A cancelled pointer adds nothing.
+cardButtonDrag(press(100, 100), spec);
+fire("pointermove", at(700, 190));
+fire("pointercancel", at(700, 190));
+assert.deepEqual(dropped, []);
+timers.splice(0).forEach(f => f());
+// A card that is on the page is dimmed while its button drags it, and is not its own neighbour.
+cardButtonDrag(press(100, 100), { ...spec, sec: messages });
+fire("pointermove", at(700, 190));
+assert.deepEqual([messages.classList.contains("dragsrc"), layoutState.drag.target.at], [true, 0]);
+fire("pointerup", at(700, 190));
+assert.equal(messages.classList.contains("dragsrc"), false);
+timers.splice(0).forEach(f => f());
+// No drag from a finger (its tap is the click), another button, the phone layout, or while a card is dragged.
+for (const p of [press(1, 1, { pointerType: "touch" }), press(1, 1, { button: 2 })]) cardButtonDrag(p, spec);
+narrow = true; cardButtonDrag(press(1, 1), spec); narrow = false;
+layoutState.drag = {}; cardButtonDrag(press(1, 1), spec);
+assert.equal(listeners.length, 0);
+""", DOM)
+
+    def test_the_team_trees_buttons_drag_their_cards(self) -> None:
+        self.node(r"""
+let rec = L.layoutDefault(ALL, 1600), spec = null, attached = [], rendered = 0, shownCard = null;
+const term = { cards: new Map() }, withOpen = r => [...shown(r), ...r.open];
+const cardButtonDrag = (ev, s) => { spec = s; }, termAttach = c => { c.open = true; attached.push(c.id); }, layoutApply = f => { rec = f(rec); };
+const layoutShown = withOpen, render = () => { rendered++; }, termShow = c => { shownCard = c.id; };
+let opened = null;
+const shellOpen = (t, b, place) => { opened = [t.topic, b, place]; };
+eval(["termButtonDrag", "shellButtonDrag"].map(fn).join("\n"));
+// A member's open button: the chip names the member; dropped, the card opens at the line.
+const ada = { id: "term:t/ada", name: "ada", open: false, box: new Node("section") };
+termButtonDrag(press(5, 5), ada);
+assert.deepEqual([spec.name, spec.glyph, spec.sec], ["ada", "terminal", null]);
+spec.drop({ col: 1, at: 1 });
+assert.deepEqual([attached, rec.open, cols(rec)[1], shownCard], [["term:t/ada"], ["term:t/ada"], ["messages", "term:t/ada", "tasks", "alerts"], "term:t/ada"]);
+assert.ok(rendered > 0);
+// Open: the same button moves the card on the page to the line, and does not attach it again.
+termButtonDrag(press(5, 5), ada);
+assert.equal(spec.sec, ada.box);
+spec.drop({ col: null, at: 0 });
+assert.deepEqual([attached.length, cols(rec)], [1, [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"], ["term:t/ada"]]]);
+// Add terminal: the shell is opened with the line as its card's place.
+const shells = { team: { topic: "t" }, open: new Node("button") };
+shellButtonDrag(press(5, 5), shells);
+assert.deepEqual([spec.name, spec.glyph], ["Terminal", "addterminal"]);
+spec.drop({ col: 0, at: 2, left: 1, top: 2, width: 3 });
+assert.deepEqual(opened, ["t", shells.open, { col: 0, at: 2 }]);
+// The buttons start the drag on a press; their click stays what it was.
+assert.match(fn("memberOpen"), /onclick: ev => \{ ev\.stopPropagation\(\); termShow\(c\); \},\s+onpointerdown: ev => \{ if \(typeof termButtonDrag === "function"\) termButtonDrag\(ev, c\); \}/);
+assert.match(fn("teamShells"), /onpointerdown: ev => \{ if \(typeof shellButtonDrag === "function"\) shellButtonDrag\(ev, tn\.shells\); \}/);
+// The bridge's answer names the shell: its card, when the snapshot brings it, goes to the line.
+assert.match(pick(/^async function shellOpen\(.*?^}/ms), /if \(place\) layoutState\.pending\.set\(id, place\);/);
+""", DOM)
+
+    def test_a_shell_dropped_at_a_line_goes_there_when_it_comes(self) -> None:
+        self.node(r"""
+const snap = {}, layoutHas = new Set(ALL), fileCards = new Map(), term = { cards: new Map() }, ui = { topic: null };
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, layoutHeight = () => 0;
+let plan = null;
+const applyLayout = p => { plan = p; }, layoutPhone = eval("(" + fn("layoutPhone").replace("function layoutPhone", "function") + ")");
+eval(konst("layoutKey") + "\n" + ["layoutShown", "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutUpdate"].map(fn).join("\n"));
+const planned = () => plan.cols.map(c => c.cards.map(x => x.id));
+layoutUpdate();
+assert.deepEqual(planned(), [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]]);
+// The drop is remembered until the card is there.
+layoutState.pending.set("term:t/_shell-1", { col: 1, at: 1 });
+layoutUpdate();
+assert.equal(layoutState.pending.size, 1);
+// The snapshot lists the shell: its card is open, and placed at the line, not under the roster.
+term.cards.set("term:t/_shell-1", { id: "term:t/_shell-1" });
+layoutApply(r => L.layoutOpen(r, "term:t/_shell-1", true));
+layoutUpdate();
+assert.deepEqual([planned(), layoutState.pending.size], [[["team", "queue", "machines", "prs"], ["messages", "term:t/_shell-1", "tasks", "alerts"]], 0]);
+// A closed card is not on the page, and the record says so over a reload.
+layoutApply(r => L.layoutClose(r, "queue"));
+layoutUpdate();
+assert.deepEqual(planned()[0], ["team", "machines", "prs"]);
+assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);
+// A phone has no palette: its one column has every card the settings name, the closed one too.
+narrow = true;
+layoutUpdate();
+assert.deepEqual([plan.phone, [...planned()[0]].sort()], [true, [...ALL, "term:t/_shell-1"].sort()]);
+assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);  // and it does not open it in the record
+""", DOM)
+
+
+class TestPaletteMarkup(unittest.TestCase):
+    def setUp(self) -> None:
+        self.page = PAGE.read_text(encoding="utf-8")
+
+    def section(self, card: str) -> str:
+        return re.search(rf'<section id="sec-{card}">.*?</section>', self.page, re.S).group(0)
+
+    def test_the_palette_is_in_the_team_card_above_the_trees(self) -> None:
+        team = self.section("team")
+        self.assertRegex(team, r'</h2><div class="cpal" id="cardpalette" role="toolbar" aria-label="Add a card"></div><div class="cbody"><div id="roster">')
+        # The row wraps and never scrolls sideways; a phone has none.
+        rule = re.search(r"^\.cpal \{[^}]*\}", self.page, re.M).group(0)
+        self.assertIn("flex-wrap: wrap", rule)
+        self.assertNotIn("overflow", rule)
+        self.assertRegex(self.page, r"\.colbtn, \.cpal, \.cardclose, #dragchip \{ display: none; \}")
+
+    def test_every_card_but_team_has_a_close_button(self) -> None:
+        self.assertNotIn("cardclose", self.section("team"))
+        for card, name in CARDS.items():
+            head = self.section(card).split("</h2>")[0]
+            self.assertEqual(head.count("cardclose"), 1, card)
+            self.assertIn(f'<button type="button" class="cardclose" data-close-card="{card}" title="Close the card" aria-label="Close the {name} card">×</button>', head)
+        # One listener closes them all.
+        self.assertIn('ev.target.closest(".cardclose")', self.page)
+
+    def test_the_disabled_state_is_not_only_a_colour(self) -> None:
+        # A dot under the glyph, and the attribute a screen reader hears; the chip and the line never take the pointer.
+        self.assertRegex(self.page, r"\.cpalbtn\.placed::after \{ content: \"\";")
+        self.assertRegex(self.page, r"\.cpalbtn\[aria-disabled=\"true\"\]")
+        self.assertRegex(self.page, r':root\[data-palette="contrast"\] \.cpalbtn\[aria-disabled="true"\] \{ border-style: dashed;')
+        for box in ("#dragchip", "#layoutline"):
+            self.assertIn("pointer-events: none", re.search(rf"^{box} \{{[^}}]*\}}", self.page, re.M).group(0))
+        # Every palette card has a glyph.
+        glyphs = re.search(r"^function cardGlyph\(.*?^}", self.page, re.S | re.M).group(0)
+        for card in CARDS:
+            self.assertRegex(glyphs, rf"\n    {card}: \[")
+
+
+if __name__ == "__main__":
+    unittest.main()
