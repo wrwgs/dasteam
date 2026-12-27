@@ -25,7 +25,13 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   shard as a recurring command without a `profile` (see `checks.profile_hint`). `est` is the
   estimate it was planned with (`PlanEstimate.to_event`): where the machine's CPU limit of a shard
   (`shard_cpu_cap_factor`) is below the cores it would use, the limited cores, the longer expected
-  seconds and `cpu_stretch`, the quotient of the two cores.
+  seconds and `cpu_stretch`, the quotient of the two cores. Of a build, `outputs_there`: whether its
+  machine had built the same inputs before, and `build_runs`: the runs its seconds and cores are of,
+  `no-op` or `work` (absent: too few of them, the predictor's stand; `build_estimates.py`). `timeout`
+  has `p90_s` and `p90_runs` where a build's was raised above the declared one.
+- `est_clamped`: an estimate longer than a run may last (`max_shard_s` on the slowest machine) was cut
+  to that (`limit_s`): `job`, `shard`, `worker`, `src` (the predictor) and `expected_s` as it was (null:
+  not a finite number). Once per attempt of a shard.
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
   cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
   oom_killed flag, set against what was expected and reserved; the unit's CPU counters, and

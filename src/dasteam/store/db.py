@@ -31,7 +31,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 
-SCHEMA_VERSION = 57
+SCHEMA_VERSION = 58
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -202,7 +202,10 @@ CREATE TABLE IF NOT EXISTS shard_history (
     private_peak_v1_gib REAL,
     mapped_peak_v1_gib REAL,
     private_source_v1 TEXT,
-    cpu_contended INTEGER
+    cpu_contended INTEGER,
+    worker TEXT,
+    build_inputs TEXT,
+    outputs_there INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
@@ -857,6 +860,11 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 scols = {r[1] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
                 if "attempt_timeout" not in scols:
                     conn.execute("ALTER TABLE shards ADD COLUMN attempt_timeout TEXT")
+            if cur < 58:
+                hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
+                for col, kind in (("worker", "TEXT"), ("build_inputs", "TEXT"), ("outputs_there", "INTEGER")):
+                    if col not in hcols:
+                        conn.execute(f"ALTER TABLE shard_history ADD COLUMN {col} {kind}")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

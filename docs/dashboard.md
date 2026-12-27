@@ -90,6 +90,18 @@ The user places every card.
 - **Hidden cards.** `[web] layout` names the cards shown ([Settings](#settings-web)); a card not shown is not placed. An open terminal card whose team is not shown (another team selected, a reload before its team's first snapshot, a shell's host offline) stays in its column, off the page: a column holding only such cards waits off the page with them, and is back where it was, with its width and its cards' order and heights, when they are shown again. A card that comes in by the shortest column goes to a column on the page.
 - **A card shown again** (a card `[web] layout` names again, a terminal card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)). A file card opened from a terminal or file card goes next to its opener ([Terminal cards](#terminal-cards)); one opened from a message, task, or `#file=` link returns to its last place or goes to the end of the shortest column.
 
+### The palette
+
+Team is the only card the page always has. Every other card of the default set (Queue, Machines, Pull requests, Messages, Tasks, Alerts) can be closed and added again.
+
+- **The palette** is a row of glyph buttons at the top of the Team card, under its header and above the team trees: one button per card `[web] layout` names, in that order, each with a title and an `aria-label` naming its card. The row wraps; it does not scroll sideways.
+- **A card on the page** has its button disabled: faint, a dot under the glyph, `aria-disabled="true"` and the title "Queue: on the canvas" (dashed in the contrast palette). Each of these cards is on the page at most once.
+- **Closing.** Every card but Team has a **×** in its header. It takes the card off the page, forgets its place and height, enables its palette button and gives that button the focus. Team has no **×**; it can be moved like any card.
+- **Adding by drag.** Pressing a palette button and moving more than 4 px, with no delay, starts the drag a card's header starts: a chip with the card's glyph and name follows the pointer, and the same line shows where the card lands, in any column at any place. At the page's right edge (the last 28 px of the window when the columns fill it) the line stands upright: the card lands in a new column there. Nothing on the page moves before the release. Releasing over the page's header, or pressing Esc, adds nothing. The drag keeps going over a terminal.
+- **Adding by click.** A click, Enter or Space on a palette button adds the card on top of the column right of the Team card's column (a new column when there is none) and scrolls it into view. A finger does not drag from a button; its tap is the click.
+- **The team tree's buttons drag too.** A member's open button dragged puts that member's terminal card at the line: it opens there, or, already open, moves there. **Add terminal** dragged opens the shell with its card at the line. A click does what it did: the card opens at its default place, or comes into view.
+- **Reset layout** brings every closed card back.
+
 ### Team roster as a navigator
 
 The Team card lists the members and leads to their terminals; it holds no terminal itself.
@@ -141,7 +153,8 @@ The arrangement is one record per team, and one for the all-teams view (`localSt
 
 - the columns in order, each with its width and its cards in order; a card that was sized has its height; an empty column added with **+ Column** is marked kept;
 - the last place (column, position, height) of each card that is not shown;
-- the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
+- the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another;
+- the cards closed with their **×** ([The palette](#the-palette)), only while there is one: a record saved before the palette has none and is used as it is, with every card where it was.
 
 Each team's arrangement is its own: a card moved, sized, opened or closed in a window on one team changes only that team's record, so a window on another team is not moved (its Queue, Tasks or Messages included). The windows on one team share its record: a change in one is the others' at once (the `storage` event), and a change is applied to the record as saved then, not to the one the window read before, so a change another window saved stays; two changes on one team made within milliseconds of each other in two windows can still leave only one. A terminal card closed in one window on a team closes in the others on it. File cards (`.fcard`) persist their open list in `localStorage` (`dasteam-file-cards`) so they survive a page reload, while their column and height stay in the view's layout record; only the window showing a file card takes it out of the layout record when it closes, leaving other windows undisturbed. So windows that show different cards (file cards open in one, a narrow window beside a wide one, a window whose snapshot has not arrived) agree on the record and settle: after a change, no window writes it again.
 
@@ -150,11 +163,11 @@ Each team's arrangement is its own: a card moved, sized, opened or closed in a w
 A record of another form is not used: the browser starts from the default.
 
 - **Default.** For a team (or the all-teams view) with no record yet: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
-- **Reset layout**, in the page's header immediately before **+ Column**, restores the default arrangement; the open terminal cards stay open, placed as when they open.
+- **Reset layout**, in the page's header immediately before **+ Column**, restores the default arrangement; the open terminal cards stay open, placed as when they open, and no card is closed.
 
 ### Phone
 
-A page at most 760 px wide has one column, as cards in the page's flow at their natural height: the Team roster, and under it the open terminal cards, full width, with no sizing and no dragging. The other cards open as popups behind the header's buttons, and open file cards are bottom sheets (the active one on top). The phone neither changes nor uses the saved arrangement.
+A page at most 760 px wide has one column, as cards in the page's flow at their natural height: the Team roster, and under it the open terminal cards, full width, with no sizing and no dragging. The other cards open as popups behind the header's buttons, and open file cards are bottom sheets (the active one on top). The phone neither changes nor uses the saved arrangement: it has no palette and no card's **×**, and its buttons open every card `[web] layout` names, also one closed in a wide window.
 
 ## Cross-machine file links
 

@@ -93,7 +93,9 @@ class Snapshot:
     commit is `HEAD` itself, real history. `base`: the real-history commit the snapshot was made
     from, `HEAD` (the snapshot's parent; `commit` itself when clean); None where it is not known.
     `files`: the text of the files of the commit the caller asked for (`snapshot`'s `read`), None
-    for one it does not hold. `pin`: of a second repository, the commit the workspace pins."""
+    for one it does not hold. `pin`: of a second repository, the commit the workspace pins.
+    `trees`: the Git tree of each directory of the checkout the caller asked for (`snapshot`'s
+    `dirs`), as `<project>:<path>=<tree>`; one it does not hold is absent."""
 
     project: str
     commit: str
@@ -104,6 +106,7 @@ class Snapshot:
     base: str | None = None
     files: Mapping[str, str | None] = field(default_factory=dict)
     pin: str | None = None
+    trees: Mapping[str, str] = field(default_factory=dict)
 
     def manifest_source(self) -> dict[str, Any]:
         """What the job's manifest records (`source`)."""
@@ -241,7 +244,7 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
              ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int,
              has_commit: Callable[[str, str], bool] | None = None,
-             token: str | None = None, read: Collection[str] = (),
+             token: str | None = None, read: Collection[str] = (), dirs: Collection[str] = (),
              accept: Callable[[str, str, bool], None] | None = None) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
     at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
@@ -250,7 +253,8 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
     the server has it (`has_commit(project, commit)`, asked of the coordinator): a clean tree costs
     what `git status` costs (`gittree.write_tree`). `token`: the store server's, for an http(s)
     `remote` (`gittree.remote_env`). `read`: files of the commit, by path from the checkout's root, to
-    return the text of (`Snapshot.files`). `accept(root, head, clean)` is asked before the push and
+    return the text of (`Snapshot.files`). `dirs`: directories, by absolute path, whose Git trees to
+    return (`Snapshot.trees`; one git command for all). `accept(root, head, clean)` is asked before the push and
     raises to refuse the checkout.
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
@@ -286,6 +290,7 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
             if accept is not None:
                 accept(root, head, clean)
             texts = {path: _file_text(root, tree, path, env) for path in read}
+            trees = _dir_trees(root, project, tree, dirs, env)
             if clean:
                 commit = head
             else:
@@ -299,7 +304,25 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean,
-                    base=head, files=texts), None
+                    base=head, files=texts, trees=trees), None
+
+
+def _path_in(root: str, path: str) -> str | None:
+    """`path` relative to `root`, `.` for the root itself; None when it is not in it."""
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def _dir_trees(root: str, project: str, tree: str, dirs: Collection[str], env: dict[str, str]) -> dict[str, str]:
+    """`Snapshot.trees` of the directories `dirs` in `tree`, the tree of the checkout at `root`."""
+    rels = {d: rel for d in dirs if (rel := _path_in(root, d)) is not None and "\n" not in rel}
+    if not rels:
+        return {}
+    asked = "".join(f"{tree}:{'' if rel == '.' else rel}\n" for rel in rels.values())
+    out = os.fsdecode(git("-C", root, "cat-file", "--batch-check=%(objecttype) %(objectname)", env=env,
+                          input=os.fsencode(asked))).splitlines()
+    return {d: f"{project}:{rel}={line.removeprefix('tree ')}"
+            for (d, rel), line in zip(rels.items(), out) if line.startswith("tree ")}
 
 
 def _file_text(root: str, tree: str, path: str, env: dict[str, str]) -> str | None:
@@ -341,11 +364,12 @@ def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: 
                           max_untracked_bytes: int, max_untracked_total_bytes: int,
                           has_commit: Callable[[str, str], bool] | None = None,
                           token: str | None = None, pins: Mapping[str, str] | None = None,
-                          unpinned: Collection[str] = ()) -> tuple[dict[str, Snapshot] | None, str | None]:
+                          unpinned: Collection[str] = (), dirs: Collection[str] = ()) -> tuple[dict[str, Snapshot] | None, str | None]:
     """The commits of the job's second repositories (`repositories`: name -> variable), each of
     the checkout holding the variable's value in `env`, taken and pushed as `snapshot` takes the
     workspace's (`snap`); a variable `env` lacks names none. None and the reason when one cannot
     be taken, or when one checkout holds another or the workspace's: then the job has no commit.
+    `dirs`: as `snapshot` takes them, those in each repository.
     `pins`: name -> the file of the workspace's commit (which `snap` was asked to `read`) that names
     the commit the repository must be at; `unpinned`: those that may be at another.
     Raises `SnapshotRefused` as `snapshot` does, for a pin file without a commit id, and for a
@@ -361,7 +385,7 @@ def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: 
         accept = _require_pin(name, path, pin) if path is not None and pin is not None and name not in unpinned else None
         got, why = snapshot(value, remote, ensure_project=ensure_project, max_untracked_bytes=max_untracked_bytes,
                             max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit, token=token,
-                            accept=accept)
+                            accept=accept, dirs=dirs)
         if got is None:
             return None, f"repository {name} ({var}={value}): {why}"
         mine = os.path.join(got.root, "")

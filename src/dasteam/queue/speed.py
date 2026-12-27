@@ -280,7 +280,10 @@ class AttemptTimeout:
     the machine whose seconds `base_s` counts (None: none named). `prepare_s`: the checkout
     preparation's limit there, scaled by the factor alone (the preparation is not the command whose
     cores were estimated). `cpu_stretch`: the cores the command is estimated to use over the CPU
-    limit it has there (`PlanEstimate.cpu_stretch`), at most `CPU_STRETCH_MAX`; 1 where no limit binds."""
+    limit it has there (`PlanEstimate.cpu_stretch`), at most `CPU_STRETCH_MAX`; 1 where no limit binds.
+    `p90_s`, `p90_runs`: a build's `base_s` was raised above the declared timeout, for its last
+    `p90_runs` runs that did work, whose 90th percentile is `p90_s` (`build_estimates.work_p90_s`);
+    None: it was not."""
 
     machine: str
     base_s: float
@@ -290,19 +293,25 @@ class AttemptTimeout:
     prepare_s: float
     reference: str | None
     cpu_stretch: float = 1.0
+    p90_s: float | None = None
+    p90_runs: int = 0
 
     @classmethod
     def place(cls, machine: str, base_s: float, declared_s: float | None, prepare_base_s: float,
-              factor: float, reference: str | None, cpu_stretch: float = 1.0) -> AttemptTimeout:
+              factor: float, reference: str | None, cpu_stretch: float = 1.0,
+              raised_for: tuple[float, int] | None = None) -> AttemptTimeout:
         f, stretch = max(1.0, float(factor)), min(CPU_STRETCH_MAX, max(1.0, float(cpu_stretch)))
         return cls(machine=machine, base_s=float(base_s), declared_s=None if declared_s is None else float(declared_s),
                    factor=round(f, 4), effective_s=round(float(base_s) * f * stretch, 1),
-                   prepare_s=round(float(prepare_base_s) * f, 1), reference=reference, cpu_stretch=round(stretch, 4))
+                   prepare_s=round(float(prepare_base_s) * f, 1), reference=reference, cpu_stretch=round(stretch, 4),
+                   p90_s=None if raised_for is None else round(raised_for[0], 1),
+                   p90_runs=0 if raised_for is None else raised_for[1])
 
     def to_record(self) -> dict[str, Any]:
         return {"machine": self.machine, "base_s": self.base_s, "declared_s": self.declared_s,
                 "factor": self.factor, "effective_s": self.effective_s, "prepare_s": self.prepare_s,
-                "reference": self.reference, **({"cpu_stretch": self.cpu_stretch} if self.cpu_stretch != 1.0 else {})}
+                "reference": self.reference, **({"cpu_stretch": self.cpu_stretch} if self.cpu_stretch != 1.0 else {}),
+                **({"p90_s": self.p90_s, "p90_runs": self.p90_runs} if self.p90_s is not None else {})}
 
     @classmethod
     def from_record(cls, rec: Any) -> AttemptTimeout | None:
@@ -314,7 +323,9 @@ class AttemptTimeout:
                        factor=float(rec["factor"]), effective_s=float(rec["effective_s"]),
                        prepare_s=float(rec["prepare_s"]),
                        reference=None if rec.get("reference") is None else str(rec["reference"]),
-                       cpu_stretch=float(rec.get("cpu_stretch") or 1.0))
+                       cpu_stretch=float(rec.get("cpu_stretch") or 1.0),
+                       p90_s=None if rec.get("p90_s") is None else float(rec["p90_s"]),
+                       p90_runs=int(rec.get("p90_runs") or 0))
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -325,14 +336,17 @@ class AttemptTimeout:
 
     @property
     def scaled(self) -> bool:
-        """Whether anything scales it on its machine."""
-        return self.factor != 1.0 or self.cpu_stretch != 1.0
+        """Whether anything scales it on its machine or raised it above the declared one."""
+        return self.factor != 1.0 or self.cpu_stretch != 1.0 or self.p90_s is not None
 
     def words(self) -> str:
         """`timeout 900 s x1.47 = 1323 s on adagio`, and where a CPU limit stretches it `timeout
-        900 s x1.47 x1.50 (CPU cap) = 1984.5 s on adagio`."""
+        900 s x1.47 x1.50 (CPU cap) = 1984.5 s on adagio`; a raised one with why: `timeout 1000 s
+        (declared 300 s, raised for the p90 500 s of 20 builds that did work) x1.60 = 1600 s on adagio`."""
         cap = f" x{self.cpu_stretch:.2f} (CPU cap)" if self.cpu_stretch != 1.0 else ""
-        return f"timeout {self.base_s:g} s x{self.factor:.2f}{cap} = {self.effective_s:g} s on {self.machine}"
+        why = (f" (declared {self.declared_s:g} s, raised for the p90 {self.p90_s:g} s of {self.p90_runs} builds that did work)"
+               if self.p90_s is not None and self.declared_s is not None else "")
+        return f"timeout {self.base_s:g} s{why} x{self.factor:.2f}{cap} = {self.effective_s:g} s on {self.machine}"
 
 
 def planning_timeout_s(sh: Mapping[str, Any], spec: Mapping[str, Any]) -> float | None:

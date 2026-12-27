@@ -6,6 +6,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 
 - [Jobs, shards and manifests](#jobs-shards-and-manifests)
 - [Timeouts per machine](#timeouts-per-machine)
+- [A build's timeout](#a-builds-timeout)
 - [Build outcome](#build-outcome)
 - [Submit-time checks](#submit-time-checks)
 - [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
@@ -75,6 +76,10 @@ Every timeout above (a shard's `timeout_s`, a recipe's, the ceiling `max_shard_s
 - **A change is news.** A minimum that moves by more than 15% raises one `machine_speed_changed` alert (a slower measurement does not move it), which resolves itself after 30 minutes ([monitor.md](monitor.md)).
 
 Not scaled: the wait in the queue (the monitor's SLA alerts), the capability probes and service checks, the monitor's alert for a shard that uses no CPU (an alert, not a limit), and the kill and lost-worker graces. Scaling for load is not part of the factor: contention is the scheduler's and the predictor's business.
+
+## A build's timeout
+
+A build that must do its work can need far longer than the timeout its submitter saw it finish in where its outputs were there. So the queue raises a build's declared timeout, never lowers it: the timeout is the larger of the declared one and twice the 90th percentile of the wall time of its last 20 runs that did work (more than 10 CPU seconds), under `max_shard_s`; then the machine's factor applies as to any timeout. The percentile is the larger of the command's and its family's, each of 3 or more runs. A run ended by its timeout counts with the time it had, a lower bound. It holds for every build, also one expected to find its outputs there ([prediction.md](prediction.md#two-estimates-for-a-build)): a wrong expectation must not kill a real build. `queue show` names the limit and why: `timeout 1000 s (declared 300 s, raised for the p90 500 s of 20 builds that did work) x1.60 = 1600 s on adagio`. A shard that is no build keeps its declared timeout.
 
 ## Build outcome
 
