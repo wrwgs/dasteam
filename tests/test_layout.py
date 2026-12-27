@@ -26,10 +26,10 @@ const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "termTeam"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutLeave", "layoutMove", "layoutAddColumn",
+     + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutLeave", "layoutMove", "layoutInsertColumn", "layoutAddColumn", "layoutMoveColumn",
         "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone", "layoutMigration"].map(fn).join("\n")
      + "\nglobalThis.L = { CARD_MIN, cardMin, LAYOUT_COL_W, LAYOUT_GAP, LAYOUT_PAD, layoutColWidth, layoutDefault, layoutReconcile, layoutMove,"
-     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage, layoutLeave, layoutMigration, layoutKey };");
+     + " layoutAddColumn, layoutMoveColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds, layoutPage, layoutLeave, layoutMigration, layoutKey };");
 const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const ids = rec => rec.cols.map(c => c.id);
@@ -119,7 +119,7 @@ assert.deepEqual(cols(rec), [["alerts", "queue", "team", "prs"], ["messages", "t
 // "+ Column": an empty column at the right end, kept while it is empty until the next move ends.
 rec = L.layoutAddColumn(rec);
 assert.deepEqual([ids(rec), cols(rec)[2]], [[0, 1, 2], []]);
-assert.equal(rec.cols[2].w, L.LAYOUT_COL_W);
+assert.deepEqual([rec.cols[2].w, L.layoutColWidth(rec.cols[2])], [null, L.LAYOUT_COL_W]);  // a new column's width, until the user sizes it
 rec = L.layoutAddColumn(rec);
 rec = L.layoutMove(rec, "prs", 3, 0);  // the move ends: the other empty one goes, this one has a card
 assert.deepEqual([ids(rec), cols(rec)], [[0, 1, 3], [["alerts", "queue", "team"], ["messages", "tasks"], ["prs"]]]);
@@ -135,6 +135,26 @@ assert.deepEqual([ids(rec), cols(rec)], [[0, 3], [["team", "alerts", "queue", "m
 rec = L.layoutSizeColumn(rec, 3, 340);
 rec = L.layoutMove(rec, "queue", 3, 0);
 assert.deepEqual([rec.cols[1].w, L.layoutColWidth(rec.cols[1])], [340, 390]);
+""")
+
+    def test_a_column_goes_to_any_place(self) -> None:
+        self.node(r"""
+const start = L.layoutAddColumn(L.layoutDefault(BASE, 1600));
+assert.deepEqual(ids(start), [0, 1, 2]);
+// A new column at a gap: left of the column named, at the left edge too; at the right end with none named
+// or when that column went meanwhile.
+assert.deepEqual(ids(L.layoutAddColumn(start, { before: 1 })), [0, 3, 1, 2]);
+assert.deepEqual(ids(L.layoutAddColumn(start, { before: 0 })), [3, 0, 1, 2]);
+assert.deepEqual([ids(L.layoutAddColumn(start, null)), ids(L.layoutAddColumn(start, { before: 77 }))], [[0, 1, 2, 3], [0, 1, 2, 3]]);
+const mid = L.layoutAddColumn(start, { before: 1 });
+assert.deepEqual([mid.cols[1], mid.next], [{ id: 3, w: null, cards: [], kept: true }, 4]);
+assert.deepEqual(L.layoutLoad(JSON.stringify(mid)), mid);
+// A column moves with its cards and its width, and the empty ones stay; beside itself nothing changes.
+const moved = L.layoutMoveColumn(L.layoutSizeColumn(start, 1, 700), 1, { before: 0 });
+assert.deepEqual([ids(moved), cols(moved)[0], moved.cols[0].w], [[1, 0, 2], ["messages", "tasks", "alerts"], 700]);
+assert.deepEqual(ids(L.layoutMoveColumn(start, 0, { before: 2 })), [1, 0, 2]);
+assert.deepEqual(ids(L.layoutMoveColumn(start, 0, null)), [1, 2, 0]);
+for (const gap of [{ before: 1 }, { before: 2 }]) assert.deepEqual(L.layoutMoveColumn(start, 1, gap), start);
 """)
 
     def test_cards_shown_and_hidden(self) -> None:
@@ -400,7 +420,7 @@ assert.equal(L.layoutLoad(null), null);
 assert.equal(L.layoutLoad("{"), null);
 const bad = { v: 2, next: 0, cols: [{ id: 4, w: -1, cards: [{ id: "team", h: "x" }, { id: "bogus" }, { id: "team" }, null] }, { id: 4, cards: [] }, { cards: [] }],
               places: { queue: { col: 4, at: 0, h: null }, team: { col: 4, at: 1 }, nope: { col: 1, at: 0 } }, open: ["term:t/a", "term:t/a", "queue"] };
-assert.deepEqual(L.layoutLoad(JSON.stringify(bad)), { v: 2, next: 5, cols: [{ id: 4, w: L.LAYOUT_COL_W, cards: [{ id: "team", h: null }] }],
+assert.deepEqual(L.layoutLoad(JSON.stringify(bad)), { v: 2, next: 5, cols: [{ id: 4, w: null, cards: [{ id: "team", h: null }] }],
                                                      places: { queue: { col: 4, at: 0, h: null } }, open: ["term:t/a"] });
 // Reset layout: the default arrangement of the cards shown, the open terminal cards kept and placed
 // as when they open; no place of a closed card is kept.
@@ -518,6 +538,10 @@ assert.deepEqual(layoutFit([col(900, "team"), col(617, ada.id)], 1280), [857, 66
 assert.deepEqual(layoutFit([col(400, "queue"), col(400, ada.id)], 900), [390, 660]);
 assert.deepEqual(layoutFit([col(400, "team"), col(480, "tasks"), col(500, ada.id)], 1440), [380, 340, 660]);
 assert.deepEqual(layoutFit([col(700, "team"), col(700, "tasks")], 1280), [700, 700]);
+// A new column not sized yet: the others give up its width and its gap, down to their minimums.
+assert.deepEqual(layoutFit([col(617, "team"), col(null), col(617, "tasks")], 1280), [340, 340, 540]);
+assert.deepEqual(layoutFit([col(400, "team"), col(null), col(400, "tasks")], 900), [340, 340, 340]);  // these minimums do not fit
+assert.deepEqual(layoutFit([col(400, "team"), col(null), col(400, "tasks")], 1600), [400, 340, 400]);
 // The room is the page's without its scrollbar, which the page keeps reserved, so that it does not
 // change when the cards come to need the scrollbar.
 assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);

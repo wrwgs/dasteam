@@ -26,9 +26,9 @@ const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 const konst = name => pick(new RegExp("^const " + name + " = .*$", "m"));
 eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "CARD_PALETTE", "layoutClosed"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
-     + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutMove", "layoutOpen",
+     + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutMove", "layoutInsertColumn", "layoutAddColumn", "layoutMoveColumn", "layoutOpen",
         "layoutReset", "layoutLoad", "layoutClose", "layoutPlace", "layoutPlaceDefault", "paletteButtons"].map(fn).join("\n")
-     + "\nglobalThis.L = { layoutDefault, layoutReconcile, layoutMove, layoutOpen, layoutReset, layoutLoad, layoutClose, layoutPlace, layoutPlaceDefault, paletteButtons, layoutPage, CARD_PALETTE };");
+     + "\nglobalThis.L = { layoutDefault, layoutReconcile, layoutMove, layoutAddColumn, layoutMoveColumn, layoutOpen, layoutReset, layoutLoad, layoutClose, layoutPlace, layoutPlaceDefault, paletteButtons, layoutPage, CARD_PALETTE };");
 const ALL = ["team", "queue", "machines", "prs", "messages", "tasks", "alerts"], HAS = new Set(ALL);
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const flat = () => 0;
@@ -155,7 +155,17 @@ assert.deepEqual(cols(rec), [["team", "machines", "prs", "tasks"], ["messages", 
 assert.ok(!("closed" in rec));  // none is closed: the record has no such field again
 // At the page's right edge: a new column at the right end, a new column's width.
 rec = L.layoutPlace(L.layoutClose(rec, "alerts"), "alerts", null, 0, shown(rec));
-assert.deepEqual([cols(rec), rec.cols[2].id, rec.cols[2].w, rec.next], [[["team", "machines", "prs", "tasks"], ["messages", "queue"], ["alerts"]], 2, 340, 3]);
+assert.deepEqual([cols(rec), rec.cols[2].id, rec.cols[2].w, rec.next], [[["team", "machines", "prs", "tasks"], ["messages", "queue"], ["alerts"]], 2, null, 3]);
+// At a gap between columns, or the left edge: a new column there, with the card.
+const three = L.layoutPlace(rec, "queue", { before: 2 }, 0, shown(rec));
+assert.deepEqual([cols(three), three.cols.map(c => c.id)], [[["team", "machines", "prs", "tasks"], ["messages"], ["queue"], ["alerts"]], [0, 1, 3, 2]]);
+assert.deepEqual(cols(L.layoutPlace(rec, "queue", { before: 0 }, 0, shown(rec))), [["queue"], ["team", "machines", "prs", "tasks"], ["messages"], ["alerts"]]);
+// The only card of a column takes its column along, with its width; beside its own column nothing changes.
+const alone = L.layoutPlace(rec, "alerts", { before: 1 }, 0, shown(rec));
+assert.deepEqual([cols(alone), alone.cols.map(c => c.id), alone.next], [[["team", "machines", "prs", "tasks"], ["alerts"], ["messages", "queue"]], [0, 2, 1], 3]);
+for (const gap of [{ before: 2 }, null]) assert.deepEqual(L.layoutPlace(rec, "alerts", gap, 0, shown(rec)), rec);
+// The column right of the gap went meanwhile: nothing changes.
+assert.deepEqual(L.layoutPlace(rec, "queue", { before: 77 }, 0, shown(rec)), rec);
 // A card on the page moves to the line (a member's open terminal card), from a column it leaves empty too.
 rec = L.layoutPlace(rec, "alerts", 1, 0, shown(rec));
 assert.deepEqual(cols(rec), [["team", "machines", "prs", "tasks"], ["alerts", "messages", "queue"]]);
@@ -376,6 +386,90 @@ for (const p of [press(1, 1, { pointerType: "touch" }), press(1, 1, { button: 2 
 narrow = true; cardButtonDrag(press(1, 1), spec); narrow = false;
 layoutState.drag = {}; cardButtonDrag(press(1, 1), spec);
 assert.equal(listeners.length, 0);
+""", DOM)
+
+    def test_a_card_dropped_at_a_gap_starts_a_column_there(self) -> None:
+        self.node(r"""
+let rec = L.layoutDefault(["team", "machines", "messages", "alerts"], 1280);
+const start = rec, layoutShown = r => shown(r), layoutChange = f => { rec = f(rec); }, PRESS_SLOP_PX = 4;
+eval(["cardButtonDrag", "layoutDragStart"].map(fn).join("\n"));
+const line = ids.layoutline, done = () => timers.splice(0).forEach(f => f());
+const upright = () => [line.hidden, line.style.width, line.style.left, line.style.height];
+const queue = { name: "Queue", glyph: "queue", drop: t => layoutChange(r => layoutPlace(r, "queue", t.col, t.at, layoutShown(r))) };
+// A palette button: the gap's middle is at 640 px, and its zone is 14 px to each side; inside a column the
+// line between the cards stays.
+cardButtonDrag(press(100, 100), queue);
+for (const [x, up] of [[625, false], [627, true], [640, true], [653, true], [655, false]]) {
+  fire("pointermove", at(x, 190));
+  assert.equal(Boolean(layoutState.drag.target.upright), up, String(x));
+}
+fire("pointermove", at(640, 190));
+assert.deepEqual([layoutState.drag.target.col, upright()], [{ before: 1 }, [false, "4px", "638px", "600px"]]);
+fire("pointerup", at(640, 190)); done();
+assert.deepEqual(cols(rec), [["team", "machines"], ["queue"], ["messages", "alerts"]]);
+// The left edge.
+rec = start;
+cardButtonDrag(press(100, 100), queue);
+fire("pointermove", at(8, 190));
+assert.deepEqual([layoutState.drag.target.col, upright()], [{ before: 0 }, [false, "4px", "7px", "600px"]]);
+fire("pointerup", at(8, 190)); done();
+assert.deepEqual(cols(rec), [["queue"], ["team", "machines"], ["messages", "alerts"]]);
+// A card's header: the card starts a column in the gap, and at the page's right edge; in a column it lands
+// between the cards, also with the pointer over the page's header.
+const h2 = sec => ({ parentNode: sec, closest: q => q === "section > h2" ? h2(sec) : null });
+const grab = (sec, x, y) => { layoutDragStart({ ...press(100, 100), target: h2(sec), preventDefault() {} }); fire("pointermove", at(x, y)); fire("pointerup", at(x, y)); };
+for (const [x, y, want] of [[640, 190, [["team"], ["machines"], ["messages", "alerts"]]], [1260, 190, [["team"], ["messages", "alerts"], ["machines"]]],
+                            [700, 190, [["team"], ["messages", "machines", "alerts"]]], [700, 40, [["team"], ["machines", "messages", "alerts"]]]]) {
+  rec = start;
+  grab(machines, x, y);
+  assert.deepEqual([cols(rec), line.hidden, layoutState.drag], [want, true, null]);
+}
+""", DOM)
+
+    def test_the_column_button_drags_a_new_column_to_a_gap(self) -> None:
+        self.node(r"""
+let rec = L.layoutDefault(["team", "machines", "messages", "alerts"], 1280), said = [];
+const start = rec, layoutChange = f => { rec = f(rec); }, showToast = t => said.push(t);
+const order = () => rec.cols.map(c => c.id), line = ids.layoutline, chip = ids.dragchip, done = () => timers.splice(0).forEach(f => f());
+const button = ids.addcol = new Node("button");
+eval(["cardButtonDrag", "layoutColumnAdd", "layoutColumnButton", "layoutColumnDrag"].map(fn).join("\n") + "\n" + page.match(/^document\.getElementById\("addcol"\)\.addEventListener.*$/mg).join("\n"));
+const grab = (...path) => { button.on.pointerdown({ ...press(1200, 30), currentTarget: button }); for (const [x, y] of path) fire("pointermove", at(x, y)); };
+// Dragged, it shows the chip and the upright line at the nearest gap, wherever the pointer is in a column.
+grab([1100, 200]);
+assert.deepEqual([chip.hidden, chip.children.map(c => c.glyph || c.text)], [false, ["column", "Column"]]);
+for (const [x, left, col] of [[1100, "1269px", null], [900, "638px", { before: 1 }], [400, "638px", { before: 1 }], [300, "7px", { before: 0 }]]) {
+  fire("pointermove", at(x, 200));
+  assert.deepEqual([line.hidden, line.style.width, line.style.left, layoutState.drag.target.col], [false, "4px", left, col]);
+}
+assert.deepEqual(order(), [0, 1]);  // nothing moves before the release
+fire("pointermove", at(700, 200));
+fire("pointerup", at(700, 200));
+assert.equal(fire("click").stopped, true);  // the release is not also the button's click
+done();
+assert.deepEqual([order(), rec.cols[1].kept, rec.cols[1].cards, said], [[0, 2, 1], true, [], ["Added column"]]);
+rec = start; grab([20, 200]); fire("pointerup", at(20, 200)); done();
+assert.deepEqual(order(), [2, 0, 1]);
+rec = start; grab([1270, 200]); fire("pointerup", at(1270, 200)); done();
+assert.deepEqual(order(), [0, 1, 2]);
+// Esc, and a release over the page's header: nothing.
+rec = start; grab([700, 200]); fire("keydown", { key: "Escape" }); fire("pointerup", at(700, 200)); done();
+grab([700, 200], [700, 40]);
+assert.equal(line.hidden, true);
+fire("pointerup", at(700, 40)); done();
+assert.equal(rec, start);
+// A press that does not move, then its click: at the right end, as Enter and Space do.
+grab([1202, 31]); fire("pointerup", at(1202, 31));
+assert.equal(rec, start);
+button.on.click({ currentTarget: button });
+assert.deepEqual([order(), listeners.length], [[0, 1, 2], 0]);
+// The strip above a column moves it, with its cards, to the same line.
+rec = start;
+const [first] = main.children;
+layoutColumnDrag({ ...press(100, 80), target: { closest: () => first }, preventDefault() {} });
+fire("pointermove", at(1100, 200));
+assert.deepEqual([first.classList.contains("dragsrc"), line.style.left], [true, "1269px"]);
+fire("pointerup", at(1100, 200)); done();
+assert.deepEqual([order(), cols(rec), first.classList.contains("dragsrc")], [[1, 0], [["messages", "alerts"], ["team", "machines"]], false]);
 """, DOM)
 
     def test_the_team_trees_buttons_drag_their_cards(self) -> None:
