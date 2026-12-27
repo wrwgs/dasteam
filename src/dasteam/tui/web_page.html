@@ -1067,15 +1067,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .feditstatus .fbtn { margin: 4px 8px 0 0; }
 /* The file explorer: one popover at the point it was opened, above the cards and below the dialogs
    (docs/dashboard.md, "File explorer"). Its place and width are set by `explorerPosition`. */
-#fexp { position: fixed; z-index: 6; display: none; flex-direction: column; box-sizing: border-box; width: min(380px, calc(100vw - 16px));
+#refp, #fexp { position: fixed; z-index: 6; display: none; flex-direction: column; box-sizing: border-box; width: min(380px, calc(100vw - 16px));
   max-height: min(70vh, 560px); overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; }
-#fexp.on { display: flex; animation: fexp-in 90ms ease-out; }
+#refp.on, #fexp.on { display: flex; animation: fexp-in 90ms ease-out; }
 @keyframes fexp-in { from { opacity: 0; transform: translateY(4px); } }
 /* A narrow page: a sheet over the lower part of the page, full width. */
-#fexp.sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 70vh; border-radius: 14px 14px 0 0; border-width: 1px 0 0;
+#refp.sheet, #fexp.sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 70vh; border-radius: 14px 14px 0 0; border-width: 1px 0 0;
   box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
 @media (prefers-reduced-motion: reduce) { #fexp.on { animation: none; } }
+@media (prefers-reduced-motion: reduce) { #refp.on { animation: none; } }
 .fexp-head { display: flex; align-items: center; gap: 4px; padding: 6px 6px 4px 10px; }
 .fexp-crumbs { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap;
   font-family: var(--mono); font-size: 12.5px; }
@@ -1087,13 +1088,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .fexp-crumbs button:disabled { color: var(--muted); cursor: default; }
 .fexp-crumbs .fixed { flex: none; color: var(--muted); padding: 2px 1px; }
 .fexp-crumbs .here { color: var(--text); font-weight: 600; padding: 2px 3px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-#fexp .x { flex: none; border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+#refp .x, #fexp .x { flex: none; border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
   padding: 2px 6px; border-radius: 4px; }
-#fexp .x:hover { color: var(--text); background: var(--hover); }
+#refp .x:hover, #fexp .x:hover { color: var(--text); background: var(--hover); }
 .fexp-filter { flex: none; box-sizing: border-box; margin: 2px 8px 8px; padding: 4px 8px; min-width: 0; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--text); font: inherit; }
 .fexp-filter:focus-visible { outline: 0; border-color: var(--accent); }
-#fexp :is(button, .x):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#refp :is(button, .x):focus-visible, #fexp :is(button, .x):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .fexp-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
 .fexp-note { padding: 6px 12px; color: var(--muted); overflow-wrap: anywhere; }
 .flist { display: flex; flex-direction: column; padding: 4px 0; }
@@ -1107,7 +1108,42 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .fent .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fent .fmeta { color: var(--faint); font-family: inherit; font-size: 11.5px; white-space: nowrap; }
 :is(.tbtns button.tfiles, .fcard .filefiles).on { border-color: var(--accent); color: var(--accent); }
-@media (pointer: coarse) { .fent { height: 40px; } #fexp .x { padding: 8px 12px; } }
+@media (pointer: coarse) { .fent { height: 40px; } #refp .x, #fexp .x { padding: 8px 12px; } }
+/* The reference overlay of the chat view: the same popover, for the task or the mail of a `#id`
+   (docs/dashboard.md, "References in the chat view"). Its place and width are set by `termRefPosition`. */
+#refp { width: min(420px, calc(100vw - 16px)); max-height: min(60vh, 480px); }
+#refp:focus { outline: 0; }
+#refp [hidden] { display: none; }
+.refp-head { display: flex; align-items: center; gap: 2px; padding: 5px 6px 5px 12px; border-bottom: 1px solid var(--line); }
+.refp-head .refp-back { margin-left: -6px; }
+.refp-head .refp-go { display: flex; padding: 4px 6px; }
+.refp-what { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+.refp-body { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  padding: 10px 12px 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.refp-body > * { flex: none; }
+.refp-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 12px; color: var(--muted); }
+.refp-id { font-family: var(--mono); color: var(--text); }
+.refp-state { font-weight: 600; }
+.refp-team { margin-left: 8px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 11px; }
+.refp-title { font-weight: 650; overflow-wrap: anywhere; }
+.refp-soft, .refp-also { font-size: 12px; color: var(--muted); }
+.refp-also { padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.refp-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 10px; align-items: baseline; }
+.refp-label { font-size: 11px; color: var(--faint); white-space: nowrap; }
+.refp-text { white-space: pre-wrap; }
+.refp-pr { color: var(--accent); }
+.refp-thread { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+.refp-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.refp-row .tchat-ref, .refp-row .refp-age { flex: none; font-family: var(--mono); }
+.refp-row .refp-who, .refp-row .refp-kind { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+.refp-row .refp-subj { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.refp-arts { padding-top: 6px; border-top: 1px solid var(--line); }
+.refp-art { font-family: var(--mono); }
+.refp-note, #refp .refp-note.tnote { padding: 0; font-size: 12px; color: var(--muted); }
+#refp .refp-note.tnote.bad { color: var(--red); }
+#refp .tchat-md { font-size: 13px; }
+/* The row of the Tasks or Messages card that the overlay's glyph went to, for a moment. */
+:is(.task, .msg).refmark { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 /* A rendered Markdown file (GitHub's look, in the page's colours). */
 .mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
 .mdview > :first-child { margin-top: 8px; }
@@ -1205,13 +1241,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-md code { font-family: var(--mono); font-size: 12.5px; background: var(--chip); border-radius: 4px; padding: 1px 5px; }
 .tchat-md pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
 .tchat-md pre code { background: transparent; padding: 0; font-size: 12px; }
-/* A file path in the transcript's text: the text as it is, marked as a link by a dotted underline. */
-.tchat a.tchat-path { color: inherit; font: inherit; cursor: pointer; border-radius: 2px;
+/* A file path in the transcript's text, and a reference to a task or a mail (`#9502`): the text as it
+   is, marked as a link by a dotted underline. The reference overlay's text has the same links. */
+:is(.tchat, #refp) a:is(.tchat-path, .tchat-ref) { color: inherit; font: inherit; cursor: pointer; border-radius: 2px;
   text-decoration: underline dotted var(--faint); text-decoration-thickness: 1px; text-underline-offset: 3px; }
-.tchat a.tchat-path:hover, .tchat a.tchat-path:focus-visible { text-decoration: underline solid currentColor; text-decoration-thickness: 1px; }
-.tchat a.tchat-path:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:is(.tchat, #refp) a:is(.tchat-path, .tchat-ref):is(:hover, :focus-visible) { text-decoration: underline solid currentColor; text-decoration-thickness: 1px; }
+:is(.tchat, #refp) a:is(.tchat-path, .tchat-ref):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* One that did not open: the reason is in its tooltip and in the card's note. */
-.tchat a.tchat-path.is-bad { text-decoration: underline wavy var(--red); text-decoration-thickness: 1px; }
+:is(.tchat, #refp) a.tchat-path.is-bad { text-decoration: underline wavy var(--red); text-decoration-thickness: 1px; }
 .tchat-ico { display: flex; flex: none; color: var(--muted); }
 .tchat-ico.tone-run { color: var(--accent); }
 .tchat-svg { display: block; flex: none; }
@@ -1591,6 +1628,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <div id="mdmenu" role="menu" aria-label="member markdown files"></div>
 <div id="powermenu" role="menu" aria-label="member power controls"></div>
 <div id="fexp" role="dialog" aria-label="Files"></div>
+<div id="refp" role="dialog" aria-label="Task or mail"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
@@ -3578,7 +3616,7 @@ function renderTasks(s) {
   for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
   replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
     ui.topic ? null : nameToken(team, { class: "team" }, "div"),
-    list.map(t => el("div", { class: "task", onclick: ev => { if (!ev.target.closest("a, button")) openDetail("task", t.id); } },
+    list.map(t => el("div", { class: "task", "data-task": t.id, onclick: ev => { if (!ev.target.closest("a, button")) openDetail("task", t.id); } },
       el("div", { class: "line" },
         valueToken("#" + t.id, { class: "faint", card: ["task:" + t.id, () => taskCard(t)] }),
         el("span", { class: "tstate " + (color[t.state] || ""), text: t.state.replace("_", " ") }),
@@ -3908,7 +3946,7 @@ function renderMessages(s) {
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
   replace("messages", ms.map(m => {
     const to = m.broadcast ? "*" : (m.to || []).join(", ");
-    return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""), onclick: () => openDetail("message", m.id) },
+    return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""), "data-msg": m.id, onclick: () => openDetail("message", m.id) },
       el("div", { class: "head" },
         el("span", { class: "faint num", text: m.time }),
         el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
@@ -6033,6 +6071,75 @@ function fileRestoreCards() {
   }
   return promises;
 }
+// An anchored popover: the file explorer (`#fexp`) and the chat view's reference overlay (`#refp`) are
+// this one kind. It opens at the rect of what opened it, is one at a time, and closes on Esc (the
+// focus goes back to its opener), on a press outside it and when its opener is gone.
+// Where it goes for the rect it was opened at, in a viewport of vw×vh: its top left at the
+// rect's bottom left, 4 px below; above the rect when its full height does not fit below and there
+// is clearly more room above;
+// shifted left to stay inside the viewport, and never wider than it less 16 px. The side is chosen
+// for the full height, so it does not change with what is shown. A narrow page gets a sheet.
+function popPlace(rect, vw, vh, wide, full, narrow = 520) {
+  if (vw < narrow) return { sheet: true };
+  const m = 8, gap = 4, width = Math.min(wide, vw - 2 * m);
+  const left = Math.max(m, Math.min(rect.left, vw - width - m));
+  const below = vh - m - (rect.bottom + gap), above = rect.top - gap - m;
+  const flip = below < full && above > below * 1.25;
+  return { sheet: false, left, width, flip, top: flip ? null : rect.bottom + gap, bottom: flip ? vh - rect.top + gap : null,
+           maxHeight: Math.max(120, Math.min(full, flip ? above : below)) };
+}
+// Puts the open popover `x` (`box`, `anchor`, `point`) in its place: at its opener, else at the point
+// it was opened at, else under the top of the page. `place(rect, vw, vh)` is its `popPlace`. False
+// when its opener is gone or was scrolled away: the caller closes it.
+function popPosition(x, wide, place) {
+  const b = x.box;
+  if (x.anchor && x.anchor.isConnected === false) return false;
+  const vw = window.innerWidth || 1024, vh = window.innerHeight || 768;
+  let r = x.anchor && typeof x.anchor.getBoundingClientRect === "function" ? x.anchor.getBoundingClientRect() : null;
+  if (r && (r.bottom < 0 || r.top > vh)) return false;
+  if (!r && x.point) r = { left: x.point.x, right: x.point.x, top: x.point.y - 10, bottom: x.point.y + 10 };
+  if (!r) r = { left: (vw - wide) / 2, right: (vw + wide) / 2, top: 64, bottom: 64 };
+  const p = place(r, vw, vh), px = v => (v == null ? "" : Math.round(v) + "px");
+  b.classList.toggle("sheet", p.sheet);
+  b.classList.toggle("flip", Boolean(p.flip));
+  Object.assign(b.style, { left: px(p.left), top: px(p.top), bottom: px(p.bottom), width: px(p.width), maxHeight: px(p.maxHeight), minHeight: "" });
+  return true;
+}
+// Tab stays inside the popover while it is open.
+function popTab(box, ev, what = "button:not([disabled]), input") {
+  const items = [...box.querySelectorAll(what)].filter(n => !n.closest || !n.closest("[hidden]"));
+  const i = items.indexOf(document.activeElement), n = items.length;
+  if (!n) return;
+  if (ev.shiftKey ? i <= 0 : i === n - 1) {
+    ev.preventDefault();
+    items[ev.shiftKey ? n - 1 : 0].focus({ preventScroll: true });
+  }
+}
+// Whether a press on `t` is outside the open popover `x`; one on its opener is the opener's own.
+function popOutside(x, t) {
+  if (!x.open || !x.box || x.box.contains(t)) return false;
+  return !(x.anchor && typeof x.anchor.contains === "function" && x.anchor.contains(t));
+}
+// The popover is shown, and its opener says so.
+function popShow(box, anchor) {
+  box.classList.add("on");
+  if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "true"); anchor.classList.add("on"); }
+}
+// The popover is gone: its opener says so, and has the focus again when `back` is given.
+function popHide(box, anchor, back = null) {
+  for (const cls of ["on", "sheet", "flip"]) box.classList.remove(cls);
+  box.replaceChildren();
+  if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "false"); anchor.classList.remove("on"); }
+  if (back && back.isConnected !== false && typeof back.focus === "function") back.focus({ preventScroll: true });
+}
+// One popover at a time: opening `keep` closes the other, and the page's hover card and menus.
+function popAlone(keep) {
+  if (keep !== "fexp" && typeof explorerClose === "function") explorerClose(false);
+  if (keep !== "refp" && typeof termRefClose === "function") termRefClose(false);
+  if (typeof hideCard === "function") hideCard();
+  if (typeof closeJobMenu === "function") closeJobMenu();
+  if (typeof closePowerMenu === "function") closePowerMenu(false);
+}
 // The file explorer (docs/dashboard.md, "File explorer"): one popover at the point it was opened, never
 // a card: it takes no place in the layout and nothing of it is saved. It lists a directory on the
 // team's host (`/term/<topic>/<NAME>/list`, from the member's working directory) or on the host of a
@@ -6047,33 +6154,14 @@ const fileExplorer = {
 const EXPLORER_WIDTH = 380, EXPLORER_NARROW = 520;
 const explorerKey = c => (c.machine ? "host:" + c.machine : `${c.topic}/${c.name}`);
 const explorerPointOf = ev => (ev && typeof ev.clientX === "number" ? { x: ev.clientX, y: ev.clientY } : null);
-// Where the explorer goes for the rect it was opened at, in a viewport of vw×vh: its top left at the
-// rect's bottom left, 4 px below; above the rect when its full height does not fit below and there
-// is clearly more room above;
-// shifted left to stay inside the viewport, and never wider than it less 16 px. The side is chosen
-// for the full height, so it does not change with the directory shown. A narrow page gets a sheet.
+// Where the explorer goes (`popPlace`): 380 px wide, up to 70% of the page's height and 560 px.
 function explorerPlace(rect, vw, vh) {
-  if (vw < EXPLORER_NARROW) return { sheet: true };
-  const m = 8, gap = 4, width = Math.min(EXPLORER_WIDTH, vw - 2 * m), full = Math.min(560, Math.round(vh * 0.7));
-  const left = Math.max(m, Math.min(rect.left, vw - width - m));
-  const below = vh - m - (rect.bottom + gap), above = rect.top - gap - m;
-  const flip = below < full && above > below * 1.25;
-  return { sheet: false, left, width, flip, top: flip ? null : rect.bottom + gap, bottom: flip ? vh - rect.top + gap : null,
-           maxHeight: Math.max(120, Math.min(full, flip ? above : below)) };
+  return popPlace(rect, vw, vh, EXPLORER_WIDTH, Math.min(560, Math.round(vh * 0.7)), EXPLORER_NARROW);
 }
 function explorerPosition() {
-  const x = fileExplorer, b = x.box;
-  if (!x.open || !b) return;
-  if (x.anchor && x.anchor.isConnected === false) return void explorerClose(false);
-  const vw = window.innerWidth || 1024, vh = window.innerHeight || 768;
-  let r = x.anchor && typeof x.anchor.getBoundingClientRect === "function" ? x.anchor.getBoundingClientRect() : null;
-  if (r && (r.bottom < 0 || r.top > vh)) return void explorerClose(false);  // its opener was scrolled away
-  if (!r && x.point) r = { left: x.point.x, right: x.point.x, top: x.point.y - 10, bottom: x.point.y + 10 };
-  if (!r) r = { left: (vw - EXPLORER_WIDTH) / 2, right: (vw + EXPLORER_WIDTH) / 2, top: 64, bottom: 64 };
-  const p = explorerPlace(r, vw, vh), px = v => (v == null ? "" : Math.round(v) + "px");
-  b.classList.toggle("sheet", p.sheet);
-  b.classList.toggle("flip", Boolean(p.flip));
-  Object.assign(b.style, { left: px(p.left), top: px(p.top), bottom: px(p.bottom), width: px(p.width), maxHeight: px(p.maxHeight), minHeight: "" });
+  const x = fileExplorer;
+  if (!x.open || !x.box) return;
+  if (!popPosition(x, EXPLORER_WIDTH, explorerPlace)) return void explorerClose(false);  // its opener is gone or was scrolled away
   explorerFitCrumbs();
 }
 // The path as a breadcrumb: each part goes there, but those above a host's read root (`res.root`),
@@ -6227,24 +6315,13 @@ function explorerKeydown(ev) {
     // The row moved to; else, under a filter, the first match.
     ev.preventDefault();
     explorerOpenRow(x.rows[x.sel] || (x.filter.trim() ? x.rows[0] : null), ev);
-  } else if (k === "Tab") {
-    // Tab stays inside while it is open.
-    const items = [...x.box.querySelectorAll("button:not([disabled]), input")].filter(n => !n.closest || !n.closest("[hidden]"));
-    const i = items.indexOf(document.activeElement), n = items.length;
-    if (!n) return;
-    if (ev.shiftKey ? i <= 0 : i === n - 1) {
-      ev.preventDefault();
-      items[ev.shiftKey ? n - 1 : 0].focus({ preventScroll: true });
-    }
-  }
+  } else if (k === "Tab") popTab(x.box, ev);
 }
 // A press outside closes it; one on its opener is the opener's own (it closes it again).
 function explorerPointer(ev) {
-  const x = fileExplorer, t = ev.target;
+  const x = fileExplorer;
   x.pointer = explorerPointOf(ev);
-  if (!x.open || !x.box || x.box.contains(t)) return;
-  if (x.anchor && typeof x.anchor.contains === "function" && x.anchor.contains(t)) return;
-  explorerClose(false);
+  if (popOutside(x, ev.target)) explorerClose(false);
 }
 function explorerClose(restoreFocus = false) {
   const x = fileExplorer;
@@ -6253,12 +6330,7 @@ function explorerClose(restoreFocus = false) {
   x.seq++;
   Object.assign(x, { open: false, card: null, path: "", res: null, root: "", error: "", loading: false, anchor: null, point: null,
                      back: null, owner: null, mark: "", filter: "", sel: -1, rows: [], els: null });
-  x.box.classList.remove("on");
-  x.box.classList.remove("sheet");
-  x.box.classList.remove("flip");
-  x.box.replaceChildren();
-  if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "false"); anchor.classList.remove("on"); }
-  if (restoreFocus && back && back.isConnected !== false && typeof back.focus === "function") back.focus({ preventScroll: true });
+  popHide(x.box, anchor, restoreFocus ? back : null);
 }
 // Opens the explorer at `opts.anchor` (the button or link that asked) or at `opts.point`, on `path`
 // (empty: the directory last shown for that member or host, else the member's working directory);
@@ -6271,9 +6343,7 @@ async function openDir(c, path, opts = {}) {
     const anchor = opts.anchor || null;
     if (x.open && anchor && x.anchor === anchor) { explorerClose(true); return null; }
     explorerClose(false);
-    if (typeof hideCard === "function") hideCard();
-    if (typeof closeJobMenu === "function") closeJobMenu();
-    if (typeof closePowerMenu === "function") closePowerMenu(false);
+    popAlone("fexp");
     const els = {
       crumbs: el("nav", { class: "fexp-crumbs", "aria-label": "directory" }),
       close: el("button", { type: "button", class: "x", "aria-label": "Close", title: "close (Esc)", text: "×", onclick: () => explorerClose(true) }),
@@ -6291,8 +6361,7 @@ async function openDir(c, path, opts = {}) {
     });
     if (!path) path = x.last.get(explorerKey(c)) || "";
     x.box.replaceChildren(el("div", { class: "fexp-head" }, els.crumbs, els.close), els.filter, els.list);
-    x.box.classList.add("on");
-    if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "true"); anchor.classList.add("on"); }
+    popShow(x.box, anchor);
     explorerPosition();
   }
   if (!x.open || x.card !== c) return null;
@@ -7200,6 +7269,7 @@ function termChatIcon(name, size) {
   }
   const shapes = {
     chevr: [["path", { d: "M9 6l6 6-6 6" }]],
+    open: [["path", { d: "M14 4h6v6" }], ["path", { d: "M20 4l-9 9" }], ["path", { d: "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" }]],  // into its card
     chevd: [["path", { d: "M6 9l6 6 6-6" }]],
     wrench: [["path", { d: "M14.5 6.5a4 4 0 0 0 5 5L11 20a2.1 2.1 0 0 1-3-3l8.5-8.5" }], ["path", { d: "M14.5 6.5l3-3" }]],
     spin: [["path", { d: "M12 3a9 9 0 1 0 9 9" }]],
@@ -7307,7 +7377,7 @@ function termChatMailNode(c, m) {
   const bodyText = String(m.body || "") + (m.body_cut ? " …" : "");
   const body = el("div", { class: "tchat-mail-body", text: bodyText });
   const foot = [m.task ? "Task " + m.task : "", m.thread && m.thread !== m.id ? "thread #" + m.thread : ""].filter(Boolean).join(" · ");
-  const footEl = foot ? el("div", { class: "tchat-mail-foot", text: foot }) : null;
+  const footEl = foot ? termChatPathEl("div", { class: "tchat-mail-foot" }, foot) : null;
   if (footEl) body.append(footEl);
   body.hidden = !open;
   // The body's paths become links when it is first opened.
@@ -7315,7 +7385,7 @@ function termChatMailNode(c, m) {
   const link = () => {
     if (linked) return;
     linked = true;
-    const parts = termChatPathParts(bodyText, { dir: null });
+    const parts = termChatLinkParts(bodyText, { dir: null });
     if (parts) body.replaceChildren(...termChatPathKids(parts), ...(footEl ? [footEl] : []));
   };
   if (open) link();
@@ -7399,6 +7469,42 @@ function termChatPathParts(text, ctx) {
   if (parts && last < text.length) parts.push(text.slice(last));
   return parts;
 }
+// A reference to a task or a mail, `#9502`, in the transcript's text is a link too: `#` and 3 to 9
+// digits that stand alone (not in a word, a URL or a path, and no colour of a style sheet). A number
+// that GitHub gave (`PR #513`, `owner/repo#513`) is none. Nothing is asked to make the link: whether
+// the number is a task, a mail, both or neither is asked when it is opened (`termRefOpen`).
+// Returns the text's pieces, strings and `{text, ref}` links, or null when it has no reference;
+// `glued` says that the text follows a link without a space.
+const CHAT_REF_RE = /(?<![\w\/&#=?%@.~+-])#(\d{3,9})(?![\w#])/g;
+function termChatRefParts(text, glued = false) {
+  if (!text.includes("#")) return null;
+  let parts = null, last = 0;
+  for (const m of text.matchAll(CHAT_REF_RE)) {
+    if (glued && !m.index) continue;
+    const before = text.slice(Math.max(0, m.index - 48), m.index), word = /\S*$/.exec(before)[0];
+    if (/(?:\bPRs?|\bpull(?: request)?s?|\bissues?)\s*$/i.test(before)) continue;  // GitHub's number, not the team's
+    if (word.includes("://") || word.startsWith("```") || /\b(?:color|background|fill|stroke|border)\b[^\n;]{0,24}$/i.test(before)) continue;
+    if (!parts) parts = [];
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    parts.push({ text: m[0], ref: Number(m[1]) });
+    last = m.index + m[0].length;
+  }
+  if (parts && last < text.length) parts.push(text.slice(last));
+  return parts;
+}
+// All of a text's links: its file paths, and in what is left its references. Null when it has none.
+function termChatLinkParts(text, ctx) {
+  if (text.length > CHAT_LINK_MAX) return null;
+  const paths = termChatPathParts(text, ctx);
+  if (!text.includes("#")) return paths;
+  const out = [];
+  let any = Boolean(paths);
+  (paths || [text]).forEach((p, i, all) => {
+    const refs = typeof p === "string" ? termChatRefParts(p, i > 0 && typeof all[i - 1] !== "string") : null;
+    if (refs) { out.push(...refs); any = true; } else out.push(p);
+  });
+  return any ? out : null;
+}
 // The file a link's target names, `{path, at}`: `file:///abs/path` (its percent-encoding decoded), or
 // a path without a scheme (absolute, from ~, relative to the member's working directory), each with an
 // optional `#L<n>`, `#L<n>-L<m>` or `:<n>[:<col>]`, of which the first line counts. Null for any other target.
@@ -7442,12 +7548,13 @@ const CHAT_PURIFY_OPTS = { ...Q_PURIFY_OPTS,
 function termChatPathKids(parts) {
   const plain = t => (typeof document !== "undefined" && typeof document.createTextNode === "function" ? document.createTextNode(t) : el("span", { text: t }));
   return parts.map(p => (typeof p === "string" ? plain(p)
+    : p.ref ? el("a", { class: "tchat-ref", role: "link", tabindex: "0", "aria-haspopup": "dialog", "data-ref": String(p.ref), text: p.text })
     : el("a", { class: "tchat-path", role: "link", tabindex: "0", title: p.path + (p.at ? ":" + p.at : ""),
         "data-path": p.path, "data-at": p.at ? String(p.at) : "", text: p.text })));
 }
-// An element that shows `text`, its paths as links; the same element as before when it has none.
+// An element that shows `text`, its paths and references as links; the same element as before when it has none.
 function termChatPathEl(tag, attrs, text, ctx) {
-  const parts = termChatPathParts(text, ctx || { dir: null });
+  const parts = termChatLinkParts(text, ctx || { dir: null });
   return parts ? el(tag, attrs, termChatPathKids(parts)) : el(tag, { ...attrs, text });
 }
 // The same for rendered Markdown: its text, in the document's order, except what is a link already.
@@ -7456,7 +7563,7 @@ function termChatPathTree(root, ctx) {
   const nodes = Array.from(root.childNodes || []);
   nodes.forEach((n, i) => {
     if (n.nodeType === 3) {
-      const parts = termChatPathParts(n.nodeValue || "", ctx);
+      const parts = termChatLinkParts(n.nodeValue || "", ctx);
       if (!parts) { if (kids) kids.push(n); return; }
       if (!kids) kids = nodes.slice(0, i);
       kids.push(...termChatPathKids(parts));
@@ -7470,16 +7577,25 @@ function termChatPathTree(root, ctx) {
 // A click on a path, or Enter on it, opens the file in the member's file card; a click that ends a
 // selection of text does not. A file that does not open (it is not there, it is no text, its host does
 // not answer) says why at the link, in its tooltip, and in the card's note, besides the file card.
-function termChatPathEvent(c, ev) {
+// A reference opens its overlay the same way; inside the overlay (`root`) it replaces what is shown.
+function termChatPathEvent(c, ev, root = c.chatLog) {
+  const is = (n, cls) => typeof n.className === "string" && n.className.split(" ").includes(cls);
   let a = ev.target;
-  while (a && a !== c.chatLog && !(typeof a.className === "string" && a.className.split(" ").includes("tchat-path"))) a = a.parentNode;
-  if (!a || a === c.chatLog) return;
+  while (a && a !== root && !is(a, "tchat-path") && !is(a, "tchat-ref")) a = a.parentNode;
+  if (!a || a === root) return;
   if (ev.type === "keydown") { if (ev.key !== "Enter") return; }
   else {
     const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
     if (sel && !sel.isCollapsed && String(sel)) return;
   }
   if (typeof ev.preventDefault === "function") ev.preventDefault();
+  if (is(a, "tchat-ref")) {
+    const id = Number(a.getAttribute("data-ref"));
+    if (root !== termRef.box) return void termRefOpen(c, id, a);
+    termRef.stack.push({ id, kind: a.getAttribute("data-kind") || "" });
+    return void termRefShow();
+  }
+  if (root === termRef.box) termRefClose(false);  // the file's card comes up in its place
   const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), shown = path + (at ? ":" + at : "");
   a.className = "tchat-path";
   a.title = shown;
@@ -7490,6 +7606,206 @@ function termChatPathEvent(c, ev) {
     a.title = shown + " did not open: " + why;
     if (typeof termNote === "function") termNote(c, why.startsWith(path) ? why : path + ": " + why, true);
   } });
+}
+// The reference overlay (docs/dashboard.md, "References in the chat view"): a click on a `#id` opens
+// one popover at the reference (`#refp`, the file explorer's kind: `popPlace` and its fellows) that
+// shows the task or the mail with that number, read from the page's own `api/task/<id>` and
+// `api/message/<id>`: what the Tasks and Messages cards' detail popup reads, no more. A reference
+// inside it replaces what it shows, and Back returns.
+const termRef = { box: null, open: false, card: null, anchor: null, point: null, back: null, stack: [], seq: 0, got: new Map(), els: null, shown: "" };
+const REF_WIDTH = 420, REF_THREAD = 3;
+const REF_BODY_MAX = 4000;  // a mail's body, as the chat's mail rows cut it (the bridge's CHAT_MAIL_BODY_MAX)
+const termRefPlace = (rect, vw, vh) => popPlace(rect, vw, vh, REF_WIDTH, Math.min(480, Math.round(vh * 0.6)));
+function termRefPosition() {
+  const x = termRef;
+  if (!x.open || !x.box) return;
+  if (x.card && x.card.chatLog && x.card.chatLog.isConnected === false) return void termRefClose(false);  // its card was closed
+  // A transcript that is drawn again replaces the link: the overlay stays where it was opened.
+  if (x.anchor && x.anchor.isConnected === false) x.anchor = null;
+  if (!popPosition(x, REF_WIDTH, termRefPlace)) termRefClose(false);  // its reference was scrolled away
+}
+function termRefClose(restoreFocus = false) {
+  const x = termRef;
+  if (!x.open) return;
+  const anchor = x.anchor, back = x.back;
+  x.seq++;
+  x.got.clear();
+  Object.assign(x, { open: false, card: null, anchor: null, point: null, back: null, stack: [], els: null, shown: "" });
+  popHide(x.box, anchor, restoreFocus ? back : null);
+}
+// The task and the mail with this number, each null when the page's server has none (404); nothing,
+// after `onError` was told why, when a request fails.
+async function termRefFetch(id, onError) {
+  const one = async kind => {
+    let r;
+    try { r = await fetch(`api/${kind}/${id}`); } catch (e) { throw new Error("the dashboard does not answer"); }
+    if (r.status === 404) return null;
+    if (!r.ok) {
+      let why = "";
+      try { why = String((await r.json()).error || ""); } catch (e) {}
+      throw new Error(why || `the dashboard answered ${r.status}`);
+    }
+    return await r.json();
+  };
+  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
+  return await run(null, async () => {
+    const [task, mail] = await Promise.all([one("task"), one("message")]);
+    return { task, mail };
+  }, { flash: false, fail: false, onError });
+}
+const termRefAge = (c, ts) => (typeof ts === "number" && typeof age === "function" ? age(termChatNow(c) - ts) : "");
+// A reference inside the overlay: `kind` is what it is known to be, when the number is both.
+const termRefLink = (id, kind, text) => el("a", { class: "tchat-ref", role: "link", tabindex: "0", "data-ref": String(id), "data-kind": kind || "", text: text || "#" + id });
+const termRefNames = v => (Array.isArray(v) ? v : []).map(n => termChatMailName(String(n))).join(", ");
+// One mail of a task's thread, on one line: its number (the reference), from → to, kind, subject, age.
+function termRefMailRow(c, m) {
+  return el("div", { class: "refp-row" }, termRefLink(m.id, "mail"),
+    el("span", { class: "refp-who", text: String(m.sender_disp || "?") + " → " + (m.broadcast ? "everyone" : termRefNames(m.to) || "?") }),
+    el("span", { class: "refp-kind", text: String(m.kind || "") }),
+    el("span", { class: "refp-subj", title: String(m.subject || ""), text: String(m.subject || "") }),
+    el("span", { class: "refp-age", text: termRefAge(c, m.created_at) }));
+}
+function termRefTask(c, f) {
+  const brief = f.brief && typeof f.brief === "object" ? f.brief : {}, ctx = { dir: null };
+  const colour = typeof TASK_STATE_COLOR !== "undefined" ? TASK_STATE_COLOR[f.state] || "" : "";
+  const kv = (label, text) => (text && String(text).trim()
+    ? [el("div", { class: "refp-label", text: label }), termChatPathEl("div", { class: "refp-text" }, String(text), ctx)] : []);
+  const pr = String(f.pr || ""), mails = Array.isArray(f.messages) ? f.messages.slice(-REF_THREAD) : [];
+  const who = ["owner " + (f.owner_disp || "none"), f.assigner_disp ? "assigned by " + f.assigner_disp : "",
+    termRefAge(c, f.created_at) ? "created " + termRefAge(c, f.created_at) + " ago" : "",
+    termRefAge(c, f.updated_at) ? "changed " + termRefAge(c, f.updated_at) + " ago" : ""].filter(Boolean).join(" · ");
+  const facts = [...kv("Goal", brief.goal), ...kv("Done when", brief.done)];
+  return [
+    el("div", { class: "refp-line" }, el("span", { class: "refp-id", text: "#" + f.id }),
+      el("span", { class: "refp-state " + colour, text: String(f.state || "").replace(/_/g, " ") }),
+      el("span", { text: [f.kind || "task", (f.priority || "medium") + " priority"].join(" · ") }),
+      c && f.topic && c.topic && f.topic !== c.topic ? el("span", { class: "refp-team", text: String(f.topic) }) : null),
+    el("div", { class: "refp-title", text: String(f.title || "") }),
+    el("div", { class: "refp-soft", text: who }),
+    f.summary && String(f.summary).trim() ? termChatPathEl("div", { class: "refp-text" }, String(f.summary), ctx) : null,
+    facts.length ? el("div", { class: "refp-kv" }, facts) : null,
+    pr ? el("div", { class: "refp-soft" }, /^https?:\/\//.test(pr)
+      ? el("a", { class: "refp-pr", href: typeof prHref === "function" ? prHref(pr) : pr, target: "_blank", rel: "noopener noreferrer", text: "PR " + pr.replace(/^.*\/pull\//, "#") })
+      : el("span", { text: "PR " + pr })) : null,
+    mails.length ? el("div", { class: "refp-thread" }, mails.map(m => termRefMailRow(c, m))) : null,
+  ];
+}
+function termRefMail(c, f) {
+  const subject = String(f.subject || ""), all = String(f.body || ""), cut = all.length > REF_BODY_MAX;
+  const body = all.trim() && all.trim() !== subject.trim() ? termChatSafeMarkdown(cut ? all.slice(0, REF_BODY_MAX) : all) : null;
+  const cc = termRefNames(f.cc), arts = Array.isArray(f.artifacts) ? f.artifacts : [];
+  const team = c && f.topic && c.topic && f.topic !== c.topic ? String(f.topic) : "";
+  const size = a => (typeof a.size_bytes === "number" && typeof fileSize === "function" ? fileSize(a.size_bytes) : "");
+  return [
+    el("div", { class: "refp-line" }, el("span", { class: "refp-id", text: "#" + f.id }), el("span", { text: String(f.kind || "") }),
+      f.priority && f.priority !== "normal" ? el("span", { class: "red", text: String(f.priority) }) : null,
+      el("span", { text: termRefAge(c, f.created_at) ? termRefAge(c, f.created_at) + " ago" : "" })),
+    el("div", { class: "refp-soft" },
+      el("span", { text: String(f.sender_disp || "?") + (f.origin_topic && f.origin_topic !== f.topic ? "@" + f.origin_topic : "") + " → " + (f.broadcast ? "everyone" : termRefNames(f.to) || "?")
+        + (cc ? "  cc " + cc : "") }),
+      team ? el("span", { class: "refp-team", text: team }) : null),
+    el("div", { class: "refp-title", text: subject }),
+    body,
+    cut ? el("div", { class: "refp-note", text: `cut: the first ${REF_BODY_MAX.toLocaleString("en-US")} of ${all.length.toLocaleString("en-US")} characters` }) : null,
+    arts.length ? el("div", { class: "refp-arts" }, arts.map(a => el("div", { class: "refp-soft" },
+      el("span", { class: "refp-art", text: String(a.name || a.path || a.resolved_path || "attachment #" + a.id).replace(/^.*\//, "") }),
+      size(a) ? el("span", { text: " · " + size(a) }) : null))) : null,
+    f.task_id ? el("div", { class: "refp-soft" }, el("span", { text: "task " }), termRefLink(f.task_id, "task")) : null,
+  ];
+}
+// What the overlay shows: the reference on top of its stack. Of a number that is both a task and a
+// mail the task, unless the mail was asked for, with one line that goes to the other.
+async function termRefShow() {
+  const x = termRef, els = x.els, cur = x.stack[x.stack.length - 1], seq = ++x.seq, c = x.card;
+  if (!x.open || !els || !cur) return;
+  const note = (text, bad) => el("div", { class: "refp-note" + (bad ? " tnote bad" : ""), role: bad ? "alert" : null, text });
+  els.back.hidden = x.stack.length < 2;
+  els.go.hidden = true;
+  els.what.textContent = "#" + cur.id;
+  x.shown = "";
+  let got = x.got.get(cur.id);
+  if (!got) {
+    els.body.replaceChildren(note("loading…"));
+    got = await termRefFetch(cur.id, e => {
+      if (seq === x.seq && x.open) els.body.replaceChildren(note(String((e && e.message) || e), true));
+    });
+    if (!got || seq !== x.seq || !x.open) return;
+    x.got.set(cur.id, got);
+  }
+  const kind = got.task && got.mail ? (cur.kind === "mail" ? "mail" : "task") : got.task ? "task" : got.mail ? "mail" : "";
+  if (!kind) return void els.body.replaceChildren(note(`no task or mail #${cur.id} here`));
+  x.shown = kind;
+  els.what.textContent = kind + " #" + cur.id;
+  // The glyph goes to the Tasks or Messages card, when that card is on the canvas.
+  els.go.hidden = !(typeof layoutHas !== "undefined" && layoutHas.has(kind === "task" ? "tasks" : "messages"));
+  els.go.title = kind === "task" ? "Show in the Tasks card" : "Show in the Messages card";
+  els.go.setAttribute("aria-label", els.go.title);
+  const other = kind === "task" ? "mail" : "task";
+  els.body.replaceChildren(...[
+    got.task && got.mail ? el("div", { class: "refp-also" }, el("span", { text: "also " }), termRefLink(cur.id, other, other + " #" + cur.id)) : null,
+    ...(kind === "task" ? termRefTask(c, got.task) : termRefMail(c, got.mail))].filter(Boolean));
+  els.body.scrollTop = 0;
+  termRefPosition();
+  if (typeof x.box.contains === "function" && !x.box.contains(document.activeElement)) x.box.focus({ preventScroll: true });
+}
+// The task in the Tasks card, the mail in the Messages card: its row is brought into view and marked
+// for a moment; one that the card does not list opens in the card's detail popup.
+function termRefGo() {
+  const x = termRef, cur = x.stack[x.stack.length - 1], kind = x.shown;
+  if (!cur || !kind) return;
+  const id = cur.id;
+  termRefClose(false);
+  const row = typeof document.querySelector === "function"
+    ? document.querySelector(kind === "task" ? `#tasks [data-task="${id}"]` : `#messages [data-msg="${id}"]`) : null;
+  if (!row) { if (typeof openDetail === "function") openDetail(kind === "task" ? "task" : "message", id); return; }
+  if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" });
+  row.classList.add("refmark");
+  setTimeout(() => row.classList.remove("refmark"), 1600);
+}
+// Opens the overlay for `#id` at `anchor`, the reference that was clicked, in the chat view of card `c`.
+function termRefOpen(c, id, anchor) {
+  const x = termRef;
+  if (!x.box && typeof document !== "undefined" && typeof document.getElementById === "function") {
+    x.box = document.getElementById("refp");
+    if (x.box) for (const type of ["click", "keydown"]) x.box.addEventListener(type, termRefEvent);
+  }
+  if (!x.box || !id) return;
+  if (x.open && anchor && x.anchor === anchor) return void termRefClose(true);  // its reference closes it again
+  termRefClose(false);
+  popAlone("refp");
+  const els = {
+    back: el("button", { type: "button", class: "x refp-back", "aria-label": "Back", title: "back", text: "‹", onclick: () => { x.stack.pop(); termRefShow(); } }),
+    what: el("span", { class: "refp-what" }),
+    go: el("button", { type: "button", class: "x refp-go", onclick: termRefGo }, termChatIcon("open", 14)),
+    close: el("button", { type: "button", class: "x", "aria-label": "Close", title: "close (Esc)", text: "×", onclick: () => termRefClose(true) }),
+    body: el("div", { class: "refp-body" }),
+  };
+  const r = anchor && typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : null;
+  Object.assign(x, { open: true, card: c, anchor: anchor || null, point: r ? { x: r.left, y: (r.top + r.bottom) / 2 } : null,
+                     back: anchor || document.activeElement || null, stack: [{ id, kind: "" }], els });
+  x.box.replaceChildren(el("div", { class: "refp-head" }, els.back, els.what, els.go, els.close), els.body);
+  popShow(x.box, anchor);
+  termRefPosition();
+  x.box.setAttribute("tabindex", "-1");
+  x.box.focus({ preventScroll: true });
+  termRefShow();
+}
+// Inside the overlay: Esc closes it, Tab stays in it, and its links are the chat's (a reference
+// replaces what is shown, a path opens the file in the card's file view).
+function termRefEvent(ev) {
+  const x = termRef;
+  if (!x.open) return;
+  if (ev.type === "keydown" && ev.key === "Escape") {
+    ev.preventDefault(); ev.stopPropagation();
+    return void termRefClose(true);
+  }
+  if (ev.type === "keydown" && ev.key === "Tab") return void popTab(x.box, ev, "button:not([disabled]), a[tabindex], a[href]");
+  termChatPathEvent(x.card, ev, x.box);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("pointerdown", ev => { if (popOutside(termRef, ev.target)) termRefClose(false); }, true);
+  window.addEventListener("resize", termRefPosition);
+  window.addEventListener("scroll", ev => { if (termRef.open && !termRef.box.contains(ev.target)) termRefPosition(); }, true);
 }
 function termChatSafeMarkdown(text) {
   const s = String(text || "");
@@ -7541,7 +7857,7 @@ function termChatNoticeSync(c, note) {
   const text = note.detailEl.textContent;
   if (open && note.linked !== text) {
     note.linked = text;
-    const parts = termChatPathParts(text, { dir: null });
+    const parts = termChatLinkParts(text, { dir: null });
     if (parts) note.detailEl.replaceChildren(...termChatPathKids(parts));
   }
 }
