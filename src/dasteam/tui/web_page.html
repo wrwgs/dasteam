@@ -6891,6 +6891,18 @@ function termChatNorm(text) {
 const CHAT_LINK_MAX = 400000;
 function termChatPathParts(text, ctx) {
   if (text.length > CHAT_LINK_MAX || !/[\/.]/.test(text)) return null;
+  if (text.includes("file:///")) {  // a file URL is a link to its path, at its line
+    let out = null, last = 0;
+    const rest = t => termChatPathParts(t, ctx) || (t ? [t] : []);
+    for (const m of text.matchAll(/file:\/\/\/[^\s<>()\[\]'"`]*[^\s<>()\[\]'"`.,;:!?]/g)) {
+      const to = termChatFileTarget(m[0]);
+      if (!to) continue;
+      if (!out) out = [];
+      out.push(...rest(text.slice(last, m.index)), { text: m[0], path: to.path, at: to.at });
+      last = m.index + m[0].length;
+    }
+    if (out) return [...out, ...rest(text.slice(last))];
+  }
   let parts = null, last = 0;
   for (const m of text.matchAll(TERM_PATH_RE)) {
     const raw = m[1].replace(/[.,;:]+$/, "");
@@ -6909,6 +6921,46 @@ function termChatPathParts(text, ctx) {
   if (parts && last < text.length) parts.push(text.slice(last));
   return parts;
 }
+// The file a link's target names, `{path, at}`: `file:///abs/path` (its percent-encoding decoded), or
+// a path without a scheme (absolute, from ~, relative to the member's working directory), each with an
+// optional `#L<n>`, `#L<n>-L<m>` or `:<n>[:<col>]`, of which the first line counts. Null for any other target.
+function termChatFileTarget(href) {
+  let t = String(href || "");
+  if (/^file:\/\/\//i.test(t)) t = t.slice(7);
+  else if (!t || /^(?:[a-z][a-z0-9+.-]*:(?!\d+(?::\d+)?$)|#|\/\/)/i.test(t)) return null;
+  let at = null;
+  const m = /#L(\d+)(?:-L?\d+)?$/i.exec(t) || /:(\d+)(?::\d+)?$/.exec(t);
+  if (m) { at = Number(m[1]); t = t.slice(0, m.index); }
+  t = t.replace(/[?#].*$/, "");
+  try { t = decodeURIComponent(t); } catch (e) {}
+  return t ? { path: t, at } : null;
+}
+// Rendered Markdown's own links: one to a file becomes a link to the file card, one that the renderer
+// made of a bare file name (`bridge.py` read as a host name) is text again, and a path. Others are left.
+const CHAT_HOST_RE = /^www\.|\.(?:com|org|net|edu|gov|io|ai|dev|app|info)$/i;
+function termChatFileAnchors(box) {
+  let unwrapped = false;
+  for (const a of box.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href") || "", text = a.textContent || "";
+    if (/^https?:/i.test(href)) {
+      if (href === "http://" + text && !CHAT_HOST_RE.test(text.split("/")[0]) && typeof a.replaceWith === "function") {
+        a.replaceWith(document.createTextNode(text));
+        unwrapped = true;
+      } else { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
+      continue;
+    }
+    const to = termChatFileTarget(href);
+    if (!to) continue;
+    a.removeAttribute("href");
+    a.className = "tchat-path";
+    a.title = to.path + (to.at ? ":" + to.at : "");
+    for (const [k, v] of [["role", "link"], ["tabindex", "0"], ["data-path", to.path], ["data-at", to.at ? String(to.at) : ""]]) a.setAttribute(k, v);
+  }
+  if (unwrapped && typeof box.normalize === "function") box.normalize();
+}
+// The sanitizer's rule for a link's target, with a file's added: `file:` and `name.ext:<line>`.
+const CHAT_PURIFY_OPTS = { ...Q_PURIFY_OPTS,
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|[^:\/?#]+:\d+(?::\d+)?$)/i };
 function termChatPathKids(parts) {
   const plain = t => (typeof document !== "undefined" && typeof document.createTextNode === "function" ? document.createTextNode(t) : el("span", { text: t }));
   return parts.map(p => (typeof p === "string" ? plain(p)
@@ -6965,11 +7017,13 @@ function termChatSafeMarkdown(text) {
   const s = String(text || "");
   if (typeof qMdReady !== "undefined" && qMdReady && typeof DOMPurify !== "undefined" && typeof questionMarkdownHtml === "function") {
     const box = el("div", { class: "tchat-md qmd" });
-    box.innerHTML = questionMarkdownHtml(qMdReady, DOMPurify, s);
-    for (const a of box.querySelectorAll("a[href]")) {
-      const href = a.getAttribute("href") || "";
-      if (/^https?:/i.test(href)) { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
-    }
+    // The renderer refuses a `file:` target and leaves such a link as its source text: here it is one.
+    const qmd = qMdReady, valid = qmd.validateLink;
+    let html = "";
+    qmd.validateLink = url => /^file:\/\/\//i.test(url) || valid(url);
+    try { html = qmd.render(s); } finally { qmd.validateLink = valid; }
+    box.innerHTML = DOMPurify.sanitize(html, CHAT_PURIFY_OPTS);
+    termChatFileAnchors(box);
     termChatPathTree(box, { dir: null });
     return box;
   }

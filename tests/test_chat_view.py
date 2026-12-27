@@ -1293,6 +1293,7 @@ class Node {
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
+  removeAttribute(k) { delete this.attrs[k]; }
   append(...kids) { for (const k of kids) { if (!k) continue; k.parentNode = this; this.children.push(k); } }
   replaceChildren(...kids) { this.children = []; this.append(...kids.filter(Boolean)); }
   addEventListener(k, f) { this.on[k] = f; }
@@ -1336,6 +1337,7 @@ const questionMarkdownHtml = () => "";
 const recs = [];
 class FakeRec { constructor() { recs.push(this); } start() { this.on = true; } stop() { this.on = false; this.onend(); } abort() { this.on = false; } }
 const window = { SpeechRecognition: FakeRec, isSecureContext: true };
+const Q_PURIFY_OPTS = {};
 // The page's requests, for the composer's prompt.md: the test puts a bridge here.
 let fetch = null;
 const snap = { token: "tok" };
@@ -1347,7 +1349,7 @@ assert.ok(pathFrom > 0 && pathTo > pathFrom, "the terminal's path rule must be f
 const opened = [];
 let openFails = "";  // the bridge's refusal of the next file, when there is one
 const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); if (openFails) opts.onFail(new Error(openFails)); };
-eval(page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatPathParts, termChatPathTree, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
+eval(page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -2050,6 +2052,34 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   fire("click", a2);
   assert.deepEqual([a2.className, a2.title, opened.length], ["tchat-path", proof, 6]);
   opened.length = 3;
+
+  // A Markdown link to a file opens the file at its line: `file:///` (decoded), or a path without a
+  // scheme; of a range of lines the first. A link with another scheme is not one of these.
+  assert.deepEqual(T.termChatFileTarget("file:///home/wrw/work/a/src/lib.rs#L99-L107"), { path: "/home/wrw/work/a/src/lib.rs", at: 99 });
+  assert.deepEqual(T.termChatFileTarget("file:///home/wrw/my%20notes/plan.md#L4-9"), { path: "/home/wrw/my notes/plan.md", at: 4 });
+  assert.deepEqual(T.termChatFileTarget("file:///etc/hosts"), { path: "/etc/hosts", at: null });
+  assert.deepEqual(T.termChatFileTarget("src/lib.rs:12"), { path: "src/lib.rs", at: 12 });
+  assert.deepEqual(T.termChatFileTarget("lib.rs:12:3"), { path: "lib.rs", at: 12 });
+  assert.deepEqual(T.termChatFileTarget("~/notes/plan.md#L7"), { path: "~/notes/plan.md", at: 7 });
+  assert.deepEqual(T.termChatFileTarget("README.md#usage"), { path: "README.md", at: null });
+  for (const other of ["https://example.com/a.rs#L3", "mailto:someone@example.com", "#usage", "//example.com/a.rs", "javascript:alert(1)"]) assert.equal(T.termChatFileTarget(other), null);
+  const anchor = (href, text) => { const a = new Node("a"); a.setAttribute("href", href); a.textContent = text; return a; };
+  const rendered = [anchor("file:///home/wrw/work/a/src/lib.rs#L99-L107", "lib.rs"), anchor("file:///home/wrw/my%20notes/plan.md", "the plan"),
+    anchor("src/lib.rs:12", "line 12"), anchor("https://example.com/a.rs#L3", "elsewhere"), anchor("mailto:someone@example.com", "mail")];
+  T.termChatFileAnchors({ querySelectorAll: () => rendered });
+  assert.deepEqual(rendered.map(a => [a.className, a.getAttribute("href"), a.getAttribute("data-path"), a.getAttribute("data-at"), a.title, a.getAttribute("target")]), [
+    ["tchat-path", null, "/home/wrw/work/a/src/lib.rs", "99", "/home/wrw/work/a/src/lib.rs:99", null],
+    ["tchat-path", null, "/home/wrw/my notes/plan.md", "", "/home/wrw/my notes/plan.md", null],
+    ["tchat-path", null, "src/lib.rs", "12", "src/lib.rs:12", null],
+    ["", "https://example.com/a.rs#L3", null, null, "", "_blank"],
+    ["", "mailto:someone@example.com", null, null, "", null]]);
+  opened.length = 3;
+  fire("click", rendered[0]);
+  assert.deepEqual(opened[3], ["Paths", "/home/wrw/work/a/src/lib.rs", 99]);
+  opened.length = 3;
+  // A bare file URL in the text is the same link, also where the Markdown is not rendered.
+  assert.deepEqual(parts("see file:///home/wrw/my%20notes/plan.md#L4-L9, and [lib](file:///w/src/lib.rs#L99-L107)."),
+    [["file:///home/wrw/my%20notes/plan.md#L4-L9", "/home/wrw/my notes/plan.md", 4], ["file:///w/src/lib.rs#L99-L107", "/w/src/lib.rs", 99]]);
 
   // A folded tool call's input and result have their links once the call is opened: one message, so a
   // name in the result is beside the input's path. The line number goes to the file card.
