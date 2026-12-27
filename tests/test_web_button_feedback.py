@@ -534,7 +534,7 @@ const fillJobMenu = () => {};
 const closeJobMenu = () => { jobMenu.id = null; };
 const alertClears = new Map();
 const PRIO = { high: ["▲", "high"], medium: ["●", "medium"], low: ["▽", "low"] };
-const SHELL_OPEN_TITLE = "open shell";
+const shellTitle = (host, sh) => (host ? `${host} terminal` : sh.name);
 
 // Controllable deferred fetch queue.
 const pendingFetches = [];

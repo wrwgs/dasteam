@@ -1510,7 +1510,7 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       if (width === 390) await page.click("#filterclose");
       assert.equal(await page.textContent("#rcount"), "0");
       assert.equal(await page.textContent("#termhost"), "on east");
-      assert.ok(await button.isVisible() && await page.isVisible("#roster .tshellbtn"));
+      assert.ok(await button.isVisible() && await page.isVisible('#cardpalette [data-palette-card="mterm:east"]'));
       if (shots) await page.screenshot({ path: path.join(shots, `empty-team-${width}.png`) });
       await button.click();
       assert.match(await page.textContent("#addhost"), /east/);
