@@ -269,6 +269,23 @@ paletteRender();
 assert.deepEqual(box.children.map(b => b.dataset.paletteCard), ["queue", "prs", "messages", "tasks", "alerts"]);
 """, DOM)
 
+    def test_a_card_with_nothing_to_list_stays_and_says_so(self) -> None:
+        self.node(r"""
+const made = {}, byId = id => made[id] || (made[id] = new Node("div"));
+document.getElementById = byId;
+const setText = (id, t) => { byId(id).text = t; }, replace = (id, ...kids) => byId(id).replaceChildren(...kids);
+const alertClears = new Map(), layoutHas = new Set(ALL), inTopic = () => true;
+let activePopup = "alerts";
+const setPopup = v => { activePopup = v; };
+eval(fn("renderAlerts"));
+renderAlerts({ alerts: [] });
+const sec = byId("sec-alerts");
+assert.deepEqual([sec.hidden, [...sec.classes], sec.style], [false, [], {}]);
+assert.deepEqual(byId("alerts").children.map(c => [c.text, c.classList.contains("empty")]), [["no alerts", true]]);
+// The header's button and the phone's sheet are there only while there are alerts.
+assert.deepEqual([byId("alertsbtn").hidden, activePopup], [true, null]);
+""", DOM)
+
     def test_a_button_drags_its_card_to_a_line(self) -> None:
         self.node(r"""
 eval(fn("cardButtonDrag"));
@@ -556,6 +573,13 @@ class TestPaletteMarkup(unittest.TestCase):
             self.assertIn(f'<button type="button" class="cardclose" data-close-card="{card}" title="Close the card" aria-label="Close the {name} card">×</button>', head)
         # One listener closes them all.
         self.assertIn('ev.target.closest(".cardclose")', self.page)
+
+    def test_nothing_hides_a_palette_card_by_its_content(self) -> None:
+        for card in CARDS:
+            self.assertNotRegex(self.page, rf'getElementById\("sec-{card}"\)\.(classList|hidden|style)')
+        self.assertNotRegex(self.page, r"(?m)^section\.none\b")
+        for text in ("no active jobs", "no machines", "no watched pull requests", "no messages", "no open tasks", "no alerts"):
+            self.assertIn(f'class: "empty", text: "{text}"', self.page)
 
     def test_the_disabled_state_is_not_only_a_colour(self) -> None:
         # A dot under the glyph, and the attribute a screen reader hears; the chip and the line never take the pointer.
