@@ -1181,6 +1181,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-md code { font-family: var(--mono); font-size: 12.5px; background: var(--chip); border-radius: 4px; padding: 1px 5px; }
 .tchat-md pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
 .tchat-md pre code { background: transparent; padding: 0; font-size: 12px; }
+/* A file path in the transcript's text: the text as it is, marked as a link by a dotted underline. */
+.tchat a.tchat-path { color: inherit; font: inherit; cursor: pointer; border-radius: 2px;
+  text-decoration: underline dotted var(--faint); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.tchat a.tchat-path:hover, .tchat a.tchat-path:focus-visible { text-decoration: underline solid currentColor; text-decoration-thickness: 1px; }
+.tchat a.tchat-path:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* One that did not open: the reason is in its tooltip and in the card's note. */
+.tchat a.tchat-path.is-bad { text-decoration: underline wavy var(--red); text-decoration-thickness: 1px; }
 .tchat-ico { display: flex; flex: none; color: var(--muted); }
 .tchat-ico.tone-run { color: var(--accent); }
 .tchat-svg { display: block; flex: none; }
@@ -5716,6 +5723,7 @@ async function openFile(c, path, at = null, opts = {}) {
     flash: Boolean(opts.btn),
     fail: e => opts.btn ? String(e.message || e) : false,
     onError: e => {
+      if (typeof opts.onFail === "function") opts.onFail(e);  // the opener says so where it was asked
       if (seq !== fc.seq || !fc.open) return;
       // A link to a directory: the explorer opens there, where the link was, and no file card.
       if (!opts.restoring && c && !c.artifact && / is not a file$/.test(String((e && e.message) || ""))) {
@@ -7064,14 +7072,26 @@ function termChatMailNode(c, m) {
   const ico = el("span", { class: "tchat-ico" });
   termChatSetIcon(ico, "team_mail");
   const chipText = termChatMailChip(m);
-  const body = el("div", { class: "tchat-mail-body", text: String(m.body || "") + (m.body_cut ? " …" : "") });
+  const bodyText = String(m.body || "") + (m.body_cut ? " …" : "");
+  const body = el("div", { class: "tchat-mail-body", text: bodyText });
   const foot = [m.task ? "Task " + m.task : "", m.thread && m.thread !== m.id ? "thread #" + m.thread : ""].filter(Boolean).join(" · ");
-  if (foot) body.append(el("div", { class: "tchat-mail-foot", text: foot }));
+  const footEl = foot ? el("div", { class: "tchat-mail-foot", text: foot }) : null;
+  if (footEl) body.append(footEl);
   body.hidden = !open;
+  // The body's paths become links when it is first opened.
+  let linked = false;
+  const link = () => {
+    if (linked) return;
+    linked = true;
+    const parts = termChatPathParts(bodyText, { dir: null });
+    if (parts) body.replaceChildren(...termChatPathKids(parts), ...(footEl ? [footEl] : []));
+  };
+  if (open) link();
   const toggle = () => {
     if (!c.chatOpenMail) c.chatOpenMail = new Set();
     const now = !c.chatOpenMail.has(m.id);
     if (now) c.chatOpenMail.add(m.id); else c.chatOpenMail.delete(m.id);
+    if (now) link();
     body.hidden = !now;
     head.setAttribute("aria-expanded", String(now));
   };
@@ -7108,18 +7128,152 @@ function termChatClock(ts) {
 function termChatNorm(text) {
   return String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n").map(line => line.replace(/\s+$/, "")).join("\n").trim();
 }
+// File paths in the transcript's text are links to the member's file card, as in the terminal: the
+// same pattern (TERM_PATH_RE, termIsPath), made by pattern alone. `ctx` is one message's state: a name
+// without a directory part resolves beside the nearest earlier path of the message that has one (an
+// anchored path, a relative one that names a file, or one followed by `/`, which is the directory).
+// The one addition to the terminal's rule: the end of a tag (`</b>`) is no path.
+// Returns the text's pieces, strings and `{text, path, at}` links, or null when it has no link.
+const CHAT_LINK_MAX = 400000;
+function termChatPathParts(text, ctx) {
+  if (text.length > CHAT_LINK_MAX || !/[\/.]/.test(text)) return null;
+  if (text.includes("file:///")) {  // a file URL is a link to its path, at its line
+    let out = null, last = 0;
+    const rest = t => termChatPathParts(t, ctx) || (t ? [t] : []);
+    for (const m of text.matchAll(/file:\/\/\/[^\s<>()\[\]'"`]*[^\s<>()\[\]'"`.,;:!?]/g)) {
+      const to = termChatFileTarget(m[0]);
+      if (!to) continue;
+      if (!out) out = [];
+      out.push(...rest(text.slice(last, m.index)), { text: m[0], path: to.path, at: to.at });
+      last = m.index + m[0].length;
+    }
+    if (out) return [...out, ...rest(text.slice(last))];
+  }
+  let parts = null, last = 0;
+  for (const m of text.matchAll(TERM_PATH_RE)) {
+    const raw = m[1].replace(/[.,;:]+$/, "");
+    if (!termIsPath(raw) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
+    const at = m[2] ? Number(m[2]) : null, len = at ? m[0].length : raw.length;
+    let path = raw;
+    if (raw.includes("/")) {
+      const isDir = text[m.index + len] === "/", cut = raw.lastIndexOf("/");
+      if (isDir || /^(?:~|\.{0,2})\//.test(raw) || /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(raw)) ctx.dir = isDir ? raw : (cut ? raw.slice(0, cut) : "/");
+    } else if (ctx.dir) path = (ctx.dir === "/" ? "" : ctx.dir) + "/" + raw;
+    if (!parts) parts = [];
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    parts.push({ text: m[0].slice(0, len), path, at });
+    last = m.index + len;
+  }
+  if (parts && last < text.length) parts.push(text.slice(last));
+  return parts;
+}
+// The file a link's target names, `{path, at}`: `file:///abs/path` (its percent-encoding decoded), or
+// a path without a scheme (absolute, from ~, relative to the member's working directory), each with an
+// optional `#L<n>`, `#L<n>-L<m>` or `:<n>[:<col>]`, of which the first line counts. Null for any other target.
+function termChatFileTarget(href) {
+  let t = String(href || "");
+  if (/^file:\/\/\//i.test(t)) t = t.slice(7);
+  else if (!t || /^(?:[a-z][a-z0-9+.-]*:(?!\d+(?::\d+)?$)|#|\/\/)/i.test(t)) return null;
+  let at = null;
+  const m = /#L(\d+)(?:-L?\d+)?$/i.exec(t) || /:(\d+)(?::\d+)?$/.exec(t);
+  if (m) { at = Number(m[1]); t = t.slice(0, m.index); }
+  t = t.replace(/[?#].*$/, "");
+  try { t = decodeURIComponent(t); } catch (e) {}
+  return t ? { path: t, at } : null;
+}
+// Rendered Markdown's own links: one to a file becomes a link to the file card, one that the renderer
+// made of a bare file name (`bridge.py` read as a host name) is text again, and a path. Others are left.
+const CHAT_HOST_RE = /^www\.|\.(?:com|org|net|edu|gov|io|ai|dev|app|info)$/i;
+function termChatFileAnchors(box) {
+  let unwrapped = false;
+  for (const a of box.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href") || "", text = a.textContent || "";
+    if (/^https?:/i.test(href)) {
+      if (href === "http://" + text && !CHAT_HOST_RE.test(text.split("/")[0]) && typeof a.replaceWith === "function") {
+        a.replaceWith(document.createTextNode(text));
+        unwrapped = true;
+      } else { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
+      continue;
+    }
+    const to = termChatFileTarget(href);
+    if (!to) continue;
+    a.removeAttribute("href");
+    a.className = "tchat-path";
+    a.title = to.path + (to.at ? ":" + to.at : "");
+    for (const [k, v] of [["role", "link"], ["tabindex", "0"], ["data-path", to.path], ["data-at", to.at ? String(to.at) : ""]]) a.setAttribute(k, v);
+  }
+  if (unwrapped && typeof box.normalize === "function") box.normalize();
+}
+// The sanitizer's rule for a link's target, with a file's added: `file:` and `name.ext:<line>`.
+const CHAT_PURIFY_OPTS = { ...Q_PURIFY_OPTS,
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|[^:\/?#]+:\d+(?::\d+)?$)/i };
+function termChatPathKids(parts) {
+  const plain = t => (typeof document !== "undefined" && typeof document.createTextNode === "function" ? document.createTextNode(t) : el("span", { text: t }));
+  return parts.map(p => (typeof p === "string" ? plain(p)
+    : el("a", { class: "tchat-path", role: "link", tabindex: "0", title: p.path + (p.at ? ":" + p.at : ""),
+        "data-path": p.path, "data-at": p.at ? String(p.at) : "", text: p.text })));
+}
+// An element that shows `text`, its paths as links; the same element as before when it has none.
+function termChatPathEl(tag, attrs, text, ctx) {
+  const parts = termChatPathParts(text, ctx || { dir: null });
+  return parts ? el(tag, attrs, termChatPathKids(parts)) : el(tag, { ...attrs, text });
+}
+// The same for rendered Markdown: its text, in the document's order, except what is a link already.
+function termChatPathTree(root, ctx) {
+  let kids = null;
+  const nodes = Array.from(root.childNodes || []);
+  nodes.forEach((n, i) => {
+    if (n.nodeType === 3) {
+      const parts = termChatPathParts(n.nodeValue || "", ctx);
+      if (!parts) { if (kids) kids.push(n); return; }
+      if (!kids) kids = nodes.slice(0, i);
+      kids.push(...termChatPathKids(parts));
+      return;
+    }
+    if (n.nodeType === 1 && !/^(?:A|BUTTON|TEXTAREA|INPUT|SELECT)$/i.test(n.tagName || "")) termChatPathTree(n, ctx);
+    if (kids) kids.push(n);
+  });
+  if (kids) root.replaceChildren(...kids);
+}
+// A click on a path, or Enter on it, opens the file in the member's file card; a click that ends a
+// selection of text does not. A file that does not open (it is not there, it is no text, its host does
+// not answer) says why at the link, in its tooltip, and in the card's note, besides the file card.
+function termChatPathEvent(c, ev) {
+  let a = ev.target;
+  while (a && a !== c.chatLog && !(typeof a.className === "string" && a.className.split(" ").includes("tchat-path"))) a = a.parentNode;
+  if (!a || a === c.chatLog) return;
+  if (ev.type === "keydown") { if (ev.key !== "Enter") return; }
+  else {
+    const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && String(sel)) return;
+  }
+  if (typeof ev.preventDefault === "function") ev.preventDefault();
+  const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), shown = path + (at ? ":" + at : "");
+  a.className = "tchat-path";
+  a.title = shown;
+  if (typeof openFile !== "function") return;
+  openFile(c, path, at ? Number(at) : null, { onFail: e => {
+    const why = String((e && e.message) || e || "it did not open");
+    a.className = "tchat-path is-bad";
+    a.title = shown + " did not open: " + why;
+    if (typeof termNote === "function") termNote(c, why.startsWith(path) ? why : path + ": " + why, true);
+  } });
+}
 function termChatSafeMarkdown(text) {
   const s = String(text || "");
   if (typeof qMdReady !== "undefined" && qMdReady && typeof DOMPurify !== "undefined" && typeof questionMarkdownHtml === "function") {
     const box = el("div", { class: "tchat-md qmd" });
-    box.innerHTML = questionMarkdownHtml(qMdReady, DOMPurify, s);
-    for (const a of box.querySelectorAll("a[href]")) {
-      const href = a.getAttribute("href") || "";
-      if (/^https?:/i.test(href)) { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
-    }
+    // The renderer refuses a `file:` target and leaves such a link as its source text: here it is one.
+    const qmd = qMdReady, valid = qmd.validateLink;
+    let html = "";
+    qmd.validateLink = url => /^file:\/\/\//i.test(url) || valid(url);
+    try { html = qmd.render(s); } finally { qmd.validateLink = valid; }
+    box.innerHTML = DOMPurify.sanitize(html, CHAT_PURIFY_OPTS);
+    termChatFileAnchors(box);
+    termChatPathTree(box, { dir: null });
     return box;
   }
-  return el("div", { class: "tchat-text", text: s });
+  return termChatPathEl("div", { class: "tchat-text" }, s);
 }
 function termChatUpgradeMarkdown(c) {
   if (!c || !c.chatEvents || !c.chatLog) return;
@@ -7151,6 +7305,13 @@ function termChatNoticeSync(c, note) {
   note.line.disabled = !has;
   note.line.setAttribute("aria-expanded", String(open));
   note.detailEl.hidden = !open;
+  // Its paths become links when it opens, once for a text.
+  const text = note.detailEl.textContent;
+  if (open && note.linked !== text) {
+    note.linked = text;
+    const parts = termChatPathParts(text, { dir: null });
+    if (parts) note.detailEl.replaceChildren(...termChatPathKids(parts));
+  }
 }
 function termChatToggleNotice(c, note) {
   if (!c.chatOpenNotices) c.chatOpenNotices = new Set();
@@ -7212,8 +7373,8 @@ function termChatToggleCall(c, group, call) {
 function termChatFillDetail(c, call) {
   const ev = call.ev;
   const res = ev.id && c.chatResults ? c.chatResults[ev.id] : null;
-  const kids = [];
-  if (ev.input) kids.push(el("div", { class: "tchat-cap", text: "Input" }), el("pre", { class: "tchat-pre", text: String(ev.input) }));
+  const kids = [], ctx = { dir: null };
+  if (ev.input) kids.push(el("div", { class: "tchat-cap", text: "Input" }), termChatPathEl("pre", { class: "tchat-pre" }, String(ev.input), ctx));
   if (res) {
     const content = String(res.content || "");
     const exit = termChatExit(res);
@@ -7223,7 +7384,7 @@ function termChatFillDetail(c, call) {
     const lines = content.split("\n");
     const key = ev.id || call;
     const all = lines.length <= CHAT_RESULT_LINES || Boolean(c.chatShowAll && c.chatShowAll.has(key));
-    kids.push(el("pre", { class: "tchat-pre", text: content ? (all ? content : lines.slice(0, CHAT_RESULT_LINES).join("\n")) : "(empty)" }));
+    kids.push(termChatPathEl("pre", { class: "tchat-pre" }, content ? (all ? content : lines.slice(0, CHAT_RESULT_LINES).join("\n")) : "(empty)", ctx));
     if (!all) {
       kids.push(el("button", { type: "button", class: "tchat-link", text: "Show all " + lines.length + " lines", onclick: () => {
         if (!c.chatShowAll) c.chatShowAll = new Set();
@@ -7386,7 +7547,7 @@ function termChatAppendNode(c, ev, idx) {
   if (ev.kind === "user") {
     c.chatToolGroup = null;
     c.chatLastCommand = null;
-    return el("div", { class: "tchat-user", role: "group", "aria-label": "You", text: String(ev.text || "") });
+    return termChatPathEl("div", { class: "tchat-user", role: "group", "aria-label": "You" }, String(ev.text || ""));
   }
   if (ev.kind === "assistant") {
     c.chatToolGroup = null;
@@ -8187,6 +8348,8 @@ function termChatMount(c) {
     if (c.chatStick) c.chatNewBelow = 0;
     termChatUpdatePill(c);
   });
+  c.chatLog.addEventListener("click", ev => termChatPathEvent(c, ev));
+  c.chatLog.addEventListener("keydown", ev => termChatPathEvent(c, ev));
   c.chatPillText = el("span", { text: "" });
   c.chatPill = el("button", { type: "button", class: "tchat-pill", hidden: true, onclick: () => termChatJumpDown(c) }, termChatIcon("down"), c.chatPillText);
   c.chatPill.hidden = true;
