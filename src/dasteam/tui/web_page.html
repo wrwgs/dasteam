@@ -243,9 +243,9 @@ body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: n
 .cpalbtn.sep::before { content: ""; position: absolute; left: -8px; top: 3px; bottom: 3px; border-left: 1px solid var(--line); }
 /* A machine's terminal (docs/dashboard.md, "Machine terminals"): the glyph and the machine's short name, as
    several look alike. A failed open marks the button for a moment (`bad`). */
-.cpalbtn.wide { width: auto; max-width: 100%; gap: 4px; padding: 0 6px; font: inherit; font-size: 11px; line-height: 1; }
+.cpalbtn.wide { width: auto; max-width: 100%; gap: 4px; padding: 0 6px; font: inherit; font-size: 11px; line-height: 1.3; }
 .cpalbtn.wide .cpallabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cpalbtn.wide.placed .cpallabel { transform: translateY(-2px); }
+.cpalbtn.wide.placed::after { left: 13.5px; }  /* the dot under the glyph, not under the name */
 .cpalbtn.bad, .cpalbtn.bad:hover { border-color: var(--red); color: var(--red); }
 #dragchip { position: fixed; z-index: 6; left: 0; top: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--accent);
   border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, .25); }
@@ -875,6 +875,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
   .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn, .cpalbtn:not(.wide), .cpal:not(:has(.wide)), .cardclose, #dragchip { display: none; }
   .cpalbtn.wide { min-height: 44px; padding: 0 12px; font-size: 13px; cursor: pointer; }
+  .cpalbtn.wide.placed::after { left: 19.5px; bottom: 9px; }
   main section > h2 { cursor: auto; }
   main section, main section.sized { max-height: none; height: auto !important; overflow: visible; }
   main .cbody { overflow: visible; }
