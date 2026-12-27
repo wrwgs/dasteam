@@ -1981,13 +1981,15 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   assert.deepEqual(parts("see ~/notes/plan.md."), [["~/notes/plan.md", "~/notes/plan.md", null]]);
   assert.equal(T.termChatPathParts("version 1.2.3, e.g. nothing, i.e. none", { dir: null }), null);
   // A path inside a URL is not one.
-  assert.deepEqual(parts("at https://example.com/docs/guide.html and docs/guide.md"), [["docs/guide.md", "docs/guide.md", null]]);
+  assert.deepEqual(parts("at https://example.com/notes/guide.html and notes/guide.md"), [["notes/guide.md", "notes/guide.md", null]]);
   // A bare name with no path before it is left to the member's working directory.
   assert.deepEqual(parts("open README.md"), [["README.md", "README.md", null]]);
   // The nearest earlier path with a directory part gives the folder; a path followed by `/` is the folder.
   assert.deepEqual(parts("/a/x.rs then b/y.rs then z.rs:7"), [["/a/x.rs", "/a/x.rs", null], ["b/y.rs", "b/y.rs", null], ["z.rs:7", "b/z.rs", 7]]);
   assert.deepEqual(parts("in ~/work/src/: main.rs"), [["~/work/src", "~/work/src", null], ["main.rs", "~/work/src/main.rs", null]]);
   assert.deepEqual(parts("/top.txt and next.txt"), [["/top.txt", "/top.txt", null], ["next.txt", "/next.txt", null]]);
+  // The end of a tag is no path.
+  assert.equal(T.termChatPathParts("<b>bold</b> and <script>alert(1)</script>", { dir: null }), null);
   // Two words with a slash between them are no folder for the names after them.
   assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["client/server", "lib.rs"]);
 
@@ -1999,7 +2001,7 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
     Object.defineProperty(n, "childNodes", { get() { return this.children; } });
     return n;
   };
-  const url = E("a", tx("https://example.com/docs/guide.html"));
+  const url = E("a", tx("https://example.com/notes/guide.html"));
   const doc = E("div",
     E("p", tx("Local copy: "), E("code", tx("/w/src/lib.spec.lean")), tx(" (v1.2.3, e.g. this)")),
     E("p", tx("and Aux.lean"), E("em", tx("too")), tx(", e.g. this")),
@@ -2012,7 +2014,7 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
     ["Aux.lean", "/w/src/Aux.lean", "", "p", "div"],
     ["lib.proof.lean:12:3", "/w/src/lib.proof.lean", "12", "code", "pre"],
     ["main.lean", "/w/src/main.lean", "", "td", "tr"]]);
-  assert.deepEqual([url.children.length, url.children[0].nodeValue], [1, "https://example.com/docs/guide.html"]);
+  assert.deepEqual([url.children.length, url.children[0].nodeValue], [1, "https://example.com/notes/guide.html"]);
   assert.equal(links(doc)[2].title, "/w/src/lib.proof.lean:12");
   assert.deepEqual(doc.children[1].children.map(k => k.nodeValue || k.textContent || k.tag), ["and ", "Aux.lean", "em", ", e.g. this"]);
 

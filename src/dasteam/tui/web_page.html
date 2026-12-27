@@ -6886,6 +6886,7 @@ function termChatNorm(text) {
 // same pattern (TERM_PATH_RE, termIsPath), made by pattern alone. `ctx` is one message's state: a name
 // without a directory part resolves beside the nearest earlier path of the message that has one (an
 // anchored path, a relative one that names a file, or one followed by `/`, which is the directory).
+// The one addition to the terminal's rule: the end of a tag (`</b>`) is no path.
 // Returns the text's pieces, strings and `{text, path, at}` links, or null when it has no link.
 const CHAT_LINK_MAX = 400000;
 function termChatPathParts(text, ctx) {
@@ -6893,7 +6894,7 @@ function termChatPathParts(text, ctx) {
   let parts = null, last = 0;
   for (const m of text.matchAll(TERM_PATH_RE)) {
     const raw = m[1].replace(/[.,;:]+$/, "");
-    if (!termIsPath(raw)) continue;
+    if (!termIsPath(raw) || (raw[0] === "/" && text[m.index - 1] === "<")) continue;  // `</b>` is the end of a tag
     const at = m[2] ? Number(m[2]) : null, len = at ? m[0].length : raw.length;
     let path = raw;
     if (raw.includes("/")) {
