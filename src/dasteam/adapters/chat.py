@@ -42,7 +42,13 @@ SUMMARY_MAX = 120
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _CAVEAT_RE = re.compile(r"<local-command-caveat(?:\s[^>]*)?>.*?</local-command-caveat>", re.IGNORECASE | re.DOTALL)
-_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder(?:\s[^>]*)?>(.*?)</system-reminder>", re.IGNORECASE | re.DOTALL)
+# Claude Code records a pasted part of a prompt between these tags; both carry the same id.
+_PASTE = r'<pasted_content id="(?P<paste_id>[^"\n]+)">\n(?P<pasted>.*?)\n</pasted_content id="(?P=paste_id)">'
+_PASTE_RE = re.compile(_PASTE, re.DOTALL)
+# Whichever starts first wins, so a reminder quoted in a paste is part of the paste.
+_PASTE_OR_REMINDER_RE = re.compile(
+    _PASTE + r"|(?i:<system-reminder(?:\s[^>]*)?>.*?</system-reminder>)", re.DOTALL,
+)
 _XML_BLOCK_RE = re.compile(
     r"<([a-z][a-z0-9_-]*)(?:\s+([^>]*))?>(.*?)</\1(?:\s+[^>]*)?>",
     re.IGNORECASE | re.DOTALL,
@@ -197,7 +203,9 @@ def _parse_team_mail_block(tag: str, attr_str: str | None, body: str, ts: float 
 
 
 def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
-    """Parse a Claude Code `type=user` text string into user and/or notice events."""
+    """Parse a Claude Code `type=user` text string into user and/or notice events.
+
+    A `<pasted_content>` block is replaced by the text the user pasted, whatever that text holds."""
     text = _CAVEAT_RE.sub("", raw).strip()
     if not text:
         return []
@@ -211,7 +219,7 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
             pos += 1
         if pos >= len(text):
             break
-        m = _XML_BLOCK_RE.match(text, pos)
+        m = None if _PASTE_RE.match(text, pos) else _XML_BLOCK_RE.match(text, pos)
         if not m:
             wholly_xml = False
             break
@@ -251,11 +259,27 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
         _flush_cmd()
         return events
 
-    # Real user text: strip embedded <system-reminder> blocks (and caveats, already removed).
-    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    # Real user text: unwrap pastes, strip embedded <system-reminder> blocks (and caveats, already
+    # removed). Blank lines are collapsed only where a reminder was cut: the page finds a sent message
+    # by its text, so the user's own lines stay as they are.
+    pasted = reminded = False
+
+    def _clean(m: re.Match[str]) -> str:
+        nonlocal pasted, reminded
+        if m.group("paste_id") is not None:
+            pasted = True
+            return m.group("pasted")
+        reminded = True
+        return ""
+
+    cleaned = _PASTE_OR_REMINDER_RE.sub(_clean, text)
+    if reminded:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = cleaned.strip()
     if not cleaned:
         return []
+    if pasted:
+        return [{"kind": "user", "text": cleaned, "ts": ts}]
 
     # Standalone raw dasteam mailbox header line -> compact team_mail notice.
     if len(cleaned.splitlines()) <= 3:
