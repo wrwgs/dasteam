@@ -45,6 +45,7 @@ EXPECTED_WIRED_FUNCS = frozenset({
     "fileSave",
     "openFile",
     "openDir",
+    "termRefFetch",
     "openMdMenu",
     "fileCopyEdit",
 })

@@ -2142,8 +2142,16 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   assert.deepEqual(parts("/top.txt and next.txt"), [["/top.txt", "/top.txt", null], ["next.txt", "/next.txt", null]]);
   // The end of a tag is no path.
   assert.equal(T.termChatPathParts("<b>bold</b> and <script>alert(1)</script>", { dir: null }), null);
-  // Two words with a slash between them are no folder for the names after them.
-  assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["client/server", "lib.rs"]);
+  // Two words or numbers with one slash between them are prose, and so is a slash command: no path,
+  // and no folder for the names after them. The terminal keeps its own rule.
+  for (const prose of ["and/or", "1/2", "/model", "read/write", "input/output", "use /model or and/or, 1/2 of read/write"]) {
+    assert.equal(T.termChatPathParts(prose, { dir: null }), null, prose);
+  }
+  assert.deepEqual(parts("client/server and lib.rs").map(x => x[1]), ["lib.rs"]);
+  // An extension, an anchor with a second part, or two or more slashes: a path.
+  for (const path of ["src/lib.rs", "docs/a/b", "/home/wrw/x", "./run", "../run", "~/notes", "/top.txt", "/usr/bin"]) {
+    assert.deepEqual(parts("see " + path + " here").map(x => x[1]), [path], path);
+  }
 
   // Rendered Markdown: its text nodes in the document's order, so a code span, a fenced block and a
   // table cell have links too, in their own element; a link that is there already (a URL) is left alone.
