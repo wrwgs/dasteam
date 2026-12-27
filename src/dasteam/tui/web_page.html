@@ -239,6 +239,9 @@ body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: n
 .cpalbtn.placed .tbtn-ico { transform: translateY(-2px); }
 .cpalbtn.placed::after { content: ""; position: absolute; left: 50%; bottom: 2px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor; }
 :root[data-palette="contrast"] .cpalbtn[aria-disabled="true"] { border-style: dashed; color: var(--muted); }
+/* The cards that can be added any number of times stand apart from those the page has once. */
+.cpalbtn.sep { margin-left: 9px; }
+.cpalbtn.sep::before { content: ""; position: absolute; left: -8px; top: 3px; bottom: 3px; border-left: 1px solid var(--line); }
 #dragchip { position: fixed; z-index: 6; left: 0; top: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--accent);
   border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, .25); }
 #dragchip[hidden] { display: none; }
@@ -1101,6 +1104,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   height: 28px; border: 0; border-radius: 0; background: none; color: var(--text); font: inherit; font-family: var(--mono); font-size: 12.5px;
   text-align: left; padding: 0 12px; cursor: pointer; }
 .fent:hover, .fent.sel { background: var(--hover); }
+.fent.sub { padding-left: 30px; }
+.fileempty { margin: 12px; color: var(--muted); }
 .fent.mark { box-shadow: inset 2px 0 0 var(--accent); } .fent.mark .fname { color: var(--accent); }
 .fent .fico { display: flex; color: var(--muted); } .fent.dir .fico { color: var(--accent); }
 .fent.dir .fname { font-weight: 600; } .fent.hid .fname { color: var(--muted); }
@@ -1330,6 +1335,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat { position: relative; }
 .tchat-prompt { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px;
   background: var(--panel); min-width: 0; min-height: 0; }
+/* Dragged to a line, the editor is a card of its own (`.pcard`): the same pane, in the card's flow; the
+   card's header names it, so the pane's own title is not shown. */
+.pcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); font-size: 13px; }
+.pcard .cbody { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.pcard:not(.sized) .tchat { height: 360px; }
+.pcard.sized .tchat { flex: 1 1 auto; min-height: 0; }
+.pcard .tchat-prompt { position: static; flex: 1 1 auto; }
+.pcard .tchat-prompt-title { visibility: hidden; height: 0; }
 .tchat-prompt[hidden], .tchat-prompt-status[hidden], .tchat-prompt-edit[hidden], .tchat-prompt-view[hidden] { display: none; }
 .tchat-prompt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex: none; min-width: 0; }
 .tchat-prompt-title { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1746,12 +1759,13 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
-const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : id];
-// A card whose body fills its height (a terminal, a file view) has no content height of its own.
-const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:");
-// A tab's own card: one that a tab shows by itself, not the browser (file cards, `fileCards`).
-const cardOwn = id => id === "file" || String(id).startsWith("file:");
+const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
+const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : String(id).startsWith("prompt:") ? "prompt" : id];
+// A card whose body fills its height (a terminal, a file view, a prompt.md editor) has no content height of its own.
+const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
+// A tab's own card: one that a tab shows by itself, not the browser (file cards, `fileCards`; a member's
+// prompt.md editor dragged out of its chat view, `prompt:<team>/<member key>`).
+const cardOwn = id => id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
@@ -1980,10 +1994,11 @@ function layoutPlaceDefault(rec, id, shown) {
   const team = layoutFind(rec, "team"), to = page[team ? page.indexOf(rec.cols[team[0]]) + 1 : 0];
   return layoutPlace(rec, id, to ? to.id : null, 0, shown);
 }
-// The palette's buttons: one per card `[web] layout` names (`has`), `placed` while the card is on the page.
-function paletteButtons(rec, has) {
+// The palette's buttons: one per card `[web] layout` names (`has`), `placed` while the card is on the page;
+// then those of the cards added any number of times (`more`: paletteMore).
+function paletteButtons(rec, has, more = []) {
   const closed = new Set(layoutClosed(rec));
-  return CARD_PALETTE.filter(([id]) => has.has(id)).map(([id, name]) => ({ id, name, placed: !closed.has(id) }));
+  return [...CARD_PALETTE.filter(([id]) => has.has(id)).map(([id, name]) => ({ id, name, placed: !closed.has(id) })), ...more];
 }
 // Reset layout: the default arrangement of the cards shown, the open terminal cards kept open and
 // placed as when they open (layoutShow); no card is closed.
@@ -5250,7 +5265,7 @@ function createFileCard(key, source, opener = null) {
     info: el("span", { class: "faint fileinfo" }),
     dirty: el("span", { class: "filedirty", role: "status", text: "Unsaved changes" }),
     mode: el("button", { type: "button", class: "fbtn filemode" }),
-    files: el("button", { type: "button", class: "fbtn filefiles", "aria-label": "Files", title: "Files: the file's directory" }, cardGlyph("files")),
+    files: el("button", { type: "button", class: "fbtn filefiles", "aria-label": "Files", title: "Files: show another file in this card" }, cardGlyph("files")),
     edit: el("button", { type: "button", class: "fbtn fileedit", text: "Edit" }),
     editReason: el("span", { class: "fileeditreason" }),
     save: el("button", { type: "button", class: "fbtn filesave", "aria-keyshortcuts": "Control+S Meta+S", text: "Save" }),
@@ -5276,7 +5291,7 @@ function createFileCard(key, source, opener = null) {
     fileEndEdit(fc, edit?.diskRes || fc.res, edit?.diskRes ? edit.diskEtag : fc.etag, { pollNow });
   });
   els.mode.addEventListener("click", () => fileToggleMode(fc));
-  els.files.addEventListener("click", () => { if (fc.card) openDir(fc.card, fileDir(fc.path), { anchor: els.files, owner: fc.id, mark: fc.path }); });
+  els.files.addEventListener("click", () => fileCardPick(fc));
   els.close.addEventListener("click", () => fileCardClose(fc));
   box.addEventListener("keydown", e => {
     if (!fc.edit || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
@@ -5316,7 +5331,8 @@ function fileCardClose(fc, opts = {}) {
     fileCardMarkActive(next);
   }
   filePersist();
-  layoutApply(r => layoutLeave(r, id));
+  // An empty card (no file was chosen) leaves no place behind.
+  layoutApply(r => fc.card ? layoutLeave(r, id) : layoutForget(r, [id]));
   layoutUpdate();
   if (fc.box && typeof fc.box.remove === "function") fc.box.remove();
   if (!opts.silent && fc.card && fc.card.xt && typeof term !== "undefined" && term && term.cards && term.cards.get(fc.card.id)?.open) {
@@ -5391,12 +5407,13 @@ function layoutView() {
 }
 // The cards shown: those `[web] layout` names in the default order, less those the user closed (the
 // palette adds them again), the open terminal cards of the
-// managed teams shown, and every open file card (`.fcard`).
+// managed teams shown, every open file card (`.fcard`), and the prompt.md editors that are cards.
 function layoutShown(rec) {
   const open = new Set(rec.open), closed = new Set(rec.closed || []);
   return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id) && !closed.has(id)),
           ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
-          ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : [])];
+          ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : []),
+          ...[...term.cards.values()].filter(c => c.promptDocked).map(c => termPromptId(c))];
 }
 // The record of the view shown, the default one for a view that has none.
 function layoutRec() {
@@ -5482,6 +5499,10 @@ function cardNode(id) {
   if (id.startsWith("file:")) {
     const fc = typeof fileCards !== "undefined" ? fileCards.get(id) : null;
     return fc ? fc.box : null;
+  }
+  if (id.startsWith("prompt:")) {
+    const c = term.cards.get("term:" + id.slice(7));
+    return c && c.promptDocked ? c.promptBox : null;
   }
   return document.getElementById("sec-" + id);
 }
@@ -5656,33 +5677,46 @@ const paletteNodes = new Map();
 function paletteRender() {
   const box = document.getElementById("cardpalette");
   if (!box) return;
-  setChildren(box, paletteButtons(layoutRec(), layoutHas).map(p => {
+  setChildren(box, paletteButtons(layoutRec(), layoutHas, typeof paletteMore === "function" ? paletteMore() : []).map(p => {
     if (!paletteNodes.has(p.id)) {
       const b = el("button", { type: "button", class: "cpalbtn", onclick: () => paletteAdd(p.id), onpointerdown: ev => palettePress(ev, p) }, cardGlyph(p.id));
       b.dataset.paletteCard = p.id;
       paletteNodes.set(p.id, b);
     }
-    const b = paletteNodes.get(p.id), say = p.placed ? `${p.name}: on the canvas` : `${p.name}: click to add the card, or drag it to its place`;
+    const b = paletteNodes.get(p.id);
+    const say = p.why ? `${p.name}: ${p.why}` : p.placed ? `${p.name}: on the canvas` : `${p.name}: click to add the card, or drag it to its place`;
     if (b.title !== say) {
       b.title = say;
       b.setAttribute("aria-label", say);
-      b.setAttribute("aria-disabled", String(p.placed));
+      b.setAttribute("aria-disabled", String(Boolean(p.placed || p.why)));
       b.classList.toggle("placed", p.placed);
+      b.classList.toggle("sep", Boolean(p.sep));
     }
     return b;
   }));
 }
-const paletteHas = id => paletteButtons(layoutRec(), layoutHas).some(p => p.id === id && !p.placed);
+const paletteHas = id => paletteButtons(layoutRec(), layoutHas, typeof paletteMore === "function" ? paletteMore() : []).some(p => p.id === id && !p.placed && !p.why);
 // A click (Enter or Space on the button, a tap): the card at its default place (layoutPlaceDefault), in view.
+// File view: an empty file card there, with the explorer open on it (fileViewAdd).
 function paletteAdd(id) {
   if (!paletteHas(id)) return;
+  const more = typeof paletteMore === "function" ? paletteMore().find(p => p.id === id) : null;
+  if (more) return void more.add(null, paletteNodes.get(id));
   layoutChange(r => layoutPlaceDefault(r, id, layoutShown(r)));
   const n = cardNode(id);
   if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function palettePress(ev, p) {
   if (!paletteHas(p.id)) return;
-  cardButtonDrag(ev, { name: p.name, glyph: p.id, drop: t => layoutChange(r => layoutPlace(r, p.id, t.col, t.at, layoutShown(r))) });
+  cardButtonDrag(ev, { name: p.name, glyph: p.id, drop: p.add ? t => p.add(t, paletteNodes.get(p.id))
+    : t => layoutChange(r => layoutPlace(r, p.id, t.col, t.at, layoutShown(r))) });
+}
+// The palette's cards that can be added any number of times: File view (docs/dashboard.md, "File view"),
+// unavailable (`why`) while no managed team is shown, whose machines and members it would list. `add`
+// makes its card: at the line of a drop, or with none at a clicked card's default place.
+function paletteMore() {
+  const ok = Boolean(typeof snap !== "undefined" && snap && snap.token && fileSources(term.teams).length);
+  return [{ id: "file", name: "File view", placed: false, sep: true, why: ok ? "" : "no machine in the team filter", add: (t, back) => fileViewAdd(t, back) }];
 }
 // A card's x: the card leaves the page (layoutClose) and its palette button, enabled again, has the focus.
 function cardClose(id) {
@@ -5913,9 +5947,15 @@ function fileVisibilityChanged() {
     for (const fc of fileCards.values()) filePollStop(fc);
   }
 }
+// `opts.into` is an open file card that takes the file in place of what it shows (an empty card: the
+// file chosen for it; a card's own Files button: another file), at its place and height. A file that
+// has a card already keeps it: that card is shown, and an empty one goes.
 async function openFile(c, path, at = null, opts = {}) {
+  const into = opts.into && opts.into.open ? opts.into : null;
   const existing = fileFindOpen(c, path);
+  if (existing && existing === into) { fileFocusCard(into); return into; }
   if (existing) {
+    if (into && !into.card) fileCardClose(into, { silent: true });
     if (existing.keys) existing.keys.add(fileCardKey(c, path));
     if (!existing.edit && (at != null || opts.anchor)) {
       fileApplyLine(existing, at, opts.anchor || null);
@@ -5927,12 +5967,20 @@ async function openFile(c, path, at = null, opts = {}) {
   const key = fileCardKey(c, path);
   const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
   const point = opts.point || (typeof fileExplorer !== "undefined" ? fileExplorer.pointer : null);  // where it was asked
-  const fc = createFileCard(key, c, opener);
+  if (into && !fileCanLeave(into)) return into;
+  const fc = into || createFileCard(key, c, opener);
+  if (into) {
+    filePollStop(fc);
+    fileRekeyCard(fc, key);
+    Object.assign(fc, { card: c, keys: new Set([key]), edit: null, res: null, etag: null, text: "", diskNotice: "" });
+    fc.els.mode.hidden = true;
+  }
   fc.rawPath = path;
   fc.path = fileNormalizePath(path);
   fc.at = at ?? null;
   fc.mode = opts.mode || (isMarkdown(fc.path) ? "rendered" : "source");
-  fileCards.set(key, fc);
+  if (into) fileEditControls(fc);
+  else fileCards.set(key, fc);
   if (!opts.restoring) fileCardMarkActive(fc);
   filePersist();
   layoutUpdate();
@@ -6054,6 +6102,50 @@ function fileRestoreCards() {
   }
   return promises;
 }
+// File view (docs/dashboard.md, "File view"). Where files are looked for: the machines of the managed
+// teams shown (`teams`: a team's host, and the hosts its members run on), each with the members there
+// ({ topic, name, cwd, local: on the team's host }).
+function fileSources(teams) {
+  const by = new Map(), at = machine => by.get(machine) || by.set(machine, { machine, members: [] }).get(machine);
+  for (const t of teams || []) {
+    if (t.host) at(t.host);
+    for (const m of t.members || []) {
+      if (m.host || t.host) at(m.host || t.host).members.push({ topic: t.topic, name: m.name, cwd: typeof m.cwd === "string" ? m.cwd : "", local: !m.host });
+    }
+  }
+  return [...by.values()];
+}
+// The explorer for a file card, at its Files button: the file chosen goes into the card. A card that
+// shows a file opens it at that file's directory; an empty one where a file was last looked for in
+// this page session, else at the working directory of the first machine's first member, else at the
+// source step.
+const FILE_NEW = "file:new";
+function fileCardPick(fc, back = null) {
+  const anchor = fc.els.files, o = { anchor, owner: fc.id, target: fc, back };
+  if (fc.card) return fc.card.artifact ? null : openDir(fc.card, fileDir(fc.path), { ...o, mark: fc.path });
+  const sources = fileSources(term.teams), last = fileExplorer.lastPick;
+  if (last && last.c) return openDir(fileResolveSource(last.c), last.path, o);
+  const first = sources.length ? sources[0].members[0] : null;
+  if (first) return openDir(fileResolveSource({ topic: first.topic, name: first.name }), "", o);
+  return openDir({ machine: sources.length ? sources[0].machine : "" }, "", { ...o, sources: true });
+}
+// The palette's File view button: an empty file card at the line it was dropped at (`t`), or at a
+// clicked card's default place, with the explorer open on it. The card is the page's one empty card
+// (FILE_NEW): it takes the file chosen (openFile, `into`), and goes when none is (explorerClose).
+function fileViewAdd(t = null, back = null) {
+  explorerClose(false);
+  if (fileCards.has(FILE_NEW)) fileCardClose(fileCards.get(FILE_NEW), { silent: true });
+  const fc = createFileCard(FILE_NEW, null, null);
+  fc.els.path.textContent = "File view";
+  fc.els.body.replaceChildren(el("div", { class: "tnote fileempty", text: "Choose a file" }));
+  fc.els.files.hidden = false;
+  fileCards.set(FILE_NEW, fc);
+  fileCardMarkActive(fc);
+  layoutChange(r => t ? layoutPlace(r, FILE_NEW, t.col, t.at, layoutShown(r)) : layoutPlaceDefault(r, FILE_NEW, layoutShown(r)));
+  if (typeof fc.box.scrollIntoView === "function") fc.box.scrollIntoView({ block: "nearest", inline: "nearest" });
+  fileCardPick(fc, back);
+  return fc;
+}
 // The file explorer (docs/dashboard.md, "File explorer"): one popover at the point it was opened, never
 // a card: it takes no place in the layout and nothing of it is saved. It lists a directory on the
 // team's host (`/term/<topic>/<NAME>/list`, from the member's working directory) or on the host of a
@@ -6063,6 +6155,9 @@ const fileExplorer = {
   box: document.getElementById("fexp"), open: false, card: null, path: "", res: null, root: "", error: "", loading: false, seq: 0,
   anchor: null, point: null, back: null, owner: null, mark: "", asked: "", filter: "", sel: -1, rows: [], els: null,
   last: new Map(),  // the directory last shown, by member or host, in this page session
+  target: null,     // the file card a chosen file fills (File view, a file card's Files button); else it opens its own
+  sources: false,   // the source step is shown: the machines, and the members' working directories
+  lastPick: null,   // where a file was last looked for, for a card: { c, path }
   pointer: null,    // where the pointer last went down: where a link was clicked
 };
 const EXPLORER_WIDTH = 380, EXPLORER_NARROW = 520;
@@ -6106,6 +6201,19 @@ function explorerCrumbs() {
     ? el("span", { class: last ? "here" : "fixed", "aria-current": last ? "location" : null, text })
     : el("button", { type: "button", title: to, text, onclick: () => openDir(c, to, { nav: true }) }));
   const kids = [];
+  // For a file card the path starts at the source step (explorerSources).
+  if (x.target) {
+    kids.push(x.sources ? el("span", { class: "here", "aria-current": "location", text: "Sources" })
+      : el("button", { type: "button", class: "src", title: "The machines and the members' working directories", text: "Sources", onclick: () => explorerSources() }));
+    if (x.sources) {
+      x.els.mid = null;
+      x.els.crumbs.replaceChildren(...kids);
+      x.els.crumbs.title = "";
+      return;
+    }
+    kids.push(el("span", { class: "fixed", text: "›" }));
+    if (!c.machine && c.name) kids.push(el("span", { class: "fixed", text: c.name + ":" }));
+  }
   if (c.machine) kids.push(el("span", { class: "fixed", text: c.machine + ":" }));
   if (!x.path) kids.push(el("span", { class: "fixed", text: x.error ? x.asked : "…" }));
   else kids.push(part("/", "/", 0, !parts.length));
@@ -6153,6 +6261,19 @@ function explorerRows() {
   const x = fileExplorer, q = x.filter.trim().toLowerCase(), parts = x.path.split("/").filter(Boolean);
   const root = x.root ? x.root.split("/").filter(Boolean).length : 0;
   const rows = [];
+  if (x.sources) {
+    // A machine goes to the directory last shown on it, else to a working directory of a member there;
+    // a member, under its machine, to its working directory.
+    for (const s of fileSources(term.teams)) {
+      const on = s.machine.toLowerCase().includes(q), kids = s.members.filter(m => on || m.name.toLowerCase().includes(q));
+      if (!on && !kids.length) continue;
+      rows.push({ source: { machine: s.machine }, dir: true, glyph: "machines", name: s.machine, title: `Files on ${s.machine}`,
+                  to: x.last.get("host:" + s.machine) || (s.members.find(m => m.local && m.cwd) || {}).cwd || "/" });
+      for (const m of kids) rows.push({ source: fileResolveSource({ topic: m.topic, name: m.name }), dir: true, sub: true, name: m.name, meta: m.cwd, to: "",
+                                        title: `The working directory of ${m.name}` + (m.cwd ? `: ${m.cwd}` : "") });
+    }
+    return rows;
+  }
   if (!q && x.path && parts.length > root) rows.push({ up: true, dir: true, name: "..", to: "/" + parts.slice(0, -1).join("/") });
   const entries = x.res ? x.res.entries : [];
   for (const dir of [true, false]) {
@@ -6177,20 +6298,20 @@ function explorerRender() {
   x.rows = explorerRows();
   const note = x.error ? el("div", { class: "fexp-note tnote bad", role: "alert", text: x.error })
     : x.res && x.res.truncated ? el("div", { class: "fexp-note", text: "more entries are not shown" })
-    : !x.rows.some(r => !r.up) ? el("div", { class: "fexp-note", text: x.filter.trim() ? "no match" : "empty" }) : null;
+    : !x.rows.some(r => !r.up) ? el("div", { class: "fexp-note", text: x.filter.trim() ? "no match" : x.sources ? "no machine in the team filter" : "empty" }) : null;
   if (x.sel >= x.rows.length) x.sel = x.rows.length - 1;
   const now = Date.now() / 1000;
   let marked = null;
   const kids = x.rows.map((row, i) => {
     const mark = !row.dir && row.to === x.mark;
-    const meta = row.dir ? "" : [fileSize(row.size), typeof row.mtime === "number" ? age(now - row.mtime) : ""].filter(Boolean).join(" · ");
+    const meta = row.source ? row.meta || "" : row.dir ? "" : [fileSize(row.size), typeof row.mtime === "number" ? age(now - row.mtime) : ""].filter(Boolean).join(" · ");
     row.node = el("button", {
-      type: "button", title: row.up ? "the directory above" : row.name, "aria-current": mark ? "true" : null,
-      class: "fent" + (row.dir ? " dir" : "") + (!row.up && row.name.startsWith(".") ? " hid" : "") + (mark ? " mark" : "") + (i === x.sel ? " sel" : ""),
+      type: "button", title: row.title || (row.up ? "the directory above" : row.name), "aria-current": mark ? "true" : null,
+      class: "fent" + (row.dir ? " dir" : "") + (row.sub ? " sub" : "") + (!row.up && row.name.startsWith(".") ? " hid" : "") + (mark ? " mark" : "") + (i === x.sel ? " sel" : ""),
       onclick: ev => explorerOpenRow(row, ev),
       onmousedown: ev => { if (ev.button === 1) ev.preventDefault(); },
       onauxclick: ev => { if (ev.button === 1) { ev.preventDefault(); explorerOpenRow(row, ev, true); } },
-    }, el("span", { class: "fico" }, cardGlyph(row.dir ? "folder" : "file")), el("span", { class: "fname", text: row.name }),
+    }, el("span", { class: "fico" }, cardGlyph(row.glyph || (row.dir ? "folder" : "file"))), el("span", { class: "fname", text: row.name }),
        el("span", { class: "fmeta", text: meta }));
     if (mark) marked = row.node;
     return row.node;
@@ -6211,11 +6332,22 @@ function explorerSelect(i) {
   if (onRow) node.focus({ preventScroll: true });
 }
 // A directory opens in place. A file opens in its own file card and closes the explorer; with Cmd or
-// Ctrl held, or the middle button (`keep`), the explorer stays, to open several.
+// Ctrl held, or the middle button (`keep`), the explorer stays, to open several. Opened for a file
+// card (`target`), the file goes into that card and the explorer closes, however it was clicked: one
+// card, one file. A row of the source step goes to its machine or member.
 function explorerOpenRow(row, ev = null, keep = false) {
   const x = fileExplorer, c = x.card;
   if (!row || !c) return;
+  if (row.source) return void openDir(row.source, row.to, { nav: true, source: true });
   if (row.dir) return void openDir(c, row.to, { nav: true });
+  if (x.target) {
+    const into = x.target;
+    x.target = null;  // chosen: closing the explorer does not take the card
+    explorerClose(false);
+    if (c.machine) openMachineFile(c.machine, row.to, null, { into });
+    else openFile(c, row.to, null, { into });
+    return;
+  }
   keep = keep || Boolean(ev && (ev.metaKey || ev.ctrlKey));
   const opts = { opener: x.owner };
   if (!keep) explorerClose(false);
@@ -6267,24 +6399,39 @@ function explorerPointer(ev) {
   if (x.anchor && typeof x.anchor.contains === "function" && x.anchor.contains(t)) return;
   explorerClose(false);
 }
+// Closed with no file chosen for an empty file card (Esc, its ×, a press outside): the card goes too.
 function explorerClose(restoreFocus = false) {
   const x = fileExplorer;
   if (!x.open) return;
-  const anchor = x.anchor, back = x.back;
+  const anchor = x.anchor, back = x.back, target = x.target;
   x.seq++;
   Object.assign(x, { open: false, card: null, path: "", res: null, root: "", error: "", loading: false, anchor: null, point: null,
-                     back: null, owner: null, mark: "", filter: "", sel: -1, rows: [], els: null });
+                     back: null, owner: null, mark: "", filter: "", sel: -1, rows: [], els: null, target: null, sources: false });
   x.box.classList.remove("on");
   x.box.classList.remove("sheet");
   x.box.classList.remove("flip");
   x.box.replaceChildren();
   if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "false"); anchor.classList.remove("on"); }
+  if (target && target.open && !target.card) fileCardClose(target, { silent: true });
   if (restoreFocus && back && back.isConnected !== false && typeof back.focus === "function") back.focus({ preventScroll: true });
+}
+// The source step, the first of a file card's path: the machines of the teams shown, and under each the
+// members there, whose rows go to their working directories.
+function explorerSources() {
+  const x = fileExplorer;
+  if (!x.open || !x.target) return;
+  x.seq++;
+  Object.assign(x, { sources: true, loading: false, error: "", res: null, path: "", root: "", filter: "", sel: -1 });
+  x.els.filter.value = "";
+  x.els.filter.focus({ preventScroll: true });
+  explorerRender();
 }
 // Opens the explorer at `opts.anchor` (the button or link that asked) or at `opts.point`, on `path`
 // (empty: the directory last shown for that member or host, else the member's working directory);
 // `opts.mark` is a file whose row is marked, `opts.owner` the card whose closing closes it. With
-// `opts.nav` the open explorer goes to `path` in place.
+// `opts.nav` the open explorer goes to `path` in place (with `opts.source`: of `c`, another machine or
+// member). `opts.target` is the file card a chosen file fills, `opts.back` what has the focus after
+// Esc, and `opts.sources` opens it at the source step.
 async function openDir(c, path, opts = {}) {
   const x = fileExplorer;
   if (!c || !x.box) return null;
@@ -6308,18 +6455,20 @@ async function openDir(c, path, opts = {}) {
     });
     Object.assign(x, {
       open: true, card: c, path: "", res: null, root: "", anchor, point: anchor ? null : (opts.point || x.pointer),
-      back: anchor || document.activeElement || null, owner: opts.owner || (c.id != null ? c.id : null), mark: opts.mark || "", els,
+      back: opts.back || anchor || document.activeElement || null, owner: opts.owner || (c.id != null ? c.id : null), mark: opts.mark || "", els,
+      target: opts.target || null, sources: false,
     });
     if (!path) path = x.last.get(explorerKey(c)) || "";
     x.box.replaceChildren(el("div", { class: "fexp-head" }, els.crumbs, els.close), els.filter, els.list);
     x.box.classList.add("on");
     if (anchor && anchor.setAttribute) { anchor.setAttribute("aria-expanded", "true"); anchor.classList.add("on"); }
     explorerPosition();
-  }
+    if (opts.sources && x.target) { explorerSources(); return x; }
+  } else if (opts.source && x.open && x.target) x.card = c;
   if (!x.open || x.card !== c) return null;
   x.els.filter.focus({ preventScroll: true });  // also after a row, which the new list replaces
   const seq = ++x.seq;
-  Object.assign(x, { loading: true, error: "", filter: "", sel: -1, asked: path });
+  Object.assign(x, { loading: true, error: "", filter: "", sel: -1, asked: path, sources: false });
   x.els.filter.value = "";
   explorerRender();
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
@@ -6328,6 +6477,7 @@ async function openDir(c, path, opts = {}) {
     if (seq !== x.seq || !x.open) return;
     Object.assign(x, { loading: false, path: res.path, res, root: res.root || "" });
     x.last.set(explorerKey(c), res.path);
+    if (x.target) x.lastPick = { c: fileSourceSpec(c), path: res.path };
     explorerRender();
   }, {
     flash: false, fail: false,
@@ -8360,7 +8510,7 @@ function termChatFoldSync(c) {
 }
 function termPromptMount(c) {
   c.chatPromptBtn = el("button", { type: "button", class: "tchat-ib", title: PROMPT_BUTTON_TEXT, "aria-label": PROMPT_BUTTON_TEXT,
-    onclick: () => termPromptOpen(c) }, termChatIcon("prompt", 16));
+    onclick: () => termPromptOpen(c), onpointerdown: ev => { if (typeof termPromptDrag === "function") termPromptDrag(ev, c); } }, termChatIcon("prompt", 16));
   c.chatFoldHead = el("pre", { class: "tchat-fold-head" });
   c.chatFoldLabel = el("span", { class: "tchat-fold-label" });
   c.chatFoldAll = el("button", { type: "button", class: "tchat-qact", text: "Show all", onclick: () => {
@@ -8560,10 +8710,49 @@ function termPromptPreview(c) {
     loadQuestionMarkdown().then(() => { if (c.prompt === p && p.preview) termPromptRenderView(c); }, () => {});
   }
 }
+// The button also drags (cardButtonDrag, as the palette's and the team tree's buttons do): released at a
+// line, the editor is a card of its own there (`prompt:<team>/<member key>`, a tab's own card: cardOwn),
+// headed "prompt.md · <member>": the same pane with its state, saving, polling and Insert, moved out of
+// the chat view. Dragged while the editor is open, it moves there (the card, when it is one already);
+// there is never a second one. Insert and the closing buttons take the card off the page, and the pane
+// is back in the chat view for the next click.
+const termPromptId = c => "prompt:" + String(c.id).slice(5);
+function termPromptDock(c) {
+  if (c.promptDocked) return;
+  if (!c.promptBox) {
+    c.promptBody = el("div", { class: "cbody tchat" });
+    c.promptBox = el("section", { class: "pcard", "aria-label": "prompt.md of " + (c.name || "the member") },
+      el("h2", {}, el("span", { class: "ptitle", text: "prompt.md · " + (c.name || "") })), c.promptBody,
+      el("div", { class: "hgrip", title: "drag to size the card" }));
+  }
+  c.promptBody.append(c.promptPane);
+  c.promptDocked = true;
+}
+function termPromptUndock(c) {
+  if (!c.promptDocked) return;
+  c.promptDocked = false;
+  c.chatPane.insertBefore(c.promptPane, c.chatPane.firstChild || null);
+  layoutApply(r => layoutLeave(r, termPromptId(c)));
+  layoutUpdate();
+  if (c.promptBox && typeof c.promptBox.remove === "function") c.promptBox.remove();
+}
+function termPromptDrag(ev, c) {
+  cardButtonDrag(ev, { name: "prompt.md", glyph: "file", sec: c.promptDocked ? c.promptBox : null, card: termPromptId(c), drop: t => {
+    termPromptDock(c);
+    layoutApply(r => layoutPlace(r, termPromptId(c), t.col, t.at, layoutShown(r)));
+    layoutUpdate();
+    if (typeof c.promptBox.scrollIntoView === "function") c.promptBox.scrollIntoView({ block: "nearest", inline: "nearest" });
+    termPromptOpen(c);
+  } });
+}
 // The button: the card opens with the file's text. What the composer holds is appended to the file
 // first and the composer is cleared once the file has it, so nothing is lost.
 async function termPromptOpen(c) {
-  if (c.prompt) { if (typeof c.promptEdit.focus === "function") c.promptEdit.focus(); return; }
+  if (c.prompt) {
+    if (c.promptDocked && c.promptBox && typeof c.promptBox.scrollIntoView === "function") c.promptBox.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (typeof c.promptEdit.focus === "function") c.promptEdit.focus();
+    return;
+  }
   const draft = String(c.chatInput.value || "");
   const p = c.prompt = { base: "", version: null, etag: null, path: "", loading: true, failed: false, conflict: false, closing: false, preview: false,
                          writing: null, disk: null, saveTimer: null, pollTimer: null };
@@ -8612,6 +8801,7 @@ function termPromptClose(c) {
   c.promptEdit.value = "";
   c.promptView.replaceChildren();
   termPromptSay(c, "");
+  if (c.promptDocked) termPromptUndock(c);
   if (!c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
   else if (c.chatSendBtn && typeof c.chatSendBtn.focus === "function") c.chatSendBtn.focus();
 }
@@ -9416,7 +9606,7 @@ function termSync(s) {
     gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id) && known(id)));
     for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
-  for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
+  for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); if (c.promptBox) c.promptBox.remove(); term.cards.delete(id); }
   if (gone.length) layoutApply(r => layoutForget(r, gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) {
