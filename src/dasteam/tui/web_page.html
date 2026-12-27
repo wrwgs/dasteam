@@ -1314,6 +1314,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat { position: relative; }
 .tchat-prompt { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px;
   background: var(--panel); min-width: 0; min-height: 0; }
+/* Dragged to a line, the editor is a card of its own (`.pcard`): the same pane, in the card's flow; the
+   card's header names it, so the pane's own title is not shown. */
+.pcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); font-size: 13px; }
+.pcard .cbody { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.pcard:not(.sized) .tchat { height: 360px; }
+.pcard.sized .tchat { flex: 1 1 auto; min-height: 0; }
+.pcard .tchat-prompt { position: static; flex: 1 1 auto; }
+.pcard .tchat-prompt-title { visibility: hidden; height: 0; }
 .tchat-prompt[hidden], .tchat-prompt-status[hidden], .tchat-prompt-edit[hidden], .tchat-prompt-view[hidden] { display: none; }
 .tchat-prompt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex: none; min-width: 0; }
 .tchat-prompt-title { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1730,12 +1738,13 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
-const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : id];
-// A card whose body fills its height (a terminal, a file view) has no content height of its own.
-const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:");
-// A tab's own card: one that a tab shows by itself, not the browser (file cards, `fileCards`).
-const cardOwn = id => id === "file" || String(id).startsWith("file:");
+const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
+const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : String(id).startsWith("prompt:") ? "prompt" : id];
+// A card whose body fills its height (a terminal, a file view, a prompt.md editor) has no content height of its own.
+const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
+// A tab's own card: one that a tab shows by itself, not the browser (file cards, `fileCards`; a member's
+// prompt.md editor dragged out of its chat view, `prompt:<team>/<member key>`).
+const cardOwn = id => id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
@@ -5377,12 +5386,13 @@ function layoutView() {
 }
 // The cards shown: those `[web] layout` names in the default order, less those the user closed (the
 // palette adds them again), the open terminal cards of the
-// managed teams shown, and every open file card (`.fcard`).
+// managed teams shown, every open file card (`.fcard`), and the prompt.md editors that are cards.
 function layoutShown(rec) {
   const open = new Set(rec.open), closed = new Set(rec.closed || []);
   return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id) && !closed.has(id)),
           ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
-          ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : [])];
+          ...(typeof fileCards !== "undefined" ? [...fileCards.keys()] : []),
+          ...[...term.cards.values()].filter(c => c.promptDocked).map(c => termPromptId(c))];
 }
 // The record of the view shown, the default one for a view that has none.
 function layoutRec() {
@@ -5468,6 +5478,10 @@ function cardNode(id) {
   if (id.startsWith("file:")) {
     const fc = typeof fileCards !== "undefined" ? fileCards.get(id) : null;
     return fc ? fc.box : null;
+  }
+  if (id.startsWith("prompt:")) {
+    const c = term.cards.get("term:" + id.slice(7));
+    return c && c.promptDocked ? c.promptBox : null;
   }
   return document.getElementById("sec-" + id);
 }
@@ -8369,7 +8383,7 @@ function termChatFoldSync(c) {
 }
 function termPromptMount(c) {
   c.chatPromptBtn = el("button", { type: "button", class: "tchat-ib", title: PROMPT_BUTTON_TEXT, "aria-label": PROMPT_BUTTON_TEXT,
-    onclick: () => termPromptOpen(c) }, termChatIcon("prompt", 16));
+    onclick: () => termPromptOpen(c), onpointerdown: ev => { if (typeof termPromptDrag === "function") termPromptDrag(ev, c); } }, termChatIcon("prompt", 16));
   c.chatFoldHead = el("pre", { class: "tchat-fold-head" });
   c.chatFoldLabel = el("span", { class: "tchat-fold-label" });
   c.chatFoldAll = el("button", { type: "button", class: "tchat-qact", text: "Show all", onclick: () => {
@@ -8569,10 +8583,49 @@ function termPromptPreview(c) {
     loadQuestionMarkdown().then(() => { if (c.prompt === p && p.preview) termPromptRenderView(c); }, () => {});
   }
 }
+// The button also drags (cardButtonDrag, as the palette's and the team tree's buttons do): released at a
+// line, the editor is a card of its own there (`prompt:<team>/<member key>`, a tab's own card: cardOwn),
+// headed "prompt.md · <member>": the same pane with its state, saving, polling and Insert, moved out of
+// the chat view. Dragged while the editor is open, it moves there (the card, when it is one already);
+// there is never a second one. Insert and the closing buttons take the card off the page, and the pane
+// is back in the chat view for the next click.
+const termPromptId = c => "prompt:" + String(c.id).slice(5);
+function termPromptDock(c) {
+  if (c.promptDocked) return;
+  if (!c.promptBox) {
+    c.promptBody = el("div", { class: "cbody tchat" });
+    c.promptBox = el("section", { class: "pcard", "aria-label": "prompt.md of " + (c.name || "the member") },
+      el("h2", {}, el("span", { class: "ptitle", text: "prompt.md · " + (c.name || "") })), c.promptBody,
+      el("div", { class: "hgrip", title: "drag to size the card" }));
+  }
+  c.promptBody.append(c.promptPane);
+  c.promptDocked = true;
+}
+function termPromptUndock(c) {
+  if (!c.promptDocked) return;
+  c.promptDocked = false;
+  c.chatPane.insertBefore(c.promptPane, c.chatPane.firstChild || null);
+  layoutApply(r => layoutLeave(r, termPromptId(c)));
+  layoutUpdate();
+  if (c.promptBox && typeof c.promptBox.remove === "function") c.promptBox.remove();
+}
+function termPromptDrag(ev, c) {
+  cardButtonDrag(ev, { name: "prompt.md", glyph: "file", sec: c.promptDocked ? c.promptBox : null, card: termPromptId(c), drop: t => {
+    termPromptDock(c);
+    layoutApply(r => layoutPlace(r, termPromptId(c), t.col, t.at, layoutShown(r)));
+    layoutUpdate();
+    if (typeof c.promptBox.scrollIntoView === "function") c.promptBox.scrollIntoView({ block: "nearest", inline: "nearest" });
+    termPromptOpen(c);
+  } });
+}
 // The button: the card opens with the file's text. What the composer holds is appended to the file
 // first and the composer is cleared once the file has it, so nothing is lost.
 async function termPromptOpen(c) {
-  if (c.prompt) { if (typeof c.promptEdit.focus === "function") c.promptEdit.focus(); return; }
+  if (c.prompt) {
+    if (c.promptDocked && c.promptBox && typeof c.promptBox.scrollIntoView === "function") c.promptBox.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (typeof c.promptEdit.focus === "function") c.promptEdit.focus();
+    return;
+  }
   const draft = String(c.chatInput.value || "");
   const p = c.prompt = { base: "", version: null, etag: null, path: "", loading: true, failed: false, conflict: false, closing: false, preview: false,
                          writing: null, disk: null, saveTimer: null, pollTimer: null };
@@ -8621,6 +8674,7 @@ function termPromptClose(c) {
   c.promptEdit.value = "";
   c.promptView.replaceChildren();
   termPromptSay(c, "");
+  if (c.promptDocked) termPromptUndock(c);
   if (!c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
   else if (c.chatSendBtn && typeof c.chatSendBtn.focus === "function") c.chatSendBtn.focus();
 }
@@ -9419,7 +9473,7 @@ function termSync(s) {
     gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id) && known(id)));
     for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
-  for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
+  for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); if (c.promptBox) c.promptBox.remove(); term.cards.delete(id); }
   if (gone.length) layoutApply(r => layoutForget(r, gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) {
