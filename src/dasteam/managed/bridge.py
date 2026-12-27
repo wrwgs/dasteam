@@ -14,7 +14,8 @@ draft (`/prompt/<NAME>`: read or save the one file the bridge names for that mem
 cross-machine link names (`/host/file`: read or save; `/host/raw`; `/host/list`: a directory), lists host
 subdirectory names for the add-member picker (`/dirs`) and the models its form suggests (`/models`), opens, attaches and closes plain shells,
 which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
-STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
+STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`), and
+the limits of the CLI accounts its members use (`limits.LimitPoller`). It
 never starts a tmux server: it holds only tmux clients, so restarting it detaches viewers and
 nothing else. Every request carries the team's bridge token (`Authorization: Bearer ...`).
 """
@@ -53,6 +54,7 @@ from ..file_links import machine_name
 from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
+from .limits import LimitPoller
 from .models import ModelSuggestions
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_number, shell_session
 from .tmux import FIELD_SEP, TmuxControlWatcher, TmuxError
@@ -2987,6 +2989,10 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="files-state" if file_only else "managed-state", daemon=True)
     publisher.start()
+    if isinstance(bridge, HostBridge):
+        # A daemon thread, not joined: a CLI it waits for ends by itself.
+        poller = LimitPoller(store, bridge.host, config.home)
+        threading.Thread(target=poller.run, args=(bridge.stop,), name="managed-limits", daemon=True).start()
     who = "file-only" if file_only else f"teams: {', '.join(bridge.bridges) or 'none yet'}"
     try:
         serve_until_signalled(

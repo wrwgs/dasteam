@@ -1,0 +1,292 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
+"""The limits of CLI accounts: each CLI's answer in its recorded shape (synthetic values), the bounded
+request, the bridge's poller, the dashboard's fields and figure, and the monitor's alert."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from dasteam.adapters import agy, claude, codex
+from dasteam.adapters.limits import SpentTokens, read_limits, window_name
+from dasteam.config import load_config
+from dasteam.daemon.monitor import LIMIT_ALERT_KIND, TeamMonitor
+from dasteam.managed.limits import LimitPoller, account_limits, reset_text
+from dasteam.store.db import LocalStore
+from dasteam.tui.web import Dashboard
+
+PAGE = Path(__file__).resolve().parents[1] / "src" / "dasteam" / "tui" / "web_page.html"
+RESET_ISO, RESET = "2030-01-01T09:00:00+00:00", 1893488400.0
+
+CLAUDE_REPORT = {"type": "assistant", "message": {"usage": {"input_tokens": 0}}, "usage_report": {"rate_limits": {"limits": [
+    {"kind": "session", "group": "session", "percent": 12, "resets_at": RESET_ISO, "scope": None, "severity": "normal"},
+    {"kind": "weekly_all", "group": "weekly", "percent": 82, "resets_at": RESET_ISO, "scope": None, "is_active": True},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 40, "resets_at": RESET_ISO,
+     "scope": {"model": {"display_name": "Big"}, "surface": None}},
+]}}}
+CLAUDE_RESULT = {"type": "result", "num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0}}
+CODEX_RESULT = {"rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 300, "resetsAt": 1}},
+                "rateLimitsByLimitId": {
+    "codex": {"primary": {"usedPercent": 31, "windowDurationMins": 10080, "resetsAt": int(RESET)}, "secondary": None},
+    "other": {"limitName": "Other", "primary": {"usedPercent": 5, "windowDurationMins": 300, "resetsAt": int(RESET)}}}}
+AGY_ANSWER = {"num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0}, "command": {"name": "usage", "data": {"groups": [
+    {"name": "Gemini Models", "buckets": [
+        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.25, "reset_time": "2030-01-01T09:00:00Z"},
+        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}]}]}}}
+
+
+def row(window: str, used: float, resets_at: float | None = RESET, scope: str | None = None) -> dict[str, Any]:
+    return {"window": window, "used_percent": used, "resets_at": resets_at, "scope": scope}
+
+
+class TestParsers(unittest.TestCase):
+    def test_recorded_shapes(self) -> None:
+        self.assertEqual(claude.parse_limits(CLAUDE_REPORT), [row("5h", 12.0), row("week", 82.0), row("week", 40.0, scope="Big")])
+        self.assertEqual(codex.parse_limits(CODEX_RESULT), [row("week", 31.0), row("5h", 5.0, scope="Other")])
+        self.assertEqual(codex.parse_limits({"rateLimits": CODEX_RESULT["rateLimitsByLimitId"]["codex"]}), [row("week", 31.0)])
+        self.assertEqual(agy.parse_limits(AGY_ANSWER), [row("week", 75.0, scope="Gemini Models"),
+                                                        row("5h", 0.0, None, scope="Gemini Models")])
+
+    def test_windows_go_by_their_length(self) -> None:
+        self.assertEqual([window_name(m) for m in (300, 10080, 1440, 90, 0, None, True, "300", float("nan"))],
+                         ["5h", "week", "1d", "90m", None, None, None, None, None])
+
+    def test_an_unknown_shape_is_not_known_and_never_raises(self) -> None:
+        bad = [{}, [], None, "x", 3, {"usage_report": []}, {"usage_report": {"rate_limits": {"limits": "x"}}},
+               {"usage_report": {"rate_limits": {"limits": [None, {"kind": 3, "percent": 1}, {"kind": "k", "percent": "9"}]}}},
+               {"rateLimitsByLimitId": {"a": None, "b": {"primary": [], "secondary": {"usedPercent": 3}}}}, {"rateLimits": 7},
+               {"command": {"data": {"groups": [{"buckets": [{"window": "5h", "remaining_fraction": None}]}, 4]}}}]
+        for parse in (claude.parse_limits, codex.parse_limits, agy.parse_limits):
+            for shape in bad:
+                with self.subTest(parser=parse.__module__, shape=shape):
+                    self.assertIsNone(parse(shape))
+
+
+class TestRequests(unittest.TestCase):
+    """The requests against fake CLIs on PATH."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"PATH": f"{self.tmp}:/usr/bin:/bin", "CODEX_HOME": str(self.tmp / "none"),
+                                           "DASTEAM_AS": "Someone"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fake(self, cli: str, *records: dict[str, Any], before: str = "") -> None:
+        (self.tmp / "answer").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        script = self.tmp / cli
+        script.write_text(f"#!/bin/sh\n{before}\ncat '{self.tmp}/answer'\n", encoding="utf-8")
+        script.chmod(0o755)
+
+    def test_each_cli_answers(self) -> None:
+        self.fake("claude", CLAUDE_REPORT, CLAUDE_RESULT, before='[ "$2$DASTEAM_AS$DASTEAM_STOP_HOOK" = /usageoff ] || exit 1')
+        self.assertEqual(len(read_limits("claude", self.tmp) or []), 3)
+        self.fake("agy", AGY_ANSWER)
+        self.assertEqual(len(read_limits("agy", self.tmp) or []), 2)
+        # Without a shared server, a short-lived one; it reads the three requests first.
+        self.fake("codex", {"id": 1, "result": {}}, {"method": "note"}, {"id": 2, "result": CODEX_RESULT},
+                  before='read a; read b; read c; case "$1$c" in app-server*account/rateLimits/read*) ;; *) exit 1;; esac')
+        self.assertEqual(len(read_limits("codex", self.tmp) or []), 2)
+
+    def test_not_known_without_the_cli_on_failure_and_for_other_clis(self) -> None:
+        for cli in ("claude", "codex", "agy", "grok"):
+            self.assertIsNone(read_limits(cli, self.tmp))
+        for cli in ("claude", "codex", "agy"):
+            self.fake(cli, CLAUDE_REPORT, before="echo 'not json'; exit 1")
+            self.assertIsNone(read_limits(cli, self.tmp))
+
+    def test_a_model_turn_is_told(self) -> None:
+        self.fake("claude", CLAUDE_REPORT, {**CLAUDE_RESULT, "num_turns": 1})
+        with self.assertRaises(SpentTokens):
+            read_limits("claude", self.tmp)
+        self.fake("agy", {**AGY_ANSWER, "usage": {"output_tokens": 7}})
+        with self.assertRaises(SpentTokens):
+            read_limits("agy", self.tmp)
+
+    def test_a_timeout_kills_the_process_group(self) -> None:
+        for cli in ("claude", "codex", "agy"):
+            with self.subTest(cli=cli):
+                pid_file = self.tmp / f"{cli}.pid"
+                self.fake(cli, before=f"sleep 60 & echo $! > '{pid_file}'; wait")
+                began = time.monotonic()
+                self.assertIsNone(read_limits(cli, self.tmp, timeout_s=1.0))
+                self.assertLess(time.monotonic() - began, 20.0)
+                child, state = int(pid_file.read_text(encoding="utf-8")), "?"
+                for _ in range(100):  # an orphan's end is its new parent's to collect
+                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+                    if not state or state.startswith("Z"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(not state or state.startswith("Z"), state)
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "dasteam"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text('timezone = "UTC"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.cfg.monitor["disk_alert_gib"] = 0
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+        self.store.create_topic("t")
+        self.store.create_managed_team(host="h1", topic="t", socket="dasteam", bridge_token="tok")
+        self.add("Ada", "claude")
+
+    def add(self, name: str, cli: str, **more: Any) -> None:
+        self.store.add_managed_member(topic="t", name=name, cli=cli, role="developer", cwd=str(self.home), **more)
+
+    def report(self, *limits: dict[str, Any], cli: str = "claude", read_at: float | None = None) -> None:
+        self.store.report_service(name=f"limits:h1:{cli}", fresh_s=1e6, data={
+            "host": "h1", "cli": cli, "limits": list(limits), "read_at": time.time() if read_at is None else read_at})
+
+
+class TestPoller(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.asked: list[str] = []
+        self.answer: Any = [row("week", 50.0)]
+        self.now = time.time()
+        clock = mock.patch("dasteam.managed.limits.now_ts", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.poller = LimitPoller(self.store, "h1", self.home, read=self.read)
+
+    def read(self, cli: str, cwd: Path) -> Any:
+        self.asked.append(cli)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def poll(self, after: float = 0.0) -> list[str]:
+        self.now += after
+        self.asked.clear()
+        self.poller.poll_once()
+        return list(self.asked)
+
+    def test_asks_each_cli_of_this_hosts_members_every_five_minutes(self) -> None:
+        self.add("Bea", "claude")
+        self.add("Cid", "codex", host="elsewhere")
+        self.add("Dee", "agy", proxy="prod")
+        self.add("Eve", "grok")
+        self.assertEqual([self.poll(), self.poll(30), self.poll(269), self.poll(1)], [["claude"], [], [], ["claude"]])
+        self.assertEqual(LimitPoller(self.store, "h2", self.home, read=self.read).poll_once(), None)
+        self.assertEqual(self.asked, ["claude"])
+        self.assertEqual(account_limits(self.store, self.now), {("h1", "claude"): [row("week", 50.0)]})
+        self.answer = None  # not known: the last reading stays while it is recent
+        self.poll(300)
+        self.assertEqual(account_limits(self.store, self.now), {("h1", "claude"): [row("week", 50.0)]})
+        self.assertEqual(account_limits(self.store, self.now + 3600), {})
+        self.assertEqual(len(self.store.current_services(prefix="limits:")), 1)
+
+    def test_asks_at_once_when_a_member_goes_down_at_a_usage_limit(self) -> None:
+        self.store.join_session(session_id="a", agent="Ada", topics=["t"], role="developer", cli="claude", status="x")
+        self.assertEqual([self.poll(), self.poll(30)], [["claude"], []])
+        self.store.set_session_down(session_id="a", cause="login", until=None, at=None)
+        self.assertEqual(self.poll(30), [])
+        self.store.set_session_down(session_id="a", cause="usage limit", until=RESET, at=None)
+        self.assertEqual([self.poll(30), self.poll(30)], [["claude"], []])
+
+    def test_a_cli_that_spends_tokens_is_not_asked_again(self) -> None:
+        self.answer = SpentTokens()
+        with mock.patch("sys.stderr"):
+            self.assertEqual([self.poll(), self.poll(300)], [["claude"], []])
+        self.assertEqual(self.store.current_services(prefix="limits:"), [])
+
+    def test_stops(self) -> None:
+        stop = threading.Event()
+        stop.set()
+        self.poller.poll_once(stop=stop)
+        self.assertEqual(self.asked, [])
+
+
+class TestSnapshot(StoreCase):
+    def test_a_managed_member_has_its_accounts_limits(self) -> None:
+        self.add("Bea", "claude", host="elsewhere")
+        self.report(row("week", 82.0), row("5h", 99.0, time.time() - 5))  # the second was reset meanwhile
+        members = {m["name"]: m["limits"] for m in Dashboard(self.store, self.cfg).managed_teams()[0]["members"]}
+        self.assertEqual(members, {"Ada": [{**row("week", 82.0), "resets": "Tue 09:00"}], "Bea": []})
+        self.report(row("week", 82.0), read_at=time.time() - 3600)
+        self.assertEqual(Dashboard(self.store, self.cfg).managed_teams()[0]["members"][0]["limits"], [])
+
+    def test_reset_text(self) -> None:
+        self.assertEqual([reset_text(RESET, "UTC"), reset_text(None, "UTC")], ["Tue 09:00", None])
+
+
+class TestAlert(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.join_session(session_id="m", agent="Mars", topics=["t"], role="manager", status="managing")
+        self.store.register_listener(listener_id="lm", agent="Mars", topics=["t"], session_id="m", pid=os.getpid())
+
+    def check(self) -> list[str]:
+        TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9).check_once()
+        return [a["detail"] for a in self.store.list_alerts(open_only=True) if a["kind"] == LIMIT_ALERT_KIND]
+
+    def mails(self) -> int:
+        return sum(LIMIT_ALERT_KIND in str(m["subject"]) for m in self.store.recent_messages(topics=["t"], limit=50))
+
+    def test_alerts_once_per_window_and_resolves(self) -> None:
+        self.report(row("week", 89.9))
+        self.assertEqual(self.check(), [])
+        self.report(row("week", 91.0), row("5h", 20.0))
+        said = ["Claude on h1: week 91%, resets Tue 09:00"]
+        self.assertEqual([self.check(), self.check()], [said, said])
+        self.report(row("week", 93.0))
+        self.assertEqual([self.check(), self.mails()], [said, 1])
+        self.report(row("week", 93.0), read_at=time.time() - 7200)  # the host is offline: still so
+        self.assertEqual([self.check(), self.mails()], [said, 1])
+        self.report(row("week", 2.0))
+        self.assertEqual(self.check(), [])
+        self.report(row("week", 95.0))
+        self.assertEqual([len(self.check()), self.mails()], [1, 2])
+        self.report(row("week", 95.0, time.time() - 1))  # reset
+        self.assertEqual([self.check(), self.mails()], [[], 2])
+
+    def test_no_reminder(self) -> None:
+        self.report(row("week", 91.0))
+        self.check()
+        with mock.patch("dasteam.daemon.monitor.now_ts", return_value=time.time() + 5 * 3600):
+            self.check()
+        self.assertEqual(self.mails(), 1)
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestFigure(unittest.TestCase):
+    def test_figure_and_mark(self) -> None:
+        script = """
+const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");
+const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms"))[0];
+const el = (tag, attrs) => attrs;
+eval(["limitClass", "limitText", "limitTop", "limitFigure", "limitMark"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark };");
+const l = (window, used_percent, scope = null, resets = "Tue 09:00") => ({ window, used_percent, scope, resets });
+const f = F.limitFigure([l("5h", 10), l("week", 82.4)]);
+assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue 09:00", "limit yellow"]);
+assert.ok(f.title.includes("5h 10 %"));
+assert.deepEqual([79.9, 80, 94.9, 95].map(p => F.limitFigure([l("5h", p, "Big", null)]).class), ["limit", "limit yellow", "limit yellow", "limit red"]);
+assert.equal(F.limitFigure([l("5h", 1, "Big", null)]).text, "5h (Big) 1 %");
+assert.deepEqual([F.limitFigure([]), F.limitFigure(undefined), F.limitMark([l("5h", 79)])], [null, null, null]);
+assert.equal(F.limitMark([l("5h", 96)]).class, "limitmark red");
+"""
+        done = subprocess.run(["node", "-e", script, str(PAGE)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

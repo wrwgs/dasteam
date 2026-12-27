@@ -22,6 +22,7 @@ from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
+from ..managed.limits import LIMITS_KEPT_S, account_limits, account_of, reset_text
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..platform.notify import notify_owner
@@ -76,6 +77,11 @@ PANE_ALERT_KINDS = frozenset({
     "managed_pane_unresponsive",
 })
 PANE_QUESTION_STATES = frozenset({"permission", "limit", "login"})
+
+# An account's limit alerts from this percentage of a window used (`_account_limits`), once: managers
+# get no reminder, since nothing but the reset clears it.
+LIMIT_ALERT_KIND = "account_limit"
+LIMIT_ALERT_PERCENT = 90.0
 
 # Alerts reporting an event rather than a condition: nothing clears them, so they are resolved
 # once this old (minutes). `[monitor.alert_ttl_minutes]` in config.toml overrides or adds kinds.
@@ -334,7 +340,7 @@ class TeamMonitor:
         if self.escalate_s <= 0:
             return
         for a in self.store.list_alerts(open_only=True, include_dismissed=False, limit=200):
-            if a["kind"] in self.alert_ttl_s:
+            if a["kind"] in self.alert_ttl_s or a["kind"] == LIMIT_ALERT_KIND:
                 continue
             n = int(a.get("escalations") or 0)
             since = float(a.get("escalated_at") or a["created_at"])
@@ -783,6 +789,7 @@ class TeamMonitor:
 
         exited_keys, unknown_teams = self._managed_exits(fired)
         pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
+        limit_keys = self._account_limits(fired, ts)
         store_unreachable_keys = self._check_daemon_health(fired, sorted(active_teams))
         bridge_collision_keys = {
             f"bridge_name_collision:{svc['name'][len('bridge_collision:'):]}"
@@ -820,6 +827,8 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif (akind in PANE_ALERT_KINDS and open_a.get("dedup_key") not in pane_keys
                   and open_a.get("topic") not in unknown_pane_teams):
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == LIMIT_ALERT_KIND and open_a.get("dedup_key") not in limit_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
@@ -962,6 +971,31 @@ class TeamMonitor:
         # 6. Remind the managers of alerts nobody has resolved or dismissed.
         self._escalate(ts)
         return fired
+
+    def _account_limits(self, fired: list[dict[str, Any]], ts: float) -> set[str]:
+        """Alert the managers of the teams whose managed members use a CLI account with a window at
+        `LIMIT_ALERT_PERCENT` or more; the account's last reading counts until the window's reset, also
+        while its host is offline. Returns the keys of the windows there now."""
+        limits = account_limits(self.store, ts, max_age_s=LIMITS_KEPT_S)
+        teams: dict[tuple[str, str], list[str]] = {}
+        for team in self.store.list_managed_teams() if limits else []:
+            for m in self.store.list_managed_members(topic=team["topic"]):
+                account = account_of(str(team["host"]), m)
+                if account in limits and team["topic"] not in teams.setdefault(account, []):
+                    teams[account].append(str(team["topic"]))
+        keys: set[str] = set()
+        for (host, cli), topics in sorted(teams.items()):
+            for w in limits[host, cli]:
+                if w["used_percent"] < LIMIT_ALERT_PERCENT:
+                    continue
+                key = f"{LIMIT_ALERT_KIND}:{host}:{cli}:{w['window']}:{w.get('scope') or ''}"
+                keys.add(key)
+                name = f"{cli.capitalize() if cli != 'agy' else cli} on {host}"
+                scope = f" ({w['scope']})" if w.get("scope") else ""
+                resets = reset_text(w.get("resets_at"), self.config.timezone)
+                detail = f"{name}: {w['window']}{scope} {w['used_percent']:.0f}%" + (f", resets {resets}" if resets else "")
+                fired.append(self._emit_alert(kind=LIMIT_ALERT_KIND, dedup_key=key, teams=topics, detail=detail))
+        return keys
 
     def _managed_exits(self, fired: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
         """Managed teams: alert a team's managers when a member's CLI has exited (its pane shows
