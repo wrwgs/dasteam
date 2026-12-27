@@ -475,9 +475,9 @@ class TestPromptAndLaunch(unittest.TestCase):
 
 class TestUnreapedPane(unittest.TestCase):
     def test_a_dead_pane_without_status_or_signal_makes_the_server_reap(self) -> None:
-        # session, dead, status, pane pid, activity, attached, signal, server pid
-        rows = [("lost", "1", "", "11", "1", "0", "", "901"), ("exited", "1", "0", "12", "1", "0", "", "902"),
-                ("killed", "1", "", "13", "1", "0", "15", "903"), ("live", "0", "", "14", "1", "0", "", "904")]
+        # session, dead, status, pane pid, activity, attached, signal, server pid, a shell's host
+        rows = [("lost", "1", "", "11", "1", "0", "", "901", ""), ("exited", "1", "0", "12", "1", "0", "", "902", ""),
+                ("killed", "1", "", "13", "1", "0", "15", "903", ""), ("live", "0", "", "14", "1", "0", "", "904", "")]
         listed = subprocess.CompletedProcess([], 0, "".join("|".join(r) + "\n" for r in rows), "")
         tmux = Tmux(env={})
         with mock.patch.object(Tmux, "socket_path", return_value=Path(__file__)), \
@@ -1506,6 +1506,8 @@ def read_until(ws: websocket.WebSocket, needle: bytes, timeout: float = 15.0) ->
     """Terminal output from `ws` until it shows `needle`."""
     seen = b""
     deadline = time.monotonic() + timeout
+    if ws.sock is not None:
+        ws.sock.settimeout(timeout)  # nothing more is sent: a failure, not a hang
     while needle not in seen:
         if time.monotonic() > deadline:
             raise AssertionError(f"{needle!r} not shown; got {seen[-400:]!r}")
@@ -2043,6 +2045,68 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(outside_nested.read_bytes(), b"keep nested\n")
         self.assertEqual(sibling_file.read_bytes(), b"keep sibling\n")
         self.assertEqual(list((scratch / "tree").glob(".dasteam-save-*")), [])
+
+    def test_a_shell_on_a_members_execution_host_is_an_ssh_login(self) -> None:
+        # The `ssh` on this home's PATH is a script: it says how it was called, and fails while `down` exists.
+        fake, down = self.h.bin / "ssh", self.h.out / "down"
+        fake.write_text(f"""#!/bin/sh
+printf 'argv:%s\\n' "$*"
+if [ -e '{down}' ]; then echo 'ssh: connect to host box: refused' >&2; exit 255; fi
+[ -t 0 ] && echo on-a-tty
+read -r code
+exit "$code"
+""", encoding="utf-8")
+        fake.chmod(0o755)
+        self.h.config.managed = {"ssh_hosts": ["box"]}
+        post = lambda path, body, token=self.token: http_json(self.url, "POST", path, body, token=token)
+        code, res = post("/shells", {"host": "box"})
+        self.assertEqual((code, res), (400, {"error": "no member of alpha runs on box"}))
+        self.h.store.add_managed_member(topic="alpha", name="Far", cli="claude", role="developer", cwd="/w",
+                                        host="box", start_token="s")
+        self.assertEqual(post("/shells", {"host": "box"}, None)[0], 403)
+        for bad in ("box;id", "$(id)", "-oProxyCommand=id", ""):
+            code, res = post("/shells", {"host": bad})
+            self.assertEqual(code, 400, res)
+            self.assertIn("invalid SSH host", res["error"])
+        self.assertNotIn("_shell-1", self.h.tmux.panes())
+
+        code, res = post("/shells", {"host": "box"})
+        self.assertEqual((code, res), (200, {"name": "shell-1", "number": 1, "host": "box"}), res)
+        screen = lambda: self.h.tmux.screen("_shell-1") or ""
+        self.wait_for("the login did not start", lambda: "on-a-tty" in screen())
+        self.assertIn("argv:-t -o BatchMode=yes -o NumberOfPasswordPrompts=0 -o ServerAliveInterval=30 box\n", screen())
+        # The host is in the session: what another bridge process publishes names it.
+        self.bridge.publish()
+        again = self.h.managed().local_state()
+        self.assertEqual(again["sessions"]["_shell-1"]["host"], "box")
+        self.assertNotIn("host", again["sessions"]["Hermes"])
+        self.assertEqual([(s["name"], s["host"]) for s in self.mg.list(local=False)[0]["shells"]], [("shell-1", "box")])
+        # The remote shell ends, with whatever status: the session goes, as a plain shell's.
+        for status in ("0", "130"):
+            if status != "0":
+                self.assertEqual(post("/shells", {"host": "box"})[1]["name"], "shell-1")
+                self.wait_for("the login did not start", lambda: "on-a-tty" in screen())
+            self.h.tmux.run("send-keys", "-t", "=_shell-1:", status, "Enter")
+            self.wait_for(f"the session stayed after exit {status}", lambda: "_shell-1" not in self.h.tmux.panes())
+        # The connection fails: what ssh said stays to be read, nothing runs again, and the x ends it.
+        down.touch()
+        self.assertEqual(post("/shells", {"host": "box"})[0], 200)
+        self.wait_for("the failure is not named", lambda: "Enter closes" in screen())
+        time.sleep(0.5)
+        self.assertEqual(screen().count("refused"), 1, screen())
+        ws = self.shell_ws(1)  # smaller than the window: ssh's lines are in the card all the same
+        try:
+            read_until(ws, b"refused")
+        finally:
+            ws.close()
+            ws.release()
+        self.assertIn("refused", screen())
+        self.h.tmux.run("send-keys", "-t", "=_shell-1:", "Enter")
+        self.wait_for("Enter did not close it", lambda: "_shell-1" not in self.h.tmux.panes())
+        self.assertEqual(post("/shells", {"host": "box"})[1]["name"], "shell-1")
+        self.assertEqual(post("/shells/1/close", {"force": False}),
+                         (200, {"name": "shell-1", "closed": True, "running": []}))
+        self.assertNotIn("_shell-1", self.h.tmux.panes())
 
     def shell_ws(self, number: int) -> websocket.WebSocket:
         return websocket.connect(self.url, f"/shells/{number}?cols=100&rows=30", headers={"Authorization": f"Bearer {self.token}"})
@@ -2720,6 +2784,12 @@ class TestDashboardRelay(unittest.TestCase):
         self.bridge.publish()
         team = self.dash.managed_teams()[0]
         self.assertEqual(([m["name"] for m in team["members"]], [x["name"] for x in team["shells"]]), (["Hermes"], ["shell-1"]))
+
+        # A host is passed on to the bridge, which checks it; the page's token is asked for alike.
+        self.assertEqual(post("/term/alpha/shells", {"host": "box"}, None)[0], 403)
+        code, res = post("/term/alpha/shells", {"host": "box", "argv": ["id"]}, self.dash.token)
+        self.assertEqual((code, res), (400, {"error": "'box' is not a configured SSH host for alpha"}))
+        self.assertNotIn("_shell-2", self.h.tmux.panes())
 
         # Its terminal: refused without the Origin or the token, as a member's.
         path = f"/term/alpha/shells/1?token={self.dash.token}&cols=90&rows=20"

@@ -11,10 +11,12 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -23,6 +25,7 @@ from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.managed.bridge import Bridge
 from dasteam.managed.team import DIR_LIST_MAX, Managed, join_refusal
+from dasteam.managed.tmux import SSH_LOGIN_SCRIPT, Pane, Tmux
 from dasteam.store.db import LocalStore
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from dasteam.util import NotFound, UsageError
@@ -190,6 +193,119 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.assertEqual(rc, 0)
         self.assertEqual(cls.return_value.add.call_args.kwargs["host"], "box")
         cls.return_value.add.assert_called_once()
+
+
+class TestShellOnTheExecutionHost(SSHMemberCase):
+    """A plain shell that is an SSH login to the host a member runs on (docs/managed.md, "Plain shells")."""
+
+    LOGIN = ["ssh", "-t", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0", "-o", "ServerAliveInterval=30", "box"]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config.managed["teams"]["alpha"]["ssh_hosts"] = ["box", "spare"]
+        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w")
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w",
+                                      host="box", start_token="current-start")
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.panes.return_value = {}
+        self.mg.tmux.server_env.return_value = "/home/me"
+
+    def test_the_login_is_the_members_ssh_command_without_a_remote_command(self) -> None:
+        self.assertEqual(self.mg.open_shell("box"), {"name": "shell-1", "number": 1, "host": "box"})
+        self.mg.tmux.new_shell.assert_called_once_with("_shell-1", "/home/me", host="box", argv=self.LOGIN)
+        member = self.mg.run_argv("alpha", "Remote", fresh=False, host="box", cwd="/w", start_token="current-start")
+        self.assertEqual(member[:-1], self.LOGIN)
+
+    def test_without_a_host_it_is_as_before(self) -> None:
+        self.assertEqual(self.mg.open_shell(), {"name": "shell-1", "number": 1, "cwd": "/home/me"})
+        self.mg.tmux.new_shell.assert_called_once_with("_shell-1", "/home/me")
+
+    def test_any_other_host_is_refused_in_one_line(self) -> None:
+        for bad, why in (("spare", "no member of alpha runs on spare"),  # configured, but no member there
+                         ("global", "not a configured SSH host"), ("local", "not a configured SSH host"),
+                         ("BOX", "not a configured SSH host"),
+                         ("box;id", "invalid SSH host"), ("box id", "invalid SSH host"), ("$(id)", "invalid SSH host"),
+                         ("-oProxyCommand=id", "invalid SSH host"), ("me@box", "invalid SSH host"),
+                         ("box\n", "invalid SSH host"), ("", "invalid SSH host"),
+                         (["box"], "invalid SSH host"), (1, "invalid SSH host"), (False, "invalid SSH host")):
+            with self.subTest(bad=bad), self.assertRaises(UsageError) as cm:
+                self.mg.open_shell(bad)
+            self.assertIn(why, str(cm.exception))
+            self.assertNotIn("\n", str(cm.exception))
+        # A member there, but the host is no longer configured for the team: its start is refused as well.
+        self.config.managed["teams"]["alpha"]["ssh_hosts"] = []
+        with self.assertRaisesRegex(UsageError, "not a configured SSH host"):
+            self.mg.open_shell("box")
+        self.mg.tmux.new_shell.assert_not_called()
+
+    def test_tmux_gets_an_argument_list_and_keeps_the_host_in_the_session(self) -> None:
+        tmux = Tmux(env={})
+        with mock.patch.object(Tmux, "run") as run:
+            tmux.new_shell("_shell-2", "/home/me", host="box", argv=self.LOGIN)
+            tmux.new_shell("_shell-3", "/home/me")
+        remote, local = (list(c.args) for c in run.call_args_list)
+        first = remote[:remote.index(";")]
+        # A fixed script runs the login, which is its arguments: nothing is put into its text.
+        self.assertEqual(first[first.index("--") + 1:], ["/bin/sh", "-c", SSH_LOGIN_SCRIPT, "ssh-login", *self.LOGIN])
+        self.assertIn(["set-option", "-t", "=_shell-2:", "@dasteam_host", "box"], self.commands(remote))
+        self.assertIn(["set-option", "-w", "-t", "=_shell-2:", "remain-on-exit", "off"], self.commands(remote))
+        self.assertEqual(self.commands(local), [
+            ["new-session", "-d", "-s", "_shell-3", "-c", "/home/me", "-x", "200", "-y", "50"],
+            ["set-option", "-w", "-t", "=_shell-3:", "remain-on-exit", "off"]])
+
+    def test_the_login_script_ends_with_the_login_and_waits_only_on_sshs_failure(self) -> None:
+        def run(status: int, *args: str) -> subprocess.CompletedProcess[str]:
+            fake = 'printf "<%s>" "$@"; exit ' + str(status)
+            return subprocess.run(["/bin/sh", "-c", SSH_LOGIN_SCRIPT, "ssh-login", "/bin/sh", "-c", fake, "ssh", *args],
+                                  input="\n", capture_output=True, text=True, timeout=20)
+        for status in (0, 1, 130):
+            p = run(status, "a b", "$(id)", ";")
+            self.assertEqual((p.returncode, p.stdout), (status, "<a b><$(id)><;>"))
+        p = run(255, "box")
+        self.assertEqual((p.returncode, p.stdout), (255, "<box>\nssh ended with an error (255). Enter closes this terminal.\n"))
+
+    @staticmethod
+    def commands(args: list[str]) -> list[list[str]]:
+        out: list[list[str]] = [[]]
+        for a in args:
+            if a == ";":
+                out.append([])
+            else:
+                out[-1].append(a)
+        return out
+
+    def test_the_host_is_read_back_from_tmux_and_published(self) -> None:
+        # What tmux lists is the only record, so a bridge started later reads the same.
+        rows = "_shell-1|0||11|1|0||9|\n_shell-2|0||12|1|1||9|box\nRemote|0||13|1|0||9|\n"
+        listed = {"list-panes": rows, "list-clients": "_shell-2|0\n_shell-2|0\n"}
+        with mock.patch.object(Tmux, "socket_path", return_value=Path(__file__)), \
+                mock.patch.object(Tmux, "run", side_effect=lambda *a, **k: mock.Mock(returncode=0, stdout=listed[a[0]])):
+            panes = Tmux(env={}).panes()
+        self.assertEqual({n: p.host for n, p in panes.items()}, {"_shell-1": None, "_shell-2": "box", "Remote": None})
+        self.assertEqual(panes["_shell-2"].attached, 2)
+        self.assertNotIn("host", panes["_shell-1"].as_dict())
+        for _bridge in range(2):  # the second one started after the first ended
+            mg = Managed(self.store, self.config, tmux=mock.Mock(socket="dasteam"), host="local", env={})
+            mg.tmux.panes.return_value = panes
+            mg.tmux.running.return_value = True
+            mg.publish_state()
+            team = mg.list(local=False)[0]
+            self.assertEqual([(s["name"], s.get("host")) for s in team["shells"]], [("shell-1", None), ("shell-2", "box")])
+            self.assertIs(team["ssh_shells"], True)
+
+    def test_a_bridge_from_before_says_it_opens_none(self) -> None:
+        state = {"host": "local", "sessions": {}, "server": True}
+        with mock.patch("dasteam.managed.team.published_state", return_value=state):
+            self.assertIs(self.mg.list(local=False)[0]["ssh_shells"], False)
+
+    def test_closing_does_not_ask_about_sshs_own_children(self) -> None:
+        pane = Pane("_shell-1", False, None, 11, 1.0, 0, "box")
+        self.mg.tmux.panes.return_value = {"_shell-1": pane}
+        with mock.patch("dasteam.managed.team.children", return_value=[(12, "nc")]):
+            self.assertEqual(self.mg.close_shell(1), {"name": "shell-1", "closed": True, "running": []})
+            self.mg.tmux.kill_session.assert_called_once_with("_shell-1")
+            self.mg.tmux.panes.return_value = {"_shell-1": replace(pane, host=None)}
+            self.assertEqual(self.mg.close_shell(1), {"name": "shell-1", "closed": False, "running": ["nc"]})
 
 
 class TestRemoteJoinRule(SSHMemberCase):

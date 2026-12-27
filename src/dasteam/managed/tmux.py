@@ -21,9 +21,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # The socket of a team made while a host had one team: its server keeps it until it next starts
@@ -33,10 +33,23 @@ SOCKET_TOPIC_MAX = 32  # a Unix socket's whole path has at most 103 bytes (macOS
 CONF = Path(__file__).with_name("tmux.conf")
 # Printable separator for tmux `-F` and `display-message -p` formats; avoids `\t` (some builds rewrite control chars).
 FIELD_SEP = "|"
+# The user option of a plain shell's session that keeps the SSH host it logs in to
+# (`Tmux.new_shell`); on any other session it is not set and reads empty.
+HOST_OPTION = "@dasteam_host"
+# Runs an SSH login, given as this script's arguments, and ends with it. On SSH's own failure (exit
+# status 255) what ssh said stays on the screen until Enter. A pane that tmux keeps after its process
+# (`remain-on-exit`) would not do: tmux writes its note on the last line, and a client smaller than the
+# window then shows that end of it, with ssh's lines scrolled away.
+SSH_LOGIN_SCRIPT = """"$@"
+status=$?
+[ "$status" -eq 255 ] || exit "$status"
+printf '\\n%s\\n' 'ssh ended with an error (255). Enter closes this terminal.'
+read -r _
+exit 255"""
 # What `list-panes` reports per pane, `|`-separated (a session has one window with one pane).
 _PANE_FORMAT = FIELD_SEP.join((
     "#{session_name}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_pid}", "#{window_activity}",
-    "#{session_attached}", "#{pane_dead_signal}", "#{pid}",
+    "#{session_attached}", "#{pane_dead_signal}", "#{pid}", f"#{{{HOST_OPTION}}}",
 ))
 # Non-control client count lookup (`list-clients`): excludes bridge control-mode clients from `Pane.attached`.
 _CLIENT_FORMAT = f"#{{client_session}}{FIELD_SEP}#{{client_control_mode}}"
@@ -62,7 +75,8 @@ class TmuxError(RuntimeError):
 @dataclass(frozen=True)
 class Pane:
     """A member session's pane: whether its CLI runs, its exit status once it ended, the process
-    tmux started in it, when it last showed output, and how many clients view it."""
+    tmux started in it, when it last showed output, and how many clients view it; `host`: the SSH
+    host a plain shell logs in to, None for every other session."""
 
     session: str
     dead: bool
@@ -70,10 +84,13 @@ class Pane:
     pid: int | None
     activity: float | None
     attached: int
+    host: str | None = None
 
     def as_dict(self) -> dict[str, object]:
-        return {"session": self.session, "running": not self.dead, "exit_status": self.status, "pid": self.pid,
-                "activity": self.activity, "attached": self.attached}
+        out: dict[str, object] = {
+            "session": self.session, "running": not self.dead, "exit_status": self.status, "pid": self.pid,
+            "activity": self.activity, "attached": self.attached}
+        return out if self.host is None else {**out, "host": self.host}
 
 
 def team_socket(topic: str) -> str:
@@ -207,14 +224,14 @@ class Tmux:
         out: dict[str, Pane] = {}
         for line in p.stdout.splitlines():
             parts = line.split(FIELD_SEP)
-            if len(parts) != 8 or parts[0] in out:
+            if len(parts) != 9 or parts[0] in out:
                 continue
             if parts[1] == "1" and not parts[2] and not parts[6] and (server := _int(parts[7])):
                 with suppress(OSError):
                     os.kill(server, signal.SIGCHLD)
             act = _int(parts[4])
             out[parts[0]] = Pane(parts[0], parts[1] == "1", _int(parts[2]) if parts[1] == "1" else None,
-                                 _int(parts[3]), float(act) if act else None, _int(parts[5]) or 0)
+                                 _int(parts[3]), float(act) if act else None, _int(parts[5]) or 0, parts[8] or None)
         if any(pane.attached > 0 for pane in out.values()):
             cp = self.run("list-clients", "-F", _CLIENT_FORMAT, check=False)
             if cp.returncode == 0:
@@ -228,7 +245,7 @@ class Tmux:
                     for sname, pane in list(out.items()):
                         attached = non_ctrl.get(sname, 0)
                         if pane.attached != attached:
-                            out[sname] = Pane(pane.session, pane.dead, pane.status, pane.pid, pane.activity, attached)
+                            out[sname] = replace(pane, attached=attached)
         return out
 
     def session_name(self, name: str) -> str | None:
@@ -241,13 +258,18 @@ class Tmux:
         extra = [x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")]
         self.run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *extra, "--", *argv)
 
-    def new_shell(self, name: str, cwd: str) -> None:
+    def new_shell(self, name: str, cwd: str, *, host: str | None = None, argv: Sequence[str] = ()) -> None:
         """A detached session `name` whose one window runs what tmux runs in a new window by
         default (`default-command`, unset: a login shell of `default-shell`) in `cwd`. Unlike a
         member's, its window goes when the shell exits (`remain-on-exit off`), and the session
-        with it; set in the same command, before tmux could see the shell end."""
-        self.run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", ";",
-                 "set-option", "-w", "-t", f"={name}:", "remain-on-exit", "off")
+        with it; set in the same command, before tmux could see the shell end.
+
+        With `host` the window runs `argv` instead, an SSH login to that host (through the fixed
+        SSH_LOGIN_SCRIPT, whose arguments it is), and the session keeps the host (HOST_OPTION)."""
+        command = [] if host is None else ["--", "/bin/sh", "-c", SSH_LOGIN_SCRIPT, "ssh-login", *argv]
+        keep = [] if host is None else [";", "set-option", "-t", f"={name}:", HOST_OPTION, host]
+        self.run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *command, ";",
+                 "set-option", "-w", "-t", f"={name}:", "remain-on-exit", "off", *keep)
 
     def server_env(self, key: str) -> str | None:
         """`key` in the server's global environment; None when it is not set there."""

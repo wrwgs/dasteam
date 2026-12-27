@@ -1300,10 +1300,11 @@ class Bridge:
         finally:
             lock.release()
 
-    def open_shell(self) -> dict[str, Any]:
-        """A new plain shell (`Managed.open_shell`), one open at a time, so each takes its own number."""
+    def open_shell(self, host: str | None = None) -> dict[str, Any]:
+        """A new plain shell (`Managed.open_shell`), here or on a member's execution `host`; one open at
+        a time, so each takes its own number."""
         with self._shells_lock:
-            return self.mg.open_shell()
+            return self.mg.open_shell(host)
 
     def close_shell(self, number: int, force: bool) -> dict[str, Any]:
         with self._shells_lock:
@@ -2935,7 +2936,7 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 elif path == "/add":
                     self._json(bridge.add(req))
                 elif path == "/shells":
-                    self._json(bridge.open_shell())
+                    self._json(bridge.open_shell(req.get("host")))
                 elif m := re.fullmatch(SHELL_PATH + "/close", path):
                     force = req.get("force", False)
                     if not isinstance(force, bool):
