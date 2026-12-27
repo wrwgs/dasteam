@@ -4,9 +4,10 @@
 
 """The planner decides what its plain form decides (#6742).
 
-Placing a backlog was made cheaper three times without a change of any decision: what an estimate
+Placing a backlog was made cheaper four times without a change of any decision: what an estimate
 takes from the history is read once per shard and not once per machine; the wait for cores bisects
-running sums; the search for memory stops where the other waits decide. The plain forms are kept
+running sums; the search for memory stops where the other waits decide; what a host's waits are
+computed from is kept until the next placement there (#9233). The plain forms are kept
 here as they were (`PlainPlacement`, `PlainEstimates`), and every result of a plan (starts,
 placements, wait reasons, build requests, all fields) must be theirs: over seeded plans that hold
 each kind of shard and host, and over the ticks of a dispatcher with the learned model.
@@ -74,6 +75,17 @@ class PlainPlacement(scheduler._Placement):
                 return max(0.0, t)
         return max(events[-1][0], self._drain_s(w))
 
+    def _floor_s(self, w: Any, c: Any) -> float:
+        not_before = self.plan._writes_wait(c, w.host)
+        ends = [r.remaining_s(self.plan.now) for r in w.running]
+        if scheduler._backpressure_holds(w.backpressure, c):
+            not_before = max(not_before, min(ends, default=math.inf))
+        if w.exclusive_running > 0:
+            return max(not_before, max(ends, default=0.0))
+        if not self.plan._usable(w, c):
+            return max(not_before, max(ends, default=0.0) + self.plan.drain_lead.est_on(w.name).expected_s)
+        return not_before
+
     def _memory_wait(self, w: Any, c: Any) -> tuple[float, dict[int, bool]]:
         """The first end at which admission takes `c` for memory, and what it said at each asked."""
         walk = self._memory_walk(w)
@@ -90,7 +102,7 @@ class PlainPlacement(scheduler._Placement):
         return first, said
 
     def _admits(self, w: Any, c: Any, step: int) -> tuple[float, bool]:
-        at_s, room, left, load = self._memory_walk(w).step(step)
+        at_s, room, left, load = self._memory_walk(w)._step(step)
         return at_s, scheduler._check_admission(
             c, cpu_avail=math.inf, avail_room_gib=room, load=load, active_writes=[], cand_write_scope=c.write_scope(w.name),
             running_pools={}, total_running_count=left, worker_running_count=left, cfg=self.plan.cfg, worker=w.name,
@@ -240,6 +252,76 @@ def case(seed: int) -> dict[str, Any]:
             "cfg": QueueConfig(max_starts_per_tick=0, job_cap=rng.choice([None, None, 3]), aging_s=rng.choice([180.0, 40.0])),
             "estimate": estimate,
             "fetch_from": fetch_from if seed % 2 else None}
+
+
+def backlog(waiting: int) -> dict[str, Any]:
+    """The arguments of a plan with `waiting` tasks ready on three hosts with some cores free. Half of
+    the jobs' tasks come after a chain of builds made on one host, which the others may fetch."""
+    rng = random.Random(9233)
+    hosts, chain = HOSTS[:3], [f"B{b}" for b in range(6)]
+    workers = []
+    for h in hosts:
+        runs = [RunningShardView(
+            job_id="busy", shard_id=f"{h}-{i}", who="bob", team="default", prio="medium", writes=[], pools={},
+            mem_gib=1.0, counted_cores=round(rng.uniform(0.3, 2.0), 4), started_at=NOW - rng.uniform(1.0, 60.0),
+            expected_s=rng.uniform(20.0, 300.0), worker=h, **memory(rng)) for i in range(12)]
+        workers.append(WorkerView(name=h, checkouts=True, cpu_budget=22.0, cpu_used=sum(r.counted_cores for r in runs),
+                                  avail_room_gib=60.0, running=runs))
+    jobs: list[dict[str, Any]] = []
+    made_on: dict[str, str] = {}
+    while waiting > 0:
+        n, jid = min(waiting, rng.randint(20, 120)), f"j{len(jobs)}"
+        waiting -= n
+        builds = chain if len(jobs) % 2 else []
+        job = _job(jid, [*(_spec(b, kind="build", writes=[f"{WS}/{b}"], after=chain[:i][-1:]) for i, b in enumerate(builds)),
+                         *(_spec(f"T{i}", after=builds) for i in range(n))], states=dict.fromkeys(builds, "done"))
+        job["created_at"] = NOW - rng.randint(1, 500)
+        if builds:
+            made_on[jid] = rng.choice(hosts)
+            job["build_hosts"] = [{"build_id": b, "host": made_on[jid], "run": instance_id(b, made_on[jid]), "state": "done",
+                                   "source": "tree1", "out_bytes": 10**6} for b in builds]
+        jobs.append(job)
+
+    def estimate(c: Any, worker: str | None) -> PlanEstimate:
+        r = random.Random(f"{c.job_id}/{c.shard_id}/{worker}")
+        return PlanEstimate(cores=cores(r, False), expected_s=r.uniform(5.0, 200.0), **memory(r))
+
+    def fetch_from(job_id: str, _build: str, host: str) -> tuple[str, float | None] | None:
+        return None if made_on[job_id] == host else (made_on[job_id], None)
+
+    return {"jobs": jobs, "running": [r for w in workers for r in w.running], "accounts": Accounts(), "history": History(),
+            "now": NOW, "workers": workers, "cfg": QueueConfig(max_starts_per_tick=0), "estimate": estimate,
+            "fetch_from": fetch_from}
+
+
+class TestBacklog(unittest.TestCase):
+    WAITING = 2500
+
+    def test_a_long_backlog_is_placed_as_the_plain_one_with_few_sums(self) -> None:
+        """2,500 waiting: every result is the plain one. The cores of a host are summed again only
+        after a placement there, not for each shard that asks: that made a tick quadratic (#9233)."""
+        met: collections.Counter[str] = collections.Counter()
+
+        class Counted(scheduler._Placement):
+            def _free_cores(self, w: Any) -> list[float]:
+                met["asked"] += 1
+                met["summed"] += w.host not in self.free_cores
+                return super()._free_cores(w)
+
+            def _pack_end_s(self, job_id: str, b: str, src: str) -> float | None:
+                met["packs"] += 1
+                return super()._pack_end_s(job_id, b, src)
+
+        with mock.patch.object(scheduler, "_Placement", Counted):
+            got = decided(plan(**backlog(self.WAITING)))
+        want = decided(plain_plan(**backlog(self.WAITING)))
+        for what, value in want.items():
+            self.assertEqual(got[what], value, what)
+        self.assertGreaterEqual(len(want["placed"]), self.WAITING)
+        self.assertGreater(len(want["starts"]), 3)
+        self.assertGreater(met["packs"], 100)
+        self.assertGreater(met["asked"], 2 * self.WAITING, dict(met))
+        self.assertLessEqual(met["summed"], self.WAITING + 3, dict(met))
 
 
 class TestSeededPlans(unittest.TestCase):
