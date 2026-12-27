@@ -1384,6 +1384,41 @@ class TestFileViewFromThePalette(unittest.TestCase):
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
+    def test_a_members_files_button_starts_at_its_working_directory(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const { env, api, ada, x, row, crumbs, key } = view();
+  const bob = { id: "term:t/bob", topic: "t", name: "Bob", filesBtn: env.document.createElement("button") };
+  const drop = async c => { const fc = api.fileViewAdd({ col: 1, at: 2 }, c.filesBtn, c); await flush(); return fc; };
+  // Files were last looked for at Ada's: Bob's button starts at Bob's working directory all the same.
+  api.fileViewAdd(null, null);
+  await flush();
+  assert.equal(x.path, "/w");
+  key("Escape");
+  const fc = await drop(bob);
+  assert.deepEqual([[...api.fileCards.keys()], env.layoutPlaces.at(-1), x.open, x.target === fc, x.anchor === fc.els.files], [["file:new"], ["file:new", 1, 2], true, true, true]);
+  // No source step first; it stays the path's first part.
+  assert.deepEqual([x.sources, x.path, crumbs().slice(0, 3)], [false, "/home/bob", ["Sources", "›", "Bob:"]]);
+  // Cancel removes the card, and the focus is the button's again.
+  key("Escape");
+  assert.deepEqual([x.open, api.fileCards.size, fc.open, env.document.activeElement === bob.filesBtn], [false, 0, false, true]);
+  // Choosing fills it.
+  const next = await drop(bob);
+  row("todo.md").click();
+  await flush();
+  assert.deepEqual([x.open, [...api.fileCards.keys()], next.path, next.text], [false, ["file:term:t/Bob:/home/bob/todo.md"], "/home/bob/todo.md", "todo\n"]);
+  // The working directory, also when another directory of the member was shown last; a click goes to that one.
+  await api.openDir(ada, "/w/sub", { anchor: env.document.createElement("button") });
+  api.explorerClose();
+  await drop({ ...ada, filesBtn: env.document.createElement("button") });
+  assert.equal(x.path, "/w");
+  await api.openDir(x.card, "/w/sub", { nav: true });
+  api.explorerClose();
+  await api.openDir(ada, "", { anchor: env.document.createElement("button") });
+  assert.deepEqual([x.path, x.target], ["/w/sub", null]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
     def test_cancel_removes_the_card(self) -> None:
         self.run_js(r"""
 (async () => {
