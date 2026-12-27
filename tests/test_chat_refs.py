@@ -22,15 +22,17 @@ _CUT = "\nconst opened = [];"
 assert CHAT_JS.count(_CUT) == 1, "the chat view test's harness must be found"
 
 REFS_JS = CHAT_JS.split(_CUT)[0] + r"""
+// Every listener of an event is called, as in a browser: the overlay is not the only one that listens.
+const listen = on => (type, f) => { const had = on[type]; on[type] = had ? ev => { had(ev); f(ev); } : f; };
 // What the overlay needs of a page: classes, a place, the focus, and the element it is drawn in.
 const document = {
   activeElement: null, on: {}, rows: {},
   getElementById: id => (id === "refp" ? refp : null),
   querySelector: sel => document.rows[sel] || null,
-  addEventListener: (type, f) => { document.on[type] = f; },
+  addEventListener: (type, f) => listen(document.on)(type, f),
 };
 window.on = {};
-window.addEventListener = (type, f) => { window.on[type] = f; };
+window.addEventListener = listen(window.on);
 window.innerWidth = 1280; window.innerHeight = 800;
 Object.defineProperty(Node.prototype, "classList", { get() {
   const n = this, list = () => n.className.split(" ").filter(Boolean);

@@ -1421,9 +1421,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-hist-info { flex: 0 1 auto; min-width: 0; color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .tchat-hist-info[hidden], .tchat-hist[hidden] { display: none; }
-/* Where both do not fit, the hint gives way first, and wholly (a share of a pixel taken from the
-   line would already cut it with an ellipsis). */
-.tchat-hist-info:not([hidden]) + .tchat-hint { flex-shrink: 1000000; }
+/* While the line shows, the hint is hidden (termChatHistInfo). */
+.tchat-hint[hidden] { display: none; }
 .tchat-hist { position: absolute; z-index: 2; left: -1px; right: -1px; bottom: calc(100% + 4px); display: flex; flex-direction: column; box-sizing: border-box;
   max-height: 234px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0; background: var(--panel); border: 1px solid var(--tchat-edge);
   border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; animation: fexp-in 90ms ease-out; }
@@ -9362,6 +9361,7 @@ function termChatHistInfo(c) {
   } else if (h.miss != null) text = "no history matching " + termChatHistQuote(h.miss);
   info.textContent = text;
   info.hidden = !text;
+  if (c.chatHint) c.chatHint.hidden = Boolean(text);  // the line takes the hint's place: neither is cut for the other
 }
 // Called with every change of the box: an edited recalled entry is the new draft, and the open
 // list follows its query.
@@ -9377,8 +9377,14 @@ function termChatHistSync(c) {
 // Up (`dir` -1) and Down (+1) in the box. Returns whether the key was the history's.
 function termChatHistStep(c, dir) {
   const h = c.chatHist, box = c.chatInput;
-  const edge = termChatCaretEdge(box);
-  if (dir < 0 ? !edge.first : !edge.last) return false;
+  // A recalled entry that is as it was put, the caret still at its end: the arrows step on at once,
+  // as in a shell, also through an entry of several lines. Once the caret was moved they move it again.
+  const at = termChatHistCaret(box);
+  const fresh = Boolean(h.step) && at.text === h.step.shown && at.a === at.text.length && at.b === at.a;
+  if (!fresh) {
+    const edge = termChatCaretEdge(box);
+    if (dir < 0 ? !edge.first : !edge.last) return false;
+  }
   if (!h.step) {
     if (dir > 0) return false;
     const draft = termChatHistCaret(box), words = termChatHistWords(draft.text), norm = termChatNorm(draft.text);
