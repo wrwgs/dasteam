@@ -417,7 +417,10 @@ class ChatAdapter:
 
     - `queues`: a message entered while a turn runs is held and delivered later (None: not established).
     - `queue_reported`: the transcript records a held message before it is delivered.
-    - `send_now`: `{"keys"}` that deliver the held messages at once, or None.
+    - `send_now`: `{"keys"}` that deliver the held messages at once, or None. `interrupts: False` says
+      the keys leave the turn running: the messages are read after the step under way.
+    - `held`: `{"until", "joined"}` where the CLI holds a message until its turn ends ("turn_end") and
+      records all it held as one message, one below the other; None: it takes each at its next step.
     - `edit`: `{"take_back", "clear_line", "takes_all"}`: the keys that return the held messages to the
       CLI's box, the keys that clear one line of it, and whether all held messages come back; or None.
     - `stop`: `{"keys", "safe_on_prompt"}`: the keys that interrupt a turn, and whether they are
@@ -615,6 +618,7 @@ CLAUDE_CHAT_ADAPTER = ChatAdapter(
         "queues": True,
         "queue_reported": True,
         "send_now": {"keys": "\x1b"},
+        "held": None,
         "edit": {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True},
         "stop": {"keys": "\x1b", "safe_on_prompt": False},
     },
@@ -827,6 +831,7 @@ CODEX_CHAT_ADAPTER = ChatAdapter(
         "queues": True,
         "queue_reported": False,
         "send_now": {"keys": "\x1b"},
+        "held": None,
         "edit": None,
         "stop": {"keys": "\x1b", "safe_on_prompt": False},
     },
@@ -994,9 +999,19 @@ AGY_CHAT_ADAPTER = ChatAdapter(
     transcript_root=agy_transcript_root,
     find_transcript=agy_find_transcript,
     make_parser=AgyChatParser,
-    # Not established for agy: whether a message entered while a turn runs is held, and what Esc
-    # does to it or to the turn. Nothing is offered until that is observed on a session of its own.
-    input={"queues": None, "queue_reported": False, "send_now": None, "edit": None, "stop": None},
+    # Observed on agy 1.5.18 (`queuedMessages` at its default): a message entered while a turn runs is
+    # held, unrecorded, until the turn ends; all held arrive as one message. Alt-M on the empty box
+    # sends them into the running turn (a draft typed in the box goes with them), to be read after the
+    # current step; with nothing held, or at a question, it does nothing. Taking a message back and
+    # stopping the turn were not tried, so neither is offered.
+    input={
+        "queues": True,
+        "queue_reported": False,
+        "send_now": {"keys": "\x1bm", "interrupts": False},
+        "held": {"until": "turn_end", "joined": True},
+        "edit": None,
+        "stop": None,
+    },
 )
 
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {
