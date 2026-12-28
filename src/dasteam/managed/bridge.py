@@ -100,6 +100,14 @@ BODY_MAX = 65536
 FILE_MAX = 1 << 20
 # The wire format can use six JSON bytes per UTF-8 byte in the text, plus path and metadata.
 FILE_BODY_MAX = 6 * FILE_MAX + BODY_MAX
+# Optional TextMate grammar (`*.tmLanguage.json`) overlay discovered walking up from an opened file.
+TMLANG_SUFFIX = ".tmlanguage.json"
+TMLANG_MAX_BYTES = 256 * 1024
+TMLANG_MAX_PARENTS = 16
+TMLANG_MAX_FILES = 32
+TMLANG_MAX_PATTERNS = 500
+TMLANG_MAX_MATCH_LEN = 4096
+_TMLANG_SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # A member's prompt draft (`/prompt/<NAME>`): the one file `<home>/prompts/<topic>/<member>/prompt.md`
 # on the bridge's host, which the chat view's composer opens, and its largest size.
 PROMPT_DIR = "prompts"
@@ -342,9 +350,11 @@ def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def _file_etag(path: Path, size: int, truncated: bool, digest: str, edit_error: str | None) -> str:
-    """Strong ETag covering path, total size, truncation, preview digest, and editability."""
-    raw = f"{path}\0{size}\0{int(truncated)}\0{digest}\0{edit_error or ''}".encode()
+def _file_etag(
+    path: Path, size: int, truncated: bool, digest: str, edit_error: str | None, *, grammar_digest: str = "",
+) -> str:
+    """Strong ETag covering path, total size, truncation, preview digest, editability, and grammar."""
+    raw = f"{path}\0{size}\0{int(truncated)}\0{digest}\0{edit_error or ''}\0{grammar_digest}".encode()
     return f'"{hashlib.sha256(raw).hexdigest()}"'
 
 
@@ -400,6 +410,179 @@ def read_regular_file(path: Path, limit: int, *, parent_fd: int | None = None) -
             return st, f.read(limit + 1)
     finally:
         os.close(fd)
+
+
+def _normalize_filetype(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    ft = value.strip().lstrip(".").lower()
+    if not ft or len(ft) > 64 or "/" in ft or "\\" in ft or "\0" in ft:
+        return None
+    return ft
+
+
+_TMLANG_UNBOUNDED_BRACE_RE = re.compile(r"^\{\d+,\s*\}")
+
+
+def _is_safe_tmlang_pattern(pattern: str) -> bool:
+    """Reject regex constructs that can backtrack catastrophically in JS RegExp:
+    unescaped `*`, `+`, or `{n,}` quantifiers outside character classes,
+    numeric backreferences (`\\1`..`\\9`), and lookbehinds (`(?<=`, `(?<!`)."""
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if not in_class and "1" <= nxt <= "9":
+                return False
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch in ("*", "+"):
+            return False
+        elif ch == "{" and _TMLANG_UNBOUNDED_BRACE_RE.match(pattern[i:]):
+            return False
+        elif ch == "(" and pattern[i : i + 3] == "(?<" and i + 3 < n and pattern[i + 3] in ("=", "!"):
+            return False
+        i += 1
+    return True
+
+
+def sanitize_tmlanguage(raw: object) -> dict[str, Any] | None:
+    """Validate and return only the safe subset of a parsed TextMate (*.tmLanguage.json) grammar."""
+    if not isinstance(raw, dict):
+        return None
+    scope = raw.get("scopeName")
+    if not isinstance(scope, str):
+        return None
+    scope = scope.strip()
+    if not scope or len(scope) > 128 or not _TMLANG_SCOPE_RE.fullmatch(scope):
+        return None
+    raw_ft = raw.get("fileTypes")
+    if not isinstance(raw_ft, list):
+        return None
+    file_types: list[str] = []
+    seen_ft: set[str] = set()
+    for item in raw_ft:
+        ft = _normalize_filetype(item)
+        if ft and ft not in seen_ft:
+            seen_ft.add(ft)
+            file_types.append(ft)
+    if not file_types:
+        return None
+    raw_patterns = raw.get("patterns")
+    if not isinstance(raw_patterns, list):
+        return None
+    patterns: list[dict[str, str]] = []
+    for entry in raw_patterns:
+        if len(patterns) >= TMLANG_MAX_PATTERNS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        match = entry.get("match")
+        name = entry.get("name")
+        if not isinstance(match, str) or not match or len(match) > TMLANG_MAX_MATCH_LEN:
+            continue
+        if not _is_safe_tmlang_pattern(match):
+            continue
+        if not isinstance(name, str):
+            continue
+        name = name.strip()
+        if not name or not _TMLANG_SCOPE_RE.fullmatch(name):
+            continue
+        patterns.append({"match": match, "name": name})
+    if not patterns:
+        return None
+    return {"scopeName": scope, "fileTypes": file_types, "patterns": patterns}
+
+
+def _tmlanguage_digest(grammar: dict[str, Any] | None) -> str:
+    if not grammar:
+        return ""
+    return hashlib.sha256(json.dumps(grammar, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _match_filetype_len(filename_lower: str, file_types: list[str]) -> int:
+    best = 0
+    for ft in file_types:
+        if filename_lower == ft or filename_lower.endswith("." + ft):
+            if len(ft) > best:
+                best = len(ft)
+    return best
+
+
+def find_tmlanguage_for_file(
+    target: Path,
+    *,
+    allowed_roots: list[Path] | None = None,
+    max_parents: int = TMLANG_MAX_PARENTS,
+) -> dict[str, Any] | None:
+    """Walk up from `target`'s directory to find the best matching `*.tmLanguage.json` grammar.
+
+    Bounded by `max_parents`, stops at a directory containing `.git`, and never leaves
+    `allowed_roots` when supplied. Symlinks, non-regular files, oversized files (>256 KiB),
+    and malformed JSON are skipped silently so a bad grammar never breaks file viewing.
+    """
+    filename_lower = target.name.lower()
+    if not filename_lower:
+        return None
+    cur = target.parent
+    roots = [r.resolve(strict=False) for r in allowed_roots] if allowed_roots is not None else None
+    best_grammar: dict[str, Any] | None = None
+    best_len = 0
+
+    for _ in range(max_parents + 1):
+        if roots is not None and not any(cur.is_relative_to(r) for r in roots):
+            break
+        dir_fd: int | None = None
+        has_git = False
+        try:
+            dir_fd = open_directory(cur)
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError:
+                names = []
+            has_git = ".git" in names
+            candidates = [n for n in names if n.lower().endswith(TMLANG_SUFFIX)][:TMLANG_MAX_FILES]
+            for name in candidates:
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > TMLANG_MAX_BYTES:
+                        continue
+                    _fst, data = read_regular_file(cur / name, TMLANG_MAX_BYTES, parent_fd=dir_fd)
+                    if len(data) > TMLANG_MAX_BYTES or b"\0" in data:
+                        continue
+                    parsed = json.loads(data.decode("utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError, UsageError):
+                    continue
+                sanitized = sanitize_tmlanguage(parsed)
+                if not sanitized:
+                    continue
+                match_len = _match_filetype_len(filename_lower, sanitized["fileTypes"])
+                # Strict `>` keeps the closer directory (and earlier sorted filename) on ties.
+                if match_len > best_len:
+                    best_len = match_len
+                    best_grammar = sanitized
+        except OSError:
+            break
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        if has_git or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    return best_grammar
 
 
 def _save_request(req: dict[str, Any]) -> tuple[str, str, str, str, bytes]:
@@ -1573,8 +1756,16 @@ class Bridge:
         if member.get("host"):
             result = self._remote_read(member, "file", path, as_of)
             text = result["text"].encode("utf-8", "replace")
-            etag = _file_etag(Path(result["path"]), result["size"], result["truncated"],
-                              hashlib.sha256(text).hexdigest(), result["edit_error"])
+            grammar = sanitize_tmlanguage(result.get("highlight")) if "highlight" in result else None
+            if grammar is not None:
+                result["highlight"] = grammar
+            else:
+                result.pop("highlight", None)
+            etag = _file_etag(
+                Path(result["path"]), result["size"], result["truncated"],
+                hashlib.sha256(text).hexdigest(), result["edit_error"],
+                grammar_digest=_tmlanguage_digest(grammar),
+            )
             return etag, None if _etag_matches(if_none_match, etag) else result
         cwd = Path(member["cwd"])
         p = self._linked_path(member, path, as_of)
@@ -1592,7 +1783,11 @@ class Bridge:
             edit_error = str(e)
         except OSError as e:
             edit_error = f"cannot resolve {p}: {e.strerror}"
-        etag = _file_etag(p, size, truncated, digest, edit_error)
+        try:
+            grammar = find_tmlanguage_for_file(p.resolve(strict=True))
+        except (OSError, RuntimeError):
+            grammar = None
+        etag = _file_etag(p, size, truncated, digest, edit_error, grammar_digest=_tmlanguage_digest(grammar))
         if _etag_matches(if_none_match, etag):
             return etag, None
         result: dict[str, Any] = {
@@ -1603,6 +1798,8 @@ class Bridge:
             result["edit_error"] = edit_error
         else:
             result["version"] = digest
+        if grammar is not None:
+            result["highlight"] = grammar
         return etag, result
 
     def file(self, name: str, path: str) -> dict[str, Any]:
@@ -2387,16 +2584,20 @@ def _host_file_response(
         _check_host_editable(config, target)
     except UsageError as e:
         edit_error = str(e)
-    etag = _file_etag(target, size, truncated, digest, edit_error)
+    grammar = find_tmlanguage_for_file(target, allowed_roots=roots)
+    etag = _file_etag(target, size, truncated, digest, edit_error, grammar_digest=_tmlanguage_digest(grammar))
     if _etag_matches(if_none_match, etag):
         return etag, None
-    return etag, {
+    payload: dict[str, Any] = {
         "path": str(target),
         "size": size,
         "truncated": truncated,
         "text": preview.decode("utf-8", "replace"),
         **({"version": digest} if edit_error is None else {"edit_error": edit_error}),
     }
+    if grammar is not None:
+        payload["highlight"] = grammar
+    return etag, payload
 
 
 def _host_file_identity(config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None) -> str:
