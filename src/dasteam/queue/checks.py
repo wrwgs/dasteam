@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping
 
 from ..util import UsageError
 from .manifest import paths_inside, paths_overlap
-from .scheduler import job_roots, shard_specs
+from .scheduler import fetched_needed, job_roots, run_host, shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
 RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message",
@@ -383,8 +383,9 @@ def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str],
 
 
 def writes_holder(job: dict[str, Any], shard_id: str) -> str | None:
-    """For a shard waiting on `writes`: the running shard of its job it waits for, as words, else
-    None (writes exclude each other only within one job's tree on one host)."""
+    """For a shard waiting for what another writes or reads: the running shard of its job it waits for,
+    as words, else None (they exclude each other only within one job's tree on one host): a declared
+    write of both, or a fetched build both need, which one of them may make again (`fetched_before`)."""
     specs = shard_specs(job)
     mine = list((specs.get(shard_id) or {}).get("writes") or [])
     for sh in job.get("shards", []):
@@ -394,6 +395,15 @@ def writes_holder(job: dict[str, Any], shard_id: str) -> str | None:
             m = next((m for m in mine if paths_overlap(m, t)), None)
             if m is not None:
                 return f"waits for {sh['shard_id']}, which writes {t} (this writes {m})"
+    needed = fetched_needed(job, specs[shard_id]) if shard_id in specs else {}
+    for sh in job.get("shards", []) if needed else ():
+        if sh.get("state") != "running" or sh["shard_id"] == shard_id or sh["shard_id"] not in specs:
+            continue
+        spec, host = specs[sh["shard_id"]], run_host(sh.get("attempt_host"))
+        both = needed.get(host, frozenset()) & fetched_needed(job, spec).get(host, frozenset())
+        if both and "build" in (spec.get("kind"), specs[shard_id].get("kind")):
+            does = "may write" if spec.get("kind") == "build" else "reads"
+            return f"waits for {sh['shard_id']}, which {does} the outputs of {min(both)} fetched to {host}"
     return None
 
 
