@@ -51,6 +51,7 @@ from ..adapters.chat import (
     COMPACTION_DETAIL_MAX,
     ChatAdapter,
     ChatParser,
+    ContextMeter,
     agy_read_full_checkpoint,
     get_chat_adapter,
 )
@@ -576,9 +577,9 @@ def _filter_and_enrich_compaction(
     return events
 
 
-def _parse_chat_lines(parser: ChatParser, data: bytes) -> list[dict[str, Any]]:
+def _parse_chat_lines(parser: ChatParser, data: bytes, meter: ContextMeter | None = None) -> list[dict[str, Any]]:
     """Parse complete JSONL lines into common chat events, skipping malformed lines. `parser` belongs
-    to this tail of the file: it may pair a record with an earlier one."""
+    to this tail of the file: it may pair a record with an earlier one. `meter` sees each record too."""
     events: list[dict[str, Any]] = []
     for raw_line in data.splitlines():
         raw_line = raw_line.strip()
@@ -590,6 +591,8 @@ def _parse_chat_lines(parser: ChatParser, data: bytes) -> list[dict[str, Any]]:
             continue
         if isinstance(rec, dict):
             events.extend(parser.feed(rec))
+            if meter is not None:
+                meter.feed(rec)
     return events
 
 
@@ -1915,6 +1918,8 @@ class Bridge:
         last_waiting: tuple[bool, str | None] | None = None
         initialized = False
         parser = adapter.make_parser()
+        meter = adapter.make_meter()
+        last_context: dict[str, Any] | None = None
         refresh_at = 0.0
 
         def send_chat(payload: dict[str, Any]) -> bool:
@@ -1968,6 +1973,7 @@ class Bridge:
                             reset = True
                             # Read again from the start: the parser's pairing state starts again too.
                             parser = adapter.make_parser()
+                            meter = adapter.make_meter()
                             pending_questions.clear()
                             offset = 0
                             skipping_line = False
@@ -1998,7 +2004,7 @@ class Bridge:
                             initialized = False
                         elif data or skipped:
                             if data:
-                                events = _parse_chat_lines(parser, data)
+                                events = _parse_chat_lines(parser, data, meter)
                             cfg = getattr(self, "config", None)
                             comp_cfg = getattr(cfg, "compaction", None)
                             show_notice = bool(comp_cfg.for_cli(adapter.cli).notice) if comp_cfg is not None else True
@@ -2022,7 +2028,8 @@ class Bridge:
                         initialized = False
 
             waiting_pair = compute_waiting()
-            if reset or events or waiting_pair != last_waiting:
+            context = meter.value()
+            if reset or events or waiting_pair != last_waiting or context != last_context:
                 waiting, wait_reason = waiting_pair
                 payload: dict[str, Any] = {
                     "waiting": waiting,
@@ -2032,9 +2039,12 @@ class Bridge:
                     payload["reset"] = True
                 if events or reset:
                     payload["events"] = events
+                if reset or context != last_context:
+                    payload["context"] = context  # the header's context meter; None: no figure
                 if not send_chat(payload):
                     return
                 last_waiting = waiting_pair
+                last_context = context
 
             stop.wait(poll_s)
 
