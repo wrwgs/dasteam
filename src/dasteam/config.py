@@ -65,6 +65,20 @@ def parse_capabilities(raw: Any) -> dict[str, str]:
 PREDICTORS = ("default", "model")
 SHARD_CPU_CAP_FLOOR = 2.0  # cores: the least `shard_cpu_cap_factor` leaves any shard
 
+# `[compaction]` defaults and known keys (`dasteam.compaction`).
+DEFAULT_RESTORE_PARTS = ("listener", "tasks", "waiting", "watches", "status", "instructions")
+VALID_RESTORE_PARTS = frozenset(DEFAULT_RESTORE_PARTS)
+COMPACTION_KEYS = frozenset({
+    "restore",
+    "restore_parts",
+    "restore_max_chars",
+    "instructions",
+    "summary_instructions",
+    "record",
+    "notice",
+})
+REMOVED_COMPACTION_KEYS: dict[str, str] = {}
+
 
 def shard_cpu_cap(factor: float, declared_cores: float) -> float | None:
     """The CPU limit in cores of a shard that declares `declared_cores` on a machine whose
@@ -586,6 +600,8 @@ class DasteamConfig:
     # may `require`; the dispatcher's alone (its workers and `queue submit` take them from it,
     # see `queue/capabilities.py`).
     capabilities: dict[str, str] = field(default_factory=dict)
+    # `[compaction]`: restore block, instructions, summary instructions (Claude), recording, notice.
+    compaction: CompactionConfig = field(default_factory=lambda: CompactionConfig())
 
     @property
     def db_path(self) -> Path:
@@ -879,6 +895,126 @@ def _web_cfg(raw: Any) -> dict[str, Any]:
     return out
 
 
+@dataclass
+class CompactionConfig:
+    """`[compaction]` settings (read live by hooks; per-CLI overrides via `[compaction.<cli>]`)."""
+
+    restore: bool = True
+    restore_parts: list[str] = field(default_factory=lambda: list(DEFAULT_RESTORE_PARTS))
+    restore_max_chars: int = 6000
+    instructions: str = "default"
+    summary_instructions: str = "default"
+    record: bool = True
+    notice: bool = True
+    overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ignored: dict[str, str] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def for_cli(self, cli: str | None) -> CompactionConfig:
+        """Return effective compaction settings for `cli` with `[compaction.<cli>]` applied."""
+        key = str(cli or "").strip().lower()
+        over = self.overrides.get(key) if key else None
+        if not over:
+            return CompactionConfig(
+                restore=self.restore,
+                restore_parts=list(self.restore_parts),
+                restore_max_chars=self.restore_max_chars,
+                instructions=self.instructions,
+                summary_instructions=self.summary_instructions,
+                record=self.record,
+                notice=self.notice,
+                ignored=dict(self.ignored),
+                notes=list(self.notes),
+            )
+        return CompactionConfig(
+            restore=over.get("restore", self.restore),
+            restore_parts=list(over["restore_parts"]) if "restore_parts" in over else list(self.restore_parts),
+            restore_max_chars=over.get("restore_max_chars", self.restore_max_chars),
+            instructions=over.get("instructions", self.instructions),
+            summary_instructions=over.get("summary_instructions", self.summary_instructions),
+            record=over.get("record", self.record),
+            notice=over.get("notice", self.notice),
+            ignored=dict(self.ignored),
+            notes=list(self.notes),
+        )
+
+
+def _validate_compaction_section(
+    section: str,
+    raw: dict[str, Any],
+    *,
+    ignored: dict[str, str],
+    notes: list[str],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key not in COMPACTION_KEYS:
+            why = REMOVED_COMPACTION_KEYS.get(key, "unknown key ignored")
+            ignored[f"{section}.{key}" if section != "compaction" else key] = why
+            notes.append(f"[{section}] {key}: {why}")
+            continue
+        if key in ("restore", "record", "notice"):
+            if not isinstance(val, bool):
+                raise ValueError(f"[{section}] {key} must be true or false, not {val!r}")
+            out[key] = val
+        elif key == "restore_parts":
+            if not isinstance(val, list) or not all(isinstance(p, str) and p.strip() for p in val):
+                raise ValueError(f"[{section}] restore_parts must be a list of non-empty strings")
+            cleaned: list[str] = []
+            for p in val:
+                name = p.strip().lower()
+                if name not in VALID_RESTORE_PARTS:
+                    notes.append(f"[{section}] restore_parts: unknown part {p!r} ignored")
+                    continue
+                if name not in cleaned:
+                    cleaned.append(name)
+            out[key] = cleaned
+        elif key == "restore_max_chars":
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"[{section}] restore_max_chars must be a non-negative integer, not {val!r}")
+            out[key] = val
+        elif key in ("instructions", "summary_instructions"):
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"[{section}] {key} must be a non-empty string (\"default\", \"off\", or a path)")
+            out[key] = val.strip()
+    return out
+
+
+def _compaction_cfg(raw: Any) -> CompactionConfig:
+    """`[compaction]` and optional `[compaction.<cli>]` override tables."""
+    if raw is None:
+        return CompactionConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("[compaction] must be a table")
+    ignored: dict[str, str] = {}
+    notes: list[str] = []
+    base_raw: dict[str, Any] = {}
+    sub_tables: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            sub_tables[str(k).strip().lower()] = v
+        else:
+            base_raw[str(k)] = v
+    base_vals = _validate_compaction_section("compaction", base_raw, ignored=ignored, notes=notes)
+    overrides: dict[str, dict[str, Any]] = {}
+    for cli_name, tbl in sub_tables.items():
+        overrides[cli_name] = _validate_compaction_section(
+            f"compaction.{cli_name}", tbl, ignored=ignored, notes=notes
+        )
+    return CompactionConfig(
+        restore=base_vals.get("restore", True),
+        restore_parts=base_vals.get("restore_parts", list(DEFAULT_RESTORE_PARTS)),
+        restore_max_chars=base_vals.get("restore_max_chars", 6000),
+        instructions=base_vals.get("instructions", "default"),
+        summary_instructions=base_vals.get("summary_instructions", "default"),
+        record=base_vals.get("record", True),
+        notice=base_vals.get("notice", True),
+        overrides=overrides,
+        ignored=ignored,
+        notes=notes,
+    )
+
+
 def user_config_path() -> Path:
     """The user-level config file (`$XDG_CONFIG_HOME/dasteam/config.toml` or `~/.config/dasteam/config.toml`)."""
     return Path(
@@ -987,6 +1123,7 @@ def load_config(
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
         levels=LevelTable.from_config(merged.get("levels")),
         capabilities=parse_capabilities(merged.get("capabilities")),
+        compaction=_compaction_cfg(merged.get("compaction")),
     )
 
 

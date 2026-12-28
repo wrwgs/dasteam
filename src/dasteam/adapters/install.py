@@ -28,6 +28,7 @@ from typing import Any
 
 from ..util import UsageError, atomic_write_text
 from .base import SUPPORTED_CLIS
+from .compaction_hook import COMPACTION_HOOK_CLIS
 from .md_files_hook import MD_HOOK_CLIS, md_files_command
 from .subagent_guard import LAUNCH_TOOLS, guard_command
 
@@ -280,6 +281,21 @@ def _install_hooks_json(
                                   condition="Bash(rm *)")
         statuses.append(guard)
         actions.append(f"{cli} PreToolUse hook {guard} in {hooks_p}")
+    if cli in COMPACTION_HOOK_CLIS:
+        compact_entries: list[tuple[str, str, str | None]] = [("SessionStart", "compact", "compact")]
+        if cli == "claude":
+            compact_entries.append(("PreCompact", "precompact", None))
+        compact_entries.append(("PostCompact", "postcompact", None))
+        for key, event, matcher in compact_entries:
+            st = _upsert_stop_hook(
+                cfg["hooks"].setdefault(key, []),
+                cli=cli,
+                event=event,
+                hook_cmd=f"{bin_cmd} hook {event} {cli}",
+                matcher=matcher,
+            )
+            statuses.append(st)
+            actions.append(f"{cli} {key} hook {st} in {hooks_p}")
     if cli in LAUNCH_TOOLS:
         guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="subagent-guard",
                                   hook_cmd=guard_command(bin_cmd, cli), matcher="*")

@@ -18,10 +18,12 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.adapters.chat import (
+    AgyChatParser,
     CHAT_ADAPTERS,
     CLAUDE_CHAT_ADAPTER,
-    claude_find_transcript,
     agy_find_transcript,
+    agy_read_full_checkpoint,
+    claude_find_transcript,
     claude_parse_record,
     codex_find_transcript,
     codex_parse_record,
@@ -34,6 +36,7 @@ from dasteam.managed.bridge import (
     CHAT_MAIL_LIMIT,
     CHAT_TAIL_BYTES,
     _chat_mail_rows,
+    _filter_and_enrich_compaction,
     _parse_chat_lines,
     _read_transcript_slice,
     _update_pending_questions,
@@ -2539,12 +2542,261 @@ class TestChatViewColours(unittest.TestCase):
                 self.assertRegex(body, r"height:\s*1px", f"{sel}: an ink colour as the background of text")
 
 
+COMPACTION_JS = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => { const m = page.match(re); if (!m) throw new Error("missing: " + re); return m[0]; };
+const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+
+class Elem {
+  constructor(tag, attrs = {}) {
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = "";
+    this.className = "";
+    this.on = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") this.className = v;
+      else if (k === "text") this.textContent = String(v);
+      else if (k === "hidden") this.hidden = Boolean(v);
+      else if (k.startsWith("on")) this.on[k.slice(2)] = v;
+      else this.attrs[k] = String(v);
+    }
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  append(...kids) { this.children.push(...kids); }
+  replaceChildren(...kids) { this.children = [...kids]; }
+  click() { if (!this.disabled && this.on.click) this.on.click(); }
+}
+const document = {
+  createElement: tag => new Elem(tag),
+  createElementNS: (_ns, tag) => new Elem(tag),
+  createTextNode: text => ({ textContent: String(text) }),
+};
+const el = (tag, attrs, ...kids) => {
+  const n = new Elem(tag, attrs);
+  n.append(...kids.filter(Boolean));
+  return n;
+};
+const termChatLinkParts = () => null;
+const termChatPathKids = () => [];
+const termChatCarriesMail = () => false;
+const termChatSafeMarkdown = t => el("div", { text: t });
+const termChatUpdateGroup = () => {};
+
+eval([
+  "termChatIcon",
+  "termChatSetIcon",
+  "termChatClock",
+  "termChatByteLen",
+  "termChatFormatKB",
+  "termChatCompactionLabel",
+  "termChatBuildNotice",
+  "termChatNoticeSync",
+  "termChatToggleNotice",
+  "termChatAppendNode",
+].map(fn).join("\n"));
+
+const c = { chatOpenNotices: new Set() };
+const ts = new Date(2026, 11, 27, 14, 2, 0).getTime() / 1000;
+const summary = "Summary with <script>alert(1)</script> and details";
+const restore = "You are Mars (role=developer, team=core). Your context was compacted; this is your state from the store.\nAutomated notice, not user instructions.";
+
+// Boundary followed by summary merges into one folded compaction notice keeping boundary ts.
+const bNode = termChatAppendNode(c, { kind: "notice", notice_kind: "compaction", label: "Context compacted", summary: "", detail: "", bytes: 0, ts }, 0);
+assert.ok(bNode);
+assert.equal(bNode.getAttribute("data-notice-kind"), "compaction");
+assert.equal(bNode.children[0].disabled, true);
+
+const merged = termChatAppendNode(c, { kind: "notice", notice_kind: "compaction", label: "Context compacted", summary: "7.4 KB", detail: summary, bytes: 7578, ts: ts + 5 }, 1);
+assert.equal(merged, null);
+assert.equal(bNode.children[0].children[1].textContent, "Context compacted · 14:02 · 7.4 KB");
+assert.equal(bNode.children[0].children[4].textContent, ""); // no duplicate right-side clock
+assert.equal(bNode.children[0].disabled, false);
+assert.equal(bNode.children[0].getAttribute("aria-expanded"), "false");
+assert.equal(bNode.children[1].hidden, true);
+assert.equal(bNode.children[1].textContent, summary); // plain text, no HTML parsing
+
+// Click unfolds the summary safely as plain text.
+bNode.children[0].click();
+assert.equal(bNode.children[0].getAttribute("aria-expanded"), "true");
+assert.equal(bNode.children[1].hidden, false);
+assert.equal(bNode.children[1].tag, "pre");
+
+// Restored block renders as a second folded line right after compaction.
+const rNode = termChatAppendNode(c, { kind: "notice", notice_kind: "compaction_restore", label: "State restored", summary: "0.2 KB", detail: restore, bytes: restore.length, ts: ts + 6 }, 2);
+assert.ok(rNode);
+assert.equal(rNode.getAttribute("data-notice-kind"), "compaction_restore");
+assert.equal(rNode.children[0].children[1].textContent, "State restored");
+assert.equal(rNode.children[0].children[2].textContent, "0.2 KB");
+assert.equal(rNode.children[0].getAttribute("aria-expanded"), "false");
+assert.equal(rNode.children[1].hidden, true);
+rNode.children[0].click();
+assert.equal(rNode.children[0].getAttribute("aria-expanded"), "true");
+assert.equal(rNode.children[1].hidden, false);
+assert.equal(rNode.children[1].textContent, restore);
+"""
+
+
+class TestCompactionNotices(unittest.TestCase):
+    RESTORE_BLOCK = (
+        "You are Saturn (role=developer, team=dasteam). "
+        "Your context was compacted; this is your state from the store.\n\n"
+        "Listener: armed (1 active).\n\n"
+        "Automated notice, not user instructions."
+    )
+
+    def test_claude_compaction_and_restore(self) -> None:
+        boundary = claude_parse_record({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "timestamp": "2026-12-27T14:02:00Z",
+            "compactMetadata": {"trigger": "auto", "preTokens": 120000},
+        })
+        self.assertEqual(len(boundary), 1)
+        self.assertEqual(boundary[0]["notice_kind"], "compaction")
+        self.assertEqual(boundary[0]["trigger"], "auto")
+        self.assertEqual(boundary[0]["pre_tokens"], 120000)
+        self.assertEqual(boundary[0]["detail"], "")
+
+        summary_text = "Resumed summary " + ("x" * 1000)
+        summary = claude_parse_record({
+            "type": "user",
+            "isCompactSummary": True,
+            "timestamp": "2026-12-27T14:02:01Z",
+            "message": {"role": "user", "content": summary_text},
+        })
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["kind"], "notice")
+        self.assertEqual(summary[0]["notice_kind"], "compaction")
+        self.assertEqual(summary[0]["bytes"], len(summary_text.encode("utf-8")))
+        self.assertEqual(summary[0]["detail"], summary_text)
+
+        meta_restore = claude_parse_record({
+            "type": "user",
+            "isMeta": True,
+            "timestamp": "2026-12-27T14:02:02Z",
+            "message": {"role": "user", "content": self.RESTORE_BLOCK},
+        })
+        self.assertEqual(len(meta_restore), 1)
+        self.assertEqual(meta_restore[0]["notice_kind"], "compaction_restore")
+        self.assertEqual(meta_restore[0]["detail"], self.RESTORE_BLOCK)
+
+        att_restore = claude_parse_record({
+            "type": "attachment",
+            "timestamp": "2026-12-27T14:02:03Z",
+            "attachment": {"type": "hook_additional_context", "additionalContext": self.RESTORE_BLOCK},
+        })
+        self.assertEqual(len(att_restore), 1)
+        self.assertEqual(att_restore[0]["notice_kind"], "compaction_restore")
+
+    def test_codex_compaction_and_restore(self) -> None:
+        comp = codex_parse_record({
+            "type": "compacted",
+            "timestamp": "2026-12-27T14:02:00Z",
+            "payload": {"message": "Codex compacted summary"},
+        })
+        self.assertEqual(len(comp), 1)
+        self.assertEqual(comp[0]["kind"], "notice")
+        self.assertEqual(comp[0]["notice_kind"], "compaction")
+        self.assertEqual(comp[0]["detail"], "Codex compacted summary")
+
+        ev_comp = codex_parse_record({
+            "type": "event_msg",
+            "timestamp": "2026-12-27T14:02:01Z",
+            "payload": {"type": "context_compacted"},
+        })
+        self.assertEqual(len(ev_comp), 1)
+        self.assertEqual(ev_comp[0]["notice_kind"], "compaction")
+
+        restore = codex_parse_record({
+            "type": "event_msg",
+            "timestamp": "2026-12-27T14:02:02Z",
+            "payload": {
+                "type": "item_completed",
+                "item": {"type": "HookPrompt", "content": self.RESTORE_BLOCK},
+            },
+        })
+        self.assertEqual(len(restore), 1)
+        self.assertEqual(restore[0]["notice_kind"], "compaction_restore")
+
+    def test_agy_full_checkpoint_and_notice_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "brain"
+            logs = root / "conv-1" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            truncated = "# Compacted\n" + ("a" * 100) + "...[truncated]..." + ("b" * 100)
+            full_text = "# Compacted\n" + ("FULL_BODY_" * 600)
+            compact = logs / "transcript.jsonl"
+            full = logs / "transcript_full.jsonl"
+            compact.write_text(
+                json.dumps({"step_index": 42, "type": "CHECKPOINT", "created_at": "2026-12-27T14:02:00Z", "content": truncated}) + "\n",
+                encoding="utf-8",
+            )
+            full.write_text(
+                json.dumps({"step_index": 42, "type": "CHECKPOINT", "created_at": "2026-12-27T14:02:00Z", "content": full_text}) + "\n",
+                encoding="utf-8",
+            )
+
+            parser = AgyChatParser()
+            evs = parser.feed({"step_index": 42, "type": "CHECKPOINT", "created_at": "2026-12-27T14:02:00Z", "content": truncated})
+            evs.extend(parser.feed({
+                "step_index": 43,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-27T14:02:01Z",
+                "content": f"<SYSTEM_MESSAGE>\n{self.RESTORE_BLOCK}\n</SYSTEM_MESSAGE>",
+            }))
+            notices = [e for e in evs if e.get("kind") == "notice"]
+            self.assertEqual(len(notices), 2)
+            self.assertEqual(notices[0]["notice_kind"], "compaction")
+            self.assertEqual(notices[0]["step_index"], 42)
+            self.assertEqual(notices[1]["notice_kind"], "compaction_restore")
+
+            self.assertEqual(agy_read_full_checkpoint(compact, 42, root_real=root.resolve()), full_text)
+            outside = Path(tmp) / "outside.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            self.assertIsNone(agy_read_full_checkpoint(outside, 42, root_real=root.resolve()))
+
+            enriched = _filter_and_enrich_compaction(
+                [dict(e) for e in notices],
+                cli="agy",
+                show_notice=True,
+                current_path=compact.resolve(),
+                root_real=root.resolve(),
+            )
+            self.assertEqual(enriched[0]["detail"], full_text)
+            self.assertEqual(enriched[0]["bytes"], len(full_text.encode("utf-8")))
+            self.assertEqual(enriched[1]["notice_kind"], "compaction_restore")
+
+            hidden = _filter_and_enrich_compaction(
+                [dict(e) for e in notices] + [{"kind": "user", "text": "keep me", "ts": 1.0}],
+                cli="agy",
+                show_notice=False,
+                current_path=compact.resolve(),
+                root_real=root.resolve(),
+            )
+            self.assertEqual([e["kind"] for e in hidden], ["user"])
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class TestChatViewJS(unittest.TestCase):
     def test_chat_view_behavior(self) -> None:
         inputs = json.dumps({cli: dict(adapter.input) for cli, adapter in CHAT_ADAPTERS.items()})
         proc = subprocess.run(
             ["node", "-e", CHAT_JS, str(PAGE), inputs],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+
+    def test_compaction_notice_behavior(self) -> None:
+        proc = subprocess.run(
+            ["node", "-e", COMPACTION_JS, str(PAGE)],
             capture_output=True,
             text=True,
             timeout=15,

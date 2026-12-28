@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import hook_trust, wake_codex_thread
+from .adapters.compaction_hook import COMPACTION_HOOK_CLIS, run_compaction_hook_cli
 from .adapters.install import install_cli_integrations
 from .adapters.limits import reply_line
 from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
@@ -42,7 +43,7 @@ from .tui.top import run_top
 from .tui.web import lock_name as web_lock_name
 from .tui.web import serve_dashboard
 from .cli_common import StrictParser, run
-from .util import UsageError
+from .util import UsageError, fmt_ts, now_ts, parse_duration
 
 
 class StrictMetaParser(StrictParser):
@@ -137,6 +138,12 @@ def build_parser() -> StrictMetaParser:
     phg.add_argument("cli", choices=tuple(LAUNCH_TOOLS))
     phm = ph_sub.add_parser("md-files", help="PostToolUse hook handler (record .md files written or read)")
     phm.add_argument("cli", choices=MD_HOOK_CLIS)
+    phc = ph_sub.add_parser("compact", help="SessionStart(compact) hook handler (restore member state)")
+    phc.add_argument("cli", choices=COMPACTION_HOOK_CLIS)
+    php = ph_sub.add_parser("precompact", help="PreCompact hook handler (summary instructions)")
+    php.add_argument("cli", choices=("claude",))
+    pho = ph_sub.add_parser("postcompact", help="PostCompact hook handler (record compaction event)")
+    pho.add_argument("cli", choices=COMPACTION_HOOK_CLIS)
 
     pht = ph_sub.add_parser("trust", help="tell which dasteam hooks Codex runs: it skips a hook the user has not trusted")
     pht.add_argument("cli", choices=("codex",))
@@ -172,6 +179,13 @@ def build_parser() -> StrictMetaParser:
     pal.add_argument("--all", action="store_true")
     pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
     pal.add_argument("--resolve", type=int, help="dismiss alert ID (hidden until its condition clears)")
+
+    # compactions
+    pcp = sub.add_parser("compactions", help="list recorded context compaction events")
+    pcp.add_argument("--member", help="filter by member name")
+    pcp.add_argument("--cli", help="filter by CLI (claude, codex, agy, ...)")
+    pcp.add_argument("--since", help="only events within this duration (e.g. 24h, 7d)")
+    pcp.add_argument("--limit", type=int, default=50, help="maximum rows to show (default: %(default)s)")
 
     # scratch trees and Lake caches; `tree gc` is its alias for one release
     scratch_cli.add_parser(sub, caller_flag=True)
@@ -227,6 +241,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return run_guard_cli(args.cli, config)
         if args.hook_cmd == "md-files":
             return run_md_files_hook_cli(args.cli, config)
+        if args.hook_cmd in ("compact", "precompact", "postcompact"):
+            return run_compaction_hook_cli(args.hook_cmd, args.cli, config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
         scratch_cli.note_alias("dasteam tree gc")
@@ -481,6 +497,30 @@ def _run(args: argparse.Namespace) -> int:
                 st = "open" if a["resolved_at"] is None else "resolved"
                 st = f"{st}, dismissed" if a.get("dismissed_at") is not None else st
                 print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
+        return 0
+    if args.cmd == "compactions":
+        since = (now_ts() - parse_duration(args.since)) if args.since else None
+        rows = store.list_compactions(
+            member=args.member,
+            cli=args.cli,
+            since=since,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        elif not rows:
+            print("(no compactions recorded)")
+        else:
+            for r in rows:
+                ts = fmt_ts(r["created_at"], config.timezone)
+                s_sz = "-" if r.get("summary_size") is None else str(r["summary_size"])
+                r_sz = "-" if r.get("restore_size") is None else str(r["restore_size"])
+                tb = "-" if r.get("tokens_before") is None else str(r["tokens_before"])
+                ta = "-" if r.get("tokens_after") is None else str(r["tokens_after"])
+                print(
+                    f"{ts} {r['member_disp']} [{r['cli']}/{r['trigger']}] "
+                    f"sum={s_sz} res={r_sz} tok={tb}->{ta}"
+                )
         return 0
     return 0
 

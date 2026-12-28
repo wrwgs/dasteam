@@ -29,46 +29,116 @@ DasTeam in action:
 
 ## Install
 
-Pick one of three ways. The first two set up a workspace for one or more repositories, given as `OWNER/REPO`, a Git URL or a local path, with its own DasTeam install, state and CLI settings.
-
-### In a directory on your machine
-
-For most users. Everything goes into one directory, and your home configuration is not changed. You need macOS or Linux, Python 3.11+, `git`, `tmux` and at least one agent CLI.
+Clone the repository and start your agent CLI in it (`claude`, `codex`, `agy` or `grok`):
 
 ```bash
-git clone https://github.com/wrwgs/dasteam.git ~/my-team/dasteam
-~/my-team/dasteam/scripts/create-workspace ~/my-team OWNER/app OWNER/library
+git clone https://github.com/wrwgs/dasteam.git && cd dasteam
+claude
 ```
 
-Then [start the daemons and the team](docs/workspace.md#start-the-daemons-and-the-team). All options, the layout and removal: [docs/workspace.md](docs/workspace.md).
+Then paste a prompt. This one lets the agent look at your machine and propose what fits:
 
-### In Docker
-
-The same workspace, with the agents, their jobs and your repositories inside one container. You need Docker Engine 28+, `git` and Python 3.11+.
-
-```bash
-git clone https://github.com/wrwgs/dasteam.git
-dasteam/scripts/create-docker-workspace my-team OWNER/app OWNER/library
+```text
+Install DasTeam on this machine. Show me the options first.
 ```
 
-Then [log in and start the team](docs/docker-workspace.md#log-in-and-start-the-team). All options, isolation and removal: [docs/docker-workspace.md](docs/docker-workspace.md).
+If you know the configuration you want, paste its prompt from below, with your own values for the words in capitals. The agent follows [docs/install.md](docs/install.md): it probes the machine, asks before it changes anything, installs, checks that it works, and shows you the dashboard's link.
 
-### For your whole account
+You need macOS or Linux, Python 3.11+, `git`, and one agent CLI, signed in; `tmux` too, except in Docker.
 
-Makes DasTeam available to every CLI session you start, in any directory. Requires Python 3.11+ (no other dependencies; `psutil` optional). The sections below continue from this install.
+### A workspace in one directory
 
-```bash
-git clone https://github.com/wrwgs/dasteam.git ~/dasteam
-~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
+```mermaid
+flowchart LR
+  browser["Browser"] --> web
+  subgraph machine["Your machine"]
+    subgraph dir["Workspace directory"]
+      web["Dashboard"] --> store[("Store")]
+      clis["Agent CLIs in tmux"] --> store
+      store --> dispatcher["Dispatcher"] --> worker["Worker"]
+      worker --> repos["Your repositories"]
+      clis --> repos
+    end
+  end
 ```
 
-This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, the SubagentStart/SubagentStop hooks for Claude Code and Codex and the SessionStart registration hook for `agy`, their PreToolUse hook that refuses a sub-agent without a brief or registration ([docs/team.md](docs/team.md)), and Claude Code's that refuses `rm` on a relative path after `cd`. `--cli claude|codex|agy|grok` installs one CLI's integration. Codex runs its hooks only after you trust them: start `codex` and review them; `dasteam hook trust codex` tells which it runs. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
+Choose it for a team on one or more repositories: everything is in one directory, and your home configuration does not change.
 
-State lives in `$DASTEAM_HOME` (default `~/.local/share/dasteam/`): the database `state.db`, logs, artifacts and `config.toml`. A user config at `~/.config/dasteam/config.toml` is read first; the home's own `config.toml` overrides it. Everything in it is optional.
+```text
+Install DasTeam as a workspace in one directory, DIRECTORY, for the repositories OWNER/APP and OWNER/LIBRARY. Show me the plan before you change anything.
+```
 
-Shared installs across hosts, a decoupled `--prefix`, and the store server for hosts on another kernel are in [docs/deployment.md](docs/deployment.md).
+### A workspace in Docker
+
+```mermaid
+flowchart LR
+  browser["Browser"] -->|localhost| web
+  subgraph machine["Your machine"]
+    subgraph container["Docker container"]
+      web["Dashboard"] --> store[("Store")]
+      clis["Agent CLIs in tmux"] --> store
+      store --> dispatcher["Dispatcher"] --> worker["Worker"]
+      worker --> repos["Copies of your repositories"]
+      clis --> repos
+    end
+  end
+```
+
+Choose it when the agents and their jobs should not reach the rest of your computer. On a Mac there is a second reason: the container runs in a Linux virtual machine, and Linux can manage resources through cgroups, which macOS does not have. The kernel then enforces each job's memory limit, and gives the agents priority over the jobs when the CPU is busy. You need Docker Engine 28+, and you sign in to the CLIs again inside the container.
+
+```text
+Install DasTeam as a workspace in Docker, named NAME, for the repositories OWNER/APP and OWNER/LIBRARY. Show me the plan before you change anything.
+```
+
+### Your whole account
+
+```mermaid
+flowchart LR
+  browser["Browser"] --> web
+  subgraph machine["Your machine"]
+    clis["Agent CLIs, in any directory"] --> hooks["Skills and hooks in your home"]
+    hooks --> store[("Store")]
+    web["Dashboard"] --> store
+    store --> dispatcher["Dispatcher"] --> worker["Worker"]
+  end
+```
+
+Choose it when every CLI session you start, in any directory, should be able to join a team. It adds skills and hooks to the configuration of your CLIs.
+
+```text
+Install DasTeam for my whole account, for these CLIs: CLIS. Show me the plan before you change anything.
+```
+
+### Several machines
+
+```mermaid
+flowchart LR
+  phone["Phone, tablet"] -->|Tailscale| web
+  subgraph main["Main machine"]
+    web["Dashboard"] --> store[("Store and store server")]
+    tmux["Agent CLIs in tmux"] --> store
+    store --> dispatcher["Dispatcher"]
+  end
+  subgraph build["Build machine"]
+    worker["Worker"]
+  end
+  subgraph remote["Agent machine"]
+    cli["Agent CLI"]
+  end
+  worker -->|jobs, results| store
+  tmux -->|ssh| cli
+  cli -->|mail, tasks| store
+```
+
+Choose it when builds and tests need more than one computer, or some agents must run on another one. The machines need a private network, such as Tailscale, and `ssh` from the main machine to the others. One machine can both build and run agents.
+
+```text
+Install DasTeam on several machines: this one is the main machine, HOSTS run builds, and HOSTS run agents over ssh. I also want the dashboard on my phone through Tailscale. Show me the plan before you change anything.
+```
 
 ## Start
+
+This and the sections below are what you do once DasTeam is installed, whichever way you chose. In a workspace, first run `. ./env.sh` in its directory, and start the CLIs there; in Docker, open a [shell in the container](docs/docker-workspace.md#log-in-and-start-the-team), where the daemons already run.
 
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a topic
@@ -135,6 +205,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | Page | What it covers |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Goals, the problems that drove them, the architecture and the decisions with their reasons |
+| [docs/install.md](docs/install.md) | Installing: the guide an agent follows, from probing the machine to checking and removing the install |
 | [docs/workspace.md](docs/workspace.md) | A self-contained workspace on one machine: the script, the layout, starting a team, removal |
 | [docs/docker-workspace.md](docs/docker-workspace.md) | The same workspace inside a Docker container |
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |

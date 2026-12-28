@@ -28,6 +28,7 @@ from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..adapters.transcript import agy_session_model_effort, codex_session_model_effort
 from ..config import DasteamConfig, load_config
+from ..compaction import build_restore_block, open_store_fast
 from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
@@ -781,6 +782,14 @@ def build_parser() -> MsgParser:
     # export
     pex = sub.add_parser("export", help="export topic to Markdown files")
     pex.add_argument("--out", required=True)
+
+    # resume
+    prs = sub.add_parser("resume", help="print compact state block to restore after context compaction")
+    prs.add_argument("--after-compaction", action="store_true",
+                     help="print restore block for this session's member (nothing if unjoined or disabled)")
+    prs.add_argument("--cli", help="override CLI name for [compaction.<cli>] settings")
+    prs.add_argument("--transcript", help="transcript path to include in the footer")
+    prs.add_argument("--max-chars", type=int, help="override character cap for the restore block")
 
     _add_global_options_to_subcommands(p)
     return p
@@ -1836,6 +1845,23 @@ def cmd_export(*, args, cmd, config, store, tz) -> int | None:
     return 0
 
 
+def cmd_resume(*, args, cmd, config, store, tz) -> int | None:
+    """`resume --after-compaction`."""
+    if not args.after_compaction:
+        raise UsageError("use `msg resume --after-compaction`")
+    block = build_restore_block(
+        store,
+        config,
+        session_id=args.session,
+        cli=args.cli,
+        transcript_path=args.transcript,
+        max_chars=args.max_chars,
+    )
+    if block:
+        print(block)
+    return 0
+
+
 # Each command's function, by command name.
 COMMANDS = {
     "topic": cmd_topic,
@@ -1866,11 +1892,19 @@ COMMANDS = {
     "who": cmd_who,
     "digest": cmd_digest,
     "export": cmd_export,
+    "resume": cmd_resume,
 }
 
 
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.cmd == "resume" and args.after_compaction:
+        try:
+            config = load_config(home=args.home, url=args.url)
+            store = open_store_fast(config)
+            return cmd_resume(args=args, cmd="resume", config=config, store=store, tz=config.timezone) or 0
+        except Exception:
+            return 0  # fail-open for compaction restore hooks
     return run("msg", lambda: _run(args))
 
 

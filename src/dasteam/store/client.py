@@ -38,6 +38,7 @@ class RemoteStore:
     def __init__(self, config: DasteamConfig, url: str) -> None:
         self.config = config
         self.url = url.rstrip("/")
+        self.rpc_timeout_s = 30.0
         self._lock = threading.Lock()
         self._closed = False
         self._stream_socks: set[socket.socket] = set()
@@ -96,7 +97,7 @@ class RemoteStore:
             conn.close()
 
     def _call(self, method: str, **params: Any) -> Any:
-        conn, base = self._make_conn(timeout=30.0)
+        conn, base = self._make_conn(timeout=self.rpc_timeout_s)
         payload = json.dumps({"method": method, "params": params}).encode("utf-8")
         resp: http.client.HTTPResponse | None = None
         try:

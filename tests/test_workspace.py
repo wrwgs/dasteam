@@ -113,7 +113,18 @@ class TestCreate(unittest.TestCase):
         self.create("app")
         for cli, path in {"claude": ".claude/settings.json", "codex": ".codex/hooks.json"}.items():
             hooks = json.loads((self.root / path).read_text())["hooks"]
-            self.assertEqual(set(hooks), {"Stop", "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"})
+            expected = {
+                "Stop",
+                "SubagentStart",
+                "SubagentStop",
+                "PreToolUse",
+                "PostToolUse",
+                "SessionStart",
+                "PostCompact",
+            }
+            if cli == "claude":
+                expected.add("PreCompact")
+            self.assertEqual(set(hooks), expected)
             self.assertEqual(hooks["Stop"][0]["hooks"][0]["command"],
                              f"'{self.root}/dasteam/bin/dasteam' hook stop {cli}")
         agy = json.loads((self.root / ".agents/hooks.json").read_text())
