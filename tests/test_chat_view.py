@@ -2867,6 +2867,51 @@ class TestCompactionNotices(unittest.TestCase):
         self.assertEqual(len(att_restore), 1)
         self.assertEqual(att_restore[0]["notice_kind"], "compaction_restore")
 
+    def test_claude_compact_output_has_no_ansi_escapes(self) -> None:
+        output = (
+            "\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m\n"
+            "\x1b[2mPostCompact [hook] completed successfully\x1b[22m"
+        )
+        for content in (
+            f"<local-command-stdout>{output}</local-command-stdout>",
+            f"<command-name>/compact</command-name><local-command-stdout>{output}</local-command-stdout>",
+        ):
+            with self.subTest(content=content[:20]):
+                (event,) = claude_parse_record({
+                    "type": "user",
+                    "timestamp": "2026-12-27T14:02:00Z",
+                    "message": {"role": "user", "content": content},
+                })
+                self.assertNotIn("\x1b", event["summary"] + event["detail"])
+                self.assertNotIn("[2m", event["summary"] + event["detail"])
+                self.assertIn(
+                    "Compacted (ctrl+o to see full summary)\nPostCompact [hook] completed successfully",
+                    event["detail"],
+                )
+
+    def test_agy_bare_compact_ends_its_turn(self) -> None:
+        def turns(asked: str | None, *after: str) -> list[str]:
+            parser = AgyChatParser()
+            records = [] if asked is None else [{
+                "step_index": 6,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-27T14:02:00Z",
+                "content": f"<USER_REQUEST>\n{asked}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>",
+            }]
+            records += [
+                {"step_index": 7 + i, "type": typ, "created_at": "2026-12-27T14:02:00Z", "content": "text"}
+                for i, typ in enumerate(after)
+            ]
+            return [e["state"] for r in records for e in parser.feed(r) if e["kind"] == "turn"]
+
+        self.assertEqual(turns("/compact", "CHECKPOINT"), ["start", "end"])
+        # With text the agent acts on it after the checkpoint.
+        self.assertEqual(turns("/compact keep the plan", "CHECKPOINT"), ["start"])
+        # A checkpoint of the CLI's own, amid a turn.
+        self.assertEqual(turns("go on", "CHECKPOINT"), ["start"])
+        self.assertEqual(turns("/compact", "CHECKPOINT", "CHECKPOINT"), ["start", "end"])
+        self.assertEqual(turns(None, "CHECKPOINT"), [])
+
     def test_codex_compaction_and_restore(self) -> None:
         comp = codex_parse_record({
             "type": "compacted",

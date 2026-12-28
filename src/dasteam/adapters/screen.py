@@ -57,11 +57,14 @@ class ScreenRule:
     footer_lines: int = 2
 
 
+def strip_ansi(text: str) -> str:
+    """`text` without ANSI escape sequences; line breaks and everything else stay."""
+    return _ANSI_ESC_RE.sub("", _ANSI_CSI_RE.sub("", _ANSI_OSC_RE.sub("", text)))
+
+
 def sanitize_line(text: str, *, max_len: int = LINE_MAX) -> str:
     """Strip ANSI escape sequences and control characters, normalize whitespace, and cut to `max_len`."""
-    s = _ANSI_OSC_RE.sub("", text)
-    s = _ANSI_CSI_RE.sub("", s)
-    s = _ANSI_ESC_RE.sub("", s)
+    s = strip_ansi(text)
     s = _CTRL_WS_RE.sub(" ", s)
     s = _CTRL_OTHER_RE.sub("", s)
     s = " ".join(s.split())

@@ -35,6 +35,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from .screen import strip_ansi
+
 # Maximum characters kept in a tool call's expanded input or result text.
 TOOL_INPUT_MAX = 8192
 TOOL_RESULT_MAX = 16384
@@ -211,7 +213,8 @@ def _parse_system_reminder(body: str, ts: float | None) -> dict[str, Any]:
 def _parse_command_blocks(blocks: list[tuple[str, str]], ts: float | None) -> dict[str, Any]:
     fields: dict[str, str] = {}
     for tag, inner in blocks:
-        fields[tag.lower()] = html.unescape(inner).strip()
+        # Command output is written as the terminal got it, styling included.
+        fields[tag.lower()] = strip_ansi(html.unescape(inner)).strip()
 
     raw_name = fields.get("command-name", "")
     raw_msg = fields.get("command-message", "")
@@ -1190,6 +1193,7 @@ class AgyChatParser:
     def __init__(self) -> None:
         self._base: int | None = None
         self._count = 0
+        self._bare_compact = False  # a `/compact` without text awaits its checkpoint
 
     def feed(self, rec: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(rec, dict):
@@ -1220,6 +1224,7 @@ class AgyChatParser:
             asked = "\n\n".join(body.strip() for tag, body in blocks if tag == "USER_REQUEST")
             if not blocks:
                 asked = text.strip()
+            self._bare_compact = asked.strip() == "/compact"
             events: list[dict[str, Any]] = [{"kind": "turn", "state": "start", "ts": ts}]
             if asked:
                 events.append({"kind": "user", "text": asked, "ts": ts})
@@ -1229,9 +1234,16 @@ class AgyChatParser:
             return [{"kind": "turn", "state": "start", "ts": ts}, _agy_system_notice(text, ts)]
         if typ == "CHECKPOINT":
             sidx = step if isinstance(step, int) and not isinstance(step, bool) else None
-            return [_compaction_event(text, ts, step_index=sidx)]
+            events = [_compaction_event(text, ts, step_index=sidx)]
+            # No reply follows a bare `/compact`, so its checkpoint is all that ends the turn. With
+            # text the agent goes on to act on it, and its own reply ends the turn.
+            if self._bare_compact:
+                events.append({"kind": "turn", "state": "end", "ts": ts})
+                self._bare_compact = False
+            return events
         if typ != "PLANNER_RESPONSE":
             return []
+        self._bare_compact = False
         events = []
         if text.strip():
             events.append({"kind": "assistant", "text": text.strip(), "ts": ts})
