@@ -23,7 +23,7 @@ from dasteam.adapters.compaction_hook import (
     evaluate_postcompact,
 )
 from dasteam.adapters.install import install_cli_integrations
-from dasteam.compaction import COMPACTION_FOOTER_LINE
+from dasteam.compaction import COMPACTION_FOOTER_LINE, COMPACTION_FRAME_END
 from dasteam.config import load_config
 from dasteam.store.db import LocalStore
 
@@ -91,12 +91,13 @@ class CompactionCodexHooksTests(unittest.TestCase):
         hso = data["hookSpecificOutput"]
         self.assertEqual(hso["hookEventName"], "SessionStart")
         ctx = hso["additionalContext"]
-        self.assertIn("You are Mars (role=developer, team=core).", ctx)
+        self.assertIn("1. You: Mars (role=developer, team=core,", ctx)
         self.assertIn(f"#{task['id']} [assigned] Wire Codex hooks", ctx)
         self.assertIn("Check Codex hook schema", ctx)
-        self.assertIn("Instructions:\n", ctx)
+        self.assertIn("8. Instructions:\n", ctx)
         self.assertIn("transcript: /tmp/codex.jsonl", ctx)
-        self.assertTrue(ctx.endswith(COMPACTION_FOOTER_LINE))
+        self.assertIn(COMPACTION_FOOTER_LINE, ctx)
+        self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))
         self.assertNotIn("SECRET_SUMMARY_BODY", ctx)
         self.assertNotIn("SECRET_MAIL_BODY", ctx)
         self.assertLessEqual(len(ctx), CODEX_MAX_RESTORE_CHARS)
@@ -124,7 +125,8 @@ class CompactionCodexHooksTests(unittest.TestCase):
         # Store sections are cut first so instructions stay whole.
         self.assertIn(marker, ctx)
         self.assertIn("...(truncated)", ctx)
-        self.assertTrue(ctx.endswith(COMPACTION_FOOTER_LINE))
+        self.assertIn(COMPACTION_FOOTER_LINE, ctx)
+        self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))
 
     def test_compact_cuts_instructions_last_when_instructions_exceed_6000(self) -> None:
         instr_file = Path(self.tmp.name) / "huge-instructions.txt"
@@ -147,7 +149,8 @@ class CompactionCodexHooksTests(unittest.TestCase):
         self.assertNotIn("StoreTaskShouldBeDroppedWhenInstructionsOverflow", ctx)
         self.assertIn("Instruction line 000:", ctx)
         self.assertIn("...(truncated)", ctx)
-        self.assertTrue(ctx.endswith(COMPACTION_FOOTER_LINE))
+        self.assertIn(COMPACTION_FOOTER_LINE, ctx)
+        self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))
 
     def test_compact_unjoined_disabled_and_kill_switch(self) -> None:
         self.assertIsNone(evaluate_compact("codex", {"session_id": "unknown"}, self.cfg))
@@ -221,7 +224,7 @@ class CompactionCodexHooksTests(unittest.TestCase):
                 self.assertEqual(out, "")
 
         def _hang(*_args: object, **_kwargs: object) -> None:
-            time.sleep(2.0)
+            time.sleep(3.0)
 
         t0 = time.monotonic()
         with mock.patch("dasteam.adapters.compaction_hook.evaluate_compact", side_effect=_hang):
@@ -229,7 +232,7 @@ class CompactionCodexHooksTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertLess(elapsed, 0.9)
+        self.assertLess(elapsed, 2.8)
 
 
 class CompactionCodexSubagentTests(unittest.TestCase):
@@ -272,6 +275,12 @@ class CompactionCodexSubagentTests(unittest.TestCase):
             assigner="Mars",
             brief={"goal": "Verify fix.", "done": "Green.", "cap": "20m"},
         )
+        ev = evaluate_postcompact(
+            "codex",
+            {"session_id": "sess-mars", "agent_id": "codex-agent-1", "agent_type": "worker", "trigger": "auto"},
+            self.cfg,
+        )
+        self.assertIsNotNone(ev)
         res = evaluate_compact(
             "codex",
             {"session_id": "sess-mars", "agent_id": "codex-agent-1", "agent_type": "worker"},
@@ -279,17 +288,11 @@ class CompactionCodexSubagentTests(unittest.TestCase):
         )
         self.assertIsNotNone(res)
         ctx = res["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("You are Mars.helper", ctx)
+        self.assertIn("1. You: Mars.helper (sub-agent of Mars,", ctx)
         self.assertIn("msg wait --as Mars.helper", ctx)
         self.assertIn(f"#{sub_task['id']}", ctx)
         self.assertNotIn("PARENT_ONLY_TASK", ctx)
 
-        ev = evaluate_postcompact(
-            "codex",
-            {"session_id": "sess-mars", "agent_id": "codex-agent-1", "agent_type": "worker", "trigger": "auto"},
-            self.cfg,
-        )
-        self.assertIsNotNone(ev)
         self.assertEqual(self.store.list_compactions(member="Mars"), [])
         self.assertEqual(len(self.store.list_compactions(member="Mars.helper")), 1)
 

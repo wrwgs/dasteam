@@ -19,6 +19,8 @@ from unittest import mock
 from dasteam import cli as dasteam_cli
 from dasteam.compaction import (
     COMPACTION_FOOTER_LINE,
+    COMPACTION_FRAME_END,
+    COMPACTION_FRAME_START,
     DEFAULT_INSTRUCTIONS_TEXT,
     DEFAULT_SUMMARY_INSTRUCTIONS_TEXT,
     build_restore_block,
@@ -41,7 +43,7 @@ class CompactionConfigTests(unittest.TestCase):
             self.assertTrue(c.restore)
             self.assertEqual(c.restore_parts, list(DEFAULT_RESTORE_PARTS))
             self.assertEqual(c.restore_parts[-1], "instructions")
-            self.assertEqual(c.restore_max_chars, 6000)
+            self.assertEqual(c.restore_max_chars, 12000)
             self.assertEqual(c.instructions, "default")
             self.assertEqual(c.summary_instructions, "default")
             self.assertTrue(c.record)
@@ -69,7 +71,7 @@ class CompactionConfigTests(unittest.TestCase):
             (Path(td) / "config.toml").write_text(toml, encoding="utf-8")
             cfg = load_config(home=td)
             c = cfg.compaction
-            self.assertEqual(c.restore_parts, ["listener", "tasks", "instructions"])
+            self.assertEqual(c.restore_parts, ["you", "tasks", "instructions"])
             self.assertEqual(c.restore_max_chars, 4500)
             self.assertEqual(c.instructions, "/tmp/base.txt")
             self.assertEqual(c.summary_instructions, "off")
@@ -332,7 +334,8 @@ class CompactionRestoreBlockTests(unittest.TestCase):
                     session_id="sess-saturn",
                     transcript_path="/tmp/tx.jsonl",
                 )
-                self.assertIn("You are Saturn (role=developer, team=core).", block)
+                self.assertTrue(block.startswith(COMPACTION_FRAME_START))
+                self.assertIn("1. You: Saturn (role=developer, team=core,", block)
                 self.assertIn("your context was compacted", block.lower())
                 self.assertIn("Listener: NOT armed.", block)
                 self.assertIn(f"#{t_own['id']} [assigned] Implement Step 1", block)
@@ -342,11 +345,12 @@ class CompactionRestoreBlockTests(unittest.TestCase):
                 self.assertIn("pr org/repo#555", block)
                 self.assertIn("run org/repo#999", block)
                 self.assertIn("Last status: working on compaction step 1", block)
-                self.assertIn("Instructions:\n", block)
+                self.assertIn("8. Instructions:\n", block)
                 self.assertIn("msg digest", block)
                 self.assertIn("msg thread <id>", block)
                 self.assertIn("transcript: /tmp/tx.jsonl", block)
-                self.assertTrue(block.endswith(COMPACTION_FOOTER_LINE))
+                self.assertIn(COMPACTION_FOOTER_LINE, block)
+                self.assertTrue(block.endswith(COMPACTION_FRAME_END))
 
                 for secret in (
                     "SECRET_REQUEST_BODY_NEVER_SHOW",
@@ -374,7 +378,7 @@ class CompactionRestoreBlockTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 rc = msg_cli.run_cli(["--home", td, "resume", "--after-compaction", "--session", "sess-saturn"])
             self.assertEqual(rc, 0)
-            self.assertIn("You are Saturn", buf.getvalue())
+            self.assertIn("1. You: Saturn", buf.getvalue())
 
     def test_truncation_keeps_instructions_whole_then_cuts_last(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -382,7 +386,7 @@ class CompactionRestoreBlockTests(unittest.TestCase):
             instr_text = "STANDING_RULE_KEEP_ME_WHOLE_FOR_{name}"
             instr_file.write_text(instr_text, encoding="utf-8")
             (Path(td) / "config.toml").write_text(
-                f'[compaction]\ninstructions = "{instr_file}"\nrestore_max_chars = 500\n',
+                f'[compaction]\ninstructions = "{instr_file}"\nrestore_max_chars = 900\n',
                 encoding="utf-8",
             )
             cfg, store = self._setup_member(td)
@@ -395,9 +399,10 @@ class CompactionRestoreBlockTests(unittest.TestCase):
                         assigner="Venus",
                     )
                 block = build_restore_block(store, cfg, session_id="sess-saturn")
-                self.assertLessEqual(len(block), 500)
+                self.assertLessEqual(len(block), 900)
                 self.assertIn("STANDING_RULE_KEEP_ME_WHOLE_FOR_Saturn", block)
-                self.assertTrue(block.endswith(COMPACTION_FOOTER_LINE))
+                self.assertIn(COMPACTION_FOOTER_LINE, block)
+                self.assertTrue(block.endswith(COMPACTION_FRAME_END))
 
                 # Huge instructions exceeding cap: store dropped, instructions cut last.
                 huge_instr = Path(td) / "huge.txt"
@@ -407,11 +412,12 @@ class CompactionRestoreBlockTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 cfg_huge = load_config(home=td)
-                cut_block = build_restore_block(store, cfg_huge, session_id="sess-saturn", max_chars=600)
-                self.assertLessEqual(len(cut_block), 600)
-                self.assertIn("Instructions:\nline 0", cut_block)
+                cut_block = build_restore_block(store, cfg_huge, session_id="sess-saturn", max_chars=1100)
+                self.assertLessEqual(len(cut_block), 1100)
+                self.assertIn("8. Instructions:\nline 0", cut_block)
                 self.assertNotIn("Open tasks:", cut_block)
-                self.assertTrue(cut_block.endswith(COMPACTION_FOOTER_LINE))
+                self.assertIn(COMPACTION_FOOTER_LINE, cut_block)
+                self.assertTrue(cut_block.endswith(COMPACTION_FRAME_END))
             finally:
                 store.close()
 

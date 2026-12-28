@@ -24,7 +24,7 @@ from dasteam.adapters.compaction_hook import (
     evaluate_precompact,
 )
 from dasteam.adapters.install import install_cli_integrations
-from dasteam.compaction import COMPACTION_FOOTER_LINE
+from dasteam.compaction import COMPACTION_FOOTER_LINE, COMPACTION_FRAME_END
 from dasteam.config import load_config
 from dasteam.store.db import LocalStore
 
@@ -92,12 +92,13 @@ class CompactionClaudeHooksTests(unittest.TestCase):
         hso = data["hookSpecificOutput"]
         self.assertEqual(hso["hookEventName"], "SessionStart")
         ctx = hso["additionalContext"]
-        self.assertIn("You are Saturn (role=developer, team=core).", ctx)
+        self.assertIn("1. You: Saturn (role=developer, team=core,", ctx)
         self.assertIn(f"#{task['id']} [assigned] Wire Claude hooks", ctx)
         self.assertIn("Check hook schema", ctx)
-        self.assertIn("Instructions:\n", ctx)
+        self.assertIn("8. Instructions:\n", ctx)
         self.assertIn("transcript: /tmp/t.jsonl", ctx)
-        self.assertTrue(ctx.endswith(COMPACTION_FOOTER_LINE))
+        self.assertIn(COMPACTION_FOOTER_LINE, ctx)
+        self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))
         self.assertNotIn("SECRET_SUMMARY_BODY", ctx)
         self.assertNotIn("SECRET_MAIL_BODY", ctx)
 
@@ -206,9 +207,9 @@ class CompactionClaudeHooksTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(out, "")
 
-        # Slow store bounded by ~400 ms daemon thread join
+        # Slow store bounded by ~2s daemon thread join (`compact` hook timeout).
         def _hang(*_args: object, **_kwargs: object) -> None:
-            time.sleep(2.0)
+            time.sleep(3.0)
 
         t0 = time.monotonic()
         with mock.patch("dasteam.adapters.compaction_hook.evaluate_compact", side_effect=_hang):
@@ -216,7 +217,7 @@ class CompactionClaudeHooksTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertLess(elapsed, 0.9)
+        self.assertLess(elapsed, 2.8)
 
 
 class CompactionClaudeSubagentTests(unittest.TestCase):
@@ -310,7 +311,7 @@ class CompactionClaudeSubagentTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out.strip())
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("You are Iris.words", ctx)
+        self.assertIn("1. You: Iris.words (sub-agent of Iris,", ctx)
         self.assertIn("msg wait --as Iris.words", ctx)
         self.assertIn("msg digest --as Iris.words", ctx)
         self.assertIn(f"#{sub_task['id']}", ctx)
@@ -320,7 +321,7 @@ class CompactionClaudeSubagentTests(unittest.TestCase):
         self.assertIn("Time cap: 30m.", ctx)
         self.assertIn("Own sub-agent note", ctx)
         # Never leaks parent's identity, tasks, mail, or listener command.
-        self.assertNotIn("You are Iris ", ctx)
+        self.assertNotIn("1. You: Iris ", ctx)
         self.assertNotIn("PARENT_SECRET_TASK", ctx)
         self.assertNotIn("PARENT_SECRET_MAIL", ctx)
         self.assertNotIn("SUB_SECRET_SUMMARY", ctx)
@@ -334,7 +335,7 @@ class CompactionClaudeSubagentTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("You are Iris.words", ctx)
+        self.assertIn("1. You: Iris.words (sub-agent of Iris,", ctx)
         self.assertIn("No open task assigned", ctx)
         self.assertIn("Report to Iris", ctx)
 

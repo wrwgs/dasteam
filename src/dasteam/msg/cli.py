@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -528,6 +529,22 @@ def build_parser() -> MsgParser:
     pts = sub.add_parser("topics", help="list topics (alias)")
     pts.add_argument("--all", action="store_true")
 
+    # team mission / rules
+    ptm = sub.add_parser("team", help="view or update team mission and rules")
+    ptm_sub = ptm.add_subparsers(dest="team_cmd", required=True)
+    ptm_m = ptm_sub.add_parser("mission", help="show or replace the team mission")
+    ptm_m.add_argument("--set", dest="set_file", metavar="FILE", help="replace mission from FILE (architect/manager)")
+    ptm_m.add_argument("--history", action="store_true", help="show mission change history")
+    ptm_m.add_argument("--limit", type=int, default=20, help="history limit")
+    ptm_r = ptm_sub.add_parser("rules", help="show, add, or drop team rules")
+    ptm_r.add_argument("--add", metavar="TEXT", help="add a new numbered rule (architect/manager)")
+    ptm_r.add_argument("--source", help="source mail id or reference (e.g. '#131671')")
+    ptm_r.add_argument("--drop", type=int, metavar="N", help="drop active rule number N (architect/manager)")
+    ptm_r.add_argument("--why", help="reason for dropping rule N")
+    ptm_r.add_argument("--all", action="store_true", help="include dropped rules when listing")
+    ptm_r.add_argument("--history", action="store_true", help="show rule change history")
+    ptm_r.add_argument("--limit", type=int, default=50, help="history limit")
+
     # join
     pj = sub.add_parser("join", help="register session identity & topics")
     pj.add_argument("--role", choices=VALID_ROLES, default="member",
@@ -943,7 +960,142 @@ def cmd_join(*, args, cmd, config, store, tz) -> int | None:
                   f"`msg join --level L<n>`")
         for t in open_tasks[:5]:
             print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
+        if res["topics"]:
+            _print_join_team_docs(store, res["topics"][0], is_sub=is_sub)
     return 0
+
+
+def _fmt_utc_date(ts: float | None) -> str:
+    if ts is None:
+        return ""
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _print_join_team_docs(store: Any, topic: str, *, is_sub: bool) -> None:
+    try:
+        mission = store.get_team_mission(topic=topic)
+    except Exception:
+        mission = None
+    try:
+        rules = store.list_team_rules(topic=topic, include_dropped=False)
+    except Exception:
+        rules = []
+    if is_sub:
+        if mission:
+            print(f"  mission: `msg team mission` (v{mission['version']})")
+    elif mission:
+        first_line = next((ln.strip() for ln in str(mission["body"]).splitlines() if ln.strip()), "")
+        if len(first_line) > 100:
+            first_line = first_line[:97] + "..."
+        print(f"  mission (v{mission['version']}): {first_line} (`msg team mission`)")
+    if rules:
+        print(f"  rules: {len(rules)} active (`msg team rules`)")
+
+
+def _require_team_doc_editor(store: Any, sid: str | None, agent: str | None) -> str:
+    sess = store.get_session(session_id=sid) if sid else None
+    if sess is None and agent:
+        sess = store.get_session(agent=agent)
+    if sess is not None and str(sess.get("role") or "") not in ("architect", "manager"):
+        raise UsageError(
+            f"only an architect or manager may change team mission/rules (your role is {sess.get('role')})"
+        )
+    return str((sess or {}).get("agent_disp") or agent or "")
+
+
+def cmd_team(*, args, cmd, config, store, tz) -> int | None:
+    """`team mission|rules`."""
+    agent, topics, sid, _ = _resolve_identity(store, config, args, require_agent=False, require_topic=True)
+    topic = topics[0]
+    if args.team_cmd == "mission":
+        if args.set_file:
+            if not agent:
+                raise UsageError("identity unknown; pass --as NAME")
+            actor = _require_team_doc_editor(store, sid, agent)
+            try:
+                body = Path(args.set_file).expanduser().read_text(encoding="utf-8")
+            except OSError as exc:
+                raise UsageError(f"cannot read mission file {args.set_file}: {exc}") from exc
+            res = store.set_team_mission(topic=topic, body=body, changed_by=actor)
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"team mission for {topic} updated to v{res['version']} by {res['updated_by']}")
+            return 0
+        if args.history:
+            rows = store.team_mission_history(topic=topic, limit=args.limit)
+            if args.json:
+                _emit_json(rows)
+            elif not rows:
+                print(f"no mission history for {topic}")
+            else:
+                for r in rows:
+                    first = next((ln.strip() for ln in str(r["body"]).splitlines() if ln.strip()), "")
+                    if len(first) > 100:
+                        first = first[:97] + "..."
+                    print(f"v{r['version']}  {_fmt_utc_date(r['changed_at'])}  {r['changed_by']}  {first}")
+            return 0
+        mission = store.get_team_mission(topic=topic)
+        if args.json:
+            _emit_json(mission or {})
+        elif not mission:
+            print(f"no team mission set for {topic}")
+        else:
+            print(f"# Team mission: {topic} (v{mission['version']}, {_fmt_utc_date(mission['updated_at'])}, {mission['updated_by']})")
+            print(mission["body"])
+        return 0
+
+    if args.team_cmd == "rules":
+        if args.add is not None and args.drop is not None:
+            raise UsageError("pass either --add or --drop, not both")
+        if args.add is not None:
+            if not agent:
+                raise UsageError("identity unknown; pass --as NAME")
+            actor = _require_team_doc_editor(store, sid, agent)
+            res = store.add_team_rule(topic=topic, text=args.add, added_by=actor, source=args.source)
+            if args.json:
+                _emit_json(res)
+            else:
+                src = f" ({res['source']})" if res.get("source") else ""
+                print(f"added rule #{res['rule_num']}{src} to {topic}")
+            return 0
+        if args.drop is not None:
+            if not agent:
+                raise UsageError("identity unknown; pass --as NAME")
+            if not (args.why or "").strip():
+                raise UsageError("--why TEXT is required with --drop")
+            actor = _require_team_doc_editor(store, sid, agent)
+            res = store.drop_team_rule(topic=topic, rule_num=args.drop, dropped_by=actor, why=args.why)
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"dropped rule #{res['rule_num']} from {topic}: {res['drop_reason']}")
+            return 0
+        if args.history:
+            rows = store.team_rules_history(topic=topic, limit=args.limit)
+            if args.json:
+                _emit_json(rows)
+            elif not rows:
+                print(f"no rule history for {topic}")
+            else:
+                for r in rows:
+                    src = f" [{r['source']}]" if r.get("source") else ""
+                    extra = f" why={r['why']}" if r.get("why") else ""
+                    print(f"#{r['rule_num']} {r['action']}  {_fmt_utc_date(r['changed_at'])}  {r['changed_by']}{src}{extra}")
+            return 0
+        rules = store.list_team_rules(topic=topic, include_dropped=args.all)
+        if args.json:
+            _emit_json(rules)
+        elif not rules:
+            print(f"no team rules set for {topic}")
+        else:
+            for r in rules:
+                date = _fmt_utc_date(r.get("added_at"))
+                src = f"  source={r['source']}" if r.get("source") else ""
+                dropped = f"  [dropped {_fmt_utc_date(r.get('dropped_at'))}: {r.get('drop_reason')}]" if r.get("dropped_at") else ""
+                print(f"#{r['rule_num']}  {date}{src}: {r['text']}{dropped}")
+        return 0
+    raise UsageError("use `msg team mission` or `msg team rules`")
 
 
 def cmd_leave_retire(*, args, cmd, config, store, tz) -> int | None:
@@ -1866,6 +2018,7 @@ def cmd_resume(*, args, cmd, config, store, tz) -> int | None:
 COMMANDS = {
     "topic": cmd_topic,
     "topics": cmd_topics,
+    "team": cmd_team,
     "join": cmd_join,
     "leave": cmd_leave_retire,
     "retire": cmd_leave_retire,

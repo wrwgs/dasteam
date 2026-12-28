@@ -66,8 +66,21 @@ PREDICTORS = ("default", "model")
 SHARD_CPU_CAP_FLOOR = 2.0  # cores: the least `shard_cpu_cap_factor` leaves any shard
 
 # `[compaction]` defaults and known keys (`dasteam.compaction`).
-DEFAULT_RESTORE_PARTS = ("listener", "tasks", "waiting", "watches", "status", "instructions")
-VALID_RESTORE_PARTS = frozenset(DEFAULT_RESTORE_PARTS)
+DEFAULT_RESTORE_MAX_CHARS = 12000
+DEFAULT_RESTORE_PARTS = (
+    "you",
+    "creation",
+    "offers",
+    "mission",
+    "rules",
+    "project",
+    "tasks",
+    "waiting",
+    "watches",
+    "status",
+    "instructions",
+)
+VALID_RESTORE_PARTS = frozenset(DEFAULT_RESTORE_PARTS) | {"listener"}
 COMPACTION_KEYS = frozenset({
     "restore",
     "restore_parts",
@@ -901,7 +914,7 @@ class CompactionConfig:
 
     restore: bool = True
     restore_parts: list[str] = field(default_factory=lambda: list(DEFAULT_RESTORE_PARTS))
-    restore_max_chars: int = 6000
+    restore_max_chars: int = DEFAULT_RESTORE_MAX_CHARS
     instructions: str = "default"
     summary_instructions: str = "default"
     record: bool = True
@@ -966,6 +979,8 @@ def _validate_compaction_section(
                 if name not in VALID_RESTORE_PARTS:
                     notes.append(f"[{section}] restore_parts: unknown part {p!r} ignored")
                     continue
+                if name == "listener":
+                    name = "you"
                 if name not in cleaned:
                     cleaned.append(name)
             out[key] = cleaned
@@ -1004,7 +1019,7 @@ def _compaction_cfg(raw: Any) -> CompactionConfig:
     return CompactionConfig(
         restore=base_vals.get("restore", True),
         restore_parts=base_vals.get("restore_parts", list(DEFAULT_RESTORE_PARTS)),
-        restore_max_chars=base_vals.get("restore_max_chars", 6000),
+        restore_max_chars=base_vals.get("restore_max_chars", DEFAULT_RESTORE_MAX_CHARS),
         instructions=base_vals.get("instructions", "default"),
         summary_instructions=base_vals.get("summary_instructions", "default"),
         record=base_vals.get("record", True),
