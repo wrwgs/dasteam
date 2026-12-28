@@ -141,8 +141,8 @@ class TestFreeLevels(unittest.TestCase):
         self.assertEqual((roster["Hector"]["capacity"], roster["Nestor"]["capacity"], roster["Priam"]["capacity"],
                           roster["Ada"]["capacity"]), ("free L7=1,L6=2, standby", "free 0", "free 0", None))
         page = (Path(__file__).parents[1] / "src" / "dasteam" / "tui" / "web_page.html").read_text(encoding="utf-8")
-        # The Team card's row has the sum over the levels, its hover card the slots by level.
-        self.assertIn("text: `free ${free}`", page)
+        # The Team card's row and its hover card have the slots by level.
+        self.assertIn("map(([l, n]) => `L${l}=${n}`)", page)
         self.assertIn("map(([l, n]) => `L${l} ${n}`)", page)
         self.assertNotIn("free ${r.free}", page)
 

@@ -222,7 +222,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberCliText"), fn("memberFree"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
+      fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -284,8 +284,8 @@ store.set("dasteam-roster-open", "{");
 fresh(); delete memo.roster; eval(load); show(roster());
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
 // A first line is the name with its dot, one phrase (`role · model`), and the right end: the free slots
-// summed over the levels, when the member was last seen, and the terminal button's cell (empty here: no
-// member has a terminal). No level, no CLI name and no standby note is in the card: the hover card has them.
+// by level, highest first, when the member was last seen, and the terminal button's cell (empty here: no
+// member has a terminal). No other level, no CLI name and no standby note is in the card: the hover card has them.
 fresh(); delete memo.roster; eval(load);
 const NOW = 5000;
 const show2 = (s, tasks) => { snap = { roster: s, t: NOW, tasks }; render(); };
@@ -300,10 +300,10 @@ const lines = byId.roster.all().filter(n => n.className === "line");
 const CELLS = ["mname", "mphrase", "mend"];
 assert.deepEqual(lines.map(l => l.children.map(c => c.className)), Array(4).fill(CELLS));
 assert.deepEqual(lines.map(l => [...l.children.slice(0, 2).map(c => c.textContent), ...l.children[2].children.map(c => [c.className, c.textContent])]),
-  [["Hector", "manager · fable", ["mfree", "free 3"], ["num faint age", "5s"], ["mopen", ""]],
+  [["Hector", "manager · fable", ["mfree", "free L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
    [".a", "sonnet · running step 3", ["num faint age", "5s"]],
    ["Zed", "", ["num faint age", "5s"], ["mopen", ""]], ["Yan", "", ["num faint age", "5s"], ["mopen", ""]]]);
-assert.ok(!/claude|\bL\d|standby/i.test(byId.roster.textContent));
+assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("free L7=1, L6=2", "")));
 // No native tooltip in a row's line, but the name's own (the whole name).
 assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector"], ["Hector.a"], ["Zed"], ["Yan"]]);
 // The dot, after the name: a hollow ring for a stale status, red for a CLI that is down.
@@ -336,7 +336,7 @@ assert.ok(/\.member \.mphrase > span \{ flex: 1 1 4ch; min-width: 4ch; overflow:
 // A row has no tooltip; its accessible name is the whole line, the CLI's name too, and it takes the focus.
 const hector = entries[0];
 assert.equal(hector.attrs.title, undefined);
-assert.equal(hector.attrs["aria-label"], "Hector · manager · listening · claude/fable · seen 5s ago · status ≥25m older than the work · free 3 · building the thing");
+assert.equal(hector.attrs["aria-label"], "Hector · manager · listening · claude/fable · seen 5s ago · status ≥25m older than the work · free L7=1, L6=2 · building the thing");
 assert.equal(hector.attrs.tabindex, "0");
 // The hover card: the row is its entry, shown after 150 ms beside the team card; it shows on keyboard
 // focus and goes on blur and on Escape.

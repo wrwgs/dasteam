@@ -3395,13 +3395,18 @@ function limitMark(limits) {
 // at the right end (`mend`) the free slots, when the member was last seen and the button that opens its
 // terminal card (memberOpen). Under it a member's status, one line of it, and the toggle of its
 // sub-agents (`fold`, null when it shows none). A sub-agent (`parent`: its parent's row) is one line,
-// its name less the parent's, its status in the phrase, no cell for a button. No level is here, and not the CLI's name, the
-// free slots by level or a standby note: they are in the hover card (memberHover). A managed member
+// its name less the parent's, its status in the phrase, no cell for a button. No level is here but
+// the free slots', and not the CLI's name or a standby note: they are in the hover card (memberHover). A managed member
 // that never joined has no msg state or last seen.
 function memberCliText(r) {
   return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "");
 }
-// A member's free slots, summed over the levels.
+// A member's free slots: by level as its chip and its row's accessible name say them, `free L6=1, L4=2`,
+// highest first, "" without any; and their number, for the team's heading.
+function memberFreeChip(r) {
+  const levels = Object.entries(r.free_levels || {}).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]);
+  return levels.length ? "free " + levels.map(([l, n]) => `L${l}=${n}`).join(", ") : "";
+}
 function memberFree(r) {
   return Object.values(r.free_levels || {}).reduce((a, n) => a + (n > 0 ? n : 0), 0);
 }
@@ -3448,9 +3453,9 @@ function memberOpen(c) {
 }
 // `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
 function memberParts(r, needsYou, c, parent, more) {
-  const free = parent || more ? 0 : memberFree(r);
+  const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", text: `free ${free}` }) : null, memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", text: free }) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -3459,7 +3464,7 @@ function memberUnder(r, fold, oneLine) {
 // The whole line as text: the row's accessible name.
 function memberLineText(r) {
   return [r.agent, r.role && r.role !== "member" ? r.role : "", r.state, memberCliText(r), r.age_s != null ? "seen " + age(r.age_s) + " ago" : "",
-    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFree(r) ? `free ${memberFree(r)}` : "", r.status || ""]
+    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFreeChip(r), r.status || ""]
     .filter(Boolean).join(" · ");
 }
 // What every row has: its hover card (memberHover) after 150 ms of hover, on keyboard focus and, on
