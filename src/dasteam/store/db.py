@@ -31,8 +31,9 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 from .compactions import CompactionsMixin
+from .team_docs import TeamDocsMixin
 
-SCHEMA_VERSION = 59
+SCHEMA_VERSION = 60
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -619,6 +620,53 @@ CREATE TABLE IF NOT EXISTS compactions (
 );
 CREATE INDEX IF NOT EXISTS idx_compactions_member ON compactions(member, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_compactions_created ON compactions(created_at DESC);
+
+-- Team mission and rules documents with full history (`msg team mission|rules`).
+CREATE TABLE IF NOT EXISTS team_mission (
+    topic      TEXT PRIMARY KEY REFERENCES topics(name),
+    body       TEXT NOT NULL,
+    version    INTEGER NOT NULL DEFAULT 1,
+    updated_by TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_mission_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic      TEXT NOT NULL REFERENCES topics(name),
+    version    INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    changed_by TEXT NOT NULL,
+    changed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_team_mission_history_topic ON team_mission_history(topic, version DESC);
+
+CREATE TABLE IF NOT EXISTS team_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    rule_num    INTEGER NOT NULL,
+    text        TEXT NOT NULL,
+    source      TEXT,
+    added_by    TEXT NOT NULL,
+    added_at    REAL NOT NULL,
+    dropped_by  TEXT,
+    dropped_at  REAL,
+    drop_reason TEXT,
+    UNIQUE(topic, rule_num)
+);
+CREATE INDEX IF NOT EXISTS idx_team_rules_topic ON team_rules(topic, rule_num);
+
+CREATE TABLE IF NOT EXISTS team_rules_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic      TEXT NOT NULL REFERENCES topics(name),
+    rule_num   INTEGER NOT NULL,
+    action     TEXT NOT NULL,
+    text       TEXT,
+    source     TEXT,
+    why        TEXT,
+    changed_by TEXT NOT NULL,
+    changed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_team_rules_history_topic ON team_rules_history(topic, id DESC);
 """
 
 # Separate namespaces let existing PR-only monitors continue to read shared databases.
@@ -641,7 +689,7 @@ CREATE TABLE IF NOT EXISTS {_watch_table_name} (
 
 
 class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin,
-                 MachinesMixin, CompactionsMixin):
+                 MachinesMixin, CompactionsMixin, TeamDocsMixin):
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
     def __init__(self, config: DasteamConfig) -> None:
@@ -910,6 +958,71 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_compactions_created ON compactions(created_at DESC)"
+                )
+            if cur < 60:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS team_mission (
+                        topic      TEXT PRIMARY KEY REFERENCES topics(name),
+                        body       TEXT NOT NULL,
+                        version    INTEGER NOT NULL DEFAULT 1,
+                        updated_by TEXT NOT NULL,
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS team_mission_history (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        topic      TEXT NOT NULL REFERENCES topics(name),
+                        version    INTEGER NOT NULL,
+                        body       TEXT NOT NULL,
+                        changed_by TEXT NOT NULL,
+                        changed_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_team_mission_history_topic ON team_mission_history(topic, version DESC)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS team_rules (
+                        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                        topic       TEXT NOT NULL REFERENCES topics(name),
+                        rule_num    INTEGER NOT NULL,
+                        text        TEXT NOT NULL,
+                        source      TEXT,
+                        added_by    TEXT NOT NULL,
+                        added_at    REAL NOT NULL,
+                        dropped_by  TEXT,
+                        dropped_at  REAL,
+                        drop_reason TEXT,
+                        UNIQUE(topic, rule_num)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_team_rules_topic ON team_rules(topic, rule_num)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS team_rules_history (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        topic      TEXT NOT NULL REFERENCES topics(name),
+                        rule_num   INTEGER NOT NULL,
+                        action     TEXT NOT NULL,
+                        text       TEXT,
+                        source     TEXT,
+                        why        TEXT,
+                        changed_by TEXT NOT NULL,
+                        changed_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_team_rules_history_topic ON team_rules_history(topic, id DESC)"
                 )
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

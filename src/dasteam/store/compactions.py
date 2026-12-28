@@ -145,3 +145,81 @@ class CompactionsMixin:
                 params,
             ).fetchall()
             return [_compaction_dict(r) for r in rows]
+
+    def update_compaction_restore(
+        self,
+        *,
+        session_id: str,
+        restore_size: int | None = None,
+        elapsed_ms: int | None = None,
+        timed_out: bool = False,
+        member: str | None = None,
+        cli: str | None = None,
+        trigger: str = "automatic",
+    ) -> dict[str, Any] | None:
+        """Record `restore_size`, `elapsed_ms`, and `timed_out` for a `compact` hook run.
+
+        Updates the newest compaction row for `session_id` if one exists without a recorded
+        `restore_size`; otherwise inserts a new `compact-hook` compaction row when `member`
+        and `cli` are provided.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise UsageError("session_id must be a non-empty string")
+        restore_sz = _opt_nonneg_int("restore_size", restore_size)
+        elapsed = _opt_nonneg_int("elapsed_ms", elapsed_ms)
+        timed = bool(timed_out)
+
+        with self._tx(write=True) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM compactions
+                WHERE session_id = ? AND restore_size IS NULL
+                ORDER BY id DESC LIMIT 1
+                """,
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                raw_meta = row["metadata_json"]
+                try:
+                    meta = json.loads(raw_meta) if raw_meta else {}
+                except json.JSONDecodeError:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                if elapsed is not None:
+                    meta["restore_elapsed_ms"] = elapsed
+                meta["restore_timed_out"] = timed
+                conn.execute(
+                    """
+                    UPDATE compactions
+                    SET restore_size = ?, metadata_json = ?
+                    WHERE id = ?
+                    """,
+                    (restore_sz, json.dumps(meta, sort_keys=True), int(row["id"])),
+                )
+                updated = conn.execute("SELECT * FROM compactions WHERE id = ?", (int(row["id"]),)).fetchone()
+                return _compaction_dict(updated)
+
+            if not member or not cli:
+                return None
+            member_key, member_disp = validate_agent(member)
+            cli_val = str(cli).strip().lower()
+            trigger_val = str(trigger or "automatic").strip().lower()
+            if trigger_val not in VALID_COMPACTION_TRIGGERS:
+                trigger_val = "automatic"
+            meta = {"source": "compact-hook", "restore_timed_out": timed}
+            if elapsed is not None:
+                meta["restore_elapsed_ms"] = elapsed
+            cur = conn.execute(
+                """
+                INSERT INTO compactions(
+                    member, member_disp, cli, trigger,
+                    summary_size, restore_size, tokens_before, tokens_after,
+                    session_id, step_index, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?, NULL, ?, ?)
+                """,
+                (member_key, member_disp, cli_val, trigger_val, restore_sz, sid, json.dumps(meta, sort_keys=True), now_ts()),
+            )
+            created = conn.execute("SELECT * FROM compactions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _compaction_dict(created)

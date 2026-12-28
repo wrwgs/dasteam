@@ -22,9 +22,11 @@ import json
 import os
 import sys
 import threading
+import time
 from typing import Any
 
 from ..compaction import (
+    COMPACT_HOOK_TIMEOUT_S,
     DEFAULT_SUMMARY_INSTRUCTIONS_TEXT,
     HOOK_STORE_TIMEOUT_S,
     build_restore_block,
@@ -119,7 +121,13 @@ def _extract_summary_size(payload: dict[str, Any]) -> int | None:
     return _extract_int_field(payload, "summary_size", "summarySize")
 
 
-def evaluate_compact(cli: str, payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
+def evaluate_compact(
+    cli: str,
+    payload: dict[str, Any],
+    config: DasteamConfig,
+    *,
+    timeout_s: float = COMPACT_HOOK_TIMEOUT_S,
+) -> dict[str, Any] | None:
     """Handle `SessionStart` (matcher `compact`): return hookSpecificOutput JSON or None."""
     if not _enabled() or cli not in COMPACTION_HOOK_CLIS:
         return None
@@ -131,8 +139,10 @@ def evaluate_compact(cli: str, payload: dict[str, Any], config: DasteamConfig) -
     transcript_path = _extract_transcript_path(payload)
     max_chars = CODEX_MAX_RESTORE_CHARS if cli == "codex" else None
 
-    store = open_store_fast(config, timeout_s=HOOK_STORE_TIMEOUT_S)
+    started = time.monotonic()
+    store = open_store_fast(config, timeout_s=timeout_s)
     try:
+        sess = store.get_session(session_id=sid)
         block = build_restore_block(
             store,
             config,
@@ -141,6 +151,20 @@ def evaluate_compact(cli: str, payload: dict[str, Any], config: DasteamConfig) -
             transcript_path=transcript_path,
             max_chars=max_chars,
         )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if config.compaction.for_cli(cli).record and sess and sess.get("state") == "active":
+            try:
+                store.update_compaction_restore(
+                    session_id=sid,
+                    restore_size=len(block) if block else 0,
+                    elapsed_ms=elapsed_ms,
+                    timed_out=False,
+                    member=str(sess.get("agent_disp") or sess.get("agent") or ""),
+                    cli=cli,
+                    trigger=_extract_trigger(payload),
+                )
+            except Exception:
+                pass
     finally:
         if isinstance(store, LocalStore):
             store.close()
@@ -226,14 +250,47 @@ def evaluate_postcompact(cli: str, payload: dict[str, Any], config: DasteamConfi
             store.close()
 
 
+def _record_compact_timeout(cli: str, payload: dict[str, Any], config: DasteamConfig, elapsed_ms: int) -> None:
+    if not _enabled() or cli not in COMPACTION_HOOK_CLIS:
+        return
+    if not config.compaction.for_cli(cli).record:
+        return
+    sid = _extract_session_id(cli, payload)
+    if not sid:
+        return
+    store = open_store_fast(config, timeout_s=HOOK_STORE_TIMEOUT_S)
+    try:
+        sess = store.get_session(session_id=sid)
+        member = str((sess or {}).get("agent_disp") or (sess or {}).get("agent") or "")
+        store.update_compaction_restore(
+            session_id=sid,
+            restore_size=0,
+            elapsed_ms=elapsed_ms,
+            timed_out=True,
+            member=member or None,
+            cli=cli,
+            trigger=_extract_trigger(payload),
+        )
+    except Exception:
+        pass
+    finally:
+        if isinstance(store, LocalStore):
+            store.close()
+
+
 def run_compaction_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
-    """Read hook stdin JSON, execute compaction hook with a 400 ms limit, always fail open (exit 0)."""
+    """Read hook stdin JSON, execute compaction hook with bounded timeout, always fail open (exit 0).
+
+    `compact` (`SessionStart`) gets 2 s (`COMPACT_HOOK_TIMEOUT_S`); `precompact` and `postcompact`
+    keep 400 ms (`HOOK_STORE_TIMEOUT_S`).
+    """
     result: list[Any] = []
+    timeout_s = COMPACT_HOOK_TIMEOUT_S if event == "compact" else HOOK_STORE_TIMEOUT_S
 
     def evaluate() -> None:
         try:
             if event == "compact":
-                result.append(evaluate_compact(cli, payload, config))
+                result.append(evaluate_compact(cli, payload, config, timeout_s=timeout_s))
             elif event == "precompact":
                 result.append(evaluate_precompact(cli, payload, config))
             elif event == "postcompact":
@@ -246,10 +303,16 @@ def run_compaction_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             return 0
-        # Daemon thread ensures a slow/unreachable store never delays the CLI past 400 ms.
+        started = time.monotonic()
+        # Daemon thread ensures a slow/unreachable store never delays the CLI past timeout_s.
         worker = threading.Thread(target=evaluate, daemon=True)
         worker.start()
-        worker.join(HOOK_STORE_TIMEOUT_S)
+        worker.join(timeout_s)
+        if worker.is_alive():
+            if event == "compact":
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                _record_compact_timeout(cli, payload, config, elapsed_ms)
+            return 0
         if not result or not result[0]:
             return 0
         if event == "compact":
