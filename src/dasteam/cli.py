@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import hook_trust, wake_codex_thread
+from .adapters.compaction_hook import run_compaction_hook_cli
 from .adapters.install import install_cli_integrations
 from .adapters.limits import reply_line
 from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
@@ -137,6 +138,12 @@ def build_parser() -> StrictMetaParser:
     phg.add_argument("cli", choices=tuple(LAUNCH_TOOLS))
     phm = ph_sub.add_parser("md-files", help="PostToolUse hook handler (record .md files written or read)")
     phm.add_argument("cli", choices=MD_HOOK_CLIS)
+    phc = ph_sub.add_parser("compact", help="SessionStart(compact) hook handler (restore member state)")
+    phc.add_argument("cli", choices=("claude",))
+    php = ph_sub.add_parser("precompact", help="PreCompact hook handler (summary instructions)")
+    php.add_argument("cli", choices=("claude",))
+    pho = ph_sub.add_parser("postcompact", help="PostCompact hook handler (record compaction event)")
+    pho.add_argument("cli", choices=("claude",))
 
     pht = ph_sub.add_parser("trust", help="tell which dasteam hooks Codex runs: it skips a hook the user has not trusted")
     pht.add_argument("cli", choices=("codex",))
@@ -234,6 +241,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return run_guard_cli(args.cli, config)
         if args.hook_cmd == "md-files":
             return run_md_files_hook_cli(args.cli, config)
+        if args.hook_cmd in ("compact", "precompact", "postcompact"):
+            return run_compaction_hook_cli(args.hook_cmd, args.cli, config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "tree":  # needs no configuration: it runs wherever a cache is
         scratch_cli.note_alias("dasteam tree gc")

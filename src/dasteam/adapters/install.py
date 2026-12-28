@@ -280,6 +280,20 @@ def _install_hooks_json(
                                   condition="Bash(rm *)")
         statuses.append(guard)
         actions.append(f"{cli} PreToolUse hook {guard} in {hooks_p}")
+        for key, event, matcher in (
+            ("SessionStart", "compact", "compact"),
+            ("PreCompact", "precompact", None),
+            ("PostCompact", "postcompact", None),
+        ):
+            st = _upsert_stop_hook(
+                cfg["hooks"].setdefault(key, []),
+                cli=cli,
+                event=event,
+                hook_cmd=f"{bin_cmd} hook {event} {cli}",
+                matcher=matcher,
+            )
+            statuses.append(st)
+            actions.append(f"{cli} {key} hook {st} in {hooks_p}")
     if cli in LAUNCH_TOOLS:
         guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="subagent-guard",
                                   hook_cmd=guard_command(bin_cmd, cli), matcher="*")
