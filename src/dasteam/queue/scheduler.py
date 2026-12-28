@@ -28,10 +28,11 @@ Core invariants:
   drain is the core-seconds ahead of it on that host (running, bound, and placed earlier in the
   tick, in stage 3's order) over the host's cores, ready the time until the build outputs it needs
   are there, and memory the first predicted end at which admission accepts its memory there; an
-  exact tie goes to the host with more free cores. It is placed again each tick until
-  it starts. Every job has a commit and every shard lies in its job's repositories (submit
-  refuses any other, `checks.submit_refusals`); every shard runs on a worker in a checkout of
-  its job's commit, but an apply row, which runs in the submitter's workspace.
+  exact tie goes to the host with more free cores. It is placed again each tick, of a
+  long backlog in one of `PLACED_WITHIN` plans at least, until it starts. Every job has a
+  commit and every shard lies in its job's repositories (submit refuses any other,
+  `checks.submit_refusals`); every shard runs on a worker in a checkout of its job's commit, but an
+  apply row, which runs in the submitter's workspace.
 - Build outputs per host (a job's `build_hosts` rows, `build_outputs`): a shard placed
   where the outputs of the builds before it are not waits (`host-build`) while they are built
   there, and ages and holds room meanwhile like any other; `PlanResult.host_builds` asks for each
@@ -54,6 +55,7 @@ import bisect
 import collections
 import functools
 import hashlib
+import heapq
 import itertools
 import json
 import math
@@ -1529,6 +1531,12 @@ NOT_THERE_S = 1.0
 # that host may run joins its tail, and how many shards of a tail are simulated at a time (`_Placement`).
 TAIL_S = 600.0
 TAIL_STEP = 32
+# What a plan places anew (docs/scheduling.md, "What a plan places anew"): the shards of a class it
+# places whatever the room, the cap per core free (`QueueConfig.placement_touch_cap`), and the
+# number of plans in a row of which one at least places a waiting shard anew.
+PLACE_LEAST = 64
+PLACE_PER_CORE = 4
+PLACED_WITHIN = 20
 
 
 def builds_without_outputs(job: dict[str, Any]) -> frozenset[str]:
@@ -2468,6 +2476,24 @@ class AgedHold:
     since: float  # when it became the holder there
 
 
+class _KeptEstimates(dict[str | None, PlanEstimate]):
+    """The estimates by worker (`CandidateShard._on`) an earlier plan placed a shard with. Picking
+    refuses the shard by them, and reads them anew before it starts it (`_Plan._pick_worker`)."""
+
+
+@dataclass(frozen=True)
+class LastPlacement:
+    """Where a plan has a shard wait, as the next plan takes it on (`plan(last_placed=...)`)."""
+
+    host: str
+    ready_at: float  # the shard's: another one is another wait (a new attempt), which is placed anew
+    builds_at: float | None  # when the builds it needs are to be on `host`; None: they were there
+    why: str | None  # what it waited for
+    ests: _KeptEstimates  # its estimates, as it was placed
+    placed: dict[str, Any]  # `CandidateShard.placed`, as it was placed
+    plans: int  # how many plans have left it there since
+
+
 @dataclass
 class PlanResult:
     starts: list[CandidateShard] = field(default_factory=list)
@@ -2537,8 +2563,17 @@ class PlanResult:
     # the others, counted by that reason.
     replans: list[tuple[str, str, str, str, str]] = field(default_factory=list)
     replans_other: dict[str, int] = field(default_factory=dict)
-    # For the log only: how many ready shards the placement pass went through.
+    # The ready shards this plan left where an earlier one had placed them (`_Placement._leave`).
+    left: dict[tuple[str, str], CandidateShard] = field(default_factory=dict)
+    # Where each shard placed and not started waits, for the next plan (`plan(last_placed=...)`).
+    waiting_on: dict[tuple[str, str], LastPlacement] = field(default_factory=dict)
+    # For the log only: how many ready shards the placement pass placed, and how many of the ready
+    # times it computed for them had a build missing (`_Placement._ready_s`).
     placed_touched: int = 0
+    ready_missing: int = 0
+    # For the log only: how many shards that wait have no placement although the pass went through them.
+    # None should; one that has is no part of `waiting_on`, so the next plan places it.
+    placed_unknown: int = 0
 
 
 def _pool_conflict(
@@ -3827,6 +3862,9 @@ class _Plan:
             else:
                 admitting.append(w)
 
+        if admitting and isinstance(cand._on, _KeptEstimates):  # it may start: by its estimate now
+            cand._on, cand._loads = {}, {}
+            return self._pick_worker(cand, holds=holds)
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, self.cfg))
             return best, None
@@ -4216,7 +4254,8 @@ class _Placement:
     # host's time as well as the shard's. So a host without the builds must finish the shard sooner by
     # more than it would replay, and once they are asked for the charge is gone: the placement stands
     # until another host is ahead by as much.
-    # Nothing else is kept: an unstarted shard is placed again next tick, a started one never moves.
+    # Nothing else is kept: an unstarted shard is placed again, next tick or in its turn (`run`), a
+    # started one never moves.
     # But the shard room is held for (`_Plan._aged_hold`) stays on the host it is held on, whatever the
     # comparison says, until it loses that host (`_hold_lost_why`): on another one it would wait anew,
     # and the room freed for it would go to others.
@@ -4233,9 +4272,17 @@ class _Placement:
     # without its start being simulated (`tails`): its predicted start is then a lower bound
     # (`_least_s`), marked `least`. Whatever needs that host's work ahead exactly simulates its tail
     # first, in order (`_simulate`), and only as far as it needs: so nothing else a plan decides differs.
+    #
+    # Not every shard is placed anew: of a long backlog a plan starts a few, and the others would go
+    # where they were. Those it leaves (`_leave`, decided by `run`) wait on their last host, where
+    # picking checks them as any other. Their work there counts as work ahead, but is not
+    # simulated: it delays by its core-seconds over the host's cores (`kept_s`, `_behind_s`) what
+    # comes after them and has to wait for room there.
     plan: _Plan
     # For the log only: the host each waiting shard was last placed on (`plan(planned=...)`).
     planned: Mapping[tuple[str, str], str] = field(default_factory=dict)
+    # Where the last plan had each waiting shard wait (`plan(last_placed=...)`).
+    last_placed: Mapping[tuple[str, str], LastPlacement] = field(default_factory=dict)
     # Where the jobs' build outputs are (`build_outputs`).
     host_builds: Callable[[str, str, str], tuple[str, float | None] | None] = field(init=False)
     # Each job's `build_hosts` rows by `(job_id, build_id, host)`, once per plan.
@@ -4258,6 +4305,12 @@ class _Placement:
     memory_walks: dict[str, _MemWalk] = field(default_factory=dict)
     # Per host: the core-seconds of the shards placed on it earlier in this pass, not started (`_is_tail`).
     placed_work: dict[str, float] = field(default_factory=dict)
+    # Per host: the memory of what runs there and was placed there earlier in this pass (`_has_room`).
+    placed_load: dict[str, _MemLoad] = field(default_factory=dict)
+    # Per host: the seconds of the whole host that the shards left there take, of those before the
+    # current one in the order; and when the current one would start there without them (`_behind_s`).
+    kept_s: dict[str, float] = field(default_factory=dict)
+    simulated_s: dict[str, float] = field(default_factory=dict)
     # Per host: its tail, the shards placed there but not simulated yet, in order, each with its `ready_s` (`_simulate`).
     tails: dict[str, collections.deque[tuple[CandidateShard, float]]] = field(default_factory=dict)
     # The placement of each candidate placed.
@@ -4440,7 +4493,70 @@ class _Placement:
         self.ahead[w.host] = self._ahead(w) + e.cores * e.expected_s
         self.placed_work[w.host] = self.placed_work.get(w.host, 0.0) + e.cores * e.expected_s
         self.placed_cores[w.host] = self.placed_cores.get(w.host, 0.0) + e.cores
+        self.placed_load[w.host] = self.placed_load.get(w.host, w.load).plus(load_on(c, w.name, self.plan.cfg))
         self._host_changed(w)
+
+    def _has_room(self, hosts: Iterable[_WorkerState]) -> bool:
+        """Whether one of `hosts` has cores and memory left for a further start this tick, beside what
+        runs there and was placed there: without them admission takes no shard (`_check_admission`)."""
+        return any(w.backpressure is None and w.exclusive_running == 0
+                   and w.cpu_avail > self.placed_cores.get(w.host, 0.0)
+                   and w.avail_room_gib > self.placed_load.get(w.host, w.load).committed_gib for w in hosts)
+
+    def _leave(self, c: CandidateShard) -> bool:
+        """Leave `c` where the last plan had it wait, with its estimates and its reason there; False
+        when it has to be placed anew: that host may not run it any more, or a build it needs failed
+        there or is there no longer."""
+        key = (c.job_id, c.shard_id)
+        last = self.last_placed[key]
+        w = self.workers_by_host.get(last.host)
+        if w is None or w.ineligible_reason(c, None) is not None:
+            return False
+        on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
+        if not on.there:
+            if last.builds_at is None or any(state is not None and state[0] == "failed" for _, _, state, _ in on.steps):
+                return False
+            c.builds_in_s = max(NOT_THERE_S, last.builds_at - self.plan.now)
+            self.start_waits[key] = {"start_why": last.why or "host-build"}
+        c._on, c.target = last.ests, w.host
+        c.placed = self.targets[key] = {**last.placed, "left": last.plans + 1}
+        self.plan.res.left[key] = c
+        e = c.est_on(w.name)
+        work = e.cores * e.expected_s
+        self.ahead[w.host] = self._ahead(w) + work
+        self.placed_work[w.host] = self.placed_work.get(w.host, 0.0) + work
+        self.kept_s[w.host] = self.kept_s.get(w.host, 0.0) + work / w.cpu_budget
+        return True
+
+    def _behind_s(self, w: _WorkerState, c: CandidateShard, start_s: float, ready_s: float) -> float:
+        """The start of `c` on `w`, by the work simulated there `start_s`, behind the shards left there
+        before it as well (`kept_s`): they delay it when it has to wait there for cores or memory,
+        not when it could start now, as none of them does."""
+        self.simulated_s[w.host] = start_s
+        kept_s = self.kept_s.get(w.host, 0.0)
+        if kept_s <= 0.0:
+            return start_s
+        room_s = start_s if start_s > max(ready_s, self._floor_s(w, c)) else self._cores_wait_s(w, c)
+        return start_s if room_s <= 0.0 else max(start_s, room_s + kept_s)
+
+    def _to_place(self, order: list[CandidateShard]) -> set[tuple[str, str]]:
+        """The shards of `order` this plan places anew whatever their class has had: the bound rows
+        (the builds asked for among them), the shard room is held for, those the last plan did not have
+        (new, or in a new attempt); and of the others the ones left longest, so many that each is placed
+        anew in one of `PLACED_WITHIN` plans in a row. The exclusive shard a host drains for needs no
+        rule: it is the first of its class (`_order`)."""
+        holder = self.plan.holder.last
+        always: set[tuple[str, str]] = set() if holder is None else {(holder.job_id, holder.shard_id)}
+        others: list[tuple[int, tuple[str, str]]] = []
+        for c in order:
+            key = (c.job_id, c.shard_id)
+            last = self.last_placed.get(key)
+            if c.target is not None or last is None or last.ready_at != c.ready_at:
+                always.add(key)
+            elif key not in always:
+                others.append((last.plans, key))
+        longest = heapq.nlargest(math.ceil(len(others) / PLACED_WITHIN), others, key=operator.itemgetter(0))
+        return always | {key for _, key in longest} | {key for plans, key in others if plans >= PLACED_WITHIN - 1}
 
     def _cores_wait_s(self, w: _WorkerState, c: CandidateShard) -> float:
         """The wait for `c`'s cores on `w`: 0 when its cores are free now beside what runs there
@@ -4521,6 +4637,7 @@ class _Placement:
         on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
         if on.there:
             return 0.0, {}, 0.0
+        self.plan.res.ready_missing += 1
         done_at: dict[str, float] = {}
         done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
@@ -4660,6 +4777,7 @@ class _Placement:
         if exact or not self.plan._admits_when_empty(c, w):
             self._simulate(w)
         start_s = self._least_s(w, c, ready_s) if self.tails.get(w.host) else self._start_s(w, c, ready_s)
+        start_s = self._behind_s(w, c, start_s, ready_s)
         return start_s, self._run_s(w, c, start_s), ready_s, missing
 
     def _best(
@@ -4724,7 +4842,8 @@ class _Placement:
         `ready_s`), `cpu`, `floor` (a writer, backpressure, an exclusive shard) or `mem`."""
         if ready_s >= start_s:
             return "host-build"
-        if self._cores_wait_s(w, c) >= start_s:
+        cores_s = self._cores_wait_s(w, c)
+        if cores_s >= start_s or (cores_s > 0.0 and cores_s + self.kept_s.get(w.host, 0.0) >= start_s):
             return "cpu"
         return "floor" if self._floor_s(w, c) >= start_s else "mem"
 
@@ -4821,6 +4940,25 @@ class _Placement:
         return {"need_cores": round(row.est_on(w.name).cores, 2),
                 "need_gib": round(load_on(row, w.name, plan.cfg).committed_gib, 2), "not_now": why}
 
+    def waits_on(self) -> dict[tuple[str, str], LastPlacement]:
+        """`PlanResult.waiting_on`, once picking is done."""
+        out: dict[tuple[str, str], LastPlacement] = {}
+        for c in self.plan.pool_cands:
+            key = (c.job_id, c.shard_id)
+            if c.worker is not None or c.spec.get("instance_of"):  # started, or bound
+                continue
+            if c.target is None or c.placed is None:
+                self.plan.res.placed_unknown += 1
+                continue
+            last = self.last_placed[key] if key in self.plan.res.left else None
+            out[key] = LastPlacement(
+                host=c.target, ready_at=c.ready_at,
+                builds_at=self.plan.now + c.builds_in_s if c.builds_in_s > 0.0 else None,
+                why=self.plan.res.blocked_reasons.get(key),
+                ests=c._on if isinstance(c._on, _KeptEstimates) else _KeptEstimates(c._on),
+                placed=c.placed if last is None else last.placed, plans=0 if last is None else last.plans + 1)
+        return out
+
     def _order(self) -> list[CandidateShard]:
         """The candidates in the order they are placed: stage 3's, but the exclusive shard a host drains
         for goes before those the drain holds back (its class or a lower one, `_usable`). They start
@@ -4836,12 +4974,30 @@ class _Placement:
 
     def run(self) -> None:
         """Place the candidates that may start (above): their targets, the builds they ask for,
-        and those no host may run (out of `pool_cands`)."""
+        and those no host may run (out of `pool_cands`). Beside those it places in any case
+        (`_to_place`), it places the first of each class, that is of the shards of one priority class
+        that the same hosts may run: `placement_touch_cap` of them where it is set; else `PLACE_LEAST`,
+        and more while one of those hosts has room left, up to `PLACE_PER_CORE` for each core free. The
+        others it leaves where they are (`_leave`)."""
         unplaceable: set[tuple[str, str]] = set()
-        for c in self._order():
+        order = self._order()
+        to_place = self._to_place(order)
+        cap = self.plan.cfg.placement_touch_cap
+        first = PLACE_LEAST if cap is None else cap
+        if cap is None:
+            cap = max(PLACE_LEAST, math.ceil(PLACE_PER_CORE * sum(w.cpu_avail for w in self.plan.worker_states)))
+        placed_of: dict[tuple[str, ...], int] = {}  # by class: how many of it were placed, but for `to_place`
+        for c in order:
             key = (c.job_id, c.shard_id)
             if key in self.targets:
                 continue
+            if key not in to_place:
+                may_run = [w for w in self.plan.worker_states if w.ineligible_reason(c, None) is None]
+                cls = (c.prio, *(w.host for w in may_run))
+                n = placed_of.get(cls, 0)
+                if (n >= cap or (n >= first and not self._has_room(may_run))) and self._leave(c):
+                    continue
+                placed_of[cls] = n + 1
             self.plan.res.placed_touched += 1
             if c.target is not None:
                 # Bound to its host (an instance row): its work holds that host from here in this
@@ -4891,9 +5047,9 @@ class _Placement:
                 ready_s, missing, replay[w.host] = ready[w.host]
                 if len(hosts) == 1 and self._is_tail(w):
                     # Its builds are asked for only when they bind its start (below): then it is simulated.
-                    in_tail = not missing or ready_s < self._least_s(w, c, 0.0)
+                    in_tail = not missing or ready_s < self._behind_s(w, c, self._least_s(w, c, 0.0), 0.0)
                 if in_tail:
-                    start_s = self._least_s(w, c, ready_s)
+                    start_s = self._behind_s(w, c, self._least_s(w, c, ready_s), ready_s)
                     options[w.host] = (start_s, self._run_s(w, c, start_s), ready_s, missing)
                 else:
                     options[w.host] = self._option(w, c, ready_s, missing, exact=len(hosts) == 1)
@@ -4953,7 +5109,7 @@ class _Placement:
             if in_tail:
                 self.tails.setdefault(best.host, collections.deque()).append((c, ready_s))
             else:
-                self._place_on(best, c, start_s, run_s)
+                self._place_on(best, c, self.simulated_s[best.host], run_s)
             # The builds are asked for only when their outputs bind its start there: while it waits
             # there for cores, a core floor or memory longer, its placement may still change (it is
             # revised every tick), and a build asked for now would be one it does not need. Once
@@ -5032,6 +5188,7 @@ def plan(
     rooms_watched: bool = False,
     last_hold: AgedHold | None = None,
     planned: Mapping[tuple[str, str], str] | None = None,
+    last_placed: Mapping[tuple[str, str], LastPlacement] | None = None,
     fn_ms: dict[str, list[float]] | None = None,
     pin_told: Collection[str] = (),
 ) -> PlanResult:
@@ -5061,6 +5218,9 @@ def plan(
     shard starts (`_Plan._go_on_holding`). None: there was none, or it is not known (a restart).
     `planned`: for the log only, the host each waiting shard was last placed on, by `(job id, shard
     id)`: those placed on another one now are `PlanResult.replans` and `replans_other`. No decision reads it.
+    `last_placed`: where the last plan had each waiting shard wait (`PlanResult.waiting_on`): of a long
+    backlog this one places only some anew and leaves the others there (`_Placement.run`). None: every
+    shard is placed.
     `fn_ms`: for the log only, filled with the time of the plan's longest functions and their parts
     (docs/queue.md, "Host CPU in the tick event"): by name, the wall-clock and this thread's CPU
     milliseconds and the number of calls. No decision reads it.
@@ -5077,7 +5237,7 @@ def plan(
         return p.res
     _timed(fn_ms, "admission", p._admission)
     _timed(fn_ms, "drop_too_large", p._drop_too_large)
-    placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, fn_ms=fn_ms)
+    placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, last_placed or {}, fn_ms=fn_ms)
     _timed(fn_ms, "_Placement.run", placement.run)
     p._note_first_builds()
     held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
@@ -5088,6 +5248,7 @@ def plan(
         p.res.aged_hold, p.res.aged_hold_end = None, p.res.aged_hold_end or (last_hold and "started")
     p._pin_waits(held, shadow_time, pin_told)
     placement.note_asks(held if p.res.aged_hold is not None else None, shadow_time)
+    p.res.waiting_on = placement.waits_on()
     p.res.host_waits = _timed(fn_ms, "host_waits", _host_waits_summary, p.ready_cands, p.worker_states, p.res,
                               p.res.placed, p.host_why, p._usable)
     return p.res

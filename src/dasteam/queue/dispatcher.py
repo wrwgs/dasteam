@@ -55,6 +55,7 @@ from .scheduler import (
     CandidateShard,
     History,
     PlanEstimate,
+    LastPlacement,
     PlanResult,
     RunningShardView,
     WorkerView,
@@ -506,6 +507,9 @@ class Dispatcher:
         # The host each waiting shard was last placed on, for the log only (`_log_replans`). In memory: the
         # first plan after a restart logs none.
         self._planned: dict[tuple[str, str], str] = {}
+        # Where the last plan had each waiting shard wait (`plan(last_placed=...)`); in memory only: the
+        # first plan after a restart places every shard.
+        self._last_placed: dict[tuple[str, str], LastPlacement] = {}
         # The shard the last plan holds room for (`plan(last_hold=...)`). In memory: the first plan after
         # a restart chooses one anew.
         self._aged_hold: AgedHold | None = None
@@ -3522,11 +3526,14 @@ class Dispatcher:
             rooms_watched=st.now - self._rooms_since >= ROOM_WINDOW_S,
             last_hold=self._aged_hold,
             planned=self._planned,
+            last_placed=self._last_placed,
             fn_ms=fn_ms,
             # Read from the store only when a job is pinned.
             pin_told=self._pin_mailed_ids() if any((j["manifest"] or {}).get("pin") for j in st.plan_jobs) else (),
         )
         self._aged_hold = st.plan_res.aged_hold
+        self._last_placed = st.plan_res.waiting_on
+        _timed(fn_ms, "rolls_left", self.estimator.roll_left, st.plan_res.left)
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         for cut in self.estimator.take_clamped():
             self.events.event("est_clamped", st.now, **cut)
@@ -3690,6 +3697,8 @@ class Dispatcher:
             tick_ev["aged_hold_moved"] = st.plan_res.aged_hold_moved
         if st.plan_res.placed_touched:
             tick_ev["placed_touched"], tick_ev["placed_started"] = st.plan_res.placed_touched, len(st.plan_res.starts)
+            tick_ev["placed_left"], tick_ev["ready_missing"] = len(st.plan_res.left), st.plan_res.ready_missing
+            tick_ev["placed_unknown"] = st.plan_res.placed_unknown
         if st.plan_res.mem_waits:
             tick_ev["mem_waits"] = st.plan_res.mem_waits
         if st.plan_res.replans_other:

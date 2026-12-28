@@ -13,8 +13,13 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   the first 50 in the plan's order, each `[job, shard, key family, GiB, host]`
   (`scheduler.PlanResult.mem_waits`; absent when none does); `replans`: the waiting shards planned
   on another machine than before that log no `replan` event, counted by its reasons (absent when
-  none is); `placed_touched`: how many ready shards its placement pass went through (rows
-  bound to a host too), and `placed_started`: how many it started (both absent when there was none); `delivered`: the work delivered over
+  none is); `placed_touched`: how many ready shards its placement pass placed (rows bound to a host
+  too), `placed_left`: how many it left where an earlier one had placed them, `ready_missing`: how many
+  of the ready times it computed had a build missing, `placed_unknown`: how many waiting shards it had no placement of (0 unless
+  the planner has a fault; the next plan places them), and `placed_started`: how many shards it started
+  (all five absent when it placed none); `est`: the source of its estimates (`src`), the model's rolls
+  and their milliseconds (`rolls`, `ms`), the kept rolls asked again (`memo_hits`), and of these those
+  read against the history again since a run was recorded or scored (`reread`); `delivered`: the work delivered over
   the trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
   commands without standards, and both by worker in `by_worker`; see `delivered.py`).
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
