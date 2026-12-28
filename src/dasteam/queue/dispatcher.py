@@ -3686,6 +3686,8 @@ class Dispatcher:
                                        "promised_at": round(st.plan_res.aged_hold.promised_at, 1)}
         if st.plan_res.aged_hold_end is not None:
             tick_ev["aged_hold_end"] = st.plan_res.aged_hold_end
+        if st.plan_res.aged_hold_moved is not None:
+            tick_ev["aged_hold_moved"] = st.plan_res.aged_hold_moved
         if st.plan_res.placed_touched:
             tick_ev["placed_touched"], tick_ev["placed_started"] = st.plan_res.placed_touched, len(st.plan_res.starts)
         if st.plan_res.mem_waits:

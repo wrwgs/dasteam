@@ -176,7 +176,7 @@ class TestAgedHold(unittest.TestCase):
         # The hold for T0 would refuse K1 its cores, and K1 keeps T0 from starting.
         job = _dag(states={"K1": "ready", "T0": "ready"}, build_cores=16)
         next(s for s in job["shards"] if s["shard_id"] == "T0")["ready_at"] = NOW - 900.0
-        res = _plan([job], last_hold=AgedHold("j", "T0", HOST, NOW))
+        res = _plan([job], last_hold=AgedHold("j", "T0", HOST, NOW, NOW))
         self.assertEqual((_started(res), res.aged_hold_for, res.aged_hold_end), (["K1"], None, "outputs-written"))
 
 

@@ -167,6 +167,9 @@ ROOM_WAITS = ("cpu", "mem", "writes", "outputs-read")
 # Those it holds room for (`_Plan._aged_hold`): these, and builds that are not on its host yet. Not
 # `outputs-written`: that shard waits for a build that goes before it, which the room held would refuse.
 HOLD_WAITS = (*ROOM_WAITS, "host-build")
+# How long a holder waits on its host before it may start on another one (`_Plan._start_elsewhere`).
+# Most holders start within seconds: a move before that gives away the room already freed for them.
+HOLD_HOST_S = 300.0
 # The reasons a pinned shard waits for cores or memory on its host (`PlanResult.pin_waits`); `pace`
 # is one of them, as the host then starts others.
 PIN_WAITS = ("cpu", "mem", "aged-hold", "pace")
@@ -2462,6 +2465,7 @@ class AgedHold:
     host: str  # where its room is held
     # When it was expected to start, as predicted when it became the holder. For the log only.
     promised_at: float
+    since: float  # when it became the holder there
 
 
 @dataclass
@@ -2474,6 +2478,10 @@ class PlanResult:
     aged_hold: AgedHold | None = None
     # For the log only: why the last plan's hold ended in this one (`_Plan._go_on_holding`).
     aged_hold_end: str | None = None
+    # For the log only: the holder left its host in this plan: `from`, `to` and `why`, which is why it
+    # lost that host (`_Placement._hold_lost_why`), `waited` (`_Plan._start_elsewhere`), or `unplaced`:
+    # it is on another host although placement did not say that it lost this one.
+    aged_hold_moved: dict[str, str | None] | None = None
     # The hosts (worker names) draining for a waiting exclusive shard this tick.
     draining: list[str | None] = field(default_factory=list)
     # For the log only (no decision reads it): per host, the ready shards it could take, and why
@@ -3257,6 +3265,20 @@ def build_outputs(
 
 
 @dataclass
+class _Holder:
+    """The shard room is held for (`_Plan._aged_hold`), as the phases of one plan hand it on."""
+
+    last: AgedHold | None = None  # the last plan's hold (`plan(last_hold=...)`)
+    # From placement, of the shard of `last`: why it lost the host it holds on (None: it stays
+    # there), and the other hosts that may run it and have its builds.
+    lost_why: str | None = None
+    others: list[_WorkerState] = field(default_factory=list)
+    # Of the shard this plan holds for: the rows on its host of the builds it waits for
+    # (`_Placement.hold`). While they wait, they are the hold (`_Hold`).
+    builds: frozenset[str] = frozenset()
+
+
+@dataclass
 class _Reached:
     """The sizes attempts had reached when their host's memory ended them (`plan(reached=...)`), and
     what follows for where each shard may start."""
@@ -3324,9 +3346,8 @@ class _Plan:
     keys_started: set[tuple[str | None, str]] = field(default_factory=set)
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
-    # The rows there of the builds the held shard waits for (`_Placement.hold`): while they wait,
-    # they are the hold (`_Hold`).
-    held_builds: frozenset[str] = frozenset()
+    # The shard room is held for: the last plan's, and what the phases find of it.
+    holder: _Holder = field(default_factory=_Holder)
     # The accounts' usage (`Accounts.totals`, from `_admission`) and the provisional debits of the
     # starts committed (`_commit`): the fair-share order of placement and picking (`_fair_order`).
     totals: dict[str, dict[str, float]] = field(default_factory=dict)
@@ -3350,6 +3371,7 @@ class _Plan:
         reached: Mapping[tuple[str, str], float] | None = None,
         hosts_away: bool = False,
         rooms_watched: bool = False,
+        last_hold: AgedHold | None = None,
     ) -> _Plan:
         """The state of a plan of `plan`'s arguments, before its first phase."""
         worker_states = [
@@ -3379,7 +3401,8 @@ class _Plan:
         ]
         return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
                    hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
-                   jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away, rooms_watched))
+                   jobs_by_id={job["id"]: job for job in jobs}, holder=_Holder(last_hold),
+                   reached=_Reached(reached or {}, hosts_away, rooms_watched))
 
     @property
     def running_count(self) -> int:
@@ -3892,34 +3915,63 @@ class _Plan:
         """The shard of the last plan's hold `last`, when this plan still holds for it. It is started as
         soon as it may start: the room was freed for it, and shards before it in the fair share
         would take it. The hold also ends (`PlanResult.aged_hold_end`) when its shard no longer is
-        an aged candidate that may hold (it left the queue, no host may run it), is placed on
-        another host than the one its room was held on, waits for something other than room, its
-        builds or its host's backpressure, or when one of a higher class has to hold."""
+        an aged candidate that may hold (it left the queue, no host may run it), lost the host its
+        room was held on (`_Placement._hold_lost_why`), waits for something other than room, its
+        builds or its host's backpressure, or when one of a higher class has to hold. One that has
+        waited there for `HOLD_HOST_S` starts on another host that could start it now."""
         c = next((c for c in aged if (c.job_id, c.shard_id) == (last.job_id, last.shard_id)), None)
         why: str | None
         if c is None or not self._may_hold(c):
             why = "gone"
         elif c.target != last.host:
             why = "host"
+            self.res.aged_hold_moved = {"from": last.host, "to": c.target, "why": self.holder.lost_why or "unplaced"}
         elif any(PRIO_RANK[h.prio] < PRIO_RANK[c.prio] and self._may_hold(h) and self._aged_check(h)[1] in HOLD_WAITS
                  for h in aged):
             why = "class"
         else:
             w, why = self._aged_check(c)
-            if w is None:
-                if why in HOLD_WAITS or why in [x.backpressure for x in self.worker_states if x.host == last.host]:
+            if w is None and (why in HOLD_WAITS
+                              or why in [x.backpressure for x in self.worker_states if x.host == last.host]):
+                w = self._start_elsewhere(c) if self.now - last.since >= HOLD_HOST_S else None
+                if w is None:
                     return c
-            elif any(PRIO_RANK[h.prio] < PRIO_RANK[c.prio] and self._aged_check(h)[0] is w for h in self.pool_cands):
-                return c  # a hold is never against a higher class: that one goes first, `c` when room is left
-            else:
+            if w is not None:
+                if any(PRIO_RANK[h.prio] < PRIO_RANK[c.prio] and self._aged_check(h)[0] is w for h in self.pool_cands):
+                    return c  # a hold is never against a higher class: that one goes first, `c` when room is left
+                if w.host != last.host:
+                    self._move_to(c, w)
+                    self.res.aged_hold_moved = {"from": last.host, "to": w.host, "why": "waited"}
                 self._start_aged(c, w)
                 why = "started"
         self.res.aged_hold_end = why
         return None
 
-    def _aged_hold(self, last: AgedHold | None = None) -> tuple[CandidateShard | None, float]:
-        """Stage 2 (below): go on with the last plan's hold `last`, start the oldest aged shard, or hold
-        for one; the shard held and its shadow time (None, 0.0: none)."""
+    def _start_elsewhere(self, c: CandidateShard) -> _WorkerState | None:
+        """The host where the holder `c` could start now, of those other than its own, None when none
+        could: of several, the one where it would finish first."""
+        key = (c.job_id, c.shard_id)
+        noted = self.host_why.get(key)
+        there = [w for w in self.holder.others if self._aged_check(replace(c, target=w.host, builds_in_s=0.0))[0] is w]
+        if noted is None:
+            self.host_why.pop(key, None)
+        else:
+            self.host_why[key] = noted  # its reasons are those of its own host
+        return min(there, key=lambda w: c.est_on(w.name).expected_s, default=None)
+
+    def _move_to(self, c: CandidateShard, w: _WorkerState) -> None:
+        """Place `c` on `w`, where it starts now, instead of where this plan had placed it."""
+        key = (c.job_id, c.shard_id)
+        c.target, c.builds_in_s = w.host, 0.0
+        c.placed = self.res.placed[key] = {
+            **{k: v for k, v in (c.placed or {}).items() if k != "ready_s"},
+            "host": w.host, "start_s": 0.0, "run_s": _secs(c.est_on(w.name).expected_s)}
+        self.res.blocked_reasons.pop(key, None)
+
+    def _aged_hold(self) -> tuple[CandidateShard | None, float]:
+        """Stage 2 (below): go on with the last plan's hold, start the oldest aged shard, or hold for
+        one; the shard held and its shadow time (None, 0.0: none)."""
+        last = self.holder.last
         # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
         # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
         # only blocking medium/low, never high); low never holds. A shard whose builds are not on
@@ -3955,7 +4007,8 @@ class _Plan:
         self.res.shadow_s = round(shadow_time, 1)
         if last is None or self.res.aged_hold_end is not None:
             assert held.target is not None  # placement gave every candidate its host
-            last = AgedHold(held.job_id, held.shard_id, held.target, self.now + shadow_time)
+            last = AgedHold(held.job_id, held.shard_id, held.target, promised_at=self.now + shadow_time,
+                            since=self.now)
         self.res.aged_hold = last
         return held, shadow_time
 
@@ -4005,7 +4058,7 @@ class _Plan:
         waiting = [c for c in self.pool_cands if c.builds_in_s <= 0.0]  # the others start nowhere yet
         # While the held shard waits for its builds, their rows are the hold (`_first_admitted`).
         rows = {(c.job_id, c.shard_id): self._shadow_time_multi(c) for c in waiting
-                if held is not None and c.job_id == held.job_id and c.shard_id in self.held_builds}
+                if held is not None and c.job_id == held.job_id and c.shard_id in self.holder.builds}
         hold = _Hold(held, shadow_time, rows)
         refused: list[CandidateShard] = []  # those checked before the last start
         while True:
@@ -4164,6 +4217,9 @@ class _Placement:
     # more than it would replay, and once they are asked for the charge is gone: the placement stands
     # until another host is ahead by as much.
     # Nothing else is kept: an unstarted shard is placed again next tick, a started one never moves.
+    # But the shard room is held for (`_Plan._aged_hold`) stays on the host it is held on, whatever the
+    # comparison says, until it loses that host (`_hold_lost_why`): on another one it would wait anew,
+    # and the room freed for it would go to others.
     # Admission's own facts bound the start from below: a shard waits until no running shard writes
     # what it writes in the same landing tree (`_writes_wait`); a host under backpressure (CPU
     # throttling, memory reclaim, swapping, preemption) admits nothing before the first predicted end of its
@@ -4621,6 +4677,18 @@ class _Placement:
             ),
         )
 
+    def _hold_lost_why(self, c: CandidateShard, host: str,
+                       options: Mapping[str, tuple[float, float, float, Any]]) -> str | None:
+        """Why `c`, which holds room on `host`, can start there no more: `gone` (offline, or it
+        may not run it), `drain` (it drains for an exclusive shard), `host-build-failed` (a build it
+        needs failed there) or `mem-never` (its memory does not fit there); None while it can."""
+        if host not in options:
+            return "gone"
+        if not self.plan._usable(self.workers_by_host[host], c):
+            return "drain"
+        _, run_s, ready_s, _ = options[host]
+        return "host-build-failed" if math.isinf(ready_s) else "mem-never" if math.isinf(run_s) else None
+
     def _leaves_build(self, c: CandidateShard, last: str) -> bool:
         """Whether a build `c` needs was asked for or runs on `last`, as this plan found it: when `c`
         moves away, that run may be one no shard uses."""
@@ -4696,22 +4764,9 @@ class _Placement:
 
     def _build_wait_reason(self, c: CandidateShard) -> str:
         """What `c`, whose builds are not on its host, waits for: `cpu`, `mem` or `floor` while its start
-        there waits longer for that than for them (`_start_why`); else `host-build` when every missing
-        frontier build it needs there is already requested or running, else `host-build-not-requested`."""
-        why = self.start_waits.get((c.job_id, c.shard_id), {}).get("start_why", "host-build")
-        if why != "host-build":
-            return str(why)
-        host = c.target
-        missing = self.missing.get((c.job_id, c.shard_id))
-        if host is not None and missing and any((c.job_id, b, host) not in self.in_flight for b in missing):
-            return "host-build-not-requested"
-        return "host-build"
-
-    def _mark_build_waits(self) -> None:
-        """Set each waiting build-dependent candidate's reason (`_build_wait_reason`)."""
-        for c in self.plan.pool_cands:
-            if 0.0 < c.builds_in_s < math.inf:
-                self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = self._build_wait_reason(c)
+        there waits longer for that than for them (`_start_why`); else `host-build`: placement asked
+        for each missing one, as they bind its start."""
+        return str(self.start_waits.get((c.job_id, c.shard_id), {}).get("start_why", "host-build"))
 
     def hold(self, c: CandidateShard) -> None:
         """Room is held for `c` (`_aged_hold`): the builds it lacks on its host are asked for now,
@@ -4725,8 +4780,7 @@ class _Placement:
                  if (c.job_id, b, host) not in self.in_flight}
         if asked:
             self._ask(c, host, asked)
-            self._mark_build_waits()
-        self.plan.held_builds = frozenset(instance_id(b, host) for b in self._builds_before(c.job_id, c.shard_id))
+        self.plan.holder.builds = frozenset(instance_id(b, host) for b in self._builds_before(c.job_id, c.shard_id))
 
     def note_asks(self, held: CandidateShard | None, shadow_s: float) -> None:
         """For the log only: notes on each build this plan asks for on a host what its row there needs, and
@@ -4759,7 +4813,7 @@ class _Placement:
         if why is None and source is not None and source != (src, 0.0):
             why = "host-build"
         if why is None:
-            own = held is not None and held.job_id == job_id and iid in plan.held_builds
+            own = held is not None and held.job_id == job_id and iid in plan.holder.builds
             try:
                 why = plan._aged_check(row, () if held is None or own else ((held, shadow_s),))[1]
             finally:
@@ -4855,6 +4909,12 @@ class _Placement:
                         started.append(w)
                 if started:
                     pick_from = built + started
+            holder = self.plan.holder
+            if holder.last is not None and key == (holder.last.job_id, holder.last.shard_id):
+                holder.lost_why = self._hold_lost_why(c, holder.last.host, options)
+                if holder.lost_why is None:
+                    pick_from = [self.workers_by_host[holder.last.host]]
+                    holder.others = [w for w in hosts if w.host != holder.last.host and options[w.host][2] <= 0.0]
             while True:
                 cost = {h: v[0] + v[1] + replay[h] for h, v in options.items()}
                 best = self._best(pick_from, cost, pending_hosts)
@@ -4996,7 +5056,7 @@ def plan(
         estimate = functools.partial(_timed, fn_ms, "estimates", estimate)
     p = _Plan.of(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now, workers=workers,
                  hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, reached=reached, hosts_away=hosts_away,
-                 rooms_watched=rooms_watched)
+                 rooms_watched=rooms_watched, last_hold=last_hold)
     _timed(fn_ms, "candidates", p._candidates)
     if not p.candidates:
         p.res.aged_hold_end = last_hold and "gone"
@@ -5007,7 +5067,7 @@ def plan(
     placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, fn_ms=fn_ms)
     _timed(fn_ms, "_Placement.run", placement.run)
     p._note_first_builds()
-    held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold, last_hold)
+    held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
     if held is not None:
         placement.hold(held)
     _timed(fn_ms, "_fair_share", p._fair_share, held, shadow_time)
