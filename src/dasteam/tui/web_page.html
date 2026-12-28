@@ -2554,8 +2554,10 @@ function followCard() {
   const n = [...document.querySelectorAll("[data-card]")].find(x => x.dataset.card === card.key);
   if (n) { card.anchor = n; fillCard(n._card(), false); } else if (!card.over) hideCard();
 }
+// A scroll that moves the card's entry (the page, or a box around the entry) closes the card. Any
+// other does not: a chat log or a terminal that follows its output scrolls all the time.
 window.addEventListener("scroll", ev => {
-  if (!card.over && ev.target !== card.box) hideCard();
+  if (!card.over && card.anchor && ev.target.contains(card.anchor)) hideCard();
 }, true);
 // A click on an entry (`onclick: ev => pinCard(ev)` next to its `card`) opens its card and keeps it
 // until a click elsewhere or on the entry again; on touch the tap of `el`'s `card` does it.
