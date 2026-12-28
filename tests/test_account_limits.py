@@ -448,7 +448,7 @@ class TestFigure(unittest.TestCase):
 const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");
 const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms"))[0];
 const el = (tag, attrs) => attrs;
-eval(["age", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "contextFigure"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark, contextFigure };");
+eval(["age", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark };");
 const l = (window, used_percent, scope = null, resets = "Tue Jan 1 09:00") => ({ window, used_percent, scope, resets });
 const f = F.limitFigure([l("5h", 10), l("week", 82.4)]);
 assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue Jan 1 09:00", "limit yellow"]);
@@ -467,13 +467,6 @@ const near = F.limitFigure([l("5h", 96), l("week", 27)]);
 assert.deepEqual([near.text, near.class], ["week 27 % · resets Tue Jan 1 09:00 · ▲ 5h 96 %", "limit red"]);
 assert.deepEqual([79.9, 80, 94.9, 95].map(p => F.limitFigure([l("5h", p, "Big", null)]).class), ["limit", "limit yellow", "limit yellow", "limit red"]);
 assert.equal(F.limitFigure([l("5h", 1, "Big", null)]).text, "5h (Big) 1 %");
-// The context meter beside it: the same colours; the tokens alone where the CLI's compaction point is not known.
-const x = (tokens, compact_at = 367000, about = true, window = 1000000) => { const n = F.contextFigure({ tokens, window, compact_at, about }); return [n.text, n.class, n.title]; };
-assert.deepEqual(x(228000), ["ctx 62%", "ctxfill", "context: 228K tokens now · compacts at about 367K · window 1M"]);
-assert.deepEqual([79999, 80000, 95000, 120000].map(n => x(n, 100000).slice(0, 2)), [["ctx 79%", "ctxfill"], ["ctx 80%", "ctxfill yellow"], ["ctx 95%", "ctxfill red"], ["ctx 100%", "ctxfill red"]]);
-assert.deepEqual(x(255500, 511000, false, null), ["ctx 50%", "ctxfill", "context: 256K tokens now · compacts at 511K"]);
-assert.deepEqual(x(210000, null, true, null), ["ctx 210K", "ctxfill", "context: 210K tokens now"]);
-assert.deepEqual([F.contextFigure(null), F.contextFigure(undefined), F.contextFigure({ tokens: null })], [null, null, null]);
 assert.deepEqual([F.limitFigure([]), F.limitFigure(undefined), F.limitMark([l("5h", 79)])], [null, null, null]);
 assert.equal(F.limitMark([l("5h", 96)]).class, "limitmark red");
 """

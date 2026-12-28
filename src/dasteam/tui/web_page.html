@@ -178,19 +178,6 @@ header h1 .wordmark { display: block; height: 0.85em; width: auto; }
 .live.on .dot { background: var(--green); } .live.off .dot { background: var(--red); }
 .metric { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
 .hostload { min-width: 0; flex-direction: row; gap: 1ch; white-space: nowrap; }
-/* What the members spend, after it; a narrower header drops its levels first, then all of it. */
-#spend > span::before { content: "· "; color: var(--faint); }
-#spend:empty { display: none; }
-@media (max-width: 1400px) { #spend .splevels { display: none; } }
-@media (max-width: 1100px) { #spend { display: none; } }
-#card table.spend { border-collapse: collapse; width: 100%; margin-top: 6px; font-variant-numeric: tabular-nums; }
-#card table.spend :is(th, td) { padding: 1px 0 1px 14px; text-align: right; font-weight: 400; white-space: nowrap; }
-#card table.spend :is(th, td):not(:first-child) { width: 56px; min-width: 56px; }
-#card table.spend :is(th, td):first-child { padding-left: 0; text-align: left; }
-#card table.spend thead th { color: var(--muted); }
-#card table.spend thead th:first-child { color: var(--text); font-weight: 650; }
-#card table.spend tr.sum td { border-top: 1px solid var(--line); font-weight: 600; }
-#card .spnote { margin-top: 8px; color: var(--muted); }
 .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 .metric .value { font-family: var(--mono); font-size: 13px; }
 .bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: var(--free); min-width: 160px; }
@@ -322,7 +309,22 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
 .wmem, .wstale { overflow-wrap: anywhere; }
 .wspark { flex: 0 0 auto; width: 84px; height: 16px; vertical-align: -3px; }
-#machinebody { container-type: inline-size; }
+#machinebody, #tokenbody { container-type: inline-size; }
+/* The Tokens card's table, and its members in a row's hover card. */
+table.tokens { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+table.tokens :is(th, td) { padding: 4px 12px 4px 0; text-align: right; font-weight: 400; white-space: nowrap; }
+table.tokens :is(th, td):first-child { padding-left: 12px; text-align: left; white-space: normal; }
+table.tokens th { font-size: 11px; color: var(--faint); }
+table.tokens tbody tr { border-top: 1px solid var(--line); }
+table.tokens tr.sum { font-weight: 600; } table.tokens tr.sum td { font-weight: inherit; }
+table.tokens tr[data-card]:hover { text-decoration: none; background: var(--chip); }
+.tokennote { padding: 6px 12px 8px; color: var(--muted); font-size: 11px; }
+table.tokens .num { vertical-align: bottom; }
+/* A narrow card gives up the cached column; then a long model name ellipsizes. */
+@container (max-width: 400px) {
+  table.tokens .tcached { display: none; }
+  table.tokens :is(th, td):first-child { width: 100%; max-width: 0; }
+}
 /* The table is as wide as its content (the card's width at most), so the figures sit next to the name instead of
    past a stretched name column. */
 table.mtable { width: max-content; max-width: 100%; border-collapse: collapse; font-size: 11px; }
@@ -860,22 +862,23 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .err { padding: 6px 12px 0; font-size: 14px; }
 
   /* Popup sheets (Queue, PRs, Tasks, Messages, Alerts). */
-  #sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts { display: none; }
+  #sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens { display: none; }
   body[data-popup="queue"] #sec-queue,
   body[data-popup="machines"] #sec-machines,
   body[data-popup="prs"] #sec-prs,
   body[data-popup="tasks"] #sec-tasks,
   body[data-popup="messages"] #sec-messages,
-  body[data-popup="alerts"] #sec-alerts {
+  body[data-popup="alerts"] #sec-alerts,
+  body[data-popup="tokens"] #sec-tokens {
     display: flex; flex-direction: column; position: fixed; z-index: 4;
     left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; margin: 0; overflow: hidden;
     box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
   body[data-popup="machines"] #sec-machines {
     top: auto; max-height: calc(100dvh - max(48px, env(safe-area-inset-top, 0px))); }
-  #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
+  #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2, #sec-tokens > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
-  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, .fcard) > .cbody {
+  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens, .fcard) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
@@ -1457,7 +1460,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #powermenu button.pmitem.armed { color: var(--red); font-weight: 650; background: color-mix(in srgb, var(--red) 12%, transparent); }
 #powermenu button.pmitem:disabled:not(.btn-busy) { opacity: .5; cursor: default; }
 #powermenu button.pmcompact { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; }
-/* The Compact… popover, at the power button (docs/dashboard.md, "Context meter and Compact"). */
+/* The Compact… popover, at the power button (docs/dashboard.md, "Compact"). */
 #compactpop { position: fixed; z-index: 6; display: none; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px; overflow: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; }
 #compactpop.on { display: flex; }
@@ -1590,7 +1593,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <header>
   <h1><svg class="wordmark" role="img" aria-label="DasTeam" viewBox="0 0 444.9 72.9" fill="currentColor" focusable="false"><path d="M48.3 1L34.5 5.8L34.5 5.9C12.9 9.2 7.6 19.9 7.6 25.6C7.6 28.9 9.3 31.4 13.2 31.4C18.3 31.4 18.9 27.3 19.5 23.2C20.4 17.2 23.5 11.9 33.7 10.1L28.9 36.1C26.5 49.1 20.4 61.5 4.3 62.5L1 70.7L30.4 70.7C57.5 70.7 81 53 81 28.7C81 6.8 61.3 4.9 48.9 4.9C48.9 4.9 48.8 4.9 48.8 4.9L49.4 1.8ZM47.9 9.5C59.8 10.5 66.2 15.6 66.2 29.7C66.2 42.3 61.4 51.5 55.4 56.4C48.6 62 40.3 62.1 32.3 62.1L20.5 62.1L20.4 61.5C34.3 54.9 40.5 48.2 43.7 31.5Z"/><path d="M110.9 71.8C117.7 71.8 123.8 66.3 128.2 57.9L128.4 57.9C127.7 62.6 126.9 71.8 136.6 71.8C143.2 71.8 151.4 67.6 158.3 54.1L154.5 51.7C151 57.5 146.6 63.3 143.1 63.3C141.4 63.3 140.9 62 140.9 60.4C140.9 58.6 141.5 56.5 142 54.4L149.6 24L148.2 22.8L140.6 26.4C137.1 24.1 132 22.6 127.8 22.6C118.6 22.6 107.7 29.8 102.8 41.8C97.2 49.1 88 58.2 78.7 63.1L81.5 66.6C88.1 63.2 95 57.8 100.3 52C100.2 53.2 100.1 54.5 100.1 55.8C100.1 66 104 71.8 110.9 71.8ZM131.8 40.6C128.7 51.3 122.6 61.5 117.4 61.5C115 61.5 113.7 59.2 113.7 51.9C113.7 39.8 117.3 29.5 124.2 29.5C127.2 29.5 130.5 31.5 133.3 34.4Z"/><path d="M194.7 21.1C190.3 21.1 186.4 25.2 184.7 30.7C178.8 40.1 163.9 57.8 153.8 63.1L156.6 66.6C164.7 62.5 176.7 50.2 183.9 40C184.7 44.8 187.1 47.7 188.9 49.7L190.5 51.5C192.1 53.3 195.5 56.4 195.5 60.5C195.5 63.6 193.5 66.6 189.1 66.6C182.1 66.6 183.9 58.8 178 58.8C174.9 58.8 172.6 60.9 172.6 64.2C172.6 69.5 178.5 71.8 185.1 71.8C197 71.8 204.4 64.4 204.4 54.2C204.4 48.3 201.9 45.1 198.8 41.7C198.5 41.3 198.1 41 197.8 40.6C195.7 38.4 193.3 35.8 192.7 33.1C197.4 32 200.4 29.8 200.4 26.4C200.4 23.3 198 21.1 194.7 21.1Z"/><path d="M231.2 70.7L245.1 70.7L245.1 16.8L263.8 16.8L263.8 5L212.5 5L212.5 16.8L231.2 16.8Z"/><path d="M293.9 71.9C300.1 71.9 306.2 69.8 311 66.5L306.5 58.5C303 60.6 299.7 61.7 295.9 61.7C289.1 61.7 284.2 58.1 283 50.8L312.2 50.8C312.5 49.7 312.8 47.4 312.8 44.8C312.8 31.9 305.6 22.2 293.1 22.2C280.7 22.2 270 31.7 270 47.2C270 62.7 280.8 71.9 293.9 71.9ZM282.8 42.1C283.9 35.4 288.1 32.4 293.1 32.4C298.7 32.4 301.4 36.2 301.4 42.1Z"/><path d="M334.7 71.9C340.3 71.9 344.9 69.3 349 65.7L349.4 65.7L350.3 70.7L361.2 70.7L361.2 43.4C361.2 29.2 354.7 22.2 342.5 22.2C334.9 22.2 328.1 24.9 322.2 28.4L327 37.1C331.5 34.6 335.7 32.8 340 32.8C345.5 32.8 347.6 35.9 347.9 40.3C328.5 42.3 320.5 47.8 320.5 57.6C320.5 65.8 326.1 71.9 334.7 71.9ZM339.2 61.6C335.8 61.6 333.3 60 333.3 56.7C333.3 52.7 336.9 49.7 347.9 48.3L347.9 57.3C345 59.9 342.7 61.6 339.2 61.6Z"/><path d="M373.7 70.7L387.1 70.7L387.1 38.4C390.8 34.6 393.5 33.5 396.1 33.5C400.1 33.5 402.2 36 402.2 42.9L402.2 70.7L415.5 70.7L415.5 38.4C419.3 34.6 421.9 33.5 424.5 33.5C428.5 33.5 430.6 36 430.6 42.9L430.6 70.7L443.9 70.7L443.9 41.2C443.9 29.4 439 22.2 429.3 22.2C423 22.2 418.9 25.2 413.8 30.3C411.5 25.3 407.3 22.2 400.8 22.2C394 22.2 390 25.6 386 29.5L385.6 29.5L384.6 23.4L373.7 23.4Z"/></svg></h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
-  <div class="metric hostload"><span class="value" id="hostloadvalue">–</span><span class="value" id="spend"></span></div>
+  <div class="metric hostload"><span class="value" id="hostloadvalue">–</span></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
   <button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>
   <div class="hactions">
@@ -1614,6 +1617,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <button type="button" class="mobpill" id="prsbtn" data-open-popup="prs">PRs <span class="pilln" id="prsbtn-n"></span></button>
   <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
   <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
+  <button type="button" class="mobpill" id="tokensbtn" data-open-popup="tokens" hidden>Tokens</button>
 </nav>
 <div class="err" id="err"></div>
 <div class="store-outage" id="store-outage" role="alert" hidden></div>
@@ -1631,6 +1635,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <section id="sec-machines"><h2>Machines <span class="count" id="machinecount"></span><button type="button" class="cardclose" data-close-card="machines" title="Close the card" aria-label="Close the Machines card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="machinebody"></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="cardclose" data-close-card="alerts" title="Close the card" aria-label="Close the Alerts card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="cardclose" data-close-card="messages" title="Close the card" aria-label="Close the Messages card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-tokens"><h2>Tokens <span class="mwin extra" id="tokenspan"><button type="button" data-span="hour">last hour</button><button type="button" data-span="today">today</button></span><button type="button" class="cardclose" data-close-card="tokens" title="Close the card" aria-label="Close the Tokens card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="tokenbody"></div><div class="hgrip" title="drag to size the card"></div></section>
 </div>
 <div id="layoutline" hidden></div>
 <div id="dragchip" hidden></div>
@@ -1672,7 +1677,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, openJobs: new Set(), modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: null, openJobs: new Set(), modelWin: "hour", tokenSpan: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -1795,7 +1800,7 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
+const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], tokens: [340, 80], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : String(id).startsWith("prompt:") ? "prompt" : id];
 // A card whose body fills its height (a terminal, a file view, a prompt.md editor) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
@@ -1805,7 +1810,7 @@ const cardOwn = id => id === "file" || String(id).startsWith("file:") || String(
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The cards `[web] layout` can name, in the order the page lists them (layoutShown), and the columns of
 // a page without the Team card, whose palette would add the others.
-const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
+const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts", "tokens"]];
 // What the default arrangement places (owner, 12-27): the Team card; its palette adds the others.
 const LAYOUT_PLACED = [["team"]];
 const termId = (topic, key) => `term:${topic}/${key}`;
@@ -1912,15 +1917,16 @@ function layoutShow(rec, id, height, opener, onPage = () => true) {
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
 // keeping their places, and those shown that are not placed come in (layoutShow, next to their
 // opener when `openers` names one: card id to the opener's id); a column left empty goes
-// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. Two kinds
+// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule. Three kinds
 // of card not shown stay where they are, in the arrangement, off the page (layoutOnPage): an open
 // terminal card (its team not shown, a shell's host offline, a reload before its team's first
 // snapshot), and a tab's own card (cardOwn), which only the tab that shows it takes out
-// (layoutLeave), so that tabs sharing the record agree on it whatever each shows.
+// (layoutLeave), so that tabs sharing the record agree on it whatever each shows; and the Tokens card,
+// which goes and comes with the tokens (renderTokens).
 function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
   const want = new Set(shown), open = new Set(rec.open);
-  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id)) layoutHide(rec, id);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id) && id !== "tokens") layoutHide(rec, id);
   layoutTidy(rec, false);
   const onPage = col => layoutOnPage(rec.cols.find(c => c.id === col), want);
   for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id], onPage);
@@ -2032,7 +2038,7 @@ function layoutForget(rec, ids) {
 }
 // The palette's cards (docs/dashboard.md, "The palette"): every card but Team, which a user closes and adds; each
 // is on the page once. In the palette's order, with the name its button says.
-const CARD_PALETTE = [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"]];
+const CARD_PALETTE = [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"], ["tokens", "Tokens"]];
 // The palette's cards a user closed (`closed`, their ids; no such field while there is none, so a record
 // saved before the palette reads and saves as it was).
 const layoutClosed = rec => rec.closed || [];
@@ -2643,13 +2649,9 @@ function renderHeader(s) {
   value.title = ["Used now by running jobs", ...use.map(u => `${u.name}: ${line(u)}`)].join("\n");
 }
 
-// What the members' tokens cost at API list prices (`tokens`, a row per member and model: for `hour`, the
-// last 60 minutes, and `today` its `[in, cached, written, out]`, and `hour_usd` and `today_usd`, null for
-// a model without a price, whose tokens are then in no sum of dollars).
-function usd(x) {
-  return x === 0 ? "0" : x < 0.995 ? x.toFixed(2) : x < 9.95 ? x.toFixed(1) : String(Math.round(x));
-}
-const levelText = l => l == null ? "L?" : "L" + l;
+// The Tokens card: what the members' tokens would cost at API list prices (`tokens`, a row per member and
+// model: for `hour`, the last 60 minutes, and `today` its `[in, cached, written, out]`, and `hour_usd` and
+// `today_usd`, null for a model without a price, whose tokens are then in no sum of dollars).
 // The rows added up by `key(row)`, over `span`: `{ key, usd, tokens, unpriced }`, in the order they come;
 // `unpriced` says that some of it is without a price, and `usd` is null when all of it is.
 function spendBy(rows, span, key) {
@@ -2663,32 +2665,38 @@ function spendBy(rows, span, key) {
   }
   return [...sums.values()];
 }
-const spendLevels = (rows, span) => spendBy(rows, span, r => r.level ?? null).sort((a, b) => (b.key ?? -1) - (a.key ?? -1));
-const usdCell = s => (s.usd == null ? "unpriced" : "$" + usd(s.usd) + (s.unpriced ? " +?" : ""));
-function spendCard(rows) {
-  const table = (title, span) => {
-    const line = (name, s, cls) => el("tr", { class: cls }, el("td", {}, name), el("td", { text: usdCell(s) }), s.tokens.map(n => el("td", { text: tokenText(n) })));
-    const [total] = spendBy(rows, span, () => ""), free = spendBy(rows.filter(r => r[span + "_usd"] == null), span, r => r.model || "unknown model");
-    return total && el("table", { class: "spend" },
-      el("thead", {}, el("tr", {}, [title, "cost", "in", "cached", "written", "out"].map(t => el("th", { text: t })))),
-      el("tbody", {}, spendLevels(rows, span).map(s => line(levelText(s.key), s)), line("total", total, "sum"),
-        free.map(s => line(nameToken(s.key), s, "muted"))));
-  };
-  const top = spendBy(rows, "hour", r => r.member).filter(s => s.usd != null).sort((a, b) => b.usd - a.usd).slice(0, 5);
-  return [table("Last hour", "hour"), table("Today", "today"),
-    top.length ? el("table", { class: "spend" }, el("thead", {}, el("tr", {}, ["Top members, last hour", "cost"].map(t => el("th", { text: t })))),
-      el("tbody", {}, top.map(s => el("tr", {}, el("td", {}, nameToken(s.key)), el("td", { text: usdCell(s) }))))) : null,
-    el("div", { class: "spnote", text: "API list prices; not what a subscription is billed" })];
+// A table of such sums, the highest cost first and those without a price last, at most `limit`;
+// `attrs(sum)`: its row's.
+function tokenTable(head, sums, limit, attrs = () => null, total = null) {
+  const line = (s, a) => el("tr", a, el("td", {}, nameToken(s.key)), el("td", { text: tokenText(s.tokens[0] + s.tokens[2]) }),
+    el("td", { class: "tcached", text: tokenText(s.tokens[1]) }), el("td", { text: tokenText(s.tokens[3]) }),
+    el("td", { title: !s.unpriced ? null : s.usd == null ? "no list price for this model" : "without the models that have no list price",
+               text: s.usd == null ? "–" : "~$" + s.usd.toFixed(2) }));
+  sums.sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1) || b.tokens[3] - a.tokens[3]);
+  return el("table", { class: "tokens" },
+    el("thead", {}, el("tr", {}, [head, "in", "cached", "out", "~cost"].map(t => el("th", { scope: "col", class: t === "cached" ? "tcached" : null, text: t })))),
+    el("tbody", {}, sums.slice(0, limit).map(s => line(s, attrs(s))), total ? line(total, { class: "sum" }) : null));
 }
-// `$38/h · L8 30 · L7 6`: the last hour's cost, then each level's; `+?` when some of it has no price.
-function renderSpend(s) {
-  const rows = (s.tokens || []).filter(r => inTopic(r.topic)), [total] = spendBy(rows, "hour", () => "");
-  if (!total) return replace("spend");
-  const levels = spendLevels(rows, "hour").filter(l => l.usd != null);
-  replace("spend", el("span", { tabindex: "0", card: ["spend", () => spendCard(rows)] }, `$${usd(total.usd || 0)}`,
-    total.unpriced ? el("small", { class: "muted", text: "+?" }) : null, "/h",
-    el("span", { class: "splevels", text: levels.map(l => ` · ${levelText(l.key)} ${usd(l.usd)}`).join("") })));
+// The card is on the page, and in the palette, only while the team shown has tokens: without any it is as
+// if `[web] layout` did not name it, and layoutReconcile keeps its place.
+function renderTokens(s) {
+  const rows = (s.tokens || []).filter(r => inTopic(r.topic)), span = ui.tokenSpan, model = r => r.model || "unknown model";
+  const has = Object.values(s.ui?.layout || {}).flat().includes("tokens") && rows.some(r => [...r.hour, ...r.today].some(n => n > 0));
+  layoutHas[has ? "add" : "delete"]("tokens");
+  document.getElementById("tokensbtn").hidden = !has;
+  if (!has && activePopup === "tokens") setPopup(null);
+  for (const b of document.querySelectorAll("#tokenspan button")) {
+    b.classList.toggle("on", b.dataset.span === span);
+    b.setAttribute("aria-pressed", String(b.dataset.span === span));
+  }
+  const [total] = spendBy(rows, span, () => "total");
+  const members = key => tokenTable("top members", spendBy(rows.filter(r => model(r) === key), span, r => ui.topic ? r.member : `${r.topic}/${r.member}`), 5);
+  replace("tokenbody", total ? tokenTable("model", spendBy(rows, span, model), Infinity, m => ({ tabindex: "0", card: ["tokens:" + m.key, () => members(m.key)],
+      onfocus: ev => { if (ev.currentTarget.matches(":focus-visible")) showCard(ev.currentTarget); }, onblur: () => leaveCard() }), total)
+      : el("div", { class: "empty", text: "no tokens in the last hour" }),
+    el("div", { class: "tokennote", text: "Approximate: API list prices, not a bill." }));
 }
+document.getElementById("tokenspan").addEventListener("click", ev => { if (ev.target.dataset.span) { ui.tokenSpan = ev.target.dataset.span; render(); } });
 
 function renderFilters(s) {
   const topics = new Set();
@@ -3440,22 +3448,14 @@ function limitFigure(limits, ageS = null, stale = false) {
     text: stale ? `${body} (${ageText} old)` : body,
   });
 }
-// How near a member's context is to the point where its CLI compacts by itself (`x`, the chat stream's
-// `context`: `tokens`, `compact_at`, `about` when that is the CLI's default and not seen, `window`), as
-// `ctx 62%` with the account limit's colours, or the tokens alone (`ctx 510K`) where the point is not
-// known; null when the CLI reports nothing. The numbers are its tooltip.
 function tokenText(n) {
   return n < 1000 ? String(n) : n < 999500 ? Math.round(n / 1000) + "K" : String(Math.round(n / 1e5) / 10) + "M";
 }
+// A member's context in words (the chat stream's `context`: `tokens`, `compact_at`, `about` when that is the
+// CLI's default and not seen, `window`): the tooltip of the Compact popover's figure.
 function contextText(x) {
   return [tokenText(x.tokens) + " tokens now", x.compact_at ? "compacts at " + (x.about ? "about " : "") + tokenText(x.compact_at) : "",
     x.window ? "window " + tokenText(x.window) : ""].filter(Boolean).join(" · ");
-}
-function contextFigure(x) {
-  if (!x || typeof x.tokens !== "number") return null;
-  const pct = x.compact_at ? Math.min(100, Math.floor(100 * x.tokens / x.compact_at)) : null;
-  return el("span", { class: ("ctxfill " + (pct === null ? "" : limitClass({ used_percent: pct }))).trim(),
-    title: "context: " + contextText(x), text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits, stale = false) {
@@ -3557,16 +3557,16 @@ function memberEntry(r, fold, s, parent) {
     el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
-// level as three small words, how near its context is to compacting (contextFigure), and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
+// level as three small words, and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
-  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale, c.context]);
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale]);
   if (c.headKey !== key) {
     c.headKey = key;
     c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
     const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
-    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[contextFigure(c.context), limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
     c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
   }
   c.row = r;
@@ -5198,6 +5198,11 @@ function cardGlyph(name) {
     alerts: [  // a bell
       ["path", { d: "M4 11V7.25a4 4 0 0 1 8 0V11l1.25 1.5H2.75Z" }],
       ["path", { d: "M6.75 14a1.4 1.4 0 0 0 2.5 0" }],
+    ],
+    tokens: [  // a stack of coins
+      ["ellipse", { cx: "8", cy: "4.25", rx: "5.25", ry: "2.25" }],
+      ["path", { d: "M2.75 4.25v7.5c0 1.25 2.35 2.25 5.25 2.25s5.25-1 5.25-2.25v-7.5" }],
+      ["path", { d: "M2.75 8c0 1.25 2.35 2.25 5.25 2.25S13.25 9.25 13.25 8" }],
     ],
     rendered: [  // an eye
       ["path", { d: "M1.25 8S3.75 3.5 8 3.5 14.75 8 14.75 8 12.25 12.5 8 12.5 1.25 8 1.25 8Z" }],
@@ -8898,7 +8903,7 @@ function termSetView(c, view, remember) {
     }
   }
 }
-// Compact… (docs/dashboard.md, "Context meter and Compact"): the CLI's own `/compact`, entered as the composer enters a prompt, with
+// Compact… (docs/dashboard.md, "Compact"): the CLI's own `/compact`, entered as the composer enters a prompt, with
 // one optional line of what to keep where the adapter's `compact` says the CLI takes it. It is entered
 // only between turns and while the CLI asks nothing: a CLI may refuse it in a turn, and its Enter would
 // answer a question. Until then it is a `held` message of this page, which a click takes back; it is
@@ -9111,10 +9116,7 @@ function termChatApply(c, msg) {
     termHold(c, false);
   }
   if (msg.reset) { termChatReset(c); c.chatSynced = true; }
-  if ("context" in msg) {
-    c.context = msg.context && typeof msg.context === "object" ? msg.context : null;
-    if (c.row && typeof termHeaderLine === "function") termHeaderLine(c, c.row);
-  }
+  if ("context" in msg) c.context = msg.context && typeof msg.context === "object" ? msg.context : null;
   if (Array.isArray(msg.events) && msg.events.length) {
     if (!c.chatEvents) c.chatEvents = [];
     const shown = Boolean(c.chatFlow && c.chatPane && !c.chatPane.hidden);
@@ -10781,7 +10783,6 @@ function render() {
   if (!s.roster) return;
   applySettings(s.ui);
   renderHeader(s);
-  section("spend", [s.tokens], () => renderSpend(s));
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), (s.managed || []).map(t => t.topic), s.archived_topics, s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("machines", [s.queue, s.host, s.machine_series], () => renderMachines(s));
@@ -10795,6 +10796,7 @@ function render() {
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
+  section("tokens", [s.tokens, ui.tokenSpan], () => renderTokens(s));
   section("questions", [s.questions, s.tasks, Math.floor(s.t / 60)], () => renderQuestions(s));
   layoutUpdate();  // after the settings, the terminals and the questions: the cards shown follow them
   const mp = s.queue.model && s.queue.model.panel;
