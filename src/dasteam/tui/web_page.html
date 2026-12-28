@@ -2807,7 +2807,8 @@ function machineDisk(w) {
 // Available memory's hover: its total and, where the dispatcher knows it, the room the queue has in it.
 function machineAvailTitle(w) {
   const parts = [w.mem_total_gib != null ? `of ${gib(w.mem_total_gib)}` : null,
-                 w.avail_room_gib != null ? `room ${gib(w.avail_room_gib)}` : null].filter(Boolean);
+                 w.avail_room_gib != null ? `room ${gib(w.avail_room_gib)}` : null,
+                 w.mem_kernel_slab_gib != null ? `kernel slab ${gib(w.mem_kernel_slab_gib)} reclaimable` : null].filter(Boolean);
   return parts.length ? parts.join(" · ") : null;
 }
 

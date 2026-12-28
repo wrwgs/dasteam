@@ -83,6 +83,9 @@ class HostMetrics:
     # Memory admission may count on: available memory without reclaimable slab, which the
     # kernel may give back far slower than page cache. Defaults to mem_avail_gib.
     mem_headroom_gib: float | None = None
+    # The kernel's own reclaimable slab, shown only. A container's cgroup counts none where the kernel
+    # does not account its memory per cgroup (`cgroup.memory=nokmem`), so this is the whole kernel's.
+    mem_kernel_slab_gib: float | None = None
 
     def __post_init__(self) -> None:
         if self.mem_headroom_gib is None:
@@ -116,6 +119,7 @@ class HostMetrics:
             "mem_cache_gib": _round_opt(self.mem_cache_gib),
             "mem_slab_gib": _round_opt(self.mem_slab_gib),
             "mem_headroom_gib": _round_opt(self.mem_headroom_gib),
+            "mem_kernel_slab_gib": _round_opt(self.mem_kernel_slab_gib),
         }
 
 
@@ -139,6 +143,7 @@ def machine_metric_fields(metrics: HostMetrics, disk: DiskSpace | None) -> dict[
         "mem_avail_gib": round(metrics.mem_avail_gib, 2),
         "mem_headroom_gib": round(headroom, 2),
         "mem_slab_gib": _round_opt(metrics.mem_slab_gib),
+        "mem_kernel_slab_gib": _round_opt(metrics.mem_kernel_slab_gib),
         "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
         "disk_free_bytes": disk.free if disk else None,
         "disk_total_bytes": disk.total if disk else None,
@@ -296,6 +301,7 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
         cache = mi["Active(file)"] + mi["Inactive(file)"]
     slab = mi.get("SReclaimable")
     headroom = max(0.0, avail - (slab or 0.0))
+    kernel_slab = slab
     if cg is not None:
         tot = min(tot, cg["limit"]) if tot else cg["limit"]
         avail = min(avail, cg["avail"])
@@ -310,6 +316,7 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
         "free": free,
         "cache": cache,
         "slab": slab,
+        "kernel_slab": kernel_slab,
         "headroom": headroom,
     }
 
@@ -809,6 +816,7 @@ class HostSampler:
             mem_cache_gib=mem["cache"],
             mem_slab_gib=mem["slab"],
             mem_headroom_gib=mem["headroom"],
+            mem_kernel_slab_gib=mem.get("kernel_slab"),
         )
 
 
