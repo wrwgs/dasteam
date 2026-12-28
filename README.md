@@ -29,46 +29,23 @@ DasTeam in action:
 
 ## Install
 
-Pick one of three ways. The first two set up a workspace for one or more repositories, given as `OWNER/REPO`, a Git URL or a local path, with its own DasTeam install, state and CLI settings.
-
-### In a directory on your machine
-
-For most users. Everything goes into one directory, and your home configuration is not changed. You need macOS or Linux, Python 3.11+, `git`, `tmux` and at least one agent CLI.
-
-```bash
-git clone https://github.com/wrwgs/dasteam.git ~/my-team/dasteam
-~/my-team/dasteam/scripts/create-workspace ~/my-team OWNER/app OWNER/library
-```
-
-Then [start the daemons and the team](docs/workspace.md#start-the-daemons-and-the-team). All options, the layout and removal: [docs/workspace.md](docs/workspace.md).
-
-### In Docker
-
-The same workspace, with the agents, their jobs and your repositories inside one container. You need Docker Engine 28+, `git` and Python 3.11+.
+Clone the repository, start your agent CLI in it (`claude`, `codex`, `agy` or `grok`), and ask:
 
 ```bash
 git clone https://github.com/wrwgs/dasteam.git
-dasteam/scripts/create-docker-workspace my-team OWNER/app OWNER/library
+cd dasteam
+claude "Install DasTeam on this machine. Show me the options first."
 ```
 
-Then [log in and start the team](docs/docker-workspace.md#log-in-and-start-the-team). All options, isolation and removal: [docs/docker-workspace.md](docs/docker-workspace.md).
+The agent reads this repository's instructions, looks at your machine and proposes the ways to install that fit it: a workspace in one directory, the same in Docker, or for your whole account. You choose; it installs, checks that it works, and shows you the dashboard's link.
 
-### For your whole account
+You need macOS or Linux, Python 3.11+, `git`, and one agent CLI, signed in.
 
-Makes DasTeam available to every CLI session you start, in any directory. Requires Python 3.11+ (no other dependencies; `psutil` optional). The sections below continue from this install.
-
-```bash
-git clone https://github.com/wrwgs/dasteam.git ~/dasteam
-~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
-```
-
-This puts `dasteam`, `msg` and `queue` on your `PATH` and installs the `team` and `queue` skills, the Stop hook for each CLI, the SubagentStart/SubagentStop hooks for Claude Code and Codex and the SessionStart registration hook for `agy`, their PreToolUse hook that refuses a sub-agent without a brief or registration ([docs/team.md](docs/team.md)), and Claude Code's that refuses `rm` on a relative path after `cd`. `--cli claude|codex|agy|grok` installs one CLI's integration. Codex runs its hooks only after you trust them: start `codex` and review them; `dasteam hook trust codex` tells which it runs. Grok Build uses `$GROK_HOME` when set, else `~/.grok`; to migrate from the Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new).
-
-State lives in `$DASTEAM_HOME` (default `~/.local/share/dasteam/`): the database `state.db`, logs, artifacts and `config.toml`. A user config at `~/.config/dasteam/config.toml` is read first; the home's own `config.toml` overrides it. Everything in it is optional.
-
-Shared installs across hosts, a decoupled `--prefix`, and the store server for hosts on another kernel are in [docs/deployment.md](docs/deployment.md).
+**By hand:** [docs/install.md](docs/install.md) is the guide the agent follows. The details of each way are in [docs/workspace.md](docs/workspace.md), [docs/docker-workspace.md](docs/docker-workspace.md) and [docs/deployment.md](docs/deployment.md).
 
 ## Start
+
+This and the sections below are what you do once DasTeam is installed, whichever way you chose. In a workspace, first run `. ./env.sh` in its directory, and start the CLIs there; in Docker, open a [shell in the container](docs/docker-workspace.md#log-in-and-start-the-team), where the daemons already run.
 
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a topic
@@ -135,6 +112,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | Page | What it covers |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Goals, the problems that drove them, the architecture and the decisions with their reasons |
+| [docs/install.md](docs/install.md) | Installing: the guide an agent follows, from probing the machine to checking and removing the install |
 | [docs/workspace.md](docs/workspace.md) | A self-contained workspace on one machine: the script, the layout, starting a team, removal |
 | [docs/docker-workspace.md](docs/docker-workspace.md) | The same workspace inside a Docker container |
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |
