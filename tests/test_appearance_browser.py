@@ -1168,11 +1168,11 @@ const snapshot = {
           mem_total_gib: 64.0, mem_headroom_gib: 20.0, mem_slab_gib: 4.0, mem_avail_gib: 24.0,
           disk_summary: "100g/500g free", swap_out_mib_s: 2048, pressure_level: "normal" },
   queue: { name: "default", running: 0, ready: 0, delivered: null, mem: { shards: 3.5, services: 2, local: 6.5, rest: 28, slab: 4 },
-           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0, cpu_meas: 1, cpu_budget: 4 },
+           workers: [{ name: "dashboard", queue: "default", machine: "dashboard", online: true, running: 0, cpu_meas: 1, cpu_budget: 4, jobs: [] },
                      { name: "worker-b", queue: "default", machine: "worker-b-host", online: true, running: 0,
                        draining: true, commit: "f9abcd123456", checkouts: { ready: 1, checkouts: 3, limit: 8 },
                        backpressure: "cpu_throttled", backpressure_words: "CPU throttled", backpressure_glyph: "◔",
-                       busy_cores: 2, cores_effective: 8, cpu_meas: 2.5, cpu_used: 3.0, cpu_budget: 4,
+                       busy_cores: 2, cores_effective: 8, jobs: [{ id: "j1", shards: 1, cores: 2.5, mem_gib: 4.5 }], cpu_meas: 2.5, cpu_used: 3.0, cpu_budget: 4,
                        mem_used_gib: 10, mem_headroom_gib: 22, mem_slab_gib: 0, mem_avail_gib: 40, avail_room_gib: 32,
                        queue_priv_gib: 4, services_mem_gib: { http: 1 }, local_mem_gib: 2, disk_summary: "50g/100g free",
                        containment: "cgroup", capabilities: ["lean", "cargo"], host: "cargo.example", seen_t: 1999 }],
@@ -1212,8 +1212,8 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
           "the dashboard worker is not duplicated");
-    check(await page.locator("#hostloadvalue").textContent() === "25% CPU · 20G free"
-          && await page.locator("header .metric").count() === 1, "header keeps only compact dashboard load");
+    check(await page.locator("#hostloadvalue").textContent() === "2.5 cores, 4.5G used"
+          && await page.locator("header .metric").count() === 1, "header keeps only the running jobs' total");
     const summary = await page.locator("#machinebody").textContent();
     for (const part of ["1/4c", "24G", "3/4c", "40G", "f9abcd1", "100g", "50g"])
       check(summary.includes(part), "missing summary " + part);

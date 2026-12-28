@@ -103,6 +103,34 @@ class TestWebHeader(unittest.TestCase):
         self.assertEqual(ui_settings({"team": "Perf"})[0]["team"], "perf")
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_header_sums_what_running_jobs_use(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const value = { textContent: "", title: "" };
+const document = { getElementById: () => value };
+const setText = (id, t) => { value.textContent = t; };
+eval(page.match(/^const gib = .*$/m)[0].replace("const ", "var "));
+eval((page.match(/^function machineUse\(workers\) \{.*?^\}/ms) || [""])[0]);
+eval(page.match(/^function renderHeader\(s\) \{.*?^\}/ms)[0]);
+// The host's own load is not what the header says; a held or queued job is on no worker.
+const host = { cpu_busy_pct: 87, mem_headroom_gib: 31 };
+const jobs = [{ id: "queued", mem_gib: 50, cpu_cores: 4 }, { id: "held", mem_gib: 9 }];
+renderHeader({ host, jobs, queue: { workers: [
+  { name: "a", queue: "default", cpu_admitted: 40, jobs: [{ cores: 6.25, mem_gib: 3.5 }, { cores: null, mem_gib: null }] },
+  { name: "a", queue: "other", jobs: [{ cores: 1, mem_gib: 1 }] },
+  { name: "b", queue: "default", jobs: [{ cores: 23.75, mem_gib: 85.5 }] },
+  { name: "c", queue: "default", online: false, jobs: [{ cores: 99, mem_gib: 99 }] },
+] } });
+assert.equal(value.textContent, "31 cores, 90G used");
+assert.deepEqual(value.title.split("\n").slice(1), ["a: 7.3 cores, 4.5G used", "b: 24 cores, 86G used"]);
+renderHeader({ host, queue: { workers: [{ name: "a", jobs: [{ cores: 1, mem_gib: 0 }] }] } });
+assert.equal(value.textContent, "1 core, 0.0G used");
+renderHeader({ host, queue: { workers: [] } });
+assert.equal(value.textContent, "–");
+""", str(PAGE)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_team_select_scales_and_preserves_open_choice(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
