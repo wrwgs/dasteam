@@ -6769,12 +6769,13 @@ async function renderFile(fc, anchor = null, opts = {}) {
   }
   // The line view is highlighted by the file's language (its extension or name), up to HL_MAX.
   let html = null;
+  const tmCompiled = fc.res && fc.res.highlight ? tmRememberGrammar(fc.card, fc.res.highlight) : null;
   if (fc.text.length <= HL_MAX && fileLangHint(fc.path)) {
     try {
       const hl = await loadHighlight();
       if (seq !== fc.seq) return;
       const lang = fileLang(hl, fc.path);
-      if (lang) html = hlSplit(hl.highlight(fc.text, { language: lang, ignoreIllegals: true }).value).slice(0, lines.length);
+      if (lang) html = hlSplit(highlightWithTm(hl, fc.text, lang, tmCompiled)).slice(0, lines.length);
     } catch (e) { html = null; }  // shown plain
   }
   if (seq !== fc.seq) return;
@@ -6980,7 +6981,7 @@ function loadMarkdown() {
       const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => {
         lang = (lang || "").toLowerCase();
         if (!hljs.getLanguage(lang)) return "";
-        try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) { return ""; }
+        try { return highlightWithTm(hljs, code, lang, tmGrammarForCard(null)); } catch (e) { return ""; }
       } });
       md.core.ruler.push("dasteam", mdMark);
       return md;
@@ -7049,7 +7050,7 @@ function createQuestionMarkdown(mdFactory, hl) {
   const qmd = mdFactory({ html: false, linkify: true, breaks: true, highlight: (code, lang) => {
     lang = (lang || "").toLowerCase();
     if (!hl || !hl.getLanguage(lang)) return "";
-    try { return hl.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) { return ""; }
+    try { return highlightWithTm(hl, code, lang, tmGrammarForCard(null)); } catch (e) { return ""; }
   } });
   qmd.disable("image");
   qmd.core.ruler.push("dasteam-question", mdQuestionMark);
@@ -7262,6 +7263,104 @@ function HL_MOVE(hljs) {
       { className: "meta", begin: /#\[/, end: /\]/ },
     ],
   };
+}
+// Optional project-neutral TextMate (*.tmLanguage.json) overlay applied on top of HL_LEAN.
+function tmEscHtml(s) {
+  return String(s).replace(/[&<>"']/g, ch => (
+    ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === '"' ? "&quot;" : "&#39;"
+  ));
+}
+function tmScopeClass(scope) {
+  if (typeof scope !== "string") return null;
+  const s = scope.trim().toLowerCase();
+  if (!/^[a-z0-9._-]+$/.test(s)) return null;
+  if (s === "keyword" || s.startsWith("keyword.")) return "hljs-keyword";
+  if (s === "storage.type" || s.startsWith("storage.type.")) return "hljs-type";
+  if (s === "storage" || s.startsWith("storage.")) return "hljs-keyword";
+  if (s === "support.type" || s.startsWith("support.type.")) return "hljs-type";
+  if (s === "support" || s.startsWith("support.")) return "hljs-built_in";
+  if (s === "constant.numeric" || s.startsWith("constant.numeric.")) return "hljs-number";
+  if (s === "constant" || s.startsWith("constant.")) return "hljs-literal";
+  if (s === "comment" || s.startsWith("comment.")) return "hljs-comment";
+  if (s === "string.regexp" || s.startsWith("string.regexp.")) return "hljs-regexp";
+  if (s === "string" || s.startsWith("string.")) return "hljs-string";
+  if (s === "entity.name.type" || s.startsWith("entity.name.type.")) return "hljs-type";
+  if (s === "entity" || s.startsWith("entity.")) return "hljs-title";
+  return null;
+}
+function compileTmGrammar(grammar) {
+  if (!grammar || typeof grammar !== "object" || !Array.isArray(grammar.patterns)) return null;
+  const rules = [];
+  for (const p of grammar.patterns.slice(0, 500)) {
+    if (!p || typeof p !== "object" || typeof p.match !== "string" || !p.match || p.match.length > 512) continue;
+    const cls = tmScopeClass(p.name);
+    if (!cls) continue;
+    try { rules.push({ re: new RegExp(p.match, "g"), cls }); } catch (e) { /* skip invalid/unsupported regex */ }
+  }
+  if (!rules.length) return null;
+  return { scopeName: typeof grammar.scopeName === "string" ? grammar.scopeName : "", fileTypes: Array.isArray(grammar.fileTypes) ? grammar.fileTypes : [], rules };
+}
+function applyTmOverlay(html, compiled) {
+  if (!compiled || !compiled.rules || !compiled.rules.length || !html) return html;
+  const unesc = s => s.replace(/&(?:lt|gt|quot|amp|#39|#x27);/g, m => (
+    m === "&lt;" ? "<" : m === "&gt;" ? ">" : m === "&quot;" ? '"' : m === "&amp;" ? "&" : "'"
+  ));
+  let depth = 0, out = "";
+  for (const tok of String(html).split(/(<span[^>]*>|<\/span>)/)) {
+    if (!tok) continue;
+    if (tok.startsWith("<span")) { depth++; out += tok; continue; }
+    if (tok === "</span>") { if (depth > 0) depth--; out += tok; continue; }
+    if (depth > 0) { out += tok; continue; }
+    const raw = unesc(tok);
+    const hits = [];
+    for (let ri = 0; ri < compiled.rules.length; ri++) {
+      const { re, cls } = compiled.rules[ri];
+      re.lastIndex = 0;
+      let m, guard = 0;
+      while ((m = re.exec(raw)) !== null && guard++ < 2000) {
+        if (m[0].length === 0) { re.lastIndex++; continue; }
+        hits.push({ start: m.index, end: m.index + m[0].length, ri, cls });
+      }
+    }
+    if (!hits.length) { out += tok; continue; }
+    hits.sort((a, b) => a.start - b.start || a.ri - b.ri || (b.end - b.start) - (a.end - a.start));
+    let pos = 0;
+    for (const h of hits) {
+      if (h.start < pos) continue;
+      if (h.start > pos) out += tmEscHtml(raw.slice(pos, h.start));
+      out += `<span class="${h.cls}">${tmEscHtml(raw.slice(h.start, h.end))}</span>`;
+      pos = h.end;
+    }
+    if (pos < raw.length) out += tmEscHtml(raw.slice(pos));
+  }
+  return out;
+}
+function highlightWithTm(hl, code, lang, compiled) {
+  if (!hl || !hl.getLanguage(lang)) return "";
+  const html = hl.highlight(code, { language: lang, ignoreIllegals: true }).value;
+  if (!compiled || (lang !== "lean" && lang !== "lean4")) return html;
+  try { return applyTmOverlay(html, compiled); } catch (e) { return html; }
+}
+const tmGrammars = new Map();
+const tmMemberGrammars = new Map();
+let tmLastGrammar = null;
+function tmRememberGrammar(card, grammar) {
+  const compiled = compileTmGrammar(grammar);
+  if (!compiled) return null;
+  if (compiled.scopeName) tmGrammars.set(compiled.scopeName, compiled);
+  tmLastGrammar = compiled;
+  if (card && card.name) {
+    const key = `${(card.topic || "").toLowerCase()}/${card.name}`;
+    tmMemberGrammars.set(key, compiled);
+  }
+  return compiled;
+}
+function tmGrammarForCard(card) {
+  if (card && card.name) {
+    const key = `${(card.topic || "").toLowerCase()}/${card.name}`;
+    if (tmMemberGrammars.has(key)) return tmMemberGrammars.get(key);
+  }
+  return tmLastGrammar;
 }
 // A click on a link is the page's alone: a CLI that turned on mouse reporting would otherwise get
 // it too (xterm.js reports the press before it activates the link), and act on it first. The link
