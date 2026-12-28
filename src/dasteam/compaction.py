@@ -14,6 +14,7 @@ from typing import Any
 
 from .adapters.base import detect_cli_session
 from .config import DasteamConfig
+from .offers import format_offers, format_offers_date
 from .store.client import RemoteStore, open_store
 from .store.db import LocalStore
 from .store.team_docs import TEAM_MISSION_INLINE_LIMIT, TEAM_RULES_INLINE_LIMIT
@@ -265,16 +266,6 @@ def _render_creation_section(
     return f"2. Created with:\n{prompt}"
 
 
-def _render_offers_section(
-    store: Any,
-    sess: dict[str, Any],
-    member_rec: dict[str, Any] | None,
-) -> str:
-    """Hook point for Track C (`offers` / `coordinator`). Returns '' when no offers are recorded."""
-    _ = (store, sess, member_rec)
-    return ""
-
-
 def _render_mission_section(
     store: Any,
     topic: str,
@@ -469,6 +460,24 @@ def _render_watches_section(store: Any, agent_key: str) -> str:
     return "\n".join(lines)
 
 
+def _render_offers_section(store: Any, agent_key: str, topics: list[str]) -> str:
+    """Render live sub-agent offers from the member record (section 3)."""
+    topic = topics[0] if topics else None
+    info = store.member_offers(agent=agent_key, topic=topic) if hasattr(store, "member_offers") else None
+    if not info or info.get("offers") is None:
+        return (
+            "Sub-agents offered: none recorded.\n"
+            "Your creation message's numbers stand until someone sets them."
+        )
+    offers_text = format_offers(info["offers"])
+    date_str = format_offers_date(info.get("offers_updated_at"))
+    when = f" (last changed {date_str})" if date_str else ""
+    return (
+        f"Sub-agents offered{when}: {offers_text}\n"
+        "These numbers replace any in your creation message."
+    )
+
+
 def _render_status_section(sess: dict[str, Any]) -> str:
     status = _safe_title(sess.get("status"), limit=300)
     return f"Last status: {status or '(none)'}"
@@ -571,7 +580,7 @@ def build_restore_block(
                     cli=eff_cli,
                 )
             elif part == "offers" and not is_subagent:
-                offers_text = _render_offers_section(store, sess, member_rec)
+                offers_text = _render_offers_section(store, agent_key, topics)
             elif part == "mission":
                 mission_full, mission_short = _render_mission_section(
                     store,

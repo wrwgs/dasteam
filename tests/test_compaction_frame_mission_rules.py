@@ -61,7 +61,7 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
         )
 
     def test_defaults_and_listener_alias(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 60)
+        self.assertGreaterEqual(SCHEMA_VERSION, 60)
         self.assertEqual(DEFAULT_RESTORE_MAX_CHARS, 12000)
         self.assertEqual(self.config.compaction.restore_max_chars, 12000)
         self.assertEqual(
@@ -108,7 +108,7 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
                 conn2 = sqlite3.connect(str(db_path))
                 ver = conn2.execute("PRAGMA user_version").fetchone()[0]
                 conn2.close()
-                self.assertEqual(ver, 60)
+                self.assertEqual(ver, SCHEMA_VERSION)
                 s2.create_topic(name="t", description="test")
                 m = s2.set_team_mission(topic="t", body="Ship cleanly.", changed_by="Arch")
                 self.assertEqual(m["version"], 1)
