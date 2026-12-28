@@ -3372,21 +3372,22 @@ function limitFigure(limits) {
   return el("span", { class: ("limit " + cls).trim(), title: "account limits: " + limits.map(limitText).join("; "),
     text: limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "") });
 }
-// How full a member's context is (`x`, the chat stream's `context`: `tokens`, `window`, `compact_at`), as
-// `ctx 62%` with the account limit's colours, or the tokens alone (`ctx 510K`) where the CLI names no
-// window; null when it reports nothing. The numbers are its tooltip.
+// How near a member's context is to the point where its CLI compacts by itself (`x`, the chat stream's
+// `context`: `tokens`, `compact_at`, `about` when that is the CLI's default and not seen, `window`), as
+// `ctx 62%` with the account limit's colours, or the tokens alone (`ctx 510K`) where the point is not
+// known; null when the CLI reports nothing. The numbers are its tooltip.
 function tokenText(n) {
   return n < 1000 ? String(n) : n < 999500 ? Math.round(n / 1000) + "K" : String(Math.round(n / 1e5) / 10) + "M";
 }
 function contextText(x) {
-  return tokenText(x.tokens) + (x.window ? " of " + tokenText(x.window) : "") + " tokens";
+  return [tokenText(x.tokens) + " tokens now", x.compact_at ? "compacts at " + (x.about ? "about " : "") + tokenText(x.compact_at) : "",
+    x.window ? "window " + tokenText(x.window) : ""].filter(Boolean).join(" · ");
 }
 function contextFigure(x) {
   if (!x || typeof x.tokens !== "number") return null;
-  const pct = x.window ? Math.min(100, Math.floor(100 * x.tokens / x.window)) : null;
+  const pct = x.compact_at ? Math.min(100, Math.floor(100 * x.tokens / x.compact_at)) : null;
   return el("span", { class: ("ctxfill " + (pct === null ? "" : limitClass({ used_percent: pct }))).trim(),
-    title: "context: " + contextText(x) + (x.compact_at ? "; compacted automatically at " + tokenText(x.compact_at) : ""),
-    text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
+    title: "context: " + contextText(x), text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits) {
@@ -3487,7 +3488,7 @@ function memberEntry(r, fold, s, parent) {
     el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
-// level as three small words, how full its context is (contextFigure), and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
+// level as three small words, how near its context is to compacting (contextFigure), and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
@@ -8875,7 +8876,7 @@ function compactOpen(c) {
   const notes = [how.text ? "" : "This CLI takes no text on what to keep.", how.answers ? who + " also acts on this text once it has compacted." : "",
     c.chatWorking || c.chatWaiting ? compactWaitText(c) + "." : ""].filter(Boolean).join(" ");
   x.box.replaceChildren(
-    el("div", { class: "cpop-head" }, el("span", { text: "Compact " + who }), c.context ? el("span", { class: "cpop-fill", text: contextText(c.context) }) : null),
+    el("div", { class: "cpop-head" }, el("span", { text: "Compact " + who }), c.context ? el("span", { class: "cpop-fill", title: contextText(c.context), text: tokenText(c.context.tokens) + " tokens" }) : null),
     ...[input, notes ? el("div", { class: "cpop-note", text: notes }) : null].filter(Boolean),
     el("div", { class: "cpop-row" }, el("button", { type: "button", text: "Cancel", onclick: () => compactClose(true) }), go));
   x.box.setAttribute("aria-label", "Compact " + who);

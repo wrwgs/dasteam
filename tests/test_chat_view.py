@@ -21,7 +21,6 @@ from dasteam.adapters.chat import (
     AgyChatParser,
     CHAT_ADAPTERS,
     CLAUDE_CHAT_ADAPTER,
-    ContextMeter,
     agy_find_transcript,
     agy_read_full_checkpoint,
     claude_find_transcript,
@@ -115,53 +114,72 @@ class TestChatAdapterSeam(unittest.TestCase):
         self.assertEqual(CLAUDE_CHAT_ADAPTER.input["edit"], {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True})
 
     def test_context_meter_claude(self) -> None:
-        meter = ContextMeter(CLAUDE_CHAT_ADAPTER.read_context)
+        meter = CLAUDE_CHAT_ADAPTER.make_meter()
 
-        def reply(model: str, new: int, read: int, wrote: int, **extra: object) -> dict:
-            return {"type": "assistant", **extra, "message": {"model": model, "content": [], "usage": {
+        def at(minute: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_790_000_000 + minute * 60))
+
+        def reply(model: str, new: int, read: int, wrote: int, minute: float = 0, **extra: object) -> dict:
+            return {"type": "assistant", "timestamp": at(minute), **extra, "message": {"model": model, "content": [], "usage": {
                 "input_tokens": new, "cache_read_input_tokens": read, "cache_creation_input_tokens": wrote, "output_tokens": 9}}}
 
-        def boundary(trigger: str, before: int = 367000) -> dict:
-            return {"type": "system", "subtype": "compact_boundary",
-                    "compactMetadata": {"trigger": trigger, "preTokens": before, "postTokens": 49000}}
+        def boundary(trigger: str, before: int, minute: float) -> dict:
+            return {"type": "system", "subtype": "compact_boundary", "timestamp": at(minute),
+                    "compactMetadata": {"trigger": trigger, "preTokens": before, "postTokens": 49000, "durationMs": 120000}}
 
         self.assertIsNone(meter.value())
-        meter.feed(boundary("manual"))  # no reply in view yet: the window is not known
-        self.assertIsNone(meter.value())
         meter.feed(reply("claude-opus-5-6", 2, 300000, 500))
-        self.assertEqual(meter.value(), {"tokens": 300502, "window": 1_000_000, "compact_at": None})
+        usual = {"tokens": 300502, "window": 1_000_000, "compact_at": 367000, "about": True}
+        self.assertEqual(meter.value(), usual)
         # Sub-agents' replies, the CLI's own error replies and records without usage say nothing.
         meter.feed(reply("claude-opus-5-6", 2, 5, 5, isSidechain=True))
         meter.feed(reply("<synthetic>", 0, 0, 0))
         meter.feed({"type": "user", "message": {"content": "hi"}})
-        self.assertEqual(meter.value()["tokens"], 300502)
-        meter.feed(boundary("auto"))
-        self.assertEqual(meter.value(), {"tokens": 49000, "window": 1_000_000, "compact_at": 367000})
-        meter.feed(boundary("manual", 900000))
-        meter.feed(boundary("auto", 267000))  # an idle session, compacted early
-        self.assertEqual(meter.value()["compact_at"], 367000)
-        # A model whose window is not known: no figure.
+        self.assertEqual(meter.value(), usual)
+        # Neither a `/compact` nor the compaction of an idle session is the point where a full one is
+        # compacted; the fill they leave is known all the same.
+        meter.feed(boundary("manual", 900000, 3))
+        meter.feed(boundary("auto", 267000, 56))
+        self.assertEqual(meter.value(), {"tokens": 49000, "window": 1_000_000, "compact_at": 367000, "about": True})
+        meter.feed(reply("claude-opus-5-6", 2, 190000, 0, 60))
+        meter.feed(boundary("auto", 192000, 63))
+        self.assertEqual(meter.value(), {"tokens": 49000, "window": 1_000_000, "compact_at": 192000, "about": False})
+        meter.feed(boundary("auto", 191000, 64))  # the largest is kept
+        self.assertEqual(meter.value()["compact_at"], 192000)
+        # A model whose window is not known: the tokens alone, until a compaction is seen.
         for model in ("claude-opus-4-6", "claude-opus-50", "other"):
+            meter = CLAUDE_CHAT_ADAPTER.make_meter()
             meter.feed(reply(model, 2, 5, 5))
-            self.assertIsNone(meter.value(), model)
+            self.assertEqual(meter.value(), {"tokens": 12, "window": None, "compact_at": None, "about": True}, model)
+        meter.feed(boundary("auto", 180000, 1))
+        self.assertEqual(meter.value()["compact_at"], 180000)
 
     def test_context_meter_codex_and_agy(self) -> None:
-        meter = ContextMeter(CHAT_ADAPTERS["codex"].read_context)
+        meter = CHAT_ADAPTERS["codex"].make_meter()
         info = {"total_token_usage": {"total_tokens": 900000}, "last_token_usage": {"total_tokens": 129200}, "model_context_window": 258400}
         meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": info}})
         meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": None}})
-        self.assertEqual(meter.value(), {"tokens": 129200, "window": 258400, "compact_at": None})
+        self.assertEqual(meter.value(), {"tokens": 129200, "window": 258400, "compact_at": 232560, "about": True})
         meter.feed({"type": "compacted", "payload": {"message": ""}})
         self.assertIsNone(meter.value())
 
-        meter = ContextMeter(CHAT_ADAPTERS["agy"].read_context)
-        meter.feed({"type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 508800})
+        meter = CHAT_ADAPTERS["agy"].make_meter()
+        response = {"type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 98800}
+        meter.feed(response)
         meter.feed({"type": "GENERIC", "content": "x"})
-        self.assertEqual(meter.value(), {"tokens": 510000, "window": None, "compact_at": None})
+        self.assertEqual(meter.value(), {"tokens": 100000, "window": None, "compact_at": 513000, "about": True})
+        # One that was asked for says nothing of where the CLI compacts by itself.
+        meter.feed({"type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact the PRs\n</USER_REQUEST>"})
         meter.feed({"type": "CHECKPOINT", "content": "# Resuming"})
         self.assertIsNone(meter.value())
+        meter.feed(response)
+        self.assertEqual(meter.value()["compact_at"], 513000)
+        meter.feed({"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 510000})
+        meter.feed({"type": "CHECKPOINT", "content": "# Resuming"})
         meter.feed({"type": "PLANNER_RESPONSE", "content": "no counts"})
         self.assertIsNone(meter.value())
+        meter.feed(response)
+        self.assertEqual(meter.value(), {"tokens": 100000, "window": None, "compact_at": 511000, "about": False})
 
     def test_find_transcript_and_security_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

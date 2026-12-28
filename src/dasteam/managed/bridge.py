@@ -1918,8 +1918,8 @@ class Bridge:
         last_waiting: tuple[bool, str | None] | None = None
         initialized = False
         parser = adapter.make_parser()
-        meter = ContextMeter(adapter.read_context)
-        last_context: dict[str, int | None] | None = None
+        meter = adapter.make_meter()
+        last_context: dict[str, Any] | None = None
         refresh_at = 0.0
 
         def send_chat(payload: dict[str, Any]) -> bool:
@@ -1973,7 +1973,7 @@ class Bridge:
                             reset = True
                             # Read again from the start: the parser's pairing state starts again too.
                             parser = adapter.make_parser()
-                            meter = ContextMeter(adapter.read_context)
+                            meter = adapter.make_meter()
                             pending_questions.clear()
                             offset = 0
                             skipping_line = False

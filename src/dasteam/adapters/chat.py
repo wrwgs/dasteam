@@ -493,7 +493,7 @@ class ChatAdapter:
       whether a line of text after it says what to keep, and whether the CLI also answers that text
       once it has compacted; or None. The page enters it only between turns.
 
-    `read_context(rec)` says what one record tells of the context's fill (`ContextMeter`), or None.
+    `make_meter()` returns a `ContextMeter`, which reads the context's fill from the same records.
     """
 
     cli: str
@@ -501,7 +501,7 @@ class ChatAdapter:
     find_transcript: Callable[[str | None, str | None], Path | None]
     make_parser: Callable[[], ChatParser]
     input: Mapping[str, Any]
-    read_context: Callable[[dict[str, Any]], dict[str, Any] | None]
+    make_meter: Callable[[], ContextMeter]
 
 
 def _count(value: Any) -> int | None:
@@ -510,36 +510,31 @@ def _count(value: Any) -> int | None:
 
 
 class ContextMeter:
-    """How full a session's context is, from the records of its transcript, read in order.
+    """How near a session is to the point where its CLI compacts by itself, from the records of its
+    transcript, read in order; each CLI has its own `feed`.
 
-    A CLI's `read_context(rec)` returns what the record says: `tokens` (in the context now; None: no
-    longer known), `window` (the model's), `compact_at` (the fill at which the CLI compacted by
-    itself; the largest is kept, since a CLI may also compact an idle session early) and `compacted` (`tokens` is what a compaction left)."""
+    `tokens` is what the context holds now (None: not known), `window` the model's, `seen` the largest
+    fill at which the transcript shows the CLI compacting by itself, and `usual` where the CLI does so
+    by default, for as long as none is seen."""
 
-    def __init__(self, read: Callable[[dict[str, Any]], dict[str, Any] | None]) -> None:
-        self._read = read
-        self._tokens: int | None = None
-        self._window: int | None = None
-        self._compact_at: int | None = None
+    def __init__(self) -> None:
+        self.tokens: int | None = None
+        self.window: int | None = None
+        self.seen: int | None = None
+        self.usual: int | None = None
 
     def feed(self, rec: dict[str, Any]) -> None:
-        got = self._read(rec)
-        if got is None:
-            return
-        self._tokens = got.get("tokens")
-        if got.get("compacted"):
-            # Without an earlier reply in view the model, and so its window, is not known.
-            if self._window is None:
-                self._tokens = None
-        else:
-            self._window = got.get("window")
-        self._compact_at = max(got.get("compact_at") or 0, self._compact_at or 0) or None
+        raise NotImplementedError
 
-    def value(self) -> dict[str, int | None] | None:
-        """`{tokens, window, compact_at}` for the page, the last two None when not known; None: no figure."""
-        if self._tokens is None:
+    def compacted_at(self, tokens: int | None) -> None:
+        self.seen = max(tokens or 0, self.seen or 0) or None
+
+    def value(self) -> dict[str, Any] | None:
+        """`{tokens, window, compact_at, about}` for the page, `about` when `compact_at` is the
+        default and not seen; None: no figure."""
+        if self.tokens is None:
             return None
-        return {"tokens": self._tokens, "window": self._window, "compact_at": self._compact_at}
+        return {"tokens": self.tokens, "window": self.window, "compact_at": self.seen or self.usual, "about": self.seen is None}
 
 
 _CLAUDE_EXIT_RE = re.compile(r"\AExit code (\d+)\b")
@@ -732,7 +727,7 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
 
 # The context window by model family: the transcript names the model and not its window. From Claude
 # Code's model configuration page (2026-12): these run with 1M by default. The 4.6 models have 1M only
-# through a `[1m]` suffix that the transcript leaves out, so they, like any other model, have no figure.
+# through a `[1m]` suffix that the transcript leaves out, so theirs, like any other model's, is not known.
 # A session with CLAUDE_CODE_DISABLE_1M_CONTEXT=1 has 200k, which the transcript does not say either.
 _CLAUDE_WINDOWS = {
     "claude-fable-5": 1_000_000,
@@ -742,6 +737,11 @@ _CLAUDE_WINDOWS = {
     "claude-sonnet-5": 1_000_000,
     "claude-haiku-5-5": 1_000_000,
 }
+# Where Claude Code compacts these by default (the same page; 366k to 372k in transcripts).
+_CLAUDE_COMPACTS_AT = 367_000
+# It also compacts a session left idle, at any fill: some 54 minutes after the last reply, where a full
+# context is compacted within minutes. The record does not say which it was.
+_CLAUDE_IDLE_S = 30 * 60
 
 
 def _claude_window(model: Any) -> int | None:
@@ -750,29 +750,38 @@ def _claude_window(model: Any) -> int | None:
     return next((n for family, n in _CLAUDE_WINDOWS.items() if model == family or model.startswith(family + "-")), None)
 
 
-def claude_read_context(rec: dict[str, Any]) -> dict[str, Any] | None:
-    """The context's fill from a reply's `message.usage` (new, cache-read and cache-written input
-    tokens), and from a compaction's `compactMetadata`."""
-    if rec.get("isSidechain"):
-        return None
-    if rec.get("type") == "system" and rec.get("subtype") == "compact_boundary":
-        meta = rec.get("compactMetadata")
-        meta = meta if isinstance(meta, dict) else {}
-        return {
-            "tokens": _count(meta.get("postTokens")),
-            "compact_at": _count(meta.get("preTokens")) if meta.get("trigger") == "auto" else None,
-            "compacted": True,
-        }
-    msg = rec.get("message")
-    if rec.get("type") != "assistant" or not isinstance(msg, dict) or msg.get("model") == "<synthetic>":
-        return None
-    usage = msg.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    parts = [_count(usage.get(k)) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
-    window = _claude_window(msg.get("model"))
-    known = window is not None and parts[0] is not None
-    return {"tokens": sum(n or 0 for n in parts) if known else None, "window": window}
+class ClaudeContextMeter(ContextMeter):
+    """From a reply's `message.usage` (new, cache-read and cache-written input tokens) and a
+    compaction's `compactMetadata`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._replied: float | None = None
+
+    def feed(self, rec: dict[str, Any]) -> None:
+        if rec.get("isSidechain"):
+            return
+        ts = _iso_ts(rec.get("timestamp"))
+        if rec.get("type") == "system" and rec.get("subtype") == "compact_boundary":
+            meta = rec.get("compactMetadata")
+            meta = meta if isinstance(meta, dict) else {}
+            self.tokens = _count(meta.get("postTokens"))
+            took_s = (_count(meta.get("durationMs")) or 0) / 1000
+            idle = ts is not None and self._replied is not None and ts - took_s - self._replied >= _CLAUDE_IDLE_S
+            if meta.get("trigger") == "auto" and not idle:
+                self.compacted_at(_count(meta.get("preTokens")))
+            return
+        msg = rec.get("message")
+        if rec.get("type") != "assistant" or not isinstance(msg, dict) or msg.get("model") == "<synthetic>":
+            return
+        self._replied = ts or self._replied
+        usage = msg.get("usage")
+        new = _count(usage.get("input_tokens")) if isinstance(usage, dict) else None
+        if new is None:
+            return
+        self.tokens = new + sum(_count(usage.get(k)) or 0 for k in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+        self.window = _claude_window(msg.get("model"))
+        self.usual = _CLAUDE_COMPACTS_AT if self.window else None
 
 
 CLAUDE_CHAT_ADAPTER = ChatAdapter(
@@ -793,7 +802,7 @@ CLAUDE_CHAT_ADAPTER = ChatAdapter(
         # Documented: `/compact [instructions]`.
         "compact": {"command": "/compact", "text": True, "answers": False},
     },
-    read_context=claude_read_context,
+    make_meter=ClaudeContextMeter,
 )
 
 
@@ -1008,19 +1017,25 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def codex_read_context(rec: dict[str, Any]) -> dict[str, Any] | None:
-    """The context's fill from a `token_count` event: the last request's tokens and the model's
-    window. A compaction leaves it unknown until the next one."""
-    if rec.get("type") == "compacted":
-        return {"tokens": None, "compacted": True}
-    payload = rec.get("payload")
-    if rec.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
-        return None
-    info = payload.get("info")
-    last = info.get("last_token_usage") if isinstance(info, dict) else None
-    if not isinstance(last, dict):
-        return None  # only the account's limits
-    return {"tokens": _count(last.get("total_tokens")), "window": _count(info.get("model_context_window")) or None}
+class CodexContextMeter(ContextMeter):
+    """From a `token_count` event: the last request's tokens and the model's window, 90 % of which is
+    the default limit. A compaction leaves the fill unknown until the next one; its record does not say
+    whether the CLI compacted by itself."""
+
+    def feed(self, rec: dict[str, Any]) -> None:
+        if rec.get("type") == "compacted":
+            self.tokens = None
+            return
+        payload = rec.get("payload")
+        if rec.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
+            return
+        info = payload.get("info")
+        last = info.get("last_token_usage") if isinstance(info, dict) else None
+        if not isinstance(last, dict):
+            return  # only the account's limits
+        self.tokens = _count(last.get("total_tokens"))
+        self.window = _count(info.get("model_context_window")) or None
+        self.usual = self.window * 9 // 10 if self.window else None
 
 
 CODEX_CHAT_ADAPTER = ChatAdapter(
@@ -1043,7 +1058,7 @@ CODEX_CHAT_ADAPTER = ChatAdapter(
         # as a message) and is refused while a turn runs.
         "compact": {"command": "/compact", "text": False, "answers": False},
     },
-    read_context=codex_read_context,
+    make_meter=CodexContextMeter,
 )
 
 
@@ -1244,17 +1259,35 @@ class AgyChatParser:
         return events
 
 
-def agy_read_context(rec: dict[str, Any]) -> dict[str, Any] | None:
-    """The context's fill from a `PLANNER_RESPONSE`: its new and cache-read input tokens. The
-    transcript names no window. A compaction leaves it unknown until the next response."""
-    if rec.get("type") == "CHECKPOINT":
-        return {"tokens": None, "compacted": True}
-    if rec.get("type") != "PLANNER_RESPONSE":
-        return None
-    new = _count(rec.get("input_tokens"))
-    if new is None:
-        return None
-    return {"tokens": new + (_count(rec.get("cache_read_tokens")) or 0), "window": None}
+# Where agy 1.5.18 compacts by itself (508k to 517k in transcripts); its documentation has no number.
+_AGY_COMPACTS_AT = 513_000
+
+
+class AgyContextMeter(ContextMeter):
+    """From a `PLANNER_RESPONSE`: its new and cache-read input tokens. The transcript names no window.
+    A compaction leaves the fill unknown until the next response; one that a `/compact` asked for is
+    not one of the CLI's own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.usual = _AGY_COMPACTS_AT
+        self._asked = False
+
+    def feed(self, rec: dict[str, Any]) -> None:
+        typ = rec.get("type")
+        if typ == "USER_INPUT":
+            text = str(rec.get("content") or "")
+            asked = [body for tag, body in _AGY_BLOCK_RE.findall(text) if tag == "USER_REQUEST"] or [text]
+            self._asked = any(re.match(r"\s*/compact\b", body) for body in asked)
+        elif typ == "CHECKPOINT":
+            if not self._asked:
+                self.compacted_at(self.tokens)
+            self.tokens, self._asked = None, False
+        elif typ == "PLANNER_RESPONSE":
+            self._asked = False
+            new = _count(rec.get("input_tokens"))
+            if new is not None:
+                self.tokens = new + (_count(rec.get("cache_read_tokens")) or 0)
 
 
 AGY_CHAT_ADAPTER = ChatAdapter(
@@ -1277,7 +1310,7 @@ AGY_CHAT_ADAPTER = ChatAdapter(
         # Documented: the text guides the summary, and the agent then acts on it in the same turn.
         "compact": {"command": "/compact", "text": True, "answers": True},
     },
-    read_context=agy_read_context,
+    make_meter=AgyContextMeter,
 )
 
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {
