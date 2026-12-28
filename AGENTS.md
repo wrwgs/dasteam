@@ -2,7 +2,16 @@
 
 Guidance for coding agents working in `dasteam`. See [DESIGN.md](DESIGN.md) for the full architecture and [README.md](README.md) for user-facing usage.
 
+## Installing DasTeam for a user
+When the user asks to install or set up DasTeam, follow [docs/install.md](docs/install.md), in its order: probe the
+machine (read-only), show the options that fit it, ask which one, install, verify, and show the dashboard's link.
+- Ask before you change the user's home configuration, use `sudo`, install a package or open a port beyond localhost.
+- Never print secrets, sign a CLI in, enter a password, or work around Codex's hook trust: those are the user's.
+
+The rest of this file is for developing DasTeam itself.
+
 ## Live-Linked Caution
+This is about a checkout that running teams use; a fresh clone is not one until it is installed from.
 Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and Stop hooks **directly to this checkout**. Edits to `src/dasteam/`, `bin/`, or `skills/` take effect immediately across running sessions. Never test against the live `$DASTEAM_HOME` database — always use a temporary directory (`--home` or `tempfile.TemporaryDirectory()`).
 
 ## Repository Map
