@@ -29,19 +29,112 @@ DasTeam in action:
 
 ## Install
 
-Clone the repository, start your agent CLI in it (`claude`, `codex`, `agy` or `grok`), and ask:
+Clone the repository and start your agent CLI in it (`claude`, `codex`, `agy` or `grok`):
 
 ```bash
-git clone https://github.com/wrwgs/dasteam.git
-cd dasteam
-claude "Install DasTeam on this machine. Show me the options first."
+git clone https://github.com/wrwgs/dasteam.git && cd dasteam
+claude
 ```
 
-The agent reads this repository's instructions, looks at your machine and proposes the ways to install that fit it: a workspace in one directory, the same in Docker, or for your whole account. You choose; it installs, checks that it works, and shows you the dashboard's link.
+Then paste a prompt. This one lets the agent look at your machine and propose what fits:
 
-You need macOS or Linux, Python 3.11+, `git`, and one agent CLI, signed in.
+```text
+Install DasTeam on this machine. Show me the options first.
+```
 
-**By hand:** [docs/install.md](docs/install.md) is the guide the agent follows. The details of each way are in [docs/workspace.md](docs/workspace.md), [docs/docker-workspace.md](docs/docker-workspace.md) and [docs/deployment.md](docs/deployment.md).
+If you know the configuration you want, paste its prompt from below, with your own values for the words in capitals. The agent follows [docs/install.md](docs/install.md): it probes the machine, asks before it changes anything, installs, checks that it works, and shows you the dashboard's link.
+
+You need macOS or Linux, Python 3.11+, `git`, and one agent CLI, signed in; `tmux` too, except in Docker.
+
+### A workspace in one directory
+
+```mermaid
+flowchart LR
+  browser["Browser"] --> web
+  subgraph machine["Your machine"]
+    subgraph dir["Workspace directory"]
+      web["Dashboard"] --> store[("Store")]
+      clis["Agent CLIs in tmux"] --> store
+      store --> dispatcher["Dispatcher"] --> worker["Worker"]
+      worker --> repos["Your repositories"]
+      clis --> repos
+    end
+  end
+```
+
+Choose it for a team on one or more repositories: everything is in one directory, and your home configuration does not change.
+
+```text
+Install DasTeam as a workspace in one directory, DIRECTORY, for the repositories OWNER/APP and OWNER/LIBRARY. Show me the plan before you change anything.
+```
+
+### A workspace in Docker
+
+```mermaid
+flowchart LR
+  browser["Browser"] -->|localhost| web
+  subgraph machine["Your machine"]
+    subgraph container["Docker container"]
+      web["Dashboard"] --> store[("Store")]
+      clis["Agent CLIs in tmux"] --> store
+      store --> dispatcher["Dispatcher"] --> worker["Worker"]
+      worker --> repos["Copies of your repositories"]
+      clis --> repos
+    end
+  end
+```
+
+Choose it when the agents and their jobs should not reach the rest of your computer. You need Docker Engine 28+, and you sign in to the CLIs again inside the container.
+
+```text
+Install DasTeam as a workspace in Docker, named NAME, for the repositories OWNER/APP and OWNER/LIBRARY. Show me the plan before you change anything.
+```
+
+### Your whole account
+
+```mermaid
+flowchart LR
+  browser["Browser"] --> web
+  subgraph machine["Your machine"]
+    clis["Agent CLIs, in any directory"] --> hooks["Skills and hooks in your home"]
+    hooks --> store[("Store")]
+    web["Dashboard"] --> store
+    store --> dispatcher["Dispatcher"] --> worker["Worker"]
+  end
+```
+
+Choose it when every CLI session you start, in any directory, should be able to join a team. It adds skills and hooks to the configuration of your CLIs.
+
+```text
+Install DasTeam for my whole account, for these CLIs: CLIS. Show me the plan before you change anything.
+```
+
+### Several machines
+
+```mermaid
+flowchart LR
+  phone["Phone, tablet"] -->|Tailscale| web
+  subgraph main["Main machine"]
+    web["Dashboard"] --> store[("Store and store server")]
+    tmux["Agent CLIs in tmux"] --> store
+    store --> dispatcher["Dispatcher"]
+  end
+  subgraph build["Build machine"]
+    worker["Worker"]
+  end
+  subgraph remote["Agent machine"]
+    cli["Agent CLI"]
+  end
+  worker -->|jobs, results| store
+  tmux -->|ssh| cli
+  cli -->|mail, tasks| store
+```
+
+Choose it when builds and tests need more than one computer, or some agents must run on another one. The machines need a private network, such as Tailscale, and `ssh` from the main machine to the others. One machine can both build and run agents.
+
+```text
+Install DasTeam on several machines: this one is the main machine, HOSTS run builds, and HOSTS run agents over ssh. I also want the dashboard on my phone through Tailscale. Show me the plan before you change anything.
+```
 
 ## Start
 

@@ -1,7 +1,9 @@
 # Installing DasTeam: the guide an agent follows
 
 A user cloned this repository, started you in it and asked you to install DasTeam. Work through the
-sections in order: probe, show the options, ask, install, verify. Run the commands from the root of
+sections in order: probe, show the options, ask, install, verify. If their prompt already names the
+configuration, still probe, then go to its section, show the plan (what you will run, and what it
+changes) and wait for their yes. Run the commands from the root of
 the clone unless a step says otherwise. A person can follow the same steps by hand.
 
 ## Contents
@@ -12,8 +14,8 @@ the clone unless a step says otherwise. A person can follow the same steps by ha
 - [Install: a workspace in one directory](#install-a-workspace-in-one-directory)
 - [Install: a workspace in Docker](#install-a-workspace-in-docker)
 - [Install: the whole account](#install-the-whole-account)
+- [Install: several machines](#install-several-machines)
 - [Verify](#verify)
-- [More machines later](#more-machines-later)
 - [Remove](#remove)
 
 ## Rules
@@ -74,7 +76,7 @@ command -v tailscale
 | `msg`, `queue` on `PATH` without `dasteam` | Another program's commands, which the whole-account install would hide or replace |
 | `~/.config/dasteam/config.toml` | Read before every other configuration. If it sets `url`, `create-workspace` refuses to run |
 | `~/.local/bin` printed | It is on `PATH`; otherwise the whole-account install needs a line in the shell profile |
-| Ports | 8765: the dashboard. 8767: the terminal bridge of a managed team. 7742: the store server, only for several machines. If 8765 is in use, choose another port |
+| Ports | 8765: the dashboard. 8767: the terminal bridge of a managed team. 7742: the store server, only for [several machines](#install-several-machines). If 8765 is in use, choose another port |
 | File system | `None` on macOS. On Linux the store refuses virtiofs, NFS, SMB/CIFS, sshfs and 9p: put it on a local disk ([store.md](store.md#opening-the-store)) |
 | `tailscale` | The dashboard can later be opened from a phone or tablet |
 
@@ -82,7 +84,7 @@ command -v tailscale
 
 | | A workspace in one directory | A workspace in Docker | The whole account |
 |---|---|---|---|
-| Choose it when | The usual case: a team for one or more repositories | The agents and their jobs should be isolated from the computer, or it should have several managed teams | Every CLI session, in any directory, should have DasTeam |
+| Choose it when | The usual case: a team for one or more repositories | The agents and their jobs should be isolated from the computer, or it should have several such workspaces, each with a managed team | Every CLI session, in any directory, should have DasTeam |
 | Changes on the machine | One new directory; the home configuration stays as it is | One image, one container, two volumes; one port on localhost | Links in `~/.local/bin`; skills and hooks in each CLI's home configuration; state in `~/.local/share/dasteam` |
 | Needs | Python 3.11+, `git`, `tmux`, an agent CLI | Docker Engine 28+ with cgroup v2, `git`, Python 3.11+; logging in again inside the container | Python 3.11+, `git`, an agent CLI, `tmux` for managed teams; `psutil` on macOS for the queue |
 | Limits | Grok Build is not set up; queue jobs are not sandboxed | The files are in a volume, not in a directory of the computer; Grok Build is not in the image | The queue is configured by hand; this clone must stay where it is |
@@ -97,7 +99,9 @@ first. Recommend the directory unless the user wants isolation or has a reason f
 > skills to the configuration of the CLIs you have. Which one, and for which repositories
 > (`OWNER/REPO`, a Git URL or a local path)?
 
-Both workspaces need at least one repository.
+Both workspaces need at least one repository. [Several machines](#install-several-machines) build on the
+directory or the whole account on the main machine: offer them only when the user speaks of another
+machine.
 
 ## Install: a workspace in one directory
 
@@ -227,6 +231,102 @@ home's own `config.toml` overrides it. Everything in it is optional.
 A shared install for several hosts, a separate `--prefix`, or an install as a Python tool:
 [deployment.md](deployment.md#shared-installs).
 
+## Install: several machines
+
+The **main machine** holds the store, the dispatcher and the dashboard. **Build machines** run a worker.
+**Agent machines** run a member's CLI, over ssh from a terminal on the main machine. One machine can be
+both. Before you start, ask for each machine's role and `ssh` name, and which private network they
+share. Do each step on one machine, and check it, before the next.
+
+**The main machine**
+
+1. Install DasTeam there in one directory or for the whole account (above), and verify it. The Docker
+   workspace does not fit: it publishes only the dashboard. Its configuration is
+   `$DASTEAM_HOME/config.toml` (in a workspace `state/config.toml`).
+2. Give the store server a token: without one, anyone who reaches the port can read and change
+   everything. This writes it into the configuration and does not print it:
+
+   ```bash
+   python3 -c 'import os, pathlib, secrets, sys
+   p = pathlib.Path(sys.argv[1]).expanduser(); old = p.read_text()
+   assert "daemon_token" not in old, "it has a token already"
+   p.write_text("daemon_token = \"" + secrets.token_hex(32) + "\"\n" + old); os.chmod(p, 0o600)' ~/.local/share/dasteam/config.toml
+   ```
+
+3. Ask, then open the store server on the machine's address in the private network, never on a public
+   one: the traffic is plain HTTP. Add to the configuration, with that address:
+
+   ```toml
+   [daemon]
+   listen = "100.64.0.1:7742"
+   ```
+
+4. Start it: `dasteam up daemon`.
+
+**Each build or agent machine**
+
+1. Probe it over `ssh`, as above, and clone this repository there, at the main machine's commit.
+2. Install it [for the whole account](#install-the-whole-account), steps 1 to 4: with `--cli` for the
+   CLIs that will run there, or `--cli none` on a machine that only builds. `ssh HOST dasteam --help`
+   must work: a command over `ssh` often does not read the shell profile that sets `PATH`.
+3. Write its own `~/.local/share/dasteam/config.toml`, readable by the user only. Copy the
+   `daemon_token` line from the main machine without printing it:
+
+   ```bash
+   grep '^daemon_token' ~/.local/share/dasteam/config.toml | ssh HOST 'umask 077; mkdir -p ~/.local/share/dasteam; set -C; cat > ~/.local/share/dasteam/config.toml'
+   ```
+
+   It refuses to replace a file that exists. Then add below that line, on that machine:
+
+   ```toml
+   url = "http://100.64.0.1:7742"
+
+   [machine]
+   name = "build1"
+   remote = "http://100.64.0.1:7742/git/default"
+   checkouts = "~/.local/share/dasteam-queue/work"
+
+   [web]
+   enabled = false
+
+   # Only on a build machine:
+   [queues.default.worker]
+   checkout_limit = 2
+   ```
+
+4. On a build machine, run `dasteam up` there; then `queue workers` on the main machine must list it.
+   What its jobs need, memory caps on Linux, and faster transfer of build outputs:
+   [workers.md](workers.md).
+5. On an agent machine, `msg topic list` there must show the main machine's teams. The user signs the
+   CLI in there. `ssh` to it must work without a password prompt.
+6. Name the agent machines in the main machine's configuration, by their `ssh` names without a user
+   (put user and key into `~/.ssh/config`):
+
+   ```toml
+   [managed]
+   ssh_hosts = ["build1"]
+   ```
+
+   A member then starts there with
+   `dasteam managed add Hector --cli claude --role developer --host build1 --cwd /home/me/app`; the
+   directory is one on that machine ([managed.md](managed.md#commands)).
+
+**Phone and tablet, through Tailscale.** This works for one machine too. Ask first: every device the
+user's tailnet admits can then open the dashboard.
+
+1. Add the tailnet's names to the main machine's configuration, then run `dasteam restart serve`:
+
+   ```toml
+   [web]
+   allowed_hosts = ["*.ts.net"]
+   ```
+
+2. Run `tailscale serve --bg 8765` on it, or the dashboard's port if it is another. Never use
+   `tailscale funnel`, which opens it to the internet. `tailscale serve status` shows the link
+   ([dashboard.md](dashboard.md#remote-access-and-security)).
+
+The configuration files above hold one table of each name: if one exists, add the keys to it.
+
 ## Verify
 
 In a directory workspace, start each call with `cd ~/my-team && . ./env.sh &&`. In Docker, run each
@@ -262,7 +362,7 @@ the computer.
 
 Then tell the user, briefly:
 
-- the dashboard's link, and that only this computer can open it;
+- the dashboard's link, and who can open it (without the Tailscale step, only this computer);
 - how to start their team: the commands with their own directory and names filled in
   ([directory](workspace.md#start-the-daemons-and-the-team),
   [Docker](docker-workspace.md#log-in-and-start-the-team), whole account:
@@ -271,23 +371,15 @@ Then tell the user, briefly:
 - what you changed, where, and [how to undo it](#remove);
 - where the documentation is: [the list of pages](../README.md#pages).
 
-## More machines later
-
-Only when the user asks:
-
-- **Another machine that runs jobs:** [workers.md](workers.md).
-- **The store server**, for machines or containers that cannot open the database:
-  [deployment.md](deployment.md#the-store-server).
-- **Members whose CLI runs on another machine over ssh:** `--host` in [managed.md](managed.md#commands).
-- **The dashboard on a phone or tablet, over Tailscale:**
-  [dashboard.md](dashboard.md#remote-access-and-security).
-
 ## Remove
 
 Removing deletes mail, tasks and job history. Ask first, and have the user push the work they want to keep.
 
 - **A workspace in one directory:** [workspace.md](workspace.md#remove-it).
 - **A workspace in Docker:** [docker-workspace.md](docker-workspace.md#remove-it).
+- **Several machines:** `tailscale serve reset` if the dashboard was served (it clears everything served
+  from that machine: check `tailscale serve status` first), then each machine as below, the main
+  machine last.
 - **The whole account.** There is no uninstall command:
   1. Stop everything: `dasteam managed destroy --force` for a managed team, `dasteam install
      --remove-service` if the login service was added (macOS), then `dasteam down`.
