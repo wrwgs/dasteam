@@ -2,10 +2,12 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compaction lifecycle hooks for Claude Code (and reusable helpers for Codex).
+"""Compaction lifecycle hooks for Claude Code, Codex, and agy.
 
 - `SessionStart` (matcher `compact`): `dasteam hook compact <cli>` emits the restore block
   (`hookSpecificOutput.additionalContext`) with ids, states, and titles only.
+- `PreInvocation` (agy): `dasteam hook compact agy` detects a new `CHECKPOINT` in
+  `transcriptPath`, records compaction metrics once, and emits `injectSteps`.
 - `PreCompact` (Claude only): `dasteam hook precompact claude` prints `summary_instructions`
   (capped at 10,000 characters) to steer the summarizer before compaction.
 - `PostCompact`: `dasteam hook postcompact <cli>` records one compaction event in the store
@@ -13,16 +15,20 @@
 
 All handlers are strictly fail-open (exit 0 on any error or timeout, never block the CLI),
 honor `DASTEAM_STOP_HOOK=off` / `DASTEAM_COMPACTION_HOOK=off`, read `[compaction]` live from
-`config.toml`, and bound store waits to `HOOK_STORE_TIMEOUT_S` (400 ms).
+`config.toml`, and bound store waits to `HOOK_STORE_TIMEOUT_S` (400 ms) or
+`COMPACT_HOOK_TIMEOUT_S` (2 s for `compact`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from ..compaction import (
@@ -35,11 +41,14 @@ from ..compaction import (
 )
 from ..config import DasteamConfig
 from ..store.db import LocalStore
-from ..util import host_name
+from ..util import atomic_write_text, host_name
 
-COMPACTION_HOOK_CLIS = ("claude", "codex")
+COMPACTION_HOOK_CLIS = ("claude", "codex", "agy")
 MAX_SUMMARY_INSTRUCTIONS_CHARS = 10_000
 CODEX_MAX_RESTORE_CHARS = 6_000
+AGY_TRANSCRIPT_TAIL_BYTES = 65_536
+AGY_FULL_TRANSCRIPT_TAIL_BYTES = 262_144
+_SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 
 _SESSION_ENV = {
     "claude": "CLAUDE_CODE_SESSION_ID",
@@ -56,7 +65,12 @@ def _enabled() -> bool:
 
 def _extract_session_id(cli: str, payload: dict[str, Any]) -> str:
     env_key = _SESSION_ENV.get(cli, "")
-    sid = payload.get("session_id") or payload.get("sessionId") or (os.environ.get(env_key) if env_key else None)
+    sid = (
+        payload.get("session_id")
+        or payload.get("sessionId")
+        or (payload.get("conversationId") or payload.get("conversation_id") if cli == "agy" else None)
+        or (os.environ.get(env_key) if env_key else None)
+    )
     return str(sid).strip() if sid else ""
 
 
@@ -121,6 +135,207 @@ def _extract_summary_size(payload: dict[str, Any]) -> int | None:
     return _extract_int_field(payload, "summary_size", "summarySize")
 
 
+def _agy_state_path(config: DasteamConfig, conversation_id: str) -> Path:
+    safe_id = (
+        conversation_id
+        if _SAFE_STATE_ID_RE.match(conversation_id)
+        else hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:32]
+    )
+    return config.home / "compaction_state" / f"agy-{safe_id}.json"
+
+
+def _read_agy_last_checkpoint(path: Path) -> int | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _opt_nonneg_int(data.get("last_checkpoint_step_index"))
+
+
+def _write_agy_last_checkpoint(path: Path, step_index: int) -> None:
+    try:
+        atomic_write_text(path, json.dumps({"last_checkpoint_step_index": int(step_index)}) + "\n")
+    except OSError:
+        pass
+
+
+def _read_tail_records(path: Path, tail_bytes: int) -> list[dict[str, Any]]:
+    """Read and parse complete JSON object lines from the tail of `path` (fail-open)."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - tail_bytes)
+            fh.seek(start)
+            raw = fh.read()
+    except OSError:
+        return []
+    if start > 0:
+        nl = raw.find(b"\n")
+        raw = raw[nl + 1:] if nl >= 0 else b""
+    records: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def _extract_agy_text_len(rec: dict[str, Any]) -> int | None:
+    for key in ("content", "summary", "text"):
+        val = rec.get(key)
+        if isinstance(val, str):
+            return len(val)
+    return None
+
+
+def _extract_agy_tokens_before(rec: dict[str, Any]) -> int | None:
+    sources: list[dict[str, Any]] = [rec]
+    for nested in ("usage", "stats", "metrics"):
+        sub = rec.get(nested)
+        if isinstance(sub, dict):
+            sources.append(sub)
+    for src in sources:
+        inp = _opt_nonneg_int(src.get("input_tokens"))
+        cache = _opt_nonneg_int(src.get("cache_read_tokens"))
+        if inp is not None or cache is not None:
+            return (inp or 0) + (cache or 0)
+    return None
+
+
+def _agy_full_checkpoint_content_len(transcript_path: Path, step_index: int) -> int | None:
+    if transcript_path.name != "transcript.jsonl":
+        return None
+    full_path = transcript_path.with_name("transcript_full.jsonl")
+    if not full_path.is_file():
+        return None
+    for rec in reversed(_read_tail_records(full_path, AGY_FULL_TRANSCRIPT_TAIL_BYTES)):
+        if rec.get("type") == "CHECKPOINT" and _opt_nonneg_int(rec.get("step_index")) == step_index:
+            return _extract_agy_text_len(rec)
+    return None
+
+
+def _agy_prev_is_manual_compact(prev: dict[str, Any] | None) -> bool:
+    if not prev or prev.get("type") != "USER_INPUT":
+        return False
+    for key in ("content", "text", "user_input", "message"):
+        val = prev.get(key)
+        if isinstance(val, str) and "/compact" in val:
+            return True
+    try:
+        return "/compact" in json.dumps(prev)
+    except (TypeError, ValueError):
+        return False
+
+
+def _find_latest_agy_checkpoint(transcript_path: str | None) -> dict[str, Any] | None:
+    """Return metadata for the newest `CHECKPOINT` in the tail of `transcript_path`, or None."""
+    if not transcript_path:
+        return None
+    tp = Path(transcript_path)
+    records = _read_tail_records(tp, AGY_TRANSCRIPT_TAIL_BYTES)
+    if not records:
+        return None
+    for idx in range(len(records) - 1, -1, -1):
+        rec = records[idx]
+        if rec.get("type") != "CHECKPOINT":
+            continue
+        step_index = _opt_nonneg_int(rec.get("step_index"))
+        if step_index is None:
+            return None
+        summary_size = _agy_full_checkpoint_content_len(tp, step_index)
+        if summary_size is None:
+            summary_size = _extract_agy_text_len(rec)
+        prev = records[idx - 1] if idx > 0 else None
+        trigger = "manual" if _agy_prev_is_manual_compact(prev) else "automatic"
+        return {
+            "step_index": step_index,
+            "summary_size": summary_size,
+            "tokens_before": _extract_agy_tokens_before(rec),
+            "trigger": trigger,
+        }
+    return None
+
+
+def evaluate_compact_agy(
+    payload: dict[str, Any],
+    config: DasteamConfig,
+    *,
+    timeout_s: float = COMPACT_HOOK_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Handle `agy` `PreInvocation`: detect a new `CHECKPOINT`, record once, emit `injectSteps`."""
+    if not _enabled():
+        return None
+    cid = _resolve_lookup_session_id("agy", payload)
+    if not cid:
+        return None
+    transcript_path = _extract_transcript_path(payload)
+    ckpt = _find_latest_agy_checkpoint(transcript_path)
+    if ckpt is None:
+        return None
+    state_path = _agy_state_path(config, cid)
+    last_idx = _read_agy_last_checkpoint(state_path)
+    if last_idx is not None and ckpt["step_index"] <= last_idx:
+        return None
+
+    cfg = config.compaction.for_cli("agy")
+    if not cfg.restore and not cfg.record:
+        return None
+
+    started = time.monotonic()
+    store = open_store_fast(config, timeout_s=timeout_s)
+    try:
+        sess = store.get_session(session_id=cid)
+        if not sess or sess.get("state") != "active":
+            return None
+        block = ""
+        elapsed_ms = 0
+        if cfg.restore:
+            block = build_restore_block(
+                store,
+                config,
+                session_id=cid,
+                cli="agy",
+                transcript_path=transcript_path,
+            )
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+        if cfg.record:
+            member = str(sess.get("agent_disp") or sess.get("agent") or "")
+            if member:
+                meta: dict[str, Any] = {"source": "pre-invocation", "restore_timed_out": False}
+                if cfg.restore:
+                    meta["restore_elapsed_ms"] = elapsed_ms
+                try:
+                    store.record_compaction(
+                        member=member,
+                        cli="agy",
+                        trigger=ckpt["trigger"],
+                        summary_size=ckpt["summary_size"],
+                        restore_size=len(block) if block else 0,
+                        tokens_before=ckpt["tokens_before"],
+                        session_id=cid,
+                        step_index=ckpt["step_index"],
+                        metadata=meta,
+                    )
+                except Exception:
+                    pass
+    finally:
+        if isinstance(store, LocalStore):
+            store.close()
+    _write_agy_last_checkpoint(state_path, ckpt["step_index"])
+    if not (cfg.restore and block):
+        return None
+    return {"injectSteps": [{"systemMessage": {"systemMessage": block}}]}
+
+
 def evaluate_compact(
     cli: str,
     payload: dict[str, Any],
@@ -128,7 +343,9 @@ def evaluate_compact(
     *,
     timeout_s: float = COMPACT_HOOK_TIMEOUT_S,
 ) -> dict[str, Any] | None:
-    """Handle `SessionStart` (matcher `compact`): return hookSpecificOutput JSON or None."""
+    """Handle `SessionStart` (matcher `compact`) or `agy` `PreInvocation`."""
+    if cli == "agy":
+        return evaluate_compact_agy(payload, config, timeout_s=timeout_s)
     if not _enabled() or cli not in COMPACTION_HOOK_CLIS:
         return None
     if not config.compaction.for_cli(cli).restore:
@@ -218,7 +435,7 @@ def evaluate_precompact(cli: str, payload: dict[str, Any], config: DasteamConfig
 
 def evaluate_postcompact(cli: str, payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
     """Handle `PostCompact`: record one compaction event in the store when `record = true`."""
-    if not _enabled() or cli not in COMPACTION_HOOK_CLIS:
+    if not _enabled() or cli not in ("claude", "codex"):
         return None
     if not config.compaction.for_cli(cli).record:
         return None
@@ -251,7 +468,7 @@ def evaluate_postcompact(cli: str, payload: dict[str, Any], config: DasteamConfi
 
 
 def _record_compact_timeout(cli: str, payload: dict[str, Any], config: DasteamConfig, elapsed_ms: int) -> None:
-    if not _enabled() or cli not in COMPACTION_HOOK_CLIS:
+    if not _enabled() or cli not in ("claude", "codex"):
         return
     if not config.compaction.for_cli(cli).record:
         return
@@ -286,6 +503,7 @@ def run_compaction_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
     """
     result: list[Any] = []
     timeout_s = COMPACT_HOOK_TIMEOUT_S if event == "compact" else HOOK_STORE_TIMEOUT_S
+    emit_empty_obj = event == "compact" and cli == "agy"
 
     def evaluate() -> None:
         try:
@@ -302,6 +520,8 @@ def run_compaction_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
+            if emit_empty_obj:
+                print("{}")
             return 0
         started = time.monotonic()
         # Daemon thread ensures a slow/unreachable store never delays the CLI past timeout_s.
@@ -312,13 +532,18 @@ def run_compaction_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
             if event == "compact":
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 _record_compact_timeout(cli, payload, config, elapsed_ms)
+            if emit_empty_obj:
+                print("{}")
             return 0
         if not result or not result[0]:
+            if emit_empty_obj:
+                print("{}")
             return 0
         if event == "compact":
             print(json.dumps(result[0]))
         elif event == "precompact":
             print(result[0])
     except Exception:
-        pass  # strictly fail open
+        if emit_empty_obj:
+            print("{}")
     return 0
