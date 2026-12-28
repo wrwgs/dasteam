@@ -84,7 +84,7 @@ flowchart LR
   end
 ```
 
-Choose it when the agents and their jobs should not reach the rest of your computer. You need Docker Engine 28+, and you sign in to the CLIs again inside the container.
+Choose it when the agents and their jobs should not reach the rest of your computer. On a Mac there is a second reason: the container runs in a Linux virtual machine, and Linux can manage resources through cgroups, which macOS does not have. The kernel then enforces each job's memory limit, and gives the agents priority over the jobs when the CPU is busy. You need Docker Engine 28+, and you sign in to the CLIs again inside the container.
 
 ```text
 Install DasTeam as a workspace in Docker, named NAME, for the repositories OWNER/APP and OWNER/LIBRARY. Show me the plan before you change anything.

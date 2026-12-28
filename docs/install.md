@@ -84,7 +84,7 @@ command -v tailscale
 
 | | A workspace in one directory | A workspace in Docker | The whole account |
 |---|---|---|---|
-| Choose it when | The usual case: a team for one or more repositories | The agents and their jobs should be isolated from the computer, or it should have several such workspaces, each with a managed team | Every CLI session, in any directory, should have DasTeam |
+| Choose it when | The usual case: a team for one or more repositories | The agents and their jobs should be isolated from the computer, or it should have several such workspaces, each with a managed team. On a Mac also for resource management: the container is Linux, where cgroups enforce each job's memory limit and put the agents' CPU before the jobs' ([scheduling.md](scheduling.md#containment)); macOS has no cgroups | Every CLI session, in any directory, should have DasTeam |
 | Changes on the machine | One new directory; the home configuration stays as it is | One image, one container, two volumes; one port on localhost | Links in `~/.local/bin`; skills and hooks in each CLI's home configuration; state in `~/.local/share/dasteam` |
 | Needs | Python 3.11+, `git`, `tmux`, an agent CLI | Docker Engine 28+ with cgroup v2, `git`, Python 3.11+; logging in again inside the container | Python 3.11+, `git`, an agent CLI, `tmux` for managed teams; `psutil` on macOS for the queue |
 | Limits | Grok Build is not set up; queue jobs are not sandboxed | The files are in a volume, not in a directory of the computer; Grok Build is not in the image | The queue is configured by hand; this clone must stay where it is |
@@ -139,7 +139,11 @@ machine.
 
    ```bash
    docker exec -u node my-team bash -lc 'dasteam status'
+   docker exec -u node my-team bash -lc 'queue workers'
    ```
+
+   `queue workers` shows `cgroup` when the kernel enforces the jobs' memory limits. With `posix` it does
+   not: tell the user ([docker-workspace.md](docker-workspace.md#what-is-isolated)).
 
 3. [Verify](#verify), then give the user the steps to
    [log in and start the team](docker-workspace.md#log-in-and-start-the-team).
