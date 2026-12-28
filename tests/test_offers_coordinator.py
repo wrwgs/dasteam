@@ -1,0 +1,299 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for Step 8: offers, computed free slots, sub-agent guard, role coordinator/coord (v61)."""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam.adapters.subagent_guard import launch_refusal
+from dasteam.compaction import build_restore_block
+from dasteam.config import DEFAULT_RESTORE_PARTS, load_config
+from dasteam.daemon.server import ALLOWED_RPC_METHODS
+from dasteam.levels import LevelTable
+from dasteam.managed.team import NOT_RECORDED, PLACEHOLDERS, Managed
+from dasteam.msg.cli import _require_wait_flags, build_parser as build_msg_parser
+from dasteam.msg.service import capacity_text
+from dasteam.offers import (
+    check_offer_launch,
+    computed_free_from_offers,
+    find_offer_key,
+    format_offers,
+    load_offers,
+    offers_json,
+    parse_offers,
+)
+from dasteam.store.db import LocalStore, SCHEMA_VERSION
+from dasteam.util import VALID_ROLES, UsageError, normalize_role
+
+
+class TestOffersHelpers(unittest.TestCase):
+    def test_parse_and_format_offers(self) -> None:
+        parsed = parse_offers("Opus=2, sonnet=3, opus=1")
+        self.assertEqual(parsed, {"opus": 3, "sonnet": 3})
+        self.assertEqual(format_offers(parsed), "opus=3, sonnet=3")
+        self.assertEqual(parse_offers("0"), {})
+        self.assertEqual(parse_offers("none"), {})
+        self.assertEqual(format_offers({}), "none")
+        self.assertEqual(format_offers(None), "")
+        self.assertEqual(load_offers(offers_json(parsed)), parsed)
+        self.assertIsNone(offers_json(None))
+        self.assertIsNone(load_offers(None))
+        with self.assertRaises(UsageError):
+            parse_offers("opus=abc")
+        with self.assertRaises(UsageError):
+            parse_offers("bad-entry")
+
+    def test_find_offer_key_longest_wins(self) -> None:
+        offers = {"opus": 2, "opus-5": 1}
+        self.assertEqual(find_offer_key(offers, "claude-opus-5-5"), "opus-5")
+        self.assertEqual(find_offer_key(offers, "claude-opus-4"), "opus")
+        self.assertIsNone(find_offer_key(offers, "claude-haiku-4"))
+
+    def test_computed_free_from_offers(self) -> None:
+        table = LevelTable.from_config({"L6": ["opus"], "L4": ["sonnet"]})
+        offers = {"opus": 2, "sonnet": 3}
+        self.assertEqual(computed_free_from_offers(table, offers, []), {6: 2, 4: 3})
+        self.assertEqual(
+            computed_free_from_offers(table, offers, ["claude-opus-5-5", "sonnet"]),
+            {6: 1, 4: 2},
+        )
+        # Over-subscribed model clamps at 0 and drops zero level.
+        self.assertEqual(
+            computed_free_from_offers(table, offers, ["opus", "opus", "opus"]),
+            {4: 3},
+        )
+
+    def test_check_offer_launch(self) -> None:
+        self.assertIsNone(check_offer_launch(None, None, []))
+        self.assertIn("no sub-agents", check_offer_launch({}, "opus", []) or "")
+        self.assertIn("must specify a model", check_offer_launch({"opus": 1}, None, []) or "")
+        self.assertIn("not offered", check_offer_launch({"opus": 1}, "sonnet", []) or "")
+        self.assertIn("offered limit (1/1", check_offer_launch({"opus": 1}, "claude-opus-5", ["opus"]) or "")
+        self.assertIsNone(check_offer_launch({"opus": 2}, "claude-opus-5", ["opus"]))
+
+
+class TestOffersStoreAndMigration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.config = load_config(home=self.home)
+        self.store = LocalStore(self.config)
+        self.store.create_topic("team")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_schema_version_and_rpc_methods(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 61)
+        self.assertIn("set_managed_member_offers", ALLOWED_RPC_METHODS)
+        self.assertIn("member_offers", ALLOWED_RPC_METHODS)
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], 61)
+
+    def test_migration_idempotent_from_59_and_60(self) -> None:
+        for start_ver in (59, 60):
+            sub_dir = self.home / f"mig_{start_ver}"
+            sub_dir.mkdir()
+            cfg = load_config(home=sub_dir)
+            st0 = LocalStore(cfg)
+            st0.close()
+            db_path = sub_dir / "state.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("DROP TABLE managed_members")
+            conn.execute(
+                """
+                CREATE TABLE managed_members (
+                    topic       TEXT NOT NULL REFERENCES topics(name),
+                    name        TEXT NOT NULL COLLATE NOCASE,
+                    cli         TEXT NOT NULL,
+                    role        TEXT NOT NULL,
+                    cwd         TEXT NOT NULL,
+                    model       TEXT,
+                    args        TEXT NOT NULL DEFAULT '[]',
+                    prompt      TEXT,
+                    created_at  REAL NOT NULL,
+                    proxy       TEXT,
+                    host        TEXT,
+                    start_token TEXT,
+                    PRIMARY KEY (topic, name)
+                )
+                """
+            )
+            conn.execute(f"PRAGMA user_version = {start_ver}")
+            conn.commit()
+            conn.close()
+
+            st = LocalStore(cfg)
+            try:
+                cols = {r["name"] for r in st.query_sql("PRAGMA table_info(managed_members)")}
+                self.assertTrue({"offers", "offers_updated_at", "offers_history"}.issubset(cols))
+                self.assertEqual(st.query_sql("PRAGMA user_version")[0]["user_version"], 61)
+            finally:
+                st.close()
+
+    def test_offers_crud_and_history(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        m = self.store.add_managed_member(
+            topic="team", name="Coord", cli="claude", role="coord", cwd=str(self.home),
+            offers={"opus": 2, "sonnet": 3},
+        )
+        self.assertEqual(m["role"], "coordinator")
+        self.assertEqual(m["offers"], {"opus": 2, "sonnet": 3})
+        self.assertIsNotNone(m["offers_updated_at"])
+        self.assertEqual(len(m["offers_history"]), 1)
+
+        updated = self.store.set_managed_member_offers(
+            topic="team", name="coord", offers={"opus": 1, "sonnet": 4}, by="Manager",
+        )
+        self.assertEqual(updated["offers"], {"opus": 1, "sonnet": 4})
+        self.assertEqual(len(updated["offers_history"]), 2)
+        self.assertEqual(updated["offers_history"][-1]["by"], "Manager")
+
+        info = self.store.member_offers(agent="Coord", topic="team")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["offers"], {"opus": 1, "sonnet": 4})
+
+    def test_managed_set_offers_mails_once_and_template(self) -> None:
+        mg = Managed(self.store, self.config)
+        self.store.create_managed_team(
+            host=mg.host, topic="team", socket="sock", bridge_token="tok",
+            prompt_template="Hello {name} ({role}) offers={offers}",
+        )
+        self.assertIn("offers", PLACEHOLDERS)
+        mg.topic = "team"
+        team = self.store.managed_team(topic="team")
+
+        m_unset = self.store.add_managed_member(
+            topic="team", name="Old", cli="claude", role="member", cwd=str(self.home),
+        )
+        self.assertIsNone(m_unset["offers"])
+        self.assertEqual(mg.prompt_values(team, m_unset)["offers"], NOT_RECORDED)
+
+        m = self.store.add_managed_member(
+            topic="team", name="Atlas", cli="claude", role="coordinator", cwd=str(self.home),
+            offers={"opus": 2, "sonnet": 3},
+        )
+        self.assertEqual(mg.render_prompt(team["prompt_template"], team, m), "Hello Atlas (coordinator) offers=opus=2, sonnet=3")
+
+        res = mg.set_offers("Atlas", {"opus": 2, "sonnet": 4}, actor="Manager")
+        self.assertEqual(res["offers"], {"opus": 2, "sonnet": 4})
+        mid = res["notified_message_id"]
+        self.assertIsInstance(mid, int)
+        msgs = self.store.recent_messages(topics=["team"], limit=10)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("opus=2, sonnet=4", msgs[0]["body"])
+        self.assertIn("replace any in your creation message", msgs[0]["body"])
+
+    def test_who_computed_free_slots_and_manual_fallback(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Coord", cli="claude", role="coordinator", cwd=str(self.home),
+            offers={"opus": 2, "sonnet": 1},
+        )
+        self.store.join_session(session_id="s-coord", agent="Coord", topics=["team"], cli="claude", role="coord")
+        self.store.join_session(
+            session_id="s-sub1", agent="Coord.w1", topics=["team"], cli="claude", model="claude-opus-5-5",
+        )
+        self.store.join_session(session_id="s-legacy", agent="Legacy", topics=["team"], cli="claude", role="member")
+        self.store.declare_free(agent="Legacy", free={6: 5}, session_id="s-legacy")
+
+        rows = {r["agent"]: r for r in self.store.who(topic="team")}
+        self.assertEqual(rows["Coord"]["role"], "coordinator")
+        self.assertTrue(rows["Coord"]["free_computed"])
+        self.assertEqual(rows["Coord"]["free_levels"], {6: 1, 4: 1})
+        self.assertEqual(rows["Coord"]["free"], 2)
+        # Legacy member without offers retains manual declaration.
+        self.assertFalse(rows["Legacy"]["free_computed"])
+        self.assertEqual(rows["Legacy"]["free_levels"], {6: 5})
+        self.assertEqual(capacity_text({"free_levels": {}, "free_computed": True}), "free 0")
+
+    def test_subagent_guard_enforces_offers(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Coord", cli="claude", role="coordinator", cwd=str(self.home),
+            offers={"opus": 1, "sonnet": 2},
+        )
+        self.store.join_session(session_id="s-coord", agent="Coord", topics=["team"], cli="claude", role="coordinator")
+        t = self.store.add_task(
+            topic="team", assigner="Coord", owner="Coord.w1", title="work",
+            brief={"goal": "do thing", "done": "tests pass", "cap": "30m"},
+        )
+        brief = f"You are Coord.w1. Run `msg brief {t['id']}` and follow it."
+
+        self.assertIn("must specify a model", launch_refusal(self.store, "Coord", {"prompt": brief}) or "")
+        self.assertIn("not offered", launch_refusal(self.store, "Coord", {"prompt": brief, "model": "haiku"}) or "")
+        self.assertIsNone(launch_refusal(self.store, "Coord", {"prompt": brief, "model": "claude-opus-5"}))
+
+        self.store.join_session(
+            session_id="s-sub1", agent="Coord.w1", topics=["team"], cli="claude", model="claude-opus-5",
+        )
+        self.assertIn(
+            "offered limit (1/1",
+            launch_refusal(self.store, "Coord", {"prompt": brief, "model": "opus"}) or "",
+        )
+        # Codex task_name path also enforces offers.
+        self.assertIn(
+            "offered limit (1/1",
+            launch_refusal(self.store, "Coord", {"task_name": "w1", "model": "opus"}) or "",
+        )
+        self.assertIsNone(launch_refusal(self.store, "Coord", {"prompt": brief, "model": "sonnet"}))
+
+    def test_role_normalization_and_wait_flags(self) -> None:
+        self.assertIn("coordinator", VALID_ROLES)
+        self.assertEqual(normalize_role("coord"), "coordinator")
+        self.assertEqual(normalize_role("COORD"), "coordinator")
+        p = build_msg_parser()
+        ns = p.parse_args(["join", "--role", "coord", "--topic", "team"])
+        self.assertEqual(ns.role, "coordinator")
+
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Coord", cli="claude", role="coord", cwd=str(self.home),
+            offers={"opus": 1},
+        )
+        sess_coord = self.store.join_session(
+            session_id="s-c", agent="Coord", topics=["team"], cli="claude", role="coord",
+        )
+        # With recorded offers, --free is NOT required.
+        _require_wait_flags(sess_coord, status="waiting", free=None, store=self.store)
+
+        sess_manual = self.store.join_session(
+            session_id="s-m", agent="Manual", topics=["team"], cli="claude", role="member",
+        )
+        # Without recorded offers, --free IS still required.
+        with self.assertRaises(UsageError):
+            _require_wait_flags(sess_manual, status="waiting", free=None, store=self.store)
+
+    def test_compaction_section_3_offers(self) -> None:
+        self.assertIn("offers", DEFAULT_RESTORE_PARTS)
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+
+        # Member with no recorded offers.
+        self.store.add_managed_member(topic="team", name="Old", cli="claude", role="member", cwd=str(self.home))
+        self.store.join_session(session_id="s-old", agent="Old", topics=["team"], cli="claude")
+        block_old = build_restore_block(self.store, self.config, session_id="s-old", cli="claude")
+        self.assertIn("Sub-agents offered: none recorded.", block_old)
+        self.assertIn("creation message's numbers stand", block_old)
+
+        # Member with recorded offers.
+        self.store.add_managed_member(
+            topic="team", name="Coord", cli="claude", role="coordinator", cwd=str(self.home),
+            offers={"opus": 2, "sonnet": 3},
+        )
+        self.store.join_session(session_id="s-coord", agent="Coord", topics=["team"], cli="claude", role="coordinator")
+        with mock.patch("dasteam.compaction.DEFAULT_INSTRUCTIONS_TEXT", "test instructions"):
+            block_new = build_restore_block(self.store, self.config, session_id="s-coord", cli="claude")
+        self.assertIn("Sub-agents offered (last changed ", block_new)
+        self.assertIn(": opus=2, sonnet=3", block_new)
+        self.assertIn("These numbers replace any in your creation message.", block_new)
+
+
+if __name__ == "__main__":
+    unittest.main()

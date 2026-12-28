@@ -37,6 +37,7 @@ from ..levels import fits, normalize_free
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
 from ..store.common import LIVE_STATES
+from ..offers import has_recorded_offers
 from ..util import declares_capacity, mailbox_command, now_ts
 
 MAX_BLOCKS = 3
@@ -278,8 +279,9 @@ def _gate(store: Any, cli: str, sess: dict[str, Any], sid: str, topics: list[str
     # Once per stop as well: a member that takes assigned work keeps its spare capacity declared
     # with its status; a manager answers every member's spare capacity (see `_staffing_part`).
     if not is_continuation:
-        if declares_capacity(sess) and (sess.get("free_at") is None
-                                        or float(sess.get("status_at") or 0) > float(sess["free_at"])):
+        if (declares_capacity(sess) and not has_recorded_offers(store, agent)
+                and (sess.get("free_at") is None
+                     or float(sess.get("status_at") or 0) > float(sess["free_at"]))):
             asks.append("declare your free slots with your status: add `--free L6=1` (your free slots by "
                         "level, such as unused sub-agent slots: L7=1,L6=2; 0 if none) to `msg status` "
                         "or `msg wait --status`")

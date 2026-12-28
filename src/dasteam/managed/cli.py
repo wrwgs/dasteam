@@ -17,6 +17,7 @@ from ..adapters.base import SUPPORTED_CLIS
 from ..adapters.launch import MANAGED_CLIS, PROXIES
 from ..adapters.limits import LIMIT_CLIS
 from ..config import DasteamConfig
+from ..offers import format_offers, parse_offers
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts, validate_topic
 from ..platform import singleton
 from .bridge import DEFAULT_LISTEN, configured_listen, list_directories, read_for_bridge, serve_bridge
@@ -58,10 +59,13 @@ def add_parser(sub: Any) -> None:
                     help="omitted: the CLI's model names the member in the theme of the team's names")
     _team_option(pa)
     pa.add_argument("--cli", required=True, choices=SUPPORTED_CLIS)
-    pa.add_argument("--role", required=True)
+    pa.add_argument("--role", required=True,
+                    help="member role (coordinator/coord offers sub-agents and implements nothing itself)")
     pa.add_argument("--cwd", required=True, help="where its CLI runs (absolute, on every selected host)")
     pa.add_argument("--host", metavar="SSH_HOST", help="run its CLI on this configured SSH host (default: this machine)")
     pa.add_argument("--model")
+    pa.add_argument("--offers", metavar="MODEL=N,...",
+                    help="sub-agents this member may run, e.g. opus=2,sonnet=3 (0/none to clear)")
     pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
     pa.add_argument("--proxy", nargs="?", const="prod", choices=PROXIES,
                     help="run its CLI through the LLM gateway (default: prod), as its launcher's first argument "
@@ -104,6 +108,10 @@ def add_parser(sub: Any) -> None:
     pr.add_argument("name")
     _team_option(pr)
     pr.add_argument("--force", action="store_true", help="also while the member has not retired")
+    po = ms.add_parser("offers", help="set or update a member's sub-agent offers (mails the change once)")
+    po.add_argument("name")
+    po.add_argument("spec", help="model=count pairs (e.g. opus=2,sonnet=4), or 0/none to clear")
+    _team_option(po)
     pl = ms.add_parser("list", help="the managed teams and their members' sessions")
     pl.add_argument("--team")
     prh = ms.add_parser("rehost", help="key the team whose tmux server runs here by this host (after an upgrade)")
@@ -223,14 +231,21 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             team = mg.set_template(Path(args.file).read_text(encoding="utf-8"), resume=args.resume, reset=args.reset)
             out, text = team, f"template of {team['topic']} replaced"
         elif cmd == "add":
+            offers = parse_offers(args.offers) if args.offers is not None else None
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
                        args=args.cli_args, proxy=args.proxy, host=args.host, wait_s=max(0.0, args.wait) * 60.0,
-                       move=args.move, say=lambda line: print(line, file=sys.stderr, flush=True))
+                       move=args.move, offers=offers, say=lambda line: print(line, file=sys.stderr, flush=True))
             how = (f"moved from {m['from_team']}" if m.get("from_team")
                    else "moved" if m["moved"]
                    else "added (named by the model)" if m["named"]
                    else "added")
             out, text = m, f"{how} {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']} --team {m['topic']}`"
+        elif cmd == "offers":
+            actor = os.environ.get("DASTEAM_AS", "").strip() or None
+            res = mg.set_offers(args.name, parse_offers(args.spec), actor=actor)
+            offers_str = format_offers(res.get("offers"))
+            out = res
+            text = f"{res['name']}: offers set to {offers_str} (mailed #{res['notified_message_id']})"
         elif cmd in ("start", "restart"):
             res = getattr(mg, cmd)(args.name, fresh=args.fresh)
             out, text = res, f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"

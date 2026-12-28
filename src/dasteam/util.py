@@ -62,8 +62,16 @@ VALID_TASK_STATES = ("backlog", "assigned", "acked", "in_progress", "blocked", "
 OPEN_TASK_STATES = ("assigned", "acked", "in_progress", "blocked")
 VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
 # Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
-# say what a member does and behave like `member`.
-VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "operator")
+# say what a member does and behave like `member`. `coordinator` (`coord` alias) offers sub-agents
+# of different models and implements nothing itself.
+VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "operator", "coordinator")
+ROLE_ALIASES = {"coord": "coordinator"}
+
+
+def normalize_role(role: str | None) -> str:
+    """Normalize a role name (lowercase, resolving aliases such as `coord` -> `coordinator`)."""
+    raw = str(role or "").strip().lower()
+    return ROLE_ALIASES.get(raw, raw)
 # Roles that staff others rather than take assigned work.
 STAFFING_ROLES = ("manager", "architect")
 # Roles that declare no spare capacity: architects run no sub-agents. A manager declares its free

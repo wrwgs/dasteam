@@ -38,6 +38,7 @@ from ..store.questions import normalize_owner_text, validate_owner_paragraphs
 from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
+from ..offers import has_recorded_offers
 from ..util import (
     host_name,
     NotFound,
@@ -50,6 +51,7 @@ from ..util import (
     atomic_write_bytes,
     fmt_age,
     fmt_ts,
+    normalize_role,
     now_ts,
     BRIEF_FIELDS,
     BRIEF_REQUIRED,
@@ -460,14 +462,18 @@ def _own_cli_process(sid: str | None) -> int | None:
     return ADAPTERS[ctx.cli].own_process()
 
 
-def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None) -> None:
+def _require_wait_flags(
+    sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None, store: Any = None,
+) -> None:
     """What `msg wait` refuses to start without, for a joined top-level session (member, manager or
     architect): `--status` (what it waits on), and for a member or manager (`declares_capacity`:
-    not an architect) also `--free`. A sub-agent's wait comes back in slices and is run again
-    unchanged, so it needs neither. The refusal names the missing flags and a correct command."""
+    not an architect, and without recorded `offers` which compute free slots automatically) also
+    `--free`. A sub-agent's wait comes back in slices and is run again unchanged, so it needs
+    neither. The refusal names the missing flags and a correct command."""
     if not sess or sess.get("parent_agent") or "." in str(sess.get("agent") or ""):
         return
-    capacity = declares_capacity(sess)
+    agent = sess.get("agent_disp") or sess.get("agent")
+    capacity = declares_capacity(sess) and not has_recorded_offers(store, agent)
     missing = [f for f, gone in (("--status", status is None), ("--free", capacity and free is None)) if gone]
     if not missing:
         return
@@ -547,8 +553,8 @@ def build_parser() -> MsgParser:
 
     # join
     pj = sub.add_parser("join", help="register session identity & topics")
-    pj.add_argument("--role", choices=VALID_ROLES, default="member",
-                    help="only manager changes behaviour (other teams' mail); the rest label what you do")
+    pj.add_argument("--role", type=normalize_role, choices=VALID_ROLES, default="member",
+                    help="only manager changes behaviour (other teams' mail); coordinator (alias: coord) offers sub-agents and implements nothing itself")
     pj.add_argument("--subagent", action="store_true", help="assert a sub-agent name (<member>.<name>)")
     pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
     pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
@@ -1442,7 +1448,7 @@ def cmd_check(*, args, cmd, config, store, tz) -> int | None:
     mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
     if args.status is not None:
         sess = store.get_session(session_id=sid) if sid else None
-        if args.free is None and sess and declares_capacity(sess):
+        if args.free is None and sess and declares_capacity(sess) and not has_recorded_offers(store, agent):
             raise UsageError(
                 "a member or manager sets its status with its free slots: add --free L6=1 "
                 "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
@@ -1508,7 +1514,7 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
                 )
                 mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
                 sess = store.get_session(session_id=sid) if sid else None
-                _require_wait_flags(sess, status=args.status, free=args.free)
+                _require_wait_flags(sess, status=args.status, free=args.free, store=store)
                 if args.status is not None:
                     # Set as `msg status` sets it, before the wait starts: one command instead of two.
                     _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")

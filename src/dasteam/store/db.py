@@ -33,7 +33,7 @@ from .managed import ManagedMixin
 from .compactions import CompactionsMixin
 from .team_docs import TeamDocsMixin
 
-SCHEMA_VERSION = 60
+SCHEMA_VERSION = 61
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -599,6 +599,9 @@ CREATE TABLE IF NOT EXISTS managed_members (
     proxy       TEXT,
     host        TEXT,
     start_token TEXT,
+    offers            TEXT,
+    offers_updated_at REAL,
+    offers_history    TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (topic, name)
 );
 
@@ -1024,6 +1027,14 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_team_rules_history_topic ON team_rules_history(topic, id DESC)"
                 )
+            if cur < 61:
+                mmcols = {r[1] for r in conn.execute("PRAGMA table_info(managed_members)").fetchall()}
+                if "offers" not in mmcols:
+                    conn.execute("ALTER TABLE managed_members ADD COLUMN offers TEXT")
+                if "offers_updated_at" not in mmcols:
+                    conn.execute("ALTER TABLE managed_members ADD COLUMN offers_updated_at REAL")
+                if "offers_history" not in mmcols:
+                    conn.execute("ALTER TABLE managed_members ADD COLUMN offers_history TEXT NOT NULL DEFAULT '[]'")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

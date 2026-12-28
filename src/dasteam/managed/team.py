@@ -36,7 +36,17 @@ from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..util import Conflict, NotFound, UsageError, host_name, now_ts, validate_agent, validate_topic
+from ..offers import format_offers, normalize_offers
+from ..util import (
+    Conflict,
+    NotFound,
+    UsageError,
+    host_name,
+    normalize_role,
+    now_ts,
+    validate_agent,
+    validate_topic,
+)
 from .tmux import SOCKET, Tmux, team_socket
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -47,9 +57,9 @@ MANAGED_START_ENV = "DASTEAM_MANAGED_START"  # the credential of the registratio
 MEMBER_ENV = (MANAGED_ENV, MANAGED_START_ENV, "TMUX", "DASTEAM_HOME", "DASTEAM_URL")
 HOST_NAME_ENV = "DASTEAM_HOST_NAME"  # what a host is called (a container's name), else its host name
 # The placeholders of the prompt templates (first, resume, reset). `level` and `free` are the
-# member's as its last session of its CLI recorded them, `listener` the command that arms a
-# listener in the member's CLI (`Managed.prompt_values`).
-PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free", "listener")
+# member's as its last session of its CLI recorded them, `offers` the sub-agents it may run,
+# `listener` the command that arms a listener in the member's CLI (`Managed.prompt_values`).
+PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free", "offers", "listener")
 NOT_RECORDED = "not recorded"
 DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`) "
                   "and follow the team skill.")
@@ -466,6 +476,30 @@ class Managed:
                              + (f" (it is one of {other}: --team {other})" if other else ""))
         return m
 
+    def set_offers(self, name: str, offers: dict[str, int] | None, *, actor: str | None = None) -> dict[str, Any]:
+        """Update a managed member's sub-agent `offers` and mail the change to the member once."""
+        team = self.team()
+        member = self.member(name)
+        norm = normalize_offers(offers)
+        updated = self.store.set_managed_member_offers(
+            topic=team["topic"], name=member["name"], offers=norm, by=actor
+        )
+        offers_text = format_offers(updated.get("offers")) if updated.get("offers") is not None else "none"
+        sender = (actor or "").strip() or "owner"
+        msg = self.store.send_message(
+            topic=team["topic"],
+            sender=sender,
+            to=[updated["name"]],
+            kind="notice",
+            subject=f"Sub-agent offers updated: {offers_text}",
+            body=(
+                f"Your sub-agent offers in {team['topic']} are now: {offers_text}.\n"
+                "These numbers replace any in your creation message."
+            ),
+            priority="normal",
+        )
+        return {**updated, "notified_message_id": msg.get("id")}
+
     def first_prompt(self, team: dict[str, Any], member: dict[str, Any]) -> str:
         if member.get("prompt"):
             return str(member["prompt"])
@@ -480,9 +514,12 @@ class Managed:
         last = self.store.cli_session(agent=member["name"], cli=member["cli"]) or {}
         level = session_level(self.config.levels, last) if last else None
         free = (format_free(load_free(last["free_levels"])) if last.get("free_levels") is not None else None)
+        offers = member.get("offers")
+        offers_text = format_offers(offers) if offers is not None else NOT_RECORDED
         return {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
                 "cwd": member["cwd"], "level": level_name(level) if level is not None else NOT_RECORDED,
                 "free": free or NOT_RECORDED,
+                "offers": offers_text,
                 "listener": adapter(member["cli"]).listener_for(
                     member["name"], team["topic"], manager=member["role"] == "manager",
                     architect=member["role"] == "architect", free=free)}
@@ -684,7 +721,8 @@ class Managed:
     def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
             host: str | None = None, start_server: bool = True, wait_s: float = MOVE_WAIT_S,
-            move: bool = False, say: Any = lambda text: None) -> dict[str, Any]:
+            move: bool = False, offers: dict[str, int] | None = None,
+            say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
         (see `_move`); with `move=True`, a member of another managed team of this host or a
@@ -692,6 +730,8 @@ class Managed:
         without starting fresh. `say` reports each step of a move. A blank `name` (None or empty):
         the model of `cli` names the new member in the theme of the team's names (`_register_proposed`)."""
         name = root_name(name) if (name or "").strip() else None
+        role = normalize_role(role)
+        norm_offers = normalize_offers(offers)
         if move and name is None:
             raise UsageError("--move requires a member name")
         if cli not in SUPPORTED_CLIS:
@@ -736,7 +776,7 @@ class Managed:
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
-                                  "host": host, "start_token": secrets.token_urlsafe(24)}
+                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers}
         running = None
         last = None
         if name is None:
