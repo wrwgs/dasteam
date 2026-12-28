@@ -228,6 +228,8 @@ class TestPlatformAndAdapters(unittest.TestCase):
             (mem["total"], mem["avail"], mem["free"], mem["cache"], mem["slab"], mem["headroom"]),
             (20.0, 12.0, 0.4, 2.0, 1.0, 12.0),
         )
+        # The kernel's own slab is kept beside the cgroup's, which may count none.
+        self.assertEqual(linux_memory(mi, {**cg, "slab": 0.0})["kernel_slab"], 32.0)
         # Without SReclaimable (older kernels) headroom is MemAvailable.
         self.assertEqual(linux_memory({"MemTotal": 8.0, "MemAvailable": 5.0}, None)["headroom"], 5.0)
 
