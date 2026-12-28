@@ -161,7 +161,7 @@ The Team card lists the members and leads to their terminals; it holds no termin
 A terminal card is a view of a member's tmux session ([managed.md](managed.md#terminals-on-the-web-page)): opening and closing it never starts or ends the member.
 
 1. **Open.** A click on the member's roster row adds its terminal card in the roster's own column, directly below the roster card, after the terminal cards already directly below it, so they stack in the order they opened. When the Team card is not shown, the card goes to the end of the shortest column, like any other card. A terminal card closed before reopens in its last place, at its last size, while that column is there. The card attaches to the session and takes the keyboard.
-2. **Header.** One line: the member's name, a status dot (the member's state as in the team card, red when its session exited, faint when there is none; the state is the dot's tooltip, there is no state word and no timer), its role, and its CLI, model and level as three small words (`claude fable L8`), with how near its context is to compacting after them (`ctx 62%`, [Context meter](#context-meter-and-compact)); then inline SVG icon buttons for **Mic** (microphone toggle), **Files** (document icon), **`.md` files** (writing-pencil icon with `▾` drop-down showing recent `.md`/`.markdown` files written or read by the member and its sub-agents, most recent first, with a **`written`** / **`read or written`** filter defaulting to **`written`**, sub-agent badges, compact relative ages, and links opening each file from its machine in its own `.fcard`), the power drop-down button (**Start**, **Stop**, **Restart**, and **Reset**, and [**Compact…**](#context-meter-and-compact)), and the **×**.
+2. **Header.** One line: the member's name, a status dot (the member's state as in the team card, red when its session exited, faint when there is none; the state is the dot's tooltip, there is no state word and no timer), its role, and its CLI, model and level as three small words (`claude fable L8`); then inline SVG icon buttons for **Mic** (microphone toggle), **Files** (document icon), **`.md` files** (writing-pencil icon with `▾` drop-down showing recent `.md`/`.markdown` files written or read by the member and its sub-agents, most recent first, with a **`written`** / **`read or written`** filter defaulting to **`written`**, sub-agent badges, compact relative ages, and links opening each file from its machine in its own `.fcard`), the power drop-down button (**Start**, **Stop**, **Restart**, and **Reset**, and [**Compact…**](#compact)), and the **×**.
 3. **Size.** The terminal's columns and rows follow the card's size: resizing the card or its column resizes the terminal.
 4. **Close.** The **×** detaches and removes the card. The member's session keeps running, and other viewers stay attached.
 5. **Exited session.** The card stays, shows the exit status, and offers **Start**.
@@ -187,19 +187,17 @@ The file explorer is a popover, not a card: it takes no column, moves nothing, i
 
 A page that saved explorer cards (an earlier version had them) drops them when it loads.
 
-### Context meter and Compact
+### Compact
 
-**The meter.** A CLI card's header shows after the model how near the member is to the point where its CLI compacts by itself: `ctx 62%`, yellow from 80 % and red from 95 %, as the account limit is. 100 % is that point, which can be well before the model's window is full. The tooltip has the numbers: `context: 228K tokens now · compacts at about 367K · window 1M`; "about" says that the point is the CLI's default, not one seen. The figure comes with the chat stream, from the part of the CLI's own transcript that the chat view reads:
+**Compact…** is the last entry of the card's power menu, in the chat view and the terminal view, for a member whose card has a chat view and who is not asleep. It opens a small popover at the button with one optional line, **What to keep**, and **Compact**; Enter compacts, Esc closes. The page enters the CLI's `/compact`, with the line after it, as the composer enters a prompt. The line has at most 500 characters. Codex takes no such line, so its popover has none; agy also acts on the line once it has compacted.
+
+The popover's head shows the member's context in tokens (`228K tokens`), with the tooltip `228K tokens now · compacts at about 367K · window 1M`; "about" says that the point is the CLI's default, not one seen. The figure comes with the chat stream, from the part of the CLI's own transcript that the chat view reads:
 
 | CLI | Tokens now | Compacts at | Window |
 |---|---|---|---|
 | Claude Code | the newest reply's `usage`: new, cache-read and cache-written input tokens; after a compaction, what it left | the largest automatic compaction seen, those of an idle session left out; else about 367K | by model family (the transcript does not name it) |
 | Codex | the newest `token_count` event's `last_token_usage.total_tokens` | about 90/95 of the window: its default limit is 90 % of the raw window, of which it reports 95 % | its `model_context_window` |
 | agy | the newest response's `input_tokens` and `cache_read_tokens` | the largest compaction seen that no `/compact` asked for; else about 513K | not reported |
-
-A Claude model that the dashboard does not know shows its tokens alone (`ctx 210K`) until a compaction is seen.
-
-**Compact…** is the last entry of the card's power menu, in the chat view and the terminal view, for a member whose card has a chat view and who is not asleep. It opens a small popover at the button with one optional line, **What to keep**, and **Compact**; Enter compacts, Esc closes. The page enters the CLI's `/compact`, with the line after it, as the composer enters a prompt. The line has at most 500 characters. Codex takes no such line, so its popover has none; agy also acts on the line once it has compacted.
 
 A running turn is not interrupted. The request shows in the chat view as a message not delivered yet, `Compacts when <Name>'s turn ends`, with **Cancel**; in the terminal view the menu's entry is **Cancel compact**. It also waits while the CLI asks something. The page holds it, so closing the card or the page drops it. Afterwards the transcript has its **Context compacted** line.
 

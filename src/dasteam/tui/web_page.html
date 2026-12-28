@@ -1460,7 +1460,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #powermenu button.pmitem.armed { color: var(--red); font-weight: 650; background: color-mix(in srgb, var(--red) 12%, transparent); }
 #powermenu button.pmitem:disabled:not(.btn-busy) { opacity: .5; cursor: default; }
 #powermenu button.pmcompact { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; }
-/* The Compact… popover, at the power button (docs/dashboard.md, "Context meter and Compact"). */
+/* The Compact… popover, at the power button (docs/dashboard.md, "Compact"). */
 #compactpop { position: fixed; z-index: 6; display: none; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px; overflow: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; }
 #compactpop.on { display: flex; }
@@ -3448,22 +3448,14 @@ function limitFigure(limits, ageS = null, stale = false) {
     text: stale ? `${body} (${ageText} old)` : body,
   });
 }
-// How near a member's context is to the point where its CLI compacts by itself (`x`, the chat stream's
-// `context`: `tokens`, `compact_at`, `about` when that is the CLI's default and not seen, `window`), as
-// `ctx 62%` with the account limit's colours, or the tokens alone (`ctx 510K`) where the point is not
-// known; null when the CLI reports nothing. The numbers are its tooltip.
 function tokenText(n) {
   return n < 1000 ? String(n) : n < 999500 ? Math.round(n / 1000) + "K" : String(Math.round(n / 1e5) / 10) + "M";
 }
+// A member's context in words (the chat stream's `context`: `tokens`, `compact_at`, `about` when that is the
+// CLI's default and not seen, `window`): the tooltip of the Compact popover's figure.
 function contextText(x) {
   return [tokenText(x.tokens) + " tokens now", x.compact_at ? "compacts at " + (x.about ? "about " : "") + tokenText(x.compact_at) : "",
     x.window ? "window " + tokenText(x.window) : ""].filter(Boolean).join(" · ");
-}
-function contextFigure(x) {
-  if (!x || typeof x.tokens !== "number") return null;
-  const pct = x.compact_at ? Math.min(100, Math.floor(100 * x.tokens / x.compact_at)) : null;
-  return el("span", { class: ("ctxfill " + (pct === null ? "" : limitClass({ used_percent: pct }))).trim(),
-    title: "context: " + contextText(x), text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits, stale = false) {
@@ -3565,16 +3557,16 @@ function memberEntry(r, fold, s, parent) {
     el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
-// level as three small words, how near its context is to compacting (contextFigure), and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
+// level as three small words, and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
-  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale, c.context]);
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale]);
   if (c.headKey !== key) {
     c.headKey = key;
     c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
     const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
-    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[contextFigure(c.context), limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
     c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
   }
   c.row = r;
@@ -8911,7 +8903,7 @@ function termSetView(c, view, remember) {
     }
   }
 }
-// Compact… (docs/dashboard.md, "Context meter and Compact"): the CLI's own `/compact`, entered as the composer enters a prompt, with
+// Compact… (docs/dashboard.md, "Compact"): the CLI's own `/compact`, entered as the composer enters a prompt, with
 // one optional line of what to keep where the adapter's `compact` says the CLI takes it. It is entered
 // only between turns and while the CLI asks nothing: a CLI may refuse it in a turn, and its Enter would
 // answer a question. Until then it is a `held` message of this page, which a click takes back; it is
@@ -9124,10 +9116,7 @@ function termChatApply(c, msg) {
     termHold(c, false);
   }
   if (msg.reset) { termChatReset(c); c.chatSynced = true; }
-  if ("context" in msg) {
-    c.context = msg.context && typeof msg.context === "object" ? msg.context : null;
-    if (c.row && typeof termHeaderLine === "function") termHeaderLine(c, c.row);
-  }
+  if ("context" in msg) c.context = msg.context && typeof msg.context === "object" ? msg.context : null;
   if (Array.isArray(msg.events) && msg.events.length) {
     if (!c.chatEvents) c.chatEvents = [];
     const shown = Boolean(c.chatFlow && c.chatPane && !c.chatPane.hidden);
