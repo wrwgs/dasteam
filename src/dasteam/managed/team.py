@@ -610,7 +610,10 @@ class Managed:
                  "file": {"path": str, "size": int, "truncated": bool, "text": str, "edit_error": str}}[kind]
         if not isinstance(res, dict) or not all(isinstance(res.get(k), v) for k, v in shape.items()):
             raise UsageError(f"{host} answered `managed read` with something else")
-        return {k: res[k] for k in shape}
+        kept = {k: res[k] for k in shape}
+        if kind == "raw" and isinstance(res.get("path"), str):  # older code there does not send it
+            kept["path"] = res["path"]
+        return kept
 
     def remote_limits(self, topic: str, host: str, cli: str) -> list[dict[str, Any]] | None:
         """The limits of the account `cli` is signed in to on the execution host `host`: one bounded

@@ -689,7 +689,7 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
             self.assertEqual((shown["text"], shown["path"]), ("# plan\n", str(there / "plan it's.md")))
             self.assertIn("read-only", shown["edit_error"])
             self.assertEqual([e["name"] for e in bridge.listing("Remote", "")["entries"]], ["p.png", "plan it's.md"])
-            self.assertEqual(bridge.raw("Remote", "p.png"), ("image/png", b"\x89PNG"))
+            self.assertEqual(bridge.raw("Remote", "p.png"), ("image/png", b"\x89PNG", str(there / "p.png")))
             with self.assertRaisesRegex(NotFound, "on box"):
                 bridge.file("Remote", "absent.md")
         self.assertEqual(ran[0][-2], "box")

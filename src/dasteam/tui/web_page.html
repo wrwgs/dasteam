@@ -1054,7 +1054,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* File cards (`.fcard`, one per open file): placed and sized like
    terminal cards (docs/dashboard.md, "Layout"). */
-.fcard { outline: none; }
+.fcard { outline: none; scroll-margin-top: 72px; }  /* brought into view, it is clear of the page's header */
 .fcard:focus-visible, .fcard.ffocus { border-color: var(--accent); }
 .fcard > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
 .fcard .filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
@@ -1158,6 +1158,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 /* The row of the Tasks or Messages card that the overlay's glyph went to, for a moment. */
 :is(.task, .msg).refmark { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 /* A rendered Markdown file (GitHub's look, in the page's colours). */
+/* An image in a file card: as wide as the card at most; a click shows it at its full size, scrolled. */
+.fimg { display: block; min-width: 100%; box-sizing: border-box; border: 0; margin: 0; padding: 10px; background: none; cursor: zoom-in; }
+.fimg img { display: block; max-width: 100%; height: auto; }
+.fimg.full { width: max-content; cursor: zoom-out; }
+.fimg.full img { max-width: none; }
+.fimg:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fcard > .filebody:has(> .fimg.full) { overflow-x: auto !important; }  /* also on a phone, whose cards do not scroll sideways */
 .mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
 .mdview > :first-child { margin-top: 8px; }
 .mdview h1, .mdview h2, .mdview h3, .mdview h4, .mdview h5, .mdview h6 { margin: 1.3em 0 .5em; line-height: 1.25; font-weight: 650; }
@@ -6020,6 +6027,7 @@ document.getElementById("layoutreset").addEventListener("click", ev => { layoutC
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
+const isImage = p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p);  // the bridge's RAW_TYPES
 const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
 function fileResolve(rel, basePath = "") {
   if (/^~|^\//.test(rel)) return rel;
@@ -6032,19 +6040,25 @@ function fileResolve(rel, basePath = "") {
 }
 const fileRoute = (c, kind) => c && c.artifact ? `api/artifact/${kind}` : c && c.machine ? `${kind}/${encodeURIComponent(c.machine)}` : `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
 const fileUrl = (c, kind, params) => fileRoute(c, kind) + "?" + new URLSearchParams(params);
+// A file's text, or for an image (`image`) its size, path and ETag: the card's <img> asks for the bytes itself.
 async function fileFetch(c, path, etag = null) {
+  const image = isImage(path) && !(c && c.artifact);
   const headers = { "X-Dasteam-Token": snap.token };
   if (etag) headers["If-None-Match"] = etag;
   const query = c && c.artifact && c.artifactId != null ? { id: String(c.artifactId) } : { path };
-  const r = await fetch(`${fileRoute(c, "file")}?${new URLSearchParams(query)}`, { headers });
+  const r = await fetch(`${fileRoute(c, image ? "raw" : "file")}?${new URLSearchParams(query)}`, { headers });
   const nextEtag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
   if (r.status === 304) return { notModified: true, etag: nextEtag || etag };
+  if (image && r.ok) {
+    const real = r.headers.get("X-File-Path");
+    return { notModified: false, etag: nextEtag, res: { image: nextEtag || "", path: real ? decodeURIComponent(real) : path, size: (await r.blob()).size, text: "" } };
+  }
   const res = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status, res });
   return { notModified: false, etag: nextEtag, res };
 }
 function fileSameResponse(a, b) {
-  return Boolean(a && b && a.text === b.text && a.size === b.size && Boolean(a.truncated) === Boolean(b.truncated)
+  return Boolean(a && b && a.image === b.image && a.text === b.text && a.size === b.size && Boolean(a.truncated) === Boolean(b.truncated)
                  && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null));
 }
 function fileShouldPoll(fc) {
@@ -6070,6 +6084,10 @@ function fileConflictActions(fc, edit) {
 }
 function fileUpdateInfo(fc) {
   if (!fc || !fc.res) return;
+  if (fc.res.image != null) {
+    fc.els.info.textContent = [fc.res.dims, fileSize(fc.res.size), fc.diskNotice].filter(Boolean).join(" · ");
+    return;
+  }
   const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   fc.els.info.textContent = `${lines.length} ${lines.length === 1 ? "line" : "lines"}`
@@ -6201,6 +6219,13 @@ function fileVisibilityChanged() {
 // `opts.into` is an open file card that takes the file in place of what it shows (an empty card: the
 // file chosen for it; a card's own Files button: another file), at its place and height. A file that
 // has a card already keeps it: that card is shown, and an empty one goes.
+// A new card's place can be below what the window shows, where an image or a refusal would look like a
+// click that did nothing: `fc.reveal`, set by the click that opened it, brings the card into view once.
+function fileReveal(fc) {
+  if (!fc.reveal) return;
+  fc.reveal = false;
+  fc.box.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 async function openFile(c, path, at = null, opts = {}) {
   const into = opts.into && opts.into.open ? opts.into : null;
   const existing = fileFindOpen(c, path);
@@ -6227,6 +6252,7 @@ async function openFile(c, path, at = null, opts = {}) {
     fc.els.mode.hidden = true;
   }
   fc.rawPath = path;
+  fc.reveal = !opts.restoring;
   fc.path = fileNormalizePath(path);
   fc.at = at ?? null;
   fc.mode = opts.mode || (isMarkdown(fc.path) ? "rendered" : "source");
@@ -6295,6 +6321,7 @@ async function openFile(c, path, at = null, opts = {}) {
       }
       fc.els.info.textContent = "";
       fc.els.body.replaceChildren(el("div", { class: "tnote bad", text: String(e.message || e) }));
+      fileReveal(fc);
     },
   });
   return finalFc;
@@ -6791,6 +6818,37 @@ function fileSize(n) {
   if (n == null) return "";
   return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 }
+// The image of a file card. One that changed on disk is loaded into the same element, so the card keeps
+// its scroll position and the size shown. It is asked for by its route, whose answer lets an SVG run nothing.
+function renderFileImage(fc) {
+  const body = fc.els.body, res = fc.res;
+  let box = body.children[0];
+  if (!box || !box._img) {
+    const img = el("img", { alt: fc.path.split("/").pop() });
+    box = el("button", { type: "button", class: "fimg", title: "Show at full size", "aria-pressed": "false", onclick: () => {
+      const full = !box.classList.contains("full");
+      box.classList.toggle("full", full);
+      box.setAttribute("aria-pressed", String(full));
+      box.title = full ? "Fit to the card" : "Show at full size";
+    } }, img);
+    box._img = img;
+    body.replaceChildren(box);
+    body.scrollTop = 0;
+  }
+  const img = box._img, current = () => fc.res === res && body.children[0] === box;
+  img.onload = () => {
+    if (!current()) return;
+    res.dims = img.naturalWidth ? `${img.naturalWidth} × ${img.naturalHeight}` : "";
+    fileUpdateInfo(fc);
+    fileReveal(fc);
+  };
+  img.onerror = () => {
+    if (!current()) return;
+    body.replaceChildren(el("div", { class: "tnote bad", text: `${fc.path} cannot be shown: it is not a valid image` }));
+    fileReveal(fc);
+  };
+  img.src = fileUrl(fc.card, "raw", { token: snap.token, path: fc.path, v: res.image });  // `v`: a changed file is another address
+}
 async function renderFile(fc, anchor = null, opts = {}) {
   const seq = fc.seq, md = isMarkdown(fc.path), keepScroll = Boolean(opts && opts.keepScroll);
   fileEditControls(fc);
@@ -6805,6 +6863,7 @@ async function renderFile(fc, anchor = null, opts = {}) {
   fc.els.mode.setAttribute("aria-label", toSource ? "Source" : "Rendered");
   fc.els.mode.replaceChildren(cardGlyph(toSource ? "source" : "rendered"));
   const body = fc.els.body;
+  if (fc.res && fc.res.image != null) return renderFileImage(fc);
   if (md && fc.mode === "rendered") {
     let lib;
     try { lib = await loadMarkdown(); } catch (e) {

@@ -1422,7 +1422,7 @@ const el = (tag, attrs = {}, ...kids) => {
 };
 const HL_MAX = 0, fileLangHint = () => null, loadMarkdown = async () => ({}), mdRender = () => makeNode("div");
 const fileStartEdit = () => {}, fileSave = () => {}, fileEndEdit = () => {}, fileToggleMode = () => {}, openDir = () => {}, fileCardClose = () => {}, fileCardMarkActive = () => {};
-eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
+eval(pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const isImage = .*$/m) + "\n" + pick(/^const fileChanged = .*$/m) + "\n"
      + fn("cardGlyph") + "\n" + fn("createFileCard") + "\n" + fn("fileUpdateInfo") + "\n"
      + fn("fileEditReason") + "\n" + fn("fileEditControls") + "\n" + fn("renderFile")
      + "\nglobalThis.F = { createFileCard, fileEditReason, fileEditControls, renderFile };");
@@ -1621,7 +1621,7 @@ eval(
   + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
   + pick(/^const fileCards = .*$/m) + "\n"
   + pick(/^const fileState = .*$/m) + "\n"
-  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const isImage = .*$/m) + "\n"
   + pick(/^const fileDir = .*$/m) + "\n"
   + pick(/^const fileRoute = .*$/m) + "\n"
   + pick(/^const fileChanged = .*$/m) + "\n"
@@ -1631,7 +1631,7 @@ eval(
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
-     "fileVisibilityChanged", "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls",
+     "fileVisibilityChanged", "fileReveal", "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls",
      "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave"].map(fn).join("\n")
   + "\nglobalThis.V = { FILE_POLL_MS, fileCards, openFile, fileCardClose, filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileSave, fileEditControls, fileChanged };"
 );

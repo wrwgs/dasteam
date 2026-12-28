@@ -25,7 +25,7 @@ from unittest import mock
 from dasteam.config import load_config
 from dasteam.daemon import roles, serve
 from dasteam.daemon.server import start_daemon
-from dasteam.managed.bridge import FILE_MAX, RAW_CSP, Bridge, HostBridge, make_server
+from dasteam.managed.bridge import FILE_MAX, RAW_CSP, RAW_MAX, Bridge, HostBridge, make_server
 from dasteam.platform import singleton
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
@@ -308,6 +308,28 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         self.assertEqual(hdrs.get("Content-Type"), "image/png")
         self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(hdrs.get("Content-Security-Policy"), RAW_CSP)
+
+        # The image's ETag and path; a 304 without a body while it is unchanged, on both routes:
+        for route, asked in (("raw/machine-a", str(self.member_cwd / "shot.png")), ("term/alpha/Ada/raw", "shot.png")):
+            with self.subTest(route=route):
+                self.member_cwd.joinpath("shot.png").write_bytes(PNG_1X1)
+                q = urllib.parse.urlencode({"path": asked})
+                code, hdrs, body = self.dash_get(f"/{route}?{q}")
+                self.assertEqual((code, body), (200, PNG_1X1))
+                self.assertEqual(urllib.parse.unquote(hdrs["X-File-Path"]), str(self.member_cwd / "shot.png"))
+                same = {"If-None-Match": hdrs["ETag"]}
+                self.assertEqual(self.dash_get(f"/{route}?{q}", headers=same)[::2], (304, b""))
+                self.member_cwd.joinpath("shot.png").write_bytes(PNG_1X1 + b"x")
+                self.assertEqual(self.dash_get(f"/{route}?{q}", headers=same)[::2], (200, PNG_1X1 + b"x"))
+        # Refused with a reason: outside the read roots, and too large.
+        (self.outside_dir / "no.png").write_bytes(PNG_1X1)
+        with open(self.member_cwd / "big.png", "wb") as f:
+            f.truncate(RAW_MAX + 1)
+        for path, want, why in ((self.outside_dir / "no.png", 403, "outside the allowed read roots"),
+                                (self.member_cwd / "big.png", 400, "larger than 10 MiB")):
+            code, _, body = self.dash_get(f"/raw/machine-a?{urllib.parse.urlencode({'path': str(path)})}")
+            self.assertEqual(code, want)
+            self.assertIn(why, json.loads(body)["error"])
 
         # 3. Missing/wrong dashboard token is rejected with 403:
         q = urllib.parse.urlencode({"path": str(self.member_cwd / "plan.md")})
@@ -1055,7 +1077,7 @@ eval(
   + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
   + pick(/^const fileCards = .*$/m) + "\n"
   + pick(/^const fileState = .*$/m) + "\n"
-  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const isImage = .*$/m) + "\n"
   + pick(/^const fileDir = .*$/m) + "\n"
   + pick(/^const fileRoute = .*$/m) + "\n"
   + pick(/^const fileChanged = .*$/m) + "\n"
@@ -1065,7 +1087,7 @@ eval(
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
-     "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash", "renderFile",
+     "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "checkFileHash", "renderFile",
      "fileCanLeave", "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
      "fileSave"].map(fn).join("\n")
   + "\nglobalThis.U = { fileCards, fileRoute, openMachineFile, checkFileHash, fileCardClose, fileStartEdit, fileSave };"
@@ -1258,7 +1280,7 @@ eval(
   + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
   + pick(/^const fileCards = .*$/m) + "\n"
   + pick(/^const fileState = .*$/m) + "\n"
-  + pick(/^const isMarkdown = .*$/m) + "\n"
+  + pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const isImage = .*$/m) + "\n"
   + pick(/^const fileDir = .*$/m) + "\n"
   + pick(/^const fileRoute = .*$/m) + "\n"
   + pick(/^const fileChanged = .*$/m) + "\n"
@@ -1268,7 +1290,7 @@ eval(
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
      "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
-     "fileVisibilityChanged", "openFile", "openMachineFile", "renderFile", "fileCanLeave", "fileEditReason",
+     "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "renderFile", "fileCanLeave", "fileEditReason",
      "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave",
      "fileToggleMode"].map(fn).join("\n")
   + "\nglobalThis.H = { openMachineFile, fileStartEdit, fileEditControls, fileSave, fileToggleMode, fileCardClose };"
