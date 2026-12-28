@@ -1018,9 +1018,10 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class CodexContextMeter(ContextMeter):
-    """From a `token_count` event: the last request's tokens and the model's window, 90 % of which is
-    the default limit. A compaction leaves the fill unknown until the next one; its record does not say
-    whether the CLI compacted by itself."""
+    """From a `token_count` event: the last request's tokens and the model's window. The window it
+    reports is 95 % of the raw one, and its default limit 90 % of the raw one. A compaction
+    leaves the fill unknown until the next one; its record does not say whether the CLI compacted by
+    itself."""
 
     def feed(self, rec: dict[str, Any]) -> None:
         if rec.get("type") == "compacted":
@@ -1035,7 +1036,7 @@ class CodexContextMeter(ContextMeter):
             return  # only the account's limits
         self.tokens = _count(last.get("total_tokens"))
         self.window = _count(info.get("model_context_window")) or None
-        self.usual = self.window * 9 // 10 if self.window else None
+        self.usual = self.window * 90 // 95 if self.window else None
 
 
 CODEX_CHAT_ADAPTER = ChatAdapter(

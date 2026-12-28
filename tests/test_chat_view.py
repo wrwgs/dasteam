@@ -159,7 +159,7 @@ class TestChatAdapterSeam(unittest.TestCase):
         info = {"total_token_usage": {"total_tokens": 900000}, "last_token_usage": {"total_tokens": 129200}, "model_context_window": 258400}
         meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": info}})
         meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": None}})
-        self.assertEqual(meter.value(), {"tokens": 129200, "window": 258400, "compact_at": 232560, "about": True})
+        self.assertEqual(meter.value(), {"tokens": 129200, "window": 258400, "compact_at": 244800, "about": True})
         meter.feed({"type": "compacted", "payload": {"message": ""}})
         self.assertIsNone(meter.value())
 

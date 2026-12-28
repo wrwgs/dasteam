@@ -181,7 +181,7 @@ A page that saved explorer cards (an earlier version had them) drops them when i
 | CLI | Tokens now | Compacts at | Window |
 |---|---|---|---|
 | Claude Code | the newest reply's `usage`: new, cache-read and cache-written input tokens; after a compaction, what it left | the largest automatic compaction seen, those of an idle session left out; else about 367K | by model family (the transcript does not name it) |
-| Codex | the newest `token_count` event's `last_token_usage.total_tokens` | about 90 % of the window, its default limit | its `model_context_window` |
+| Codex | the newest `token_count` event's `last_token_usage.total_tokens` | about 90/95 of the window: its default limit is 90 % of the raw window, of which it reports 95 % | its `model_context_window` |
 | agy | the newest response's `input_tokens` and `cache_read_tokens` | the largest compaction seen that no `/compact` asked for; else about 513K | not reported |
 
 A Claude model that the dashboard does not know shows its tokens alone (`ctx 210K`) until a compaction is seen.
