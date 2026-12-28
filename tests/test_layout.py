@@ -520,7 +520,7 @@ const used = () => main.children.reduce((sum, w) => sum + parseFloat(w.style.wid
 layoutUpdate();
 const onPage = () => main.children.map(w => w._box.children.map(n => n.id));
 const fresh = [onPage(), used()];
-assert.deepEqual(fresh, [[["sec-team"]], 1585], "the default: the Team card alone");
+assert.deepEqual(fresh, [[["sec-team"]], 801], "the default: the Team card alone at half page width");
 assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue", "machines", "prs", "messages", "tasks", "alerts"]);
 layoutChange(r => ({ ...r, closed: [] }));
 assert.equal(onPage().flat().length, 6, "closed cards come back");
@@ -564,8 +564,11 @@ assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);
         self.node(r"""
 const rest = ["queue", "machines", "prs", "messages", "tasks", "alerts"];
 const rec = L.layoutDefault(BASE, 1600);
-assert.deepEqual([cols(rec), rec.cols[0].w, rec.closed, rec.open, rec.places], [[["team"]], 1568, rest, [], {}]);
+assert.deepEqual([cols(rec), rec.cols[0].w, rec.closed, rec.open, rec.places], [[["team"]], 777, rest, [], {}]);
 assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
+// Narrow page still respects LAYOUT_COL_W (340).
+const narrow = L.layoutDefault(BASE, 500);
+assert.equal(narrow.cols[0].w, 340);
 // The settings leave the Team card out, and with it the palette: every card they name is placed.
 const bare = L.layoutDefault(["queue", "messages"], 1600);
 assert.deepEqual([cols(bare), "closed" in bare], [[["queue"], ["messages"]], false]);

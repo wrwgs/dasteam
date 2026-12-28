@@ -38,7 +38,9 @@ from typing import Any, Protocol
 # Maximum characters kept in a tool call's expanded input or result text.
 TOOL_INPUT_MAX = 8192
 TOOL_RESULT_MAX = 16384
+COMPACTION_DETAIL_MAX = 65536
 SUMMARY_MAX = 120
+_COMPACTION_RESTORE_MARKER = "Your context was compacted; this is your state from the store."
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _CAVEAT_RE = re.compile(r"<local-command-caveat(?:\s[^>]*)?>.*?</local-command-caveat>", re.IGNORECASE | re.DOTALL)
@@ -109,6 +111,56 @@ def _notice_event(notice_kind: str, label: str, summary: str, detail: str, ts: f
         "label": _one_line(label) if label else notice_kind,
         "summary": _one_line(summary) if summary else "",
         "detail": _truncate(detail.strip(), TOOL_RESULT_MAX) if detail else "",
+        "ts": ts,
+    }
+
+
+def _is_compaction_restore(text: str) -> bool:
+    return bool(text) and _COMPACTION_RESTORE_MARKER in text
+
+
+def _compaction_size_kb(nbytes: int) -> str:
+    return f"{nbytes / 1024:.1f} KB"
+
+
+def _compaction_event(
+    text: str,
+    ts: float | None,
+    *,
+    step_index: int | None = None,
+    trigger: str | None = None,
+    pre_tokens: int | None = None,
+) -> dict[str, Any]:
+    raw = text.strip()
+    nbytes = len(raw.encode("utf-8")) if raw else 0
+    ev: dict[str, Any] = {
+        "kind": "notice",
+        "notice_kind": "compaction",
+        "label": "Context compacted",
+        "summary": _compaction_size_kb(nbytes) if nbytes else "",
+        "detail": _truncate(raw, COMPACTION_DETAIL_MAX) if raw else "",
+        "bytes": nbytes,
+        "ts": ts,
+    }
+    if isinstance(step_index, int) and not isinstance(step_index, bool):
+        ev["step_index"] = step_index
+    if isinstance(trigger, str) and trigger.strip():
+        ev["trigger"] = trigger.strip()
+    if isinstance(pre_tokens, int) and not isinstance(pre_tokens, bool) and pre_tokens >= 0:
+        ev["pre_tokens"] = pre_tokens
+    return ev
+
+
+def _compaction_restore_event(text: str, ts: float | None) -> dict[str, Any]:
+    raw = text.strip()
+    nbytes = len(raw.encode("utf-8")) if raw else 0
+    return {
+        "kind": "notice",
+        "notice_kind": "compaction_restore",
+        "label": "State restored",
+        "summary": _compaction_size_kb(nbytes) if nbytes else "",
+        "detail": _truncate(raw, TOOL_RESULT_MAX) if raw else "",
+        "bytes": nbytes,
         "ts": ts,
     }
 
@@ -292,6 +344,9 @@ def _parse_user_text(raw: str, ts: float | None) -> list[dict[str, Any]]:
     if _INTERRUPTED_RE.fullmatch(cleaned):
         return [_notice_event("interrupted", "Interrupted", "", "", ts)]
 
+    if _is_compaction_restore(cleaned):
+        return [_compaction_restore_event(cleaned, ts)]
+
     return [{"kind": "user", "text": cleaned, "ts": ts}]
 
 
@@ -308,14 +363,23 @@ def _parse_queue_operation(rec: dict[str, Any], ts: float | None) -> list[dict[s
 
 
 def _parse_attachment(rec: dict[str, Any], ts: float | None) -> list[dict[str, Any]]:
-    """A message the CLI held in its queue and delivered within a turn (`queued_command`)."""
+    """A message the CLI held in its queue and delivered within a turn (`queued_command`), or a
+    compaction restore block delivered by a SessionStart hook."""
     att = rec.get("attachment")
-    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("isMeta"):
+    if not isinstance(att, dict):
         return []
-    prompt = _extract_text_content(att.get("prompt"))
-    if not prompt.strip():
-        return []
-    return _parse_user_text(prompt, _iso_ts(att.get("timestamp")) or ts)
+    att_ts = _iso_ts(att.get("timestamp")) or ts
+    if att.get("type") == "queued_command" and not att.get("isMeta"):
+        prompt = _extract_text_content(att.get("prompt"))
+        if not prompt.strip():
+            return []
+        return _parse_user_text(prompt, att_ts)
+    for key in ("additionalContext", "content", "text", "prompt"):
+        val = att.get(key)
+        text = _extract_text_content(val) if val is not None else ""
+        if _is_compaction_restore(text):
+            return [_compaction_restore_event(text, att_ts)]
+    return []
 
 
 def _iso_ts(value: Any) -> float | None:
@@ -530,17 +594,30 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert one parsed Claude Code JSONL record into 0 or more common chat events."""
     if not isinstance(rec, dict):
         return []
-    if rec.get("isSidechain") or rec.get("isMeta"):
+    if rec.get("isSidechain"):
         return []
     kind = rec.get("type")
     ts = _iso_ts(rec.get("timestamp"))
+    if rec.get("isMeta"):
+        if kind == "user":
+            msg = rec.get("message")
+            raw = _extract_text_content(msg.get("content")) if isinstance(msg, dict) else ""
+            if _is_compaction_restore(raw):
+                return [_compaction_restore_event(raw, ts)]
+        return []
     if kind == "queue-operation":
         return _parse_queue_operation(rec, ts)
     if kind == "attachment":
         return _parse_attachment(rec, ts)
     if kind == "system":
-        if rec.get("subtype") == "turn_duration":
+        subtype = rec.get("subtype")
+        if subtype == "turn_duration":
             return [{"kind": "turn", "state": "end", "ts": ts}]
+        if subtype == "compact_boundary":
+            meta = rec.get("compactMetadata") if isinstance(rec.get("compactMetadata"), dict) else {}
+            trigger = meta.get("trigger") if isinstance(meta.get("trigger"), str) else None
+            pre_tokens = meta.get("preTokens") if isinstance(meta.get("preTokens"), int) else None
+            return [_compaction_event("", ts, trigger=trigger, pre_tokens=pre_tokens)]
         return []
     if kind not in ("user", "assistant"):
         return []
@@ -548,6 +625,9 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(msg, dict):
         return []
     content = msg.get("content")
+    if kind == "user" and rec.get("isCompactSummary"):
+        summary_text = _extract_text_content(content)
+        return [_compaction_event(summary_text, ts)]
     events: list[dict[str, Any]] = []
 
     if kind == "user":
@@ -777,6 +857,13 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     ts = _iso_ts(rec.get("timestamp"))
     kind = rec.get("type")
+    if kind == "compacted":
+        summary = (
+            _codex_text(payload.get("message"))
+            or _codex_text(payload.get("summary"))
+            or _codex_text(payload.get("content"))
+        )
+        return [_compaction_event(summary, ts)]
     ptype = payload.get("type")
     if kind == "response_item":
         if ptype in _CODEX_CALL_TYPES:
@@ -786,6 +873,13 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     if kind != "event_msg":
         return []
+    if ptype == "context_compacted":
+        summary = (
+            _codex_text(payload.get("message"))
+            or _codex_text(payload.get("summary"))
+            or _codex_text(payload.get("content"))
+        )
+        return [_compaction_event(summary, ts)]
     if ptype == "task_started":
         return [{"kind": "turn", "state": "start", "ts": ts}]
     if ptype == "task_complete":
@@ -806,6 +900,8 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     if itype == "UserMessage":
         if not text:
             return []
+        if _is_compaction_restore(text):
+            return [_compaction_restore_event(text, ts)]
         if text.startswith(CODEX_WAKE_PREFIX):
             # A wake written by the team's own watcher: nearly every user record of a member.
             rest = text[len(CODEX_WAKE_PREFIX):].lstrip(": ")
@@ -814,6 +910,8 @@ def codex_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     if itype == "AgentMessage":
         return [{"kind": "assistant", "text": text, "ts": ts}] if text else []
     if itype == "HookPrompt":
+        if _is_compaction_restore(text):
+            return [_compaction_restore_event(text, ts)]
         return [_notice_event("hook", "Hook", _first_line(text), _truncate(text, TOOL_RESULT_MAX), ts)]
     return []
 
@@ -896,10 +994,50 @@ def _agy_arg(value: Any) -> Any:
     return value
 
 
+def agy_read_full_checkpoint(
+    transcript_path: Path | None,
+    step_index: int,
+    *,
+    root_real: Path | None = None,
+) -> str | None:
+    """Read the untruncated `CHECKPOINT.content` at `step_index` from `transcript_full.jsonl` beside
+    `transcript_path`, strictly confined under `root_real` (or `agy_transcript_root()`). Returns None
+    when missing, outside the root, or on any error."""
+    if transcript_path is None or not isinstance(step_index, int) or isinstance(step_index, bool):
+        return None
+    root = root_real if root_real is not None else _resolved_root(agy_transcript_root())
+    if root is None:
+        return None
+    full_path = _is_safe_regular_under(transcript_path.parent / "transcript_full.jsonl", root)
+    if full_path is None:
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"CHECKPOINT"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(rec, dict)
+                    and rec.get("type") == "CHECKPOINT"
+                    and rec.get("step_index") == step_index
+                    and isinstance(rec.get("content"), str)
+                ):
+                    return rec["content"]
+    except OSError:
+        return None
+    return None
+
+
 def _agy_system_notice(content: str, ts: float | None) -> dict[str, Any]:
     end = content.rfind("</SYSTEM_MESSAGE>")
     start = content.rfind("<SYSTEM_MESSAGE>", 0, end) if end >= 0 else -1
     inner = (content[start + len("<SYSTEM_MESSAGE>"):end] if start >= 0 else content).strip()
+    if _is_compaction_restore(inner):
+        return _compaction_restore_event(inner, ts)
     detail = _truncate(inner, TOOL_RESULT_MAX)
     if inner.startswith(_AGY_SESSION_START):
         return _notice_event("hook", "Session start", _first_line(inner[len(_AGY_SESSION_START):].strip()), detail, ts)
@@ -963,7 +1101,8 @@ class AgyChatParser:
             # An injected message starts a turn, as the user's does.
             return [{"kind": "turn", "state": "start", "ts": ts}, _agy_system_notice(text, ts)]
         if typ == "CHECKPOINT":
-            return [_notice_event("compaction", "Context compacted", "", _truncate(text.strip(), TOOL_RESULT_MAX), ts)]
+            sidx = step if isinstance(step, int) and not isinstance(step, bool) else None
+            return [_compaction_event(text, ts, step_index=sidx)]
         if typ != "PLANNER_RESPONSE":
             return []
         events = []
@@ -1037,6 +1176,7 @@ __all__ = [
     "ChatAdapter",
     "ChatParser",
     "agy_find_transcript",
+    "agy_read_full_checkpoint",
     "agy_transcript_root",
     "claude_find_transcript",
     "claude_parse_record",

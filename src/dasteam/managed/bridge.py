@@ -47,7 +47,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..adapters.chat import ChatAdapter, ChatParser, get_chat_adapter
+from ..adapters.chat import (
+    COMPACTION_DETAIL_MAX,
+    ChatAdapter,
+    ChatParser,
+    agy_read_full_checkpoint,
+    get_chat_adapter,
+)
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
@@ -526,6 +532,43 @@ def _clear_bridge_machine(
         )
     except Exception:
         pass
+
+
+_COMPACTION_NOTICE_KINDS = frozenset({"compaction", "compaction_restore"})
+
+
+def _filter_and_enrich_compaction(
+    events: list[dict[str, Any]],
+    *,
+    cli: str,
+    show_notice: bool,
+    current_path: Path | None,
+    root_real: Path | None,
+) -> list[dict[str, Any]]:
+    """Apply `[compaction] notice` filtering and, for agy `transcript.jsonl`, replace truncated
+    `CHECKPOINT.content` with the full text from `transcript_full.jsonl` when present."""
+    if not show_notice:
+        return [
+            ev for ev in events
+            if not (ev.get("kind") == "notice" and ev.get("notice_kind") in _COMPACTION_NOTICE_KINDS)
+        ]
+    if cli != "agy" or current_path is None or current_path.name != "transcript.jsonl":
+        return events
+    for ev in events:
+        if ev.get("kind") != "notice" or ev.get("notice_kind") != "compaction":
+            continue
+        sidx = ev.get("step_index")
+        if not isinstance(sidx, int) or isinstance(sidx, bool):
+            continue
+        full = agy_read_full_checkpoint(current_path, sidx, root_real=root_real)
+        if not full:
+            continue
+        raw = full.strip()
+        nbytes = len(raw.encode("utf-8"))
+        ev["bytes"] = nbytes
+        ev["summary"] = f"{nbytes / 1024:.1f} KB" if nbytes else ""
+        ev["detail"] = raw[:COMPACTION_DETAIL_MAX] + "\n… [truncated]" if len(raw) > COMPACTION_DETAIL_MAX else raw
+    return events
 
 
 def _parse_chat_lines(parser: ChatParser, data: bytes) -> list[dict[str, Any]]:
@@ -1949,6 +1992,16 @@ class Bridge:
                         elif data or skipped:
                             if data:
                                 events = _parse_chat_lines(parser, data)
+                            cfg = getattr(self, "config", None)
+                            comp_cfg = getattr(cfg, "compaction", None)
+                            show_notice = bool(comp_cfg.for_cli(adapter.cli).notice) if comp_cfg is not None else True
+                            events = _filter_and_enrich_compaction(
+                                events,
+                                cli=adapter.cli,
+                                show_notice=show_notice,
+                                current_path=current_path,
+                                root_real=root_real,
+                            )
                             for _ in range(skipped):
                                 events.append(dict(_CHAT_SKIPPED_RECORD_EVENT))
                             if reset and len(events) > CHAT_HISTORY_MAX:
