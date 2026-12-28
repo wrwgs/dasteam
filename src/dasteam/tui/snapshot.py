@@ -17,6 +17,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
 from ..machine_names import MachineNames, display_names
+from ..managed.tokens import token_rows
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..queue import blocked
@@ -572,6 +573,8 @@ def collect(
                    for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "archived_topics": archived,
+        # The tokens the managed members spent and what they cost at list prices (`managed/tokens.py`).
+        "tokens": token_rows(store, config.levels, config.prices, slugs),
         "messages": shape_messages(msgs, config, bodies=bodies),
     }
     if tasks:

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .levels import LevelTable
+from .prices import PriceTable
 
 UNSAFE_SQLITE_FSTYPES = frozenset({
     "virtiofs",
@@ -596,6 +597,8 @@ class DasteamConfig:
     managed: dict[str, Any] = field(default_factory=dict)
     # `[levels]`: the level of each model (and effort), authoritative (see `dasteam.levels`).
     levels: LevelTable = field(default_factory=lambda: LevelTable.from_config(None))
+    # `[prices."<model>"]`: list prices that replace or add to the built-in ones (see `dasteam.prices`).
+    prices: PriceTable = field(default_factory=PriceTable)
     # `[capabilities]`: name -> probe command (exit 0: present), the installed software a shard
     # may `require`; the dispatcher's alone (its workers and `queue submit` take them from it,
     # see `queue/capabilities.py`).
@@ -1122,6 +1125,7 @@ def load_config(
         daemon=dict(merged["daemon"]) if isinstance(merged.get("daemon"), dict) else {},
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
         levels=LevelTable.from_config(merged.get("levels")),
+        prices=PriceTable.from_config(merged.get("prices")),
         capabilities=parse_capabilities(merged.get("capabilities")),
         compaction=_compaction_cfg(merged.get("compaction")),
     )

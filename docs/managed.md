@@ -318,6 +318,18 @@ The bridge asks each CLI that has a managed member on its host how much of its a
 - **Not covered:** a member behind a gateway (`--proxy`), whose account the bridge cannot ask for. Two hosts signed in to one account are two accounts here, so each alerts.
 - A CLI that answers with a model turn (a version without the command) is not asked again until the bridge restarts.
 
+### What the members spend
+
+Every 60 seconds the bridge reads what was appended to the transcripts of its host's members, adds up the tokens of each model request by minute, and publishes the sums of the last hour and of today per member and model. It keeps 25 hours of them in memory. After a restart it reads today's requests again, from at most the last 64 MiB of each transcript. Only numbers and the names of members and models are stored. The dashboard puts prices on them ([dashboard.md](dashboard.md#what-the-members-spend)).
+
+| CLI | Read from | Sub-agents |
+|---|---|---|
+| Claude Code | each reply's `message.usage`: `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` (5 minutes and 1 hour apart, by `cache_creation`), `output_tokens` | all of the session's |
+| Codex | each `token_count` event's `last_token_usage`: `input_tokens` less its `cached_input_tokens` and `cache_write_input_tokens`; `output_tokens`, which includes the reasoning | those registered with the team, while they are active |
+| agy | each `PLANNER_RESPONSE`, and the `CHECKPOINT` of a compaction: `input_tokens`, `cache_read_tokens`, `output_tokens`; it reports no cache writes | as for Codex |
+
+Not covered: a member on an execution host, whose transcript is there; a session that a member left before the bridge last started; what a transcript does not record, such as Claude Code's own compaction requests, and charges other than tokens. A Codex cache write counts at the 30-minute price, since the transcript does not say for how long it is.
+
 ## Out of scope
 
 - The editor for a file a terminal names: the next stage.
