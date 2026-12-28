@@ -21,7 +21,7 @@ from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.blocked import describe
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import (ROWS_OVER_CORES, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView,
+from dasteam.queue.scheduler import (ROWS_OVER_CORES, Accounts, AgedHold, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView,
                                      advance_dag, instance_id, plan)
 from dasteam.store.db import LocalStore
 from test_archive_transfer import _git
@@ -241,6 +241,64 @@ class TestHold(unittest.TestCase):
         res = _plan([job, _tasks(5, NOW)], _full(NOW)[:CORES - 1])
         self.assertEqual((res.build_failed, res.aged_hold_for, res.host_builds), ([("j", "big")], None, []))
         self.assertEqual(res.blocked_reasons[("j", "big")], "host-build-failed")
+
+
+class TestOnADrainedHost(unittest.TestCase):
+    """`E` runs alone and needs `A` and then `B`, whose outputs are on `HOST`, which takes no exclusive shard;
+    `quiet` does and drains for it. The older tasks fill `HOST`, are placed on `quiet` as well, and start there
+    only after `E`. `wide` holds room on `HOST`, so `E` holds none (10760: `quiet` stood empty for 40 minutes)."""
+
+    WIDE = AgedHold("w", "wide", HOST, NOW, NOW - 10.0)
+
+    def _jobs(self, prio: str = "medium") -> list[dict[str, Any]]:
+        lead = _job("j", [_spec("A", kind="build", expected_s=5.0), _spec("B", kind="build", expected_s=5.0, after=["A"]),
+                          {**_spec("E", expected_s=60.0, after=["B"]), "pools": {"exclusive": 1}}],
+                    states={"A": "done", "B": "done"}, running=True)
+        lead.update(prio=prio, build_hosts=[{"build_id": b, "host": HOST, "run": b, "state": "done"} for b in "AB"])
+        lead["shards"][2]["ready_at"] = NOW - 2 * CFG.aging_s
+        wide = _job("w", [_spec("wide", cores=CORES)], running=True)
+        wide["manifest"]["pin"] = {"host": HOST, "reason": "test"}
+        wide["shards"][0]["ready_at"] = NOW - 3 * CFG.aging_s
+        return [lead, _tasks(100, NOW - 2.5 * CFG.aging_s), wide]
+
+    def _plan(self, jobs: list[dict[str, Any]], on_quiet: list[RunningShardView], now: float = NOW) -> PlanResult:
+        full = [replace(r, started_at=now, expected_s=1000.0) for r in _full(now)]
+        return plan(jobs=jobs, running=[*full, *on_quiet], accounts=Accounts(aged_dispatches=1), history=History(), cfg=CFG, now=now,
+                    workers=[_view(HOST, float(CORES), full), _view("quiet", 22.0, on_quiet, allow_exclusive=True)],
+                    estimate=_estimate, last_hold=self.WIDE)
+
+    def test_its_builds_are_asked_for_there_and_it_starts(self) -> None:
+        jobs = self._jobs()
+        lead, started, now = jobs[0], [], NOW
+        on_quiet: list[RunningShardView] = []
+        while "E" not in started and now < NOW + 60.0:
+            states = {r.shard_id: "done" for r in on_quiet if now - r.started_at >= r.expected_s}
+            on_quiet = [r for r in on_quiet if r.shard_id not in states]
+            res = self._plan(jobs, on_quiet, now)
+            self.assertEqual((res.draining, res.aged_hold), (["quiet"], self.WIDE))
+            for c in res.starts:
+                self.assertEqual((c.job_id, c.worker), ("j", "quiet"))
+                started.append(c.shard_id)
+                states[c.shard_id] = "running"
+                on_quiet.append(replace(_run("j", c.shard_id, now, expected_s=c.spec["expected_s"]), worker="quiet"))
+            for sh in lead["shards"]:
+                sh["state"] = states.get(sh["shard_id"], sh["state"])
+            for row in lead["build_hosts"]:
+                row["state"] = states.get(row["run"], row["state"])
+            for _, b, h in res.host_builds:
+                iid = instance_id(b, h)
+                lead["build_hosts"].append({"build_id": b, "host": h, "run": iid, "state": "pending"})
+                lead["shards"].append({"shard_id": iid, "instance_of": b, "state": "ready", "ready_at": now})
+            now += TICK_S
+        self.assertEqual(started, [instance_id("A", "quiet"), instance_id("B", "quiet"), "E"])
+
+    def test_it_is_placed_before_what_its_drain_holds_back(self) -> None:
+        for prio in ("medium", "low"):
+            res = self._plan(self._jobs(prio), [])
+            # Nothing of the tasks is ahead of a medium lead; a low one drains for no medium shard: they go first.
+            first = prio == "medium"
+            self.assertEqual(res.host_builds, [("j", "A", "quiet")] if first else [], prio)
+            self.assertEqual(any(c.job_id == "k" and c.worker == "quiet" for c in res.starts), not first, prio)
 
 
 class TestRowsAreAsOldAsTheirShard(TempDirCase):
