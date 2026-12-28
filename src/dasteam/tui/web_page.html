@@ -1340,7 +1340,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat button.tchat-sendnow:hover { border-color: var(--accent); }
 .tchat button.tchat-qact { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 0; min-height: 26px; cursor: pointer; }
 .tchat button.tchat-qact:hover { color: var(--text); text-decoration: underline; }
-.tchat button.tchat-pill { position: absolute; left: 50%; transform: translateX(-50%); bottom: 10px; display: flex; align-items: center; gap: 6px; white-space: nowrap;
+/* Centred by its margins, never by a transform: the buttons' pressed transform would replace it, the pill
+   would jump aside under the pointer, and the release would miss it (no click). */
+.tchat button.tchat-pill { position: absolute; left: 0; right: 0; width: max-content; margin: 0 auto; bottom: 10px; display: flex; align-items: center; gap: 6px; white-space: nowrap;
   background: var(--chip); border: 1px solid var(--tchat-edge); color: var(--text); border-radius: 16px; padding: 6px 12px; font: inherit; font-size: 12.5px;
   cursor: pointer; box-shadow: 0 2px 10px rgb(0 0 0 / .22); }
 .tchat button.tchat-pill[hidden] { display: none; }
