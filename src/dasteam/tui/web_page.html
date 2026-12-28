@@ -371,19 +371,22 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .prs { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
 .repo { display: flex; gap: 10px; align-items: flex-start; }
 .repo .name { color: var(--muted); font-size: 12px; min-width: 60px; line-height: 22px; }
-.forest { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: flex-start; }
-/* Horizontal tree: a node's badge, then its children in a column; every child row gets a
-   horizontal stub, and a vertical line joins the stubs from the first child to the last. */
-.hnode { display: flex; align-items: flex-start; }
+.forest { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: flex-start; flex: 1; min-width: 0; }
+/* Horizontal tree: a stack's badges in a line that wraps, each with a stub to the one below it;
+   at a fork the children in a column, every child row with a horizontal stub, and a vertical line
+   joining the stubs from the first child to the last. */
+.hnode { display: flex; flex-wrap: wrap; align-items: flex-start; row-gap: 4px; min-width: 0; max-width: 100%; }
+.hlink { position: relative; padding-left: 22px; }
+.hlink::before { content: ""; position: absolute; left: 0; top: 11px; width: 22px; border-top: 1px solid var(--faint); }
 .hkids { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; position: relative; }
 .hkids::before { content: ""; position: absolute; left: 0; top: 11px; width: 10px; border-top: 1px solid var(--faint); }
-.hrow { position: relative; padding-left: 12px; }
+.hrow { position: relative; padding-left: 12px; min-width: 0; }
 .hrow::before { content: ""; position: absolute; left: 0; top: 11px; width: 12px; border-top: 1px solid var(--faint); }
 .hrow::after { content: ""; position: absolute; left: 0; top: -4px; bottom: 0; border-left: 1px solid var(--faint); }
 .hrow:first-child::after { top: 11px; }
 .hrow:last-child::after { bottom: auto; height: 15px; }
 .hrow:first-child:last-child::after { display: none; }
-.pr { display: inline-block; line-height: 20px; font-family: var(--mono); font-weight: 650; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); }
+.pr { display: inline-block; white-space: nowrap; line-height: 20px; font-family: var(--mono); font-weight: 650; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); }
 .pr.draft { font-weight: 400; color: var(--muted); border-style: dashed; }
 .pr .ci { margin-left: 3px; }
 
@@ -3347,10 +3350,14 @@ function prBadge(p) {
     st.stacked ? el("span", { class: "faint", title: "stacked on a PR not shown here", text: " ↓" }) : null);
 }
 // Each stack as a tree drawn left to right: a PR, then the PRs stacked on it, forks one below the other.
+// The PRs up to the first fork are siblings, so that a stack too long for the card goes on in the next line.
 function prTree(t) {
-  const kids = t.children.length
-    ? el("div", { class: "hkids" }, t.children.map(c => el("div", { class: "hrow" }, prTree(c)))) : null;
-  return el("div", { class: "hnode" }, prBadge(t), kids);
+  const row = [prBadge(t)];
+  let n = t;
+  while (n.children.length === 1) { n = n.children[0]; row.push(el("div", { class: "hlink" }, prBadge(n))); }
+  if (n.children.length)
+    row.push(el("div", { class: "hkids" }, n.children.map(c => el("div", { class: "hrow" }, prTree(c)))));
+  return el("div", { class: "hnode" }, row);
 }
 // The tree restricted to the selected team: a PR watched by the team, and the PRs below it that
 // lead to one (a stack keeps its shape); null when there is none. A PR without `topics` comes from
