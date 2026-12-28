@@ -211,6 +211,29 @@ class TestFindTmLanguage(unittest.TestCase):
             assert got is not None
             self.assertEqual(got["scopeName"], "source.good")
 
+    def test_rejects_redos_patterns_and_keeps_safe(self) -> None:
+        raw = {
+            "scopeName": "source.redos",
+            "fileTypes": ["spec.lean"],
+            "patterns": [
+                {"match": "(a+)+$", "name": "keyword.control"},
+                {"match": "a*", "name": "keyword.control"},
+                {"match": "a{2,}", "name": "keyword.control"},
+                {"match": r"(a)\1", "name": "keyword.control"},
+                {"match": "(?<=x)a", "name": "keyword.control"},
+                {"match": "(?<!x)a", "name": "keyword.control"},
+                {"match": r"\b(?:safe|ok)\b", "name": "keyword.other"},
+                {"match": r"\bfoo\?", "name": "keyword.other"},
+                {"match": r"[a+b]", "name": "keyword.other"},
+            ],
+        }
+        got = sanitize_tmlanguage(raw)
+        assert got is not None
+        self.assertEqual(
+            [p["match"] for p in got["patterns"]],
+            [r"\b(?:safe|ok)\b", r"\bfoo\?", r"[a+b]"],
+        )
+
     def test_host_file_response_includes_highlight_and_updates_etag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -271,9 +294,15 @@ eval(
   pick(/^function HL_LEAN\(hljs\) \{.*?^\}/ms)
   + pick(/^function tmEscHtml\(s\) \{.*?^\}/ms)
   + pick(/^function tmScopeClass\(scope\) \{.*?^\}/ms)
+  + pick(/^const TMLANG_MAX_MATCH_LEN = \d+;/m)
+  + pick(/^function tmSafePattern\(pat\) \{.*?^\}/ms)
   + pick(/^function compileTmGrammar\(grammar\) \{.*?^\}/ms)
   + pick(/^function applyTmOverlay\(html, compiled\) \{.*?^\}/ms)
   + pick(/^function highlightWithTm\(hl, code, lang, compiled\) \{.*?^\}/ms)
+  + pick(/^const tmGrammars = new Map\(\);/m)
+  + pick(/^const tmMemberGrammars = new Map\(\);/m)
+  + pick(/^function tmRememberGrammar\(card, grammar\) \{.*?^\}/ms)
+  + pick(/^function tmGrammarForCard\(card\) \{.*?^\}/ms)
 );
 hljs.registerLanguage("lean", HL_LEAN);
 
@@ -313,13 +342,53 @@ assert.match(out, /<span class="hljs-literal">MYCONST<\/span>/);
 assert.match(out, /<span class="hljs-comment">-- mykw in comment<\/span>/);
 assert.match(out, /<span class="hljs-string">&quot;mykw in string&quot;<\/span>/);
 
-// Zero-length match rule must not hang or throw
+// Zero-length match rule must not hang or throw; unsafe regexes (.*, (a+)+$) are skipped
 const zCompiled = compileTmGrammar({
   scopeName: "source.zero",
   fileTypes: ["spec.lean"],
   patterns: [{ match: "(?=mykw)", name: "keyword.control" }, { match: ".*", name: "keyword.control" }],
 });
-assert.ok(zCompiled && typeof highlightWithTm(hljs, src, "lean", zCompiled) === "string");
+assert.ok(zCompiled && zCompiled.rules.length === 1 && typeof highlightWithTm(hljs, src, "lean", zCompiled) === "string");
+
+// Catastrophic backtracking pattern is skipped, rest of grammar still applies
+const redosCompiled = compileTmGrammar({
+  scopeName: "source.redos",
+  fileTypes: ["spec.lean"],
+  patterns: [
+    { match: "(a+)+$", name: "keyword.control" },
+    { match: "a*", name: "keyword.control" },
+    { match: "a{2,}", name: "keyword.control" },
+    { match: "(a)\\1", name: "keyword.control" },
+    { match: "(?<=x)a", name: "keyword.control" },
+    { match: "(?<!x)a", name: "keyword.control" },
+    { match: "\\bmykw\\b", name: "keyword.control" },
+  ],
+});
+assert.ok(redosCompiled && redosCompiled.rules.length === 1);
+assert.match(highlightWithTm(hljs, "mykw", "lean", redosCompiled), /<span class="hljs-keyword">mykw<\/span>/);
+
+// 1,229-character keyword alternation pattern highlights
+const padWords = [];
+let patStr = "\\b(?:targetkw";
+while (patStr.length < 1220) { const w = "kw_" + padWords.length; padWords.push(w); patStr += "|" + w; }
+patStr += ")\\b";
+while (patStr.length < 1229) patStr = patStr.replace(")\\b", "x)\\b");
+assert.equal(patStr.length, 1229);
+const longCompiled = compileTmGrammar({
+  scopeName: "source.long",
+  fileTypes: ["spec.lean"],
+  patterns: [{ match: patStr, name: "support.function.long" }],
+});
+assert.ok(longCompiled && longCompiled.rules.length === 1);
+assert.match(highlightWithTm(hljs, "targetkw", "lean", longCompiled), /<span class="hljs-built_in">targetkw<\/span>/);
+
+// No page-wide fallback across members / teams
+const cardA = { topic: "teamA", name: "Alice" };
+const cardB = { topic: "teamB", name: "Bob" };
+tmRememberGrammar(cardA, { scopeName: "source.a", fileTypes: ["spec.lean"], patterns: [{ match: "\\bmykw\\b", name: "keyword.control" }] });
+assert.ok(tmGrammarForCard(cardA) !== null);
+assert.equal(tmGrammarForCard(cardB), null);
+assert.equal(tmGrammarForCard(null), null);
 
 // XSS / raw HTML safety
 const xssSrc = "def f := <script>alert(1)</script> mykw";

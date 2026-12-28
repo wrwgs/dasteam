@@ -420,6 +420,43 @@ def _normalize_filetype(value: object) -> str | None:
     return ft
 
 
+_TMLANG_UNBOUNDED_BRACE_RE = re.compile(r"^\{\d+,\s*\}")
+
+
+def _is_safe_tmlang_pattern(pattern: str) -> bool:
+    """Reject regex constructs that can backtrack catastrophically in JS RegExp:
+    unescaped `*`, `+`, or `{n,}` quantifiers outside character classes,
+    numeric backreferences (`\\1`..`\\9`), and lookbehinds (`(?<=`, `(?<!`)."""
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if not in_class and "1" <= nxt <= "9":
+                return False
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch in ("*", "+"):
+            return False
+        elif ch == "{" and _TMLANG_UNBOUNDED_BRACE_RE.match(pattern[i:]):
+            return False
+        elif ch == "(" and pattern[i : i + 3] == "(?<" and i + 3 < n and pattern[i + 3] in ("=", "!"):
+            return False
+        i += 1
+    return True
+
+
 def sanitize_tmlanguage(raw: object) -> dict[str, Any] | None:
     """Validate and return only the safe subset of a parsed TextMate (*.tmLanguage.json) grammar."""
     if not isinstance(raw, dict):
@@ -454,6 +491,8 @@ def sanitize_tmlanguage(raw: object) -> dict[str, Any] | None:
         match = entry.get("match")
         name = entry.get("name")
         if not isinstance(match, str) or not match or len(match) > TMLANG_MAX_MATCH_LEN:
+            continue
+        if not _is_safe_tmlang_pattern(match):
             continue
         if not isinstance(name, str):
             continue

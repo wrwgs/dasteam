@@ -7288,11 +7288,35 @@ function tmScopeClass(scope) {
   if (s === "entity" || s.startsWith("entity.")) return "hljs-title";
   return null;
 }
+const TMLANG_MAX_MATCH_LEN = 4096;
+function tmSafePattern(pat) {
+  let inClass = false;
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === "\\") {
+      if (i + 1 >= pat.length) return false;
+      const nxt = pat[i + 1];
+      if (!inClass && nxt >= "1" && nxt <= "9") return false;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "*" || ch === "+") return false;
+    else if (ch === "{" && /^\{\d+,\s*\}/.test(pat.slice(i))) return false;
+    else if (ch === "(" && pat.slice(i, i + 3) === "(?<" && (pat[i + 3] === "=" || pat[i + 3] === "!")) return false;
+  }
+  return true;
+}
 function compileTmGrammar(grammar) {
   if (!grammar || typeof grammar !== "object" || !Array.isArray(grammar.patterns)) return null;
   const rules = [];
   for (const p of grammar.patterns.slice(0, 500)) {
-    if (!p || typeof p !== "object" || typeof p.match !== "string" || !p.match || p.match.length > 512) continue;
+    if (!p || typeof p !== "object" || typeof p.match !== "string" || !p.match || p.match.length > TMLANG_MAX_MATCH_LEN) continue;
+    if (!tmSafePattern(p.match)) continue;
     const cls = tmScopeClass(p.name);
     if (!cls) continue;
     try { rules.push({ re: new RegExp(p.match, "g"), cls }); } catch (e) { /* skip invalid/unsupported regex */ }
@@ -7343,12 +7367,10 @@ function highlightWithTm(hl, code, lang, compiled) {
 }
 const tmGrammars = new Map();
 const tmMemberGrammars = new Map();
-let tmLastGrammar = null;
 function tmRememberGrammar(card, grammar) {
   const compiled = compileTmGrammar(grammar);
   if (!compiled) return null;
   if (compiled.scopeName) tmGrammars.set(compiled.scopeName, compiled);
-  tmLastGrammar = compiled;
   if (card && card.name) {
     const key = `${(card.topic || "").toLowerCase()}/${card.name}`;
     tmMemberGrammars.set(key, compiled);
@@ -7360,7 +7382,7 @@ function tmGrammarForCard(card) {
     const key = `${(card.topic || "").toLowerCase()}/${card.name}`;
     if (tmMemberGrammars.has(key)) return tmMemberGrammars.get(key);
   }
-  return tmLastGrammar;
+  return null;
 }
 // A click on a link is the page's alone: a CLI that turned on mouse reporting would otherwise get
 // it too (xterm.js reports the press before it activates the link), and act on it first. The link
