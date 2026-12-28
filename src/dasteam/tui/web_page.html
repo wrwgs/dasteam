@@ -3326,20 +3326,27 @@ function memberHover(r, c, s) {
   ];
 }
 // The limits of the CLI account a managed member uses (`limits`, per window: `used_percent`, `window`,
-// `scope`, `resets`): the one most used, as `week 82 % · resets Tue 09:00`, amber from 80 %, red from
-// 95 %; null when nothing is known. All of them are its tooltip.
+// `scope`, `resets`): the figure is the weekly window (the most used of them, else the most used of
+// any), as `week 82 % · resets Tue Jan 1 09:00`; it is amber from 80 %, red from 95 %, by the window
+// most used, which it then also names. Null when nothing is known. All windows are its tooltip.
 function limitClass(l) {
   return l.used_percent >= 95 ? "red" : l.used_percent >= 80 ? "yellow" : "";
 }
+function limitName(l) {
+  return `${l.window}${l.scope ? ` (${l.scope})` : ""} ${Math.floor(l.used_percent)} %`;
+}
 function limitText(l) {
-  return `${l.window}${l.scope ? ` (${l.scope})` : ""} ${Math.floor(l.used_percent)} %` + (l.resets ? ` · resets ${l.resets}` : "");
+  return limitName(l) + (l.resets ? ` · resets ${l.resets}` : "");
 }
 function limitTop(limits) {
   return (limits || []).reduce((top, l) => !top || l.used_percent > top.used_percent ? l : top, null);
 }
 function limitFigure(limits) {
-  const l = limitTop(limits);
-  return l ? el("span", { class: ("limit " + limitClass(l)).trim(), title: "account limits: " + limits.map(limitText).join("; "), text: limitText(l) }) : null;
+  const top = limitTop(limits);
+  if (!top) return null;
+  const l = limitTop(limits.filter(w => w.window === "week")) || top, cls = limitClass(top);
+  return el("span", { class: ("limit " + cls).trim(), title: "account limits: " + limits.map(limitText).join("; "),
+    text: limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits) {
