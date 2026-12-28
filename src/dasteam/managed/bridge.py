@@ -105,7 +105,7 @@ TMLANG_MAX_BYTES = 256 * 1024
 TMLANG_MAX_PARENTS = 16
 TMLANG_MAX_FILES = 32
 TMLANG_MAX_PATTERNS = 500
-TMLANG_MAX_MATCH_LEN = 512
+TMLANG_MAX_MATCH_LEN = 4096
 _TMLANG_SCOPE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # A member's prompt draft (`/prompt/<NAME>`): the one file `<home>/prompts/<topic>/<member>/prompt.md`
 # on the bridge's host, which the chat view's composer opens, and its largest size.
