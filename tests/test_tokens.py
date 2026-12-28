@@ -1,0 +1,231 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
+"""What the managed members spend: each CLI's usage records in their real shape (synthetic values), the
+bridge's collector, the list prices, the dashboard's rows, and the header's figure and hover card."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from dasteam.adapters.chat import Usage, get_chat_adapter
+from dasteam.config import load_config
+from dasteam.levels import LevelTable
+from dasteam.managed import tokens
+from dasteam.managed.tokens import TokenCollector, token_rows
+from dasteam.prices import PRICES, PriceTable
+from dasteam.store.db import LocalStore
+
+PAGE = Path(__file__).resolve().parents[1] / "src" / "dasteam" / "tui" / "web_page.html"
+NOW = datetime(2026, 12, 27, 12, 0, 30, tzinfo=timezone.utc).timestamp()
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def claude(mid: str, ts: float, *, new: int = 2, cached: int = 0, w5: int = 0, w1h: int = 0, out: int = 0,
+           model: str = "claude-opus-5-6", **usage: Any) -> dict[str, Any]:
+    return {"type": "assistant", "timestamp": iso(ts), "effort": "high", "message": {"id": mid, "model": model, "usage": {
+        "input_tokens": new, "cache_read_input_tokens": cached, "cache_creation_input_tokens": w5 + w1h,
+        "cache_creation": {"ephemeral_5m_input_tokens": w5, "ephemeral_1h_input_tokens": w1h}, "output_tokens": out, **usage}}}
+
+
+def codex(ts: float, total: int, *, new: int, cached: int, write: int = 0, out: int = 0) -> dict[str, Any]:
+    whole = new + cached + write
+    last = {"input_tokens": whole, "cached_input_tokens": cached, "cache_write_input_tokens": write, "output_tokens": out,
+            "reasoning_output_tokens": out // 2, "total_tokens": whole + out}
+    return {"type": "event_msg", "timestamp": iso(ts), "payload": {"type": "token_count", "info": {
+        "last_token_usage": last, "total_token_usage": {"total_tokens": total}}}}
+
+
+def feed(cli: str, *recs: dict[str, Any]) -> list[Usage]:
+    adapter = get_chat_adapter(cli)
+    assert adapter is not None
+    reader = adapter.make_usage("start-model", None)
+    for r in recs:  # what the collector would skip must be what `feed` ignores
+        if not any(m in json.dumps(r).encode() for m in reader.marks):
+            assert adapter.make_usage(None, None).feed(r) is None
+    return [u for r in recs if (u := reader.feed(r))]
+
+
+class TestUsageReaders(unittest.TestCase):
+    def test_claude_counts_a_reply_once(self) -> None:
+        got = feed("claude", claude("a", NOW, new=2, cached=100, w5=7, w1h=30, out=9), claude("a", NOW, new=2, cached=100, w5=7, w1h=30, out=9),
+                   claude("s", NOW, model="<synthetic>"), {"type": "user", "timestamp": iso(NOW), "message": {"usage": {"input_tokens": 5}}},
+                   claude("b", NOW, new=1, speed="fast"))
+        self.assertEqual(got, [Usage(NOW, "claude-opus-5-6", "high", 2, 100, 7, 30, 9), Usage(NOW, "claude-opus-5-6-fast", "high", 1, 0, 0, 0, 0)])
+
+    def test_claude_writes_without_a_split_are_short(self) -> None:
+        rec = claude("a", NOW, w5=40)
+        del rec["message"]["usage"]["cache_creation"]
+        self.assertEqual((feed("claude", rec)[0].written, feed("claude", rec)[0].written_1h), (40, 0))
+
+    def test_codex_input_includes_the_cache_and_output_the_reasoning(self) -> None:
+        turn = {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}}
+        limits_only = {"type": "event_msg", "timestamp": iso(NOW), "payload": {"type": "token_count", "info": None}}
+        one = codex(NOW, 115, new=20, cached=80, write=5, out=10)
+        got = feed("codex", codex(NOW, 1, new=1, cached=0), turn, limits_only, one, one)
+        self.assertEqual(got, [Usage(NOW, "start-model", None, 1, 0, 0, 0, 0), Usage(NOW, "gpt-6.2-sol", "high", 20, 80, 5, 0, 10)])
+
+    def test_agy_compaction_counts_for_the_last_model(self) -> None:
+        reply = {"type": "PLANNER_RESPONSE", "created_at": iso(NOW), "model": "gemini-4-neon-high", "input_tokens": 5, "cache_read_tokens": 6, "output_tokens": 7}
+        checkpoint = {"type": "CHECKPOINT", "created_at": iso(NOW), "input_tokens": 1, "cache_read_tokens": 2, "output_tokens": 3}
+        self.assertEqual(feed("agy", reply, checkpoint), [Usage(NOW, "gemini-4-neon-high", None, 5, 6, 0, 0, 7), Usage(NOW, "gemini-4-neon-high", None, 1, 2, 0, 0, 3)])
+
+
+class TestPrices(unittest.TestCase):
+    def test_only_a_known_model_has_a_price(self) -> None:
+        t = PriceTable()
+        for name in ("claude-opus-5-6", "claude-opus-5-6-20261201", "Claude-Opus-5-6 (High)"):
+            self.assertIs(t.price_of(name), PRICES["claude-opus-5-6"], name)
+        self.assertIs(t.price_of("Gemini 4 Neon (Medium)"), PRICES["gemini-4-neon"])
+        for name in (None, "", "claude-opus-5-9", "gpt-6-sol-mini", "kimi-k3"):
+            self.assertIsNone(t.price_of(name), name)
+
+    def test_dollars(self) -> None:
+        million = [1_000_000] * 5
+        self.assertAlmostEqual(PRICES["claude-opus-5-6"].dollars(million), 4 + 0.20 + 5 + 8 + 20)
+        self.assertAlmostEqual(PRICES["gpt-6.2-sol"].dollars(million, long=True), 4 + 0.20 + 5 + 5 + 15)
+        t = PriceTable()
+        self.assertEqual([t.is_long("claude-haiku-5-5", n) for n in (100_000, 100_001)], [False, True])
+        self.assertFalse(t.is_long("claude-opus-5-6", 900_000))
+
+    def test_the_config_wins_and_is_complete(self) -> None:
+        t = PriceTable.from_config({"opus": {"input": 1, "cached": 0.1, "output": 2}, "opus-5-6": {"input": 3, "cached": 0, "cache_write": 9, "output": 4}})
+        self.assertAlmostEqual(t.price_of("claude-opus-5-6").dollars([1_000_000] * 5), 3 + 0 + 9 + 9 + 4)
+        self.assertEqual(t.price_of("claude-opus-9").write, 1)
+        for bad in ({"m": {"input": 1}}, {"m": {"input": 1, "cached": 1, "output": "2"}}, {"m": {"input": 1, "cached": 1, "output": 1, "x": 1}},
+                    {"m": {"input": -1, "cached": 1, "output": 1}}, {"m": 3}, [1]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                PriceTable.from_config(bad)
+
+
+class TestCollector(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root / "claude")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = LocalStore(load_config(home=self.root / "home"))
+        self.addCleanup(self.store.close)
+        self.files = self.root / "claude" / "projects" / "p"
+        self.sessions = {"Ann": {"session_id": "s1"}, "Bob": {"session_id": "s2"}}
+        members = [{"name": "Ann", "cli": "claude"}, {"name": "Bob", "cli": "claude", "host": "far"}, {"name": "Cy", "cli": "grok"}]
+        for name, value in (("list_managed_teams", lambda: [{"host": "h", "topic": "t"}, {"host": "other", "topic": "u"}]),
+                            ("list_managed_members", lambda topic: members), ("get_session", lambda agent: self.sessions.get(agent))):
+            p = mock.patch.object(self.store, name, side_effect=value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.collector = TokenCollector(self.store, "h", "UTC", PriceTable())
+
+    def append(self, name: str, *recs: dict[str, Any], end: str = "\n") -> Path:
+        path = self.files / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(r) for r in recs) + end)
+        os.utime(path, (NOW, NOW))
+        return path
+
+    def rows(self, now: float = NOW) -> list[dict[str, Any]]:
+        self.collector.poll_once(now)
+        return token_rows(self.store, LevelTable.from_config(None), PriceTable())
+
+    def test_hour_and_today_with_sub_agents(self) -> None:
+        self.append("s1.jsonl", claude("old", NOW - 13 * 3600, out=1000), claude("am", NOW - 7200, out=100), claude("a", NOW - 60, cached=5, w5=1, w1h=2, out=10))
+        self.append("s1/subagents/agent-x.jsonl", claude("x", NOW - 60, out=1_000_000, model="claude-sonnet-5-6"))
+        self.append("s2.jsonl", claude("far", NOW, out=7))
+        got = {r["model"]: r for r in self.rows()}
+        self.assertEqual({r["member"] for r in got.values()}, {"Ann"})
+        self.assertEqual((got["claude-opus-5-6"]["hour"], got["claude-opus-5-6"]["today"]), ([2, 5, 3, 10], [4, 5, 3, 110]))
+        self.assertEqual([got[m]["level"] for m in ("claude-opus-5-6", "claude-sonnet-5-6")], [6, 4])
+        self.assertAlmostEqual(got["claude-sonnet-5-6"]["hour_usd"], 10.0, places=4)
+        self.assertEqual(token_rows(self.store, LevelTable.from_config(None), PriceTable(), {"u"}), [])
+
+    def test_reads_only_what_was_appended(self) -> None:
+        path = self.append("s1.jsonl", claude("a", NOW, out=1))
+        self.assertEqual(self.rows()[0]["hour"][3], 1)
+        self.append("s1.jsonl", claude("b", NOW, out=2), end="")  # half written
+        self.assertEqual(self.rows()[0]["hour"][3], 1)
+        with path.open("a") as f:
+            f.write("\nnot json \"usage\"\n")
+        self.assertEqual(self.rows()[0]["hour"][3], 3)
+        path.write_text(json.dumps(claude("c", NOW, out=5)) + "\n")  # another file in its place
+        self.rows()
+        self.assertEqual(self.rows()[0]["hour"][3], 5)
+
+    def test_first_read_is_bounded(self) -> None:
+        self.append("s1.jsonl", claude("a", NOW, out=1), claude("b", NOW, out=2))
+        with mock.patch.object(tokens, "FIRST_READ_BYTES", len(json.dumps(claude("b", NOW, out=2))) + 20):
+            self.assertEqual(self.rows()[0]["hour"][3], 2)
+
+    def test_a_left_session_counts_until_it_ages_out(self) -> None:
+        self.append("s1.jsonl", claude("a", NOW, out=1))
+        self.rows()
+        self.sessions["Ann"] = {"session_id": "s3"}
+        self.append("s3.jsonl", claude("b", NOW, out=2))
+        self.assertEqual(self.rows()[0]["hour"][3], 3)
+        self.assertEqual(self.rows(NOW + 26 * 3600), [])
+        self.assertEqual([p.name for p in self.collector._files], ["s3.jsonl"])
+
+    def test_an_unknown_model_is_not_priced_and_a_long_prompt_costs_more(self) -> None:
+        self.append("s1.jsonl", claude("a", NOW, out=1, model="kimi-k9"), claude("b", NOW, new=0, cached=1, out=1_000_000, model="claude-haiku-5-5"),
+                    claude("c", NOW, new=0, cached=200_000, out=1_000_000, model="claude-haiku-5-5"))
+        got = {r["model"]: r for r in self.rows()}
+        self.assertIsNone(got["kimi-k9"]["hour_usd"])
+        self.assertAlmostEqual(got["claude-haiku-5-5"]["hour_usd"], 0.50 + 2.50 + 0.01, places=5)
+
+    def test_nothing_but_numbers_and_names_is_published(self) -> None:
+        self.append("s1.jsonl", {**claude("a", NOW, out=1), "secret": "TEXT"})
+        self.rows()
+        row = self.store.current_services(prefix="tokens:")[0]
+        self.assertNotIn("TEXT", json.dumps(row))
+        self.assertEqual(set(row["rows"][0]), {"topic", "member", "model", "effort", "long", "hour", "today"})
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestHeader(unittest.TestCase):
+    def test_figure_and_card(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const el = (tag, attrs, ...kids) => ({ tag, attrs: attrs || {}, kids: kids.flat(9).filter(k => k != null && k !== false) });
+const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
+const nameToken = t => el("span", { text: t });
+let shown; const replace = (id, ...nodes) => { shown = nodes.filter(Boolean); };
+const ui = { topic: null };
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^\\}", "ms"))[0];
+const line = name => page.match(new RegExp("^const " + name + " = .*$", "m"))[0].replace("const ", "var ");
+eval([line("inTopic"), line("levelText"), line("spendLevels"), line("usdCell"), ...["tokenText", "usd", "spendBy", "spendCard", "renderSpend"].map(fn)].join("\n"));
+assert.deepEqual([0, 0.004, 0.42, 0.996, 9.94, 9.96, 38.4].map(usd), ["0", "0.00", "0.42", "1.0", "9.9", "10", "38"]);
+const row = (topic, member, model, level, cost, tokens = [1, 2000, 3, 4]) => ({ topic, member, model, level, hour: tokens, today: tokens, hour_usd: cost, today_usd: cost });
+const tokens = [row("a", "Ann", "m4", 4, 2), row("a", "Ann", "m8", 8, 30), row("b", "Bob", "m7", 7, 6.2), row("b", "Bob", "odd", null, null)];
+renderSpend({ tokens });
+assert.equal(text(shown[0]), "$38+?/h · L8 30 · L7 6.2 · L4 2.0");
+const card = shown[0].attrs.card[1](), rows = t => t.kids.flatMap(p => p.kids).map(r => r.kids.map(text));
+assert.deepEqual(rows(card[0]), [["Last hour", "cost", "in", "cached", "written", "out"], ["L8", "$30", "1", "2K", "3", "4"], ["L7", "$6.2", "1", "2K", "3", "4"],
+  ["L4", "$2.0", "1", "2K", "3", "4"], ["L?", "unpriced", "1", "2K", "3", "4"], ["total", "$38 +?", "4", "8K", "12", "16"], ["odd", "unpriced", "1", "2K", "3", "4"]]);
+assert.equal(rows(card[1])[0][0], "Today");
+assert.deepEqual(rows(card[2]).slice(1), [["Ann", "$32"], ["Bob", "$6.2 +?"]]);
+assert.equal(text(card[3]), "API list prices; not what a subscription is billed");
+ui.topic = "a"; renderSpend({ tokens });
+assert.equal(text(shown[0]), "$32/h · L8 30 · L4 2.0");
+ui.topic = "c"; renderSpend({ tokens }); assert.equal(shown.length, 0);
+renderSpend({}); assert.equal(shown.length, 0);
+""", str(PAGE)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

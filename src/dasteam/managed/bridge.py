@@ -62,6 +62,7 @@ from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
 from .limits import LimitPoller
+from .tokens import TokenCollector
 from .models import ModelSuggestions
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_number, shell_session
 from .tmux import FIELD_SEP, TmuxControlWatcher, TmuxError
@@ -3066,6 +3067,8 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
         # A daemon thread, not joined: a CLI it waits for ends by itself.
         poller = LimitPoller(store, bridge.host, config.home, ask=Managed(store, config).remote_limits)
         threading.Thread(target=poller.run, args=(bridge.stop,), name="managed-limits", daemon=True).start()
+        tokens = TokenCollector(store, bridge.host, config.timezone, config.prices)
+        threading.Thread(target=tokens.run, args=(bridge.stop,), name="managed-tokens", daemon=True).start()
     who = "file-only" if file_only else f"teams: {', '.join(bridge.bridges) or 'none yet'}"
     try:
         serve_until_signalled(
