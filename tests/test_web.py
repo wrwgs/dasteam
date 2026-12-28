@@ -168,6 +168,20 @@ assert.equal(hidden, 2);
 card.over = true; scroll({ target: doc });  // the pointer is in the card
 card.over = false; card.anchor = null; scroll({ target: doc });  // no card
 assert.equal(hidden, 2);
+// A redraw between the hover and the end of its delay: the card goes to the entry's new node (a
+// detached node has no place, and the card would open in the page's corner), and to none when gone.
+const at = (isConnected, key) => ({ isConnected, dataset: { card: key } });
+let fresh = [at(true, "member:a")], filled = [];
+const document = { querySelectorAll: () => fresh };
+Object.assign(card, { anchor: null, key: null, box: { classList: { toggle() {} } } });
+const fillCard = () => filled.push(card.anchor);
+eval(page.match(/^const cardEntry = .*$/m)[0] + "\n" + page.match(/^function showCard\(.*?^}/ms)[0] + "\nglobalThis.showCard = showCard;");
+const old = { ...at(false, "member:a"), _card: () => null };
+fresh[0]._card = () => null;
+showCard(old);
+assert.equal(filled[0], fresh[0]);
+showCard(at(false, "member:gone"));
+assert.equal(filled.length, 1);
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 

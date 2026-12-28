@@ -2517,7 +2517,11 @@ document.addEventListener("mouseover", ev => {
     hideCard();
   }, 200);
 });
+// The entry now on the page for `key`: a redraw replaces the nodes.
+const cardEntry = key => [...document.querySelectorAll("[data-card]")].find(x => x.dataset.card === key);
 function showCard(e) {
+  if (e.isConnected === false) e = cardEntry(e.dataset.card);  // redrawn while its delay ran
+  if (!e) return;
   const fresh = card.key !== e.dataset.card;
   if (fresh) card.box.scrollLeft = card.box.scrollTop = 0;
   card.anchor = e; card.key = e.dataset.card; card.pinned = false;
@@ -2551,7 +2555,7 @@ function placeCard() {
 // After a redraw: the card moves to the entry's new node, or goes when the entry did.
 function followCard() {
   if (!card.anchor || card.anchor.isConnected) return;
-  const n = [...document.querySelectorAll("[data-card]")].find(x => x.dataset.card === card.key);
+  const n = cardEntry(card.key);
   if (n) { card.anchor = n; fillCard(n._card(), false); } else if (!card.over) hideCard();
 }
 // A scroll that moves the card's entry (the page, or a box around the entry) closes the card. Any
