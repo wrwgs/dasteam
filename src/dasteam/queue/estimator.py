@@ -20,7 +20,7 @@ import dataclasses
 import heapq
 import sys
 import time
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple
 
 from ..config import DasteamConfig, QueueConfig
 from ..machine_names import MachineNames
@@ -95,6 +95,7 @@ class Estimator:
         self._clamped: set[tuple[str, str, int]] = set()
         self._clamps: list[dict[str, Any]] = []
         self._attempts: dict[tuple[str, str], int] = {}
+        self._refresh: set[tuple[Any, ...]] = set()  # this tick's refresh of the memo, less the rolls made
 
     def observe(self, rec: dict[str, Any]) -> None:
         """A start or an outcome from the event log, for the neighbours of later rolls and records."""
@@ -107,9 +108,10 @@ class Estimator:
     def prepare(self, history: History, now: float, attempts: dict[tuple[str, str], int],
                 stats: dict[str, Any]) -> None:
         """This tick's estimator, on one source (`PredictorSwitch.plan_predictor`); `stats` gets
-        the source and counts the rolls, the memo's hits and their milliseconds."""
+        the source and counts the rolls and their milliseconds, the memo's hits, and of these the
+        estimates read again (`reread`)."""
         predictor, est_src = self.switch.plan_predictor(history, now)
-        stats.update({"src": est_src, "rolls": 0, "memo_hits": 0, "ms": 0.0})
+        stats.update({"src": est_src, "rolls": 0, "memo_hits": 0, "reread": 0, "ms": 0.0})
         self._histories += history is not self._history
         self._plan = self._plan_estimator(predictor, est_src, history, attempts, stats)
         self._history, self._attempts = history, attempts
@@ -128,6 +130,14 @@ class Estimator:
                                      "expected_s": finite(est.expected_s), "limit_s": self._most_s})
             est = dataclasses.replace(est, expected_s=clamped_s(est.expected_s, self._most_s))
         return est.of_build(self._history, cand.spec, worker) if is_build(cand.spec) else est
+
+    def roll_left(self, left: Mapping[tuple[str, str], CandidateShard]) -> None:
+        """Make the rolls due this tick of the shards the plan left where they were
+        (`PlanResult.left`), whose estimates it did not ask: so every kept roll is made again in its
+        turn, however few shards a plan places anew."""
+        for job_id, sid, _, machine in list(self._refresh):
+            if (cand := left.get((job_id, sid))) is not None:
+                self._plan(cand, machine)
 
     def take_clamped(self) -> list[dict[str, Any]]:
         """The estimates cut to the longest a run may last since the last call, for the log."""
@@ -190,7 +200,8 @@ class Estimator:
         read once per shard and tick (`defaults`, `parts`): a run that ends has the estimates of most
         waiting shards read anew, each on every machine. It is not kept for the next tick: the
         version leaves out the runs of other families, which a command without runs is estimated from.
-        `stats` counts the rolls, the memo's hits and the milliseconds the rolls took.
+        `stats` counts the rolls and the milliseconds they took, the memo's hits, and of these the rolls
+        read against the history again since a run was recorded or scored (`reread`).
         Running shards are not estimated: their remaining time is the one their start estimate
         gives (`RunningShardView.remaining_s`). Work per (shard, worker) asked: one history
         version and one dictionary lookup; a roll only for a new shard or a refresh. Per tick also
@@ -203,7 +214,7 @@ class Estimator:
         memo = self._memo = {k: v for k, v in self._memo.items()
                              if attempts.get((k[0], k[1])) == k[2] and (by_model or not isinstance(v, _Kept))}
         old = [(v.made, k) for k, v in memo.items() if isinstance(v, _Kept) and (v.stale or v.stamp != stamp)]
-        refresh = {k for _, k in heapq.nsmallest(REFRESH_ROLLS, old, key=lambda x: x[0])}
+        refresh = self._refresh = {k for _, k in heapq.nsmallest(REFRESH_ROLLS, old, key=lambda x: x[0])}
 
         def default_of(cand: CandidateShard, why: str) -> PlanEstimate:
             key = (cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), ("default", why))
@@ -266,6 +277,7 @@ class Estimator:
                     part = parts[shard] = HistoryPart.of(history, spec)
                 if got is not None and not again:
                     stats["memo_hits"] += 1
+                    stats["reread"] += 1
                     memo[key] = got = got._replace(version=version, stale=got.default != d, **read(got.raw, cand, shard, part))
                     return got.est
                 if machine not in neighbours:

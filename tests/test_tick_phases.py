@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import scheduler
 from dasteam.queue.cli import _format_job_brief
 from dasteam.queue.dispatcher import (GIVEN_UP_KEEP_S, LOST_STALE_S, LOST_UNSEEN_MAX, LOST_UNSEEN_S, Dispatcher, TickState, _JobRec,
                                       _ShardRec)
@@ -450,6 +451,7 @@ class TestSummaries(_Phases):
         for tick in ticks:
             self.assertEqual(tick["waits"], {"mem": 1})
             self.assertEqual((tick["placed_touched"], tick["placed_started"]), (1, 0))
+            self.assertEqual((tick["placed_left"], tick["ready_missing"], tick["placed_unknown"]), (0, 0, 0))
             self.assertEqual(list(tick["phase_cpu_ms"]), list(tick["phase_ms"]))
             self.assertEqual(set(tick["fn_ms"]), {"_Placement.run", "_aged_hold", "_fair_share"})
             for wall, cpu, calls in tick["fn_ms"].values():
@@ -457,6 +459,28 @@ class TestSummaries(_Phases):
                 self.assertEqual(calls, 1)
             self.assertGreaterEqual(min(tick["phase_cpu_ms"].values()), 0.0)
             self.assertLessEqual(sum(wall for wall, _, _ in tick["fn_ms"].values()), tick["phase_ms"]["plan_and_start"] + 0.01)
+
+    def test_a_shard_without_a_placement_does_not_end_the_tick(self) -> None:
+        """A waiting shard the placement pass went through without a placement, which none should be: the
+        tick goes on and counts it, and the next one places it."""
+        self.store.set_queue_meta("q", worker_state_key("w1"), {
+            "cpu_budget": 8.0, "avail_room_gib": 0.0, "checkouts": {"url": "http://x"}, "units": {}, "receipts": {}})
+        job = self.store.submit_job(queue_name="q", who="alice", team="default", prio="medium", manifest={
+            "workspace": WS, "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS, "writes": {}},
+            "shards": [_spec("a"), _spec("b")]})
+        run = scheduler._Placement.run
+
+        def faulty(placement: scheduler._Placement) -> None:
+            run(placement)
+            next(c for c in placement.plan.pool_cands if c.shard_id == "a").placed = None
+
+        with patch.object(scheduler._Placement, "run", faulty):
+            self.disp.tick()
+        self.assertEqual(set(self.disp._last_placed), {(job["id"], "b")})
+        self.disp.tick()
+        self.assertEqual(set(self.disp._last_placed), {(job["id"], "a"), (job["id"], "b")})
+        self.assertEqual([t["placed_unknown"] for t in self.events("tick")], [1, 0])
+        self.assertEqual([t["waits"] for t in self.events("tick")], [{"mem": 2}] * 2)
 
     def test_a_slow_tick_logs_the_parts_of_plan_and_start(self) -> None:
         self.store.set_queue_meta("q", worker_state_key("w1"), {
@@ -471,7 +495,8 @@ class TestSummaries(_Phases):
         self.assertEqual((tick["placed_touched"], tick["placed_started"]), (1, 1))
         fn_ms = tick["fn_ms"]
         outside = {"probes", "worker_views", "read_jobs", "shared_builds", "estimator", "fetch_sources", "candidates",
-                   "admission", "drop_too_large", "placement_facts", "host_waits", "starts", "asks", "withdrawals", "failures"}
+                   "admission", "drop_too_large", "placement_facts", "host_waits", "starts", "asks", "withdrawals", "failures",
+                   "rolls_left"}
         placement = {"ready_times", "memory_walk", "memory_search", "tail_left"}
         top = outside | {"_Placement.run", "_aged_hold", "_fair_share"}
         self.assertEqual(set(fn_ms), top | placement | {"estimates", "events"})

@@ -702,8 +702,11 @@ class TestRollsOnce(unittest.TestCase):
                 kept = len(h.disp.estimator._memo)
                 for _ in range(5):
                     est = run(1.0)
-                    self.assertEqual((est["rolls"], est["memo_hits"]), (0, n))
+                    self.assertEqual((est["rolls"], est["memo_hits"], est["reread"]), (0, n, n))
                     self.assertEqual(len(h.disp.estimator._memo), kept)
+                h.tick(workers=False)  # no run since: the kept estimates stand
+                est = tick_events(h)[-1]["est"]
+                self.assertEqual((est["rolls"], est["memo_hits"], est["reread"]), (0, n, 0))
                 for _ in range(12):  # more than half of the family's last 20 runs: its median moves
                     est = run(3.0)
                 self.assertEqual(est["rolls"] + est["memo_hits"], n)
@@ -715,11 +718,16 @@ class TestRollsOnce(unittest.TestCase):
     def test_4_d_new_weights_roll_a_bounded_number_a_tick_the_oldest_first(self) -> None:
         """New weights roll at most `REFRESH_ROLLS` of the waiting shards again in a tick (all of
         them, once), a shard new to the plan at once; with new weights in every tick each shard
-        still gets its turn."""
+        still gets its turn. So it does where a plan places one of them and leaves the others where they are."""
+        for cap in (None, 1):
+            with self.subTest(cap=cap):
+                self.new_weights(cap)
+
+    def new_weights(self, cap: int | None) -> None:
         n, most = 7, 3
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch("dasteam.queue.estimator.REFRESH_ROLLS", most, create=True):
-            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}}, placement_touch_cap=cap)
             path = weights_path(h.cfg.home, QUEUE)
 
             def tick(peak_gib: float | None = None) -> dict[str, Any]:
@@ -740,6 +748,7 @@ class TestRollsOnce(unittest.TestCase):
                 h.submit("j-a", shards)
                 self.assertEqual(tick()["rolls"], n)
                 self.assertEqual(tick()["rolls"], 0)
+                self.assertGreaterEqual(tick_events(h)[-1]["placed_left"], 0 if cap is None else n - 3)
                 self.assertEqual([tick(40.0)["rolls"], tick()["rolls"], tick()["rolls"], tick()["rolls"]], [3, 3, 1, 0])
                 self.assertEqual(peaks(), [40] * n)
                 h.submit("j-e", [{**shards[0], "id": "N", "cmd": cmd("n", BIG)}])

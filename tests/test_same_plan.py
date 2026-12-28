@@ -217,9 +217,13 @@ class PlainPlacement(scheduler._Placement):
 
 
 def decided(res: PlanResult) -> dict[str, Any]:
-    """All a plan decided and reports."""
+    """All a plan decided and reports, but the count for the log of the ready times with a build missing,
+    which the plain placement computes in its own way. Where a shard waits (`waiting_on`) is told without
+    its row of `placed` and its reason, which are compared by themselves."""
     out = {f.name: getattr(res, f.name) for f in dataclasses.fields(res)}
     out["starts"] = [(c.job_id, c.shard_id, c.worker, c.est, c.placed) for c in res.starts]
+    out["waiting_on"] = {k: (x.host, x.ready_at, x.builds_at, x.ests, x.plans) for k, x in res.waiting_on.items()}
+    del out["ready_missing"]
     return out
 
 
