@@ -78,6 +78,15 @@ class TestOffersHelpers(unittest.TestCase):
         self.assertIn("offered limit (1/1", check_offer_launch({"opus": 1}, "claude-opus-5", ["opus"]) or "")
         self.assertIsNone(check_offer_launch({"opus": 2}, "claude-opus-5", ["opus"]))
 
+    def test_computed_free_with_default_level_table(self) -> None:
+        table = LevelTable.from_config(None)
+        self.assertEqual(table.level_of("opus"), 6)
+        self.assertEqual(table.level_of("sonnet"), 4)
+        self.assertEqual(
+            computed_free_from_offers(table, {"opus": 2, "sonnet": 3}, ["opus"]),
+            {6: 1, 4: 3},
+        )
+
 
 class TestOffersStoreAndMigration(unittest.TestCase):
     def setUp(self) -> None:
