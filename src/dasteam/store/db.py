@@ -30,8 +30,9 @@ from .alerts import AlertsMixin
 from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
+from .compactions import CompactionsMixin
 
-SCHEMA_VERSION = 58
+SCHEMA_VERSION = 59
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -599,6 +600,25 @@ CREATE TABLE IF NOT EXISTS managed_members (
     start_token TEXT,
     PRIMARY KEY (topic, name)
 );
+
+-- Context compaction events recorded by compaction hooks (`dasteam compactions`).
+CREATE TABLE IF NOT EXISTS compactions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    member        TEXT NOT NULL,
+    member_disp   TEXT NOT NULL,
+    cli           TEXT NOT NULL,
+    trigger       TEXT NOT NULL,
+    summary_size  INTEGER,
+    restore_size  INTEGER,
+    tokens_before INTEGER,
+    tokens_after  INTEGER,
+    session_id    TEXT,
+    step_index    INTEGER,
+    metadata_json TEXT,
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compactions_member ON compactions(member, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_compactions_created ON compactions(created_at DESC);
 """
 
 # Separate namespaces let existing PR-only monitors continue to read shared databases.
@@ -621,7 +641,7 @@ CREATE TABLE IF NOT EXISTS {_watch_table_name} (
 
 
 class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin,
-                 MachinesMixin):
+                 MachinesMixin, CompactionsMixin):
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
     def __init__(self, config: DasteamConfig) -> None:
@@ -865,6 +885,32 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                 for col, kind in (("worker", "TEXT"), ("build_inputs", "TEXT"), ("outputs_there", "INTEGER")):
                     if col not in hcols:
                         conn.execute(f"ALTER TABLE shard_history ADD COLUMN {col} {kind}")
+            if cur < 59:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS compactions (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        member        TEXT NOT NULL,
+                        member_disp   TEXT NOT NULL,
+                        cli           TEXT NOT NULL,
+                        trigger       TEXT NOT NULL,
+                        summary_size  INTEGER,
+                        restore_size  INTEGER,
+                        tokens_before INTEGER,
+                        tokens_after  INTEGER,
+                        session_id    TEXT,
+                        step_index    INTEGER,
+                        metadata_json TEXT,
+                        created_at    REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_compactions_member ON compactions(member, created_at DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_compactions_created ON compactions(created_at DESC)"
+                )
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
