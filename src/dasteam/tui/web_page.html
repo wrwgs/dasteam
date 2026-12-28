@@ -544,19 +544,13 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
-/* Mail to the team ([web] as): a button in the header opens the panel. */
+/* The header's actions on a phone. */
 .hactions { display: inline-flex; align-items: center; gap: var(--header-gap); }
-.mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
-  padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
-.mailbtn:hover, .mailbtn.on { border-color: var(--accent); }
-.mailbtn[hidden] { display: none; }
-.mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
-.mailbtn .badge:empty { display: none; }
 /* Questions for you (`msg ask-owner`): the header badge, and a card per asker on the canvas. */
 .qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
   padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .qbtn[hidden] { display: none; }
-/* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
+/* Questions: laid out by whichever row holds it (placePageActions). */
 .pageactions { display: contents; }
 .qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 /* A new question: the badge pulses once. */
@@ -711,33 +705,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 #modelcard table.mexact th, #modelcard table.mexact td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
 #modelcard table.mexact th:first-child, #modelcard table.mexact td:first-child { text-align: left; }
 .filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
-#mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
-  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
-#mail[hidden] { display: none; }
-#mail .mhead { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
-#mail .mhead select { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; }
-#mail .mhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
-#maillist { overflow: auto; flex: 1; min-height: 80px; padding: 6px 0; }
-#maillist .m { padding: 5px 12px; }
-#maillist .m.mine { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-#maillist .m .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
-#maillist .m .who { font-weight: 600; }
-#maillist .m .text { margin-top: 2px; }
-#maillist .m { cursor: pointer; }
-#maillist .m .act { margin-left: auto; border: 0; background: none; color: var(--accent); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
-#mail .reply { padding: 4px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); display: flex; gap: 6px; }
-#mail .reply[hidden] { display: none; }
-#mail .reply button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 4px; }
-#mail form { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: flex-end; }
-#mail textarea { flex: 1; min-height: 56px; max-height: 40vh; resize: vertical; font: inherit; color: var(--text); background: var(--bg);
-  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
-#mail form button { border: 0; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; font: inherit; font-weight: 600; cursor: pointer; }
-#mail form button:disabled { opacity: .5; cursor: default; }
-#mail form button.mic { background: var(--chip); color: var(--text); border: 1px solid var(--line); padding: 6px 9px; display: inline-flex; align-items: center; justify-content: center; }
-#mail form button.mic[hidden] { display: none; }
-#mail form button.mic:hover { border-color: var(--accent); }
-#mail form button.mic.rec { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
 @keyframes micpulse { 0%, 100% { opacity: 1; } 50% { opacity: .65; } }
 /* Message bodies as Markdown (agents write it); built as elements, never as HTML. */
 .md { overflow-wrap: anywhere; line-height: 1.45; }
@@ -757,8 +724,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
 .md a { color: var(--accent); }
 .msg .md { margin: 6px 0 2px; padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; cursor: auto; }
-#mailnote { padding: 0 12px 8px; font-size: 11.5px; color: var(--muted); }
-#mailnote.bad { color: var(--red); }
 /* Mobile & iOS PWA layout (iPhone / narrow portrait iPad). */
 @media (max-width: 760px) {
   html, body { overflow-x: clip; }
@@ -766,7 +731,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
-  /* Header: brand + Filter/Mail buttons, compact host load, Queue popup button. The full host memory
+  /* Header: brand + Filter/Questions buttons, compact host load, Queue popup button. The full host memory
      distribution and disk stay in the Machines details, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
@@ -779,8 +744,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
   .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
   .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mailbtn, .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
-  .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
+  .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
+  .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
   .hostload { order: 4; }
@@ -981,22 +946,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .md pre, .msg pre { font-size: 13px; }
   .md table { font-size: 13.5px; }
 
-  /* Mail full-screen panel & tap cards. */
-  #mail { top: 0; right: 0; left: 0; bottom: 0; width: 100%; height: 100dvh; border-radius: 0; border: 0;
-    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
-  #mail .mhead { font-size: 15px; padding: 10px 14px; gap: 8px; }
-  #mail .mhead .x { font-size: 24px; min-width: 36px; min-height: 36px; padding: 0 6px; }
-  #maillist .m { padding: 10px 14px; }
-  #maillist .m .head { font-size: 14px; }
-  #maillist .m .who { font-size: 15.5px; }
-  #maillist .m .act { font-size: 14px; padding: 2px 6px; }
-  #maillist .m .text { font-size: 15.5px; margin-top: 4px; }
-  #mail .reply { padding: 8px 14px; font-size: 14px; }
-  #mail form { padding: 10px 12px; gap: 8px; }
-  #mail textarea, #mail .mhead select { font-size: 16px; }
-  #mail form button { min-height: 44px; padding: 8px 16px; font-size: 15.5px; }
-  #mail form button.mic { min-width: 44px; padding: 8px 10px; }
-  #mailnote { padding: 0 14px 10px; font-size: 13.5px; }
   #card { max-width: calc(100vw - 20px); max-height: 60dvh; font-size: 15px; line-height: 1.45; padding: 12px 14px; border-radius: 12px; }
   #card .chead { font-size: 16px; margin-bottom: 6px; }
   #card .kv { gap: 4px 12px; }
@@ -1545,12 +1494,10 @@ button:not(:disabled):active, button:not(:disabled).btn-pressed {
   border-color: var(--accent);
   box-shadow: inset 0 1px 3px rgb(0 0 0 / .24), 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
 }
-#mail form button:not(.mic):not(:disabled):active, #mail form button:not(.mic):not(:disabled).btn-pressed,
 .q .qsend:not(:disabled):active, .q .qsend:not(:disabled).btn-pressed,
 .chip.on:not(:disabled):active, .chip.on:not(:disabled).btn-pressed {
   background-color: color-mix(in srgb, var(--accent) 82%, var(--text));
 }
-#mail form button.mic.rec:not(:disabled):active, #mail form button.mic.rec:not(:disabled).btn-pressed,
 .tbtns button.tmic.listening:not(:disabled):active, .tbtns button.tmic.listening:not(:disabled).btn-pressed {
   background-color: color-mix(in srgb, var(--red) 82%, var(--text));
   border-color: var(--red);
@@ -1617,8 +1564,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
        wraps); on a phone it is the Filter sheet. -->
   <div class="filters" id="filters">
     <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
-    <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-    <button type="button" class="qbtn" id="qbtn" hidden title="show the questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
+    <span class="pageactions" id="pageactions"><button type="button" class="qbtn" id="qbtn" hidden title="show the questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
     <select class="theme" id="teamselect" aria-label="Team" title="Filter by team"></select>
     <span class="muted" id="clock"></span>
     <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
@@ -1633,14 +1579,6 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
   <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
 </nav>
-<aside id="mail" hidden aria-label="mail to the team">
-  <div class="mhead"><span>as <b id="mailas"></b> to</span><select id="mailto" title="recipient"></select><span>of</span><select id="mailteam" title="team"></select>
-    <button class="x" id="mailclose" title="close (Esc)">×</button></div>
-  <div id="maillist"></div>
-  <div class="reply" id="mailreply" hidden><span id="mailreplytext"></span><button id="mailreplyx" title="cancel the reply">×</button></div>
-  <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button type="button" id="mailmic" class="mic" hidden title="Dictate message" aria-label="Dictate message" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button type="submit" id="mailsend">Send</button></form>
-  <div id="mailnote"></div>
-</aside>
 <div class="err" id="err"></div>
 <div class="store-outage" id="store-outage" role="alert" hidden></div>
 <!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
@@ -1697,12 +1635,11 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, openJobs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: null, openJobs: new Set(), modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], ui.fullVersion, narrowLayout()]);
+  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -2699,7 +2636,6 @@ function setPopup(kind) {
     const k = b.dataset.openPopup;
     b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic) || kind === "filter") : kind === k);
   }
-  if (kind && mail.open) setMailOpen(false);
   if (snap) render();  // the Model card draws only while open
 }
 for (const b of document.querySelectorAll("[data-open-popup]")) {
@@ -4097,13 +4033,6 @@ function mdInline(text) {
   return out;
 }
 
-async function loadFull(id) {
-  if (ui.full.has(id)) return;
-  ui.full.set(id, null);
-  try { const r = await fetch(`api/message/${id}`); if (r.ok) ui.full.set(id, await r.json()); } catch (e) { ui.full.delete(id); }
-  ui.fullVersion++;
-  render();
-}
 // The messages the filters leave, all of them: the list scrolls in its card.
 function renderMessages(s) {
   const ms = s.messages.filter(m => inTopic(m.topic)).reverse();
@@ -4124,187 +4053,8 @@ function renderMessages(s) {
   }));
 }
 
-// Mail to the team: shown when [web] as names the person at the page. A message goes to the
-// managers of the chosen team, or, as a reply, to whoever wrote the message replied to.
-const mail = { open: false, team: null, to: "", replyTo: null, seen: null, sending: false };  // to "": the managers
-try { mail.open = sessionStorage.getItem("dasteam-mail-open") === "1"; } catch (e) {}
-try { const v = localStorage.getItem("dasteam-mail-seen"); if (v) mail.seen = +v; } catch (e) {}
-try { document.getElementById("maildraft").value = localStorage.getItem("dasteam-mail-draft") || ""; } catch (e) {}
-const mailTeams = s => {
-  const teams = new Set();
-  for (const r of s.roster) if (!r.parent) for (const t of r.topics || []) teams.add(t);
-  for (const m of s.mail.messages) teams.add(m.topic);
-  return [...teams].sort();
-};
-const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
-// The incoming mail the badge counts: not the messages of an owner question (the question, kind
-// `owner_question`, and the messages that reply to it), which the Questions badge tracks; the mail
-// panel still lists them. A question is known by its message in the mail or as an open question.
-function unseenMail(s) {
-  const asked = new Set([...s.mail.messages.filter(m => m.kind === "owner_question").map(m => m.id), ...(s.questions || []).map(q => q.id)]);
-  return incoming(s).filter(m => m.id > mail.seen && !asked.has(m.id) && !asked.has(m.reply_to)).length;
-}
-function setMailOpen(open) {
-  if (open && activePopup) setPopup(null);
-  if (!open) stopDictation();
-  mail.open = open;
-  try { sessionStorage.setItem("dasteam-mail-open", open ? "1" : ""); } catch (e) {}
-  memo.mail = null; render();
-  if (open && !isTouch) document.getElementById("maildraft").focus();
-}
-function markSeen(s) {
-  const last = Math.max(0, ...incoming(s).map(m => m.id));
-  if (mail.seen === null || (mail.open && last > mail.seen)) {
-    mail.seen = last;
-    try { localStorage.setItem("dasteam-mail-seen", String(last)); } catch (e) {}
-  }
-}
-function setReply(m) {
-  mail.replyTo = m;
-  document.getElementById("mailto").disabled = !!m;
-  document.getElementById("mailreply").hidden = !m;
-  if (m) setText("mailreplytext", `↩ reply to ${m.sender_disp} on #${m.id}`);
-  document.getElementById("maildraft").focus();
-}
-function renderMail(s) {
-  const btn = document.getElementById("mailbtn"), box = document.getElementById("mail");
-  btn.hidden = !s.mail;
-  if (!s.mail) { box.hidden = true; return; }
-  markSeen(s);
-  const unseen = unseenMail(s);
-  setText("mailbadge", unseen ? String(unseen) : "");
-  btn.classList.toggle("on", mail.open);
-  box.hidden = !mail.open;
-  if (!mail.open) return;
-  box.style.top = window.innerWidth <= 760 ? "" : (document.querySelector("header").getBoundingClientRect().bottom + 8) + "px";
-  setText("mailas", s.mail.as);
-  const teams = mailTeams(s);
-  if (!teams.includes(mail.team)) mail.team = teams.includes(ui.topic) ? ui.topic : (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
-  replace("mailteam", teams.map(t => el("option", { value: t, text: t, selected: t === mail.team })));
-  const members = s.roster.filter(r => (r.topics || []).includes(mail.team) || (r.parent && s.roster.some(p => p.agent_key === r.parent && (p.topics || []).includes(mail.team))))
-    .map(r => r.agent).filter(a => a.toLowerCase() !== s.mail.as.toLowerCase());
-  if (mail.to && !members.includes(mail.to)) mail.to = "";
-  replace("mailto", el("option", { value: "", text: "managers", selected: !mail.to }),
-    members.map(a => el("option", { value: a, text: a, selected: a === mail.to })));
-  const list = document.getElementById("maillist");
-  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-  const ms = s.mail.messages.filter(m => m.topic === mail.team || m.origin_topic === mail.team);
-  if (!ms.length) replace("maillist", el("div", { class: "empty", text: "no mail with this team yet" }));
-  else replace("maillist", ms.map(m => {
-    const mine = m.sender_disp.toLowerCase() === s.mail.as.toLowerCase();
-    const full = ui.full.get(m.id);
-    if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
-    const text = full ? full.body : (m.body || m.subject) + (m.body_cut ? "\n…" : "");
-    return el("div", { class: "m" + (mine ? " mine" : ""), onclick: ev => {
-        if (!ev.target.closest("a, button") && !String(getSelection())) openDetail("message", m.id); } },
-      el("div", { class: "head" },
-        el("span", { class: "faint num", text: m.time }),
-        el("span", { class: "who", text: mine ? "you" : m.sender_disp }),
-        el("span", { class: "muted", text: "→ " + (m.to || []).join(", ") }),
-        mine ? null : el("button", { class: "act", text: "reply", onclick: () => setReply(m) })),
-      el("div", { class: "text md" }, md(text)));
-  }));
-  if (atEnd || memo.mailTeam !== mail.team) list.scrollTop = list.scrollHeight;
-  memo.mailTeam = mail.team;
-}
-// Browser SpeechRecognition dictation into `#maildraft` (works on iOS/iPadOS/macOS Safari & Chrome over HTTPS/localhost).
-const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-const micBtn = document.getElementById("mailmic");
-const dict = { rec: null, active: false, base: "", finalText: "" };
-if (SpeechRec && micBtn) micBtn.hidden = false;
-function setMicUI(on) {
-  dict.active = on;
-  if (!micBtn) return;
-  micBtn.classList.toggle("rec", on);
-  micBtn.setAttribute("aria-pressed", on ? "true" : "false");
-  micBtn.title = on ? "Stop dictation" : "Dictate message";
-}
-function stopDictation() {
-  if (dict.rec) { try { dict.rec.stop(); } catch (e) {} dict.rec = null; }
-  setMicUI(false);
-}
-function toggleDictation() {
-  if (!SpeechRec) return;
-  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
-  if (dict.active) {
-    stopDictation();
-    if (note.textContent === "listening…") note.textContent = "";
-    return;
-  }
-  const rec = new SpeechRec();
-  rec.continuous = true;
-  rec.interimResults = true;
-  rec.lang = navigator.language || "en-US";
-  dict.rec = rec;
-  dict.base = draft.value;
-  dict.finalText = "";
-  const sep = dict.base && !/\s$/.test(dict.base) ? " " : "";
-  setMicUI(true);
-  note.className = ""; note.textContent = "listening…";
-  rec.onresult = ev => {
-    let fin = "", interim = "";
-    for (let i = 0; i < ev.results.length; i++) {
-      const t = ev.results[i][0].transcript;
-      if (ev.results[i].isFinal) fin += t;
-      else interim += t;
-    }
-    dict.finalText = fin;
-    const spoken = (fin + interim).trimStart();
-    draft.value = dict.base + (spoken ? sep + spoken : "");
-    draft.scrollTop = draft.scrollHeight;
-    try { localStorage.setItem("dasteam-mail-draft", draft.value); } catch (e) {}
-  };
-  rec.onerror = ev => {
-    if (ev.error !== "aborted" && ev.error !== "no-speech") {
-      note.className = "bad";
-      note.textContent = ev.error === "not-allowed" ? "microphone permission denied" : `dictation error: ${ev.error}`;
-    }
-    dict.rec = null; setMicUI(false);
-  };
-  rec.onend = () => {
-    if (dict.rec === rec) {
-      dict.rec = null; setMicUI(false);
-      if (note.textContent === "listening…") note.textContent = "";
-    }
-  };
-  try { rec.start(); } catch (e) {
-    note.className = "bad"; note.textContent = String(e.message || e);
-    dict.rec = null; setMicUI(false);
-  }
-}
-if (micBtn) micBtn.addEventListener("click", toggleDictation);
-
-async function sendMail(btn = null) {
-  stopDictation();
-  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
-  const text = draft.value.trim();
-  if (!text || mail.sending || !snap || !snap.token) return;
-  const sendBtn = btn || document.getElementById("mailsend");
-  const req = mail.replyTo ? { text, reply_to: mail.replyTo.id } : { text, team: mail.team, to: mail.to || null };
-  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
-  mail.sending = true;
-  try {
-    await run(sendBtn, async () => {
-      const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
-                                          body: JSON.stringify(req) });
-      const res = await r.json();
-      if (!r.ok) throw new Error(res.error || r.statusText);
-      draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
-      setReply(null);
-      const summary = `sent #${res.id} to ${res.to.join(", ")}`;
-      note.className = ""; note.textContent = summary;
-      return summary;
-    }, {
-      done: summary => `Mail ${summary}`,
-      onError: e => { note.className = "bad"; note.textContent = String(e.message || e); },
-    });
-  } finally {
-    mail.sending = false;
-  }
-}
-// Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
-// whose stylesheet hides the page's row of controls: it is the Filter sheet there) in the header's
-// actions after Filter; on wider screens in that row, in the header, before the team selector.
+// Questions (`#pageactions`): on a phone (the narrow layout, whose stylesheet hides the page's row
+// of controls: it is the Filter sheet there) in the header's actions after Filter; on wider screens in that row, in the header, before the team selector.
 function placePageActions(narrow) {
   const box = document.getElementById("pageactions");
   if (narrow) document.querySelector("header .hactions").append(box);
@@ -4312,14 +4062,6 @@ function placePageActions(narrow) {
 }
 placePageActions(narrowLayout());
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
-document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
-document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
-document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
-document.getElementById("mailteam").addEventListener("change", e => { mail.team = e.target.value; mail.to = ""; setReply(null); memo.mail = null; render(); });
-document.getElementById("mailto").addEventListener("change", e => { mail.to = e.target.value; });
-document.getElementById("mailform").addEventListener("submit", e => { e.preventDefault(); sendMail(); });
-document.getElementById("maildraft").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendMail(); } });
-document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     if (!dsheet.hidden) closeDetail();
@@ -4328,7 +4070,6 @@ document.addEventListener("keydown", e => {
     else if (powerMenu.card !== null) closePowerMenu(true);
     else if (fileExplorer.open) explorerClose(true);
     else if (fileCloseFocused()) {}
-    else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
 });
@@ -10755,7 +10496,6 @@ function render() {
   section("messages", s.messages, () => renderMessages(s));
   section("questions", [s.questions, s.tasks, Math.floor(s.t / 60)], () => renderQuestions(s));
   layoutUpdate();  // after the settings, the terminals and the questions: the cards shown follow them
-  section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,
