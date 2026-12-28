@@ -1360,7 +1360,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-meter { display: flex; align-items: center; gap: 2px; height: 18px; }
 .tchat-meter i { display: block; width: 3px; height: 3px; border-radius: 2px; background: var(--red); transition: height .08s linear; }
 .tchat-grow { flex: 1 1 auto; min-width: 0; }
-.tchat-hint { color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tchat button.tchat-send { flex: none; width: 24px; height: 24px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
@@ -1378,8 +1377,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-hist-info { flex: 0 1 auto; min-width: 0; color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .tchat-hist-info[hidden], .tchat-hist[hidden] { display: none; }
-/* While the line shows, the hint is hidden (termChatHistInfo). */
-.tchat-hint[hidden] { display: none; }
 .tchat-hist { position: absolute; z-index: 2; left: -1px; right: -1px; bottom: calc(100% + 4px); display: flex; flex-direction: column; box-sizing: border-box;
   max-height: 234px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0; background: var(--panel); border: 1px solid var(--tchat-edge);
   border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; animation: fexp-in 90ms ease-out; }
@@ -4472,7 +4469,6 @@ function speechBoxWrite(c, s, heard) {
 function speechBoxOn(c, s) {
   const began = Date.now();
   if (c.chatMicInfo) c.chatMicInfo.hidden = false;
-  if (c.chatHint) c.chatHint.hidden = true;
   const tick = () => {
     const sec = Math.floor((Date.now() - began) / 1000);
     if (c.chatMicTime) c.chatMicTime.textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
@@ -4508,7 +4504,6 @@ function speechBoxOff(c, s) {
   if (s.ctx && typeof s.ctx.close === "function") { try { s.ctx.close(); } catch (e) {} }
   if (c.chatMeter) for (const bar of c.chatMeter.children) if (bar.style) bar.style.height = "";
   if (c.chatMicInfo) c.chatMicInfo.hidden = true;
-  if (c.chatHint) c.chatHint.hidden = false;
 }
 // A new recogniser for the listening `s`; false when it did not start (the listening has then ended).
 function speechListen(c, s, Rec) {
@@ -8744,7 +8739,7 @@ function termChatComposerSync(c) {
   c.chatPrimary = key;
   b.className = mode === "stop" ? "tchat-send is-stop" : "tchat-send";
   if (b.setAttribute) b.setAttribute("aria-label", mode === "stop" ? "Stop" : "Send");
-  b.title = mode === "send" ? "Send (Enter)"
+  b.title = mode === "send" ? "Send · Enter sends · Shift+Enter new line"
     : unsafe ? "Stop would also decline what " + (c.name || "the member") + " asks: answer it in the terminal"
     : "Stop " + (c.name || "the member") + "'s current step";
   b.disabled = off;
@@ -9250,13 +9245,10 @@ async function termPromptKeep(c) {
 const CHAT_HIST_MAX = 200;        // entries kept
 const CHAT_HIST_CHARS = 20000;    // an entry longer than this is kept cut, and says so
 const CHAT_HIST_ROWS = 8;         // rows the list shows before it scrolls (its max-height in the style sheet)
-const CHAT_HIST_WIDE_PX = 520;    // a card at least this wide names the history keys in its hint
 // The key that opens the list: one that no browser uses for itself.
 const CHAT_HIST_LIST_KEY = { key: "ArrowUp", alt: true, label: "Alt+↑" };
-const CHAT_HIST_HINT_TEXT = " · ↑ history · " + CHAT_HIST_LIST_KEY.label + " search";  // after the composer's own hint
 const CHAT_HIST_BUTTON_TEXT = "Search prompt history (" + CHAT_HIST_LIST_KEY.label + ")";
 const CHAT_HIST_PLACEHOLDER = "Search prompt history";
-const CHAT_HIST_LIST_HINT_TEXT = "↑↓ select · Enter inserts · Esc closes";
 let chatHistOpenCard = null;      // the card whose list is open: one at most
 function termChatHistStoreKey(c) { return "dasteam-chat-history:" + c.id; }
 function termChatHistCut(text) {
@@ -9383,7 +9375,6 @@ function termChatHistInfo(c) {
   } else if (h.miss != null) text = "no history matching " + termChatHistQuote(h.miss);
   info.textContent = text;
   info.hidden = !text;
-  if (c.chatHint) c.chatHint.hidden = Boolean(text);  // the line takes the hint's place: neither is cut for the other
 }
 // Called with every change of the box: an edited recalled entry is the new draft, and the open
 // list follows its query.
@@ -9499,7 +9490,6 @@ function termChatHistOpen(c) {
   box.setAttribute("aria-expanded", "true");
   c.chatHistBtn.setAttribute("aria-expanded", "true");
   c.chatHistBox.hidden = false;
-  termChatHistHint(c);
   termChatHistRender(c);
   termChatComposerSync(c);
   if (typeof box.focus === "function") box.focus();
@@ -9517,7 +9507,6 @@ function termChatHistClose(c, restore) {
   c.chatHistBtn.setAttribute("aria-expanded", "false");
   c.chatHistBox.hidden = true;
   c.chatHistBox.replaceChildren();
-  termChatHistHint(c);
   if (restore) termChatHistPut(c, s.draft.text, s.draft.a, s.draft.b);
   termChatComposerSync(c);
   return true;
@@ -9571,18 +9560,10 @@ function termChatHistPointer(ev) {
   termChatHistClose(c, true);
 }
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("pointerdown", termChatHistPointer, true);
-// The hint under the box names the history keys on a card that has the room (`width`, when it is
-// known anew); while the list is open it names the list's keys.
-function termChatHistHint(c, width) {
-  if (typeof width === "number") c.chatHistWide = width >= CHAT_HIST_WIDE_PX;
-  if (!c.chatHint) return;
-  c.chatHint.textContent = c.chatHist && c.chatHist.search ? CHAT_HIST_LIST_HINT_TEXT : c.chatHistHint + (c.chatHistWide ? CHAT_HIST_HINT_TEXT : "");
-}
-// The history's parts of the composer: `button` beside the Mic, `info` left of the hint, `list` over the box.
+// The history's parts of the composer: `button` beside the Mic, `info` left of Send, `list` over the box.
 function termChatHistMount(c) {
   c.chatHist = { step: null, search: null, miss: null };
-  c.chatHistHint = c.chatHint ? c.chatHint.textContent : "";  // the composer's own hint
-  c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT, "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
+  c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT + " · ↑ steps through it", "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
     "aria-expanded": "false", onclick: () => {
       if (c.chatHist.search) termChatHistClose(c, true); else termChatHistOpen(c);
       if (c.chatInput && !c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
@@ -9591,10 +9572,6 @@ function termChatHistMount(c) {
   c.chatHistInfo.hidden = true;
   c.chatHistBox = el("div", { class: "tchat-hist", role: "listbox", id: c.id + "-hist", "aria-label": "Prompt history", hidden: true });
   c.chatHistBox.hidden = true;
-  if (typeof ResizeObserver === "function") {
-    c.chatHistWatch = new ResizeObserver(() => { if (c.chatPane) termChatHistHint(c, c.chatPane.offsetWidth || 0); });
-    Promise.resolve().then(() => { if (c.chatPane && c.chatHistWatch) c.chatHistWatch.observe(c.chatPane); });
-  }
   return { button: c.chatHistBtn, info: c.chatHistInfo, list: c.chatHistBox };
 }
 function termChatClear(c) {
@@ -9654,8 +9631,8 @@ function termChatMount(c) {
   c.chatCtx = el("button", { type: "button", class: "tchat-ctx", title: "Go to this prompt", hidden: true,
     onclick: ev => { ev.stopPropagation(); termChatCtxGo(c); } }, c.chatCtxText, c.chatCtxAgeEl);
   c.chatCtx.hidden = true;
-  // The composer: one rounded box with the text and, under it, the Mic on the left and the hint and
-  // the round Send on the right. Send is Stop while the CLI works and the box is empty.
+  // The composer: one rounded box with the text and, under it, the Mic on the left and the round
+  // Send on the right. Send is Stop while the CLI works and the box is empty.
   c.chatInput = el("textarea", { class: "tchat-input", rows: "1", "aria-label": "Message " + (c.name || ""),
     placeholder: "Message " + (c.name || ""),
     oninput: () => termChatComposerSync(c),
@@ -9674,7 +9651,6 @@ function termChatMount(c) {
   c.chatMicTime = el("span", { text: "0:00" });
   c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
   c.chatMicInfo.hidden = true;
-  c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
   // The prompt history (termChatHistMount): its button, the line that says where stepping is, its list.
   const hist = typeof termChatHistMount === "function" ? termChatHistMount(c) : { button: null, info: null, list: null };
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
@@ -9682,7 +9658,7 @@ function termChatMount(c) {
   c.chatPane = el("div", { class: "tchat", hidden: true }, ...prompt.pane,
     el("div", { class: "tchat-body" }, c.chatLog, c.chatCtx, c.chatPill), c.chatWait,
     c.chatComposer = el("div", { class: "tchat-composer" }, hist.list, c.chatInput, ...prompt.fold,
-      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, hist.button, c.chatMicInfo, el("span", { class: "tchat-grow" }), hist.info, c.chatHint, c.chatSendBtn)));
+      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, hist.button, c.chatMicInfo, el("span", { class: "tchat-grow" }), hist.info, c.chatSendBtn)));
   c.chatPrimary = null;
   termChatComposerSync(c);
   c.chatPane.hidden = true;
