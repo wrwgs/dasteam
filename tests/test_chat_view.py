@@ -21,6 +21,7 @@ from dasteam.adapters.chat import (
     AgyChatParser,
     CHAT_ADAPTERS,
     CLAUDE_CHAT_ADAPTER,
+    ContextMeter,
     agy_find_transcript,
     agy_read_full_checkpoint,
     claude_find_transcript,
@@ -101,16 +102,66 @@ class TestChatAdapterSeam(unittest.TestCase):
             self.assertEqual(adapter.cli, cli)
             # The capabilities go to the page as JSON, with the same keys for every CLI.
             self.assertEqual(json.loads(json.dumps(dict(adapter.input))), dict(adapter.input))
-            self.assertEqual(sorted(adapter.input), ["edit", "held", "queue_reported", "queues", "send_now", "stop"])
+            self.assertEqual(sorted(adapter.input), ["compact", "edit", "held", "queue_reported", "queues", "send_now", "stop"])
         # What is not established for a CLI is not offered.
         self.assertEqual(dict(CHAT_ADAPTERS["agy"].input), {
             "queues": True, "queue_reported": False, "send_now": {"keys": "\x1bm", "interrupts": False},
-            "held": {"until": "turn_end", "joined": True}, "edit": None, "stop": None})
+            "held": {"until": "turn_end", "joined": True}, "edit": None, "stop": None,
+            "compact": {"command": "/compact", "text": True, "answers": True}})
         codex = CHAT_ADAPTERS["codex"].input
         self.assertEqual(codex["send_now"], {"keys": "\x1b"})
         self.assertIsNone(codex["edit"])
         self.assertEqual(codex["stop"], {"keys": "\x1b", "safe_on_prompt": False})
         self.assertEqual(CLAUDE_CHAT_ADAPTER.input["edit"], {"take_back": "\x1b[A", "clear_line": "\x15\x7f", "takes_all": True})
+
+    def test_context_meter_claude(self) -> None:
+        meter = ContextMeter(CLAUDE_CHAT_ADAPTER.read_context)
+
+        def reply(model: str, new: int, read: int, wrote: int, **extra: object) -> dict:
+            return {"type": "assistant", **extra, "message": {"model": model, "content": [], "usage": {
+                "input_tokens": new, "cache_read_input_tokens": read, "cache_creation_input_tokens": wrote, "output_tokens": 9}}}
+
+        def boundary(trigger: str, before: int = 367000) -> dict:
+            return {"type": "system", "subtype": "compact_boundary",
+                    "compactMetadata": {"trigger": trigger, "preTokens": before, "postTokens": 49000}}
+
+        self.assertIsNone(meter.value())
+        meter.feed(boundary("manual"))  # no reply in view yet: the window is not known
+        self.assertIsNone(meter.value())
+        meter.feed(reply("claude-opus-5-6", 2, 300000, 500))
+        self.assertEqual(meter.value(), {"tokens": 300502, "window": 1_000_000, "compact_at": None})
+        # Sub-agents' replies, the CLI's own error replies and records without usage say nothing.
+        meter.feed(reply("claude-opus-5-6", 2, 5, 5, isSidechain=True))
+        meter.feed(reply("<synthetic>", 0, 0, 0))
+        meter.feed({"type": "user", "message": {"content": "hi"}})
+        self.assertEqual(meter.value()["tokens"], 300502)
+        meter.feed(boundary("auto"))
+        self.assertEqual(meter.value(), {"tokens": 49000, "window": 1_000_000, "compact_at": 367000})
+        meter.feed(boundary("manual", 900000))
+        meter.feed(boundary("auto", 267000))  # an idle session, compacted early
+        self.assertEqual(meter.value()["compact_at"], 367000)
+        # A model whose window is not known: no figure.
+        for model in ("claude-opus-4-6", "claude-opus-50", "other"):
+            meter.feed(reply(model, 2, 5, 5))
+            self.assertIsNone(meter.value(), model)
+
+    def test_context_meter_codex_and_agy(self) -> None:
+        meter = ContextMeter(CHAT_ADAPTERS["codex"].read_context)
+        info = {"total_token_usage": {"total_tokens": 900000}, "last_token_usage": {"total_tokens": 129200}, "model_context_window": 258400}
+        meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": info}})
+        meter.feed({"type": "event_msg", "payload": {"type": "token_count", "info": None}})
+        self.assertEqual(meter.value(), {"tokens": 129200, "window": 258400, "compact_at": None})
+        meter.feed({"type": "compacted", "payload": {"message": ""}})
+        self.assertIsNone(meter.value())
+
+        meter = ContextMeter(CHAT_ADAPTERS["agy"].read_context)
+        meter.feed({"type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 508800})
+        meter.feed({"type": "GENERIC", "content": "x"})
+        self.assertEqual(meter.value(), {"tokens": 510000, "window": None, "compact_at": None})
+        meter.feed({"type": "CHECKPOINT", "content": "# Resuming"})
+        self.assertIsNone(meter.value())
+        meter.feed({"type": "PLANNER_RESPONSE", "content": "no counts"})
+        self.assertIsNone(meter.value())
 
     def test_find_transcript_and_security_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1114,6 +1165,37 @@ class TestBridgeChatTailing(unittest.TestCase):
                     stop.set()
                     th.join(2)
 
+    def test_tail_chat_sends_the_context_when_it_changes(self) -> None:
+        def reply(read: int) -> str:
+            return json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-6", "content": [], "usage": {
+                "input_tokens": 0, "cache_read_input_tokens": read}}}) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "claude" / "projects" / "p"
+            proj.mkdir(parents=True)
+            tfile = proj / "sess1.jsonl"
+            tfile.write_text(reply(400000), encoding="utf-8")
+            bridge = self._bare_bridge({"name": "Alpha", "cli": "claude", "host": None},
+                                       {"session_id": "sess1", "transcript_path": str(tfile)})
+            ws, stop = FakeWS(), threading.Event()
+
+            def seen(ms: list[dict]) -> list:
+                return [m["chat"]["context"]["tokens"] for m in ms if m.get("chat", {}).get("context")]
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(tmp) / "claude")}):
+                th = threading.Thread(target=bridge._tail_chat, args=(ws, stop, "Alpha", CLAUDE_CHAT_ADAPTER, "sess1", str(tfile)),
+                                      kwargs={"poll_s": 0.03}, daemon=True)
+                th.start()
+                try:
+                    self.assertEqual(seen(ws.wait_for(lambda ms: len(seen(ms)) >= 1)), [400000])
+                    # A record that is no chat event still moves the meter; the same fill is not sent again.
+                    with tfile.open("a", encoding="utf-8") as fh:
+                        fh.write(reply(400000) + reply(850000))
+                    self.assertEqual(seen(ws.wait_for(lambda ms: len(seen(ms)) >= 2)), [400000, 850000])
+                finally:
+                    stop.set()
+                    th.join(2)
+
     def test_tail_chat_skips_oversized_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp) / "claude"
@@ -1406,7 +1488,7 @@ assert.ok(ageFrom > 0 && ageTo > ageFrom, "the page's age format must be found i
 // The pinned last prompt's observer: none (as in a browser without one) until its own test puts one here.
 var IntersectionObserver;
 const refFrom = page.indexOf("const FILE_MACHINE_RE"), refTo = page.indexOf("const MD_INLINE =");  // what a `#file=` link names
-eval(page.slice(refFrom, refTo) + page.slice(ageFrom, ageTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatCtxLines, termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
+eval(page.slice(refFrom, refTo) + page.slice(ageFrom, ageTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatCtxLines, termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep, compactAsk, compactCancel, compactEntry, compactLine };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -1429,6 +1511,81 @@ const card = (name, cli = "claude") => {
   return c;
 };
 const find = (c, cls) => c.chatLog.all().filter(n => n.className.split(" ").includes(cls));
+
+// Compact…: `/compact` by the composer's path, only between turns; until then a held message with Cancel.
+{
+  const PASTE = t => ["\x1b[200~" + t + "\x1b[201~", "\r"];
+  const took = () => sent.splice(0);
+  const rows = c => find(c, "tchat-queued").map(n => n.shownText);
+  const c = card("Ada");
+  assert.equal(T.compactEntry(c), null, "not offered without a chat view");
+  T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
+  assert.equal(T.compactEntry(c).textContent, "Compact…");
+  assert.equal(T.compactEntry(Object.assign(Object.create(c), { asleep: true })), null, "not for an asleep member");
+  // The transcript has not been read yet: whether a turn runs is not known, so nothing is typed.
+  T.compactAsk(c, "");
+  assert.deepEqual(took(), []);
+  T.termChatApply(c, { reset: true, waiting: false, events: [{ kind: "turn", state: "start", ts: clock - 9 }, { kind: "turn", state: "end", ts: clock - 5 }] });
+  assert.deepEqual(took(), [], "the turn's end must have lasted a moment");
+  clock += 2; timers.splice(0).forEach(f => f());
+  assert.deepEqual(took(), PASTE("/compact"));
+  assert.deepEqual(rows(c), ["/compact Compacting…"]);
+  assert.deepEqual([T.compactEntry(c).textContent, T.compactEntry(c).getAttribute("disabled")], ["Compacting…", "true"]);
+  T.compactAsk(c, "twice");
+  clock += 60; T.termChatTick(c);
+  assert.deepEqual([took(), rows(c)], [[], ["/compact Compacting…"]], "one at a time, and a minute is not too long");
+  // A compaction from before it (a history read again) is not its own; the one after it is.
+  T.termChatApply(c, { events: [{ kind: "notice", notice_kind: "compaction", label: "Context compacted", ts: clock - 500 }] });
+  assert.equal(rows(c).length, 1);
+  T.termChatApply(c, { events: [{ kind: "notice", notice_kind: "compaction", label: "Context compacted", ts: clock }] });
+  assert.deepEqual(rows(c), []);
+  // Idle: at once, with the text as one line.
+  T.compactAsk(c, "  the open\nPRs\x1b[31m ");
+  assert.deepEqual(took(), PASTE("/compact the open PRs [31m"));
+  assert.equal(T.compactLine("é".repeat(600)).length, 500);
+  // Claude Code records the command itself, too.
+  T.termChatApply(c, { events: [{ kind: "notice", notice_kind: "command", label: "/compact", summary: "the open PRs [31m", ts: clock }] });
+  assert.deepEqual(rows(c), []);
+  // In a turn: held, not kept over a reload, taken back by Cancel; no interrupt is sent.
+  T.termChatApply(c, { events: [{ kind: "turn", state: "start", ts: clock }] });
+  T.compactAsk(c, "x");
+  assert.deepEqual(rows(c), ["/compact x Compacts when Ada's turn ends Cancel"]);
+  assert.equal(stored.get("dasteam-chat-queued:t-Ada"), undefined);
+  assert.equal(T.compactEntry(c).textContent, "Cancel compact");
+  find(c, "tchat-queued")[0].all().find(n => n.textContent === "Cancel").click();
+  assert.deepEqual([rows(c), took()], [[], []]);
+  // The turn ends on a question: its Enter would answer it, so it waits on; then a new turn starts
+  // within the moment, and it waits for that one too.
+  T.compactAsk(c, "");
+  T.termChatApply(c, { waiting: true, events: [{ kind: "turn", state: "end", ts: clock + 1 }] });
+  clock += 5; timers.splice(0).forEach(f => f());
+  assert.deepEqual(took(), []);
+  T.termChatApply(c, { waiting: false });
+  T.termChatApply(c, { events: [{ kind: "turn", state: "start", ts: clock }] });
+  clock += 5; timers.splice(0).forEach(f => f());
+  assert.deepEqual(took(), []);
+  // The link drops and comes back: nothing is typed before the transcript has been read again.
+  T.termChatClear(c);
+  T.termChatApply(c, { available: true, cli: "claude", input: INPUT.claude });
+  clock += 5; timers.splice(0).forEach(f => f());
+  assert.deepEqual(took(), []);
+  T.termChatApply(c, { reset: true, waiting: false, events: [{ kind: "turn", state: "end", ts: clock }] });
+  clock += 5; timers.splice(0).forEach(f => f());
+  assert.deepEqual(took(), PASTE("/compact"));
+  // In the terminal view the card's note says what it waits for.
+  const v = card("Ben");
+  T.termChatApply(v, { available: true, cli: "codex", input: INPUT.codex });
+  T.termChatApply(v, { reset: true, waiting: false, events: [{ kind: "turn", state: "start", ts: clock }] });
+  T.termSetView(v, "terminal");
+  T.compactAsk(v, "Codex takes no text");
+  assert.equal(v.note.textContent, "Compacts when Ben's turn ends");
+  assert.equal(v.chatQueued[0].text, "/compact");
+  T.compactCancel(v);
+  assert.equal(v.note.textContent, "");
+  sent.length = timers.length = viewTold.length = notes.length = 0;
+  stored.clear();
+  clock = 1000000;
+}
 
 // The last prompt, pinned at the top of the transcript: the first two lines of the latest message a
 // person typed, while that message's own bubble is out of the transcript's viewport.

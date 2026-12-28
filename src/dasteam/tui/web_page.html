@@ -1441,6 +1441,22 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #powermenu button.pmitem:focus-visible { box-shadow: inset 2px 0 0 var(--accent); }
 #powermenu button.pmitem.armed { color: var(--red); font-weight: 650; background: color-mix(in srgb, var(--red) 12%, transparent); }
 #powermenu button.pmitem:disabled:not(.btn-busy) { opacity: .5; cursor: default; }
+#powermenu button.pmcompact { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; }
+/* The Compact… popover, at the power button (docs/dashboard.md, "Context meter and Compact"). */
+#compactpop { position: fixed; z-index: 6; display: none; flex-direction: column; gap: 8px; box-sizing: border-box; padding: 10px 12px 12px; overflow: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; }
+#compactpop.on { display: flex; }
+#compactpop.sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; border-radius: 14px 14px 0 0; border-width: 1px 0 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+.cpop-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-weight: 650; }
+.cpop-head .cpop-fill { font-weight: 400; font-size: 12px; color: var(--muted); white-space: nowrap; }
+#compactpop input { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+#compactpop input:focus-visible { outline: 0; border-color: var(--accent); }
+.cpop-note { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.cpop-row { display: flex; justify-content: flex-end; gap: 8px; }
+.cpop-row button { border: 1px solid var(--line); border-radius: 6px; background: var(--chip); color: var(--text); font: inherit; padding: 4px 12px; cursor: pointer; }
+.cpop-row button:hover { border-color: var(--accent); }
+.cpop-row button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+@media (pointer: coarse) { .cpop-row button { min-height: 44px; } #compactpop input { min-height: 44px; font-size: 16px; } }
 @media (max-width: 760px) {
   .tbtns button.tpower { min-width: 44px; min-height: 44px; padding: 6px 10px; }
   .tbtns button.tmic, .tbtns button.tfiles, .tbtns button.tmdbtn { min-width: 44px; min-height: 44px; padding: 6px 10px; }
@@ -1631,6 +1647,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <div id="jobmenu" role="menu" aria-label="job"></div>
 <div id="mdmenu" role="menu" aria-label="member markdown files"></div>
 <div id="powermenu" role="menu" aria-label="member power controls"></div>
+<div id="compactpop" role="dialog" aria-label="Compact"></div>
 <div id="fexp" role="dialog" aria-label="Files"></div>
 <div id="refp" role="dialog" aria-label="Task or mail"></div>
 <div id="dsheet" hidden role="dialog" aria-modal="true" aria-label="details"><div class="dbox">
@@ -3355,6 +3372,22 @@ function limitFigure(limits) {
   return el("span", { class: ("limit " + cls).trim(), title: "account limits: " + limits.map(limitText).join("; "),
     text: limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "") });
 }
+// How full a member's context is (`x`, the chat stream's `context`: `tokens`, `window`, `compact_at`), as
+// `ctx 62%` with the account limit's colours, or the tokens alone (`ctx 510K`) where the CLI names no
+// window; null when it reports nothing. The numbers are its tooltip.
+function tokenText(n) {
+  return n < 1000 ? String(n) : n < 999500 ? Math.round(n / 1000) + "K" : String(Math.round(n / 1e5) / 10) + "M";
+}
+function contextText(x) {
+  return tokenText(x.tokens) + (x.window ? " of " + tokenText(x.window) : "") + " tokens";
+}
+function contextFigure(x) {
+  if (!x || typeof x.tokens !== "number") return null;
+  const pct = x.window ? Math.min(100, Math.floor(100 * x.tokens / x.window)) : null;
+  return el("span", { class: ("ctxfill " + (pct === null ? "" : limitClass({ used_percent: pct }))).trim(),
+    title: "context: " + contextText(x) + (x.compact_at ? "; compacted automatically at " + tokenText(x.compact_at) : ""),
+    text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
+}
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits) {
   const l = limitTop(limits), cls = l && limitClass(l);
@@ -3454,16 +3487,16 @@ function memberEntry(r, fold, s, parent) {
     el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
-// level as three small words, and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
+// level as three small words, how full its context is (contextFigure), and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
-  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits]);
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.context]);
   if (c.headKey !== key) {
     c.headKey = key;
     c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
     const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
-    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[limitFigure(c.limits)].filter(Boolean));
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[contextFigure(c.context), limitFigure(c.limits)].filter(Boolean));
     c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
   }
   c.row = r;
@@ -4640,11 +4673,13 @@ function openPowerMenu(c, opts = {}) {
   if (typeof hideCard === "function") hideCard();
   if (typeof closeJobMenu === "function") closeJobMenu();
   if (powerMenu.card && powerMenu.card !== c) closePowerMenu(false);
+  if (typeof compactClose === "function") compactClose(false);
   const b = powerMenu.box;
   const headText = c.sess && c.sess[0] ? `${c.name} · ${c.sess[0]}` : c.name;
   b.replaceChildren(
     el("div", { class: "pmhead", text: headText }),
     ...POWER_ACTIONS.map(a => c.buttons && c.buttons[a]).filter(Boolean),
+    ...[typeof compactEntry === "function" ? compactEntry(c) : null].filter(Boolean),
   );
   powerMenu.card = c;
   b.setAttribute("aria-label", `Power controls for ${c.name}`);
@@ -6260,6 +6295,7 @@ function popHide(box, anchor, back = null) {
 function popAlone(keep) {
   if (keep !== "fexp" && typeof explorerClose === "function") explorerClose(false);
   if (keep !== "refp" && typeof termRefClose === "function") termRefClose(false);
+  if (keep !== "compactpop" && typeof compactClose === "function") compactClose(false);
   if (typeof hideCard === "function") hideCard();
   if (typeof closeJobMenu === "function") closeJobMenu();
   if (typeof closePowerMenu === "function") closePowerMenu(false);
@@ -7472,6 +7508,8 @@ const CHAT_STICK_PX = 48;
 const CHAT_RESULT_LINES = 12;     // lines of a tool result shown before "Show all N lines"
 const CHAT_UNSEEN_MS = 8000;
 const CHAT_BOX_MAX_PX = 168;  // eight lines of the composer's text; more scrolls      // a sent message the transcript has not shown after this long says so
+const CHAT_COMPACT_MS = 300000;   // the same for `/compact`: the summary takes the CLI a minute or two
+const CHAT_COMPACT_SETTLE_MS = 1500;  // a turn's end is this old before a waiting `/compact` is entered
 const CHAT_MATCH_SKEW_MS = 30000; // a transcript record this much older than a sent message is not that message
 function termChatIcon(name, size) {
   const px = String(size || 14);
@@ -8309,12 +8347,17 @@ function termChatTick(c) {
     ? (typeof c.chatWorking.since === "number" ? c.chatWorking.since * 1000 : 0) : null;
   for (const q of c.chatQueued || []) {
     if (q.state !== "sending") continue;
+    if (q.compact) {
+      if (nowMs - q.since >= CHAT_COMPACT_MS) { q.state = "unseen"; changed = true; }
+      continue;
+    }
     // Sent into a turn that goes on: it arrives after the current step, which may take long.
     if (q.now && caps.send_now && caps.send_now.interrupts === false && c.chatWorking) { q.since = nowMs; continue; }
     if (heldSince !== null && !q.now && q.at >= heldSince) { q.state = "queued"; changed = true; }
     else if (nowMs - q.since >= CHAT_UNSEEN_MS) { q.state = "unseen"; changed = true; }
   }
   if (changed) termChatRenderQueued(c);
+  compactPump(c);
   termChatCtxAge(c);
   termChatTimer(c);
 }
@@ -8554,6 +8597,7 @@ function termChatTrack(c, ev) {
   if (ev.kind === "queue") { termChatQueueOp(c, ev); return; }
   if (ev.kind === "user") { termChatQueueDelivered(c, ev.text, ts); return; }
   if (ev.kind === "notice") {
+    if (ev.notice_kind === "compaction") compactDone(c, ts);
     if (ev.notice_kind === "interrupted") { c.chatWorking = null; if (ts !== null) c.chatTurnEnd = ts; }
     else if (ev.notice_kind === "command") {
       const name = String(ev.label || "");
@@ -8567,11 +8611,12 @@ function termChatTrack(c, ev) {
 }
 // Messages sent but not yet shown by the transcript, oldest first: `{text, at, since, state, local,
 // confirmed, requeue}`. `state` is `sending` (sent, nothing known yet), `queued` (the CLI holds it in
-// its queue: it said so, or a turn ran when it was sent) or `unseen` (nothing after CHAT_UNSEEN_MS).
+// its queue: it said so, or a turn ran when it was sent), `unseen` (nothing after CHAT_UNSEEN_MS) or
+// `held` (a `/compact` the page has not entered yet: compactPump). `compact` marks a `/compact`.
 function termChatQueueKey(c) { return "dasteam-chat-queued:" + c.id; }
 function termChatQueueSave(c) {
   try {
-    const mine = (c.chatQueued || []).filter(q => q.local).map(q => ({ text: q.text, at: q.at }));
+    const mine = (c.chatQueued || []).filter(q => q.local && q.state !== "held").map(q => ({ text: q.text, at: q.at, ...(q.compact ? { compact: true } : {}) }));
     if (mine.length) localStorage.setItem(termChatQueueKey(c), JSON.stringify(mine));
     else localStorage.removeItem(termChatQueueKey(c));
   } catch (e) {}
@@ -8581,7 +8626,7 @@ function termChatQueueLoad(c) {
   try { saved = JSON.parse(localStorage.getItem(termChatQueueKey(c)) || "[]"); } catch (e) {}
   const nowMs = termChatNow(c) * 1000;
   c.chatQueued = (Array.isArray(saved) ? saved : []).filter(q => q && typeof q.text === "string" && q.text.trim())
-    .map(q => ({ text: q.text, at: Number(q.at) || nowMs, since: nowMs, state: "sending", local: true, confirmed: false, requeue: false }));
+    .map(q => ({ text: q.text, at: Number(q.at) || nowMs, since: nowMs, state: "sending", local: true, confirmed: false, requeue: false, compact: Boolean(q.compact) }));
 }
 // A queue record of the CLI: it took a message into its queue, or gave its queue back to its input box.
 function termChatQueueOp(c, ev) {
@@ -8589,7 +8634,7 @@ function termChatQueueOp(c, ev) {
   const text = termChatNorm(ev.text);
   if (!text) return;
   if (ev.op === "enqueue") {
-    const q = c.chatQueued.find(x => !x.confirmed && termChatNorm(x.text) === text);
+    const q = c.chatQueued.find(x => !x.confirmed && x.state !== "held" && termChatNorm(x.text) === text);
     if (q) { q.confirmed = true; q.state = "queued"; }
     else {
       const at = typeof ev.ts === "number" ? ev.ts * 1000 : termChatNow(c) * 1000;
@@ -8607,7 +8652,7 @@ function termChatQueueOp(c, ev) {
 function termChatQueueDelivered(c, raw, ts) {
   const text = termChatNorm(raw);
   if (!text || !c.chatQueued || !c.chatQueued.length) return false;
-  const i = c.chatQueued.findIndex(q => termChatNorm(q.text) === text
+  const i = c.chatQueued.findIndex(q => q.state !== "held" && termChatNorm(q.text) === text
     && (q.confirmed || ts === null || ts * 1000 >= q.at - CHAT_MATCH_SKEW_MS));
   if (i < 0) return termChatQueueDeliveredJoined(c, text, ts);
   c.chatQueued.splice(i, 1);
@@ -8621,6 +8666,7 @@ function termChatQueueDeliveredJoined(c, text, ts) {
   const all = "\n" + text + "\n";
   let from = 0;
   const rest = c.chatQueued.filter(q => {
+    if (q.state === "held") return true;
     const lines = "\n" + termChatNorm(q.text) + "\n";
     const at = ts === null || ts * 1000 >= q.at - CHAT_MATCH_SKEW_MS ? all.indexOf(lines, from) : -1;
     if (at < 0) return true;
@@ -8636,7 +8682,10 @@ function termChatRenderQueued(c) {
   const nodes = [];
   for (const q of c.chatQueued || []) {
     const line = el("div", { class: "tchat-queued-line" });
-    if (q.state === "queued") {
+    if (q.state === "held") {
+      line.append(el("span", { text: compactWaitText(c) }));
+      line.append(el("button", { type: "button", class: "tchat-qact", text: "Cancel", title: "Do not compact", onclick: () => compactCancel(c) }));
+    } else if (q.state === "queued") {
       const caps = termChatCaps(c);
       const who = c.name || "the member";
       line.append(el("span", { text: caps.held && caps.held.until === "turn_end"
@@ -8654,7 +8703,7 @@ function termChatRenderQueued(c) {
         title: "Take the text back into the box", onclick: () => termChatEdit(c, q) }));
       line.append(el("button", { type: "button", class: "tchat-qact", text: "Dismiss", title: "Stop showing this message here", onclick: () => termChatDismiss(c, q) }));
     } else {
-      line.append(el("span", { text: q.now ? "Sending now…" : "Sending…" }));
+      line.append(el("span", { text: q.compact ? "Compacting…" : q.now ? "Sending now…" : "Sending…" }));
     }
     nodes.push(el("div", { class: "tchat-queued", role: "group", "aria-label": "You, not delivered yet", "data-state": q.state },
       el("div", { class: "tchat-queued-bubble", text: q.text }), line));
@@ -8738,7 +8787,7 @@ function termChatReset(c) {
   // message sent from here waits to be seen again.
   const nowMs = termChatNow(c) * 1000;
   c.chatQueued = (c.chatQueued || []).filter(q => q.local);
-  for (const q of c.chatQueued) { q.confirmed = false; q.requeue = false; q.state = "sending"; q.since = nowMs; }
+  for (const q of c.chatQueued) if (q.state !== "held") { q.confirmed = false; q.requeue = false; q.state = "sending"; q.since = nowMs; }
   if (c.chatFlow) termChatRenderAll(c);
 }
 function termViewKey(c) { return "dasteam-term-view:" + c.id; }
@@ -8778,6 +8827,129 @@ function termSetView(c, view, remember) {
       if (typeof c.xt.focus === "function") c.xt.focus();
     }
   }
+}
+// Compact… (docs/dashboard.md, "Context meter and Compact"): the CLI's own `/compact`, entered as the composer enters a prompt, with
+// one optional line of what to keep where the adapter's `compact` says the CLI takes it. It is entered
+// only between turns and while the CLI asks nothing: a CLI may refuse it in a turn, and its Enter would
+// answer a question. Until then it is a `held` message of this page, which a click takes back; it is
+// lost with the card or the page.
+const compactPop = { box: typeof document !== "undefined" && document.getElementById ? document.getElementById("compactpop") : null, open: false, card: null, anchor: null, point: null };
+const COMPACT_TEXT_MAX = 500, COMPACT_WIDTH = 340;
+function compactLine(text) {
+  return [...String(text == null ? "" : text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim()].slice(0, COMPACT_TEXT_MAX).join("").trim();
+}
+function compactHeld(c) { return (c.chatQueued || []).find(q => q.state === "held") || null; }
+function compactRuns(c) {
+  const nowMs = termChatNow(c) * 1000;
+  return (c.chatQueued || []).some(q => q.compact && (q.state === "sending" || q.state === "queued") && nowMs - q.since < CHAT_COMPACT_MS);
+}
+function compactOffered(c) { return !c.shell && !c.asleep && Boolean(c.chatAvailable && termChatCaps(c).compact); }
+// Whether the CLI's box takes the command now: the transcript has been read, no turn runs, nothing is
+// asked, and no message sent before is still on its way.
+function compactFree(c) {
+  return Boolean(c.chatSynced && c.ws && c.ws.readyState === 1 && !c.chatWorking && !c.chatWaiting
+    && !(c.chatQueued || []).some(q => q.state === "sending" || (q.state === "queued" && termChatCaps(c).held)));
+}
+function compactWaitText(c) {
+  const who = c.name || "the member";
+  return c.chatWaiting ? "Compacts after your answer in the terminal and the end of " + who + "'s turn" : "Compacts when " + who + "'s turn ends";
+}
+// The entry of the card's power menu; null where it is not offered.
+function compactEntry(c) {
+  if (!compactOffered(c)) return null;
+  const held = compactHeld(c), runs = compactRuns(c);
+  return el("button", { type: "button", class: "pmitem pmcompact", role: "menuitem", disabled: runs && !held,
+    text: held ? "Cancel compact" : runs ? "Compacting…" : "Compact…",
+    title: held ? compactWaitText(c) + "; click to cancel" : "summarize the conversation to free its context",
+    onclick: () => { closePowerMenu(false); if (held) compactCancel(c); else compactOpen(c); } });
+}
+function compactOpen(c) {
+  const x = compactPop;
+  if (!x.box || !compactOffered(c)) return;
+  popAlone("compactpop");
+  compactClose(false);
+  const how = termChatCaps(c).compact, who = c.name || "the member";
+  const input = how.text ? el("input", { type: "text", maxlength: String(COMPACT_TEXT_MAX), "aria-label": "What to keep (optional)", placeholder: "What to keep (optional)", autocomplete: "off",
+    onkeydown: ev => { if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); compactAsk(c, input.value); } } }) : null;
+  const go = el("button", { type: "button", class: "primary", text: "Compact", onclick: () => compactAsk(c, input ? input.value : "") });
+  const notes = [how.text ? "" : "This CLI takes no text on what to keep.", how.answers ? who + " also acts on this text once it has compacted." : "",
+    c.chatWorking || c.chatWaiting ? compactWaitText(c) + "." : ""].filter(Boolean).join(" ");
+  x.box.replaceChildren(
+    el("div", { class: "cpop-head" }, el("span", { text: "Compact " + who }), c.context ? el("span", { class: "cpop-fill", text: contextText(c.context) }) : null),
+    ...[input, notes ? el("div", { class: "cpop-note", text: notes }) : null].filter(Boolean),
+    el("div", { class: "cpop-row" }, el("button", { type: "button", text: "Cancel", onclick: () => compactClose(true) }), go));
+  x.box.setAttribute("aria-label", "Compact " + who);
+  Object.assign(x, { open: true, card: c, anchor: c.powerBtn || null });
+  popShow(x.box, x.anchor);
+  compactPosition();
+  (input || go).focus({ preventScroll: true });
+}
+function compactPosition() {
+  const x = compactPop;
+  if (x.open && !popPosition(x, COMPACT_WIDTH, (r, vw, vh) => popPlace({ left: r.right - COMPACT_WIDTH, top: r.top, bottom: r.bottom }, vw, vh, COMPACT_WIDTH, 220))) compactClose(false);
+}
+function compactClose(back) {
+  const x = compactPop;
+  if (!x.open) return;
+  const a = x.anchor;
+  Object.assign(x, { open: false, card: null, anchor: null });
+  popHide(x.box, a, back ? a : null);
+}
+// Compact, from the popover: one request at a time.
+function compactAsk(c, text) {
+  compactClose(true);
+  const how = termChatCaps(c).compact;
+  if (!compactOffered(c) || compactHeld(c) || compactRuns(c)) return;
+  const line = how.text ? compactLine(text) : "", nowMs = termChatNow(c) * 1000;
+  if (!c.chatQueued) c.chatQueued = [];
+  const q = { text: how.command + (line ? " " + line : ""), at: nowMs, since: nowMs, state: "held", local: true, confirmed: false, requeue: false, compact: true, waited: false, free: null };
+  const free = compactFree(c);
+  c.chatQueued.push(q);
+  c.chatStick = true;
+  if (free) compactPump(c);
+  else { q.waited = true; if (c.view !== "chat") termNote(c, compactWaitText(c)); }
+  termChatQueueChanged(c);
+  termChatGrew(c, 0);
+}
+function compactCancel(c) {
+  c.chatQueued = (c.chatQueued || []).filter(q => q.state !== "held");
+  compactNoteOff(c);
+  termChatQueueChanged(c);
+}
+function compactNoteOff(c) {
+  if (c.note && /^Compacts (when|after) /.test(c.note.textContent || "")) termNote(c, "");
+}
+// Enters a held `/compact` once the CLI is free. A turn's end must have lasted a moment: a hook or a
+// message the CLI held can start the next one at once.
+function compactPump(c) {
+  const q = compactHeld(c);
+  if (!q) return;
+  if (!compactFree(c)) { q.waited = true; q.free = null; return; }
+  const nowMs = termChatNow(c) * 1000;
+  if (q.free === null) q.free = nowMs;
+  const left = q.waited ? CHAT_COMPACT_SETTLE_MS - (nowMs - q.free) : 0;
+  if (left > 0) {
+    if (!c.compactTimer) c.compactTimer = setTimeout(() => { c.compactTimer = null; compactPump(c); }, left);
+    return;
+  }
+  if (!termChatType(c, q.text)) return;
+  Object.assign(q, { state: "sending", at: nowMs, since: nowMs });
+  compactNoteOff(c);
+  termChatQueueChanged(c);
+}
+// The transcript shows a compaction: the `/compact` entered before it is done.
+function compactDone(c, ts) {
+  const i = (c.chatQueued || []).findIndex(q => q.compact && q.state !== "held" && (ts === null || ts * 1000 >= q.at - 1000));
+  if (i >= 0) c.chatQueued.splice(i, 1);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function" && compactPop.box) {
+  compactPop.box.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); compactClose(true); }
+    else if (ev.key === "Tab") popTab(compactPop.box, ev);
+  });
+  document.addEventListener("pointerdown", ev => { if (popOutside(compactPop, ev.target)) compactClose(false); }, true);
+  window.addEventListener("resize", compactPosition);
+  window.addEventListener("scroll", ev => { if (compactPop.open && !compactPop.box.contains(ev.target)) compactPosition(); }, true);
 }
 // Sends the box's text to the CLI. The message shows at once as a pending bubble and stays until the
 // transcript shows it: `queued` when a turn runs (the CLI takes it at its next step), else `sending`.
@@ -8868,7 +9040,11 @@ function termChatApply(c, msg) {
     }
     termHold(c, false);
   }
-  if (msg.reset) termChatReset(c);
+  if (msg.reset) { termChatReset(c); c.chatSynced = true; }
+  if ("context" in msg) {
+    c.context = msg.context && typeof msg.context === "object" ? msg.context : null;
+    if (c.row && typeof termHeaderLine === "function") termHeaderLine(c, c.row);
+  }
   if (Array.isArray(msg.events) && msg.events.length) {
     if (!c.chatEvents) c.chatEvents = [];
     const shown = Boolean(c.chatFlow && c.chatPane && !c.chatPane.hidden);
@@ -8925,6 +9101,7 @@ function termChatApply(c, msg) {
     if (typeof termDot === "function") termDot(c);
     termChatUpdateWork(c);
   }
+  if (compactHeld(c)) { compactPump(c); termChatRenderQueued(c); }
 }
 // The composer's prompt.md button (docs/dashboard.md): the member's prompt draft is one
 // file that the member's bridge names (`term/<topic>/<NAME>/prompt`: read, and write with the version
@@ -9646,6 +9823,10 @@ function termChatHistMount(c) {
 }
 function termChatClear(c) {
   c.chatAvailable = false;
+  c.chatSynced = false;
+  c.context = null;
+  if (c.row && typeof termHeaderLine === "function") termHeaderLine(c, c.row);
+  if (compactPop.card === c) compactClose(false);
   c.chatWaiting = false;
   if (c.mic) c.mic.hidden = false;
   if (c.speech && c.speech.box) speechStop(c);
@@ -9784,7 +9965,7 @@ function termCard(topic, name) {
   c.powerBtn = el("button", {
     type: "button",
     class: "tpower",
-    title: "Power controls: Start, Stop, Restart, Reset",
+    title: "Power controls: Start, Stop, Restart, Reset; Compact…",
     "aria-label": `Power controls for ${name} (Start, Stop, Restart, Reset)`,
     "aria-haspopup": "menu",
     "aria-expanded": "false",
@@ -10112,6 +10293,7 @@ function termDetach(c) {
   c.open = false;
   if (typeof closeMdMenu === "function" && typeof mdMenu !== "undefined" && mdMenu.card === c) closeMdMenu();
   if (typeof powerMenu !== "undefined" && powerMenu.card === c && typeof closePowerMenu === "function") closePowerMenu(false);
+  if (typeof compactCancel === "function" && compactHeld(c)) compactCancel(c);  // nothing is entered for a closed card
   speechCancel(c);
   termClearHeldCopy(c);
   clearInterval(c.tick);
