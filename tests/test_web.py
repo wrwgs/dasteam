@@ -222,7 +222,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
+      fn("cardGlyph"), fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitName"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -300,12 +300,13 @@ const lines = byId.roster.all().filter(n => n.className === "line");
 const CELLS = ["mname", "mphrase", "mend"];
 assert.deepEqual(lines.map(l => l.children.map(c => c.className)), Array(4).fill(CELLS));
 assert.deepEqual(lines.map(l => [...l.children.slice(0, 2).map(c => c.textContent), ...l.children[2].children.map(c => [c.className, c.textContent])]),
-  [["Hector", "manager · fable", ["mfree", "free L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
+  [["Hector", "manager · fable", ["mfree", "L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
    [".a", "sonnet · running step 3", ["num faint age", "5s"]],
    ["Zed", "", ["num faint age", "5s"], ["mopen", ""]], ["Yan", "", ["num faint age", "5s"], ["mopen", ""]]]);
-assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("free L7=1, L6=2", "")));
-// No native tooltip in a row's line, but the name's own (the whole name).
-assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector"], ["Hector.a"], ["Zed"], ["Yan"]]);
+assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("L7=1, L6=2", "")));
+// No native tooltip in a row's line, but the name's own (the whole name) and the free chip's, whose
+// ring stands for the word.
+assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector", "free L7=1, L6=2"], ["Hector.a"], ["Zed"], ["Yan"]]);
 // The dot, after the name: a hollow ring for a stale status, red for a CLI that is down.
 assert.deepEqual(lines.map(l => l.children[0].children[1].className), ["state listening is-stale", "state listening", "state listening is-down", "state listening"]);
 // Under it the status on a line of its own (amber when stale), then the sub-agents' toggle; a sub-agent
@@ -856,7 +857,7 @@ assert.equal(cssColor("--term"), "#ccd4df");
             conn.close()
 
     def post(self, body: dict, token: str | None, origin: str | None = None, *,
-             path: str = "/api/send") -> tuple[int, dict]:
+             path: str) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
         if token is not None:
@@ -903,55 +904,21 @@ assert.equal(cssColor("--term"), "#ccd4df");
         closed.set()
         self.assertTrue(ended, "close() returned while a refresh was still writing into the home")
 
-    def test_mail_from_the_page(self) -> None:
-        self.dash.next_payload(0, 5.0)
-        snap = json.loads(self.get("/api/snapshot")[1])
-        self.assertFalse(snap.get("mail"))  # no [web] as: no mail dialog
-        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=snap["token"])[0], 400)
+    def test_no_mail_from_the_page(self) -> None:
+        # The page has no mail panel: no mail in its snapshot and no route that sends one.
         (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\nas = "Wolf"\n', encoding="utf-8")
         os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
         version, _ = self.dash.next_payload(self.dash.version, 5.0)
         self.dash.next_payload(version, 5.0)
         snap = json.loads(self.get("/api/snapshot")[1])
-        token = snap["token"]
-        self.assertEqual(snap["mail"], {"as": "Wolf", "messages": []})
-        # Another site cannot send: it has no token, and its Origin is not this server.
-        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=None)[0], 403)
-        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=token, origin="https://evil.example")[0], 403)
-        status, sent = self.post({"team": "t1", "text": "How is it going?\nDetails."}, token=token,
-                                 origin=f"http://localhost:{self.port}")
-        self.assertEqual((status, sent["topic"], sent["to"]), (200, "t1", ["Priam"]))  # the team's manager
-        [m] = self.store.read_messages([sent["id"]])
-        self.assertEqual((m["sender_disp"], m["subject"], m["body"]), ("Wolf", "How is it going?", "How is it going?\nDetails."))
-        answer = self.store.send_message(sender="Priam", topic="t1", to=["Wolf"], kind="note", body="fine", reply_to=m["id"])
-        # A refresh already in progress when the reply was sent can publish first.
-        deadline = time.monotonic() + 5
-        version = self.dash.version
-        while True:
-            mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
-            remaining = deadline - time.monotonic()
-            if any(x["id"] == answer["id"] for x in mail) or remaining <= 0:
-                break
-            version, _ = self.dash.next_payload(version, remaining)
-        self.assertEqual([x["id"] for x in mail], [m["id"], answer["id"]])  # both ways, oldest first
-        status, sent = self.post({"text": "thanks", "reply_to": answer["id"]}, token=token)
-        self.assertEqual((status, sent["to"]), (200, ["Priam"]))  # a reply goes to who wrote
-        self.assertEqual(self.store.read_messages([sent["id"]])[0]["reply_to"], answer["id"])
-        self.assertEqual(self.post({"text": "again", "reply_to": m["id"]}, token=token)[0], 400)  # own message
-        self.store.join_session(session_id="h", agent="Hector", topics=["t1"])
-        status, sent = self.post({"team": "t1", "to": "Hector", "text": "a question"}, token=token)
-        self.assertEqual((status, sent["to"]), (200, ["Hector"]))  # a chosen member
-        self.store.create_topic("t2")
-        status, err = self.post({"team": "t2", "text": "anyone?"}, token=token)
-        self.assertEqual((status, err["error"]), (400, "team t2 has no manager"))
-        self.assertEqual(self.post({"team": "t1", "text": "  "}, token=token)[0], 400)
+        self.assertNotIn("mail", snap)
+        self.assertEqual(self.post({"team": "t1", "text": "hi"}, snap["token"], path="/api/send")[0], 404)
 
     def test_clear_alert_from_the_page(self) -> None:
         alert = self.store.create_alert(kind="host_low_mem", detail="low memory")
         other = self.store.create_alert(kind="listener_dead", detail="missing listener", topic="t1")
         self.dash.next_payload(0, 5.0)
         snap = json.loads(self.get("/api/snapshot")[1])
-        self.assertFalse(snap.get("mail"))
         self.assertTrue(snap["can_clear_alerts"])
         path = "/api/alerts/resolve"
         request = {"id": alert["id"]}
@@ -1006,15 +973,16 @@ assert.equal(cssColor("--term"), "#ccd4df");
         self.assertEqual(self.get("/api/snapshot", host="ts.net")[0], 403)  # wildcard requires subdomain
         self.assertEqual(self.get("/api/snapshot", host="evil.example")[0], 403)
 
-        # POST /api/send accepts Origin from an allowed Tailscale hostname
+        # A POST accepts Origin from an allowed Tailscale hostname
+        alert = self.store.create_alert(kind="host_low_mem", detail="low memory")
         snap = json.loads(self.get("/api/snapshot")[1])
-        st, sent = self.post(
-            {"team": "t1", "text": "sent from iphone"},
-            token=snap["token"],
+        st, _ = self.post(
+            {"id": alert["id"]},
+            snap["token"],
             origin="https://mac1.tail99.ts.net",
+            path="/api/alerts/resolve",
         )
         self.assertEqual(st, 200)
-        self.assertEqual(sent["topic"], "t1")
 
 
 if __name__ == "__main__":

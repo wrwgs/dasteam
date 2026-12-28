@@ -165,7 +165,7 @@ assert.deepEqual(termChatHistList(many), []);
 
 // The list: Alt+Up opens it over the composer, the box is its query field, the draft is kept aside.
 clock += 50;
-assert.equal(v.chatHistBtn.title, "Search prompt history (Alt+↑)");
+assert.equal(v.chatHistBtn.title, "Search prompt history (Alt+↑) · ↑ steps through it");
 assert.deepEqual([v.chatHistBox.hidden, v.chatInput.getAttribute("placeholder")], [true, "Message Venus"]);
 type(v, "a draft", 2);
 before = sent.length;
@@ -173,7 +173,6 @@ assert.equal(key(v, "ArrowUp", { altKey: true }).taken, true);
 assert.deepEqual([v.chatHistBox.hidden, v.chatInput.getAttribute("placeholder"), v.chatInput.value], [false, "Search prompt history", "a draft"]);
 assert.deepEqual(rows(v), [["no prompt matches"]], "it starts filtered by the text in the box");
 assert.equal(v.chatSendBtn.disabled, true, "a query is not sent");
-assert.equal(v.chatHint.textContent, "↑↓ select · Enter inserts · Esc closes", "the hint names the list's keys");
 v.chatSendBtn.click();
 key(v, "Enter");
 assert.deepEqual([sent.length, v.chatHistBox.hidden], [before, false], "Enter on no match does nothing");
@@ -194,7 +193,7 @@ assert.equal(v.chatInput.getAttribute("aria-activedescendant"), "t-Venus-hist-1"
 assert.equal(key(v, "Enter").taken, true);
 assert.deepEqual([v.chatInput.value, v.chatInput.selectionStart, v.chatHistBox.hidden, sent.length, v.chatInput.getAttribute("placeholder"), v.chatSendBtn.disabled],
                  ["typed in the terminal, early", 28, true, before, "Message Venus", false]);
-assert.equal(v.chatHint.textContent, "Enter sends · Shift+Enter new line");
+assert.equal(v.chatSendBtn.title, "Send · Enter sends · Shift+Enter new line", "the keys are in Send's title, not under the box");
 // Esc closes the list and restores the draft and the caret; so does the button, and a press outside.
 type(v, "my draft", 3);
 v.chatHistBtn.click();
@@ -289,24 +288,15 @@ type(m, "second\nhas three\nlines, edited");
 assert.equal(key(m, "ArrowDown").taken, false);
 assert.deepEqual(state(m), ["second\nhas three\nlines, edited", 30, ""]);
 type(m, "");
-// While the line shows where stepping is, the hint is hidden: neither is cut for the other.
-assert.equal(m.chatHint.hidden, false);
+// The line that says where stepping is shows, and goes.
 key(m, "ArrowUp");
-assert.deepEqual([m.chatHistInfo.hidden, m.chatHint.hidden], [false, true]);
+assert.equal(m.chatHistInfo.hidden, false);
 key(m, "Escape");
-assert.deepEqual([m.chatHistInfo.hidden, m.chatHint.hidden], [true, false]);
+assert.equal(m.chatHistInfo.hidden, true);
 type(m, "nothing has this");
 key(m, "ArrowUp");
-assert.deepEqual([m.chatHistInfo.textContent, m.chatHint.hidden], ["no history matching 'nothing has this'", true]);
+assert.equal(m.chatHistInfo.textContent, "no history matching 'nothing has this'");
 type(m, "");
-assert.equal(m.chatHint.hidden, false);
-
-// The hint names the keys only on a card with the room.
-assert.equal(v.chatHint.textContent, "Enter sends · Shift+Enter new line");
-termChatHistHint(v, 520);
-assert.equal(v.chatHint.textContent, "Enter sends · Shift+Enter new line · ↑ history · Alt+↑ search");
-termChatHistHint(v, 519);
-assert.equal(v.chatHint.textContent, "Enter sends · Shift+Enter new line");
 // No key that a browser uses is taken: Ctrl+R and Ctrl+S are the browser's.
 for (const k of ["r", "s"]) assert.equal(key(v, k, { ctrlKey: true }).taken, false);
 assert.equal(v.chatHistBox.hidden, true);

@@ -211,7 +211,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |
 | [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, GitHub pull request and workflow run watches, the `[monitor]` settings |
-| [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, cards and layout, `[web]` settings, remote access, mail and owner questions |
+| [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, cards and layout, `[web]` settings, remote access and owner questions |
 | [docs/queue.md](docs/queue.md) | Jobs, manifests and `queue.toml`, checks, priorities, `after`, `requires`, `pin`, results, logs, the queue settings |
 | [docs/scheduling.md](docs/scheduling.md) | The scheduler, placement, builds per machine, archive transfer, admission control, the CPU budget, memory protection, containment, workers and checkouts, the git server |
 | [docs/prediction.md](docs/prediction.md) | History, memory reservation, admission, the predictor, the model and its trainer, calibration, workload identity |

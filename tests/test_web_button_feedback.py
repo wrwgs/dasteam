@@ -16,7 +16,7 @@ PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
 # Functions in web_page.html that call fetch/termPost/termGet/fileFetch NOT from a button click:
 # - HTTP transport helpers themselves (`termPost`, `termGet`, `fileFetch`)
-# - Passive / background fetches (`taskCard` hover card, `loadFull` lazy body, `filePollNow` ETag poll)
+# - Passive / background fetches (`taskCard` hover card, `filePollNow` ETag poll)
 NON_BUTTON_FETCH_FUNCS = frozenset({
     "termPost",
     "termGet",
@@ -24,7 +24,6 @@ NON_BUTTON_FETCH_FUNCS = frozenset({
     "termPromptFetch",   # the transport of the composer's prompt.md card, which says what failed in its own line
     "termPromptWrite",
     "taskCard",
-    "loadFull",
     "filePollNow",
     "addModels",  # the Add member form's model suggestions: asked when a field changes, no button
 })
@@ -34,7 +33,6 @@ EXPECTED_WIRED_FUNCS = frozenset({
     "jobMenuAct",
     "clearAlert",
     "showDetail",
-    "sendMail",
     "answerQuestion",
     "discussQuestion",
     "termControl",
@@ -466,11 +464,6 @@ class Node {
 
 const byId = {
   toast: new Node("div", "toast"),
-  maildraft: new Node("textarea", "maildraft"),
-  mailnote: new Node("div", "mailnote"),
-  mailsend: new Node("button", "mailsend"),
-  mailto: new Node("select", "mailto"),
-  mailreply: new Node("div", "mailreply"),
   alerts: new Node("div", "alerts"),
   acount: new Node("span", "acount"),
   "alertsbtn-n": new Node("span", "alertsbtn-n"),
@@ -508,11 +501,8 @@ const ui = { topic: null };
 const layoutHas = new Set(["alerts"]);
 let activePopup = null;
 const setPopup = v => { activePopup = v; };
-const stopDictation = () => {};
-const setReply = () => { mail.replyTo = null; };
 const render = () => {};
 const memo = {};
-const mail = { open: true, team: "t1", to: "", replyTo: null, sending: false };
 const quest = { drafts: new Map(), state: new Map() };
 const term = { closedShells: new Set(), focusShell: null };
 const termId = (t, k) => `term:${t}/${k}`;
@@ -552,7 +542,6 @@ eval([
   fn("termGet"),
   fn("termControlBody"),
   fn("termControlDone"),
-  fn("sendMail"),
   fn("clearAlert"),
   fn("renderAlerts"),
   fn("jobMenuItems"),
@@ -568,28 +557,6 @@ eval([
 const lastToast = () => byId.toast.children.at(-1);
 
 (async () => {
-  // 1. sendMail: busy while in flight -> done flash + #mailnote + toast; failure -> fail flash + #mailnote.bad + fail toast.
-  byId.maildraft.value = "hello team";
-  const mailP = sendMail();
-  assert.equal(byId.mailsend.disabled, true);
-  assert.equal(byId.mailsend.getAttribute("aria-busy"), "true");
-  assert.equal(byId.mailsend.classList.contains("btn-busy"), true);
-  pendingFetches.shift().resolve(okResp({ id: 101, to: ["Priam"] }));
-  await mailP;
-  assert.equal(byId.mailsend.disabled, false);
-  assert.equal(byId.mailsend.classList.contains("btn-done"), true);
-  assert.ok(byId.mailnote.textContent.includes("#101"));
-  assert.equal(lastToast().classList.contains("done"), true);
-
-  byId.maildraft.value = "retry";
-  const mailFail = sendMail();
-  pendingFetches.shift().resolve(errResp(400, "team has no manager"));
-  await mailFail;
-  assert.equal(byId.mailsend.classList.contains("btn-fail"), true);
-  assert.equal(byId.mailnote.className, "bad");
-  assert.equal(lastToast().classList.contains("fail"), true);
-  assert.ok(lastToast().textContent.includes("team has no manager"));
-
   // 2. clearAlert: busy on button + re-rendered button -> done toast on resolve; fail toast + inline alert-error on reject.
   renderAlerts(snap);
   const clearBtn = byId.alerts.all().find(n => n.tag === "button" && n.classList.contains("alert-clear"));

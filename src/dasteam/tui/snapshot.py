@@ -452,8 +452,8 @@ def collect(
 ) -> dict[str, Any]:
     """One snapshot. Jobs come in `job_order` (running first, then priority, then age); messages oldest
     first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW);
-    `mail_as` adds `mail`: the messages that name sent or received, in any team, and fills
-    `questions` (`owner_questions`): the open questions asked of that name, in any team."""
+    `mail_as` fills `questions` (`owner_questions`): the open questions asked of that name, in any
+    team."""
     m = sampler.sample(0.0)
     now = now_ts()
     jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
@@ -574,9 +574,6 @@ def collect(
         "archived_topics": archived,
         "messages": shape_messages(msgs, config, bodies=bodies),
     }
-    if mail_as:
-        snap["mail"] = {"as": mail_as, "messages": shape_messages(store.mail_of(agent=mail_as, limit=msg_limit),
-                                                                  config, bodies=True)}
     if tasks:
         snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
     snap["questions"] = owner_questions(store, config, mail_as) if mail_as else []

@@ -426,6 +426,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mend { flex: none; margin-left: auto; padding-left: 4px; display: flex; align-items: center; gap: 8px; }
 .member .mfree { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; white-space: nowrap; color: color-mix(in srgb, var(--green) 50%, var(--text));
   border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
+.member .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
 .tree:has(.topen) span.mopen { width: 26px; }
 .limitmark { margin-left: 3px; font-size: 9px; }
 .member .mname { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -544,19 +545,13 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
-/* Mail to the team ([web] as): a button in the header opens the panel. */
+/* The header's actions on a phone. */
 .hactions { display: inline-flex; align-items: center; gap: var(--header-gap); }
-.mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
-  padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
-.mailbtn:hover, .mailbtn.on { border-color: var(--accent); }
-.mailbtn[hidden] { display: none; }
-.mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
-.mailbtn .badge:empty { display: none; }
 /* Questions for you (`msg ask-owner`): the header badge, and a card per asker on the canvas. */
 .qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
   padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .qbtn[hidden] { display: none; }
-/* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
+/* Questions: laid out by whichever row holds it (placePageActions). */
 .pageactions { display: contents; }
 .qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 /* A new question: the badge pulses once. */
@@ -711,33 +706,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 #modelcard table.mexact th, #modelcard table.mexact td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
 #modelcard table.mexact th:first-child, #modelcard table.mexact td:first-child { text-align: left; }
 .filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
-#mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
-  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
-#mail[hidden] { display: none; }
-#mail .mhead { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
-#mail .mhead select { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; }
-#mail .mhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
-#maillist { overflow: auto; flex: 1; min-height: 80px; padding: 6px 0; }
-#maillist .m { padding: 5px 12px; }
-#maillist .m.mine { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-#maillist .m .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
-#maillist .m .who { font-weight: 600; }
-#maillist .m .text { margin-top: 2px; }
-#maillist .m { cursor: pointer; }
-#maillist .m .act { margin-left: auto; border: 0; background: none; color: var(--accent); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
-#mail .reply { padding: 4px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); display: flex; gap: 6px; }
-#mail .reply[hidden] { display: none; }
-#mail .reply button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 4px; }
-#mail form { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: flex-end; }
-#mail textarea { flex: 1; min-height: 56px; max-height: 40vh; resize: vertical; font: inherit; color: var(--text); background: var(--bg);
-  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
-#mail form button { border: 0; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; font: inherit; font-weight: 600; cursor: pointer; }
-#mail form button:disabled { opacity: .5; cursor: default; }
-#mail form button.mic { background: var(--chip); color: var(--text); border: 1px solid var(--line); padding: 6px 9px; display: inline-flex; align-items: center; justify-content: center; }
-#mail form button.mic[hidden] { display: none; }
-#mail form button.mic:hover { border-color: var(--accent); }
-#mail form button.mic.rec { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
 @keyframes micpulse { 0%, 100% { opacity: 1; } 50% { opacity: .65; } }
 /* Message bodies as Markdown (agents write it); built as elements, never as HTML. */
 .md { overflow-wrap: anywhere; line-height: 1.45; }
@@ -757,8 +725,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
 .md a { color: var(--accent); }
 .msg .md { margin: 6px 0 2px; padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; cursor: auto; }
-#mailnote { padding: 0 12px 8px; font-size: 11.5px; color: var(--muted); }
-#mailnote.bad { color: var(--red); }
 /* Mobile & iOS PWA layout (iPhone / narrow portrait iPad). */
 @media (max-width: 760px) {
   html, body { overflow-x: clip; }
@@ -766,7 +732,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
-  /* Header: brand + Filter/Mail buttons, compact host load, Queue popup button. The full host memory
+  /* Header: brand + Filter/Questions buttons, compact host load, Queue popup button. The full host memory
      distribution and disk stay in the Machines details, including on the phone. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px var(--header-gap); align-items: center; }
@@ -779,8 +745,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
   .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
   .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mailbtn, .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
-  .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
+  .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
+  .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
   .hostload { order: 4; }
@@ -981,22 +947,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .md pre, .msg pre { font-size: 13px; }
   .md table { font-size: 13.5px; }
 
-  /* Mail full-screen panel & tap cards. */
-  #mail { top: 0; right: 0; left: 0; bottom: 0; width: 100%; height: 100dvh; border-radius: 0; border: 0;
-    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
-  #mail .mhead { font-size: 15px; padding: 10px 14px; gap: 8px; }
-  #mail .mhead .x { font-size: 24px; min-width: 36px; min-height: 36px; padding: 0 6px; }
-  #maillist .m { padding: 10px 14px; }
-  #maillist .m .head { font-size: 14px; }
-  #maillist .m .who { font-size: 15.5px; }
-  #maillist .m .act { font-size: 14px; padding: 2px 6px; }
-  #maillist .m .text { font-size: 15.5px; margin-top: 4px; }
-  #mail .reply { padding: 8px 14px; font-size: 14px; }
-  #mail form { padding: 10px 12px; gap: 8px; }
-  #mail textarea, #mail .mhead select { font-size: 16px; }
-  #mail form button { min-height: 44px; padding: 8px 16px; font-size: 15.5px; }
-  #mail form button.mic { min-width: 44px; padding: 8px 10px; }
-  #mailnote { padding: 0 14px 10px; font-size: 13.5px; }
   #card { max-width: calc(100vw - 20px); max-height: 60dvh; font-size: 15px; line-height: 1.45; padding: 12px 14px; border-radius: 12px; }
   #card .chead { font-size: 16px; margin-bottom: 6px; }
   #card .kv { gap: 4px 12px; }
@@ -1418,7 +1368,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-meter { display: flex; align-items: center; gap: 2px; height: 18px; }
 .tchat-meter i { display: block; width: 3px; height: 3px; border-radius: 2px; background: var(--red); transition: height .08s linear; }
 .tchat-grow { flex: 1 1 auto; min-width: 0; }
-.tchat-hint { color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tchat button.tchat-send { flex: none; width: 24px; height: 24px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
   display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
 .tchat button.tchat-send.is-stop { background: var(--chip); border-color: var(--tchat-edge); color: var(--text); }
@@ -1436,8 +1385,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tchat-hist-info { flex: 0 1 auto; min-width: 0; color: var(--tchat-soft); font-size: 11.5px; margin-right: 8px; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .tchat-hist-info[hidden], .tchat-hist[hidden] { display: none; }
-/* While the line shows, the hint is hidden (termChatHistInfo). */
-.tchat-hint[hidden] { display: none; }
 .tchat-hist { position: absolute; z-index: 2; left: -1px; right: -1px; bottom: calc(100% + 4px); display: flex; flex-direction: column; box-sizing: border-box;
   max-height: 234px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0; background: var(--panel); border: 1px solid var(--tchat-edge);
   border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .2), 0 2px 6px rgb(0 0 0 / .08); font-size: 13px; animation: fexp-in 90ms ease-out; }
@@ -1552,12 +1499,10 @@ button:not(:disabled):active, button:not(:disabled).btn-pressed {
   border-color: var(--accent);
   box-shadow: inset 0 1px 3px rgb(0 0 0 / .24), 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
 }
-#mail form button:not(.mic):not(:disabled):active, #mail form button:not(.mic):not(:disabled).btn-pressed,
 .q .qsend:not(:disabled):active, .q .qsend:not(:disabled).btn-pressed,
 .chip.on:not(:disabled):active, .chip.on:not(:disabled).btn-pressed {
   background-color: color-mix(in srgb, var(--accent) 82%, var(--text));
 }
-#mail form button.mic.rec:not(:disabled):active, #mail form button.mic.rec:not(:disabled).btn-pressed,
 .tbtns button.tmic.listening:not(:disabled):active, .tbtns button.tmic.listening:not(:disabled).btn-pressed {
   background-color: color-mix(in srgb, var(--red) 82%, var(--text));
   border-color: var(--red);
@@ -1624,8 +1569,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
        wraps); on a phone it is the Filter sheet. -->
   <div class="filters" id="filters">
     <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
-    <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-    <button type="button" class="qbtn" id="qbtn" hidden title="show the questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
+    <span class="pageactions" id="pageactions"><button type="button" class="qbtn" id="qbtn" hidden title="show the questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
     <select class="theme" id="teamselect" aria-label="Team" title="Filter by team"></select>
     <span class="muted" id="clock"></span>
     <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
@@ -1640,14 +1584,6 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
   <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
 </nav>
-<aside id="mail" hidden aria-label="mail to the team">
-  <div class="mhead"><span>as <b id="mailas"></b> to</span><select id="mailto" title="recipient"></select><span>of</span><select id="mailteam" title="team"></select>
-    <button class="x" id="mailclose" title="close (Esc)">×</button></div>
-  <div id="maillist"></div>
-  <div class="reply" id="mailreply" hidden><span id="mailreplytext"></span><button id="mailreplyx" title="cancel the reply">×</button></div>
-  <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button type="button" id="mailmic" class="mic" hidden title="Dictate message" aria-label="Dictate message" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button type="submit" id="mailsend">Send</button></form>
-  <div id="mailnote"></div>
-</aside>
 <div class="err" id="err"></div>
 <div class="store-outage" id="store-outage" role="alert" hidden></div>
 <!-- The cards in the user's columns (docs/dashboard.md, "Layout"): `applyLayout` builds the columns and places
@@ -1704,12 +1640,11 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, openJobs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: null, openJobs: new Set(), modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], ui.fullVersion, narrowLayout()]);
+  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -2706,7 +2641,6 @@ function setPopup(kind) {
     const k = b.dataset.openPopup;
     b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic) || kind === "filter") : kind === k);
   }
-  if (kind && mail.open) setMailOpen(false);
   if (snap) render();  // the Model card draws only while open
 }
 for (const b of document.querySelectorAll("[data-open-popup]")) {
@@ -3399,20 +3333,27 @@ function memberHover(r, c, s) {
   ];
 }
 // The limits of the CLI account a managed member uses (`limits`, per window: `used_percent`, `window`,
-// `scope`, `resets`): the one most used, as `week 82 % · resets Tue 09:00`, amber from 80 %, red from
-// 95 %; null when nothing is known. All of them are its tooltip.
+// `scope`, `resets`): the figure is the weekly window (the most used of them, else the most used of
+// any), as `week 82 % · resets Tue Jan 1 09:00`; it is amber from 80 %, red from 95 %, by the window
+// most used, which it then also names. Null when nothing is known. All windows are its tooltip.
 function limitClass(l) {
   return l.used_percent >= 95 ? "red" : l.used_percent >= 80 ? "yellow" : "";
 }
+function limitName(l) {
+  return `${l.window}${l.scope ? ` (${l.scope})` : ""} ${Math.floor(l.used_percent)} %`;
+}
 function limitText(l) {
-  return `${l.window}${l.scope ? ` (${l.scope})` : ""} ${Math.floor(l.used_percent)} %` + (l.resets ? ` · resets ${l.resets}` : "");
+  return limitName(l) + (l.resets ? ` · resets ${l.resets}` : "");
 }
 function limitTop(limits) {
   return (limits || []).reduce((top, l) => !top || l.used_percent > top.used_percent ? l : top, null);
 }
 function limitFigure(limits) {
-  const l = limitTop(limits);
-  return l ? el("span", { class: ("limit " + limitClass(l)).trim(), title: "account limits: " + limits.map(limitText).join("; "), text: limitText(l) }) : null;
+  const top = limitTop(limits);
+  if (!top) return null;
+  const l = limitTop(limits.filter(w => w.window === "week")) || top, cls = limitClass(top);
+  return el("span", { class: ("limit " + cls).trim(), title: "account limits: " + limits.map(limitText).join("; "),
+    text: limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits) {
@@ -3429,8 +3370,8 @@ function limitMark(limits) {
 function memberCliText(r) {
   return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "");
 }
-// A member's free slots: by level as its chip and its row's accessible name say them, `free L6=1, L4=2`,
-// highest first, "" without any; and their number, for the team's heading.
+// A member's free slots by level, highest first, as its row's accessible name and its chip's title say
+// them: `free L6=1, L4=2` (the chip shows a ring, an open slot, for the word), "" without any; and their number, for the team's heading.
 function memberFreeChip(r) {
   const levels = Object.entries(r.free_levels || {}).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]);
   return levels.length ? "free " + levels.map(([l, n]) => `L${l}=${n}`).join(", ") : "";
@@ -3483,7 +3424,7 @@ function memberOpen(c) {
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", text: free }) : null, memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -4104,13 +4045,6 @@ function mdInline(text) {
   return out;
 }
 
-async function loadFull(id) {
-  if (ui.full.has(id)) return;
-  ui.full.set(id, null);
-  try { const r = await fetch(`api/message/${id}`); if (r.ok) ui.full.set(id, await r.json()); } catch (e) { ui.full.delete(id); }
-  ui.fullVersion++;
-  render();
-}
 // The messages the filters leave, all of them: the list scrolls in its card.
 function renderMessages(s) {
   const ms = s.messages.filter(m => inTopic(m.topic)).reverse();
@@ -4131,187 +4065,8 @@ function renderMessages(s) {
   }));
 }
 
-// Mail to the team: shown when [web] as names the person at the page. A message goes to the
-// managers of the chosen team, or, as a reply, to whoever wrote the message replied to.
-const mail = { open: false, team: null, to: "", replyTo: null, seen: null, sending: false };  // to "": the managers
-try { mail.open = sessionStorage.getItem("dasteam-mail-open") === "1"; } catch (e) {}
-try { const v = localStorage.getItem("dasteam-mail-seen"); if (v) mail.seen = +v; } catch (e) {}
-try { document.getElementById("maildraft").value = localStorage.getItem("dasteam-mail-draft") || ""; } catch (e) {}
-const mailTeams = s => {
-  const teams = new Set();
-  for (const r of s.roster) if (!r.parent) for (const t of r.topics || []) teams.add(t);
-  for (const m of s.mail.messages) teams.add(m.topic);
-  return [...teams].sort();
-};
-const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
-// The incoming mail the badge counts: not the messages of an owner question (the question, kind
-// `owner_question`, and the messages that reply to it), which the Questions badge tracks; the mail
-// panel still lists them. A question is known by its message in the mail or as an open question.
-function unseenMail(s) {
-  const asked = new Set([...s.mail.messages.filter(m => m.kind === "owner_question").map(m => m.id), ...(s.questions || []).map(q => q.id)]);
-  return incoming(s).filter(m => m.id > mail.seen && !asked.has(m.id) && !asked.has(m.reply_to)).length;
-}
-function setMailOpen(open) {
-  if (open && activePopup) setPopup(null);
-  if (!open) stopDictation();
-  mail.open = open;
-  try { sessionStorage.setItem("dasteam-mail-open", open ? "1" : ""); } catch (e) {}
-  memo.mail = null; render();
-  if (open && !isTouch) document.getElementById("maildraft").focus();
-}
-function markSeen(s) {
-  const last = Math.max(0, ...incoming(s).map(m => m.id));
-  if (mail.seen === null || (mail.open && last > mail.seen)) {
-    mail.seen = last;
-    try { localStorage.setItem("dasteam-mail-seen", String(last)); } catch (e) {}
-  }
-}
-function setReply(m) {
-  mail.replyTo = m;
-  document.getElementById("mailto").disabled = !!m;
-  document.getElementById("mailreply").hidden = !m;
-  if (m) setText("mailreplytext", `↩ reply to ${m.sender_disp} on #${m.id}`);
-  document.getElementById("maildraft").focus();
-}
-function renderMail(s) {
-  const btn = document.getElementById("mailbtn"), box = document.getElementById("mail");
-  btn.hidden = !s.mail;
-  if (!s.mail) { box.hidden = true; return; }
-  markSeen(s);
-  const unseen = unseenMail(s);
-  setText("mailbadge", unseen ? String(unseen) : "");
-  btn.classList.toggle("on", mail.open);
-  box.hidden = !mail.open;
-  if (!mail.open) return;
-  box.style.top = window.innerWidth <= 760 ? "" : (document.querySelector("header").getBoundingClientRect().bottom + 8) + "px";
-  setText("mailas", s.mail.as);
-  const teams = mailTeams(s);
-  if (!teams.includes(mail.team)) mail.team = teams.includes(ui.topic) ? ui.topic : (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
-  replace("mailteam", teams.map(t => el("option", { value: t, text: t, selected: t === mail.team })));
-  const members = s.roster.filter(r => (r.topics || []).includes(mail.team) || (r.parent && s.roster.some(p => p.agent_key === r.parent && (p.topics || []).includes(mail.team))))
-    .map(r => r.agent).filter(a => a.toLowerCase() !== s.mail.as.toLowerCase());
-  if (mail.to && !members.includes(mail.to)) mail.to = "";
-  replace("mailto", el("option", { value: "", text: "managers", selected: !mail.to }),
-    members.map(a => el("option", { value: a, text: a, selected: a === mail.to })));
-  const list = document.getElementById("maillist");
-  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-  const ms = s.mail.messages.filter(m => m.topic === mail.team || m.origin_topic === mail.team);
-  if (!ms.length) replace("maillist", el("div", { class: "empty", text: "no mail with this team yet" }));
-  else replace("maillist", ms.map(m => {
-    const mine = m.sender_disp.toLowerCase() === s.mail.as.toLowerCase();
-    const full = ui.full.get(m.id);
-    if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
-    const text = full ? full.body : (m.body || m.subject) + (m.body_cut ? "\n…" : "");
-    return el("div", { class: "m" + (mine ? " mine" : ""), onclick: ev => {
-        if (!ev.target.closest("a, button") && !String(getSelection())) openDetail("message", m.id); } },
-      el("div", { class: "head" },
-        el("span", { class: "faint num", text: m.time }),
-        el("span", { class: "who", text: mine ? "you" : m.sender_disp }),
-        el("span", { class: "muted", text: "→ " + (m.to || []).join(", ") }),
-        mine ? null : el("button", { class: "act", text: "reply", onclick: () => setReply(m) })),
-      el("div", { class: "text md" }, md(text)));
-  }));
-  if (atEnd || memo.mailTeam !== mail.team) list.scrollTop = list.scrollHeight;
-  memo.mailTeam = mail.team;
-}
-// Browser SpeechRecognition dictation into `#maildraft` (works on iOS/iPadOS/macOS Safari & Chrome over HTTPS/localhost).
-const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-const micBtn = document.getElementById("mailmic");
-const dict = { rec: null, active: false, base: "", finalText: "" };
-if (SpeechRec && micBtn) micBtn.hidden = false;
-function setMicUI(on) {
-  dict.active = on;
-  if (!micBtn) return;
-  micBtn.classList.toggle("rec", on);
-  micBtn.setAttribute("aria-pressed", on ? "true" : "false");
-  micBtn.title = on ? "Stop dictation" : "Dictate message";
-}
-function stopDictation() {
-  if (dict.rec) { try { dict.rec.stop(); } catch (e) {} dict.rec = null; }
-  setMicUI(false);
-}
-function toggleDictation() {
-  if (!SpeechRec) return;
-  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
-  if (dict.active) {
-    stopDictation();
-    if (note.textContent === "listening…") note.textContent = "";
-    return;
-  }
-  const rec = new SpeechRec();
-  rec.continuous = true;
-  rec.interimResults = true;
-  rec.lang = navigator.language || "en-US";
-  dict.rec = rec;
-  dict.base = draft.value;
-  dict.finalText = "";
-  const sep = dict.base && !/\s$/.test(dict.base) ? " " : "";
-  setMicUI(true);
-  note.className = ""; note.textContent = "listening…";
-  rec.onresult = ev => {
-    let fin = "", interim = "";
-    for (let i = 0; i < ev.results.length; i++) {
-      const t = ev.results[i][0].transcript;
-      if (ev.results[i].isFinal) fin += t;
-      else interim += t;
-    }
-    dict.finalText = fin;
-    const spoken = (fin + interim).trimStart();
-    draft.value = dict.base + (spoken ? sep + spoken : "");
-    draft.scrollTop = draft.scrollHeight;
-    try { localStorage.setItem("dasteam-mail-draft", draft.value); } catch (e) {}
-  };
-  rec.onerror = ev => {
-    if (ev.error !== "aborted" && ev.error !== "no-speech") {
-      note.className = "bad";
-      note.textContent = ev.error === "not-allowed" ? "microphone permission denied" : `dictation error: ${ev.error}`;
-    }
-    dict.rec = null; setMicUI(false);
-  };
-  rec.onend = () => {
-    if (dict.rec === rec) {
-      dict.rec = null; setMicUI(false);
-      if (note.textContent === "listening…") note.textContent = "";
-    }
-  };
-  try { rec.start(); } catch (e) {
-    note.className = "bad"; note.textContent = String(e.message || e);
-    dict.rec = null; setMicUI(false);
-  }
-}
-if (micBtn) micBtn.addEventListener("click", toggleDictation);
-
-async function sendMail(btn = null) {
-  stopDictation();
-  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
-  const text = draft.value.trim();
-  if (!text || mail.sending || !snap || !snap.token) return;
-  const sendBtn = btn || document.getElementById("mailsend");
-  const req = mail.replyTo ? { text, reply_to: mail.replyTo.id } : { text, team: mail.team, to: mail.to || null };
-  const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
-  mail.sending = true;
-  try {
-    await run(sendBtn, async () => {
-      const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
-                                          body: JSON.stringify(req) });
-      const res = await r.json();
-      if (!r.ok) throw new Error(res.error || r.statusText);
-      draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
-      setReply(null);
-      const summary = `sent #${res.id} to ${res.to.join(", ")}`;
-      note.className = ""; note.textContent = summary;
-      return summary;
-    }, {
-      done: summary => `Mail ${summary}`,
-      onError: e => { note.className = "bad"; note.textContent = String(e.message || e); },
-    });
-  } finally {
-    mail.sending = false;
-  }
-}
-// Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
-// whose stylesheet hides the page's row of controls: it is the Filter sheet there) in the header's
-// actions after Filter; on wider screens in that row, in the header, before the team selector.
+// Questions (`#pageactions`): on a phone (the narrow layout, whose stylesheet hides the page's row
+// of controls: it is the Filter sheet there) in the header's actions after Filter; on wider screens in that row, in the header, before the team selector.
 function placePageActions(narrow) {
   const box = document.getElementById("pageactions");
   if (narrow) document.querySelector("header .hactions").append(box);
@@ -4319,14 +4074,6 @@ function placePageActions(narrow) {
 }
 placePageActions(narrowLayout());
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
-document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
-document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
-document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
-document.getElementById("mailteam").addEventListener("change", e => { mail.team = e.target.value; mail.to = ""; setReply(null); memo.mail = null; render(); });
-document.getElementById("mailto").addEventListener("change", e => { mail.to = e.target.value; });
-document.getElementById("mailform").addEventListener("submit", e => { e.preventDefault(); sendMail(); });
-document.getElementById("maildraft").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendMail(); } });
-document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     if (!dsheet.hidden) closeDetail();
@@ -4335,7 +4082,6 @@ document.addEventListener("keydown", e => {
     else if (powerMenu.card !== null) closePowerMenu(true);
     else if (fileExplorer.open) explorerClose(true);
     else if (fileCloseFocused()) {}
-    else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
 });
@@ -4738,7 +4484,6 @@ function speechBoxWrite(c, s, heard) {
 function speechBoxOn(c, s) {
   const began = Date.now();
   if (c.chatMicInfo) c.chatMicInfo.hidden = false;
-  if (c.chatHint) c.chatHint.hidden = true;
   const tick = () => {
     const sec = Math.floor((Date.now() - began) / 1000);
     if (c.chatMicTime) c.chatMicTime.textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
@@ -4774,7 +4519,6 @@ function speechBoxOff(c, s) {
   if (s.ctx && typeof s.ctx.close === "function") { try { s.ctx.close(); } catch (e) {} }
   if (c.chatMeter) for (const bar of c.chatMeter.children) if (bar.style) bar.style.height = "";
   if (c.chatMicInfo) c.chatMicInfo.hidden = true;
-  if (c.chatHint) c.chatHint.hidden = false;
 }
 // A new recogniser for the listening `s`; false when it did not start (the listening has then ended).
 function speechListen(c, s, Rec) {
@@ -5281,6 +5025,9 @@ function cardGlyph(name) {
     return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
   }
   const shapes = {
+    slot: [  // an open slot: a hollow ring
+      ["circle", { cx: "8", cy: "8", r: "5" }],
+    ],
     files: [
       ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
       ["path", { d: "M9.5 2v3.25h3.25" }],
@@ -9062,7 +8809,7 @@ function termChatComposerSync(c) {
   c.chatPrimary = key;
   b.className = mode === "stop" ? "tchat-send is-stop" : "tchat-send";
   if (b.setAttribute) b.setAttribute("aria-label", mode === "stop" ? "Stop" : "Send");
-  b.title = mode === "send" ? "Send (Enter)"
+  b.title = mode === "send" ? "Send · Enter sends · Shift+Enter new line"
     : unsafe ? "Stop would also decline what " + (c.name || "the member") + " asks: answer it in the terminal"
     : "Stop " + (c.name || "the member") + "'s current step";
   b.disabled = off;
@@ -9568,13 +9315,10 @@ async function termPromptKeep(c) {
 const CHAT_HIST_MAX = 200;        // entries kept
 const CHAT_HIST_CHARS = 20000;    // an entry longer than this is kept cut, and says so
 const CHAT_HIST_ROWS = 8;         // rows the list shows before it scrolls (its max-height in the style sheet)
-const CHAT_HIST_WIDE_PX = 520;    // a card at least this wide names the history keys in its hint
 // The key that opens the list: one that no browser uses for itself.
 const CHAT_HIST_LIST_KEY = { key: "ArrowUp", alt: true, label: "Alt+↑" };
-const CHAT_HIST_HINT_TEXT = " · ↑ history · " + CHAT_HIST_LIST_KEY.label + " search";  // after the composer's own hint
 const CHAT_HIST_BUTTON_TEXT = "Search prompt history (" + CHAT_HIST_LIST_KEY.label + ")";
 const CHAT_HIST_PLACEHOLDER = "Search prompt history";
-const CHAT_HIST_LIST_HINT_TEXT = "↑↓ select · Enter inserts · Esc closes";
 let chatHistOpenCard = null;      // the card whose list is open: one at most
 function termChatHistStoreKey(c) { return "dasteam-chat-history:" + c.id; }
 function termChatHistCut(text) {
@@ -9701,7 +9445,6 @@ function termChatHistInfo(c) {
   } else if (h.miss != null) text = "no history matching " + termChatHistQuote(h.miss);
   info.textContent = text;
   info.hidden = !text;
-  if (c.chatHint) c.chatHint.hidden = Boolean(text);  // the line takes the hint's place: neither is cut for the other
 }
 // Called with every change of the box: an edited recalled entry is the new draft, and the open
 // list follows its query.
@@ -9817,7 +9560,6 @@ function termChatHistOpen(c) {
   box.setAttribute("aria-expanded", "true");
   c.chatHistBtn.setAttribute("aria-expanded", "true");
   c.chatHistBox.hidden = false;
-  termChatHistHint(c);
   termChatHistRender(c);
   termChatComposerSync(c);
   if (typeof box.focus === "function") box.focus();
@@ -9835,7 +9577,6 @@ function termChatHistClose(c, restore) {
   c.chatHistBtn.setAttribute("aria-expanded", "false");
   c.chatHistBox.hidden = true;
   c.chatHistBox.replaceChildren();
-  termChatHistHint(c);
   if (restore) termChatHistPut(c, s.draft.text, s.draft.a, s.draft.b);
   termChatComposerSync(c);
   return true;
@@ -9889,18 +9630,10 @@ function termChatHistPointer(ev) {
   termChatHistClose(c, true);
 }
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("pointerdown", termChatHistPointer, true);
-// The hint under the box names the history keys on a card that has the room (`width`, when it is
-// known anew); while the list is open it names the list's keys.
-function termChatHistHint(c, width) {
-  if (typeof width === "number") c.chatHistWide = width >= CHAT_HIST_WIDE_PX;
-  if (!c.chatHint) return;
-  c.chatHint.textContent = c.chatHist && c.chatHist.search ? CHAT_HIST_LIST_HINT_TEXT : c.chatHistHint + (c.chatHistWide ? CHAT_HIST_HINT_TEXT : "");
-}
-// The history's parts of the composer: `button` beside the Mic, `info` left of the hint, `list` over the box.
+// The history's parts of the composer: `button` beside the Mic, `info` left of Send, `list` over the box.
 function termChatHistMount(c) {
   c.chatHist = { step: null, search: null, miss: null };
-  c.chatHistHint = c.chatHint ? c.chatHint.textContent : "";  // the composer's own hint
-  c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT, "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
+  c.chatHistBtn = el("button", { type: "button", class: "tchat-ib", title: CHAT_HIST_BUTTON_TEXT + " · ↑ steps through it", "aria-label": CHAT_HIST_BUTTON_TEXT, "aria-haspopup": "listbox",
     "aria-expanded": "false", onclick: () => {
       if (c.chatHist.search) termChatHistClose(c, true); else termChatHistOpen(c);
       if (c.chatInput && !c.chatInput.hidden && typeof c.chatInput.focus === "function") c.chatInput.focus();
@@ -9909,10 +9642,6 @@ function termChatHistMount(c) {
   c.chatHistInfo.hidden = true;
   c.chatHistBox = el("div", { class: "tchat-hist", role: "listbox", id: c.id + "-hist", "aria-label": "Prompt history", hidden: true });
   c.chatHistBox.hidden = true;
-  if (typeof ResizeObserver === "function") {
-    c.chatHistWatch = new ResizeObserver(() => { if (c.chatPane) termChatHistHint(c, c.chatPane.offsetWidth || 0); });
-    Promise.resolve().then(() => { if (c.chatPane && c.chatHistWatch) c.chatHistWatch.observe(c.chatPane); });
-  }
   return { button: c.chatHistBtn, info: c.chatHistInfo, list: c.chatHistBox };
 }
 function termChatClear(c) {
@@ -9972,8 +9701,8 @@ function termChatMount(c) {
   c.chatCtx = el("button", { type: "button", class: "tchat-ctx", title: "Go to this prompt", hidden: true,
     onclick: ev => { ev.stopPropagation(); termChatCtxGo(c); } }, c.chatCtxText, c.chatCtxAgeEl);
   c.chatCtx.hidden = true;
-  // The composer: one rounded box with the text and, under it, the Mic on the left and the hint and
-  // the round Send on the right. Send is Stop while the CLI works and the box is empty.
+  // The composer: one rounded box with the text and, under it, the Mic on the left and the round
+  // Send on the right. Send is Stop while the CLI works and the box is empty.
   c.chatInput = el("textarea", { class: "tchat-input", rows: "1", "aria-label": "Message " + (c.name || ""),
     placeholder: "Message " + (c.name || ""),
     oninput: () => termChatComposerSync(c),
@@ -9992,7 +9721,6 @@ function termChatMount(c) {
   c.chatMicTime = el("span", { text: "0:00" });
   c.chatMicInfo = el("span", { class: "tchat-mic-info", role: "status", hidden: true }, c.chatMeter, c.chatMicTime);
   c.chatMicInfo.hidden = true;
-  c.chatHint = el("span", { class: "tchat-hint", text: "Enter sends · Shift+Enter new line" });
   // The prompt history (termChatHistMount): its button, the line that says where stepping is, its list.
   const hist = typeof termChatHistMount === "function" ? termChatHistMount(c) : { button: null, info: null, list: null };
   c.chatSendBtn = el("button", { type: "button", class: "tchat-send", onclick: () => termChatPrimary(c) });
@@ -10000,7 +9728,7 @@ function termChatMount(c) {
   c.chatPane = el("div", { class: "tchat", hidden: true }, ...prompt.pane,
     el("div", { class: "tchat-body" }, c.chatLog, c.chatCtx, c.chatPill), c.chatWait,
     c.chatComposer = el("div", { class: "tchat-composer" }, hist.list, c.chatInput, ...prompt.fold,
-      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, hist.button, c.chatMicInfo, el("span", { class: "tchat-grow" }), hist.info, c.chatHint, c.chatSendBtn)));
+      el("div", { class: "tchat-composer-row" }, ...prompt.button, c.chatMic, hist.button, c.chatMicInfo, el("span", { class: "tchat-grow" }), hist.info, c.chatSendBtn)));
   c.chatPrimary = null;
   termChatComposerSync(c);
   c.chatPane.hidden = true;
@@ -10814,7 +10542,6 @@ function render() {
   section("messages", s.messages, () => renderMessages(s));
   section("questions", [s.questions, s.tasks, Math.floor(s.t / 60)], () => renderQuestions(s));
   layoutUpdate();  // after the settings, the terminals and the questions: the cards shown follow them
-  section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,

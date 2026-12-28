@@ -9,7 +9,7 @@ over Server-Sent Events. The page itself is a single inline HTML file (`web_page
 on localhost unless told otherwise, and answers only requests naming a local host (or the host it
 was told to listen on), so a web page elsewhere cannot read the mailbox through a browser (DNS
 rebinding). Writing from the page requires the server's token, which only the page itself can
-read, so another site cannot send mail or clear alerts (CSRF).
+read, so another site cannot answer questions or clear alerts (CSRF).
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ from ..util import (Conflict, NotFound, StoreBusy, StoreUnavailable, UnknownMeth
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
-SEND_MAX = 65536  # bytes of mail the page may send at once
+SEND_MAX = 65536  # bytes of text the page may send at once (an answer, a follow-up)
 TASK_EVENTS = 20  # a task card shows this much of its history
 TASK_MESSAGES = 30  # a task's popup shows this many of its latest messages
 ACTIVE_JOB_STATES = ("queued", "running")  # a job the job menu changes; the others have ended
@@ -85,7 +85,7 @@ DEFAULT_UI: dict[str, Any] = {
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "machines", "alerts", "messages"]},
     "speech_lang": None,     # BCP 47 tag of the language a terminal's microphone button recognises; None: the browser's
-    "as": None,              # the name the person at the page mails the team as; None: no mail dialog
+    "as": None,              # the name the person at the page acts as; None: the page only reads
     "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
 }
 
@@ -416,39 +416,6 @@ class Dashboard:
         result = self.store.dismiss_alert(alert_id=alert_id)
         self.wake.set()
         return result
-
-    def send(self, *, team: str, text: str, to: str | None = None, reply_to: int | None = None) -> dict[str, Any]:
-        """Mail from the person at the page (`[web] as`): to member `to` of `team` (default: its
-        managers), or, as a reply, to the sender of message `reply_to` in its team. All are routed
-        like `msg send` (a member who is not there is represented)."""
-        sender = self.ui["as"]
-        if not sender:
-            raise UsageError('sending is off: set [web] as = "<your name>" in config.toml')
-        text = text.strip()
-        if not text:
-            raise UsageError("nothing to send")
-        if len(text.encode()) > SEND_MAX:
-            raise UsageError(f"message too long (at most {SEND_MAX // 1024} KiB)")
-        if reply_to is not None:
-            rows = self.store.read_messages(ids=[reply_to])
-            if not rows:
-                raise UsageError(f"no message #{reply_to}")
-            parent = rows[0]
-            if validate_agent(parent["sender"])[0] == validate_agent(sender)[0]:
-                raise UsageError("reply to a message you received")
-            team = parent["topic"]
-            to = self.store.route_recipients(topic=team, agents=[parent["sender_disp"]])["to"]
-        elif to:
-            to = self.store.route_recipients(topic=team, agents=[to])["to"]
-        else:
-            to = self.store.route_recipients(topic=team, agents=[], managers=True)["to"]
-            if not to:
-                raise UsageError(f"team {team} has no manager")
-        first = text.splitlines()[0].strip()
-        msg = self.store.send_message(topic=team, sender=sender, to=list(to), kind="note", reply_to=reply_to,
-                                      subject=first if len(first) <= 100 else first[:99] + "…", body=text)
-        self.wake.set()
-        return {"id": msg["id"], "topic": msg["topic"], "to": msg.get("to") or to}
 
     def answer_question(self, *, question_id: int, choice: str = "", text: str = "") -> dict[str, Any]:
         """The person at the page (`[web] as`) on an open question asked of them: an option, with
@@ -1417,7 +1384,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
-            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
+            if path not in ("/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
                             "/api/jobs/cancel") and not any((control, save, prompt, machine_save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
@@ -1521,22 +1488,17 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         raise UsageError("text is a string")
                     self._json(dash.discuss_question(question_id=qid, text=text or ""))
                     return
-                if path in ("/api/jobs/prio", "/api/jobs/cancel"):
-                    job_id = req.get("id")
-                    if not isinstance(job_id, str) or not 0 < len(job_id) <= JOB_ID_MAX:
-                        raise UsageError("invalid job ID")
-                    if path == "/api/jobs/cancel":
-                        self._json(dash.cancel_job(job_id=job_id))
-                        return
-                    prio = req.get("prio")
-                    if not isinstance(prio, str):
-                        raise UsageError("prio is a string")
-                    self._json(dash.change_job_prio(job_id=job_id, prio=prio))
+                # What is left of the paths above: /api/jobs/prio and /api/jobs/cancel.
+                job_id = req.get("id")
+                if not isinstance(job_id, str) or not 0 < len(job_id) <= JOB_ID_MAX:
+                    raise UsageError("invalid job ID")
+                if path == "/api/jobs/cancel":
+                    self._json(dash.cancel_job(job_id=job_id))
                     return
-                reply_to = req.get("reply_to")
-                self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
-                                     to=str(req["to"]) if req.get("to") else None,
-                                     reply_to=int(reply_to) if reply_to is not None else None))
+                prio = req.get("prio")
+                if not isinstance(prio, str):
+                    raise UsageError("prio is a string")
+                self._json(dash.change_job_prio(job_id=job_id, prio=prio))
             except NotFound as e:
                 self._json({"error": str(e)}, 404)
             except Conflict as e:

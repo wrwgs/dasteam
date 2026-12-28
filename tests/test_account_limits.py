@@ -344,12 +344,12 @@ class TestSnapshot(StoreCase):
         self.add("Bea", "claude", host="elsewhere")
         self.report(row("week", 82.0), row("5h", 99.0, time.time() - 5))  # the second was reset meanwhile
         members = {m["name"]: m["limits"] for m in Dashboard(self.store, self.cfg).managed_teams()[0]["members"]}
-        self.assertEqual(members, {"Ada": [{**row("week", 82.0), "resets": "Tue 09:00"}], "Bea": []})
+        self.assertEqual(members, {"Ada": [{**row("week", 82.0), "resets": "Tue Jan 1 09:00"}], "Bea": []})
         self.report(row("week", 82.0), read_at=time.time() - 3600)
         self.assertEqual(Dashboard(self.store, self.cfg).managed_teams()[0]["members"][0]["limits"], [])
 
     def test_reset_text(self) -> None:
-        self.assertEqual([reset_text(RESET, "UTC"), reset_text(None, "UTC")], ["Tue 09:00", None])
+        self.assertEqual([reset_text(RESET, "UTC"), reset_text(None, "UTC")], ["Tue Jan 1 09:00", None])
 
 
 class TestAlert(StoreCase):
@@ -369,7 +369,7 @@ class TestAlert(StoreCase):
         self.report(row("week", 89.9))
         self.assertEqual(self.check(), [])
         self.report(row("week", 91.0), row("5h", 20.0))
-        said = ["Claude on h1: week 91%, resets Tue 09:00"]
+        said = ["Claude on h1: week 91%, resets Tue Jan 1 09:00"]
         self.assertEqual([self.check(), self.check()], [said, said])
         self.report(row("week", 93.0))
         self.assertEqual([self.check(), self.mails()], [said, 1])
@@ -397,11 +397,18 @@ class TestFigure(unittest.TestCase):
 const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");
 const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms"))[0];
 const el = (tag, attrs) => attrs;
-eval(["limitClass", "limitText", "limitTop", "limitFigure", "limitMark"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark };");
-const l = (window, used_percent, scope = null, resets = "Tue 09:00") => ({ window, used_percent, scope, resets });
+eval(["limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark };");
+const l = (window, used_percent, scope = null, resets = "Tue Jan 1 09:00") => ({ window, used_percent, scope, resets });
 const f = F.limitFigure([l("5h", 10), l("week", 82.4)]);
-assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue 09:00", "limit yellow"]);
+assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue Jan 1 09:00", "limit yellow"]);
 assert.ok(f.title.includes("5h 10 %"));
+// The figure is the weekly window also when a shorter one is used more; the tooltip lists all.
+const agy = F.limitFigure([l("5h", 29, "Gemini Models"), l("week", 27, "Gemini Models", "Sat Jan 2 09:00"), l("week", 3, "Other")]);
+assert.deepEqual([agy.text, agy.class], ["week (Gemini Models) 27 % · resets Sat Jan 2 09:00", "limit"]);
+assert.ok(agy.title.includes("5h (Gemini Models) 29 %"));
+// A shorter window near its limit still colours it, and is named.
+const near = F.limitFigure([l("5h", 96), l("week", 27)]);
+assert.deepEqual([near.text, near.class], ["week 27 % · resets Tue Jan 1 09:00 · ▲ 5h 96 %", "limit red"]);
 assert.deepEqual([79.9, 80, 94.9, 95].map(p => F.limitFigure([l("5h", p, "Big", null)]).class), ["limit", "limit yellow", "limit yellow", "limit red"]);
 assert.equal(F.limitFigure([l("5h", 1, "Big", null)]).text, "5h (Big) 1 %");
 assert.deepEqual([F.limitFigure([]), F.limitFigure(undefined), F.limitMark([l("5h", 79)])], [null, null, null]);

@@ -280,7 +280,7 @@ const snapshot = {
   tasks: [{ id: 750, topic: team, owner_disp: agent, state: "in_progress", priority: "medium", updated_at: 1990,
             title: "Ordinary prose which has enough words to wrap naturally over several lines in a narrow card",
             summary: "Another ordinary prose sentence which must keep wrapping without splitting identifiers.", kind: "task", pr: "#270" }],
-  prs: [], messages: [], alerts: [], mail: { as: "Viewer", messages: [] }, questions: [],
+  prs: [], messages: [], alerts: [], questions: [],
   managed: [{ topic: team, host: "central", online: true, shells: [], members: [{ name: agent, cli: "claude", role: "developer", model: "opus",
               host, state_known: true, session: { running: true, activity: 100 } }] }],
 };
@@ -656,7 +656,7 @@ const server = http.createServer((req, res) => {
     await page.route("**/events*", route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.evaluate(() => {
-      for (const id of ["mailbtn", "qbtn"]) document.getElementById(id).hidden = false;
+      document.getElementById("qbtn").hidden = false;
       renderFilters({ roster: [{ topics: ["alpha", "beta"] }], messages: [], clock: "11:50 PST" });
     });
     const measure = scope => page.evaluate(scope => {
@@ -1184,7 +1184,6 @@ const snapshot = {
   roster: [{ agent: "Ares", agent_key: "ares", role: "developer", state: "listening", topics: ["alpha"], age_s: 5, cli: "claude", model: "opus" },
            { agent: "Bob", agent_key: "bob", role: "developer", state: "listening", topics: ["beta"], age_s: 5, cli: "claude", model: "opus" }],
   jobs: [], prs: [], messages: [], tasks: [], alerts: [], managed: [],
-  mail: { as: "Viewer", messages: [] },
   questions: [{ id: 7, topic: "alpha", state: "waiting_agent", task_id: null, text: "Example question",
                 options: [], asker: "Worker", created_at: 1900, time: "12:29", thread: [] }],
 };
@@ -1389,9 +1388,9 @@ const server = http.createServer((req, res) => {
     await page.keyboard.press("Escape");
     check(!await details.isVisible(), "Escape closes only the details");
     await page.click("#sec-machines .sheet-close");
-    const headerControls = ["queuebtn", "modelchip", "mailbtn", "qbtn"];
+    const headerControls = ["queuebtn", "modelchip", "qbtn"];
     const chipsVisible = await Promise.all(headerControls.map(id => page.locator(`#${id}`).isVisible()));
-    check(chipsVisible.every(Boolean), "Queue, model, Mail and Questions chips are visible beside compact host load");
+    check(chipsVisible.every(Boolean), "Queue, model and Questions chips are visible beside compact host load");
     await capture("header-controls-390.png");
     const zero = structuredClone(snapshot);
     zero.queue.workers[1].swap_out_mib_s = 0;
@@ -1922,10 +1921,10 @@ const LINES = ["plain", "\x1b[2mdim", "\x1b[1mbold", ...[30, 31, 32, 33, 34, 35,
       const pagePairs = await page.evaluate(([phase, palette]) => {
         appearance = { v: 1, mode: phase, pairs: { light: { page: palette, terminal: palette }, dark: { page: palette, terminal: palette } } };
         applyAppearance();
-        const kinds = { textarea: document.getElementById("maildraft"), input: document.createElement("input"), text: document.createElement("div") };
-        document.body.append(kinds.input, kinds.text);
+        const kinds = { textarea: document.createElement("textarea"), input: document.createElement("input"), text: document.createElement("div") };
+        document.body.append(kinds.textarea, kinds.input, kinds.text);
         const out = Object.fromEntries(Object.entries(kinds).map(([k, e]) => { const s = getComputedStyle(e, "::selection"); return [k, [s.color, s.backgroundColor]]; }));
-        kinds.input.remove(); kinds.text.remove();
+        kinds.textarea.remove(); kinds.input.remove(); kinds.text.remove();
         return out;
       }, [phase, palette]);
       for (const [kind, [fg, bg]] of Object.entries(pagePairs)) {
@@ -2088,7 +2087,7 @@ const snapshot = {
   ui: { layout: { top: ["team", "tasks", "messages"] } },
   host: { machine_name: "m", cpu_busy_pct: 1, cores_effective: 4, runq: 0, mem_used_gib: 1, mem_total_gib: 8, mem_headroom_gib: 6, disk_summary: "" },
   queue: { name: "default", running: 0, ready: 0, workers: [], model: {} },
-  roster: [], jobs: [], prs: [], alerts: [], questions: [], mail: { as: "Viewer", messages: [] }, managed: [],
+  roster: [], jobs: [], prs: [], alerts: [], questions: [], managed: [],
   tasks: [{ id: 7, topic: "t", owner_disp: "Hector", state: "in_progress", priority: "high", updated_at: 1990, title: task.title, summary: "Half", kind: "task", pr: null }],
   messages: [{ ...msg(21, { task_id: 7, kind: "result", subject: "First result" }), time: "12:00", body_cut: false },
              { ...msg(22, { reply_to: 21, subject: "re: First result" }), time: "12:01", body_cut: false }],
@@ -2158,13 +2157,12 @@ const server = http.createServer((req, res) => {
       }
     }
     if (await page.locator("#dsheet").isVisible()) await page.locator("#dclose").click();
-    // The Mail entry and the task link of a question (in its question card) open the same popup.
+    // The task link of a question (in its question card) opens the same popup.
     await page.setViewportSize({ width: 1200, height: 800 });
-    const withMail = { ...snapshot, t: 2001,
-      mail: { as: "Viewer", messages: [{ ...msg(31, { subject: "Mail for you", body: "mail body", to: ["Viewer"] }), time: "12:02", body_cut: false }] },
+    const withQuestion = { ...snapshot, t: 2001,
       questions: [{ id: 41, topic: "t", asker: "Priam", asker_key: "priam", subject: "Ship?", text: "Ship it?", options: ["yes", "no"],
                     task_id: 7, created_at: 1950, state: "waiting_owner", thread: [] }] };
-    await page.evaluate(s => accept(s), withMail);
+    await page.evaluate(s => accept(s), withQuestion);
     await page.locator(".qcard").waitFor({ state: "visible" });
     const chipBox = await page.evaluate(() => { const n = [...document.querySelectorAll(".qcard .q span")].find(x => x.textContent === "task #7");
       const r = n.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; });
@@ -2177,12 +2175,6 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#dsheet").isHidden() && await page.locator(".qcard").isVisible(), "Esc closes the popup, the question card stays");
     await page.locator("#qbtn").click();
     check(await page.evaluate(() => document.activeElement.dataset.qctl) === "opt:yes", "the badge goes to the question card's first control");
-    await page.locator("#mailbtn").click();
-    await page.locator("#maillist .m").first().click();
-    await page.waitForFunction(() => document.getElementById("dbody").innerText.includes("mail body"));
-    check((await page.locator("#dtitle").innerText()).includes("Mail for you"), "a Mail entry opens the message popup");
-    await page.keyboard.press("Escape");
-    check(await page.locator("#dsheet").isHidden() && await page.locator("#mail").isVisible(), "Esc closes the popup, the Mail panel stays");
     console.log("detail popup checks: " + checks);
   } finally { await browser.close(); server.close(); }
 })().catch(e => { console.error(e); process.exit(1); });

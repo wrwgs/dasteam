@@ -147,7 +147,7 @@ def validate_repo(repo: str) -> str:
 
 
 def owner_name(value: object) -> str:
-    """The name in `[web] as`, under which the person at the dashboard mails a team: a member's
+    """The name in `[web] as`, under which the person at the dashboard answers and acts: a member's
     name, not a sub-agent's. Raises UsageError for any other value."""
     _, name = validate_agent(str(value))
     if "." in name:

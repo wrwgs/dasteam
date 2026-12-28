@@ -56,14 +56,15 @@ def account_limits(store: Any, now: float, *, max_age_s: float = LIMITS_SHOWN_S)
 
 
 def reset_text(resets_at: float | None, tz_name: str | None) -> str | None:
-    """A reset as weekday and time in the team's zone: `Tue 09:00`."""
+    """A reset as weekday, date and time in the team's zone: `Tue Jan 1 09:00`."""
     if not resets_at:
         return None
     try:
         tz = ZoneInfo(tz_name) if tz_name else None
     except Exception:
         tz = timezone.utc
-    return datetime.fromtimestamp(resets_at, tz=tz).strftime("%a %H:%M")
+    at = datetime.fromtimestamp(resets_at, tz=tz)
+    return f"{at:%a %b} {at.day} {at:%H:%M}"
 
 
 class LimitPoller:
