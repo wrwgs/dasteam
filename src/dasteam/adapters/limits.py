@@ -24,7 +24,7 @@ from typing import Any
 from .base import without_agent_identity
 from .screen import sanitize_line
 
-LIMITS_TIMEOUT_S = 20.0
+LIMITS_TIMEOUT_S = 45.0
 # What one CLI's answer may hold: windows kept, and the length of a window's or scope's name.
 LIMITS_MAX = 20
 NAME_MAX = 40
@@ -86,20 +86,27 @@ def _number(value: Any) -> float | None:
 def reply_line(cli: str, cwd: Path) -> str:
     """What `dasteam managed limits` prints: this host's answer for `cli`, as one JSON line."""
     try:
-        return json.dumps({"limits": read_limits(cli, cwd)})
+        found, err = read_limits_detail(cli, cwd)
     except SpentTokens:
         return json.dumps({"spent": True})
+    if found is None and err:
+        return json.dumps({"limits": None, "error": _error_text(err)})
+    return json.dumps({"limits": found})
 
 
-def parse_reply(data: bytes) -> list[dict[str, Any]] | None:
-    """Another host's `reply_line`, checked like a CLI's own answer (it is another machine's output):
-    the limits, or None when they are not known. Raises `SpentTokens` when that host says so."""
+def _error_text(text: str) -> str:
+    """A failure reason as logged or sent: one printable line, capped, no raw stderr."""
+    return sanitize_line(text.encode("utf-8", "ignore").decode("utf-8"), max_len=120)
+
+
+def parse_reply_detail(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Like `parse_reply`, also returning a sanitized failure reason when no limits were found."""
     try:
         reply = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError):
-        return None
+        return None, "parse error (invalid reply)"
     if not isinstance(reply, dict):
-        return None
+        return None, "parse error (unexpected reply)"
     if reply.get("spent") is True:
         raise SpentTokens
     found = []
@@ -109,7 +116,17 @@ def parse_reply(data: bytes) -> list[dict[str, Any]] | None:
         if resets_at is not None and not 0 < resets_at < RESETS_MAX:
             resets_at = None
         found.append(limit(w.get("window"), w.get("used_percent"), resets_at, w.get("scope")))
-    return kept(found)
+    if result := kept(found):
+        return result, None
+    if isinstance(reply.get("error"), str) and (err := _error_text(reply["error"])):
+        return None, err
+    return None, "no limits returned"
+
+
+def parse_reply(data: bytes) -> list[dict[str, Any]] | None:
+    """Another host's `reply_line`, checked like a CLI's own answer (it is another machine's output):
+    the limits, or None when they are not known. Raises `SpentTokens` when that host says so."""
+    return parse_reply_detail(data)[0]
 
 
 def dicts(value: Any) -> Iterator[dict[str, Any]]:
@@ -153,24 +170,24 @@ def kill_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def run_cli(argv: list[str], cwd: Path, timeout_s: float) -> list[dict[str, Any]]:
-    """The JSON objects `argv` prints, one per line or one in all; none when it cannot run, fails or
-    takes longer than `timeout_s`, when its process group is killed."""
+def run_cli_detail(argv: list[str], cwd: Path, timeout_s: float) -> tuple[list[dict[str, Any]], str | None]:
+    """The JSON objects `argv` prints, one per line or one in all, and a sanitized reason when none
+    could be read (cannot run, non-zero exit, timeout after `timeout_s`, or unparsable output)."""
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=cli_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return []
+    except OSError as e:
+        return [], _error_text(f"cannot run {argv[0]}: {e.strerror or type(e).__name__}")
     with proc:
         try:
             out, _ = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            return []
+            return [], f"timeout after {timeout_s:g} s"
         finally:
             if proc.returncode is None:
                 kill_group(proc)
     if proc.returncode != 0:
-        return []
+        return [], f"exit {proc.returncode}"
     text = out.decode("utf-8", "replace")
     for chunks in ([text], text.splitlines()):
         found = []
@@ -180,17 +197,30 @@ def run_cli(argv: list[str], cwd: Path, timeout_s: float) -> list[dict[str, Any]
             except ValueError:
                 continue
         if records := list(dicts(found)):
-            return records
-    return []
+            return records, None
+    return [], "parse error (no JSON records)"
+
+
+def run_cli(argv: list[str], cwd: Path, timeout_s: float) -> list[dict[str, Any]]:
+    """The JSON objects `argv` prints, one per line or one in all; none when it cannot run, fails or
+    takes longer than `timeout_s`, when its process group is killed."""
+    return run_cli_detail(argv, cwd, timeout_s)[0]
+
+
+def read_limits_detail(cli: str, cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Like `read_limits`, also returning a sanitized failure reason when limits are not known."""
+    from . import agy, claude, codex
+
+    read = {"claude": claude.limits_detail, "codex": codex.limits_detail, "agy": agy.limits_detail}.get(cli)
+    if read is None:
+        return None, f"unsupported cli {cli}"
+    return read(cwd, timeout_s=timeout_s)
 
 
 def read_limits(cli: str, cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
     """The limits of the account `cli` is signed in to here; None when they are not known. No model
     turn; raises `SpentTokens` when the CLI ran one all the same."""
-    from . import agy, claude, codex
-
-    read = {"claude": claude.limits, "codex": codex.limits, "agy": agy.limits}.get(cli)
-    return read(cwd, timeout_s=timeout_s) if read else None
+    return read_limits_detail(cli, cwd, timeout_s=timeout_s)[0]
 
 
 LIMIT_CLIS = ("claude", "codex", "agy")

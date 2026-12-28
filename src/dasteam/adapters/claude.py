@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .limits import LIMITS_TIMEOUT_S, at, check_free, dicts, iso_time, kept, limit, run_cli
+from .limits import LIMITS_TIMEOUT_S, at, check_free, dicts, iso_time, kept, limit, run_cli_detail
 
 # A local command, no model turn: its result has `num_turns` 0 and no tokens. No settings, so no hooks
 # or plugins; no MCP servers; no session file.
@@ -29,10 +29,17 @@ def parse_limits(record: dict[str, Any]) -> list[dict[str, Any]] | None:
     return kept(found)
 
 
-def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
+def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
+    records, err = run_cli_detail(USAGE_ARGV, cwd, timeout_s)
+    if err is not None:
+        return None, err
     found = None
-    for record in run_cli(USAGE_ARGV, cwd, timeout_s):
+    for record in records:
         if record.get("type") == "result":
             check_free(record)
         found = found or parse_limits(record)
-    return found
+    return (found, None) if found is not None else (None, "parse error (no usage_report limits)")
+
+
+def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
+    return limits_detail(cwd, timeout_s=timeout_s)[0]

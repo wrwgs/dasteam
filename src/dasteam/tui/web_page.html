@@ -441,7 +441,9 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
   border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
 .member .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
 .tree:has(.topen) span.mopen { width: 26px; }
+.limit.stale { color: var(--muted); opacity: 0.7; }
 .limitmark { margin-left: 3px; font-size: 9px; }
+.limitmark.stale { color: var(--muted); opacity: 0.7; }
 .member .mname { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .member .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 650; }
 .member .mname > .state { flex: none; }
@@ -3393,7 +3395,7 @@ function memberHover(r, c, s) {
   return [
     el("div", { class: "mh-head" }, nameToken(r.agent, {}, "b"), r.role && r.role !== "member" ? el("span", { class: "mh-role", text: r.role }) : null),
     el("div", { class: "mh-cli", text: [r.cli, r.model_label || r.model, r.level != null ? "L" + r.level : ""].filter(Boolean).join(" · ") }),
-    c && limitTop(c.limits) ? el("div", { class: "mh-cli" }, limitFigure(c.limits)) : null,
+    c && limitTop(c.limits) ? el("div", { class: "mh-cli" }, limitFigure(c.limits, c.limitsAgeS, c.limitsStale)) : null,
     el("div", { class: "mh-state" }, el("span", { class: memberDotClass(r, needsYou) }, el("i"), el("span", { class: color, text: words })),
       r.age_s != null ? el("span", { class: "muted", text: "seen " + age(r.age_s) + " ago" }) : null),
     r.down_text ? el("div", { class: "mh-line red", text: r.down_text }) : null,
@@ -3426,12 +3428,17 @@ function limitText(l) {
 function limitTop(limits) {
   return (limits || []).reduce((top, l) => !top || l.used_percent > top.used_percent ? l : top, null);
 }
-function limitFigure(limits) {
+function limitFigure(limits, ageS = null, stale = false) {
   const top = limitTop(limits);
   if (!top) return null;
   const l = limitTop(limits.filter(w => w.window === "week")) || top, cls = limitClass(top);
-  return el("span", { class: ("limit " + cls).trim(), title: "account limits: " + limits.map(limitText).join("; "),
-    text: limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "") });
+  const ageText = stale ? (ageS != null ? age(ageS) : "?") : "";
+  const body = limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "");
+  return el("span", {
+    class: stale ? "limit stale" : ("limit " + cls).trim(),
+    title: (stale ? `account limits (stale, ${ageText} old): ` : "account limits: ") + limits.map(limitText).join("; "),
+    text: stale ? `${body} (${ageText} old)` : body,
+  });
 }
 // How near a member's context is to the point where its CLI compacts by itself (`x`, the chat stream's
 // `context`: `tokens`, `compact_at`, `about` when that is the CLI's default and not seen, `window`), as
@@ -3451,9 +3458,10 @@ function contextFigure(x) {
     title: "context: " + contextText(x), text: "ctx " + (pct === null ? tokenText(x.tokens) : pct + "%") });
 }
 // The roster's mark after a member's phrase, only from 80 %.
-function limitMark(limits) {
+function limitMark(limits, stale = false) {
   const l = limitTop(limits), cls = l && limitClass(l);
-  return cls ? el("span", { class: "limitmark " + cls, role: "img", "aria-label": "account limit: " + limitText(l), text: "▲" }) : null;
+  return cls ? el("span", { class: stale ? "limitmark stale" : "limitmark " + cls, role: "img",
+    "aria-label": (stale ? "account limit (stale): " : "account limit: ") + limitText(l), text: "▲" }) : null;
 }
 // A roster entry, line by line: the first has the name with the status dot, a phrase (memberPhrase), and
 // at the right end (`mend`) the free slots, when the member was last seen and the button that opens its
@@ -3518,7 +3526,7 @@ function memberOpen(c) {
 // `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
-  return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits) : null,
+  return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
     el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
@@ -3553,12 +3561,12 @@ function memberEntry(r, fold, s, parent) {
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
-  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.context]);
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale, c.context]);
   if (c.headKey !== key) {
     c.headKey = key;
     c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
     const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
-    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[contextFigure(c.context), limitFigure(c.limits)].filter(Boolean));
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[contextFigure(c.context), limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
     c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
   }
   c.row = r;
@@ -10687,6 +10695,8 @@ function termSync(s) {
       const c = term.cards.get(id), f = c.fields;
       c.cli = m.cli || null;
       c.limits = m.limits || [];
+      c.limitsAgeS = m.limits_age_s ?? null;
+      c.limitsStale = Boolean(m.limits_stale);
       termWheelSync(c);
       c.runHost = m.host || null;
       f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";

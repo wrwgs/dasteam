@@ -39,7 +39,7 @@ from ..daemon import storewatch
 from ..file_links import MACHINE_RE
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, PROMPT_BODY_MAX, RAW_CSP, RAW_TYPES
-from ..managed.limits import account_limits, account_of, reset_text
+from ..managed.limits import account_limit_readings, account_of, reset_text
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
@@ -494,7 +494,7 @@ class Dashboard:
         except UnknownMethod:  # a store daemon from before managed teams has none
             return []
         by_topic = {t["topic"]: t for t in self.store.list_managed_teams()}
-        limits = account_limits(self.store, now_ts())
+        readings = account_limit_readings(self.store, now_ts())
         for t in teams:
             t["prompt_template"] = (by_topic.get(t["topic"]) or {}).get("prompt_template")
             t["default_prompt_template"] = DEFAULT_PROMPT  # what the host fills in when the team has none
@@ -505,8 +505,16 @@ class Dashboard:
             for m in t["members"]:
                 m.pop("prompt", None)
                 # What the hover card, the terminal card's header and the roster's mark show.
-                m["limits"] = [{**w, "resets": reset_text(w["resets_at"], self.config.timezone)}
-                               for w in limits.get(account_of(t["host"], m), ())]
+                reading = readings.get(account_of(t["host"], m))
+                if reading:
+                    m["limits"] = [{**w, "resets": reset_text(w["resets_at"], self.config.timezone)}
+                                   for w in reading["limits"]]
+                    m["limits_age_s"] = reading["age_s"]
+                    m["limits_stale"] = reading["stale"]
+                else:
+                    m["limits"] = []
+                    m["limits_age_s"] = None
+                    m["limits_stale"] = False
         return teams
 
     def bridge(self, topic: str) -> tuple[str, str]:

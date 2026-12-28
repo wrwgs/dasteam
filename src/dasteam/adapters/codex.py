@@ -286,21 +286,35 @@ def parse_limits(result: Any) -> list[dict[str, Any]] | None:
     return kept(found)
 
 
-def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
-    """The account's limits, from the host's shared Codex server or, without one, a short-lived one."""
+def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The account's limits, from the host's shared Codex server or, without one, a short-lived one;
+    also returns a sanitized failure reason when no limits could be read."""
     method = "account/rateLimits/read"
     deadline = time.monotonic() + timeout_s
     try:
         with _shared_server("dasteam-limits", None, timeout_s / 4) as call:
             if (found := parse_limits(call(2, method, {}))) is not None:
-                return found
+                return found, None
     except (OSError, EOFError, RuntimeError, ValueError):
         pass
+    left = max(1.0, deadline - time.monotonic())
     try:
-        reply = _app_server_call(method, {}, cwd=cwd, timeout_s=max(1.0, deadline - time.monotonic()), env=cli_env())
-    except (OSError, ValueError, AttributeError):
-        return None
-    return parse_limits(reply.get("result"))
+        reply = _app_server_call(method, {}, cwd=cwd, timeout_s=left, env=cli_env())
+    except OSError as e:
+        return None, f"cannot run codex: {e.strerror or type(e).__name__}"
+    except (ValueError, AttributeError):
+        return None, "parse error (invalid JSON reply)"
+    if not reply:
+        return None, f"timeout after {timeout_s:g} s" if time.monotonic() >= deadline - 0.5 else "no reply"
+    if "error" in reply:
+        return None, "rpc error"
+    found = parse_limits(reply.get("result"))
+    return (found, None) if found is not None else (None, "parse error (no rateLimits)")
+
+
+def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:
+    """The account's limits, from the host's shared Codex server or, without one, a short-lived one."""
+    return limits_detail(cwd, timeout_s=timeout_s)[0]
 
 
 def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
