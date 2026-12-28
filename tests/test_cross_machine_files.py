@@ -894,7 +894,7 @@ eval(
   pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
   + fn("parseFileRef") + "\n"
   + fn("formatFileHash") + "\n"
-  + fn("parseFileHash") + "\n"
+  + fn("parseFileHash") + "\n" + fn("urlFileRef") + "\n"
   + fn("prHref") + "\n"
   + pick(/^const MD_INLINE = .*?^}/ms)
   + "\nglobalThis.H = { parseFileRef, formatFileHash, parseFileHash, mdInline };"
