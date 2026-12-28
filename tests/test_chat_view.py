@@ -98,10 +98,11 @@ class TestChatAdapterSeam(unittest.TestCase):
             self.assertEqual(adapter.cli, cli)
             # The capabilities go to the page as JSON, with the same keys for every CLI.
             self.assertEqual(json.loads(json.dumps(dict(adapter.input))), dict(adapter.input))
-            self.assertEqual(sorted(adapter.input), ["edit", "queue_reported", "queues", "send_now", "stop"])
+            self.assertEqual(sorted(adapter.input), ["edit", "held", "queue_reported", "queues", "send_now", "stop"])
         # What is not established for a CLI is not offered.
-        self.assertEqual(dict(CHAT_ADAPTERS["agy"].input),
-                         {"queues": None, "queue_reported": False, "send_now": None, "edit": None, "stop": None})
+        self.assertEqual(dict(CHAT_ADAPTERS["agy"].input), {
+            "queues": True, "queue_reported": False, "send_now": {"keys": "\x1bm", "interrupts": False},
+            "held": {"until": "turn_end", "joined": True}, "edit": None, "stop": None})
         codex = CHAT_ADAPTERS["codex"].input
         self.assertEqual(codex["send_now"], {"keys": "\x1b"})
         self.assertIsNone(codex["edit"])
@@ -1896,22 +1897,54 @@ T.termChatTick(x);
 // Codex declares no way to take a message back: no Edit.
 assert.equal(xq()[0].shownText, "idle one Sent to the terminal; not confirmed in the session log Dismiss");
 
-// agy: nothing is established about its input box, so nothing is offered, also while a turn runs.
+// agy, by its declared capabilities: a message sent while a turn runs is held until the turn ends.
+// Send now is Alt-M, which leaves the turn running; there is no Edit.
+sent.length = 0;
 const y = card("Saturn", "agy");
 T.termChatApply(y, { available: true, cli: "agy", input: INPUT.agy });
 y.viewChat.click();
 T.termChatApply(y, { reset: true, events: [{ kind: "turn", state: "start", ts: clock }, { kind: "tool_call", id: "agy-1-0", name: "run_command", summary: "sleep 60", input: "sleep 60", ts: clock }], waiting: false });
-y.chatInput.value = "status?";
-T.termChatSend(y);
-assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
+const yq = () => find(y, "tchat-queued");
+const send = text => { y.chatInput.value = text; T.termChatSend(y); };
+send("status?");
+send("and the\nlogs");
+assert.equal(yq()[0].shownText, "status? Queued · delivered when Saturn's turn ends Send now");
+// At a question Alt-M does nothing, so nothing is sent and the messages stay queued.
+sent.length = 0;
+T.termChatApply(y, { waiting: true, wait_reason: "question" });
+button(yq()[0], "Send now").click();
+assert.deepEqual(sent, []);
+assert.equal(yq()[0].getAttribute("data-state"), "queued");
+T.termChatApply(y, { waiting: false, wait_reason: null });
+button(yq()[0], "Send now").click();
+assert.deepEqual(sent, ["\x1bm"], "Alt-M alone: the text is never sent again");
+assert.deepEqual(yq().map(q => q.getAttribute("data-state")), ["sending", "sending"]);
+// The current step may take long: not reported missing while the turn runs.
+clock += 60;
 T.termChatTick(y);
-assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sending…");
-// A message its session log never shows: said as what happened, with Dismiss and no Edit.
+assert.equal(yq()[0].shownText, "status? Sending now…");
+// agy records all it held as one message, with what was typed in its terminal.
+T.termChatApply(y, { events: [{ kind: "turn", state: "start", ts: clock }, { kind: "user", text: "status?\ntyped there\nand the\nlogs", ts: clock }], waiting: false });
+assert.equal(yq().length, 0);
+// Held to the turn's end without Send now: the one record delivers both; a part of a line is no match.
+send("one");
+send("two");
+send("log");
+T.termChatApply(y, { events: [{ kind: "turn", state: "end", ts: clock }, { kind: "turn", state: "start", ts: clock }, { kind: "user", text: "one\ntwo\ncatalog", ts: clock }], waiting: false });
+assert.deepEqual(yq().map(q => q.children[0].textContent), ["log"]);
+// An older record is not this message.
+T.termChatApply(y, { events: [{ kind: "user", text: "x\nlog", ts: clock - 3600 }], waiting: false });
+assert.equal(yq().length, 1);
+T.termChatApply(y, { events: [{ kind: "user", text: "log", ts: clock }, { kind: "turn", state: "end", ts: clock }], waiting: false });
+assert.equal(yq().length, 0);
+// Idle: sent at once, and reported when the session log never shows it.
+send("idle one");
+assert.equal(yq()[0].shownText, "idle one Sending…");
 clock += 9;
 T.termChatTick(y);
-assert.equal(find(y, "tchat-queued")[0].shownText, "status? Sent to the terminal; not confirmed in the session log Dismiss");
+assert.equal(yq()[0].shownText, "idle one Sent to the terminal; not confirmed in the session log Dismiss");
 find(y, "tchat-qact")[0].click();
-assert.equal(find(y, "tchat-queued").length, 0);
+assert.equal(yq().length, 0);
 // A card whose bridge sends no capabilities offers nothing either.
 const z = card("Old");
 T.termChatApply(z, { available: true, cli: "claude" });

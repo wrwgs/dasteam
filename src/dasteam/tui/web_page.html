@@ -8424,6 +8424,8 @@ function termChatTick(c) {
     ? (typeof c.chatWorking.since === "number" ? c.chatWorking.since * 1000 : 0) : null;
   for (const q of c.chatQueued || []) {
     if (q.state !== "sending") continue;
+    // Sent into a turn that goes on: it arrives after the current step, which may take long.
+    if (q.now && caps.send_now && caps.send_now.interrupts === false && c.chatWorking) { q.since = nowMs; continue; }
     if (heldSince !== null && !q.now && q.at >= heldSince) { q.state = "queued"; changed = true; }
     else if (nowMs - q.since >= CHAT_UNSEEN_MS) { q.state = "unseen"; changed = true; }
   }
@@ -8704,9 +8706,27 @@ function termChatQueueDelivered(c, raw, ts) {
   if (!text || !c.chatQueued || !c.chatQueued.length) return false;
   const i = c.chatQueued.findIndex(q => termChatNorm(q.text) === text
     && (q.confirmed || ts === null || ts * 1000 >= q.at - CHAT_MATCH_SKEW_MS));
-  if (i < 0) return false;
+  if (i < 0) return termChatQueueDeliveredJoined(c, text, ts);
   c.chatQueued.splice(i, 1);
   return true;
+}
+// A CLI that records all it held as one message, one below the other: each sent message that is a run
+// of whole lines of it, in the order sent, is delivered. Lines typed in the terminal may be between.
+function termChatQueueDeliveredJoined(c, text, ts) {
+  const held = termChatCaps(c).held;
+  if (!held || !held.joined) return false;
+  const all = "\n" + text + "\n";
+  let from = 0;
+  const rest = c.chatQueued.filter(q => {
+    const lines = "\n" + termChatNorm(q.text) + "\n";
+    const at = ts === null || ts * 1000 >= q.at - CHAT_MATCH_SKEW_MS ? all.indexOf(lines, from) : -1;
+    if (at < 0) return true;
+    from = at + lines.length - 1;
+    return false;
+  });
+  const found = rest.length < c.chatQueued.length;
+  c.chatQueued = rest;
+  return found;
 }
 function termChatRenderQueued(c) {
   if (!c.chatQueueBox) return;
@@ -8715,9 +8735,12 @@ function termChatRenderQueued(c) {
     const line = el("div", { class: "tchat-queued-line" });
     if (q.state === "queued") {
       const caps = termChatCaps(c);
-      line.append(el("span", { text: "Queued · delivered at " + (c.name || "the member") + "'s next step" }));
+      const who = c.name || "the member";
+      line.append(el("span", { text: caps.held && caps.held.until === "turn_end"
+        ? "Queued · delivered when " + who + "'s turn ends" : "Queued · delivered at " + who + "'s next step" }));
       if (caps.send_now) line.append(el("button", { type: "button", class: "tchat-sendnow", text: "Send now",
-        title: "Interrupt the current step so this message is taken at once", onclick: () => termChatSendNow(c, q) }));
+        title: caps.send_now.interrupts === false ? "Deliver after the current step, without waiting for the turn to end"
+          : "Interrupt the current step so this message is taken at once", onclick: () => termChatSendNow(c, q) }));
       if (caps.edit) line.append(el("button", { type: "button", class: "tchat-qact", text: "Edit",
         title: "Take the message back into the box", onclick: () => termChatEdit(c, q) }));
     } else if (q.state === "unseen") {
@@ -8747,12 +8770,14 @@ function termChatType(c, text) {
   c.ws.send(new TextEncoder().encode("\r"));
   return true;
 }
-// Send now (Claude Code, seen on 2.1.358): Esc interrupts the turn and the CLI submits what it holds in
-// its queue at once, each message as its own turn input.
+// Send now, by the adapter's keys. Claude Code (seen on 2.1.358): Esc interrupts the turn and the CLI
+// submits what it holds in its queue at once, each message as its own turn input. agy (seen on 1.5.18):
+// Alt-M sends what it holds into the running turn; at a question it does nothing.
 function termChatSendNow(c, q) {
   const how = termChatCaps(c).send_now;
   if (!how || typeof how.keys !== "string") return;
   if (!c.ws || c.ws.readyState !== 1) { termNote(c, "detached: cannot send right now", true); return; }
+  if (c.chatWaiting && how.interrupts === false) { termNote(c, "answer in the terminal first: nothing is sent while it asks", true); return; }
   // Only the keys: the CLI holds the text already, and sending it again would deliver it twice.
   c.ws.send(new TextEncoder().encode(how.keys));
   const nowMs = termChatNow(c) * 1000;
