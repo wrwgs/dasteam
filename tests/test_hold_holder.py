@@ -6,7 +6,7 @@
 each plan: in the one that found the room it had freed its shard was no longer refused, so nobody
 held, and the shards before it in the fair share took the room. One shard of 9.5 cores waited 100
 minutes so, and passed its check 46 times. Plans over the ticks logged for it, over a simulated full
-machine, single plans, and the dispatcher's ticks."""
+machine, single plans, and the dispatcher's ticks. A holder also keeps its host (`TestItsHost`)."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ import sys
 import unittest
 from dataclasses import replace
 from typing import Any
+from unittest import mock
 
-from cluster import Cluster, git_workspace
+from cluster import BUSY, Cluster, git_workspace
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import Accounts, AgedHold, History, PlanResult, RunningShardView, WorkerView, plan
+from dasteam.queue.scheduler import HOLD_HOST_S, Accounts, AgedHold, History, PlanResult, RunningShardView, WorkerView, plan
 from dasteam.store.db import LocalStore
 from test_git_source import submit_commit
 from test_host_build_wait import _estimate
@@ -113,7 +114,7 @@ class TestOnAFullMachine(unittest.TestCase):
 class TestOnePlan(unittest.TestCase):
     """`big` (6 cores) held room on `h`, which has 8, in the last plan."""
 
-    LAST = AgedHold("j", "big", "h", NOW + 5.0)
+    LAST = AgedHold("j", "big", "h", NOW + 5.0, NOW - 10.0)
 
     def _big(self, **kw: Any) -> dict[str, Any]:
         return _waits("j", {"big": (6.0, 60.0)}, **kw)
@@ -204,6 +205,118 @@ class TestOnePlan(unittest.TestCase):
         self.assertEqual(res.blocked_reasons[("new", "N1")], "aged-hold")
 
 
+class TestItsHost(unittest.TestCase):
+    """`big` (6 cores) may run on `h` and `g`, of 8 cores each, and holds on `h`. Placed anew in each
+    plan, more than a third of all holds ended because another host was predicted to be free sooner."""
+
+    def _big(self, **kw: Any) -> dict[str, Any]:
+        return _waits("j", {"big": (6.0, 60.0)}, pin=None, **kw)
+
+    def _full(self, host: str, left_s: float, *, now: float = NOW, **kw: Any) -> WorkerView:
+        """`host` with 5 of its 8 cores free, and all of them in `left_s`."""
+        return _view(host, 8.0, [_run(f"r-{host}", cores=3.0, left_s=left_s, host=host, now=now)], **kw)
+
+    def _last(self, held_s: float = 10.0) -> AgedHold:
+        return AgedHold("j", "big", "h", NOW + 5.0, NOW - held_s)
+
+    def test_it_stays_while_another_host_would_be_free_sooner(self) -> None:
+        last, seen = None, []
+        for i, (h_s, g_s) in enumerate(((20.0, 30.0), (25.0, 10.0), (30.0, 5.0), (12.0, 15.0), (40.0, 1.0))):
+            now = NOW + 5.0 * i
+            res = _plan([self._big()], [self._full("h", h_s, now=now), self._full("g", g_s, now=now)], last, now=now)
+            last = res.aged_hold
+            assert last is not None
+            seen.append((last.host, last.since, res.placed[("j", "big")]["host"], res.aged_hold_end, res.aged_hold_moved))
+        self.assertEqual(seen, [("h", NOW, "h", None, None)] * 5)
+        res = _plan([self._big()], [_view("h", 8.0), self._full("g", 1.0)], last, now=NOW + 25.0)
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("big", "h")])
+        self.assertEqual((res.aged_hold_end, res.aged_hold_moved), ("started", None))
+
+    def test_it_leaves_a_host_that_can_start_it_no_more(self) -> None:
+        built = _job("j", [_spec("B", kind="build"), {**_spec("big", after=["B"]), "cores": 6}], states={"B": "done"}, running=True)
+        built["shards"][1]["ready_at"] = OLD
+        built["build_hosts"] = [{"build_id": "B", "host": "h", "run": "B@h", "state": "failed"},
+                                {"build_id": "B", "host": "g", "run": "B", "state": "done"}]
+        alone = _waits("x", {"alone": (1.0, 60.0)}, ready_at=NOW, pools={"exclusive": 1})
+        alone["approval"] = "approved"
+        g, h = self._full("g", 30.0), self._full("h", 5.0)
+        cases = {
+            "gone": ([self._big()], [g]),
+            "drain": ([self._big(), alone], [replace(h, allow_exclusive=True), g]),
+            "mem-never": ([self._big()], [replace(h, avail_room_gib=-1.0), g]),
+            "host-build-failed": ([built], [h, g]),
+        }
+        for why, (jobs, workers) in cases.items():
+            with self.subTest(why):
+                res = _plan(jobs, workers, self._last())
+                assert res.aged_hold is not None
+                self.assertEqual((res.aged_hold.shard_id, res.aged_hold.host, res.aged_hold.since), ("big", "g", NOW))
+                self.assertEqual((res.aged_hold_end, res.aged_hold_moved), ("host", {"from": "h", "to": "g", "why": why}))
+        unusable = {**self._big(), "tree_unusable": ["h"]}  # online, but it may not run it
+        self.assertEqual(_plan([unusable], [h, g], self._last()).aged_hold_moved, {"from": "h", "to": "g", "why": "gone"})
+
+    def test_a_holder_found_on_another_host_ends_the_hold_and_not_the_plan(self) -> None:
+        """A build's row runs on the host it names: placement does not weigh it, so it finds no reason
+        for a hold said to be on another one. A plan that fails on it would fail in every tick."""
+        job = _job("j", [_spec("B", kind="build"), _spec("t", after=["B"])], states={"B": "done"}, running=True)
+        job["shards"].append({"shard_id": "B@g", "instance_of": "B", "state": "ready", "ready_at": OLD})
+        job["build_hosts"] = [{"build_id": "B", "host": "g", "run": "B@g", "state": "pending"}]
+        full = [_view(h, 8.0, [_run("r", cores=8.0, host=h)]) for h in ("h", "g")]
+        res = _plan([job], full, AgedHold("j", "B@g", "h", NOW + 5.0, NOW - 10.0))
+        self.assertEqual((res.aged_hold_end, res.aged_hold_moved), ("host", {"from": "h", "to": "g", "why": "unplaced"}))
+        assert res.aged_hold is not None
+        self.assertEqual((res.aged_hold.shard_id, res.aged_hold.host, res.starts), ("B@g", "g", []))
+
+    def test_after_five_minutes_it_starts_on_a_host_that_could_start_it_now(self) -> None:
+        self.assertEqual(HOLD_HOST_S, 300.0)
+        last, now, started = None, NOW, []
+        while not started and now < NOW + 400.0:
+            # `h` never has the room; `g` has it from 100 s on.
+            g = _view("g", 8.0) if now >= NOW + 100.0 else self._full("g", 200.0, now=now)
+            res = _plan([self._big()], [self._full("h", 20.0, now=now), g], last, now=now)
+            started = [(c.shard_id, c.worker, now - NOW) for c in res.starts]
+            if not started:
+                assert res.aged_hold is not None
+                self.assertEqual((res.aged_hold.host, res.aged_hold_moved), ("h", None))
+                last = res.aged_hold
+            now += 5.0
+        self.assertEqual(started, [("big", "g", 300.0)])
+        self.assertEqual((res.aged_hold_end, res.aged_hold_moved), ("started", {"from": "h", "to": "g", "why": "waited"}))
+        self.assertEqual((res.aged_hold, res.placed[("j", "big")]["host"], res.blocked_reasons), (None, "g", {}))
+
+    def test_after_five_minutes_it_stays_while_no_other_host_could_start_it_now(self) -> None:
+        h = self._full("h", 60.0)
+        high = _waits("hi", {"high": (4.0, 60.0)}, ready_at=NOW, prio="high", pin="g")
+        unbuilt = _job("j", [_spec("B", kind="build"), {**_spec("big", after=["B"]), "cores": 6}], states={"B": "done"}, running=True)
+        unbuilt["shards"][1]["ready_at"] = OLD
+        unbuilt["build_hosts"] = [{"build_id": "B", "host": "h", "run": "B", "state": "done"}]
+        cases = {
+            "its cores are free sooner, not now": ([self._big()], self._full("g", 1.0)),
+            "backpressure": ([self._big()], _view("g", 8.0, [_run("r", host="g")], backpressure="reclaim")),
+            "its builds are not there": ([unbuilt], _view("g", 8.0)),
+            "a higher class goes first there": ([self._big(), high], _view("g", 8.0)),
+        }
+        for name, (jobs, g) in cases.items():
+            with self.subTest(name):
+                last = self._last(10 * HOLD_HOST_S)
+                res = _plan(jobs, [h, g], last)
+                self.assertEqual((res.aged_hold, res.aged_hold_end, res.aged_hold_moved), (last, None, None))
+                self.assertNotIn("big", _started(res))
+
+    def test_it_leaves_builds_it_still_waits_for(self) -> None:
+        """Its build runs on `h`; `g` has the outputs and the room."""
+        job = _job("j", [_spec("B", kind="build", expected_s=9.0), {**_spec("big", after=["B"]), "cores": 6}], states={"B": "done"}, running=True)
+        job["shards"][1]["ready_at"] = OLD
+        job["build_hosts"] = [{"build_id": "B", "host": "h", "run": "B@h", "state": "running"},
+                              {"build_id": "B", "host": "g", "run": "B", "state": "done"}]
+        workers = [_view("h", 8.0, [replace(_run("B@h"), job_id="j")]), _view("g", 8.0)]
+        res = _plan([job], workers, self._last(HOLD_HOST_S - 1.0))
+        self.assertEqual((res.starts, res.aged_hold), ([], self._last(HOLD_HOST_S - 1.0)))
+        res = _plan([job], workers, self._last(HOLD_HOST_S))
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("big", "g")])
+        self.assertEqual(res.blocked_reasons, {})
+
+
 class TestTheDispatcher(TempDirCase):
     def test_the_hold_is_kept_from_tick_to_tick(self) -> None:
         ws, go = git_workspace(self.tmp / "ws"), self.tmp / "go"
@@ -231,6 +344,34 @@ class TestTheDispatcher(TempDirCase):
         self.assertEqual({tuple(t["aged_hold"]) for t in held}, {("j", "j")})
         self.assertEqual(len({(t["aged_hold_on"]["host"], t["aged_hold_on"]["promised_at"]) for t in held}), 1)
         self.assertEqual([t["aged_hold_end"] for t in ticks if "aged_hold_end" in t], ["started"])
+        self.assertEqual([t for t in ticks if "aged_hold_moved" in t], [])
+
+    def test_a_change_of_host_is_logged_with_its_reason(self) -> None:
+        ws, go = git_workspace(self.tmp / "ws"), self.tmp / "go"
+        cfg = load_config(home=self.tmp / "home", allow_unsafe_fs=True)
+        qcfg = cfg.queues["default"] = QueueConfig(git_root=str(self.tmp / "git"), aging_s=0.0, aging_every=1000, mem_reserve_gib=1.0)
+        store = LocalStore(cfg)
+        self.addCleanup(store.close)
+        wait = f"import pathlib, time\nwhile not pathlib.Path({str(go)!r}).exists(): time.sleep(0.05)"
+        with Cluster(store, cfg, self.tmp) as c, mock.patch("dasteam.queue.scheduler.HOLD_HOST_S", 0.0):
+            c.add_worker("other", cfg=c.coordinator_config())
+            c.load["other"] = BUSY  # it starts nothing yet
+            c.tick_workers()
+            for jid, cores, code in (("busy", 4, wait), ("j", 6, "pass")):
+                raw = {"workspace": str(ws), "shards": [
+                    {"id": jid, "after": [], "cmd": [sys.executable, "-c", code], "cores": cores, "expected_s": 60, "no_writes": True}]}
+                manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=8, queue_cfg=qcfg)
+                submit_commit(store, self.tmp / "git", manifest, job_id=jid, queue_name="default", who="alice", team="default",
+                              prio="medium", label=jid)
+                c.tick()
+            self.assertEqual(c.events("tick")[-1]["aged_hold_on"]["host"], c.coordinator)
+            c.load["other"] = c.load[c.coordinator]
+            c.run(["j"])
+            go.touch()
+            c.run(["busy"])
+            ticks = c.events("tick")
+        self.assertEqual([(t["aged_hold_end"], t["aged_hold_moved"]) for t in ticks if "aged_hold_moved" in t],
+                         [("started", {"from": c.coordinator, "to": "other", "why": "waited"})])
 
 
 if __name__ == "__main__":

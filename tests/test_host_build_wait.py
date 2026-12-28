@@ -19,7 +19,6 @@ from typing import Any
 
 from cluster import Cluster
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue import blocked
 from dasteam.queue.blocked import describe
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (ROWS_OVER_CORES, Accounts, CandidateShard, History, PlanEstimate, PlanResult, RunningShardView,
@@ -193,9 +192,6 @@ class TestHold(unittest.TestCase):
         self.assertEqual(_plan([pending_job], []).blocked_reasons[("j", "big")], "host-build")
 
         self.assertEqual(describe("host-build"), ("⚒", "its builds are requested or running on its host"))
-        self.assertEqual(describe("host-build-not-requested"),
-                         ("⚒", "its builds are not yet requested on its host"))
-        self.assertEqual(blocked.label("host-build-not-requested"), "host-build-not-requested")
 
     def test_its_cores_stay_free_while_its_build_runs(self) -> None:
         job = _big_job(self.OLD)
