@@ -1234,7 +1234,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   text-decoration: underline dotted var(--faint); text-decoration-thickness: 1px; text-underline-offset: 3px; }
 :is(.tchat, #refp) a:is(.tchat-path, .tchat-ref):is(:hover, :focus-visible) { text-decoration: underline solid currentColor; text-decoration-thickness: 1px; }
 :is(.tchat, #refp) a:is(.tchat-path, .tchat-ref):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-/* One that did not open: the reason is in its tooltip and in the card's note. */
+/* One that did not open: the reason is in its tooltip (and in the file card). */
 :is(.tchat, #refp) a.tchat-path.is-bad { text-decoration: underline wavy var(--red); text-decoration-thickness: 1px; }
 .tchat-ico { display: flex; flex: none; color: var(--muted); }
 .tchat-ico.tone-run { color: var(--accent); }
@@ -7971,7 +7971,6 @@ function termChatPathEvent(c, ev, root = c.chatLog) {
     const why = String((e && e.message) || e || "it did not open");
     a.className = "tchat-path is-bad";
     a.title = shown + " did not open: " + why;
-    if (typeof termNote === "function") termNote(c, why.startsWith(path) ? why : path + ": " + why, true);
   } });
 }
 // The reference overlay (docs/dashboard.md, "References in the chat view"): a click on a `#id` opens

@@ -2427,14 +2427,15 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   assert.equal(opened.length, 3);
   delete window.getSelection;
   // A file the bridge does not give (here: not there on the member's host) says so where the click was:
-  // the link is marked, its tooltip and the card's note give the bridge's reason. The next click asks again.
+  // the link is marked and its tooltip gives the bridge's reason; the card's note, which stays, is not written.
+  // The next click asks again.
+  const notesBefore = notes.length;
   openFails = proof + ": No such file or directory (on dev3)";
   fire("click", a2);
   assert.deepEqual([a2.className, a2.title], ["tchat-path is-bad", proof + " did not open: " + openFails]);
-  assert.deepEqual(notes[notes.length - 1], [openFails, true]);
   openFails = "dev3 does not answer: no complete reply within 5 s";
   fire("click", a2);
-  assert.deepEqual(notes[notes.length - 1], [proof + ": " + openFails, true]);
+  assert.deepEqual([a2.title, notes.length], [proof + " did not open: " + openFails, notesBefore]);
   openFails = "";
   fire("click", a2);
   assert.deepEqual([a2.className, a2.title, opened.length], ["tchat-path", proof, 6]);
