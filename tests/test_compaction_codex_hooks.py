@@ -232,6 +232,77 @@ class CompactionCodexHooksTests(unittest.TestCase):
         self.assertLess(elapsed, 0.9)
 
 
+class CompactionCodexSubagentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "", "DASTEAM_COMPACTION_HOOK": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "dasteam"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text('[web]\nas = "Owner"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home)
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+        self.store.create_topic("core")
+        self.store.join_session(
+            session_id="sess-mars",
+            agent="Mars",
+            topics=["core"],
+            cli="codex",
+            role="manager",
+            status="leading",
+        )
+        self.store.join_session(
+            session_id="codex-agent-1",
+            agent="Mars.helper",
+            topics=["core"],
+            cli="codex",
+            role="developer",
+            status="fixing parser",
+        )
+
+    def test_compact_and_postcompact_resolve_codex_subagent_and_reject_unknown(self) -> None:
+        self.store.add_task(topic="core", title="PARENT_ONLY_TASK", owner="Mars", assigner="Mars")
+        sub_task = self.store.add_task(
+            topic="core",
+            title="Codex sub-task",
+            owner="Mars.helper",
+            assigner="Mars",
+            brief={"goal": "Verify fix.", "done": "Green.", "cap": "20m"},
+        )
+        res = evaluate_compact(
+            "codex",
+            {"session_id": "sess-mars", "agent_id": "codex-agent-1", "agent_type": "worker"},
+            self.cfg,
+        )
+        self.assertIsNotNone(res)
+        ctx = res["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("You are Mars.helper", ctx)
+        self.assertIn("msg wait --as Mars.helper", ctx)
+        self.assertIn(f"#{sub_task['id']}", ctx)
+        self.assertNotIn("PARENT_ONLY_TASK", ctx)
+
+        ev = evaluate_postcompact(
+            "codex",
+            {"session_id": "sess-mars", "agent_id": "codex-agent-1", "agent_type": "worker", "trigger": "auto"},
+            self.cfg,
+        )
+        self.assertIsNotNone(ev)
+        self.assertEqual(self.store.list_compactions(member="Mars"), [])
+        self.assertEqual(len(self.store.list_compactions(member="Mars.helper")), 1)
+
+        # Unknown agent_id never falls back to parent.
+        self.assertIsNone(
+            evaluate_compact("codex", {"session_id": "sess-mars", "agent_id": "no-such-agent"}, self.cfg)
+        )
+        self.assertIsNone(
+            evaluate_postcompact("codex", {"session_id": "sess-mars", "agent_id": "no-such-agent"}, self.cfg)
+        )
+        self.assertEqual(self.store.list_compactions(member="Mars"), [])
+
+
 class CompactionCodexInstallTests(unittest.TestCase):
     def test_install_idempotent_preserves_symlink_no_precompact_no_auto_trust(self) -> None:
         with tempfile.TemporaryDirectory() as td:

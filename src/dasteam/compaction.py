@@ -48,10 +48,12 @@ def resolve_instructions(
     team: str = "",
     cli: str = "",
     host: str = "",
+    is_subagent: bool = False,
 ) -> str:
     """Resolve `instructions` or `summary_instructions` (`"default"`, `"off"`, or a path).
 
-    For a path, `<path>.<name>` wins over `<path>.<role>`, which wins over `<path>`.
+    For a path, `<path>.<name>` wins over `<path>.subagent` (for sub-agents), which wins over
+    `<path>.<role>`, which wins over `<path>`.
     Replaces `{name}`, `{role}`, `{team}`, `{cli}`, and `{host}` literally so any other
     braces in user text are preserved unchanged. Fails open to `""` on missing/unreadable files.
     """
@@ -64,7 +66,8 @@ def resolve_instructions(
     else:
         base = Path(raw_spec).expanduser()
         candidates: list[Path] = []
-        for suffix in (name, name.lower(), role, role.lower()):
+        suffixes = (name, name.lower(), "subagent", role, role.lower()) if is_subagent else (name, name.lower(), role, role.lower())
+        for suffix in suffixes:
             if suffix:
                 p = Path(f"{base}.{suffix}")
                 if p not in candidates:
@@ -155,6 +158,41 @@ def _render_tasks_section(store: Any, agent_key: str) -> str:
     return "\n".join(lines)
 
 
+def _render_subagent_brief_section(store: Any, agent_key: str, parent_disp: str) -> str:
+    own = store.list_tasks(owner=agent_key, states=["open"])
+    if not own:
+        return f"Brief:\nNo open task assigned. Report to {parent_disp} and wait for a task."
+    blocks: list[str] = []
+    for t in own:
+        title = _safe_title(t.get("title"), limit=200)
+        kind = _safe_title(t.get("kind") or "task", limit=32)
+        prio = _safe_title(t.get("priority") or "medium", limit=32)
+        meta = f"{kind}, {prio} priority"
+        if t.get("level") is not None:
+            meta += f", level L{t['level']}"
+        if t.get("pr"):
+            meta += f", PR {_safe_title(t['pr'], limit=120)}"
+        lines = [f"Brief (task #{t['id']} [{t['state']}], {meta}): {title}"]
+        brief = t.get("brief") or {}
+        if brief.get("goal"):
+            lines.append(f"- Goal: {brief['goal']}")
+        if brief.get("done"):
+            lines.append(f"- Done when: {brief['done']}")
+        if brief.get("cap"):
+            lines.append(f"- Time cap: {brief['cap']}. At the cap, stop and report what you have.")
+        if brief.get("tree"):
+            lines.append(f"- Tree: {brief['tree']}")
+        if brief.get("checks"):
+            lines.append(f"- Checks: {brief['checks']}")
+        result_to = brief.get("result_to") or (
+            t.get("assigner_disp") if t.get("assigner") != t.get("owner") else parent_disp
+        )
+        if result_to:
+            lines.append(f"- Result to: {result_to}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _render_waiting_section(store: Any, agent_key: str, topics: list[str], role: str, sid: str) -> str:
     if not topics:
         return "Waiting on you:\n- none"
@@ -239,9 +277,15 @@ def build_restore_block(
         topics = list(sess.get("topics") or [])
         team = ", ".join(topics) if topics else "(none)"
         host = str(sess.get("host") or host_name())
+        is_subagent = bool(sess.get("parent_agent"))
+        parent_disp = str(sess.get("parent_agent_disp") or name.split(".", 1)[0])
 
-        header = f"You are {name} (role={role}, team={team}). {COMPACTION_HEADER_SUFFIX}"
-        more = "More: msg digest, msg thread <id>"
+        if is_subagent:
+            header = f"You are {name} (sub-agent of {parent_disp}, team={team}). {COMPACTION_HEADER_SUFFIX}"
+            more = f"More: msg digest --as {name}, msg thread <id> --as {name}"
+        else:
+            header = f"You are {name} (role={role}, team={team}). {COMPACTION_HEADER_SUFFIX}"
+            more = "More: msg digest, msg thread <id>"
         if transcript_path:
             more += f", transcript: {transcript_path}"
         footer = f"{more}\n{COMPACTION_FOOTER_LINE}"
@@ -253,9 +297,13 @@ def build_restore_block(
             if part == "listener":
                 store_parts.append(_render_listener_section(store, sess, agent_key, sid))
             elif part == "tasks":
-                store_parts.append(_render_tasks_section(store, agent_key))
+                if is_subagent:
+                    store_parts.append(_render_subagent_brief_section(store, agent_key, parent_disp))
+                else:
+                    store_parts.append(_render_tasks_section(store, agent_key))
             elif part == "waiting":
-                store_parts.append(_render_waiting_section(store, agent_key, topics, role, sid))
+                wait_role = "direct" if is_subagent else role
+                store_parts.append(_render_waiting_section(store, agent_key, topics, wait_role, sid))
             elif part == "watches":
                 store_parts.append(_render_watches_section(store, agent_key))
             elif part == "status":
@@ -269,6 +317,7 @@ def build_restore_block(
                     team=team,
                     cli=eff_cli,
                     host=host,
+                    is_subagent=is_subagent,
                 )
                 if rendered:
                     instructions_block = f"Instructions:\n{rendered}"
