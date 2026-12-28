@@ -861,7 +861,8 @@ def _read_transcript_slice(
         if start >= size:
             return key, start, b"", 0, skipping
         os.lseek(fd, start, os.SEEK_SET)
-        read_size = max(1, tail_bytes)
+        # Bounded however far back the read starts: each line cut off `buf` copies what is left of it.
+        read_size = max(1, min(tail_bytes, CHAT_TAIL_BYTES))
         pos = start
         buf = b""
         skipped = 0

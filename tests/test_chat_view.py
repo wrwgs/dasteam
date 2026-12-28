@@ -1403,6 +1403,17 @@ class TestBridgeChatTailing(unittest.TestCase):
             self.assertGreater(tfile.stat().st_size, limit)
             self.assertEqual([e.get("text") for e in self._first_frame(tfile, cfg_dir)], ["reply"])
 
+    def test_a_transcript_is_read_in_bounded_chunks(self) -> None:
+        line = json.dumps({"type": "user", "message": {"content": "x" * 1000}}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tfile = root / "s.jsonl"
+            tfile.write_text(line * (4 * CHAT_TAIL_BYTES // len(line)), encoding="utf-8")
+            with mock.patch("dasteam.managed.bridge.os.read", wraps=os.read) as reads:
+                data = _read_transcript_slice(tfile, root, 0, initial=True, tail_bytes=8 * CHAT_TAIL_BYTES)[2]
+            self.assertEqual(data, tfile.read_bytes())
+            self.assertEqual(max(c.args[1] for c in reads.call_args_list), CHAT_TAIL_BYTES)
+
     def test_the_look_back_stays_inside_the_transcript_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "projects"
