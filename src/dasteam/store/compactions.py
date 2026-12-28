@@ -13,6 +13,9 @@ from typing import Any
 from ..util import UsageError, now_ts, validate_agent
 
 VALID_COMPACTION_TRIGGERS = ("manual", "automatic")
+# Window for pairing a SessionStart(compact) row with its sibling PostCompact row for the
+# same session_id, regardless of which hook fires first.
+COMPACTION_PAIR_WINDOW_S = 60.0
 
 
 def _opt_nonneg_int(name: str, value: Any) -> int | None:
@@ -85,6 +88,57 @@ class CompactionsMixin:
         ts = now_ts()
 
         with self._tx(write=True) as conn:
+            # If SessionStart(compact) ran before PostCompact (e.g. Claude Code), it inserted a
+            # `compact-hook` row with summary_size=NULL. Merge this PostCompact event into that
+            # recent row instead of inserting a duplicate pair.
+            if sid and (metadata is None or metadata.get("source") == "post-compact"):
+                cutoff = ts - COMPACTION_PAIR_WINDOW_S
+                pair = conn.execute(
+                    """
+                    SELECT * FROM compactions
+                    WHERE session_id = ? AND summary_size IS NULL AND created_at >= ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (sid, cutoff),
+                ).fetchone()
+                if pair is not None:
+                    raw_meta = pair["metadata_json"]
+                    try:
+                        pair_meta = json.loads(raw_meta) if raw_meta else {}
+                    except json.JSONDecodeError:
+                        pair_meta = {}
+                    if not isinstance(pair_meta, dict):
+                        pair_meta = {}
+                    if pair_meta.get("source") == "compact-hook":
+                        merged_meta = dict(pair_meta)
+                        if metadata:
+                            merged_meta.update(metadata)
+                        merged_res = pair["restore_size"] if pair["restore_size"] is not None else restore_sz
+                        merged_tok_before = pair["tokens_before"] if pair["tokens_before"] is not None else tok_before
+                        merged_tok_after = pair["tokens_after"] if pair["tokens_after"] is not None else tok_after
+                        merged_step = pair["step_index"] if pair["step_index"] is not None else step_idx
+                        conn.execute(
+                            """
+                            UPDATE compactions
+                            SET trigger = ?, summary_size = ?, restore_size = ?,
+                                tokens_before = ?, tokens_after = ?, step_index = ?,
+                                metadata_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                trigger_val,
+                                summary_sz,
+                                merged_res,
+                                merged_tok_before,
+                                merged_tok_after,
+                                merged_step,
+                                json.dumps(merged_meta, sort_keys=True),
+                                int(pair["id"]),
+                            ),
+                        )
+                        updated = conn.execute("SELECT * FROM compactions WHERE id = ?", (int(pair["id"]),)).fetchone()
+                        return _compaction_dict(updated)
+
             cur = conn.execute(
                 """
                 INSERT INTO compactions(
@@ -170,14 +224,17 @@ class CompactionsMixin:
         elapsed = _opt_nonneg_int("elapsed_ms", elapsed_ms)
         timed = bool(timed_out)
 
+        ts = now_ts()
+        cutoff = ts - COMPACTION_PAIR_WINDOW_S
+
         with self._tx(write=True) as conn:
             row = conn.execute(
                 """
                 SELECT * FROM compactions
-                WHERE session_id = ? AND restore_size IS NULL
+                WHERE session_id = ? AND restore_size IS NULL AND created_at >= ?
                 ORDER BY id DESC LIMIT 1
                 """,
-                (sid,),
+                (sid, cutoff),
             ).fetchone()
             if row is not None:
                 raw_meta = row["metadata_json"]
