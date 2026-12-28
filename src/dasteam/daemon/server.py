@@ -71,6 +71,8 @@ ALLOWED_RPC_METHODS = frozenset({
     "record_member_md_file",
     "list_member_md_files",
     "clear_member_md_files",
+    "record_compaction",
+    "list_compactions",
     "route_recipients",
     "agent_states",
     "approve_job",

@@ -1,0 +1,147 @@
+# Copyright (c) 2026 Aptos Foundation
+# Copyright (c) 2026 Wolfgang Grieskamp
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compaction event recording and listing. A mixin of `LocalStore` (`store/db.py`)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from ..util import UsageError, now_ts, validate_agent
+
+VALID_COMPACTION_TRIGGERS = ("manual", "automatic")
+
+
+def _opt_nonneg_int(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise UsageError(f"{name} must be a non-negative integer, not {value!r}")
+    return value
+
+
+def _compaction_dict(row: sqlite3.Row) -> dict[str, Any]:
+    raw_meta = row["metadata_json"]
+    try:
+        metadata = json.loads(raw_meta) if raw_meta else None
+    except json.JSONDecodeError:
+        metadata = None
+    return {
+        "id": int(row["id"]),
+        "member": row["member"],
+        "member_disp": row["member_disp"],
+        "cli": row["cli"],
+        "trigger": row["trigger"],
+        "summary_size": row["summary_size"],
+        "restore_size": row["restore_size"],
+        "tokens_before": row["tokens_before"],
+        "tokens_after": row["tokens_after"],
+        "session_id": row["session_id"],
+        "step_index": row["step_index"],
+        "metadata": metadata,
+        "created_at": float(row["created_at"]),
+    }
+
+
+class CompactionsMixin:
+    """Store methods for recording and listing context compaction events."""
+
+    def record_compaction(
+        self,
+        *,
+        member: str,
+        cli: str,
+        trigger: str,
+        summary_size: int | None = None,
+        restore_size: int | None = None,
+        tokens_before: int | None = None,
+        tokens_after: int | None = None,
+        session_id: str | None = None,
+        step_index: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record one compaction event and return it as a JSON-serializable dict."""
+        member_key, member_disp = validate_agent(member)
+        cli_val = str(cli or "").strip().lower()
+        if not cli_val:
+            raise UsageError("cli must be a non-empty string")
+        trigger_val = str(trigger or "").strip().lower()
+        if trigger_val not in VALID_COMPACTION_TRIGGERS:
+            raise UsageError(
+                f"invalid trigger {trigger!r} (expected {'|'.join(VALID_COMPACTION_TRIGGERS)})"
+            )
+        summary_sz = _opt_nonneg_int("summary_size", summary_size)
+        restore_sz = _opt_nonneg_int("restore_size", restore_size)
+        tok_before = _opt_nonneg_int("tokens_before", tokens_before)
+        tok_after = _opt_nonneg_int("tokens_after", tokens_after)
+        step_idx = _opt_nonneg_int("step_index", step_index)
+        sid = str(session_id).strip() if session_id is not None and str(session_id).strip() else None
+        if metadata is not None and not isinstance(metadata, dict):
+            raise UsageError("metadata must be a dict or None")
+        meta_json = json.dumps(metadata, sort_keys=True) if metadata is not None else None
+        ts = now_ts()
+
+        with self._tx(write=True) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO compactions(
+                    member, member_disp, cli, trigger,
+                    summary_size, restore_size, tokens_before, tokens_after,
+                    session_id, step_index, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    member_key,
+                    member_disp,
+                    cli_val,
+                    trigger_val,
+                    summary_sz,
+                    restore_sz,
+                    tok_before,
+                    tok_after,
+                    sid,
+                    step_idx,
+                    meta_json,
+                    ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM compactions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _compaction_dict(row)
+
+    def list_compactions(
+        self,
+        *,
+        member: str | None = None,
+        cli: str | None = None,
+        since: float | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List recorded compaction events, newest first."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise UsageError(f"limit must be a positive integer, not {limit!r}")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if member is not None:
+            member_key, _ = validate_agent(member)
+            clauses.append("member = ?")
+            params.append(member_key)
+        if cli is not None:
+            cli_val = str(cli).strip().lower()
+            if not cli_val:
+                raise UsageError("cli must be a non-empty string")
+            clauses.append("cli = ?")
+            params.append(cli_val)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM compactions {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [_compaction_dict(r) for r in rows]
