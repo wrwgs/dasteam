@@ -219,6 +219,192 @@ class CompactionClaudeHooksTests(unittest.TestCase):
         self.assertLess(elapsed, 0.9)
 
 
+class CompactionClaudeSubagentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "", "DASTEAM_COMPACTION_HOOK": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "dasteam"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text('[web]\nas = "Owner"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home)
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+        self.store.create_topic("core")
+        self.store.join_session(
+            session_id="sess-iris",
+            agent="Iris",
+            topics=["core"],
+            cli="claude",
+            role="manager",
+            status="managing team",
+        )
+        self.store.join_session(
+            session_id="agent-words-1",
+            agent="Iris.words",
+            topics=["core"],
+            cli="claude",
+            role="developer",
+            status="editing word list",
+        )
+
+    def _run_hook_cli(self, event: str, payload: dict[str, object]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(buf):
+            rc = dasteam_cli.run_cli(["--home", str(self.home), "hook", event, "claude"])
+        return rc, buf.getvalue()
+
+    def test_compact_subagent_gets_own_block_and_brief(self) -> None:
+        parent_task = self.store.add_task(
+            topic="core",
+            title="PARENT_SECRET_TASK",
+            owner="Iris",
+            assigner="Iris",
+        )
+        self.store.send_message(
+            topic="core",
+            sender="Iris",
+            to=["Iris"],
+            kind="request",
+            subject="PARENT_SECRET_MAIL",
+            body="parent body",
+            task_id=parent_task["id"],
+        )
+        sub_task = self.store.add_task(
+            topic="core",
+            title="Fix words parser",
+            owner="Iris.words",
+            assigner="Iris",
+            summary="SUB_SECRET_SUMMARY",
+            brief={
+                "goal": "Handle empty tokens cleanly.",
+                "done": "All parser unit tests pass.",
+                "cap": "30m",
+                "tree": "/tmp/tree",
+                "checks": "test_words.py",
+                "result_to": "Iris",
+            },
+        )
+        self.store.send_message(
+            topic="core",
+            sender="Iris",
+            to=["Iris.words"],
+            kind="request",
+            subject="Own sub-agent note",
+            body="SUB_MAIL_BODY",
+            task_id=sub_task["id"],
+        )
+
+        # Sub-agent payload carries parent's session_id plus its own agent_id/agent_type.
+        rc, out = self._run_hook_cli(
+            "compact",
+            {
+                "session_id": "sess-iris",
+                "agent_id": "agent-words-1",
+                "agent_type": "general-purpose",
+                "source": "compact",
+            },
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.strip())
+        ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("You are Iris.words", ctx)
+        self.assertIn("msg wait --as Iris.words", ctx)
+        self.assertIn("msg digest --as Iris.words", ctx)
+        self.assertIn(f"#{sub_task['id']}", ctx)
+        self.assertIn("Fix words parser", ctx)
+        self.assertIn("Goal: Handle empty tokens cleanly.", ctx)
+        self.assertIn("Done when: All parser unit tests pass.", ctx)
+        self.assertIn("Time cap: 30m.", ctx)
+        self.assertIn("Own sub-agent note", ctx)
+        # Never leaks parent's identity, tasks, mail, or listener command.
+        self.assertNotIn("You are Iris ", ctx)
+        self.assertNotIn("PARENT_SECRET_TASK", ctx)
+        self.assertNotIn("PARENT_SECRET_MAIL", ctx)
+        self.assertNotIn("SUB_SECRET_SUMMARY", ctx)
+        self.assertNotIn("SUB_MAIL_BODY", ctx)
+        self.assertNotIn("role=manager", ctx)
+
+    def test_compact_subagent_no_open_task_reports_to_parent(self) -> None:
+        rc, out = self._run_hook_cli(
+            "compact",
+            {"session_id": "sess-iris", "agent_id": "agent-words-1", "agent_type": "general-purpose"},
+        )
+        self.assertEqual(rc, 0)
+        ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("You are Iris.words", ctx)
+        self.assertIn("No open task assigned", ctx)
+        self.assertIn("Report to Iris", ctx)
+
+    def test_unknown_agent_id_or_bare_agent_type_never_falls_back_to_parent(self) -> None:
+        for payload in (
+            {"session_id": "sess-iris", "agent_id": "unknown-agent-xyz", "agent_type": "general-purpose"},
+            {"session_id": "sess-iris", "agent_id": "unknown-agent-xyz"},
+            {"session_id": "sess-iris", "agent_type": "general-purpose"},
+        ):
+            self.assertIsNone(evaluate_compact("claude", payload, self.cfg))
+            self.assertEqual(evaluate_precompact("claude", payload, self.cfg), "")
+            self.assertIsNone(evaluate_postcompact("claude", payload, self.cfg))
+        self.assertEqual(self.store.list_compactions(member="Iris"), [])
+        self.assertEqual(self.store.list_compactions(member="Iris.words"), [])
+
+    def test_precompact_subagent_uses_subagent_override_and_name(self) -> None:
+        base = Path(self.tmp.name) / "summary.txt"
+        base.write_text("BASE {name}", encoding="utf-8")
+        Path(f"{base}.developer").write_text("ROLE {name}", encoding="utf-8")
+        Path(f"{base}.subagent").write_text("SUBAGENT {name} ({role}/{team})", encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            f'[compaction.claude]\nsummary_instructions = "{base}"\n', encoding="utf-8"
+        )
+        cfg = load_config(home=self.home)
+        text = evaluate_precompact(
+            "claude",
+            {"session_id": "sess-iris", "agent_id": "agent-words-1", "agent_type": "general-purpose"},
+            cfg,
+        )
+        self.assertEqual(text, "SUBAGENT Iris.words (developer/core)")
+
+    def test_compact_subagent_uses_subagent_instructions_override(self) -> None:
+        base = Path(self.tmp.name) / "instr.txt"
+        base.write_text("BASE_INSTR {name}", encoding="utf-8")
+        Path(f"{base}.developer").write_text("ROLE_INSTR {name}", encoding="utf-8")
+        Path(f"{base}.subagent").write_text("SUBAGENT_INSTR {name}", encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            f'[compaction.claude]\ninstructions = "{base}"\n', encoding="utf-8"
+        )
+        cfg = load_config(home=self.home)
+        res = evaluate_compact(
+            "claude",
+            {"session_id": "sess-iris", "agent_id": "agent-words-1", "agent_type": "general-purpose"},
+            cfg,
+        )
+        self.assertIsNotNone(res)
+        ctx = res["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("SUBAGENT_INSTR Iris.words", ctx)
+        self.assertNotIn("ROLE_INSTR", ctx)
+
+    def test_postcompact_records_under_subagent_not_parent(self) -> None:
+        rc, out = self._run_hook_cli(
+            "postcompact",
+            {
+                "session_id": "sess-iris",
+                "agent_id": "agent-words-1",
+                "agent_type": "general-purpose",
+                "trigger": "automatic",
+                "compact_summary": "S" * 500,
+            },
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertEqual(self.store.list_compactions(member="Iris"), [])
+        rows = self.store.list_compactions(member="Iris.words")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["session_id"], "agent-words-1")
+        self.assertEqual(rows[0]["summary_size"], 500)
+
+
 class CompactionClaudeInstallTests(unittest.TestCase):
     def test_install_idempotent_and_preserves_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -58,6 +58,26 @@ def _extract_session_id(cli: str, payload: dict[str, Any]) -> str:
     return str(sid).strip() if sid else ""
 
 
+def _extract_subagent_fields(payload: dict[str, Any]) -> tuple[str, str]:
+    """Extract sub-agent identifiers (`agent_id` / `agent_type`) from a hook payload."""
+    agent_id = str(payload.get("agent_id") or payload.get("agentId") or "").strip()
+    agent_type = str(payload.get("agent_type") or payload.get("agentType") or "").strip()
+    return agent_id, agent_type
+
+
+def _resolve_lookup_session_id(cli: str, payload: dict[str, Any]) -> str:
+    """Return the store session key to look up, checking sub-agent identity before `session_id`.
+
+    When a payload carries any sub-agent identifier (`agent_id` or `agent_type`), NEVER fall back
+    to the parent's `session_id`: a bare `agent_type` returns `""`, and an unknown `agent_id`
+    resolves to no active session so the hook prints nothing and records nothing.
+    """
+    agent_id, agent_type = _extract_subagent_fields(payload)
+    if agent_id or agent_type:
+        return agent_id
+    return _extract_session_id(cli, payload)
+
+
 def _extract_transcript_path(payload: dict[str, Any]) -> str | None:
     raw = payload.get("transcript_path") or payload.get("transcriptPath")
     return raw.strip() if isinstance(raw, str) and raw.strip() else None
@@ -105,7 +125,7 @@ def evaluate_compact(cli: str, payload: dict[str, Any], config: DasteamConfig) -
         return None
     if not config.compaction.for_cli(cli).restore:
         return None
-    sid = _extract_session_id(cli, payload)
+    sid = _resolve_lookup_session_id(cli, payload)
     if not sid:
         return None
     transcript_path = _extract_transcript_path(payload)
@@ -136,7 +156,7 @@ def evaluate_precompact(cli: str, payload: dict[str, Any], config: DasteamConfig
     cfg = config.compaction.for_cli(cli)
     if cfg.summary_instructions.strip().lower() == "off":
         return ""
-    sid = _extract_session_id(cli, payload)
+    sid = _resolve_lookup_session_id(cli, payload)
     if not sid:
         return ""
 
@@ -155,6 +175,7 @@ def evaluate_precompact(cli: str, payload: dict[str, Any], config: DasteamConfig
     topics = list(sess.get("topics") or [])
     team = ", ".join(topics) if topics else "(none)"
     host = str(sess.get("host") or host_name())
+    is_subagent = bool(sess.get("parent_agent"))
 
     text = resolve_instructions(
         cfg.summary_instructions,
@@ -164,6 +185,7 @@ def evaluate_precompact(cli: str, payload: dict[str, Any], config: DasteamConfig
         team=team,
         cli=cli,
         host=host,
+        is_subagent=is_subagent,
     )
     if len(text) > MAX_SUMMARY_INSTRUCTIONS_CHARS:
         text = text[:MAX_SUMMARY_INSTRUCTIONS_CHARS].rstrip()
@@ -176,7 +198,7 @@ def evaluate_postcompact(cli: str, payload: dict[str, Any], config: DasteamConfi
         return None
     if not config.compaction.for_cli(cli).record:
         return None
-    sid = _extract_session_id(cli, payload)
+    sid = _resolve_lookup_session_id(cli, payload)
     if not sid:
         return None
 
