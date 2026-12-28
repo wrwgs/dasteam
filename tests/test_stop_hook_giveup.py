@@ -2,8 +2,9 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Stop hook's give-up covers the unread mail it was about, never a missing listener; a stale
-status alone forces no turn, before or after a give-up."""
+"""The Stop hook's give-up ends a chain of forced continuations, for a missing listener as for unread
+mail; a later turn end still demands the listener, and not the mail given up on. A stale status alone
+forces no turn, before or after a give-up."""
 
 from __future__ import annotations
 
@@ -92,29 +93,59 @@ class TestStopHookGiveUp(unittest.TestCase):
     def test_a_missing_listener_still_blocks_after_a_give_up(self) -> None:
         self.give_up_on_mail()
         self.store.unregister_listener(listener_id="l")
-        for _ in range(3 * MAX_BLOCKS):
+        self.turns = 0  # a later turn
+        for _ in range(MAX_BLOCKS):
             reason = self.reason()
             self.assertIn("no active listener", reason)
             self.assertNotIn("unread actionable", reason)
+        self.assertIsNone(self.stop())
         self.listen()
+        self.turns = 0
         self.assertIsNone(self.stop())
 
-    def test_a_missing_listener_is_never_given_up(self) -> None:
-        for _ in range(3 * MAX_BLOCKS):
-            self.assertIn("no active listener", self.reason())
-        [alert] = self.alerts()  # the managers hear of it, once per episode
-        self.assertIn("unread=0, listener=missing", alert["detail"])
+    def test_a_missing_listener_blocks_a_bounded_number_of_times(self) -> None:
+        for _ in range(3):  # each later turn is blocked again, and ends again
+            self.turns = 0
+            for _ in range(MAX_BLOCKS):
+                self.assertIn("no active listener", self.reason())
+            self.assertIsNone(self.stop())
+            self.assertIsNotNone(self.store.get_session(session_id="s")["turn_end_at"])
+        alerts = self.alerts()  # the managers hear of it
+        self.assertTrue(alerts)
+        self.assertIn("unread=0, listener=missing", alerts[0]["detail"])
 
-    def test_mail_is_given_up_while_the_listener_is_still_demanded(self) -> None:
+    def test_the_bound_holds_for_every_cli(self) -> None:
+        cases = {
+            "claude": ({"session_id": "claude-s"}, "stop_hook_active"),
+            "codex": ({"session_id": "codex-s"}, "stop_hook_active"),
+            "grok": ({"sessionId": "grok-s", "reason": "end_turn"}, "stopHookActive"),
+            "agy": ({"conversationId": "agy-s"}, "continuation_active"),
+        }
+        for cli, (payload, flag) in cases.items():
+            with self.subTest(cli=cli):
+                name = f"Member-{cli}"
+                self.store.join_session(session_id=f"{cli}-s", agent=name, topics=["t"], cli=cli)
+                self.store.declare_free(agent=name, free=0, session_id=f"{cli}-s")
+                blocked = [evaluate_stop_hook(cli, {**payload, flag: n > 0}, self.cfg) is not None
+                           for n in range(MAX_BLOCKS + 1)]
+                self.assertEqual(blocked, [True] * MAX_BLOCKS + [False])
+
+    def test_a_turn_end_that_continues_nothing_is_always_blocked(self) -> None:
+        for _ in range(3 * MAX_BLOCKS):
+            self.turns = 0
+            self.assertIn("no active listener", self.reason())
+
+    def test_mail_and_a_missing_listener_end_the_chain_together(self) -> None:
         self.mail()
         for _ in range(MAX_BLOCKS):
             reason = self.reason()
             self.assertIn("unread actionable", reason)
             self.assertIn("no active listener", reason)
-        for _ in range(MAX_BLOCKS):
-            reason = self.reason()
-            self.assertNotIn("unread actionable", reason)
-            self.assertIn("no active listener", reason)
+        self.assertIsNone(self.stop())
+        self.turns = 0
+        reason = self.reason()
+        self.assertNotIn("unread actionable", reason)
+        self.assertIn("no active listener", reason)
 
     def test_progress_on_mail_does_not_let_a_missing_listener_through(self) -> None:
         self.mail()
