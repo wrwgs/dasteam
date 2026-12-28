@@ -266,6 +266,7 @@ _ROLES = {
     "developer": ("·", "D"),
     "reviewer": ("◇", "R"),
     "operator": ("▫", "O"),
+    "coordinator": ("◈", "C"),
     "member": (" ", "-"),  # no specific role: no mark
 }
 

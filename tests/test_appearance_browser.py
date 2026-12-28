@@ -1211,7 +1211,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#qworkers, #sec-queue .wchip").count() === 0, "no worker lines in Queue");
     check(((await page.locator("#machinebody").textContent()).match(/@dashboard/g) || []).length === 1,
           "the dashboard worker is not duplicated");
-    check(await page.locator("#hostloadvalue").textContent() === "2.5 cores, 4.5G used"
+    check(await page.locator("#hostloadvalue").textContent() === "2.5c 4.5G"
           && await page.locator("header .metric").count() === 1, "header keeps only the running jobs' total");
     const summary = await page.locator("#machinebody").textContent();
     for (const part of ["1/4c", "24G", "3/4c", "40G", "f9abcd1", "100g", "50g"])

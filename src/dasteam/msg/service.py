@@ -99,7 +99,7 @@ def capacity_text(row: dict[str, Any]) -> str | None:
     text = f"free {format_free(levels)}"
     if row.get("standby"):
         return f"{text}, standby" if levels else "standby"
-    return text if levels or (row.get("free_at") is not None and declares_capacity(row)) else None
+    return text if levels or row.get("free_computed") or (row.get("free_at") is not None and declares_capacity(row)) else None
 
 
 def capacity_tag(row: dict[str, Any]) -> str:

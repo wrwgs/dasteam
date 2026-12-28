@@ -22,10 +22,12 @@ from ..levels import (
     normalize_free,
     session_level,
 )
+from ..offers import computed_free_from_offers, load_offers
 from ..util import (
     host_name,
     CAPACITY_EXEMPT_ROLES,
     flatten_one_line,
+    normalize_role,
     now_ts,
     OPEN_TASK_STATES,
     STAFFING_ROLES,
@@ -85,6 +87,7 @@ class SessionsMixin:
         """
         agent_key, agent_disp = validate_agent(agent)
         parent_agent = agent_key.split(".", 1)[0] if "." in agent_key else None
+        role = normalize_role(role)
         if role not in VALID_ROLES:
             raise UsageError(f"invalid role {role!r} (expected {'|'.join(VALID_ROLES)})")
         if parent_agent is None and proxy:
@@ -1603,6 +1606,20 @@ class SessionsMixin:
             working = {(r[0], r[1]): int(r[2]) for r in conn.execute(
                 f"SELECT topic, owner, COUNT(*) FROM tasks WHERE state IN ({','.join('?' for _ in WIP_STATES)}) "
                 f"GROUP BY topic, owner", WIP_STATES)} if limits else {}
+            offers_by_agent: dict[str, tuple[dict[str, int], float | None]] = {}
+            for r in conn.execute(
+                "SELECT name, offers, offers_updated_at FROM managed_members WHERE offers IS NOT NULL "
+                "ORDER BY COALESCE(offers_updated_at, created_at) ASC"
+            ).fetchall():
+                parsed_off = load_offers(r["offers"])
+                if parsed_off is not None:
+                    offers_by_agent[str(r["name"]).lower()] = (parsed_off, r["offers_updated_at"])
+            sub_models_by_parent: dict[str, list[str | None]] = {}
+            if offers_by_agent:
+                for r in conn.execute(
+                    "SELECT parent_agent, model FROM sessions WHERE parent_agent IS NOT NULL AND state = 'active'"
+                ).fetchall():
+                    sub_models_by_parent.setdefault(str(r["parent_agent"]).lower(), []).append(r["model"])
 
         local_host = host_name()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -1645,6 +1662,20 @@ class SessionsMixin:
                 if is_sub and eff_state == "silent":
                     continue
 
+            if not is_sub and ag in offers_by_agent:
+                off_map, off_ts = offers_by_agent[ag]
+                free_levels_val = computed_free_from_offers(
+                    self.config.levels, off_map, sub_models_by_parent.get(ag, ())
+                )
+                free_computed = True
+                offers_val: dict[str, int] | None = off_map
+                offers_at_val: float | None = off_ts
+            else:
+                free_levels_val = load_free(sd.get("free_levels"))
+                free_computed = False
+                offers_val = None
+                offers_at_val = None
+
             by_agent[ag] = {
                 "agent": sd["agent_disp"],
                 "agent_key": ag,
@@ -1666,9 +1697,12 @@ class SessionsMixin:
                 "last_turn_at": sd["last_turn_at"],
                 "wait_deliveries": int(sd.get("wait_deliveries") or 0),
                 "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
-                "free": sum(load_free(sd.get("free_levels")).values()),
-                "free_levels": load_free(sd.get("free_levels")),
+                "free": sum(free_levels_val.values()),
+                "free_levels": free_levels_val,
                 "free_at": sd.get("free_at"),
+                "free_computed": free_computed,
+                "offers": offers_val,
+                "offers_updated_at": offers_at_val,
                 "standby": sd.get("standby_at") is not None,
                 "standby_by": sd.get("standby_by"),
                 "transcript_path": sd.get("transcript_path"),

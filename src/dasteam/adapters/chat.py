@@ -29,12 +29,15 @@ import json
 import os
 import re
 import stat
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..levels import clean_effort
+from .base import MODEL_NAME_RE
 from .screen import strip_ansi
 
 # Maximum characters kept in a tool call's expanded input or result text.
@@ -496,7 +499,8 @@ class ChatAdapter:
       whether a line of text after it says what to keep, and whether the CLI also answers that text
       once it has compacted; or None. The page enters it only between turns.
 
-    `make_meter()` returns a `ContextMeter`, which reads the context's fill from the same records.
+    `make_meter()` returns a `ContextMeter`, which reads the context's fill from the same records, and
+    `make_usage(model, effort)` a `UsageReader`, which reads what each reply cost in tokens.
     """
 
     cli: str
@@ -505,6 +509,7 @@ class ChatAdapter:
     make_parser: Callable[[], ChatParser]
     input: Mapping[str, Any]
     make_meter: Callable[[], ContextMeter]
+    make_usage: Callable[[str | None, str | None], UsageReader]
 
 
 def _count(value: Any) -> int | None:
@@ -538,6 +543,46 @@ class ContextMeter:
         if self.tokens is None:
             return None
         return {"tokens": self.tokens, "window": self.window, "compact_at": self.seen or self.usual, "about": self.seen is None}
+
+
+@dataclass(frozen=True)
+class Usage:
+    """The tokens of one model request, each counted once: `new` input, input read from the cache, input
+    written to it (for an hour: `written_1h`), and output with its reasoning."""
+
+    at: float
+    model: str | None
+    effort: str | None
+    new: int
+    cached: int
+    written: int
+    written_1h: int
+    out: int
+
+
+class UsageReader:
+    """The tokens of each model request, from the records of a transcript, read in order; each CLI has
+    its own `feed`. `model` and `effort` are the session's, for requests before a record names them.
+
+    Only a line that contains one of `marks` can matter to `feed`, so a caller parses no other."""
+
+    marks: tuple[bytes, ...] = ()
+
+    def __init__(self, model: str | None = None, effort: str | None = None) -> None:
+        self.model, self.effort = model, effort
+
+    def feed(self, rec: dict[str, Any]) -> Usage | None:
+        raise NotImplementedError
+
+    def ran_on(self, model: Any, effort: Any) -> None:
+        if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model):
+            self.model, self.effort = model, clean_effort(effort)
+
+    def usage(self, at: Any, new: int | None, cached: Any, out: Any, written: int = 0, written_1h: int = 0) -> Usage | None:
+        ts = _iso_ts(at)
+        if ts is None or new is None:
+            return None
+        return Usage(ts, self.model, self.effort, new, _count(cached) or 0, written, written_1h, _count(out) or 0)
 
 
 _CLAUDE_EXIT_RE = re.compile(r"\AExit code (\d+)\b")
@@ -787,6 +832,33 @@ class ClaudeContextMeter(ContextMeter):
         self.usual = _CLAUDE_COMPACTS_AT if self.window else None
 
 
+class ClaudeUsageReader(UsageReader):
+    """From a reply's `message.usage`. A reply is one record per content block, each with the whole
+    reply's usage, so a message id counts once. A reply in fast mode, which has its own price, counts for
+    the model `<id>-fast`."""
+
+    marks = (b'"usage"',)
+
+    def __init__(self, model: str | None = None, effort: str | None = None) -> None:
+        super().__init__(model, effort)
+        self._seen: deque[str] = deque(maxlen=64)
+
+    def feed(self, rec: dict[str, Any]) -> Usage | None:
+        msg = rec.get("message")
+        if rec.get("type") != "assistant" or not isinstance(msg, dict) or msg.get("model") == "<synthetic>":
+            return None
+        usage, mid = msg.get("usage"), str(msg.get("id") or "")
+        new = _count(usage.get("input_tokens")) if isinstance(usage, dict) else None
+        if new is None or (mid and mid in self._seen):
+            return None
+        self._seen.append(mid)
+        self.ran_on(f"{msg.get('model')}-fast" if usage.get("speed") == "fast" else msg.get("model"), rec.get("effort"))
+        written, split = _count(usage.get("cache_creation_input_tokens")) or 0, usage.get("cache_creation")
+        hour = min(written, _count(split.get("ephemeral_1h_input_tokens")) or 0) if isinstance(split, dict) else 0
+        return self.usage(rec.get("timestamp"), new, usage.get("cache_read_input_tokens"), usage.get("output_tokens"),
+                          written - hour, hour)
+
+
 CLAUDE_CHAT_ADAPTER = ChatAdapter(
     cli="claude",
     transcript_root=claude_transcript_root,
@@ -806,6 +878,7 @@ CLAUDE_CHAT_ADAPTER = ChatAdapter(
         "compact": {"command": "/compact", "text": True, "answers": False},
     },
     make_meter=ClaudeContextMeter,
+    make_usage=ClaudeUsageReader,
 )
 
 
@@ -1042,6 +1115,37 @@ class CodexContextMeter(ContextMeter):
         self.usual = self.window * 90 // 95 if self.window else None
 
 
+class CodexUsageReader(UsageReader):
+    """From a `token_count` event's `last_token_usage`: its input includes what was read from the
+    cache and written to it, its output the reasoning. An event that repeats the thread's total (new account limits only) is no request."""
+
+    marks = (b'"token_count"', b'"turn_context"')
+
+    def __init__(self, model: str | None = None, effort: str | None = None) -> None:
+        super().__init__(model, effort)
+        self._total: Any = None
+
+    def feed(self, rec: dict[str, Any]) -> Usage | None:
+        payload = rec.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        if rec.get("type") == "turn_context":
+            self.ran_on(payload.get("model"), payload.get("effort"))
+            return None
+        info = payload.get("info") if rec.get("type") == "event_msg" and payload.get("type") == "token_count" else None
+        last = info.get("last_token_usage") if isinstance(info, dict) else None
+        if not isinstance(last, dict):
+            return None
+        total = info.get("total_token_usage")
+        if total is not None and total == self._total:
+            return None
+        self._total = total
+        whole, cached = _count(last.get("input_tokens")), _count(last.get("cached_input_tokens")) or 0
+        written = _count(last.get("cache_write_input_tokens")) or 0
+        return self.usage(rec.get("timestamp"), None if whole is None else max(0, whole - cached - written), cached,
+                          last.get("output_tokens"), written)
+
+
 CODEX_CHAT_ADAPTER = ChatAdapter(
     cli="codex",
     transcript_root=codex_transcript_root,
@@ -1063,6 +1167,7 @@ CODEX_CHAT_ADAPTER = ChatAdapter(
         "compact": {"command": "/compact", "text": False, "answers": False},
     },
     make_meter=CodexContextMeter,
+    make_usage=CodexUsageReader,
 )
 
 
@@ -1303,6 +1408,20 @@ class AgyContextMeter(ContextMeter):
                 self.tokens = new + (_count(rec.get("cache_read_tokens")) or 0)
 
 
+class AgyUsageReader(UsageReader):
+    """From a `PLANNER_RESPONSE`, and from a `CHECKPOINT`: the request that compacted, which names no
+    model, so it counts for the last one."""
+
+    marks = (b'"input_tokens"',)
+
+    def feed(self, rec: dict[str, Any]) -> Usage | None:
+        if rec.get("type") not in ("PLANNER_RESPONSE", "CHECKPOINT"):
+            return None
+        if str(rec.get("model") or "").lower() != "auto":
+            self.ran_on(rec.get("model"), rec.get("effort"))
+        return self.usage(rec.get("created_at"), _count(rec.get("input_tokens")), rec.get("cache_read_tokens"), rec.get("output_tokens"))
+
+
 AGY_CHAT_ADAPTER = ChatAdapter(
     cli="agy",
     transcript_root=agy_transcript_root,
@@ -1324,6 +1443,7 @@ AGY_CHAT_ADAPTER = ChatAdapter(
         "compact": {"command": "/compact", "text": True, "answers": True},
     },
     make_meter=AgyContextMeter,
+    make_usage=AgyUsageReader,
 )
 
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {

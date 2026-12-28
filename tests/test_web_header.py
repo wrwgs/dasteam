@@ -122,10 +122,11 @@ renderHeader({ host, jobs, queue: { workers: [
   { name: "b", queue: "default", jobs: [{ cores: 23.75, mem_gib: 85.5 }] },
   { name: "c", queue: "default", online: false, jobs: [{ cores: 99, mem_gib: 99 }] },
 ] } });
-assert.equal(value.textContent, "31 cores, 90G used");
+assert.equal(value.textContent, "31c 90G");
 assert.deepEqual(value.title.split("\n").slice(1), ["a: 7.3 cores, 4.5G used", "b: 24 cores, 86G used"]);
 renderHeader({ host, queue: { workers: [{ name: "a", jobs: [{ cores: 1, mem_gib: 0 }] }] } });
-assert.equal(value.textContent, "1 core, 0.0G used");
+assert.equal(value.textContent, "1c 0G");
+assert.equal(value.title.split("\n")[1], "a: 1 core, 0.0G used");
 renderHeader({ host, queue: { workers: [] } });
 assert.equal(value.textContent, "–");
 """, str(PAGE)], check=True)

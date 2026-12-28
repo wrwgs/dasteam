@@ -41,6 +41,7 @@ from typing import Any
 
 from .subagent_hook import _agy_field, agy_subagent_origin
 from ..config import DasteamConfig
+from ..offers import check_offer_launch
 from ..store.client import open_store
 from ..subagents import add_task_hint, is_brief, is_helper, unserved
 from ..util import AGENT_RE, OPEN_TASK_STATES
@@ -128,6 +129,18 @@ def _prompt(tool_input: dict[str, Any]) -> str:
     return str(text or "")
 
 
+def _offer_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str | None:
+    """Refuse a sub-agent launch whose model is not offered or is at its offered limit."""
+    if not hasattr(store, "member_offers"):
+        return None
+    offer_info = store.member_offers(agent=parent)
+    if not offer_info or offer_info.get("offers") is None:
+        return None
+    model = tool_input.get("model") or tool_input.get("Model")
+    running = [s.get("model") for s in store.subagent_sessions(parent=parent)]
+    return check_offer_launch(offer_info["offers"], model, running)
+
+
 def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str | None:
     """Why member `parent` may not start a sub-agent with this launch; None when it may."""
     line = f"You are {parent}.<name>. Run `msg brief <task-id>` and follow it."
@@ -136,7 +149,7 @@ def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
         name = f"{parent}.{short}"
         if AGENT_RE.match(name) and any(
                 is_brief(t) for t in store.list_tasks(owner=name, states=["open"])):
-            return None
+            return _offer_refusal(store, parent, tool_input)
         return (f"a sub-agent starts from a task that is its brief, and {name} has none open. Add it with "
                 f"{add_task_hint(parent + '.<name>')}, then launch with task_name <name> and the message: {line}")
     if not m:
@@ -153,7 +166,7 @@ def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
         return f"task #{tid} is {task['state']}. Add one with {add_task_hint(name)}"
     if not is_brief(task):
         return f"task #{tid} is no brief yet: `msg task update {tid} --goal \"...\" --done \"...\" --cap 90m`"
-    return None
+    return _offer_refusal(store, parent, tool_input)
 
 
 def _is_opening_call(cli: str, tool: str, tool_input: dict[str, Any]) -> bool:

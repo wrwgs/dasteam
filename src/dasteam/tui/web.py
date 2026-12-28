@@ -280,6 +280,7 @@ class Dashboard:
         web = current.web
         self.config.web = web
         self.config.managed = current.managed
+        self.config.prices = current.prices
         self.ui, self.ui_errors = ui_settings(web)
         for err in self.ui_errors:
             print(f"dasteam top --http: {err}", file=sys.stderr, flush=True)
