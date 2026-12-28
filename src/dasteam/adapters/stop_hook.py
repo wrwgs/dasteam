@@ -9,8 +9,9 @@ Preserves all v1 safety invariants:
 - Fail-open on any error (never wedges an agent)
 - Kill switch: DASTEAM_STOP_HOOK=off
 - Never injects untrusted message content into hook reason
-- Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert; a give-up covers the
-  unread mail it was about, never a missing listener
+- Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert: a chain of forced
+  continuations is bounded, whatever holds it. A later turn end demands a missing listener again,
+  but not the unread mail given up on
 - Names a status that went stale while its member worked (see `msg.service.stale_status_minutes`)
   in a notice it gives for another reason, once per stop; a stale status alone forces no turn
 """
@@ -316,7 +317,9 @@ def _gate(store: Any, cli: str, sess: dict[str, Any], sid: str, topics: list[str
     ts = now_ts()
     prev = store.get_stop_hook_state(session_id=sid)
     # A give-up covers the unread mail it was about, for as long as that stays unread; any other
-    # mail is a new condition. It never covers a missing listener.
+    # mail is a new condition. For a missing listener it ends only the chain of forced continuations
+    # (the CLI's stop-hook-active flag): a CLI that cannot arm one would otherwise loop. The next
+    # turn end that continues nothing is blocked again.
     given_up = set(json.loads(prev.get("gave_up_ids") or "[]")) if prev and unread_ids else set()
     new_mail = bool(unread_ids - given_up)
     if prev and (int(prev["blocks"]) == 0 or (ts - float(prev["updated_at"])) > CHAIN_STALE_S):
@@ -357,10 +360,10 @@ def _gate(store: Any, cli: str, sess: dict[str, Any], sid: str, topics: list[str
         )
         given_up |= unread_ids
         new_mail = False
-        blocks = 0
-        if has_listener:
-            remember(blocks)
+        if has_listener or is_continuation:
+            remember(0)
             return status_only()
+        blocks = 1
 
     remember(blocks)
 
