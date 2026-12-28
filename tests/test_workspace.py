@@ -133,6 +133,7 @@ class TestCreate(unittest.TestCase):
         self.assertIn("hook subagent-guard agy", agy["dasteam-subagent"]["PreToolUse"][0]["hooks"][0]["command"])
         self.assertEqual(agy["dasteam-subagent"]["PostToolUse"][0]["matcher"], "manage_subagents")
         self.assertTrue(agy["dasteam-subagent"]["PostToolUse"][0]["hooks"][0]["command"].endswith("hook subagent-stop agy"))
+        self.assertTrue(agy["dasteam-compaction"]["PreInvocation"][0]["command"].endswith("hook compact agy"))
         for top in (".claude", ".agents"):
             self.assertEqual({p.parent.name for p in (self.root / top / "skills").glob("*/SKILL.md")},
                              {"team", "queue", "app"})

@@ -394,7 +394,7 @@ def _upsert_agy_flat_handler(handlers: list[Any], *, suffix: str, hook_cmd: str,
 
 
 def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> list[str]:
-    """Insert or update dasteam's agy Stop, SessionStart, PreToolUse, and PostToolUse sub-agent hooks in `hooks_p`."""
+    """Insert or update dasteam's agy Stop, SessionStart, PreInvocation, PreToolUse, and PostToolUse hooks."""
     cfg = _load_json(hooks_p)
     stop_group = cfg.setdefault("mailbox-stop", {})
     if not isinstance(stop_group, dict):
@@ -428,13 +428,23 @@ def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> l
         matcher="manage_subagents",
     )
 
-    if any(st != "unchanged" for st in (stop_status, start_status, guard_status, post_status)) and not dry_run:
+    compact_group = cfg.setdefault("dasteam-compaction", {})
+    if not isinstance(compact_group, dict):
+        compact_group = {}
+        cfg["dasteam-compaction"] = compact_group
+    pre_inv_list = compact_group.setdefault("PreInvocation", [])
+    compact_status = _upsert_agy_flat_handler(
+        pre_inv_list, suffix="hook compact agy", hook_cmd=f"{bin_cmd} hook compact agy", bin_cmd=bin_cmd
+    )
+
+    if any(st != "unchanged" for st in (stop_status, start_status, guard_status, post_status, compact_status)) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
     return [
         f"agy Stop hook {stop_status} in {hooks_p}",
         f"agy SessionStart hook {start_status} in {hooks_p}",
         f"agy sub-agent guard {guard_status} in {hooks_p}",
         f"agy PostToolUse subagent-stop hook {post_status} in {hooks_p}",
+        f"agy PreInvocation compact hook {compact_status} in {hooks_p}",
     ]
 
 
