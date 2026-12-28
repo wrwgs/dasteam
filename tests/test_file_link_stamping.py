@@ -636,7 +636,7 @@ const snap = { ui: { pr_links: "github" } };
 const el = (tag, attrs = {}, ...kids) => ({ tag, attrs, kids: kids.flat() });
 eval(
   pick(/^const FILE_MACHINE_RE = .*$/m) + "\n"
-  + fn("parseFileRef") + "\n" + fn("formatFileHash") + "\n" + fn("parseFileHash") + "\n"
+  + fn("parseFileRef") + "\n" + fn("formatFileHash") + "\n" + fn("parseFileHash") + "\n" + fn("urlFileRef") + "\n"
   + fn("prHref") + "\n" + pick(/^const MD_INLINE = .*?^}/ms)
   + "\nglobalThis.mdInline = mdInline;"
 );

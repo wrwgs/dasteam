@@ -900,12 +900,12 @@ const pick = re => {
 };
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 
-eval(["CARD_MIN", "cardMin", "cardFills", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "termTeam"]
+eval(["CARD_MIN", "cardMin", "cardFills", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "termId", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutKey", "termTeam"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage",
         "layoutReconcile", "layoutLeave", "layoutMove", "layoutInsertColumn", "layoutAddColumn", "layoutSizeColumn", "layoutSizeCard",
         "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone", "layoutRename"].map(fn).join("\n")
-     + "\nglobalThis.L = { cardMin, cardFills, cardOwn, layoutColWidth, layoutDefault, layoutReconcile, layoutLeave, layoutMove, layoutAddColumn, layoutSizeCard, layoutOpen, layoutLoad, layoutRename };");
+     + "\nglobalThis.L = { cardMin, cardFills, cardOwn, layoutColWidth, layoutReconcile, layoutLeave, layoutMove, layoutAddColumn, layoutSizeCard, layoutOpen, layoutLoad, layoutRename };");
 
 const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
 const f1 = "file:host:box-a:/w/a.md";
@@ -915,6 +915,12 @@ const ada = "term:t/ada";
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const ids = rec => rec.cols.map(c => c.id);
 const flat = () => 0;
+// An arrangement in two columns that share the page's width: what the tests below change.
+const twoColumns = (shown, width) => {
+  const cols = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]].map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
+  const room = width - 32 - (cols.length - 1) * 14, n = cols.length;
+  return { v: 2, next: n, places: {}, open: [], cols: cols.map((ids, i) => ({ id: i, w: Math.max(340, Math.floor(room / n) + (i < room % n ? 1 : 0)), cards: ids.map(id => ({ id, h: null })) })) };
+};
 
 // 1. Dynamic file: keys share min size [480, 240], cardFills=true, cardOwn=true.
 assert.deepEqual(L.cardMin(f1), [480, 240]);
@@ -922,7 +928,7 @@ assert.equal(L.cardFills(f1), true);
 assert.equal(L.cardOwn(f1), true);
 
 // 2. Multiple file cards opened from a terminal card stack below it in open order.
-let rec = L.layoutReconcile(L.layoutOpen(L.layoutDefault(BASE, 1600), ada, true), [...BASE, ada], flat);
+let rec = L.layoutReconcile(L.layoutOpen(twoColumns(BASE, 1600), ada, true), [...BASE, ada], flat);
 rec = L.layoutReconcile(rec, [...BASE, ada, f1], flat, { [f1]: ada });
 assert.deepEqual(cols(rec)[0], ["team", ada, f1, "queue", "prs"]);
 rec = L.layoutReconcile(rec, [...BASE, ada, f1, f3], flat, { [f1]: ada, [f3]: ada });

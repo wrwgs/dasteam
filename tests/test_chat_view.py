@@ -1402,7 +1402,8 @@ const ageFrom = page.indexOf("function age(s) {"), ageTo = page.indexOf("const g
 assert.ok(ageFrom > 0 && ageTo > ageFrom, "the page's age format must be found in the page");
 // The pinned last prompt's observer: none (as in a browser without one) until its own test puts one here.
 var IntersectionObserver;
-eval(page.slice(ageFrom, ageTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatCtxLines, termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
+const refFrom = page.indexOf("const FILE_MACHINE_RE"), refTo = page.indexOf("const MD_INLINE =");  // what a `#file=` link names
+eval(page.slice(refFrom, refTo) + page.slice(ageFrom, ageTo) + page.slice(pathFrom, pathTo) + page.slice(speechFrom, speechTo) + page.slice(from, to) + "\nglobalThis.T = { termChatCtxLines, termChatPathParts, termChatPathTree, termChatFileTarget, termChatFileAnchors, termChatApply, termSetView, termChatSend, termChatClear, termChatMount, termChatTick, termChatDur, termChatElapsed, speechToggle, termHold, termViewKept, termPromptOpen, termPromptSave, termPromptPoll, termPromptReload, termPromptOverwrite, termPromptInsert, termPromptKeep };");
 
 const sent = [];
 const viewTold = [];  // what each card told the bridge about its chat view
@@ -2287,6 +2288,21 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   fire("click", rendered[0]);
   assert.deepEqual(opened[3], ["Paths", "/home/wrw/work/a/src/lib.rs", 99]);
   opened.length = 3;
+  // A dashboard's `#file=` link opens the file on its machine, in this page, whatever address its writer
+  // gave the dashboard: a new tab at `localhost` is another origin than the page's, with none of its
+  // arrangements (the owner's layout "reset" by a click, 12-27).
+  const dash = [anchor("http://localhost:8766/#file=dev3:%2Fw%2Fsrc%2Flib.spec.lean", "lib.spec.lean"), anchor("#file=dev3:/w/a%20b.md#L7", "a b"),
+    anchor("https://example.com/#files", "elsewhere")];
+  T.termChatFileAnchors({ querySelectorAll: () => dash });
+  assert.deepEqual(dash.map(a => [a.className, a.getAttribute("href"), a.getAttribute("target"), a.title]), [
+    ["tchat-path", null, null, "dev3:/w/src/lib.spec.lean"], ["tchat-path", null, null, "dev3:/w/a b.md:7"], ["", "https://example.com/#files", "_blank", ""]]);
+  const machineOpened = [];
+  globalThis.openMachineFile = (machine, path, at, opts) => { machineOpened.push([machine, path, at, opts.opener]); opts.onFail(new Error("machine offline")); };
+  assert.equal(fire("click", dash[0]), true);
+  assert.equal(fire("click", dash[1]), true);
+  assert.deepEqual(machineOpened, [["dev3", "/w/src/lib.spec.lean", null, p.id], ["dev3", "/w/a b.md", 7, p.id]]);
+  assert.deepEqual([dash[0].className, dash[0].title], ["tchat-path is-bad", "dev3:/w/src/lib.spec.lean did not open: machine offline"]);
+  assert.equal(opened.length, 3, "not through the member's own bridge");
   // A bare file URL in the text is the same link, also where the Markdown is not rendered.
   assert.deepEqual(parts("see file:///home/wrw/my%20notes/plan.md#L4-L9, and [lib](file:///w/src/lib.rs#L99-L107)."),
     [["file:///home/wrw/my%20notes/plan.md#L4-L9", "/home/wrw/my notes/plan.md", 4], ["file:///w/src/lib.rs#L99-L107", "/w/src/lib.rs", 99]]);

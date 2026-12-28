@@ -279,6 +279,7 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 |---|---|---|
 | Browser closed | That client detaches | Open the terminal again |
 | Network lost, computer asleep | The link falls silent: the dashboard ends it within 30 s (the tmux client detaches), and so does the page | The card attaches again by itself |
+| The terminal's scripts did not load (`cannot load static/xterm.js`: the dashboard restarting, the network) | The card says so | It loads them again by itself: every 3 s, at most five times, and when the page's stream reconnects |
 | `dasteam restart serve` (web and bridge) | Viewers detach | The cards attach again by themselves; sessions are untouched |
 | A member's CLI crashes or exits | Pane shows exit status; its row and card show "exited (status)" | **Start** on the row or the card, or `dasteam managed start NAME`; all resume it |
 | tmux server killed | All sessions and CLIs end | `dasteam managed restore` |

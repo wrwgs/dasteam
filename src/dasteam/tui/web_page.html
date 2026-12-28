@@ -1841,8 +1841,11 @@ const cardFills = id => String(id).startsWith("term:") || id === "file" || Strin
 // prompt.md editor dragged out of its chat view, `prompt:<team>/<member key>`).
 const cardOwn = id => id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
-// The default arrangement's columns (owner, 12-17); no terminal card is open.
+// The cards `[web] layout` can name, in the order the page lists them (layoutShown), and the columns of
+// a page without the Team card, whose palette would add the others.
 const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]];
+// What the default arrangement places (owner, 12-27): the Team card; its palette adds the others.
+const LAYOUT_PLACED = [["team"]];
 const termId = (topic, key) => `term:${topic}/${key}`;
 const layoutCopy = rec => JSON.parse(JSON.stringify(rec));
 // A column's minimum width: its widest card's, at least a new column's; its width: the user's, at
@@ -1885,15 +1888,19 @@ function layoutFind(rec, id) {
 function layoutIds(rec) {
   return [...new Set([...rec.cols.flatMap(c => c.cards.map(x => x.id)), ...Object.keys(rec.places), ...rec.open])];
 }
-// The default arrangement of the cards shown (`shown`, ids): the default columns less the cards not
-// shown, a column left empty dropped, sharing the page's `width` (its width less its scrollbar) to the
-// pixel, each at least a new column's.
+// The default arrangement of the cards shown (`shown`, ids): the Team card (LAYOUT_PLACED) and every
+// palette card closed; without the Team card, which holds the palette, every card shown, in
+// LAYOUT_DEFAULT's columns. A column left empty is dropped; the columns share the page's `width` (its
+// width less its scrollbar) to the pixel, each at least a new column's.
 function layoutDefault(shown, width) {
-  const cols = LAYOUT_DEFAULT.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
+  const team = shown.includes("team"), placed = team ? LAYOUT_PLACED : LAYOUT_DEFAULT;
+  const closed = team ? LAYOUT_DEFAULT.flat().filter(id => !LAYOUT_PLACED.flat().includes(id)) : [];
+  const cols = placed.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
   const room = width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP, n = Math.max(1, cols.length);
   const each = i => Math.floor(room / n) + (i < room % n ? 1 : 0);
   return { v: 2, next: cols.length, places: {}, open: [],
-           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each(i)), cards: ids.map(id => ({ id, h: null })) })) };
+           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each(i)), cards: ids.map(id => ({ id, h: null })) })),
+           ...(closed.length ? { closed } : {}) };
 }
 // A card out of the arrangement, its place kept (in place).
 function layoutHide(rec, id) {
@@ -2107,10 +2114,11 @@ function paletteButtons(rec, has, more = []) {
   const closed = new Set(layoutClosed(rec));
   return [...CARD_PALETTE.filter(([id]) => has.has(id)).map(([id, name]) => ({ id, name, placed: !closed.has(id) })), ...more];
 }
-// Reset layout: the default arrangement of the cards shown, the open terminal cards kept open and
-// placed as when they open (layoutShow); no card is closed.
+// Reset layout: the default arrangement, the open terminal cards (and the tab's own cards) kept open
+// and placed as when they open (layoutShow).
 function layoutReset(rec, shown, width, height) {
-  return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
+  const base = layoutDefault(shown, width), closed = new Set(layoutClosed(base));
+  return layoutReconcile({ ...base, open: [...rec.open] }, shown.filter(id => !closed.has(id)), height);
 }
 // The record of a view: one per team (`dasteam-layout:team:<team>`) and one for the all-teams view
 // (`dasteam-layout:all`); a window shows its team's (docs/dashboard.md, "Saved state").
@@ -4017,6 +4025,14 @@ function parseFileHash(fragment) {
   if (!path.startsWith("/") || path.startsWith("//") || /[\0\r\n]/.test(path)) return null;
   return { machine, path, line };
 }
+// The file a dashboard URL names (`<dashboard>/#file=<machine>:<path>[#L<n>]`), or null. A dashboard is
+// at its host's root, or at this page's path. Its host and port may be any: the one who wrote it knows the dashboard as `localhost:<port>`, the browser may show it under
+// another name, and a new tab at the written address is another origin, with none of this one's
+// arrangements. The file opens in this page.
+function urlFileRef(url) {
+  const m = /^https?:\/\/[^\/?#]+([^?#]*)(#file=.*)$/i.exec(url);
+  return m && ["", "/", typeof location === "undefined" ? "/" : location.pathname].includes(m[1]) ? parseFileHash(m[2]) : null;
+}
 const MD_INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]+?)\*\*|__(?=\S)([\s\S]+?)__|\*(?=[^\s*])([^*]+?)\*|(?<![\w])_(?=\S)([^_]+?)_(?![\w])|~~(?=\S)([\s\S]+?)~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])|\[([^\]]+)\]\((#file=[A-Za-z0-9][A-Za-z0-9._-]{0,63}:\/(?!\/)[^\s)]+|[A-Za-z0-9][A-Za-z0-9._-]{0,63}:\/(?!\/)[^\s)]+)\)|(?<![A-Za-z0-9._:/-])([A-Za-z0-9][A-Za-z0-9._-]{0,63}):(\/(?!\/)[^\s<>()'"`]*[^\s<>().,;:!?'"`])/g;
 function mdInline(text) {
   const out = [];
@@ -4026,10 +4042,6 @@ function mdInline(text) {
     class: "flink",
     onclick: ev => { ev.preventDefault(); if (typeof openMachineFile === "function") openMachineFile(ref.machine, ref.path, ref.line); },
   }, label);
-  const urlFileRef = url => {
-    const idx = url.indexOf("#file=");
-    return idx >= 0 && typeof parseFileHash === "function" ? parseFileHash(url.slice(idx)) : null;
-  };
   for (const m of text.matchAll(MD_INLINE)) {
     if (m.index > at) out.push(text.slice(at, m.index));
     if (m[1]) out.push(el("code", { text: m[2] }));
@@ -4523,16 +4535,41 @@ function termNoteInput(now = Date.now()) {
     }
   }
 }
+// A script or style sheet of the page, loaded once. One that failed (the server restarting, the network)
+// is forgotten with its element, so the next call loads it again.
+const pageAssets = new Map();
 function loadScript(src) {
-  return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
+  if (!pageAssets.has(src)) pageAssets.set(src, new Promise((ok, fail) => {
+    const css = src.endsWith(".css"), e = document.createElement(css ? "link" : "script");
+    if (css) { e.rel = "stylesheet"; e.href = src; } else e.src = src;
+    e.onload = ok;
+    e.onerror = () => { e.remove(); pageAssets.delete(src); fail(new Error("cannot load " + src)); };
+    document.head.append(e);
+  }));
+  return pageAssets.get(src);
 }
 function loadXterm() {
-  if (!term.xterm) {
-    const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "static/xterm.css"; document.head.append(css);
-    term.xterm = loadScript("static/xterm.js")
-      .then(() => Promise.all([loadScript("static/addon-fit.js"), loadScript("static/addon-web-links.js")]));
-  }
+  term.xterm ||= Promise.all([loadScript("static/xterm.css"), loadScript("static/xterm.js")])
+    .then(() => Promise.all([loadScript("static/addon-fit.js"), loadScript("static/addon-web-links.js")]))
+    .catch(e => { term.xterm = null; throw e; });
   return term.xterm;
+}
+// An open card whose terminal's scripts did not load tries again by itself: every TERM_LOAD_MS, at most
+// TERM_LOAD_TRIES times, and anew when the page's stream reconnects (termLoadAgain), as then the server
+// answers; so does a chat view shown without its Markdown renderer.
+const TERM_LOAD_MS = 3000, TERM_LOAD_TRIES = 5;
+function termLoadRetry(c) {
+  clearTimeout(c.loadTimer);
+  c.loadFailed = true;
+  c.loadTries = (c.loadTries || 0) + 1;
+  if (c.loadTries <= TERM_LOAD_TRIES) c.loadTimer = setTimeout(() => { if (c.open && !c.xt) termAttach(c); }, TERM_LOAD_MS);
+}
+function termLoadAgain() {
+  for (const c of term.cards.values()) {
+    if (!c.open) continue;
+    if (c.loadFailed && !c.xt) { clearTimeout(c.loadTimer); c.loadTries = 0; termAttach(c); }
+    if (c.chatEvents && !qMdReady) loadQuestionMarkdown().then(() => termChatUpgradeMarkdown(c), () => {});
+  }
 }
 // The WebSocket URL of a card's terminal: `path` is the card's (`c.path`), a member's
 // `term/<topic>/<NAME>` or a plain shell's `term/<topic>/shells/<N>`.
@@ -7208,17 +7245,8 @@ function mdClick(ev, fc) {
   }
   if (href.startsWith("#")) return mdAnchor(fc, href.slice(1));
   if (/^https?:/i.test(href)) {
-    const idx = href.indexOf("#file=");
-    if (idx >= 0) {
-      const parsed = parseFileHash(href.slice(idx));
-      if (parsed) {
-        try {
-          if (typeof location !== "undefined" && new URL(href).origin === location.origin) {
-            return void openMachineFile(parsed.machine, parsed.path, parsed.line, { opener });
-          }
-        } catch (e) {}
-      }
-    }
+    const parsed = urlFileRef(href);
+    if (parsed) return void openMachineFile(parsed.machine, parsed.path, parsed.line, { opener });
     return void window.open(href, "_blank", "noopener");
   }
   if (/^mailto:/i.test(href)) return void window.open(href, "_blank", "noopener");
@@ -7893,25 +7921,28 @@ function termChatFileTarget(href) {
   try { t = decodeURIComponent(t); } catch (e) {}
   return t ? { path: t, at } : null;
 }
-// Rendered Markdown's own links: one to a file becomes a link to the file card, one that the renderer
+// Rendered Markdown's own links: one to a file, a machine's (`data-machine`: a `#file=` link, also as a
+// dashboard URL) or the member's, becomes a link to the file card, one that the renderer
 // made of a bare file name (`bridge.py` read as a host name) is text again, and a path. Others are left.
 const CHAT_HOST_RE = /^www\.|\.(?:com|org|net|edu|gov|io|ai|dev|app|info)$/i;
 function termChatFileAnchors(box) {
   let unwrapped = false;
   for (const a of box.querySelectorAll("a[href]")) {
     const href = a.getAttribute("href") || "", text = a.textContent || "";
-    if (/^https?:/i.test(href)) {
+    const ref = href.startsWith("#file=") ? parseFileHash(href) : urlFileRef(href);
+    if (!ref && /^https?:/i.test(href)) {
       if (href === "http://" + text && !CHAT_HOST_RE.test(text.split("/")[0]) && typeof a.replaceWith === "function") {
         a.replaceWith(document.createTextNode(text));
         unwrapped = true;
       } else { a.setAttribute("target", "_blank"); a.setAttribute("rel", "noopener noreferrer"); }
       continue;
     }
-    const to = termChatFileTarget(href);
+    const to = ref ? { path: ref.path, at: ref.line } : termChatFileTarget(href);
     if (!to) continue;
     a.removeAttribute("href");
     a.className = "tchat-path";
-    a.title = to.path + (to.at ? ":" + to.at : "");
+    a.title = (ref ? ref.machine + ":" : "") + to.path + (to.at ? ":" + to.at : "");
+    if (ref) a.setAttribute("data-machine", ref.machine);
     for (const [k, v] of [["role", "link"], ["tabindex", "0"], ["data-path", to.path], ["data-at", to.at ? String(to.at) : ""]]) a.setAttribute(k, v);
   }
   if (unwrapped && typeof box.normalize === "function") box.normalize();
@@ -7971,12 +8002,14 @@ function termChatPathEvent(c, ev, root = c.chatLog) {
   }
   const inOverlay = root === termRef.box;
   if (inOverlay) termRefClose(false);  // the file's card comes up in its place
-  const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), shown = path + (at ? ":" + at : "");
+  const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), machine = a.getAttribute("data-machine");
+  const shown = (machine ? machine + ":" : "") + path + (at ? ":" + at : "");
   a.className = "tchat-path";
   a.title = shown;
   if (typeof openFile !== "function") return;
   // The link is the opener: a directory's explorer opens at it, and Esc there gives it the focus again.
-  openFile(c, path, at ? Number(at) : null, { from: inOverlay ? null : a, onFail: e => {
+  const open = machine ? (...rest) => openMachineFile(machine, ...rest) : (...rest) => openFile(c, ...rest);
+  open(path, at ? Number(at) : null, { ...(machine ? { opener: c.id } : {}), from: inOverlay ? null : a, onFail: e => {
     const why = String((e && e.message) || e || "it did not open");
     a.className = "tchat-path is-bad";
     a.title = shown + " did not open: " + why;
@@ -10119,13 +10152,19 @@ async function termAttach(c) {
   termWheelDetach(c);
   let noted = false; try { noted = !!localStorage.getItem("dasteam-term-keys"); localStorage.setItem("dasteam-term-keys", "1"); } catch (e) {}
   termNote(c, noted ? "" : "Keys go to this terminal while it has the focus; the browser keeps a few (Ctrl/Cmd-W, Ctrl-T).");
-  try { await loadXterm(); } catch (e) { termNote(c, String(e.message || e), true); return; }
+  try { await loadXterm(); } catch (e) {
+    if (c.open) { termNote(c, String(e.message || e), true); termLoadRetry(c); }
+    return;
+  }
   if (!c.open || c.xt) return;
+  Object.assign(c, { loadFailed: false, loadTries: 0 });
   // Links: a web URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, which
-  // tmux passes through) opens in a new tab; a file:// hyperlink or a file path in the output opens
-  // the file in the file card (termFileLinks).
+  // tmux passes through) opens in a new tab; a dashboard's `#file=` URL (urlFileRef), a file://
+  // hyperlink or a file path in the output opens the file in the file card (termFileLinks).
   const openLink = (_ev, uri) => {
-    if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
+    const ref = urlFileRef(uri);
+    if (ref) openMachineFile(ref.machine, ref.path, ref.line, { opener: c.id });
+    else if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
     else if (/^file:/i.test(uri) && !c.shell) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
   };
   const over = uri => () => { c.overLink = ev => openLink(ev, uri); }, off = () => { c.overLink = null; };
@@ -10224,6 +10263,8 @@ function termDetach(c) {
   speechCancel(c);
   termClearHeldCopy(c);
   clearInterval(c.tick);
+  clearTimeout(c.loadTimer);
+  Object.assign(c, { loadFailed: false, loadTries: 0 });
   if (c.link) c.link = termLinkStep(c.link, "user-close", Date.now());
   termDrop(c);
   if (c.resize) { c.resize.disconnect(); c.resize = null; }
@@ -10681,7 +10722,7 @@ function connect() {
   activeES = es;
   // The first event of a stream is a whole snapshot, later ones only the sections that changed.
   let first = true;
-  es.onopen = () => { first = true; live.className = "live on"; setText("livetext", "live"); };
+  es.onopen = () => { first = true; live.className = "live on"; setText("livetext", "live"); termLoadAgain(); };
   // An event received is merged whether or not the page renders it: after a render error the next
   // event's sections still complete the snapshot instead of replacing it.
   es.onmessage = e => {

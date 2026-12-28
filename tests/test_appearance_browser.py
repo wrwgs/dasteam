@@ -69,6 +69,17 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_question_card_table_is_as_wide_as_its_card(self) -> None:
         subprocess.run(["node", "-e", QUESTION_TABLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+# A browser whose user has every card open, in two columns: the default has the Team card alone. For a
+# page or a context, before it loads; a record it has, or one of before to migrate, stays.
+TWO_COLUMNS = r"""
+const twoColumns = (target, teams = []) => target.addInitScript(teams => {
+  if (localStorage.getItem("dasteam-layout") !== null) return;
+  const w = Math.max(340, Math.floor((innerWidth - 66) / 2)), col = (id, ...cards) => ({ id, w, cards: cards.map(id => ({ id, h: null })) });
+  const rec = JSON.stringify({ v: 2, next: 2, places: {}, open: [], cols: [col(0, "team", "queue", "machines", "prs"), col(1, "messages", "tasks", "alerts")] });
+  for (const key of ["all", ...teams.map(t => "team:" + t)]) if (localStorage.getItem("dasteam-layout:" + key) === null) localStorage.setItem("dasteam-layout:" + key, rec);
+}, teams);
+"""
+
 CHAT_WIDTH_BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
@@ -229,7 +240,7 @@ const tables = {
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
 """
 
-IDENTIFIER_BROWSER = r"""
+IDENTIFIER_BROWSER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
@@ -296,6 +307,7 @@ const server = http.createServer((req, res) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
     const page = await browser.newPage();
+    await twoColumns(page, ["alpha", "beta", "t"]);
     page.on("pageerror", error => console.error("Page error:", error));
     const url = `http://127.0.0.1:${server.address().port}/`;
     await page.goto(url);
@@ -703,7 +715,7 @@ const server = http.createServer((req, res) => {
 """
 
 
-FILES_BROWSER = r"""
+FILES_BROWSER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
@@ -782,6 +794,7 @@ const server = http.createServer((req, res) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
     const page = await browser.newPage();
+    await twoColumns(page, ["alpha", "beta", "t"]);
     await page.route("**/events*", route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     // A real member card, attached through the production xterm path; only its bridge responses
@@ -1137,7 +1150,7 @@ const server = http.createServer((req, res) => {
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
 """
 
-WORKER_METRICS_BROWSER = r"""
+WORKER_METRICS_BROWSER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
@@ -1185,6 +1198,7 @@ const server = http.createServer((req, res) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
     const context = await browser.newContext(), page = await context.newPage();
+    await twoColumns(context, ["alpha", "beta"]);
     page.on("pageerror", error => console.error("Page error:", error));
     await page.route("**/events*", route => route.abort());
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -1480,7 +1494,7 @@ if __name__ == "__main__":
 # The owner (12-19): "Every time we reload web, my card arrangement is lost, often also it resets to
 # some arbitrary team." Terminal cards in a column of their own, another team shown, a reload, and a
 # second tab of the same browser: the arrangement and each tab's team survive.
-STATE_SERVER = r"""
+STATE_SERVER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
@@ -1641,6 +1655,7 @@ STATE_BROWSER = STATE_SERVER + r"""
   try {
     const url = `http://127.0.0.1:${server.address().port}/`;
     const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    await twoColumns(context, ["alpha", "beta"]);
     const a = await context.newPage();
     a.on("pageerror", error => console.error("Page error:", error));
     await a.goto(url); await loaded(a);
@@ -1716,6 +1731,7 @@ const quiet = async (tabs, message) => {  // no write of the record in any tab f
   try {
     const url = `http://127.0.0.1:${server.address().port}/`;
     const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    await twoColumns(context, ["alpha", "beta"]);
     await context.addInitScript(() => {  // count this tab's writes of the record
       window.layoutWrites = 0;
       const set = Storage.prototype.setItem;
@@ -1766,6 +1782,7 @@ TEAMS_BROWSER = STATE_SERVER + r"""
   try {
     const url = `http://127.0.0.1:${server.address().port}/`;
     const context = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+    await twoColumns(context, ["alpha", "beta"]);
     const a = await context.newPage(), b = await context.newPage();
     for (const p of [a, b]) { p.on("pageerror", error => console.error("Page error:", error)); await p.goto(url); await loaded(p); }
     await a.selectOption("#teamselect", "alpha");
@@ -1958,7 +1975,7 @@ const LINES = ["plain", "\x1b[2mdim", "\x1b[1mbold", ...[30, 31, 32, 33, 34, 35,
 # rows (long unbroken ids, names, titles, paths and URLs), fits its column at the column's minimum
 # with nothing beyond its edge and no sideways scrolling; and a column is as narrow as the cards it
 # shows let it be, not held wide by a card waiting off the page (here the file card after a reload).
-WIDTH_BROWSER = r"""
+WIDTH_BROWSER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
 const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
@@ -2002,6 +2019,7 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
     const page = await browser.newPage({ viewport: { width: 2800, height: 1200 } });
+    await twoColumns(page);
     page.on("pageerror", error => console.error("Page error:", error));
     await page.goto(`http://127.0.0.1:${server.address().port}/`); await loaded(page);
     // Each card alone in a column at the column's minimum.
@@ -2047,7 +2065,7 @@ const loaded = page => page.waitForFunction(() => snap && [...document.querySele
 """
 
 
-DETAIL_BROWSER = r"""
+DETAIL_BROWSER = TWO_COLUMNS + r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
@@ -2091,6 +2109,7 @@ const server = http.createServer((req, res) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
   try {
     const page = await browser.newPage();
+    await twoColumns(page, ["alpha", "beta", "t"]);
     page.on("pageerror", error => { console.error("Page error:", error); process.exitCode = 1; });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.evaluate(s => accept(s), snapshot);
