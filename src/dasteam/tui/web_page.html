@@ -380,30 +380,22 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .state.is-stale i { background: transparent; border: 1.5px solid var(--yellow); box-sizing: border-box; }
 .tmember.is-open .name { color: var(--accent); }
 .sub { padding-left: 18px; }
-.tree { padding: 6px 12px 8px; --branch: var(--faint); --indent: 18px; --elbow: 14px; }
-.teamnode + .teamnode { margin-top: 6px; }
+.tree { padding: 6px 12px 8px; --branch: color-mix(in srgb, var(--muted) 80%, var(--panel)); --indent: 18px; --under: 12px; --elbow: 17px; }
+.teamnode + .teamnode { margin-top: 16px; }
 .team { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 2px 0; }
 .kids { list-style: none; margin: 0; padding: 0 0 0 var(--indent); }
 .kids > li { position: relative; }
-/* The tree: its root is the team's heading, under it the members, then their sub-agents. Each level is
-   indented under its parent (a subgrid's padding moves only its first column, the name's) and joined
-   by guides from under the first letter of the parent's name. Each child: an elbow from the trunk to
-   its first line (`--elbow`: that line's middle), and the trunk on to the next sibling, past the
-   child's own subtree. A parent's second line (.msub) and its note lie between it and its sub-agents
-   and carry their trunk; while the sub-agents are folded, an elbow to their toggle. */
-.kids > li::before, .kids > li::after, .member > .msub:has(> .fold)::before {
+/* The tree: its root is the team's heading, under it the members, then their sub-agents. One rail per
+   team runs from the heading down to its last entry, past each member's status line, sub-agents' toggle
+   and open sub-agents, with a tick to each entry's first line (`--elbow`: that line's middle). A
+   member's open sub-agents have a rail of their own, which starts under the toggle's arrow. */
+.kids .kids { margin-left: var(--under); --elbow: 13px; }
+.kids > li::before, .kids > li::after {
   content: ""; position: absolute; left: calc(5px - var(--indent)); top: 0; box-sizing: border-box; border-left: 1px solid var(--branch); }
-.kids > li::before, .member > .msub:has(> .fold)::before { width: calc(var(--indent) - 8px); height: var(--elbow); border-bottom: 1px solid var(--branch); }
+.kids > li::before { width: calc(var(--indent) - 8px); height: var(--elbow); border-bottom: 1px solid var(--branch); }
 .kids > li::after { top: var(--elbow); bottom: 0; }
 .kids > li:last-child::after { display: none; }
-.member > .msub:has(> .fold)::before { left: 5px; height: var(--fold-elbow, 10px); }
-.member > .msub:has(> .fold[aria-expanded="true"])::before { width: 0; height: auto; bottom: -3px; border-bottom: 0; }
-.member:has(> .msub > .fold[aria-expanded="true"]) > .tnote::before { content: ""; position: absolute; left: 5px; top: 0; bottom: -3px; border-left: 1px solid var(--branch); }
-.member { padding: 2px 0 3px; }
-.member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
-.member .rolename { font-size: 11px; color: var(--faint); }
-.member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
-.member .age { margin-left: auto; font-size: 11px; white-space: nowrap; }
+.member .line { display: flex; align-items: center; gap: 6px; }
 .member .fold { flex: none; border: 1px solid var(--line); border-radius: 5px; padding: 0 6px;
   font: inherit; font-size: 11px; line-height: 16px; color: var(--muted); background: var(--panel); cursor: pointer; }
 .member .fold:hover { color: var(--text); background: var(--hover); }
@@ -422,39 +414,37 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .alert-clear:hover:not(:disabled) { color: var(--text); background: var(--hover); }
 .alert-clear:disabled { opacity: .6; cursor: progress; }
 .task .alert-error { color: var(--red); }
-/* The roster's grid: its columns are the tree's, handed down to every row through the nodes between
-   (subgrid), so the cells align over all members and sub-agents of all teams shown. The name's column
-   is as wide as the longest name with its indent and dot; the model's takes what is left and is the first to give way (its
-   text is cut), and only when it has gone is a name cut. */
-.tree { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; column-gap: 8px; }
-.tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
-.tree :is(.teamhead, .tshells) { grid-column: 1 / -1; }
-.tree .member > .line { align-items: center; min-height: 26px; }
-.tree .line > .mname { grid-column: 1; } .tree .line > .rolename { grid-column: 2; }
-.tree .line > .mmodel { grid-column: 3; } .tree .line > .mlevel { grid-column: 4; } .tree .line > .age { grid-column: 5; justify-self: end; }
-.tree .line > .mopen { grid-column: 6; }
-.tree .member > :not(.line) { grid-column: 1 / -1; }
-.tree .asleepfold > .line > * { grid-column: 1 / -1; justify-self: start; }
-.member .mmodel, .member .mlevel { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
-/* The model's cell shows its text cut with an ellipsis, down to four characters; with less room the
-   text wraps under the cell's one line and is not shown, so no sliver of a letter is left. */
-.member .mmodel { min-width: 0; display: flex; flex-wrap: wrap; height: 1.3em; line-height: 1.3; overflow: hidden; }
-.member .mmodel::before { content: ""; width: 0; height: 1.3em; }
-.member .mmodel > span { flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
+/* A row's first line: the name with its dot, then the phrase (`role · model`; a sub-agent's `model ·
+   status`), and at the right end the free slots, the age and the terminal button. The phrase is cut
+   first, down to four characters; with less room its text wraps under the one line shown, so no sliver
+   of a letter is left, and only then is the name cut. The right end never is. */
+.tree .member > .line { min-height: 26px; }
+.tree .kids .kids .member > .line { min-height: 22px; }
+.member .mphrase { flex: 0 9999 auto; min-width: 0; display: flex; flex-wrap: wrap; height: 1.4em; line-height: 1.4; overflow: hidden; font-size: 12.5px; color: var(--muted); }
+.member .mphrase::before { content: ""; width: 0; height: 1.4em; }
+.member .mphrase > span { flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member .mend { flex: none; margin-left: auto; padding-left: 4px; display: flex; align-items: center; gap: 8px; }
+.member .mfree { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; white-space: nowrap; color: color-mix(in srgb, var(--green) 50%, var(--text));
+  border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
+.tree:has(.topen) span.mopen { width: 26px; }
 .limitmark { margin-left: 3px; font-size: 9px; }
-.member .mname { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.member .mname { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .member .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 650; }
 .member .mname > .state { flex: none; }
 .tree .member .state i { width: 9px; height: 9px; box-sizing: border-box; }
-/* A row is one line, 28 px: the member's status and the rest are in its hover card (memberHover).
-   A member with sub-agents, free slots or row buttons has a second line under its name (memberSecond),
-   indented as its sub-agents are. */
-.tree .member { padding: 1px 4px; margin: 0 -4px; border-radius: 5px; outline-offset: -2px; }
+/* Under the first line: the member's status, one line of it (memberStatus; whole in the hover card,
+   memberHover), and the toggle of its sub-agents, each a line of its own. */
+.tree .member { padding: 4px; margin: 0 -4px; border-radius: 5px; outline-offset: -2px; }
+.tree .kids .kids .member { padding: 2px 4px; }
+.member .mstatus { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.member > .mstatus { margin-left: var(--under); font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.member .mstatus.stale { color: color-mix(in srgb, var(--yellow) 55%, var(--text)); }
+:root[data-palette="contrast"] .member .mstatus.stale { color: var(--yellow); }
+.tree .member > .msub { margin-left: var(--under); line-height: 20px; }
+.tree .member > .msub .fold { font-size: 12px; line-height: 18px; padding: 0 6px 0 0; border-color: transparent; background: none; }
+.tree .member > .msub .fold:hover { background: var(--hover); }
 .tree .member[data-card] { cursor: default; } .tree .member[data-card]:hover { text-decoration: none; }
 .tree .tmember[data-card] { cursor: pointer; }
-.tree .member > .msub { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; padding: 0 0 3px var(--indent); font-size: 11.5px; color: var(--muted); }
-.tree .member > .msub .capacity { font-size: 11.5px; margin: 0; }
-.tree .member > .msub .fold { font-size: 11.5px; }
 /* The button that opens the member's terminal card: outlined; while the card is open its glyph has the
    accent colour and its border half of it, and the contrast palette adds a line under the glyph. */
 .topen { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; box-sizing: border-box;
@@ -463,9 +453,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 :root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }
 .topen:hover, .topen.on:hover { border-color: var(--accent); color: var(--accent); }
 .topen .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
-.tree .member .rolename { font-size: 12px; color: var(--muted); white-space: nowrap; }
-.tree .member .age { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
-.capacity { color: color-mix(in srgb, var(--green) 65%, var(--text)); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
+.tree .member .age { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
 
@@ -949,20 +937,17 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .hrow:last-child::after { height: 27px; }
 
   /* Team roster: large legible names and status lines. */
-  .tree { padding: 10px 14px 12px; --indent: 14px; --elbow: 16px; --fold-elbow: 22px; }
-  /* A line with a 44 px button (a member's terminal, the asleep toggle) has its middle lower. */
-  .kids > li:has(> .tmember, > .asleepfold)::before, .kids > li:has(> .tmember, > .asleepfold)::after { --elbow: 25px; }
-  .teamnode + .teamnode { margin-top: 12px; }
+  .tree { padding: 10px 14px 12px; --indent: 14px; --under: 8px; --elbow: 26px; }
+  .kids .kids { --elbow: 17px; }
+  .tree .tshells { padding-top: 14px; }
+  .teamnode + .teamnode { margin-top: 20px; }
   .team { font-size: 13px; padding: 4px 0 6px; }
-  .member { padding: 7px 0 9px; }
-  .member .line { flex-wrap: wrap; gap: 4px 8px; min-height: 26px; }
+  .tree .member > .line { min-height: 44px; } .tree .kids .kids .member > .line { min-height: 26px; }
   .member .name { font-size: 16.5px; }
-  .tree .line > .rolename { display: none; }  /* a narrow page gives up the role */
-  .member .rolename, .member .cli, .member .age { font-size: 13.5px; }
+  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 44px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
-  .tree .member { padding: 3px 4px; }
-  .tree .member > .msub, .tree .member > .msub .capacity { font-size: 13.5px; } .tree .member > .msub .fold { font-size: 14px; }
+  .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
   #card .mh-head { font-size: 16.5px; } #card .mh-head .mh-role, #card .mh-cli { font-size: 13.5px; }
   #card .mh-state .state, #card .mh-status { font-size: 15px; } #card .mh-label { font-size: 12px; }
@@ -1041,8 +1026,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .taddbtn:hover, .taddbtn.on { border-color: var(--accent); color: var(--accent); }
 .taddbtn.bad { border-color: var(--red); color: var(--red); }
 .taddbtn .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
-.teamhead { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.teamhead > .team { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.teamhead { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 2px 8px; border-radius: 5px; background: color-mix(in srgb, var(--text) 8%, var(--panel)); }
+.teamhead > .team { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.teamhead > .tcount { flex: none; margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 /* Add member: a popup, as it is seldom used (the Model card's frame). */
 #addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -1205,11 +1191,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmember:hover { background: var(--hover); }
 .tmark { font-size: 11px; color: var(--faint); } .tmark.on { color: var(--accent); }
 /* A member whose CLI does not run: dimmed, its Start as it is. */
-.tmember.asleep > .line > :not(.topen) { opacity: .5; }
-.tmember .tnote { position: relative; padding: 0 0 4px var(--indent); }
+.tmember.asleep > .line > :not(.mend), .tmember.asleep > .line .age { opacity: .5; }
+/* Its Remove, asking once more, names the member and needs the room of its neighbours. */
+.tmember .line:has(.tstart.armed) :is(.age, .tstart:not(.armed)) { display: none; }
+.tmember .tnote { padding: 0 0 4px var(--under); }
 .tnote:empty { display: none; }
 /* A managed team's plain shells, the last item of its list: an entry per shell (none: no item). */
-.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px; }
+.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 0 2px; }
 .tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .tshellent:hover { border-color: var(--accent); }
 .tcard .x.armed { color: var(--red); font-size: 12px; }
@@ -3398,28 +3386,42 @@ function limitFigure(limits) {
   const l = limitTop(limits);
   return l ? el("span", { class: ("limit " + limitClass(l)).trim(), title: "account limits: " + limits.map(limitText).join("; "), text: limitText(l) }) : null;
 }
-// The roster's mark beside the level, only from 80 %.
+// The roster's mark after a member's phrase, only from 80 %.
 function limitMark(limits) {
   const l = limitTop(limits), cls = l && limitClass(l);
   return cls ? el("span", { class: "limitmark " + cls, role: "img", "aria-label": "account limit: " + limitText(l), text: "▲" }) : null;
 }
-// A roster entry's line, as its parts: `fold` is the entry's toggle for its sub-agents, or null when
-// it shows none. A managed member that never joined has no msg state, model level or last seen.
-//
-// The roster is one grid: every member's first line has the same cells in the same columns (name with
-// the status dot after it, role, model, level, and when it was last seen), so they align down the
-// card; a sub-agent is a row of the same grid, its name indented, and the last cell is the button that opens the member's
-// terminal card (memberOpen), empty for a member without one. The CLI's name is not here: it is in
-// the header of the member's terminal card (termHeaderLine) and in the hover card (memberHover),
-// which also has what the cells' tooltips had: the cells have none.
+// A roster entry, line by line: the first has the name with the status dot, a phrase (memberPhrase), and
+// at the right end (`mend`) the free slots, when the member was last seen and the button that opens its
+// terminal card (memberOpen). Under it a member's status, one line of it, and the toggle of its
+// sub-agents (`fold`, null when it shows none). A sub-agent (`parent`: its parent's row) is one line,
+// its name less the parent's, its status in the phrase, no cell for a button. No level is here but
+// the free slots', and not the CLI's name or a standby note: they are in the hover card (memberHover). A managed member
+// that never joined has no msg state or last seen.
 function memberCliText(r) {
-  return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "");
+  return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "");
 }
-function memberModel(r) {
-  return el("span", { class: "mmodel" }, r.model ? el("span", { text: shortModel(r.model) }) : null);
+// A member's free slots: by level as its chip and its row's accessible name say them, `free L6=1, L4=2`,
+// highest first, "" without any; and their number, for the team's heading.
+function memberFreeChip(r) {
+  const levels = Object.entries(r.free_levels || {}).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]);
+  return levels.length ? "free " + levels.map(([l, n]) => `L${l}=${n}`).join(", ") : "";
 }
-function memberLevel(r, c) {
-  return el("span", { class: "mlevel" }, r.level != null ? "L" + r.level : null, c ? limitMark(c.limits) : null);
+function memberFree(r) {
+  return Object.values(r.free_levels || {}).reduce((a, n) => a + (n > 0 ? n : 0), 0);
+}
+// A member's status for its row; "" for one that says only that it waits.
+function memberStatusText(r) {
+  const text = (r.status || "").trim();
+  return /^(?:on standby|standby|standing by|listening|waiting|[\s.,;:!…·–—-])*$/i.test(text) ? "" : text;
+}
+function memberStatus(r, tag) {
+  const text = memberStatusText(r);
+  return text ? el(tag, { class: "mstatus" + (r.stale_min != null ? " stale" : ""), text }) : null;
+}
+function memberPhrase(r, parent) {
+  const words = [!parent && r.role && r.role !== "member" ? r.role : null, r.model ? shortModel(r.model) : null, parent ? memberStatus(r, "span") : null].filter(Boolean);
+  return el("span", { class: "mphrase" }, words.length ? el("span", {}, words.flatMap((w, i) => i ? [" · ", w] : [w])) : null);
 }
 // The status dot: its colour is the member's state; a red dot for a CLI that is down, a yellow ring
 // for a status older than the work, a yellow dot while its CLI waits for an answer in the terminal.
@@ -3430,11 +3432,9 @@ function memberDot(r, needsYou) {
   return el("span", { class: memberDotClass(r, needsYou) }, el("i"),
     r.state === "not joined" ? el("span", { class: "faint", text: r.state }) : null);
 }
-function memberName(r) {
-  return nameToken(r.agent, { class: "name" }, "b");
-}
-function memberRole(r) {
-  return el("span", { class: "rolename", text: r.role && r.role !== "member" ? r.role : "" });
+function memberName(r, parent) {
+  const short = parent && r.agent.startsWith(parent.agent + ".") ? r.agent.slice(parent.agent.length) : r.agent;
+  return nameToken(short, { class: "name", title: r.agent }, "b");
 }
 function memberSeen(r) {
   return r.age_s != null ? el("span", { class: "num faint age", text: age(r.age_s) }) : null;
@@ -3451,23 +3451,20 @@ function memberOpen(c) {
   b._open = c.id;
   return b;
 }
-function memberParts(r, needsYou, c) {
-  return [el("span", { class: "mname" }, memberName(r), memberDot(r, needsYou)), memberRole(r), memberModel(r), memberLevel(r, c),
-    memberSeen(r) || el("span", { class: "age" }), memberOpen(c)];
+// `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
+function memberParts(r, needsYou, c, parent, more) {
+  const free = parent || more ? "" : memberFreeChip(r);
+  return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits) : null,
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", text: free }) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
-// A member's second line, under its name, only when it has something for it: the toggle of its
-// sub-agents (`fold`), its free slots by level and a standby note, and an asleep managed member's
-// Start and Remove (`more`). The name's cell holds the name and its dot, so no button squeezes it.
-function memberSecond(r, fold, more) {
-  const free = r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
-    text: r.capacity.replace(/,(?=L)/g, " ") }) : null;
-  const kids = [fold, free, more].flat().filter(Boolean);
-  return kids.length ? el("div", { class: "msub" }, kids) : null;
+// The lines under a member's first.
+function memberUnder(r, fold, oneLine) {
+  return [oneLine ? null : memberStatus(r, "div"), fold ? el("div", { class: "msub" }, fold) : null];
 }
 // The whole line as text: the row's accessible name.
 function memberLineText(r) {
   return [r.agent, r.role && r.role !== "member" ? r.role : "", r.state, memberCliText(r), r.age_s != null ? "seen " + age(r.age_s) + " ago" : "",
-    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", r.capacity || "", r.status || ""]
+    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFreeChip(r), r.status || ""]
     .filter(Boolean).join(" · ");
 }
 // What every row has: its hover card (memberHover) after 150 ms of hover, on keyboard focus and, on
@@ -3483,9 +3480,9 @@ function memberRowAttrs(r, c, s, whole) {
       else if (c && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); termShow(c); }
     } };
 }
-function memberEntry(r, fold, s) {
+function memberEntry(r, fold, s, parent) {
   return el("div", { class: "member", ...memberRowAttrs(r, null, s, memberLineText(r)) },
-    el("div", { class: "line" }, memberParts(r, false, null)), memberSecond(r, fold, null));
+    el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
 // level as three small words, and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
@@ -3520,15 +3517,15 @@ function termDot(c) {
   f.dot.replaceChildren(el("span", { class: cls, title: said, role: "img", "aria-label": said }, el("i")));
 }
 // A managed member's entry (`c`, its terminal card): the roster's line with the button of its terminal
-// card (marked while the card is open); under it, while it is asleep, Start and Remove, and a note
-// from its controls. A click on the row opens its terminal card or brings it into view (termShow), as
+// card (marked while the card is open); asleep, one line with Start and Remove; under it a note from
+// its controls. A click on the row opens its terminal card or brings it into view (termShow), as
 // the button does; on touch the row's tap shows the hover card and the button opens the terminal.
 function managedEntry(c, r, fold, s) {
   const whole = [memberLineText(r), c.runHost ? `on ${c.runHost}` : "", c.sess ? "session " + c.sess[0] : ""].filter(Boolean).join(" · ");
   return el("div", { class: "member tmember" + (c.asleep ? " asleep" : "") + (c.open ? " is-open" : ""),
       ...memberRowAttrs(r, c, s, whole), onclick: () => { if (!isTouch) termShow(c); } },
-    el("div", { class: "line" }, memberParts(r, Boolean(c.chatWaiting), c)),
-    memberSecond(r, fold, c.asleep ? [c.rowStart, c.rowRemove] : null), c.rowNote);
+    el("div", { class: "line" }, memberParts(r, Boolean(c.chatWaiting), c, null, c.asleep ? [c.rowStart, c.rowRemove] : null)),
+    memberUnder(r, fold, c.asleep), c.rowNote);
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
 // member's item at the top level, by key.
@@ -3583,7 +3580,7 @@ function renderRoster(s) {
   const toggles = new Map(), rows = new Map();
   const card = n => cardOf.get(n.r) || null;
   // A member's nodes in its item: its entry and its sub-agents' branch.
-  const item = n => {
+  const item = (n, parent) => {
     const key = n.r.agent_key, c = card(n);
     let b = null;
     if (n.kids.length) {
@@ -3595,13 +3592,13 @@ function renderRoster(s) {
       b._fold = key;
       toggles.set(key, b);
     }
-    const e = c ? managedEntry(c, n.r, b, s) : memberEntry(n.r, b, s);
+    const e = c ? managedEntry(c, n.r, b, s) : memberEntry(n.r, b, s, parent);
     e._row = c ? c.id : key;
     rows.set(e._row, e);
     return [e, subtree(n)];
   };
-  const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null;
-  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, ...item(n))));
+  const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n) : null;
+  const branch = p => el("ul", { class: "kids" }, p.kids.map(n => el("li", {}, ...item(n, p.r))));
   // A rebuild keeps the keyboard focus on the toggle, the row or the row's terminal button that had it.
   const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
   const focusRow = a && a._row != null ? [a._row, false] : a && a._open != null ? [a._open, true] : null;
@@ -3619,7 +3616,7 @@ function renderRoster(s) {
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
       const label = nameToken(t || "(no team)", { class: "team" }, "div");
-      return { node: el("div", { class: "teamnode" }), label, head: el("div", { class: "teamhead" }, label), list: el("ul", { class: "kids" }) };
+      return { node: el("div", { class: "teamnode" }), label, count: el("span", { class: "tcount" }), head: el("div", { class: "teamhead" }, label), list: el("ul", { class: "kids" }) };
     });
     const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
     let fold = [];
@@ -3636,7 +3633,10 @@ function renderRoster(s) {
     }
     const shells = teamShells(t, tn);
     setChildren(tn.list, [...awake.map(li), ...fold, shells && shells.row]);
-    setChildren(tn.head, [tn.label]);
+    // The heading counts the team's members and the free slots its rows show.
+    const free = awake.reduce((a, n) => a + memberFree(n.r), 0);
+    tn.count.textContent = `${list.length} member${list.length === 1 ? "" : "s"}` + (free ? ` · ${free} free` : "");
+    setChildren(tn.head, [tn.label, tn.count]);
     setChildren(tn.node, [tn.head, tn.list]);
     return tn.node;
   }));
