@@ -63,6 +63,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_chat_transcript_is_as_wide_as_its_card(self) -> None:
         subprocess.run(["node", "-e", CHAT_WIDTH_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
+    def test_new_below_pill_click_reaches_the_end(self) -> None:
+        subprocess.run(["node", "-e", NEW_BELOW_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
     def test_question_card_table_is_as_wide_as_its_card(self) -> None:
         subprocess.run(["node", "-e", QUESTION_TABLE_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
 
@@ -120,6 +123,61 @@ const turns = {
     const [words, columns] = seen.filter(s => s.table).map(s => s.table);
     assert.ok(words.content <= words.width, "a table's cells wrap: " + JSON.stringify(words));
     assert.ok(columns.content > columns.width, "a table too wide to wrap scrolls in its own box: " + JSON.stringify(columns));
+  } finally { await browser.close(); server.close(); }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+NEW_BELOW_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http"), fs = require("node:fs"), path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(() => {
+      const c = { name: "M", view: "chat", chatAvailable: true, chatStick: true, chatEvents: [], chatResults: Object.create(null), chatQueued: [] };
+      termChatMount(c);
+      c.chatPane.hidden = false;
+      const card = el("section", { class: "tcard" }, el("div", { class: "cbody" }, c.chatPane));
+      card.style.cssText = "position: fixed; left: 0; top: 0; width: 560px; height: 500px; z-index: 100";
+      c.chatPane.style.height = "500px";
+      document.querySelector("main").append(card);
+      c.chatEvents = Array.from({ length: 60 }, (_, i) => ({ kind: "user", text: "message " + i }));
+      termChatRenderAll(c);
+      window.card = c;
+    });
+    // A real press and release at several places across the pill: each one reaches the end.
+    for (const at of [0.08, 0.3, 0.5, 0.7, 0.92]) {
+      await page.evaluate(() => { const c = window.card; c.chatLog.scrollTop = 0; });
+      await page.waitForFunction(() => window.card.chatStick === false);
+      await page.evaluate(() => termChatGrew(window.card, 3));
+      const box = await page.locator(".tchat-pill").boundingBox();
+      await page.mouse.move(box.x + box.width * at, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(150);
+      await page.mouse.up();
+      const after = await page.evaluate(() => {
+        const log = window.card.chatLog;
+        return { gap: log.scrollHeight - log.scrollTop - log.clientHeight, height: log.scrollHeight - log.clientHeight, pill: window.card.chatPill.hidden };
+      });
+      assert.ok(after.height > 200, "the transcript scrolls: " + JSON.stringify(after));
+      assert.ok(after.gap <= 1 && after.pill, `a click at ${at} of the pill reaches the end: ${JSON.stringify(after)}`);
+    }
   } finally { await browser.close(); server.close(); }
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
 """
