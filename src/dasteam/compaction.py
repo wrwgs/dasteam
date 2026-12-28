@@ -440,28 +440,8 @@ def _render_waiting_section(store: Any, agent_key: str, topics: list[str], role:
     # Strictly ids, kinds, states, and subjects/titles ONLY. NEVER read or emit message bodies.
     wanted = [m for m in unread_msgs if str(m.get("kind") or "") in _WAITING_KINDS]
     items: list[tuple[int, str, str, str]] = []
-    seen_ids: set[int] = set()
     for m in (wanted if wanted else unread_msgs):
-        mid = int(m["id"])
-        seen_ids.add(mid)
-        items.append((mid, _safe_title(m.get("kind"), limit=32), "unread", _safe_title(m.get("subject"))))
-
-    # Also include read-but-unacked requests/reviews/questions/tasks (ids, kinds, states, titles only).
-    try:
-        unacked = store.unacked_messages(
-            agent=agent_key,
-            topics=topics,
-            kinds=sorted(_WAITING_KINDS),
-            limit=20,
-        )
-    except Exception:
-        unacked = []
-    for m in unacked:
-        mid = int(m["id"])
-        if mid in seen_ids:
-            continue
-        seen_ids.add(mid)
-        items.append((mid, _safe_title(m.get("kind"), limit=32), "unacked", _safe_title(m.get("subject"))))
+        items.append((int(m["id"]), _safe_title(m.get("kind"), limit=32), "unread", _safe_title(m.get("subject"))))
 
     lines: list[str] = ["Waiting on you:"]
     if not items:

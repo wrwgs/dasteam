@@ -82,7 +82,6 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
             "add_team_rule",
             "drop_team_rule",
             "team_rules_history",
-            "unacked_messages",
             "update_compaction_restore",
         ):
             self.assertIn(method, ALLOWED_RPC_METHODS)
@@ -277,7 +276,7 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
         self.assertIn("Read full: `msg team mission`", block)
         self.assertIn("Read full: `msg team rules`", block)
 
-    def test_waiting_includes_read_but_unacked_without_body(self) -> None:
+    def test_waiting_lists_unread_only_not_read_unacked(self) -> None:
         self._join(agent="Alice", sid="sess-alice", role="developer", cli="claude")
         self._join(agent="Arch", sid="sess-arch", role="architect", cli="claude")
         t = self.store.add_task(topic="dasteam", title="Review task", assigner="Arch", owner="Alice")
@@ -293,8 +292,8 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
         # Advance cursor so it is no longer unread, but do NOT ack it.
         self.store.check_inbox(agent="Alice", topics=["dasteam"], mode="direct", session_id="sess-alice", mark_read=True)
         block = build_restore_block(self.store, self.config, session_id="sess-alice", cli="claude")
-        self.assertIn(f"#{msg['id']} [request/unacked]", block)
-        self.assertIn("Please review PR #99", block)
+        self.assertNotIn(f"#{msg['id']}", block)
+        self.assertNotIn("Please review PR #99", block)
         self.assertNotIn("SUPER_SECRET_BODY_DO_NOT_LEAK", block)
 
     def test_msg_team_mission_rules_cli_history_broadcast_and_join(self) -> None:

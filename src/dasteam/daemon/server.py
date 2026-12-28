@@ -81,7 +81,6 @@ ALLOWED_RPC_METHODS = frozenset({
     "add_team_rule",
     "drop_team_rule",
     "team_rules_history",
-    "unacked_messages",
     "route_recipients",
     "agent_states",
     "approve_job",
