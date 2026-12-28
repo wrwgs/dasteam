@@ -1876,16 +1876,17 @@ function layoutFind(rec, id) {
 function layoutIds(rec) {
   return [...new Set([...rec.cols.flatMap(c => c.cards.map(x => x.id)), ...Object.keys(rec.places), ...rec.open])];
 }
-// The default arrangement of the cards shown (`shown`, ids): the Team card (LAYOUT_PLACED) and every
-// palette card closed; without the Team card, which holds the palette, every card shown, in
-// LAYOUT_DEFAULT's columns. A column left empty is dropped; the columns share the page's `width` (its
-// width less its scrollbar) to the pixel, each at least a new column's.
+// The default arrangement of the cards shown (`shown`, ids): the Team card (LAYOUT_PLACED) at half the
+// page width (leaving room for a second column from the palette) and every palette card closed; without
+// the Team card, which holds the palette, every card shown, in LAYOUT_DEFAULT's columns. A column left
+// empty is dropped; each column is at least a new column's width.
 function layoutDefault(shown, width) {
   const team = shown.includes("team"), placed = team ? LAYOUT_PLACED : LAYOUT_DEFAULT;
   const closed = team ? LAYOUT_DEFAULT.flat().filter(id => !LAYOUT_PLACED.flat().includes(id)) : [];
   const cols = placed.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
-  const room = width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP, n = Math.max(1, cols.length);
-  const each = i => Math.floor(room / n) + (i < room % n ? 1 : 0);
+  const n = Math.max(1, cols.length), half = team && n === 1;
+  const room = width - LAYOUT_PAD - (half ? LAYOUT_GAP : (n - 1) * LAYOUT_GAP);
+  const each = i => half ? Math.floor(room / 2) : Math.floor(room / n) + (i < room % n ? 1 : 0);
   return { v: 2, next: cols.length, places: {}, open: [],
            cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each(i)), cards: ids.map(id => ({ id, h: null })) })),
            ...(closed.length ? { closed } : {}) };
@@ -7664,6 +7665,8 @@ function termChatIcon(name, size) {
     command_output: [["path", { d: "M15 5L9 19" }]],
     system_reminder: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v5M12 8h.01" }]],
     team_mail: [["rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }], ["path", { d: "M3 8l9 6 9-6" }]],
+    compaction: [["path", { d: "M4 7h16M4 17h16" }], ["path", { d: "M12 3v4M9 5l3 2 3-2" }], ["path", { d: "M12 21v-4M9 19l3-2 3 2" }]],
+    compaction_restore: [["path", { d: "M3 12a9 9 0 1 0 3-6.7L3 8" }], ["path", { d: "M3 3v5h5" }]],
     interrupted: [["rect", { x: "7", y: "7", width: "10", height: "10", rx: "1.5" }]],
     xml: [["path", { d: "M8 7l-5 5 5 5M16 7l5 5-5 5" }]],
     note: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v5M12 8h.01" }]],
@@ -8244,17 +8247,34 @@ function termChatUpgradeMarkdown(c) {
   if (c.chatPane && !c.chatPane.hidden) termChatRenderAll(c);
 }
 // One harness record as one grey line: icon, label, its one line, a rule and the time. A click opens
-// its detail, where it has one.
+// its detail, where it has one. Compaction notices format as "Context compacted · HH:MM · X.X KB".
+function termChatByteLen(text) {
+  if (!text) return 0;
+  return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text).length : String(text).length;
+}
+function termChatFormatKB(nbytes) {
+  return typeof nbytes === "number" && nbytes > 0 ? (nbytes / 1024).toFixed(1) + " KB" : "";
+}
+function termChatCompactionLabel(ev, detail) {
+  const clock = termChatClock(ev.ts);
+  const nbytes = typeof ev.bytes === "number" && ev.bytes >= 0 ? ev.bytes : termChatByteLen(detail);
+  const kb = nbytes > 0 ? termChatFormatKB(nbytes) : String(ev.summary || "");
+  return ["Context compacted", clock, kb].filter(Boolean).join(" · ");
+}
 function termChatBuildNotice(c, ev, idx) {
   const kind = ev.notice_kind ? String(ev.notice_kind) : "";
-  const label = String(ev.label || ev.text || "");
+  const isCompact = kind === "compaction";
   const detail = String(ev.detail || "");
+  const label = isCompact ? termChatCompactionLabel(ev, detail) : String(ev.label || ev.text || "");
+  const summary = isCompact ? "" : String(ev.summary || "");
+  const rightTime = isCompact ? "" : termChatClock(ev.ts);
   const ico = el("span", { class: "tchat-ico" });
   termChatSetIcon(ico, kind || "note");
-  const sumEl = el("span", { class: "tchat-notice-sum", text: String(ev.summary || "") });
-  const parts = [ico, el("span", { class: "tchat-notice-label", text: label }), sumEl,
-    el("span", { class: "tchat-notice-rule", "aria-hidden": "true" }), el("span", { class: "tchat-notice-time", text: termChatClock(ev.ts) })];
-  const note = { ev, idx, sumEl, detailEl: el("pre", { class: "tchat-pre tchat-notice-detail", text: detail, hidden: true }), line: null, node: null };
+  const labelEl = el("span", { class: "tchat-notice-label", text: label });
+  const sumEl = el("span", { class: "tchat-notice-sum", text: summary });
+  const parts = [ico, labelEl, sumEl,
+    el("span", { class: "tchat-notice-rule", "aria-hidden": "true" }), el("span", { class: "tchat-notice-time", text: rightTime })];
+  const note = { ev, idx, labelEl, sumEl, detailEl: el("pre", { class: "tchat-pre tchat-notice-detail", text: detail, hidden: true }), line: null, node: null };
   note.detailEl.hidden = true;
   note.line = el("button", { type: "button", class: "tchat-notice-line", "aria-expanded": "false", onclick: () => termChatToggleNotice(c, note) }, ...parts);
   note.node = el("div", { class: "tchat-notice" }, note.line, note.detailEl);
@@ -8592,6 +8612,7 @@ function termChatRenderAll(c) {
   c.chatGroups = [];
   c.chatToolGroup = null;
   c.chatLastCommand = null;
+  c.chatLastCompaction = null;
   const events = c.chatEvents || [];
   const nodes = [];
   // Team mail is merged in by its time. Mail older than the history's first event is left out with it.
@@ -8618,11 +8639,13 @@ function termChatAppendNode(c, ev, idx) {
   if (ev.kind === "user") {
     c.chatToolGroup = null;
     c.chatLastCommand = null;
+    c.chatLastCompaction = null;
     return termChatPathEl("div", { class: "tchat-user", role: "group", "aria-label": "You" }, String(ev.text || ""));
   }
   if (ev.kind === "assistant") {
     c.chatToolGroup = null;
     c.chatLastCommand = null;
+    c.chatLastCompaction = null;
     const body = termChatSafeMarkdown(ev.text);
     if (typeof qMdReady !== "undefined" && !qMdReady && typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
       loadQuestionMarkdown().then(() => termChatUpgradeMarkdown(c), () => {});
@@ -8632,6 +8655,7 @@ function termChatAppendNode(c, ev, idx) {
   if (ev.kind === "tool_call") {
     if (termChatCarriesMail(c, ev)) return null;
     c.chatLastCommand = null;
+    c.chatLastCompaction = null;
     if (!c.chatCalls) c.chatCalls = Object.create(null);
     if (!c.chatGroups) c.chatGroups = [];
     let group = c.chatToolGroup;
@@ -8673,8 +8697,22 @@ function termChatAppendNode(c, ev, idx) {
       }
       return null;
     }
+    if (ev.notice_kind === "compaction" && c.chatLastCompaction && !c.chatLastCompaction.detailEl.textContent) {
+      const det = String(ev.detail || "");
+      const prev = c.chatLastCompaction;
+      if (det) {
+        const merged = { ...prev.ev, ...ev, ts: typeof prev.ev.ts === "number" ? prev.ev.ts : ev.ts };
+        prev.ev = merged;
+        prev.detailEl.textContent = det;
+        if (prev.labelEl) prev.labelEl.textContent = termChatCompactionLabel(merged, det);
+        termChatNoticeSync(c, prev);
+      }
+      c.chatLastCompaction = det ? null : prev;
+      return null;
+    }
     const note = termChatBuildNotice(c, ev, idx);
     c.chatLastCommand = ev.notice_kind === "command" ? note : null;
+    c.chatLastCompaction = ev.notice_kind === "compaction" ? note : null;
     return note.node;
   }
   return null;
@@ -8862,6 +8900,7 @@ function termChatReset(c) {
   c.chatGroups = [];
   c.chatToolGroup = null;
   c.chatLastCommand = null;
+  c.chatLastCompaction = null;
   c.chatOpenGroups = new Set();
   c.chatOpenCalls = new Set();
   c.chatOpenNotices = new Set();
