@@ -322,7 +322,7 @@ class TestRemote(StoreCase):
         self.assertEqual(self.poll(), 1)
         argv, timeout_s, cap = self.ssh[0]
         self.assertEqual((argv[0], argv[-2], shlex.split(argv[-1]), timeout_s, cap),
-                         ("ssh", "box", ["dasteam", "managed", "limits", "--cli", "claude"], 30.0, 1 << 20))
+                         ("ssh", "box", ["dasteam", "managed", "limits", "--cli", "claude"], 60.0, 1 << 20))
         self.assertTrue({"BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5"} <= set(argv))
         self.assertEqual(self.stored(), {("h1", "claude"): [row("week", 10.0)], ("box", "claude"): [row("week", 60.0)]})
         self.assertEqual([self.poll(30), self.poll(270)], [0, 1])  # its own reading does not hold it back

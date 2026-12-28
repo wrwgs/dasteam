@@ -90,8 +90,8 @@ SSH_DIRS_TIMEOUT_S = 10.0
 SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
 SSH_READ_MAX_BYTES = 16 << 20  # a 10 MiB image in base64, or a 1 MiB file with every byte escaped
 DIR_LIST_MAX = 200  # directory names one listing returns
-# `dasteam managed limits` on an execution host: its CLI has `LIMITS_TIMEOUT_S` (20 s) there.
-SSH_LIMITS_TIMEOUT_S = 30.0
+# `dasteam managed limits` on an execution host: its CLI has `LIMITS_TIMEOUT_S` (45 s) there.
+SSH_LIMITS_TIMEOUT_S = 60.0
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
 # How long `add` waits for a running member to come between turns before it gives up.

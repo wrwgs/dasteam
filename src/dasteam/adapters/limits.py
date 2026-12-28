@@ -24,7 +24,7 @@ from typing import Any
 from .base import without_agent_identity
 from .screen import sanitize_line
 
-LIMITS_TIMEOUT_S = 20.0
+LIMITS_TIMEOUT_S = 45.0
 # What one CLI's answer may hold: windows kept, and the length of a window's or scope's name.
 LIMITS_MAX = 20
 NAME_MAX = 40
