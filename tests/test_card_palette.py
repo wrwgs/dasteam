@@ -25,13 +25,19 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 const konst = name => pick(new RegExp("^const " + name + " = .*$", "m"));
-eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "CARD_PALETTE", "layoutClosed"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
+eval(["CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "layoutCopy", "layoutColMin", "layoutColWidth", "CARD_PALETTE", "layoutClosed"].map(n => konst(n).replace("const", "var")).join("\n") + "\n"
      + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutOnPage", "layoutPage", "layoutReconcile", "layoutMove", "layoutInsertColumn", "layoutAddColumn", "layoutMoveColumn", "layoutOpen",
         "layoutReset", "layoutLoad", "layoutClose", "layoutPlace", "layoutPlaceDefault", "paletteButtons"].map(fn).join("\n")
      + "\nglobalThis.L = { layoutDefault, layoutReconcile, layoutMove, layoutAddColumn, layoutMoveColumn, layoutOpen, layoutReset, layoutLoad, layoutClose, layoutPlace, layoutPlaceDefault, paletteButtons, layoutPage, CARD_PALETTE };");
 const ALL = ["team", "queue", "machines", "prs", "messages", "tasks", "alerts"], HAS = new Set(ALL);
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const flat = () => 0;
+// An arrangement in two columns that share the page's width: what the tests below change.
+const twoColumns = (shown, width) => {
+  const cols = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]].map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
+  const room = width - 32 - (cols.length - 1) * 14, n = cols.length;
+  return { v: 2, next: n, places: {}, open: [], cols: cols.map((ids, i) => ({ id: i, w: Math.max(340, Math.floor(room / n) + (i < room % n ? 1 : 0)), cards: ids.map(id => ({ id, h: null })) })) };
+};
 // The cards the page shows of a record: those named, less the closed ones (layoutShown).
 const shown = rec => ALL.filter(id => !(rec.closed || []).includes(id));
 const settle = rec => L.layoutReconcile(rec, shown(rec), flat);
@@ -96,7 +102,7 @@ class TestCardPalette(unittest.TestCase):
 // Records as a browser saved them before the palette: the default, and one the user arranged (cards
 // moved and sized, a column added, a terminal card open, a card `[web] layout` did not name remembered).
 const before = [
-  L.layoutDefault(ALL, 1600),
+  twoColumns(ALL, 1600),
   { v: 2, next: 5, places: { prs: { col: 0, at: 2, h: 310 } }, open: ["term:t/ada"],
     cols: [{ id: 0, w: 700, cards: [{ id: "alerts", h: null }, { id: "team", h: 420 }, { id: "term:t/ada", h: 500 }] },
            { id: 3, w: 520, cards: [{ id: "queue", h: 260 }, { id: "machines", h: null }] },
@@ -118,7 +124,7 @@ assert.equal(JSON.stringify(settle(L.layoutLoad(JSON.stringify(before[0])))), JS
 
     def test_closing_a_card_takes_it_off_and_forgets_its_place(self) -> None:
         self.node(r"""
-let rec = L.layoutDefault(ALL, 1600);
+let rec = twoColumns(ALL, 1600);
 rec.cols[0].cards[1].h = 444;  // Queue, sized
 rec = L.layoutClose(rec, "queue");
 assert.deepEqual(cols(rec), [["team", "machines", "prs"], ["messages", "tasks", "alerts"]]);
@@ -133,17 +139,17 @@ assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
 for (const id of ["messages", "tasks", "alerts"]) rec = L.layoutClose(rec, id);
 assert.deepEqual([cols(rec), rec.closed], [[["team", "machines", "prs"]], ["queue", "messages", "tasks", "alerts"]]);
 // A card hidden by `[web] layout` and then closed has no last place either.
-rec = L.layoutReconcile(L.layoutDefault(ALL, 1600), ALL.filter(id => id !== "prs"), flat);
+rec = L.layoutReconcile(twoColumns(ALL, 1600), ALL.filter(id => id !== "prs"), flat);
 assert.ok(rec.places.prs);
 assert.deepEqual(L.layoutClose(rec, "prs").places, {});
 // A saved record names as closed only palette cards that are not placed.
-const odd = L.layoutLoad(JSON.stringify({ ...L.layoutDefault(ALL, 1600), closed: ["team", "queue", "nope", "term:t/ada"] }));
+const odd = L.layoutLoad(JSON.stringify({ ...twoColumns(ALL, 1600), closed: ["team", "queue", "nope", "term:t/ada"] }));
 assert.ok(!("closed" in odd));
 """)
 
     def test_a_card_dropped_at_a_line_lands_there(self) -> None:
         self.node(r"""
-let rec = L.layoutClose(L.layoutClose(L.layoutDefault(ALL, 1600), "queue"), "tasks");
+let rec = L.layoutClose(L.layoutClose(twoColumns(ALL, 1600), "queue"), "tasks");
 // In a column, at the place of the line: before the card at that position among those on the page.
 rec = L.layoutPlace(rec, "queue", 1, 1, shown(rec));
 assert.deepEqual(cols(rec), [["team", "machines", "prs"], ["messages", "queue", "alerts"]]);
@@ -186,7 +192,7 @@ assert.deepEqual(L.layoutPlace(closed, "machines", 77, 0, shown(closed)), closed
 
     def test_a_click_adds_the_card_right_of_the_team_card(self) -> None:
         self.node(r"""
-let rec = L.layoutClose(L.layoutDefault(ALL, 1600), "prs");
+let rec = L.layoutClose(twoColumns(ALL, 1600), "prs");
 // On top of the column right of the Team card's column.
 rec = L.layoutPlaceDefault(rec, "prs", shown(rec));
 assert.deepEqual(cols(rec), [["team", "queue", "machines"], ["prs", "messages", "tasks", "alerts"]]);
@@ -196,25 +202,26 @@ rec = L.layoutClose(rec, "queue");
 rec = L.layoutPlaceDefault(rec, "queue", shown(rec));
 assert.deepEqual(cols(rec), [["machines"], ["team", "prs", "messages", "tasks", "alerts"], ["queue"]]);
 // The column right of it on the page: one that holds only a terminal card of a team not shown is passed over.
-rec = L.layoutDefault(ALL, 1600);
+rec = twoColumns(ALL, 1600);
 rec.cols.splice(1, 0, { id: 7, w: 660, cards: [{ id: "term:other/bob", h: null }] });
 rec.open = ["term:other/bob"]; rec.next = 8;
 rec = L.layoutClose(rec, "tasks");
 rec = L.layoutPlaceDefault(rec, "tasks", shown(rec));
 assert.deepEqual(cols(rec), [["team", "queue", "machines", "prs"], ["term:other/bob"], ["tasks", "messages", "alerts"]]);
 // Team alone on the page: a new column.
-rec = L.layoutDefault(["team"], 1600);
+rec = twoColumns(["team"], 1600);
 rec.closed = ["queue"];
 assert.deepEqual(cols(L.layoutPlaceDefault(rec, "queue", ["team"])), [["team"], ["queue"]]);
 """)
 
-    def test_reset_layout_brings_every_card_back(self) -> None:
+    def test_reset_layout_leaves_the_team_card(self) -> None:
         self.node(r"""
-let rec = L.layoutClose(L.layoutClose(L.layoutDefault(ALL, 1600), "queue"), "alerts");
+let rec = L.layoutClose(L.layoutClose(twoColumns(ALL, 1600), "queue"), "alerts");
 rec = L.layoutReset(rec, ALL, 1600, flat);
-assert.deepEqual(cols(rec), [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts"]]);
-assert.ok(!("closed" in rec));
-// The button asks for all of them, not for those shown now.
+assert.deepEqual([cols(rec), rec.closed], [[["team"]], ALL.slice(1)]);
+assert.deepEqual(L.paletteButtons(rec, HAS).map(b => b.placed), ALL.slice(1).map(() => false), "every button adds its card");
+assert.deepEqual(cols(L.layoutPlaceDefault(rec, "queue", ["team"])), [["team"], ["queue"]]);
+// The button asks with every card the settings name, not only those shown now.
 assert.ok(pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m).includes("layoutReset(r, layoutShown({ ...r, closed: [] }),"));
 """)
 
@@ -222,7 +229,7 @@ assert.ok(pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/
         self.node(r"""
 // In the palette's order, with the card's name; Team has none.
 assert.deepEqual(L.CARD_PALETTE, [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"]]);
-const rec = L.layoutClose(L.layoutDefault(ALL, 1600), "tasks");
+const rec = L.layoutClose(twoColumns(ALL, 1600), "tasks");
 assert.deepEqual(L.paletteButtons(rec, new Set(["team", "queue", "tasks", "alerts"])),
                  [{ id: "queue", name: "Queue", placed: true }, { id: "tasks", name: "Tasks", placed: false }, { id: "alerts", name: "Alerts", placed: true }]);
 """)
@@ -231,7 +238,7 @@ assert.deepEqual(L.paletteButtons(rec, new Set(["team", "queue", "tasks", "alert
         self.node(r"""
 const layoutHas = new Set(ALL), sections = Object.fromEntries(ALL.map(id => [id, new Node("section")]));
 const cardNode = id => sections[id];
-let rec = L.layoutClose(L.layoutDefault(ALL, 1600), "tasks"), updates = 0;
+let rec = L.layoutClose(twoColumns(ALL, 1600), "tasks"), updates = 0;
 const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); updates++; paletteRender(); };
 const setChildren = (box, nodes) => { box.children = nodes; };
 let dragged = null;
@@ -390,7 +397,7 @@ assert.equal(listeners.length, 0);
 
     def test_a_card_dropped_at_a_gap_starts_a_column_there(self) -> None:
         self.node(r"""
-let rec = L.layoutDefault(["team", "machines", "messages", "alerts"], 1280);
+let rec = twoColumns(["team", "machines", "messages", "alerts"], 1280);
 const start = rec, layoutShown = r => shown(r), layoutChange = f => { rec = f(rec); }, PRESS_SLOP_PX = 4;
 eval(["cardButtonDrag", "layoutDragStart"].map(fn).join("\n"));
 const line = ids.layoutline, done = () => timers.splice(0).forEach(f => f());
@@ -428,7 +435,7 @@ for (const [x, y, want] of [[640, 190, [["team"], ["machines"], ["messages", "al
 
     def test_the_column_button_drags_a_new_column_to_a_gap(self) -> None:
         self.node(r"""
-let rec = L.layoutDefault(["team", "machines", "messages", "alerts"], 1280), said = [];
+let rec = twoColumns(["team", "machines", "messages", "alerts"], 1280), said = [];
 const start = rec, layoutChange = f => { rec = f(rec); }, showToast = t => said.push(t);
 const order = () => rec.cols.map(c => c.id), line = ids.layoutline, chip = ids.dragchip, done = () => timers.splice(0).forEach(f => f());
 const button = ids.addcol = new Node("button");
@@ -474,7 +481,7 @@ assert.deepEqual([order(), cols(rec), first.classList.contains("dragsrc")], [[1,
 
     def test_the_team_trees_buttons_drag_their_cards(self) -> None:
         self.node(r"""
-let rec = L.layoutDefault(ALL, 1600), spec = null, attached = [], rendered = 0, shownCard = null;
+let rec = twoColumns(ALL, 1600), spec = null, attached = [], rendered = 0, shownCard = null;
 const term = { cards: new Map() }, withOpen = r => [...shown(r), ...r.open];
 const cardButtonDrag = (ev, s) => { spec = s; }, termAttach = c => { c.open = true; attached.push(c.id); }, layoutApply = f => { rec = f(rec); };
 const layoutShown = withOpen, render = () => { rendered++; }, termShow = c => { shownCard = c.id; };
@@ -516,7 +523,7 @@ assert.ok(fn("layoutDragStart").includes('sec._cardId.startsWith("question:")'))
     def test_a_shell_dropped_at_a_line_goes_there_when_it_comes(self) -> None:
         self.node(r"""
 const snap = {}, layoutHas = new Set(ALL), fileCards = new Map(), term = { cards: new Map() }, ui = { topic: null };
-const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, layoutHeight = () => 0;
+const stored = { "dasteam-layout:all": JSON.stringify(twoColumns(ALL, 1280)) }, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null }, layoutHeight = () => 0;
 let plan = null;
 const applyLayout = p => { plan = p; }, layoutPhone = eval("(" + fn("layoutPhone").replace("function layoutPhone", "function") + ")");
 eval(konst("layoutKey") + "\n" + ["layoutShown", "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "layoutFit", "layoutUpdate"].map(fn).join("\n"));
@@ -547,7 +554,7 @@ assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue"]);  /
     def test_file_view_is_a_button_that_adds_a_card_every_time(self) -> None:
         self.node(r"""
 const layoutHas = new Set(ALL), term = { teams: [{ topic: "t", host: "box-a", members: [{ name: "Ada", cwd: "/w" }] }] };
-let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, updates = 0, added = [], dragged = null;
+let rec = twoColumns(ALL, 1600), snap = { token: "tok" }, updates = 0, added = [], dragged = null;
 const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); updates++; paletteRender(); };
 const setChildren = (box, nodes) => { box.children = nodes; };
 const fileViewAdd = (t, back) => { added.push([t, back]); }, cardButtonDrag = (ev, spec) => { dragged = spec; };
@@ -594,7 +601,7 @@ const layoutHas = new Set(ALL), termId = (topic, key) => `term:${topic}/${key}`;
 const teams = [{ topic: "t", host: "box-a.example", online: true, members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/r", host: "box-c" }], shells: [] },
                { topic: "u", host: "box-b", online: false, members: [], shells: [] }];
 const term = { teams, cards: new Map(), homes: new Map(), closedShells: new Set(), focusShell: null };
-let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null, forgot = [];
+let rec = twoColumns(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null, forgot = [];
 const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); paletteRender(); };
 const setChildren = (box, nodes) => { box.children = nodes; };
 const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; };
@@ -695,7 +702,7 @@ const layoutHas = new Set(ALL), termId = (topic, key) => `term:${topic}/${key}`;
 const teams = [{ topic: "u", host: "box-b", online: false, ssh_shells: false, members: [{ name: "Eve", cwd: "/r", host: "box-c" }], shells: [] },
                { topic: "t", host: "box-a", online: true, ssh_shells: true, members: [{ name: "Ada", cwd: "/w" }, { name: "Bob", cwd: "/r", host: "box-c" }], shells: [] }];
 const term = { teams, cards: new Map(), homes: new Map(), closedShells: new Set(), focusShell: null };
-let rec = L.layoutDefault(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null;
+let rec = twoColumns(ALL, 1600), snap = { token: "tok" }, dragged = null, posts = [], fail = null;
 const layoutRec = () => rec, layoutShown = shown, layoutChange = f => { rec = f(rec); paletteRender(); };
 const setChildren = (box, nodes) => { box.children = nodes; };
 const fileViewAdd = () => {}, cardButtonDrag = (ev, spec) => { dragged = spec; };
@@ -753,7 +760,7 @@ assert.deepEqual(state(), ["box-c terminal: u on box-b, which reaches box-c, is 
     def test_a_terminal_cards_files_button_drags_a_file_view_to_a_line(self) -> None:
         self.node(r"""
 const layoutHas = new Set(ALL), added = [];
-let rec = L.layoutDefault(ALL, 1600);
+let rec = twoColumns(ALL, 1600);
 const fileViewAdd = (t, back, from) => { added.push([t.col, t.at, back, from]); };
 eval(["layoutShown", "cardButtonDrag", "termFilesDrag"].map(fn).join("\n"));
 const ada = { id: "term:t/ada", name: "Ada", filesBtn: new Node("button") }, chip = ids.dragchip, line = ids.layoutline;
@@ -789,7 +796,7 @@ assert.match(fn("termCard"), /onclick: \(\) => openDir\(c, "", \{ anchor: c\.fil
     def test_the_prompt_button_drags_the_editor_to_a_line(self) -> None:
         self.node(r"""
 const layoutHas = new Set(ALL), fileCards = new Map(), term = { cards: new Map() };
-let rec = L.layoutDefault(ALL, 1600), updates = 0, opened = 0;
+let rec = twoColumns(ALL, 1600), updates = 0, opened = 0;
 const layoutApply = f => { rec = f(rec); }, layoutUpdate = () => { updates++; };
 const termPromptOpen = c => { opened++; c.prompt = c.prompt || {}; c.promptPane.hidden = false; }, termPromptSay = () => {}, clearTimeout = () => {};
 eval(konst("termPromptId") + "\n" + ["layoutShown", "layoutLeave", "cardButtonDrag", "termPromptDock", "termPromptUndock", "termPromptDrag", "termPromptClose"].map(fn).join("\n"));

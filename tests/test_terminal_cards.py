@@ -71,7 +71,7 @@ let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = (team, choice) => ({ team, choice, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
-eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutKey", "layoutState",
+eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "CARD_PALETTE", "termId", "layoutCopy", "layoutKey", "layoutState",
        "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "limitClass", "limitText", "limitTop", "limitFigure", "limitMark", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberOpen", "memberSecond", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
@@ -449,6 +449,7 @@ assert.deepEqual([attached.at(-1), s3.box.views, T.term.focusShell], ["h termina
 // Layout memory: a shell card's column, place and size are kept in the record and survive a reload,
 // which re-attaches every shell the host lists.
 let rec = layoutReconcile(T.layoutRec(), ["team", "queue", "messages", "term:t/_shell-1", "term:t/_shell-2", "term:t/_shell-3"], () => 0);
+rec.cols.push({ id: rec.next++, w: 340, cards: [] });
 rec = layoutMove(rec, "term:t/_shell-2", rec.cols[1].id, 0);
 rec = layoutSizeCard(rec, "term:t/_shell-2", 500);
 T.layoutState.rec = null; T.layoutState.rec = layoutLoad(JSON.stringify(rec));
@@ -542,6 +543,75 @@ assert.deepEqual([head(0).children.length, shellsOf(0), teamNode(0).children.len
 show({ token: "k", t: 10, roster: [row("Ada")], managed: [] });
 assert.equal(head(0).children.length, 1);
 })().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
+    def test_scripts_that_failed_to_load_are_loaded_again(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0], fn = n => pick(new RegExp("^(?:async )?function " + n + "\\(.*?^}", "ms"));
+let down = true;
+const tags = [], loads = [], timers = [], notes = [], attached = [];
+const document = { createElement: tag => ({ tag, remove() { tags.splice(tags.indexOf(this), 1); } }),
+  head: { append: e => { tags.push(e); loads.push(e.src || e.href); const failed = down; queueMicrotask(() => (failed ? e.onerror() : e.onload())); } } };
+const setTimeout = (f, ms) => { timers.push([f, ms]); return timers.length; }, clearTimeout = () => {};
+const localStorage = { getItem: () => "1", setItem: () => {} }, termWheelDetach = () => {}, termNote = (c, text, bad) => { notes.push([text, Boolean(bad)]); };
+const term = { cards: new Map(), xterm: null }, qMdReady = {};
+// The card is open once the scripts are there: what follows them is of no matter here.
+eval([pick(/^const pageAssets = .*$/m), pick(/^const TERM_LOAD_MS = .*$/m)].join("\n").replaceAll("const ", "var ") + "\n"
+  + ["loadScript", "loadXterm", "termLoadRetry", "termLoadAgain"].map(fn).join("\n") + "\n"
+  + fn("termAttach").replace(/^  \/\/ Links: .*^}/ms, "  c.xt = {}; attached.push(c.id);\n}"));
+const settle = () => new Promise(r => setImmediate(r));
+(async () => {
+  const c = { id: "term:t/ada", open: false, xt: null };
+  term.cards.set(c.id, c);
+  await termAttach(c);
+  assert.match(notes.at(-1)[0], /^cannot load static\/xterm/);
+  assert.deepEqual([tags.length, term.xterm, c.xt, timers.length, timers[0][1]], [0, null, null, 1, TERM_LOAD_MS]);
+  // The server is back: the card's own next try opens it, each file asked for once more.
+  down = false;
+  loads.length = 0;
+  timers[0][0]();
+  await settle();
+  assert.deepEqual([attached, c.loadFailed, loads], [[c.id], false, ["static/xterm.css", "static/xterm.js", "static/addon-fit.js", "static/addon-web-links.js"]]);
+  assert.deepEqual(notes.at(-1), ["", false]);
+  // A few tries only; the page's stream reconnecting starts them anew.
+  const d = { id: "term:t/bob", open: false, xt: null };
+  term.cards.set(d.id, d);
+  pageAssets.clear(); term.xterm = null; down = true; timers.length = 0;
+  await termAttach(d);
+  for (let i = 0; i < timers.length; i++) { timers[i][0](); await settle(); }
+  assert.deepEqual([timers.length, d.xt], [TERM_LOAD_TRIES, null]);
+  down = false;
+  termLoadAgain();
+  await settle();
+  assert.deepEqual([attached, timers.length], [[c.id, d.id], TERM_LOAD_TRIES]);
+  assert.match(page, /es\.onopen = .*termLoadAgain\(\);/);
+})().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
+    def test_a_dashboard_file_link_opens_in_this_page(self) -> None:
+        # In a terminal and in rendered Markdown: a new tab at the address its writer knows is another
+        # origin than this page's, without its arrangements.
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const tabs = [], files = [], window = { open: url => tabs.push(url) }, location = { origin: "http://127.0.0.1:8766" };
+const openMachineFile = (machine, path, line, opts) => files.push([machine, path, line, opts.opener]), openFile = () => {}, c = { id: "term:t/ada" };
+eval(pick(/^const FILE_MACHINE_RE = .*$/m).replace("const", "var") + "\n" + ["parseFileRef", "parseFileHash", "urlFileRef", "mdClick"].filter(n => page.includes("\nfunction " + n + "("))
+       .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n") + "\n" + pick(/^  const openLink = .*?^  };/ms).replace("const", "var"));
+const url = "http://localhost:8766/#file=dev3:%2Fw%2Flib.spec.lean#L3";
+openLink(null, url);
+const a = { getAttribute: () => url };
+mdClick({ target: { closest: () => a }, preventDefault() {} }, { id: "file:x" });
+assert.deepEqual([tabs, files], [[], [["dev3", "/w/lib.spec.lean", 3, "term:t/ada"], ["dev3", "/w/lib.spec.lean", 3, "file:x"]]]);
+// Any other address is a tab of its own, a page elsewhere with such a fragment included.
+for (const other of ["https://example.com/#files", "https://example.com/doc#file=dev3:/w/a", "https://example.com/?q=1#file=dev3:/w/a"]) openLink(null, other);
+assert.deepEqual([tabs.length, files.length], [3, 2]);
+// A hyperlink the CLI writes (OSC 8, dotted) and a URL in the text both go through it.
+assert.match(page, /linkHandler: \{ activate: openLink,/);
+assert.match(page, /new WebLinksAddon\.WebLinksAddon\(openLink,/);
 """, str(PAGE)], check=True)
 
     def test_a_cards_websocket_url_is_its_path(self) -> None:
