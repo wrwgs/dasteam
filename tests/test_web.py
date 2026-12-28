@@ -222,7 +222,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberCliText"), fn("memberModel"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberLevel"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberRole"), fn("memberSeen"), fn("memberOpen"), fn("memberSecond"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
+      fn("memberCliText"), fn("memberFree"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -236,8 +236,9 @@ const member = (agent, parent = null, status = "", topic = "t1") =>
 const roster = (status = "") => [member("Hector", null, "lead"), member("Hector.a", "hector", status), member("Hector.b", "hector", "lead too"),
   member("Hector.b.c", "hector.b", "lead", "t2"), member("Priam"), member("Priam.x", "priam"), member("Zed")];
 const show = s => { snap = { roster: s }; render(); };
-const names = () => byId.roster.all().filter(n => n.className.split(" ").includes("name")).map(n => n.textContent);
-const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className.split(" ").includes("name") && x.textContent === name));
+// Whole names: a sub-agent's row shows its name without its parent's, and has the whole in the tooltip.
+const names = () => byId.roster.all().filter(n => n.className.split(" ").includes("name")).map(n => n.attrs.title);
+const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className.split(" ").includes("name") && x.attrs.title === name));
   return m.all().find(n => n.className === "fold"); };
 const click = { stopPropagation() {} };  // a click on a toggle is its own: it does not open a terminal row
 const state = name => { const b = toggle(name); return b && [b.textContent, b.attrs["aria-expanded"], b.attrs["aria-label"]]; };
@@ -282,59 +283,60 @@ assert.deepEqual(state("Priam"), ["▾ 1 sub-agent", "true", "1 sub-agent"]);
 store.set("dasteam-roster-open", "{");
 fresh(); delete memo.roster; eval(load); show(roster());
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
-// Every first line has the same six cells, so the roster's grid aligns them: name with its dot, role,
-// model, level, when the member was last seen, and the terminal button's cell (empty here: no member
-// has a terminal). The CLI's name is not shown, and no cell has a tooltip: the hover card has it all.
+// A first line is the name with its dot, one phrase (`role · model`), and the right end: the free slots
+// summed over the levels, when the member was last seen, and the terminal button's cell (empty here: no
+// member has a terminal). No level, no CLI name and no standby note is in the card: the hover card has them.
 fresh(); delete memo.roster; eval(load);
 const NOW = 5000;
 const show2 = (s, tasks) => { snap = { roster: s, t: NOW, tasks }; render(); };
 show2([{ ...member("Hector", null, "building the thing"), role: "manager", model: "claude-fable-5-2", level: 8, stale_min: 25, status_at: NOW - 1500,
         capacity: "free L7=1,L6=2", free_levels: { 6: 2, 7: 1 }, cache_warm: true, host: "allegro", last_turn_at: NOW - 60 },
-       { ...member("Hector.a", "hector", ""), model: "claude-sonnet-5-6", level: 6 }, { ...member("Zed"), down_text: "down: usage limit" },
-       { ...member("Yan"), capacity: "standby", standby: true, standby_by: "Hector" }],
+       { ...member("Hector.a", "hector", ""), model: "claude-sonnet-5-6", level: 6, status: "running step 3" }, { ...member("Zed", null, "waiting on 7"), down_text: "down: usage limit" },
+       { ...member("Yan", null, "Standby."), capacity: "standby", standby: true, standby_by: "Hector" }],
       [{ id: 7, title: "ship it", state: "in_progress", owner: "hector" }, { id: 9, title: "later", state: "assigned", owner: "hector" },
        { id: 3, title: "not his", state: "in_progress", owner: "zed" }, { id: 2, title: "parked", state: "backlog", owner: "hector" }]);
 toggle("Hector").on.click(click);
 const lines = byId.roster.all().filter(n => n.className === "line");
-const CELLS = ["mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
-const cells = l => l.children.map(c => CELLS.find(k => c.className.split(" ").includes(k)));
-assert.deepEqual(lines.map(cells), Array(4).fill(CELLS));
-assert.deepEqual(lines.map(l => l.children.map(c => c.textContent)),
-  [["Hector", "manager", "fable", "L8", "5s", ""], ["Hector.a", "", "sonnet", "L6", "5s", ""], ["Zed", "", "", "", "5s", ""], ["Yan", "", "", "", "5s", ""]]);
-assert.ok(!lines.some(l => l.textContent.includes("claude")));
-// No native tooltip in a row's line, but the name's own (the whole name, for one that is cut).
+const CELLS = ["mname", "mphrase", "mend"];
+assert.deepEqual(lines.map(l => l.children.map(c => c.className)), Array(4).fill(CELLS));
+assert.deepEqual(lines.map(l => [...l.children.slice(0, 2).map(c => c.textContent), ...l.children[2].children.map(c => [c.className, c.textContent])]),
+  [["Hector", "manager · fable", ["mfree", "free 3"], ["num faint age", "5s"], ["mopen", ""]],
+   [".a", "sonnet · running step 3", ["num faint age", "5s"]],
+   ["Zed", "", ["num faint age", "5s"], ["mopen", ""]], ["Yan", "", ["num faint age", "5s"], ["mopen", ""]]]);
+assert.ok(!/claude|\bL\d|standby/i.test(byId.roster.textContent));
+// No native tooltip in a row's line, but the name's own (the whole name).
 assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector"], ["Hector.a"], ["Zed"], ["Yan"]]);
 // The dot, after the name: a hollow ring for a stale status, red for a CLI that is down.
 assert.deepEqual(lines.map(l => l.children[0].children[1].className), ["state listening is-stale", "state listening", "state listening is-down", "state listening"]);
-// The name's cell holds the name and its dot: the toggle of the sub-agents is on a second line under it,
-// first there, then the free slots; a member with neither has one line, and no status is in the card.
+// Under it the status on a line of its own (amber when stale), then the sub-agents' toggle; a sub-agent
+// is one line, and so is a member whose status says only that it waits.
 const entries = byId.roster.all().filter(n => n.className === "member");
-assert.deepEqual(entries.map(e => e.children.map(c => c.className)), [["line", "msub"], ["line"], ["line"], ["line", "msub"]]);
-assert.deepEqual(lines.map(l => l.children[0].children.map(c => c.className.split(" ").at(-1) === "name" ? "name" : c.className.split(" ")[0])), Array(4).fill(["name", "state"]));
-assert.deepEqual(entries[0].children[1].children.map(c => [c.className, c.textContent]), [["fold", "▾ 1 sub-agent"], ["capacity", "free L7=1 L6=2"]]);
-assert.deepEqual(entries[3].children[1].children.map(c => [c.className, c.textContent, c.attrs.title]), [["capacity", "standby", "standing by (Hector: no work now)"]]);
-assert.ok(!byId.roster.all().some(n => n.className.split(" ")[0] === "status"));
-assert.ok(!byId.roster.textContent.includes("building the thing"));
-for (const gone of ["memberStatus", "openStatus", "-webkit-line-clamp: 2", "function memberCard("]) assert.ok(!page.includes(gone), gone);
-// The name's column is as wide as the longest name; the model's takes the rest and gives way first.
-assert.ok(/\.tree \{ display: grid; grid-template-columns: auto auto minmax\(0, 1fr\) auto auto auto;/.test(page));
+assert.deepEqual(entries.map(e => e.children.map(c => [c.className, c.textContent]).slice(1)),
+  [[["mstatus stale", "building the thing"], ["msub", "▾ 1 sub-agent"]], [], [["mstatus", "waiting on 7"]], []]);
+const quiet = eval("(" + fn("memberStatusText") + ")");
+for (const said of ["", "standby", "On standby", "standby, listening", "Waiting…", "listening."]) assert.equal(quiet({ status: said }), "", said);
+for (const said of ["waiting on #7", "standby until 9", "listening; 3 free"]) assert.equal(quiet({ status: said }), said);
+assert.ok(/\.member \.mstatus \{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; \}/.test(page));
+// The team's heading counts its members and the free slots shown.
+const counts = () => byId.roster.all().filter(n => n.className === "tcount").map(n => n.textContent);
+assert.deepEqual(counts(), ["3 members · 3 free"]);
+for (const gone of ["openStatus", "-webkit-line-clamp: 2", "function memberCard("]) assert.ok(!page.includes(gone), gone);
+// The phrase is cut first, then the name, and never the right end.
+assert.ok(page.includes(".member .mphrase { flex: 0 9999 auto; min-width: 0;") && page.includes(".member .mname { flex: 0 1 auto;") && page.includes(".member .mend { flex: none; margin-left: auto;"));
 // The tree: every level, the team's members too, is indented and has drawn guides, no "└" character; a
 // phone's indent is less.
 assert.ok(page.includes(".kids { list-style: none; margin: 0; padding: 0 0 0 var(--indent); }"));
-assert.ok(page.includes("\n.kids > li::before, .kids > li::after, ") && page.includes("\n.kids > li:last-child::after { display: none; }"));
-assert.ok(!page.includes(".kids .kids"));
-assert.ok(/\.tree \{[^}]*--branch: var\(--faint\); --indent: 18px;/.test(page));
+assert.ok(page.includes("\n.kids > li::before, .kids > li::after {") && page.includes("\n.kids > li:last-child::after { display: none; }"));
+assert.ok(/\.tree \{[^}]*--branch: color-mix\(in srgb, var\(--muted\) 80%, var\(--panel\)\); --indent: 18px;/.test(page));
 assert.ok(!/content: "[└├│]/.test(page));
 const branches = byId.roster.all().filter(n => n.tag === "ul" && n.className === "kids");
 assert.deepEqual(branches.map(u => u.children.length), [3, 1]);  // the team's members, Hector's sub-agent
 assert.equal(branches[0].children[0].children[1], branches[1]);  // inside Hector's item, after his entry
-assert.ok(/\.member \.mmodel > span \{ flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; \}/.test(page));
-assert.ok(page.includes(".tree :is(.teamnode, ul.kids, ul.kids > li, .member, .member > .line) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }"));
-assert.ok(/\.tree \.member > \.line \{[^}]*min-height: 26px/.test(page));  // a row of 28 px with its padding
+assert.ok(/\.member \.mphrase > span \{ flex: 1 1 4ch; min-width: 4ch; overflow: hidden; text-overflow: ellipsis;/.test(page));
 // A row has no tooltip; its accessible name is the whole line, the CLI's name too, and it takes the focus.
 const hector = entries[0];
 assert.equal(hector.attrs.title, undefined);
-assert.equal(hector.attrs["aria-label"], "Hector · manager · listening · claude/fable L8 · seen 5s ago · status ≥25m older than the work · free L7=1,L6=2 · building the thing");
+assert.equal(hector.attrs["aria-label"], "Hector · manager · listening · claude/fable · seen 5s ago · status ≥25m older than the work · free 3 · building the thing");
 assert.equal(hector.attrs.tabindex, "0");
 // The hover card: the row is its entry, shown after 150 ms beside the team card; it shows on keyboard
 // focus and goes on blur and on Escape.
@@ -365,14 +367,15 @@ assert.equal(hectorCard[3].children[1].className, "yellow");
 assert.equal(hectorCard[2].children[0].className, "state listening is-stale");
 assert.equal(hectorCard[2].children[0].children[1].className, "green");
 // A sub-agent names its parent; a member that is down says so in red; one standing by says by whom.
-assert.deepEqual(hover("hector.a"), ["Hector.a", "claude · claude-sonnet-5-6 · L6", "listeningseen 5s ago", "Status", "none set", "teamt1sub-agent ofhectorprompt cachecold"]);
-assert.deepEqual(hover("zed"), ["Zed", "claude", "listening · downseen 5s ago", "down: usage limit", "Status", "none set", "task#3 not his (in progress)teamt1"]);
+assert.deepEqual(hover("hector.a"), ["Hector.a", "claude · claude-sonnet-5-6 · L6", "listeningseen 5s ago", "Status", "running step 3", "teamt1sub-agent ofhectorprompt cachecold"]);
+assert.deepEqual(hover("zed"), ["Zed", "claude", "listening · downseen 5s ago", "down: usage limit", "Status", "waiting on 7", "task#3 not his (in progress)teamt1"]);
 const zed = entries[2]._card().filter(Boolean);
 assert.deepEqual([zed[2].children[0].children[1].className, zed[3].className], ["red", "mh-line red"]);
-assert.deepEqual(hover("yan").slice(3), ["Status", "none set", "standing by (Hector: no work now)", "teamt1"]);
+assert.deepEqual(hover("yan").slice(3), ["Status", "Standby.", "standing by (Hector: no work now)", "teamt1"]);
 // A rebuild keeps the keyboard focus on the row that had it.
 document.activeElement = hector;
 show2([{ ...member("Hector", null, "next") }, { ...member("Zed") }]);
+assert.deepEqual(counts(), ["2 members"]);
 const again = byId.roster.all().find(n => n.className === "member");
 assert.notEqual(again, hector);
 assert.equal(document.activeElement, again);

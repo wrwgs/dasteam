@@ -74,7 +74,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "CARD_PALETTE", "termId", "layoutCopy", "layoutKey", "layoutState",
        "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberModel", "limitClass", "limitText", "limitTop", "limitFigure", "limitMark", "memberLevel", "memberDotClass", "memberDot", "memberName", "memberRole", "memberSeen", "memberOpen", "memberSecond", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitText", "limitTop", "limitFigure", "limitMark", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
@@ -136,11 +136,10 @@ assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
 assert.equal(ids.termaddbtn.hidden, false);
 const ada = T.term.cards.get("term:t/ada");
-// A row is its name with the dot, role, model, level, last seen and the button of its terminal card: the
-// session's state is in its accessible name and its hover card, and the row has no tooltip.
-const CELLS = ["mname", "rolename", "mmodel", "mlevel", "age", "mopen"];
-assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => CELLS.find(k => n.className.split(" ").includes(k))), CELLS);
-const openBtn = name => entry(item(name)).children[0].children[5];
+// A row is its name with the dot, `role · model`, and at the right end last seen and the button of its
+// terminal card: the session's state is in its accessible name and its hover card, and the row has no tooltip.
+assert.deepEqual(entry(item("T:Ada")).children[0].children.map(n => n.className), ["mname", "mphrase", "mend"]);
+const openBtn = name => entry(item(name)).children[0].children[2].children.at(-1);
 // The button: always there for a member with a terminal, outlined; an empty cell for one without.
 assert.deepEqual([openBtn("T:Ada").tag, openBtn("T:Ada").className, openBtn("T:Ada").title, openBtn("T:Ada").label],
   ["button", "mopen topen", "Open terminal card", "Open terminal card: Ada"]);
@@ -148,7 +147,7 @@ assert.deepEqual([openBtn("Plain").tag, openBtn("Plain").className, openBtn("Pla
 assert.equal(entry(item("T:Ada")).title, "");
 assert.equal(entry(item("T:Ada")).cardKey, "member:term:t/ada");
 assert.ok(texts_(el("div", {}, entry(item("T:Ada")).cardNodes())).includes("session running"));
-assert.deepEqual(entry(item("T:Ada")).children[0].children.slice(1, 4).map(n => n.textContent), ["developer", "", ""]);
+assert.deepEqual(texts_(entry(item("T:Ada")).children[0].children[1]), ["developer"]);
 assert.ok(entry(item("T:Ada")).label.includes("session running"));
 assert.ok(!entry(item("T:Ada")).className.includes("is-open"));
 assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
@@ -308,10 +307,9 @@ assert.ok(!entry(item("T:Ada")).className.split(" ").includes("asleep"));
 assert.ok(!entry(item("T:Dee")).className.split(" ").includes("asleep"));
 assert.ok(entry(item("T:Bob")).all().includes(bob.rowStart));
 assert.ok(entry(item("T:Bob")).label.includes("session exited (0)"));
-// Start and Remove are on the row's second line, under the name, which they do not squeeze.
-assert.deepEqual(entry(item("T:Bob")).children[1].className, "msub");
-assert.ok(entry(item("T:Bob")).children[1].children.includes(bob.rowStart));
-assert.ok(!entry(item("T:Bob")).children[0].all().includes(bob.rowStart));
+// It is one line, Start and Remove at its right end.
+assert.deepEqual(entry(item("T:Bob")).children.map(n => n.className), ["line", "tnote"]);
+assert.deepEqual(entry(item("T:Bob")).children[0].children[2].children.slice(0, 2), [bob.rowStart, bob.rowRemove]);
 assert.ok(!entry(item("T:Ada")).all().some(n => n.className === "tstart"));
 bob.rowStart.on.click({ stopPropagation() {} });
 assert.deepEqual(controls, [["Bob", "start", true]]);
@@ -413,7 +411,7 @@ const team = (topic, shells, extra) => ({ topic, host: "h", online: true, member
 const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts });
 const teamNode = i => ids.roster.firstElementChild.children[i];  // a team node: heading line, and the list of its members, whose last item is the shells if any
 const shellsOf = i => { const last = teamNode(i).children[1].children.at(-1); return last && last.children[0].className === "tshells" ? last.children[0] : null; };
-const head = i => teamNode(i).children[0];  // the heading line: the team's name, and no button
+const head = i => teamNode(i).children[0];  // the heading line: the team's name and counts, and no button
 const glyphs = n => n.children.map(x => x.tag);
 // A team's shells: a card each, open while they run (attached in every browser, in the saved
 // record), by team and `_shell-<N>` (no member's key starts with "_"); not roster entries: a line of
@@ -427,7 +425,7 @@ assert.deepEqual([attached, T.layoutRec().open], [["h terminal", "h terminal 2"]
 assert.deepEqual(names(), ["T:Ada"]);
 assert.equal(texts.rcount, "1");
 assert.deepEqual(texts_(shellsOf(0)), ["h terminal", "h terminal 2"]);
-assert.deepEqual([head(0).className, head(0).children.length], ["teamhead", 1]);
+assert.deepEqual([head(0).className, head(0).children.length], ["teamhead", 2]);
 const dot = c => { const d = c.fields.machine.children[0]; return [d.className, d.label]; };
 assert.deepEqual([s1.box.children[0].children[0] === s1.fields.machine, dot(s1), s1.box.label], [true, ["mdot", "online"], "terminal on h (shell-1 in t)"]);
 assert.deepEqual(texts_(s1.box.children[0]).slice(0, 2), ["h terminal", "shell-1"]);
@@ -538,10 +536,10 @@ assert.deepEqual([cardNames(), attached.slice(before)], [[["1", "dev2 terminal",
 // member: no line after it.
 ui.topic = "t";
 show({ ...at({ ...team("t", []), members: [] }), roster: [] });
-assert.deepEqual([head(0).children.length, shellsOf(0), teamNode(0).children.length], [1, null, 2]);
+assert.deepEqual([head(0).children.length, shellsOf(0), teamNode(0).children.length], [2, null, 2]);
 // A team that is not managed here has a heading alike.
 show({ token: "k", t: 10, roster: [row("Ada")], managed: [] });
-assert.equal(head(0).children.length, 1);
+assert.equal(head(0).children.length, 2);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
@@ -1174,7 +1172,7 @@ assert.equal(ok.c.onWheel, null);
                        "padding: 2px 7px; min-width: 28px; min-height: 21px; }", ".tterm.hold { opacity: 0; }"):
             self.assertIn(needle, page)
             self.assertLess(page.index(needle), phone)
-        # A team's heading line has its name only (a terminal opens from the palette): the name does not grow.
+        # A team's heading line has its name and its counts (a terminal opens from the palette): the name does not grow.
         self.assertIn(".teamhead > .team { flex: 0 1 auto;", page)
         for gone in (".teamhead > .taddbtn", "tshellbtn", "Add terminal"):
             self.assertNotIn(gone, page)
