@@ -47,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ..adapters.author_paths import AS_OF_RE, author_path, is_plain_relative
 from ..adapters.chat import (
     COMPACTION_DETAIL_MAX,
     ChatAdapter,
@@ -1428,10 +1429,33 @@ class Bridge:
                              f"edit them there")
         return member
 
-    def _remote_read(self, member: dict[str, Any], kind: str, path: str) -> dict[str, Any]:
+    def _remote_read(self, member: dict[str, Any], kind: str, path: str, as_of: str | None = None) -> dict[str, Any]:
         """`path` as the member's execution host sees it: the same absolute path on this host may be
-        another machine's file, or none."""
-        return self.mg.remote_read(member["topic"], member["host"], kind, member["cwd"], path)
+        another machine's file, or none. The member's transcript is there too (`as_of`)."""
+        author = None
+        if as_of is not None and is_plain_relative(path):
+            session_id, transcript = self._session_of(str(member["name"]))
+            author = {"cli": str(member.get("cli") or ""), "session": session_id or "", "transcript": transcript or "", "as-of": as_of}
+        return self.mg.remote_read(member["topic"], member["host"], kind, member["cwd"], path, author)
+
+    def _session_of(self, agent: str) -> tuple[str | None, str | None]:
+        """The session id and transcript path of `agent`'s session, each None when not known."""
+        try:
+            sess = self.store.get_session(agent=agent)
+        except Exception:
+            return None, None
+        if not isinstance(sess, dict):
+            return None, None
+        return (str(sess["session_id"]) if sess.get("session_id") else None,
+                str(sess["transcript_path"]) if sess.get("transcript_path") else None)
+
+    def _linked_path(self, member: dict[str, Any], path: str, as_of: str | None) -> Path:
+        """The file that a link to `path` in local `member`'s chat view or terminal means (`linked_path`)."""
+        if as_of is None or not is_plain_relative(path):
+            return self._member_path(Path(member["cwd"]), path)
+        session_id, transcript = self._session_of(str(member["name"]))
+        return linked_path(str(member.get("cli") or ""), session_id, transcript, str(member["cwd"]), path, as_of,
+                           (self.mg.host, machine_name(self.config)))
 
     @staticmethod
     def _member_path(cwd: Path, path: str) -> Path:
@@ -1439,12 +1463,12 @@ class Bridge:
             raise UsageError("invalid path")
         return cwd / Path(os.path.expanduser(path))
 
-    def listing(self, name: str, path: str) -> dict[str, Any]:
-        """A directory's entries, directories first, each with its size if a file."""
+    def listing(self, name: str, path: str, *, as_of: str | None = None) -> dict[str, Any]:
+        """A directory's entries, directories first, each with its size if a file. `as_of`: see `linked_path`."""
         member = self.mg.member(name)
         if member.get("host"):
-            return self._remote_read(member, "list", path)
-        return self.list_entries(self._member_path(Path(member["cwd"]), path))
+            return self._remote_read(member, "list", path, as_of)
+        return self.list_entries(self._linked_path(member, path, as_of))
 
     def member_md_files(self, name: str, *, since: float | None = None) -> dict[str, Any]:
         """Writes-only fallback scan of `.md`/`.markdown` files under `name`'s working directory and
@@ -1540,19 +1564,20 @@ class Bridge:
         except OSError as e:
             raise NotFound(f"{path}: {e.strerror}") from e
 
-    def file_response(self, name: str, path: str, *, if_none_match: str | None = None) -> tuple[str, dict[str, Any] | None]:
-        """A text preview and its ETag; payload is None when `if_none_match` matches."""
+    def file_response(self, name: str, path: str, *, if_none_match: str | None = None,
+                      as_of: str | None = None) -> tuple[str, dict[str, Any] | None]:
+        """A text preview and its ETag; payload is None when `if_none_match` matches. `as_of`: see `linked_path`."""
         if not path:
             raise UsageError("a file path is required")
         member = self.mg.member(name)
         if member.get("host"):
-            result = self._remote_read(member, "file", path)
+            result = self._remote_read(member, "file", path, as_of)
             text = result["text"].encode("utf-8", "replace")
             etag = _file_etag(Path(result["path"]), result["size"], result["truncated"],
                               hashlib.sha256(text).hexdigest(), result["edit_error"])
             return etag, None if _etag_matches(if_none_match, etag) else result
         cwd = Path(member["cwd"])
-        p = self._member_path(cwd, path)
+        p = self._linked_path(member, path, as_of)
         size, data = self._read_preview(p, FILE_MAX)
         if b"\0" in data[:8192]:
             raise UsageError(f"{p} is not a text file")
@@ -1778,16 +1803,17 @@ class Bridge:
             _log_file_save({"team": member["topic"], "member": member["name"]}, path, data, actor)
         return _saved_response(path, text, data)
 
-    def raw(self, name: str, path: str) -> tuple[str, bytes, str]:
-        """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type, bytes and path."""
+    def raw(self, name: str, path: str, *, as_of: str | None = None) -> tuple[str, bytes, str]:
+        """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type, bytes and path.
+        `as_of`: see `linked_path`."""
         ctype = RAW_TYPES.get(Path(path).suffix.lower())
         if ctype is None:
             raise UsageError(f"{path} is not an image ({', '.join(sorted(RAW_TYPES))})")
         member = self.mg.member(name)
         if member.get("host"):
-            res = self._remote_read(member, "raw", path)
+            res = self._remote_read(member, "raw", path, as_of)
             return ctype, base64.b64decode(res["data"]), res.get("path") or path
-        p = self._member_path(Path(member["cwd"]), path)
+        p = self._linked_path(member, path, as_of)
         return ctype, self.read_raw(p), str(p)
 
     @classmethod
@@ -1850,18 +1876,7 @@ class Bridge:
         adapter = get_chat_adapter(str(member.get("cli") or ""))
         if adapter is None:
             return None
-        session_id: str | None = None
-        transcript_path: str | None = None
-        try:
-            sess = self.store.get_session(agent=str(member["name"]))
-            if isinstance(sess, dict):
-                sid = sess.get("session_id")
-                tpath = sess.get("transcript_path")
-                session_id = str(sid) if sid else None
-                transcript_path = str(tpath) if tpath else None
-        except Exception:
-            pass
-        return adapter, session_id, transcript_path
+        return adapter, *self._session_of(str(member["name"]))
 
     def _chat_pane_waiting(self, member_name: str) -> bool:
         """True when the bridge's pane-watch tracker already sees `permission` for `member_name`."""
@@ -2754,9 +2769,34 @@ class HostBridge:
             thread.join(5)
 
 
-def read_for_bridge(kind: str, cwd: str, path: str) -> dict[str, Any]:
-    """`dasteam managed read`: what another host's bridge shows of a file here (`Bridge._remote_read`)."""
+def linked_path(cli: str, session_id: str | None, transcript: str | None, cwd: str, path: str, as_of: str,
+                machines: tuple[str, ...]) -> Path:
+    """The file that relative `path` means in a text of a member's chat view or terminal: the one its
+    own tool calls and messages up to `as_of` (AS_OF_RE) name (`author_path`), else the one in its working
+    directory. When neither is there it is not known which copy is meant, and none is picked."""
+    if not AS_OF_RE.fullmatch(as_of):
+        raise UsageError(f"invalid as_of {as_of!r}")
+    adapter = get_chat_adapter(cli)
+    named = author_path(adapter, session_id, transcript, cwd, path, as_of, machines) if adapter is not None else None
+    if named is not None:
+        return Path(named)
     p = Bridge._member_path(Path(cwd), path)
+    if not os.path.lexists(p):
+        raise NotFound(f"cannot tell which copy of {path} is meant: "
+                       + ("" if as_of == "none" else "no earlier tool call or message of the member names it, and ")
+                       + f"{p} does not exist")
+    return p
+
+
+def read_for_bridge(kind: str, cwd: str, path: str, author: dict[str, str] | None = None,
+                    machines: tuple[str, ...] = ()) -> dict[str, Any]:
+    """`dasteam managed read`: what another host's bridge shows of a file here (`Bridge._remote_read`).
+    `author`: the member's `cli`, `session`, `transcript` and `as_of`, for a relative path of its own text;
+    `machines`: this host's names."""
+    if author is not None and is_plain_relative(path):
+        p = linked_path(author["cli"], author["session"] or None, author["transcript"] or None, cwd, path, author["as_of"], machines)
+    else:
+        p = Bridge._member_path(Path(cwd), path)
     if kind == "list":
         return Bridge.list_entries(p)
     if kind == "raw":
@@ -2905,20 +2945,21 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
             if m := re.fullmatch(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
-                want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
+                params = urllib.parse.parse_qs(query)
+                want, as_of = (params.get("path") or [""])[0], (params.get("as_of") or [None])[0]
                 try:
                     if m.group(1) == "file":
                         etag, payload = bridge.file_response(
-                            m.group(2), want, if_none_match=self.headers.get("If-None-Match"),
+                            m.group(2), want, if_none_match=self.headers.get("If-None-Match"), as_of=as_of,
                         )
                         if payload is None:
                             self._not_modified(etag)
                         else:
                             self._json(payload, etag=etag)
                     elif m.group(1) == "list":
-                        self._json(bridge.listing(m.group(2), want))
+                        self._json(bridge.listing(m.group(2), want, as_of=as_of))
                     else:
-                        self._image(*bridge.raw(m.group(2), want))
+                        self._image(*bridge.raw(m.group(2), want, as_of=as_of))
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:

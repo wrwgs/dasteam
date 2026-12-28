@@ -5127,8 +5127,8 @@ function termFileLinks(c) {
         const start = cells[m.index], end = cells[m.index + len - 1];
         if (start.y > y || end.y < y) continue;  // a link of another row of the same logical line
         links.push({ range: { start, end }, text: m[0].slice(0, len),
-                     decorations: { underline: true, pointerCursor: true }, activate: () => openFile(c, path, at),
-                     hover: () => { c.overLink = () => openFile(c, path, at); }, leave: () => { c.overLink = null; } });
+                     decorations: { underline: true, pointerCursor: true }, activate: () => openFile(c, path, at, { asOf: "now" }),
+                     hover: () => { c.overLink = () => openFile(c, path, at, { asOf: "now" }); }, leave: () => { c.overLink = null; } });
       }
       done(links.length ? links : undefined);
     },
@@ -5280,6 +5280,7 @@ function fileSerializeCards() {
       path: fc.path || fc.rawPath || "",
       at: fc.at ?? null,
       mode: fc.mode || "source",
+      ...(fc.asOf ? { asOf: fc.asOf } : {}),
     });
   }
   return out;
@@ -5308,12 +5309,13 @@ function fileLoadSavedCards() {
     if (!source || item.kind === "dir") continue;  // an explorer card of an earlier page: the explorer is no card
     const path = typeof item.path === "string" ? item.path : "";
     if (!path && !(source.artifact && source.artifactId)) continue;
-    const key = fileCardKey(source, path);
+    const asOf = fileAsOf(source, path, item.asOf);
+    const key = fileCardKey(source, path) + (asOf ? "@" + asOf : "");
     if (seen.has(key)) continue;
     seen.add(key);
     const at = Number.isInteger(item.at) && item.at > 0 ? item.at : null;
     const mode = item.mode === "rendered" || item.mode === "source" ? item.mode : null;
-    out.push({ key, source, path, at, mode });
+    out.push({ key, source, path, at, mode, ...(asOf ? { asOf } : {}) });
   }
   return out;
 }
@@ -5929,11 +5931,16 @@ function fileResolve(rel, basePath = "") {
 const fileRoute = (c, kind) => c && c.artifact ? `api/artifact/${kind}` : c && c.machine ? `${kind}/${encodeURIComponent(c.machine)}` : `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}`;
 const fileUrl = (c, kind, params) => fileRoute(c, kind) + "?" + new URLSearchParams(params);
 // A file's text, or for an image (`image`) its size, path and ETag: the card's <img> asks for the bytes itself.
-async function fileFetch(c, path, etag = null) {
+// `asOf` says in which text of the member a relative path is, for the bridge to find the copy its author
+// meant: the message's time, "now" (the terminal), or "none" (another's text).
+function fileAsOf(c, path, asOf) {
+  return asOf != null && asOf !== "" && c && !c.machine && !c.artifact && path && !/^[~\/]/.test(path) ? String(asOf) : null;
+}
+async function fileFetch(c, path, etag = null, asOf = null) {
   const image = isImage(path) && !(c && c.artifact);
   const headers = { "X-Dasteam-Token": snap.token };
   if (etag) headers["If-None-Match"] = etag;
-  const query = c && c.artifact && c.artifactId != null ? { id: String(c.artifactId) } : { path };
+  const query = c && c.artifact && c.artifactId != null ? { id: String(c.artifactId) } : { path, ...(asOf ? { as_of: asOf } : {}) };
   const r = await fetch(`${fileRoute(c, image ? "raw" : "file")}?${new URLSearchParams(query)}`, { headers });
   const nextEtag = r.headers && typeof r.headers.get === "function" ? r.headers.get("ETag") : null;
   if (r.status === 304) return { notModified: true, etag: nextEtag || etag };
@@ -6116,7 +6123,10 @@ function fileReveal(fc) {
 }
 async function openFile(c, path, at = null, opts = {}) {
   const into = opts.into && opts.into.open ? opts.into : null;
-  const existing = fileFindOpen(c, path);
+  // The same relative path can mean another copy in another message: only its own card is the same one.
+  const asOf = fileAsOf(c, path, opts.asOf), key = fileCardKey(c, path) + (asOf ? "@" + asOf : "");
+  const existing = asOf ? null : fileFindOpen(c, path);
+  if (asOf && fileCards.has(key)) fileCardClose(fileCards.get(key), { silent: true });  // it did not open: ask again
   if (existing && existing === into) { fileFocusCard(into); return into; }
   if (existing) {
     if (into && !into.card) fileCardClose(into, { silent: true });
@@ -6128,7 +6138,6 @@ async function openFile(c, path, at = null, opts = {}) {
     fileFocusCard(existing);
     return existing;
   }
-  const key = fileCardKey(c, path);
   const opener = opts.restoring ? null : (opts.opener || (c && c.id ? c.id : null));
   const point = opts.point || (typeof fileExplorer !== "undefined" ? fileExplorer.pointer : null);  // where it was asked
   if (into && !fileCanLeave(into)) return into;
@@ -6140,6 +6149,7 @@ async function openFile(c, path, at = null, opts = {}) {
     fc.els.mode.hidden = true;
   }
   fc.rawPath = path;
+  fc.asOf = asOf;
   fc.reveal = !opts.restoring;
   fc.path = fileNormalizePath(path);
   fc.at = at ?? null;
@@ -6156,9 +6166,10 @@ async function openFile(c, path, at = null, opts = {}) {
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   let finalFc = fc;
   await run(opts.btn || null, async () => {
-    const got = await fileFetch(c, path);
+    const got = await fileFetch(c, path, null, asOf);
     if (seq !== fc.seq || !fc.open) return;
     const res = got.res;
+    if (asOf) { fc.rawPath = res.path; fc.asOf = null; }  // from here on it is that file
     const canonicalKey = fileCardKey(c, res.path);
     if (canonicalKey !== fc.id) {
       const dup = fileCards.get(canonicalKey);
@@ -6196,7 +6207,7 @@ async function openFile(c, path, at = null, opts = {}) {
       if (isDir) {
         fileCardClose(fc, { silent: true });
         finalFc = null;
-        openDir(c, path, { anchor: opts.from || null, point, owner: opener });
+        openDir(c, path, { anchor: opts.from || null, point, owner: opener, asOf });
         return;
       }
       if (e && e.res && e.res.binary && c && c.artifact) {
@@ -6261,7 +6272,7 @@ function fileRestoreCards() {
       } else if (item.source.machine) {
         promises.push(openMachineFile(item.source.machine, item.path, item.at, { fromHash: true, mode: item.mode || undefined, restoring: true }));
       } else {
-        promises.push(openFile(fileResolveSource(item.source), item.path, item.at, { mode: item.mode || undefined, restoring: true }));
+        promises.push(openFile(fileResolveSource(item.source), item.path, item.at, { mode: item.mode || undefined, restoring: true, asOf: item.asOf }));
       }
     }
   } finally {
@@ -6679,7 +6690,8 @@ async function openDir(c, path, opts = {}) {
   explorerRender();
   const run = typeof runBtn === "function" ? runBtn : (_b, f, o) => Promise.resolve().then(f).catch(e => { if (o && o.onError) o.onError(e); });
   await run(null, async () => {
-    const res = await termGet(fileRoute(c, "list"), { path });
+    const asOf = fileAsOf(c, path, opts.asOf);
+    const res = await termGet(fileRoute(c, "list"), { path, ...(asOf ? { as_of: asOf } : {}) });
     if (seq !== x.seq || !x.open) return;
     Object.assign(x, { loading: false, path: res.path, res, root: res.root || "" });
     x.last.set(explorerKey(c), res.path);
@@ -7713,7 +7725,7 @@ function termChatMailNode(c, m) {
   termChatSetIcon(ico, "team_mail");
   const chipText = termChatMailChip(m);
   const bodyText = String(m.body || "") + (m.body_cut ? " …" : "");
-  const body = el("div", { class: "tchat-mail-body", text: bodyText });
+  const body = el("div", { class: "tchat-mail-body", "data-as-of": m.dir === "out" ? termChatAsOf(m.ts) : null, text: bodyText });
   const foot = [m.task ? "Task " + m.task : "", m.thread && m.thread !== m.id ? "thread #" + m.thread : ""].filter(Boolean).join(" · ");
   const footEl = foot ? termChatPathEl("div", { class: "tchat-mail-foot" }, foot) : null;
   if (footEl) body.append(footEl);
@@ -7908,6 +7920,8 @@ function termChatFileAnchors(box) {
 // The sanitizer's rule for a link's target, with a file's added: `file:` and `name.ext:<line>`.
 const CHAT_PURIFY_OPTS = { ...Q_PURIFY_OPTS,
   ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|[^:\/?#]+:\d+(?::\d+)?$)/i };
+// The time of a text the member wrote, as its element's `data-as-of`; null when it is not known.
+const termChatAsOf = ts => (typeof ts === "number" && ts > 0 ? String(ts) : null);
 function termChatPathKids(parts) {
   const plain = t => (typeof document !== "undefined" && typeof document.createTextNode === "function" ? document.createTextNode(t) : el("span", { text: t }));
   return parts.map(p => (typeof p === "string" ? plain(p)
@@ -7959,6 +7973,9 @@ function termChatPathEvent(c, ev, root = c.chatLog) {
     return void termRefShow();
   }
   const inOverlay = root === termRef.box;
+  let said = a;  // the text of the member that the path is in, by its time (`data-as-of`)
+  while (said && said !== root && !(typeof said.getAttribute === "function" && said.getAttribute("data-as-of"))) said = said.parentNode;
+  const asOf = said && said !== root ? said.getAttribute("data-as-of") : "none";
   if (inOverlay) termRefClose(false);  // the file's card comes up in its place
   const at = a.getAttribute("data-at"), path = a.getAttribute("data-path"), machine = a.getAttribute("data-machine");
   const shown = (machine ? machine + ":" : "") + path + (at ? ":" + at : "");
@@ -7967,7 +7984,7 @@ function termChatPathEvent(c, ev, root = c.chatLog) {
   if (typeof openFile !== "function") return;
   // The link is the opener: a directory's explorer opens at it, and Esc there gives it the focus again.
   const open = machine ? (...rest) => openMachineFile(machine, ...rest) : (...rest) => openFile(c, ...rest);
-  open(path, at ? Number(at) : null, { ...(machine ? { opener: c.id } : {}), from: inOverlay ? null : a, onFail: e => {
+  open(path, at ? Number(at) : null, { ...(machine ? { opener: c.id } : { asOf }), from: inOverlay ? null : a, onFail: e => {
     const why = String((e && e.message) || e || "it did not open");
     a.className = "tchat-path is-bad";
     a.title = shown + " did not open: " + why;
@@ -8304,6 +8321,7 @@ function termChatToggleCall(c, group, call) {
 // rest behind "Show all N lines") and Copy for the whole result.
 function termChatFillDetail(c, call) {
   const ev = call.ev;
+  if (termChatAsOf(ev.ts)) call.detail.setAttribute("data-as-of", termChatAsOf(ev.ts));
   const res = ev.id && c.chatResults ? c.chatResults[ev.id] : null;
   const kids = [], ctx = { dir: null };
   if (ev.input) kids.push(el("div", { class: "tchat-cap", text: "Input" }), termChatPathEl("pre", { class: "tchat-pre" }, String(ev.input), ctx));
@@ -8604,7 +8622,7 @@ function termChatAppendNode(c, ev, idx) {
     if (typeof qMdReady !== "undefined" && !qMdReady && typeof loadQuestionMarkdown === "function" && typeof document !== "undefined" && document.head) {
       loadQuestionMarkdown().then(() => termChatUpgradeMarkdown(c), () => {});
     }
-    return el("div", { class: "tchat-asst", role: "group", "aria-label": c.name || "Assistant" }, body);
+    return el("div", { class: "tchat-asst", role: "group", "aria-label": c.name || "Assistant", "data-as-of": termChatAsOf(ev.ts) }, body);
   }
   if (ev.kind === "tool_call") {
     if (termChatCarriesMail(c, ev)) return null;

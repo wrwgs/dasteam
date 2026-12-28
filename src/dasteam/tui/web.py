@@ -1165,7 +1165,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     if not secrets.compare_digest(given, dash.token):
                         self._json({"error": "stale page: reload it"}, 403)
                         return
-                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
+                    # `as_of`: the time of the message a relative path is in (the bridge's `linked_path`).
+                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0],
+                                                **({"as_of": params["as_of"][0]} if params.get("as_of") else {})})
                     where = f"/{m.group(3)}/{m.group(2)}?{q}"
                     try:
                         if m.group(3) == "file":

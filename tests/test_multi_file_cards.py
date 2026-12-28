@@ -282,7 +282,7 @@ function makeEnv(initialStorage = {}) {
   const termGet = async (route, params) => {
     const p = params.path || "";
     fetchLog.push({ route, path: p, kind: "list" });
-    const entry = remoteDirs.get(route + "?" + p);
+    const entry = remoteDirs.get(route + "?" + p + (params.as_of ? "@" + params.as_of : ""));
     if (!entry) throw Object.assign(new Error("no such dir"), { status: 404 });
     return entry;
   };
@@ -290,7 +290,8 @@ function makeEnv(initialStorage = {}) {
     const headers = init.headers || {};
     const u = new URL("http://localhost/" + url);
     const reqPath = u.searchParams.get("path");
-    const key = u.pathname + "?" + reqPath;
+    const asOf = u.searchParams.get("as_of");
+    const key = u.pathname + "?" + reqPath + (asOf ? "@" + asOf : "");
     const inm = headers["If-None-Match"] || null;
     fetchLog.push({ pathname: u.pathname, path: reqPath, inm, token: headers["X-Dasteam-Token"] });
     const entry = remoteFiles.get(key);
@@ -364,7 +365,7 @@ function makeEnv(initialStorage = {}) {
     + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
-       "fileResolve", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+       "fileResolve", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
        "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice",
        "filePollNow", "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "checkFileHash",
        "fileRestoreCards", "age", "popPlace", "popPosition", "popTab", "popOutside", "popShow", "popHide", "popAlone",
@@ -621,6 +622,32 @@ class TestMultiFileCards(unittest.TestCase):
   assert.equal(no.open, true);
   assert.match(no.els.body.children[0].textContent, /outside the allowed read roots/);
   assert.equal(no.box.scrolledIntoView, 1);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_a_relative_link_is_the_copy_its_own_message_means(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const env = makeEnv(), { api, remoteFiles, fetchLog } = env;
+  api.setSnap({ token: "tok" });
+  const ada = { topic: "t", name: "Ada", id: "term:t/ada" }, rel = "src/lib.lean", at = p => "/term/t/Ada/file?" + p;
+  remoteFiles.set(at(rel + "@100.5"), { text: "one\n", resolvedPath: "/a/" + rel, etag: '"1"' });
+  remoteFiles.set(at(rel + "@200"), { text: "two\n", resolvedPath: "/b/" + rel, etag: '"2"' });
+  remoteFiles.set(at(rel + "@300"), { error: "cannot tell which copy of src/lib.lean is meant", status: 404 });
+  const first = await api.openFile(ada, rel, null, { asOf: "100.5" });
+  const second = await api.openFile(ada, rel, null, { asOf: "200" });
+  assert.deepEqual([first.path, second.path, first.els.path.textContent, second.els.path.textContent], ["/a/" + rel, "/b/" + rel, "/a/" + rel, "/b/" + rel]);
+  assert.equal(await api.openFile(ada, rel, null, { asOf: "100.5" }), first, "the same file has one card");
+  assert.equal(api.fileCards.size, 2);
+  // One that did not open says why, is one card however often it is asked, and asks the same after a reload.
+  await api.openFile(ada, rel, null, { asOf: "300" });
+  const failed = await api.openFile(ada, rel, null, { asOf: "300" });
+  assert.equal(api.fileCards.size, 3);
+  assert.match(failed.els.body.children[0].textContent, /^cannot tell which copy/);
+  assert.deepEqual(api.fileLoadSavedCards().map(s => [s.path, s.asOf]), [["/a/" + rel, undefined], ["/b/" + rel, undefined], [rel, "300"]]);
+  // An absolute path is itself, and a machine's file is asked for as before.
+  remoteFiles.set(at("/a/x.lean"), { text: "x\n", etag: '"3"' });
+  assert.equal((await api.openFile(ada, "/a/x.lean", null, { asOf: "100.5" })).path, "/a/x.lean");
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 

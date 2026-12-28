@@ -618,13 +618,16 @@ class Managed:
         reason = next((ln.strip() for ln in lines if ln.strip()), "")
         return (None if over or killed else rc), out[:cap], reason
 
-    def remote_read(self, topic: str, host: str, kind: str, cwd: str, path: str) -> dict[str, Any]:
+    def remote_read(self, topic: str, host: str, kind: str, cwd: str, path: str,
+                    author: dict[str, str] | None = None) -> dict[str, Any]:
         """A file (`kind` file, raw) or directory (list) of the execution host `host`: one bounded
-        `ssh HOST dasteam managed read`."""
+        `ssh HOST dasteam managed read`. `author`: its options that say whose text a relative `path`
+        is in; a host of older code, which has none of them, is refused rather than let guess."""
         host = self.remote_host(topic, host)
         if "\0" in path:
             raise UsageError("invalid path")
-        command = shlex.join(["dasteam", "managed", "read", kind, f"--cwd={cwd}", "--", path])
+        command = shlex.join(["dasteam", "managed", "read", kind, f"--cwd={cwd}",
+                              *(f"--{k}={v}" for k, v in (author or {}).items()), "--", path])
         options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
         try:
             rc, out, reason = self.run_bounded(["ssh", *options, host, command], SSH_DIRS_TIMEOUT_S,
@@ -634,7 +637,8 @@ class Managed:
         if rc is None:
             raise UsageError(f"{host} does not answer: no complete reply within {SSH_DIRS_TIMEOUT_S:g} s")
         if rc in (2, 64):
-            raise UsageError(f"{host} runs older dasteam code: it has no `managed read` (update it there)")
+            raise UsageError(f"{host} runs older dasteam code: it has no `managed read`"
+                             + (" that finds a relative path" if author else "") + " (update it there)")
         if rc != 0:
             raise UsageError(f"{host} does not answer: {reason or f'exit {rc}'}")
         try:

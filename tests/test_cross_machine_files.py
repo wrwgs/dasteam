@@ -283,6 +283,32 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_a_relative_link_opens_the_copy_the_members_tool_calls_name(self) -> None:
+        """The owner's case, page to disk: the member's directory has no such file, its tool calls
+        before the message name one copy, and another member's newer copy is not opened."""
+        rel = "examples/slab/lib.proof.lean"
+        meant, newer = self.root / "state" / "main" / rel, self.scratch_dir / "Bob-slab" / "repo" / rel
+        for path, text in ((meant, "meant\n"), (newer, "newer\n")):
+            path.parent.mkdir(parents=True)
+            path.write_text(text, encoding="utf-8")
+        os.utime(meant, (1_700_000_000, 1_700_000_000))
+        transcript = self.root / "claude" / "projects" / "p" / "s1.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-12-28T10:00:00Z", "cwd": str(self.member_cwd), "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": f"wc -l {meant}"}}]},
+        }) + "\n", encoding="utf-8")
+        said = 1_798_452_060  # 2026-12-28T10:01:00Z
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root / "claude")}), \
+                mock.patch.object(self.store_a, "get_session", return_value={"session_id": "s1", "transcript_path": None}):
+            code, _, body = self.dash_get("/term/alpha/Ada/file?" + urllib.parse.urlencode({"path": rel, "as_of": said}))
+            self.assertEqual((code, json.loads(body).get("path"), json.loads(body).get("text")), (200, str(meant), "meant\n"))
+            code, _, body = self.dash_get("/term/alpha/Ada/list?" + urllib.parse.urlencode({"path": "examples/slab", "as_of": "now"}))
+            self.assertEqual((code, json.loads(body).get("path")), (200, str(meant.parent)))
+            code, _, body = self.dash_get("/term/alpha/Ada/file?" + urllib.parse.urlencode({"path": rel, "as_of": said - 3600}))
+            self.assertEqual(code, 404)
+            self.assertIn(f"cannot tell which copy of {rel} is meant", json.loads(body)["error"])
+
     def test_cross_machine_read_allowed_roots_and_raw_image(self) -> None:
         # 1. Read from member cwd, scratch_root, and machine.checkouts on machine-a via dashboard on machine-b:
         for file_path, expected in (
@@ -1085,7 +1111,7 @@ eval(
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
-     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "fileFindOpen", "fileRekeyCard", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "checkFileHash", "renderFile",
      "fileCanLeave", "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
@@ -1288,7 +1314,7 @@ eval(
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
-     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "fileFindOpen", "fileRekeyCard", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "renderFile", "fileCanLeave", "fileEditReason",
      "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave",

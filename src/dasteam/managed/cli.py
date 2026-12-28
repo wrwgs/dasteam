@@ -17,6 +17,7 @@ from ..adapters.base import SUPPORTED_CLIS
 from ..adapters.launch import MANAGED_CLIS, PROXIES
 from ..adapters.limits import LIMIT_CLIS
 from ..config import DasteamConfig
+from ..file_links import machine_name
 from ..offers import format_offers, parse_offers
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts, validate_topic
 from ..platform import singleton
@@ -100,6 +101,9 @@ def add_parser(sub: Any) -> None:
     prd = ms.add_parser("read", help="a file or directory of this host, as JSON (what another host's dashboard shows)")
     prd.add_argument("kind", choices=("file", "list", "raw"))
     prd.add_argument("--cwd", required=True, help="the directory PATH is relative to")
+    for opt, text in (("cli", "the CLI of the member whose text PATH is in"), ("session", "its session id"),
+                      ("transcript", "its transcript"), ("as-of", "the time of that text, `now` or `none`")):
+        prd.add_argument(f"--{opt}", default="", help=text)
     prd.add_argument("path")
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
     pat.add_argument("name")
@@ -194,7 +198,8 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             return 0
         if cmd == "read":
             try:
-                print(json.dumps(read_for_bridge(args.kind, args.cwd, args.path)))
+                author = {k: getattr(args, k) for k in ("cli", "session", "transcript", "as_of")} if args.as_of else None
+                print(json.dumps(read_for_bridge(args.kind, args.cwd, args.path, author, (mg.host, machine_name(config)))))
             except (UsageError, NotFound) as e:
                 print(json.dumps({"error": str(e), "not_found": isinstance(e, NotFound)}))
             return 0
