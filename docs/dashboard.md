@@ -44,7 +44,7 @@ The details include the following when reported.
 - Host name, heartbeat age, containment, capabilities (or `probing`) and reasons for missing capabilities.
 - Worker code commit and checkout counts (ready, total and limit).
 - CPU history, budget and limit, measured and counted queue CPU, throttling, backpressure and exclusive shard status.
-- Memory used by services, servers and everything else. The remainder includes queue shards, whose usage is also shown separately. The free-memory history appears beside `Free`.
+- Memory used by services, servers and everything else, the kernel's reclaimable slab (the whole kernel's where the worker reports it, else its cgroup's; left out where neither is reported, as on a Mac), and free memory. The remainder includes queue shards, whose usage is also shown separately. The free-memory history appears beside `Free`.
 - Available memory, remaining room, disk space and average swap-out over up to 60 seconds.
 - Running jobs with their IDs, labels, shards, cores and memory.
 

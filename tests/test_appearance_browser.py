@@ -1272,9 +1272,8 @@ const server = http.createServer((req, res) => {
     await local.focus();
     await details.waitFor();
     const desktop = await details.textContent();
-    for (const part of ["Services 2.0G", "Servers 6.5G", "Rest 32G", "Free 20G", "Disk 100g/500g free", "90.0 GiB/min avg"])
+    for (const part of ["Services 2.0G", "Servers 6.5G", "Rest 32G", "Slab 4.0G", "Free 20G", "Disk 100g/500g free", "90.0 GiB/min avg"])
       check(desktop.includes(part), "missing detail " + part);
-    check(!/slab|reclaimable/i.test(desktop), "no slab wording");
     check(await details.locator("svg.wspark").count() === 2, "separate CPU and free-memory curves");
     check((await details.locator("svg.wspark polyline").first().getAttribute("style")).includes("stroke:var(--accent)"),
           "history curves reference the active palette variable");
