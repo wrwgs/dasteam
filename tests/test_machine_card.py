@@ -357,8 +357,19 @@ const initial = machineRows(snap).map(machineCard);
 assert.equal(initial.length, 2, "the dashboard worker is rendered once, not duplicated");
 assert.equal(text(initial[0]).includes("25% CPU of 4c"), true);
 assert.equal(text(initial[0]).includes("Disk 100g/500g free"), true);
-for (const part of ["Services 2.0G", "Servers 6.5G", "Rest 32G", "Free 20G"])
+for (const part of ["Services 2.0G", "Servers 6.5G", "Rest 32G", "Slab 4.0G", "Free 20G"])
   assert.ok(text(initial[0]).includes(part), `${part}: ${text(initial[0])}`);
+// The kernel's slab goes before the cgroup's, and what it has beyond that comes out of the rest, so the
+// parts still add up to the total less nothing: used 40 + free 20 + the cgroup's 4 = 64.
+const parts = w => Object.fromEntries(machineMemoryParts(w));
+const host = { mem_used_gib: 40, mem_headroom_gib: 20, mem_total_gib: 64, mem: { services: 2, local: 6.5 } };
+for (const [slabs, slab, rest] of [[{ mem_slab_gib: 0, mem_kernel_slab_gib: 7.5 }, 7.5, 24],
+                                   [{ mem_slab_gib: 4, mem_kernel_slab_gib: 7.5 }, 7.5, 28],
+                                   [{ mem_slab_gib: 4 }, 4, 31.5],
+                                   [{ mem_slab_gib: null, mem_kernel_slab_gib: null }, null, 31.5]]) {
+  const got = parts({ ...host, ...slabs });
+  assert.deepEqual([got.slab, got.rest], [slab, rest], JSON.stringify(slabs));
+}
 assert.ok(text(initial[0]).includes("90.0 GiB/min avg"), "both 1024 and 2048 MiB/s average to 90 GiB/min");
 assert.ok(initial[0].all().some(n => n.attrs.title && n.attrs.title.includes("60 seconds")), "the average's tooltip names its window");
 assert.equal(text(initial[0]).includes("0.0c/"), false, "missing queue budgets are not invented");

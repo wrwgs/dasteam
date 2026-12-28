@@ -361,6 +361,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .wchip { cursor: pointer; max-width: 100%; }
 #card .wmem { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; flex: 1 1 100%; }
 #card .mfree { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.mslab::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; background: var(--slab); }
 #card .machine-details :is(.kv dd, .hist div) { overflow-wrap: normal; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
@@ -2621,9 +2622,12 @@ function machineMemoryParts(w) {
   const services = w.mem ? w.mem.services : w.services_mem_gib == null ? null
     : Object.values(w.services_mem_gib).reduce((a, b) => a + b, 0);
   const servers = w.mem ? w.mem.local : w.local_mem_gib;
+  // The kernel's reclaimable slab; `mem_used_gib` and free leave out `mem_slab_gib` (the cgroup's, which
+  // may count none), so what the slab shown has beyond that comes out of the rest.
+  const slab = w.mem_kernel_slab_gib ?? w.mem_slab_gib;
   const rest = [w.mem_used_gib, services, servers].some(v => v == null) ? null
-    : Math.max(0, w.mem_used_gib - services - servers);
-  return [["services", services], ["local", servers], ["rest", rest], ["free", w.mem_headroom_gib]];
+    : Math.max(0, w.mem_used_gib - services - servers - ((slab ?? 0) - (w.mem_slab_gib ?? 0)));
+  return [["services", services], ["local", servers], ["rest", rest], ["slab", slab], ["free", w.mem_headroom_gib]];
 }
 
 // What the running jobs use now on each online machine, one entry per machine over its queues: the
@@ -2864,8 +2868,7 @@ function machineDisk(w) {
 // Available memory's hover: its total and, where the dispatcher knows it, the room the queue has in it.
 function machineAvailTitle(w) {
   const parts = [w.mem_total_gib != null ? `of ${gib(w.mem_total_gib)}` : null,
-                 w.avail_room_gib != null ? `room ${gib(w.avail_room_gib)}` : null,
-                 w.mem_kernel_slab_gib != null ? `kernel slab ${gib(w.mem_kernel_slab_gib)} reclaimable` : null].filter(Boolean);
+                 w.avail_room_gib != null ? `room ${gib(w.avail_room_gib)}` : null].filter(Boolean);
   return parts.length ? parts.join(" · ") : null;
 }
 
@@ -2953,7 +2956,7 @@ function machineCard(w) {
   return el("div", { class: "machine-details" }, head, workerChipMeasures(w), rows, jobs);
 }
 
-const MEM_WORDS = { services: "Services", local: "Servers", rest: "Rest", free: "Free" };
+const MEM_WORDS = { services: "Services", local: "Servers", rest: "Rest", slab: "Slab", free: "Free" };
 
 // A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
 // a run of samples is one line, a single sample a dot.
@@ -3014,7 +3017,7 @@ function workerChipMeasures(w) {
   for (const [k, value] of parts) {
     if (k === "free") distribution.push(el("span", { class: "mfree" },
       el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }), machineHistory(w, "mem", "--cyan")));
-    else distribution.push(el("span", { class: "num", text: `${MEM_WORDS[k]} ${gib(value)}` }));
+    else distribution.push(el("span", { class: k === "slab" ? "num mslab" : "num", text: `${MEM_WORDS[k]} ${gib(value)}` }));
   }
   const memory = distribution.length ? el("span", { class: "wmem", title: "current memory distribution" }, distribution) : null;
   const disk = w.disk_summary == null ? null : el("span", { class: "num", title: "filesystem containing this machine's work", text: `Disk ${w.disk_summary}` });
