@@ -109,6 +109,7 @@ const nodes = {}, document = { getElementById: id => (nodes[id] ||= { className:
 const setText = (id, t) => { document.getElementById(id).textContent = t; };
 let es = null;
 class EventSource { constructor() { es = this; } close() {} }
+const termLoadAgain = () => {};
 let snap = null, activeES = null, fail = true;
 const accept = s => { snap = s; if (fail) { fail = false; throw new TypeError("render failed"); } };
 eval(page.match(/^function connect\(.*?^}/ms)[0]);
@@ -428,6 +429,7 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const snap = {ui: {pr_links: {tools: "graphite"}}};
 const el = (tag, attrs) => attrs;
 const render = eval(page.match(/^function prHref\(.*?^}/ms)[0] + "\n" +
+                    page.match(/^function urlFileRef\(.*?^}/ms)[0] + "\n" +
                     page.match(/^const MD_INLINE = .*?^}/ms)[0] + "\nmdInline");
 const url = "https://github.com/acme/Tools/pull/7";
 for (const text of [url, "[review](" + url + "/)"])
