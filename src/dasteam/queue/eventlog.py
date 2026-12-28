@@ -17,7 +17,11 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   too), `placed_left`: how many it left where an earlier one had placed them, `ready_missing`: how many
   of the ready times it computed had a build missing, `placed_unknown`: how many waiting shards it had no placement of (0 unless
   the planner has a fault; the next plan places them), and `placed_started`: how many shards it started
-  (all five absent when it placed none); `est`: the source of its estimates (`src`), the model's rolls
+  (all five absent when it placed none); `opened`: the machines opened for a backlog that have none of its
+  builds yet (docs/scheduling.md, "A machine opened for a backlog"; absent: none), each with `job`, `host`, the
+  backlog's `shards` and how many `builds` it needs, `ready_s` until they are there, and the core-seconds the
+  machine would take of it (`takes_core_s`) and spend on the builds (`builds_core_s`); `open_skipped`: the
+  backlogs not judged because a predicted time was no finite number (absent: none); `est`: the source of its estimates (`src`), the model's rolls
   and their milliseconds (`rolls`, `ms`), the kept rolls asked again (`memo_hits`), and of these those
   read against the history again since a run was recorded or scored (`reread`); `delivered`: the work delivered over
   the trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of

@@ -391,13 +391,14 @@ def run_sim(
     allow_pack_start_fn: Callable[[int, str], bool] | None = None,
     start_build_fn: Callable[[int, str, str], bool] | None = None,
     cancelled_pack_reusable: bool | None = None,
+    cfg: QueueConfig | None = None,
 ) -> dict[str, Any]:
     """Run `n_ticks` of planning + dispatcher build lifecycle and return churn metrics."""
     jobs = copy.deepcopy(jobs_init)
     now0 = 1000.0
     history = make_history(sched, durations, now0)
     accounts = sched.Accounts()
-    cfg = QueueConfig(max_starts_per_tick=0, archive_transfer=True)
+    cfg = cfg or QueueConfig(max_starts_per_tick=0, archive_transfer=True)
 
     stats: dict[str, Any] = {
         "asked": 0,
@@ -416,6 +417,7 @@ def run_sim(
         "by_job": {},
     }
     prev_host: dict[tuple[str, str], str] = {}
+    last_open: dict[Any, frozenset[str]] = {}
     running_job_shards: dict[tuple[str, str], tuple[str, float, float, float]] = {}
 
     for tick in range(n_ticks):
@@ -486,7 +488,9 @@ def run_sim(
                 online,
                 cancelled_pack_reusable=cancelled_pack_reusable,
             ),
+            last_open=last_open,
         )
+        last_open = res.open_hosts
 
         for key, pl in res.placed.items():
             job = next(j for j in jobs if j["id"] == key[0])

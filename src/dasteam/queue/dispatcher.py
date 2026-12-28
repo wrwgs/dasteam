@@ -52,6 +52,7 @@ from .scheduler import (
     KEYS_GONE_EXIT,
     Accounts,
     AgedHold,
+    BacklogKey,
     CandidateShard,
     History,
     PlanEstimate,
@@ -510,6 +511,9 @@ class Dispatcher:
         # Where the last plan had each waiting shard wait (`plan(last_placed=...)`); in memory only: the
         # first plan after a restart places every shard.
         self._last_placed: dict[tuple[str, str], LastPlacement] = {}
+        # The machines the last plan had opened for a backlog (`plan(last_open=...)`); in memory only: the
+        # first plan after a restart judges each as new.
+        self._last_open: dict[BacklogKey, frozenset[str]] = {}
         # The shard the last plan holds room for (`plan(last_hold=...)`). In memory: the first plan after
         # a restart chooses one anew.
         self._aged_hold: AgedHold | None = None
@@ -3527,12 +3531,14 @@ class Dispatcher:
             last_hold=self._aged_hold,
             planned=self._planned,
             last_placed=self._last_placed,
+            last_open=self._last_open,
             fn_ms=fn_ms,
             # Read from the store only when a job is pinned.
             pin_told=self._pin_mailed_ids() if any((j["manifest"] or {}).get("pin") for j in st.plan_jobs) else (),
         )
         self._aged_hold = st.plan_res.aged_hold
         self._last_placed = st.plan_res.waiting_on
+        self._last_open = st.plan_res.open_hosts
         _timed(fn_ms, "rolls_left", self.estimator.roll_left, st.plan_res.left)
         st.est_stats["ms"] = round(st.est_stats["ms"], 1)
         for cut in self.estimator.take_clamped():
@@ -3703,6 +3709,10 @@ class Dispatcher:
             tick_ev["mem_waits"] = st.plan_res.mem_waits
         if st.plan_res.replans_other:
             tick_ev["replans"] = st.plan_res.replans_other
+        if st.plan_res.opened:
+            tick_ev["opened"] = st.plan_res.opened
+        if st.plan_res.open_skipped:
+            tick_ev["open_skipped"] = st.plan_res.open_skipped
         if workers_summary:
             tick_ev["workers"] = workers_summary
         closed = self._delivered.add(st.now, {w: (r, u) for w, (r, u) in st.credits.items()}, len(st.running_views))
