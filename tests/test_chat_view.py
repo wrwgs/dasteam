@@ -1499,7 +1499,8 @@ const pathFrom = page.indexOf("const TERM_PATH_RE"), pathTo = page.indexOf("// W
 assert.ok(pathFrom > 0 && pathTo > pathFrom, "the terminal's path rule must be found in the page");
 const opened = [];
 let openFails = "";  // the bridge's refusal of the next file, when there is one
-const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); if (openFails) opts.onFail(new Error(openFails)); };
+const asked = [];  // the message's time each file was asked with
+const openFile = (c, path, at, opts) => { opened.push([c.name, path, at]); asked.push(opts.asOf); if (openFails) opts.onFail(new Error(openFails)); };
 // The page's age format, which the pinned last prompt shows.
 const ageFrom = page.indexOf("function age(s) {"), ageTo = page.indexOf("const gib =");
 assert.ok(ageFrom > 0 && ageTo > ageFrom, "the page's age format must be found in the page");
@@ -2413,6 +2414,11 @@ assert.deepEqual([0, 8.9, 62].map(T.termChatElapsed), ["0s", "8s", "1m 02s"]);
   opened.length = 0;
   assert.equal(fire("click", a2), true);
   assert.deepEqual(opened, [["Paths", proof, null]]);
+  assert.equal(asked.pop(), "none", "a text the member did not write");
+  // A link in the member's own message is asked for with the message's time, for the copy it means.
+  T.termChatApply(p, { events: [{ kind: "assistant", ts: 1798480000.25, text: "the proof file is at examples/slab/lib.proof.lean in the checkout" }] });
+  fire("click", links(p.chatFlow).at(-1));
+  assert.deepEqual([opened.pop(), asked.pop()], [["Paths", "examples/slab/lib.proof.lean", null], "1798480000.25"]);
   assert.equal(fire("keydown", a1, { key: "Tab" }), false);
   assert.equal(fire("keydown", a1, { key: "Enter" }), true);
   assert.deepEqual(opened[1], ["Paths", spec, null]);

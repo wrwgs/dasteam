@@ -1306,7 +1306,7 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const opened = [];
-const openFile = (c, path, at) => opened.push([path, at]);
+const openFile = (c, path, at, opts) => { assert.equal(opts.asOf, "now"); opened.push([path, at]); };
 eval(pick(/^const TERM_PATH_RE = .*$/m) + pick(/^const termIsPath = .*$/m) + pick(/^function termRowContinues\(buf, cols, i\) \{.*?^\}/ms) + pick(/^function termJoinedRows\(buf, cols, y\) \{.*?^\}/ms) + pick(/^function termFileLinks\(c\) \{.*?^\}/ms));
 function links(text) {
   const c = { xt: { buffer: { active: { getLine: () => ({ translateToString: () => text }) } } } };
@@ -1627,7 +1627,7 @@ eval(
   + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
   + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
      "fileCardMarkActive", "fileFocusCard", "fileApplyLine", "cardGlyph", "createFileCard", "fileCardClose",
-     "fileFindOpen", "fileRekeyCard", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
+     "fileFindOpen", "fileRekeyCard", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
      "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice", "filePollNow",
      "fileVisibilityChanged", "fileReveal", "openFile", "renderFile", "fileCanLeave", "fileEditReason", "fileEditControls",
      "fileStartEdit", "fileEndEdit", "fileEditStatus", "fileCopyEdit", "fileSave"].map(fn).join("\n")
