@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..adapters.limits import LIMIT_CLIS, SpentTokens, read_limits
+from ..adapters.limits import LIMIT_CLIS, SpentTokens, read_limits, read_limits_detail
 from ..util import StoreBusy, UsageError, now_ts
 from .team import NoLimitsCommand
 
@@ -55,6 +55,25 @@ def account_limits(store: Any, now: float, *, max_age_s: float = LIMITS_SHOWN_S)
     return out
 
 
+def account_limit_readings(store: Any, now: float, *, max_age_s: float = LIMITS_KEPT_S) -> dict[tuple[str, str], dict[str, Any]]:
+    """Each account's last limit reading at most `max_age_s` ago with its `age_s`, `stale` flag
+    (older than `LIMITS_SHOWN_S`), and non-reset `limits`. Windows without a reset time are kept
+    while the reading is kept so stale readings remain visible greyed out."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in store.current_services(prefix=PREFIX):
+        read_at = float(row.get("read_at") or 0.0)
+        age = max(0.0, now - read_at)
+        if age <= max_age_s:
+            kept = [w for w in row.get("limits") or [] if not w.get("resets_at") or w["resets_at"] > now]
+            if kept:
+                out[str(row.get("host")), str(row.get("cli"))] = {
+                    "limits": kept,
+                    "age_s": round(age),
+                    "stale": age > LIMITS_SHOWN_S,
+                }
+    return out
+
+
 def reset_text(resets_at: float | None, tz_name: str | None) -> str | None:
     """A reset as weekday, date and time in the team's zone: `Tue Jan 1 09:00`."""
     if not resets_at:
@@ -76,18 +95,23 @@ class LimitPoller:
 
     def __init__(self, store: Any, host: str, cwd: Path, *, interval_s: float = LIMITS_INTERVAL_S,
                  read: Callable[[str, Path], list[dict[str, Any]] | None] = read_limits,
-                 ask: Callable[[str, str, str], list[dict[str, Any]] | None] | None = None) -> None:
+                 ask: Callable[[str, str, str], list[dict[str, Any]] | None] | None = None,
+                 read_detail: Callable[[str, Path], tuple[list[dict[str, Any]] | None, str | None]] | None = None,
+                 ask_detail: Callable[[str, str, str], tuple[list[dict[str, Any]] | None, str | None]] | None = None) -> None:
         self.store = store
         self.host = host
         self.cwd = cwd
         self.interval_s = interval_s
         self.read = read
         self.ask = ask
+        self._read_detail = read_detail if read_detail is not None else (read_limits_detail if read is read_limits else None)
+        self._ask_detail = ask_detail
         # All by account (host, CLI).
         self._asked: dict[tuple[str, str], float] = {}
         self._wrote: dict[tuple[str, str], float] = {}
         self._down: set[tuple[tuple[str, str], str, Any]] = set()
         self._refused: set[tuple[str, str]] = set()
+        self._failed: dict[tuple[str, str], str] = {}
 
     def poll_once(self, *, stop: threading.Event | None = None) -> None:
         accounts: dict[tuple[str, str], list[str]] = {}  # and the topics that use each
@@ -112,32 +136,48 @@ class LimitPoller:
             asked = self._asked.get(account)
             if asked is not None and account not in hit and now_ts() - asked < self.interval_s:
                 continue
-            if host != self.host and (self.ask is None or self._read_by_another(account)):
+            if host != self.host and ((self.ask is None and self._ask_detail is None) or self._read_by_another(account)):
                 continue
             self._asked[account] = now_ts()
             try:
-                found = self.read(cli, self.cwd) if host == self.host else self._ask_host(accounts[account], host, cli)
+                if host == self.host:
+                    found, err = self._read_detail(cli, self.cwd) if self._read_detail is not None else (self.read(cli, self.cwd), None)
+                else:
+                    found, err = self._ask_host(accounts[account], host, cli)
             except SpentTokens:
+                self._failed.pop(account, None)
                 self._refuse(account, f"{cli} on {host} ran a model turn for its usage report")
                 continue
             except NoLimitsCommand:
+                self._failed.pop(account, None)
                 self._refuse(account, f"{host} runs older dasteam code, without `managed limits` ({cli})")
                 continue
             if found is not None:
+                if account in self._failed:
+                    del self._failed[account]
+                    print(f"dasteam managed serve: {cli} on {host} limits read recovered", file=sys.stderr, flush=True)
                 self._wrote[account] = read_at = now_ts()
                 self.store.report_service(
                     name=f"{PREFIX}{host}:{cli}", fresh_s=LIMITS_KEPT_S,
                     data={"host": host, "cli": cli, "limits": found, "read_at": read_at})
+            else:
+                reason = err or "no limits returned"
+                if account not in self._failed:
+                    self._failed[account] = reason
+                    print(f"dasteam managed serve: {cli} on {host} limits read failed: {reason}",
+                          file=sys.stderr, flush=True)
 
-    def _ask_host(self, topics: list[str], host: str, cli: str) -> list[dict[str, Any]] | None:
-        """Through the first of `topics` that lists `host` as an ssh host; None when none does."""
-        assert self.ask is not None
+    def _ask_host(self, topics: list[str], host: str, cli: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Through the first of `topics` that lists `host` as an ssh host; (None, reason) when none does."""
         for topic in topics:
             try:
-                return self.ask(topic, host, cli)
+                if self._ask_detail is not None:
+                    return self._ask_detail(topic, host, cli)
+                assert self.ask is not None
+                return self.ask(topic, host, cli), None
             except UsageError:
                 continue
-        return None
+        return None, "host not in ssh_hosts"
 
     def _read_by_another(self, account: tuple[str, str]) -> bool:
         """Whether that host's own bridge, or another team's, read `account` within the interval."""

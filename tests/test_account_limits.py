@@ -22,7 +22,7 @@ from typing import Any
 from unittest import mock
 
 from dasteam.adapters import agy, claude, codex
-from dasteam.adapters.limits import SpentTokens, parse_reply, read_limits, window_name
+from dasteam.adapters.limits import SpentTokens, parse_reply, parse_reply_detail, read_limits, read_limits_detail, window_name
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.monitor import LIMIT_ALERT_KIND, TeamMonitor
@@ -113,6 +113,20 @@ class TestRequests(unittest.TestCase):
             self.fake(cli, CLAUDE_REPORT, before="echo 'not json'; exit 1")
             self.assertIsNone(read_limits(cli, self.tmp))
 
+    def test_failure_reasons_drop_stderr_and_report_exit_timeout_and_parse(self) -> None:
+        self.fake("claude", before="echo 'secret@example.com token=xyz' >&2; exit 7")
+        found, err = read_limits_detail("claude", self.tmp)
+        self.assertEqual((found, err), (None, "exit 7"))
+        self.fake("claude", before="echo 'not json at all'")
+        self.assertEqual(read_limits_detail("claude", self.tmp), (None, "parse error (no JSON records)"))
+        self.fake("claude", CLAUDE_RESULT)
+        self.assertEqual(read_limits_detail("claude", self.tmp), (None, "parse error (no usage_report limits)"))
+        self.fake("claude", before="sleep 60")
+        self.assertEqual(read_limits_detail("claude", self.tmp, timeout_s=1.0), (None, "timeout after 1 s"))
+        self.assertEqual(parse_reply_detail(json.dumps({"limits": None, "error": "timeout after 20 s"}).encode()),
+                         (None, "timeout after 20 s"))
+        self.assertEqual(parse_reply_detail(b"not json"), (None, "parse error (invalid reply)"))
+
     def test_a_model_turn_is_told(self) -> None:
         self.fake("claude", CLAUDE_REPORT, {**CLAUDE_RESULT, "num_turns": 1})
         with self.assertRaises(SpentTokens):
@@ -193,11 +207,36 @@ class TestPoller(StoreCase):
         self.assertEqual(LimitPoller(self.store, "h2", self.home, read=self.read).poll_once(), None)
         self.assertEqual(self.asked, ["claude"])
         self.assertEqual(account_limits(self.store, self.now), {("h1", "claude"): [row("week", 50.0)]})
-        self.answer = None  # not known: the last reading stays while it is recent
-        self.poll(300)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.answer = None  # not known: the last reading stays while it is recent
+            self.poll(300)
+            self.assertEqual(err.getvalue().count("\n"), 1)
+            self.assertIn("claude on h1 limits read failed", err.getvalue())
         self.assertEqual(account_limits(self.store, self.now), {("h1", "claude"): [row("week", 50.0)]})
         self.assertEqual(account_limits(self.store, self.now + 3600), {})
         self.assertEqual(len(self.store.current_services(prefix="limits:")), 1)
+
+    def test_logs_once_per_failure_and_once_on_recovery(self) -> None:
+        detail_answer: tuple[Any, str | None] = (None, "timeout after 20 s")
+        poller = LimitPoller(self.store, "h1", self.home, read_detail=lambda cli, cwd: detail_answer)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            poller.poll_once()
+            self.now += 300
+            poller.poll_once()  # same outage: no second line
+            self.now += 300
+            detail_answer = ([row("week", 42.0)], None)
+            poller.poll_once()  # recovery: one line
+            self.now += 300
+            poller.poll_once()  # stays healthy: quiet
+            self.now += 300
+            detail_answer = (None, "exit 1")
+            poller.poll_once()  # new outage: one line
+        lines = err.getvalue().splitlines()
+        self.assertEqual(lines, [
+            "dasteam managed serve: claude on h1 limits read failed: timeout after 20 s",
+            "dasteam managed serve: claude on h1 limits read recovered",
+            "dasteam managed serve: claude on h1 limits read failed: exit 1",
+        ])
 
     def test_asks_at_once_when_a_member_goes_down_at_a_usage_limit(self) -> None:
         self.store.join_session(session_id="a", agent="Ada", topics=["t"], role="developer", cli="claude", status="x")
@@ -235,11 +274,13 @@ class TestCommand(unittest.TestCase):
     def test_prints_one_line_and_opens_no_store(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        for answer, said in (([row("week", 5.0)], {"limits": [row("week", 5.0)]}), (None, {"limits": None}),
+        for answer, said in ((([row("week", 5.0)], None), {"limits": [row("week", 5.0)]}),
+                             ((None, None), {"limits": None}),
+                             ((None, "timeout after 20 s"), {"limits": None, "error": "timeout after 20 s"}),
                              (SpentTokens(), {"spent": True})):
             with self.subTest(said=said), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                     mock.patch("dasteam.cli.open_store", side_effect=AssertionError("store opened")), \
-                    mock.patch("dasteam.adapters.limits.read_limits", side_effect=[answer]) as read:
+                    mock.patch("dasteam.adapters.limits.read_limits_detail", side_effect=[answer]) as read:
                 self.assertEqual(run_cli(["--home", tmp.name, "managed", "limits", "--cli", "codex"]), 0)
                 self.assertEqual(out.getvalue(), json.dumps(said) + "\n")
                 self.assertEqual(read.call_args.args, ("codex", load_config(home=tmp.name, allow_unsafe_fs=True).home))
@@ -313,7 +354,8 @@ class TestRemote(StoreCase):
                 self.assertEqual((err.getvalue().count("\n"), word in err.getvalue()), (1, True))
 
     def setUpPoller(self) -> None:
-        self.poller = LimitPoller(self.store, "h1", self.home, read=lambda cli, cwd: None, ask=self.poller.ask)
+        self.poller = LimitPoller(self.store, "h1", self.home, read=lambda cli, cwd: [row("week", 10.0)],
+                                  ask=self.poller.ask)
 
     def test_the_answer_is_another_machines_output(self) -> None:
         hostile = [{**row("w" * 99, 50.0, scope="\x1b[31mred\nline\ud800"), "account": "someone"},
@@ -343,9 +385,18 @@ class TestSnapshot(StoreCase):
     def test_a_managed_member_has_its_accounts_limits(self) -> None:
         self.add("Bea", "claude", host="elsewhere")
         self.report(row("week", 82.0), row("5h", 99.0, time.time() - 5))  # the second was reset meanwhile
-        members = {m["name"]: m["limits"] for m in Dashboard(self.store, self.cfg).managed_teams()[0]["members"]}
-        self.assertEqual(members, {"Ada": [{**row("week", 82.0), "resets": "Tue Jan 1 09:00"}], "Bea": []})
+        members = {m["name"]: m for m in Dashboard(self.store, self.cfg).managed_teams()[0]["members"]}
+        self.assertEqual(members["Ada"]["limits"], [{**row("week", 82.0), "resets": "Tue Jan 1 09:00"}])
+        self.assertFalse(members["Ada"]["limits_stale"])
+        self.assertEqual(members["Bea"]["limits"], [])
+        self.assertFalse(members["Bea"]["limits_stale"])
+        self.assertIsNone(members["Bea"]["limits_age_s"])
         self.report(row("week", 82.0), read_at=time.time() - 3600)
+        stale = Dashboard(self.store, self.cfg).managed_teams()[0]["members"][0]
+        self.assertEqual(stale["limits"], [{**row("week", 82.0), "resets": "Tue Jan 1 09:00"}])
+        self.assertTrue(stale["limits_stale"])
+        self.assertGreaterEqual(stale["limits_age_s"], 3599)
+        self.report(row("week", 82.0, time.time() - 5), read_at=time.time() - 3600)  # reset meanwhile
         self.assertEqual(Dashboard(self.store, self.cfg).managed_teams()[0]["members"][0]["limits"], [])
 
     def test_reset_text(self) -> None:
@@ -397,11 +448,16 @@ class TestFigure(unittest.TestCase):
 const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");
 const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms"))[0];
 const el = (tag, attrs) => attrs;
-eval(["limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "contextFigure"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark, contextFigure };");
+eval(["age", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "contextFigure"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark, contextFigure };");
 const l = (window, used_percent, scope = null, resets = "Tue Jan 1 09:00") => ({ window, used_percent, scope, resets });
 const f = F.limitFigure([l("5h", 10), l("week", 82.4)]);
 assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue Jan 1 09:00", "limit yellow"]);
 assert.ok(f.title.includes("5h 10 %"));
+// A stale reading (> 20m) is shown greyed with its age instead of hidden.
+const st = F.limitFigure([l("5h", 10), l("week", 82.4)], 2340, true);
+assert.deepEqual([st.text, st.class], ["week 82 % · resets Tue Jan 1 09:00 (39m old)", "limit stale"]);
+assert.ok(st.title.includes("stale, 39m old"));
+assert.equal(F.limitMark([l("week", 82.4)], true).class, "limitmark stale");
 // The figure is the weekly window also when a shorter one is used more; the tooltip lists all.
 const agy = F.limitFigure([l("5h", 29, "Gemini Models"), l("week", 27, "Gemini Models", "Sat Jan 2 09:00"), l("week", 3, "Other")]);
 assert.deepEqual([agy.text, agy.class], ["week (Gemini Models) 27 % · resets Sat Jan 2 09:00", "limit"]);
