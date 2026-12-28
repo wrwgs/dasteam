@@ -695,18 +695,18 @@ class TestDirectoryOnTheExecutionHost(SSHMemberCase):
             # A relative path of the member's own text: its transcript is read on the host too.
             bridge.store = self.store
             other = Path(self.tmp.name) / "other"
-            (other / "docs").mkdir(parents=True)
-            (other / "docs" / "note.md").write_text("meant\n")
+            (other / "notes").mkdir(parents=True)
+            (other / "notes" / "note.md").write_text("meant\n")
             projects = Path(self.tmp.name) / "claude" / "projects" / "p"
             projects.mkdir(parents=True)
             call = {"type": "assistant", "timestamp": "2026-12-28T10:00:00Z", "cwd": str(there), "message": {"content": [
-                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": str(other / "docs" / "note.md")}}]}}
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": str(other / "notes" / "note.md")}}]}}
             (projects / "s1.jsonl").write_text(json.dumps(call) + "\n")
             with mock.patch.object(self.store, "get_session", return_value={"session_id": "s1", "transcript_path": None}), \
                     mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(projects.parents[1])}):
-                self.assertEqual(bridge.file_response("Remote", "docs/note.md", as_of="now")[1]["path"], str(other / "docs" / "note.md"))
-                with self.assertRaisesRegex(NotFound, "cannot tell which copy of docs/none.md is meant.*on box"):
-                    bridge.listing("Remote", "docs/none.md", as_of="now")
+                self.assertEqual(bridge.file_response("Remote", "notes/note.md", as_of="now")[1]["path"], str(other / "notes" / "note.md"))
+                with self.assertRaisesRegex(NotFound, "cannot tell which copy of notes/none.md is meant.*on box"):
+                    bridge.listing("Remote", "notes/none.md", as_of="now")
         self.assertEqual(ran[0][-2], "box")
         self.assertIn("BatchMode=yes", ran[0])
         bridge._file_save_lock = threading.Lock()
