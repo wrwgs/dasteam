@@ -222,7 +222,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
+      fn("cardGlyph"), fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -300,12 +300,13 @@ const lines = byId.roster.all().filter(n => n.className === "line");
 const CELLS = ["mname", "mphrase", "mend"];
 assert.deepEqual(lines.map(l => l.children.map(c => c.className)), Array(4).fill(CELLS));
 assert.deepEqual(lines.map(l => [...l.children.slice(0, 2).map(c => c.textContent), ...l.children[2].children.map(c => [c.className, c.textContent])]),
-  [["Hector", "manager · fable", ["mfree", "free L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
+  [["Hector", "manager · fable", ["mfree", "L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
    [".a", "sonnet · running step 3", ["num faint age", "5s"]],
    ["Zed", "", ["num faint age", "5s"], ["mopen", ""]], ["Yan", "", ["num faint age", "5s"], ["mopen", ""]]]);
-assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("free L7=1, L6=2", "")));
-// No native tooltip in a row's line, but the name's own (the whole name).
-assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector"], ["Hector.a"], ["Zed"], ["Yan"]]);
+assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("L7=1, L6=2", "")));
+// No native tooltip in a row's line, but the name's own (the whole name) and the free chip's, whose
+// ring stands for the word.
+assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector", "free L7=1, L6=2"], ["Hector.a"], ["Zed"], ["Yan"]]);
 // The dot, after the name: a hollow ring for a stale status, red for a CLI that is down.
 assert.deepEqual(lines.map(l => l.children[0].children[1].className), ["state listening is-stale", "state listening", "state listening is-down", "state listening"]);
 // Under it the status on a line of its own (amber when stale), then the sub-agents' toggle; a sub-agent

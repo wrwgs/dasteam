@@ -426,6 +426,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mend { flex: none; margin-left: auto; padding-left: 4px; display: flex; align-items: center; gap: 8px; }
 .member .mfree { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; white-space: nowrap; color: color-mix(in srgb, var(--green) 50%, var(--text));
   border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
+.member .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
 .tree:has(.topen) span.mopen { width: 26px; }
 .limitmark { margin-left: 3px; font-size: 9px; }
 .member .mname { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -3355,8 +3356,8 @@ function limitMark(limits) {
 function memberCliText(r) {
   return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "");
 }
-// A member's free slots: by level as its chip and its row's accessible name say them, `free L6=1, L4=2`,
-// highest first, "" without any; and their number, for the team's heading.
+// A member's free slots by level, highest first, as its row's accessible name and its chip's title say
+// them: `free L6=1, L4=2` (the chip shows a ring, an open slot, for the word), "" without any; and their number, for the team's heading.
 function memberFreeChip(r) {
   const levels = Object.entries(r.free_levels || {}).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]);
   return levels.length ? "free " + levels.map(([l, n]) => `L${l}=${n}`).join(", ") : "";
@@ -3409,7 +3410,7 @@ function memberOpen(c) {
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", text: free }) : null, memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -5010,6 +5011,9 @@ function cardGlyph(name) {
     return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
   }
   const shapes = {
+    slot: [  // an open slot: a hollow ring
+      ["circle", { cx: "8", cy: "8", r: "5" }],
+    ],
     files: [
       ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
       ["path", { d: "M9.5 2v3.25h3.25" }],
