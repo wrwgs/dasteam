@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import hook_trust, wake_codex_thread
-from .adapters.compaction_hook import run_compaction_hook_cli
+from .adapters.compaction_hook import COMPACTION_HOOK_CLIS, run_compaction_hook_cli
 from .adapters.install import install_cli_integrations
 from .adapters.limits import reply_line
 from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
@@ -139,11 +139,11 @@ def build_parser() -> StrictMetaParser:
     phm = ph_sub.add_parser("md-files", help="PostToolUse hook handler (record .md files written or read)")
     phm.add_argument("cli", choices=MD_HOOK_CLIS)
     phc = ph_sub.add_parser("compact", help="SessionStart(compact) hook handler (restore member state)")
-    phc.add_argument("cli", choices=("claude",))
+    phc.add_argument("cli", choices=COMPACTION_HOOK_CLIS)
     php = ph_sub.add_parser("precompact", help="PreCompact hook handler (summary instructions)")
     php.add_argument("cli", choices=("claude",))
     pho = ph_sub.add_parser("postcompact", help="PostCompact hook handler (record compaction event)")
-    pho.add_argument("cli", choices=("claude",))
+    pho.add_argument("cli", choices=COMPACTION_HOOK_CLIS)
 
     pht = ph_sub.add_parser("trust", help="tell which dasteam hooks Codex runs: it skips a hook the user has not trusted")
     pht.add_argument("cli", choices=("codex",))
