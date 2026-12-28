@@ -436,6 +436,114 @@ class CompactionRestoreBlockTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(buf.getvalue(), "")
 
+    def test_compact_and_postcompact_pair_in_either_order_without_shifting(self) -> None:
+        from dasteam.store.compactions import COMPACTION_PAIR_WINDOW_S
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._setup_member(td)[1]
+            try:
+                # 1. Stale orphaned post-compact row (e.g. from when restore was off)
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=1000.0):
+                    stale = store.record_compaction(
+                        member="Saturn",
+                        cli="claude",
+                        trigger="automatic",
+                        summary_size=9000,
+                        session_id="sess-race",
+                        metadata={"source": "post-compact"},
+                    )
+
+                # 2. Claude order: SessionStart(compact) BEFORE PostCompact, after window expired
+                t1 = 1000.0 + COMPACTION_PAIR_WINDOW_S + 10.0
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t1):
+                    ch1 = store.update_compaction_restore(
+                        session_id="sess-race",
+                        restore_size=2100,
+                        elapsed_ms=35,
+                        timed_out=False,
+                        member="Saturn",
+                        cli="claude",
+                        trigger="automatic",
+                    )
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t1 + 0.2):
+                    pc1 = store.record_compaction(
+                        member="Saturn",
+                        cli="claude",
+                        trigger="automatic",
+                        summary_size=11000,
+                        session_id="sess-race",
+                        metadata={"source": "post-compact"},
+                    )
+
+                self.assertIsNotNone(ch1)
+                self.assertNotEqual(ch1["id"], stale["id"])
+                self.assertEqual(pc1["id"], ch1["id"])
+                self.assertEqual(pc1["summary_size"], 11000)
+                self.assertEqual(pc1["restore_size"], 2100)
+                self.assertEqual(pc1["metadata"]["restore_elapsed_ms"], 35)
+                self.assertFalse(pc1["metadata"]["restore_timed_out"])
+                self.assertEqual(pc1["metadata"]["source"], "post-compact")
+
+                # 3. Second Claude-order compaction (later) -> distinct complete row
+                t2 = t1 + COMPACTION_PAIR_WINDOW_S + 20.0
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t2):
+                    ch2 = store.update_compaction_restore(
+                        session_id="sess-race",
+                        restore_size=2200,
+                        elapsed_ms=42,
+                        timed_out=False,
+                        member="Saturn",
+                        cli="claude",
+                        trigger="manual",
+                    )
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t2 + 0.3):
+                    pc2 = store.record_compaction(
+                        member="Saturn",
+                        cli="claude",
+                        trigger="manual",
+                        summary_size=12000,
+                        session_id="sess-race",
+                        metadata={"source": "post-compact"},
+                    )
+                self.assertNotEqual(ch2["id"], pc1["id"])
+                self.assertEqual(pc2["id"], ch2["id"])
+                self.assertEqual(pc2["summary_size"], 12000)
+                self.assertEqual(pc2["restore_size"], 2200)
+                self.assertEqual(pc2["trigger"], "manual")
+
+                # 4. Codex order: PostCompact BEFORE SessionStart(compact)
+                t3 = t2 + COMPACTION_PAIR_WINDOW_S + 30.0
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t3):
+                    pc3 = store.record_compaction(
+                        member="Saturn",
+                        cli="codex",
+                        trigger="automatic",
+                        summary_size=8000,
+                        session_id="sess-codex-order",
+                        metadata={"source": "post-compact"},
+                    )
+                with mock.patch("dasteam.store.compactions.now_ts", return_value=t3 + 0.4):
+                    ch3 = store.update_compaction_restore(
+                        session_id="sess-codex-order",
+                        restore_size=1800,
+                        elapsed_ms=50,
+                        timed_out=False,
+                        member="Saturn",
+                        cli="codex",
+                        trigger="automatic",
+                    )
+                self.assertEqual(ch3["id"], pc3["id"])
+                self.assertEqual(ch3["summary_size"], 8000)
+                self.assertEqual(ch3["restore_size"], 1800)
+
+                # Stale orphan stayed untouched with restore_size=None
+                rows = store.list_compactions(limit=10)
+                by_id = {r["id"]: r for r in rows}
+                self.assertIsNone(by_id[stale["id"]]["restore_size"])
+                self.assertEqual(len(rows), 4)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
