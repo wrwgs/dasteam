@@ -103,7 +103,7 @@ PROMPT_DIR = "prompts"
 PROMPT_NAME = "prompt.md"
 PROMPT_MAX = 256 * 1024
 PROMPT_BODY_MAX = 6 * PROMPT_MAX + BODY_MAX
-# The images a Markdown file shows (`/raw/<NAME>`), by extension, and their largest size.
+# The images a file card or a Markdown file shows (`/raw/<NAME>`), by extension, and their largest size.
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml"}
 RAW_MAX = 10 << 20
@@ -343,6 +343,11 @@ def _file_etag(path: Path, size: int, truncated: bool, digest: str, edit_error: 
     """Strong ETag covering path, total size, truncation, preview digest, and editability."""
     raw = f"{path}\0{size}\0{int(truncated)}\0{digest}\0{edit_error or ''}".encode()
     return f'"{hashlib.sha256(raw).hexdigest()}"'
+
+
+def _image_etag(path: str, data: bytes) -> str:
+    """Strong ETag of an image: its path and bytes."""
+    return f'"{hashlib.sha256(path.encode("utf-8", "surrogateescape") + bytes(1) + data).hexdigest()}"'
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:
@@ -1769,15 +1774,17 @@ class Bridge:
             _log_file_save({"team": member["topic"], "member": member["name"]}, path, data, actor)
         return _saved_response(path, text, data)
 
-    def raw(self, name: str, path: str) -> tuple[str, bytes]:
-        """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type and bytes."""
+    def raw(self, name: str, path: str) -> tuple[str, bytes, str]:
+        """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type, bytes and path."""
         ctype = RAW_TYPES.get(Path(path).suffix.lower())
         if ctype is None:
             raise UsageError(f"{path} is not an image ({', '.join(sorted(RAW_TYPES))})")
         member = self.mg.member(name)
         if member.get("host"):
-            return ctype, base64.b64decode(self._remote_read(member, "raw", path)["data"])
-        return ctype, self.read_raw(self._member_path(Path(member["cwd"]), path))
+            res = self._remote_read(member, "raw", path)
+            return ctype, base64.b64decode(res["data"]), res.get("path") or path
+        p = self._member_path(Path(member["cwd"]), path)
+        return ctype, self.read_raw(p), str(p)
 
     @classmethod
     def read_raw(cls, p: Path) -> bytes:
@@ -1818,7 +1825,7 @@ class Bridge:
         with self._file_save_lock:
             return _save_host_file(self.config, self._host_read_roots, req, host_label=self.mg.host)
 
-    def host_raw(self, path: str) -> tuple[str, bytes]:
+    def host_raw(self, path: str) -> tuple[str, bytes, str]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
         return _host_raw(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
@@ -2466,8 +2473,8 @@ def _save_host_file(
 
 def _host_raw(
     config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
-) -> tuple[str, bytes]:
-    """Host-level read-only image bytes for `/host/raw`, confined to `roots`."""
+) -> tuple[str, bytes, str]:
+    """Host-level read-only image for `/host/raw`, confined to `roots`: its type, bytes and real path."""
     target = _resolve_host_readable_path(config, roots, path, host_label=host_label)
     ctype = RAW_TYPES.get(target.suffix.lower())
     if ctype is None:
@@ -2475,7 +2482,7 @@ def _host_raw(
     st, data = _read_real_file(target, RAW_MAX)
     if st.st_size > RAW_MAX or len(data) > RAW_MAX:
         raise UsageError(f"{target} is larger than {RAW_MAX >> 20} MiB")
-    return ctype, data
+    return ctype, data, str(target)
 
 
 class HostBridge:
@@ -2691,7 +2698,7 @@ class HostBridge:
         with self._file_save_lock:
             return _save_host_file(self.config, self._host_read_roots, req, host_label=self.host)
 
-    def host_raw(self, path: str) -> tuple[str, bytes]:
+    def host_raw(self, path: str) -> tuple[str, bytes, str]:
         """Host-level read-only image bytes for `/host/raw`, confined to `_host_read_roots()`."""
         return _host_raw(self.config, self._host_read_roots(), path, host_label=self.host)
 
@@ -2742,7 +2749,7 @@ def read_for_bridge(kind: str, cwd: str, path: str) -> dict[str, Any]:
     if kind == "list":
         return Bridge.list_entries(p)
     if kind == "raw":
-        return {"data": base64.b64encode(Bridge.read_raw(p)).decode("ascii")}
+        return {"path": str(p), "data": base64.b64encode(Bridge.read_raw(p)).decode("ascii")}
     size, data = Bridge._read_preview(p, FILE_MAX)
     if b"\0" in data[:8192]:
         raise UsageError(f"{p} is not a text file")
@@ -2780,6 +2787,22 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             if identity:
                 self.send_header("X-File-Identity", identity)
             self.end_headers()
+
+        def _image(self, ctype: str, data: bytes, path: str, *, identity: str | None = None) -> None:
+            """An image with its ETag and, percent-encoded in `X-File-Path`, its path; a 304 when the client has it."""
+            etag = _image_etag(path, data)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._not_modified(etag, identity=identity)
+                return
+            self.send_response(200)
+            if identity:
+                self.send_header("X-File-Identity", identity)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                         ("ETag", etag), ("X-File-Path", urllib.parse.quote(path, errors="surrogateescape")),
+                         ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
 
         def _host_authorized(self) -> bool:
             if not served.authorized_host(self.headers.get("Authorization")):
@@ -2826,15 +2849,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                         identity, listing = served.host_list(want)
                         self._json(listing, identity=identity)
                     else:
-                        ctype, data = served.host_raw(want)
-                        identity = served.host_file_identity(want)
-                        self.send_response(200)
-                        self.send_header("X-File-Identity", identity)
-                        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
-                                     ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
-                            self.send_header(k, v)
-                        self.end_headers()
-                        self.wfile.write(data)
+                        ctype, data, real = served.host_raw(want)
+                        self._image(ctype, data, real, identity=served.host_file_identity(want))
                 except PermissionError as e:
                     self._json({"error": str(e)}, 403)
                 except NotFound as e:
@@ -2891,13 +2907,7 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     elif m.group(1) == "list":
                         self._json(bridge.listing(m.group(2), want))
                     else:
-                        ctype, data = bridge.raw(m.group(2), want)
-                        self.send_response(200)
-                        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
-                                     ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
-                            self.send_header(k, v)
-                        self.end_headers()
-                        self.wfile.write(data)
+                        self._image(*bridge.raw(m.group(2), want))
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:

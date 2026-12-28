@@ -1150,6 +1150,31 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 res["edit_error"] = "Set [web] as to edit files"
             self._json(res, code, etag=etag)
 
+        def _image(self, get: Callable[[dict[str, str] | None], tuple[int, Mapping[str, str], bytes]]) -> None:
+            """Answer with a bridge's image (`get`, given the headers to send), or with its refusal."""
+            inm = self.headers.get("If-None-Match")
+            code, hdrs, body = get({"If-None-Match": inm} if inm else None)
+            if code == 304:
+                self._not_modified(hdrs.get("ETag"))
+                return
+            ctype = hdrs.get("Content-Type") or ""
+            if code != 200 or not ctype.startswith("image/"):
+                self._send(code if code != 200 else 502, body, "application/json")
+                return
+            # A bridge of older code sends neither the ETag nor the path.
+            etag = hdrs.get("ETag") or f'"{hashlib.sha256(body).hexdigest()}"'
+            if inm == etag:
+                self._not_modified(etag)
+                return
+            self.send_response(200)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                         ("ETag", etag), ("X-File-Path", hdrs.get("X-File-Path")),
+                         ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
+                if v:
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
             if not self._host_ok():
                 self._send(403, b"forbidden host\n", "text/plain")
@@ -1157,7 +1182,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             path, _, query = self.path.partition("?")
             try:
                 if m := re.fullmatch(TERM_RE.pattern + "/(file|raw|list)", path):
-                    # A file a terminal names, or an image a Markdown file shows (the page's token, as
+                    # A file a terminal names, or an image a card or a Markdown file shows (the page's token, as
                     # for a write: it is the member's disk; an <img> sends it as `?token=`).
                     params = urllib.parse.parse_qs(query)
                     given = self.headers.get("X-Dasteam-Token") or (params.get("token") or [""])[0]
@@ -1176,19 +1201,11 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                             code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
                             self._json(res, code)
                             return
-                        code, ctype, body = dash.bridge_request(m.group(1).lower(), where, None, timeout=30.0)
+                        self._image(lambda hdrs: dash.bridge_http(
+                            m.group(1).lower(), where, None, timeout=30.0, headers=hdrs,
+                        ))
                     except (NotFound, Conflict) as e:
                         self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
-                        return
-                    if code != 200 or not ctype.startswith("image/"):
-                        self._send(code if code != 200 else 502, body, "application/json")
-                        return
-                    self.send_response(200)
-                    for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
-                                 ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
-                        self.send_header(k, v)
-                    self.end_headers()
-                    self.wfile.write(body)
                 elif m := re.fullmatch(TERM_RE.pattern + "/prompt", path):
                     # A member's prompt draft (the chat view's composer): the bridge names the file.
                     if not secrets.compare_digest(self.headers.get("X-Dasteam-Token") or "", dash.token):
@@ -1239,26 +1256,17 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         if kind == "file":
                             self._file_preview(lambda hdrs: dash.machine_http(machine, where, timeout=30.0, headers=hdrs))
                             return
-                        code, resp_hdrs, body = dash.machine_http(machine, where, timeout=30.0)
+                        if kind == "raw":
+                            self._image(lambda hdrs: dash.machine_http(machine, where, timeout=30.0, headers=hdrs))
+                            return
+                        code, _, body = dash.machine_http(machine, where, timeout=30.0)
                     except Conflict as e:
                         self._json({"error": str(e)}, 503)
                         return
                     except UsageError as e:
                         self._json({"error": str(e)}, 400)
                         return
-                    if kind == "list":
-                        self._send(code, body, "application/json")
-                        return
-                    ctype = resp_hdrs.get("Content-Type") or ""
-                    if code != 200 or not ctype.startswith("image/"):
-                        self._send(code if code != 200 else 502, body, "application/json")
-                        return
-                    self.send_response(200)
-                    for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
-                                 ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
-                        self.send_header(k, v)
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send(code, body, "application/json")
                 elif m := re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/dirs", path):
                     # The add-member picker predates a member: list only directory names on the host.
                     params = urllib.parse.parse_qs(query)

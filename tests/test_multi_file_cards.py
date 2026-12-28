@@ -315,6 +315,13 @@ function makeEnv(initialStorage = {}) {
         json: async () => { throw new Error("304 has no body"); },
       };
     }
+    if (entry.bytes != null) {
+      return {
+        ok: true, status: 200, statusText: "OK",
+        headers: { get: k => ({ etag: entry.etag, "x-file-path": encodeURIComponent(entry.resolvedPath || reqPath) })[k.toLowerCase()] ?? null },
+        blob: async () => ({ size: entry.bytes }),
+      };
+    }
     const payload = {
       path: entry.resolvedPath || reqPath,
       size: entry.text.length,
@@ -340,7 +347,7 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
     + pick(/^const fileCards = .*$/m) + "\n"
     + pick(/^const fileState = .*$/m) + "\n"
-    + pick(/^const isMarkdown = .*$/m) + "\n"
+    + pick(/^const isMarkdown = .*$/m) + "\n" + pick(/^const isImage = .*$/m) + "\n"
     + pick(/^const fileDir = .*$/m) + "\n"
     + pick(/^const fileRoute = .*$/m) + "\n"
     + pick(/^const fileUrl = .*$/m) + "\n"
@@ -359,11 +366,11 @@ function makeEnv(initialStorage = {}) {
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
        "fileResolve", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
        "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice",
-       "filePollNow", "fileVisibilityChanged", "openFile", "openMachineFile", "checkFileHash",
+       "filePollNow", "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "checkFileHash",
        "fileRestoreCards", "age", "popPlace", "popPosition", "popTab", "popOutside", "popShow", "popHide", "popAlone",
        "explorerPlace", "explorerPosition", "explorerCrumbs", "explorerFitCrumbs",
        "explorerRows", "explorerRender", "explorerSelect", "explorerOpenRow", "explorerUp", "explorerKeydown",
-       "explorerPointer", "explorerClose", "openDir", "fileSize", "renderFile", "fileCanLeave",
+       "explorerPointer", "explorerClose", "openDir", "fileSize", "renderFile", "renderFileImage", "fileCanLeave",
        "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
        "fileCopyEdit", "fileSave", "fileToggleMode", "fileSources", "fileCardPick", "fileViewAdd", "explorerSources",
        "mdClick", "mdAnchor", "mdJump", "machineHome", "machineHomeKeep"].map(fn).join("\n")
@@ -550,6 +557,70 @@ class TestMultiFileCards(unittest.TestCase):
   assert.equal(fetchLog.length, fetchesBeforeVis + 2, "visible polls every open file card");
   assert.equal(fc2.els.body.children[0].textContent, "MD:# Two v2\n");
   assert.equal(timers.size, 2);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+    def test_an_image_shows_in_its_card(self) -> None:
+        """Bug 10423: a link to an image opened a card that said "is not a text file"."""
+        self.run_js(r"""
+(async () => {
+  const env = makeEnv();
+  const { api, remoteFiles, fireTimer, fetchLog } = env;
+  api.setSnap({ token: "tok1" });
+  const png = "/w/my shots/a.png";
+  remoteFiles.set("/file/box-a?" + png, { error: png + " is not a text file", status: 400 });
+  remoteFiles.set("/raw/box-a?" + png, { bytes: 101368, etag: '"p1"' });
+
+  const fc = await api.openMachineFile("box-a", png, null);
+  const box = fc.els.body.children[0], img = box.children[0];
+  assert.equal(img.tag, "img", "the card shows the image: " + box.textContent);
+  const src = new URL("http://h/" + img.src);
+  assert.equal(src.pathname, "/raw/box-a");
+  assert.deepEqual([src.searchParams.get("path"), src.searchParams.get("token")], [png, "tok1"]);
+  assert.equal(fc.els.info.textContent, "99.0 KB");
+  Object.assign(img, { naturalWidth: 1200, naturalHeight: 800 });
+  img.onload();
+  assert.equal(fc.els.info.textContent, "1200 × 800 · 99.0 KB");
+  assert.equal(fc.box.scrolledIntoView, 1, "the new card may be below the window: it comes into view");
+  for (const b of ["edit", "mode", "editReason", "actions"]) assert.equal(fc.els[b].hidden, true, b);
+  assert.equal(fc.els.files.hidden, false);
+
+  // A click shows it at full size, another fits it again.
+  assert.equal(box.classes.has("full"), false);
+  box.click();
+  assert.deepEqual([box.classes.has("full"), box.attrs["aria-pressed"]], [true, "true"]);
+
+  // Unchanged: a conditional request and nothing else. Changed: the same element takes the new image.
+  await fireTimer(fc.pollTimer);
+  assert.deepEqual([fetchLog.at(-1).pathname, fetchLog.at(-1).inm], ["/raw/box-a", '"p1"']);
+  assert.equal("http://h/" + img.src, src.href.replaceAll("%20", "+"));
+  fc.els.body.scrollTop = 70;
+  remoteFiles.set("/raw/box-a?" + png, { bytes: 2048, etag: '"p2"' });
+  await fireTimer(fc.pollTimer);
+  assert.equal(fc.els.body.children[0], box);
+  assert.notEqual("http://h/" + img.src, src.href.replaceAll("%20", "+"));
+  assert.deepEqual([box.classes.has("full"), fc.els.body.scrollTop, fc.els.info.textContent], [true, 70, "2.0 KB"]);
+
+  // Gone, the image stays, and the header says so.
+  remoteFiles.set("/raw/box-a?" + png, { error: "gone", status: 404 });
+  await fireTimer(fc.pollTimer);
+  assert.equal(fc.els.body.children[0], box);
+  assert.match(fc.els.info.textContent, /removed on disk/);
+
+  // A member's path uses the member's own route; the answer's absolute path is the card's.
+  remoteFiles.set("/term/t/Ada/raw?shots/b.svg", { bytes: 10, etag: '"s"', resolvedPath: "/w/shots/b.svg" });
+  const mine = await api.openFile({ topic: "t", name: "Ada", id: "term:t/ada" }, "shots/b.svg");
+  assert.equal(mine.path, "/w/shots/b.svg");
+  assert.match(mine.els.body.children[0].children[0].src, /^term\/t\/Ada\/raw\?/);
+  mine.els.body.children[0].children[0].onerror();
+  assert.match(mine.els.body.children[0].textContent, /not a valid image/);
+
+  // A refusal is the card's error.
+  remoteFiles.set("/raw/box-a?/etc/x.png", { error: "/etc/x.png is outside the allowed read roots on box-a", status: 403 });
+  const no = await api.openMachineFile("box-a", "/etc/x.png", null);
+  assert.equal(no.open, true);
+  assert.match(no.els.body.children[0].textContent, /outside the allowed read roots/);
+  assert.equal(no.box.scrolledIntoView, 1);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
