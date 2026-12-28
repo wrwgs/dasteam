@@ -196,36 +196,45 @@ class TestCollector(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-class TestHeader(unittest.TestCase):
-    def test_figure_and_card(self) -> None:
+class TestCard(unittest.TestCase):
+    def test_rows_spans_members_and_team(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const el = (tag, attrs, ...kids) => ({ tag, attrs: attrs || {}, kids: kids.flat(9).filter(k => k != null && k !== false) });
 const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
 const nameToken = t => el("span", { text: t });
-let shown; const replace = (id, ...nodes) => { shown = nodes.filter(Boolean); };
-const ui = { topic: null };
+let shown; const replace = (id, ...nodes) => { shown = nodes; };
+const ui = { topic: null, tokenSpan: "hour" }, layoutHas = new Set(), button = {};
+const document = { getElementById: () => button, querySelectorAll: () => [] };
+let activePopup = "tokens"; const setPopup = p => { activePopup = p; };
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^\\}", "ms"))[0];
 const line = name => page.match(new RegExp("^const " + name + " = .*$", "m"))[0].replace("const ", "var ");
-eval([line("inTopic"), line("levelText"), line("spendLevels"), line("usdCell"), ...["tokenText", "usd", "spendBy", "spendCard", "renderSpend"].map(fn)].join("\n"));
-assert.deepEqual([0, 0.004, 0.42, 0.996, 9.94, 9.96, 38.4].map(usd), ["0", "0.00", "0.42", "1.0", "9.9", "10", "38"]);
-const row = (topic, member, model, level, cost, tokens = [1, 2000, 3, 4]) => ({ topic, member, model, level, hour: tokens, today: tokens, hour_usd: cost, today_usd: cost });
-const tokens = [row("a", "Ann", "m4", 4, 2), row("a", "Ann", "m8", 8, 30), row("b", "Bob", "m7", 7, 6.2), row("b", "Bob", "odd", null, null)];
-renderSpend({ tokens });
-assert.equal(text(shown[0]), "$38+?/h · L8 30 · L7 6.2 · L4 2.0");
-const card = shown[0].attrs.card[1](), rows = t => t.kids.flatMap(p => p.kids).map(r => r.kids.map(text));
-assert.deepEqual(rows(card[0]), [["Last hour", "cost", "in", "cached", "written", "out"], ["L8", "$30", "1", "2K", "3", "4"], ["L7", "$6.2", "1", "2K", "3", "4"],
-  ["L4", "$2.0", "1", "2K", "3", "4"], ["L?", "unpriced", "1", "2K", "3", "4"], ["total", "$38 +?", "4", "8K", "12", "16"], ["odd", "unpriced", "1", "2K", "3", "4"]]);
-assert.equal(rows(card[1])[0][0], "Today");
-assert.deepEqual(rows(card[2]).slice(1), [["Ann", "$32"], ["Bob", "$6.2 +?"]]);
-assert.equal(text(card[3]), "API list prices; not what a subscription is billed");
-ui.topic = "a"; renderSpend({ tokens });
-assert.equal(text(shown[0]), "$32/h · L8 30 · L4 2.0");
-ui.topic = "c"; renderSpend({ tokens }); assert.equal(shown.length, 0);
-renderSpend({}); assert.equal(shown.length, 0);
+eval([line("inTopic"), ...["tokenText", "spendBy", "tokenTable", "renderTokens"].map(fn)].join("\n"));
+const row = (topic, member, model, cost, hour = [1000, 2000, 3000, 5000]) => ({ topic, member, model, hour, today: hour.map(n => 2 * n), hour_usd: cost, today_usd: cost == null ? null : 10 * cost });
+const tokens = [row("b", "Bob", "odd", null), row("a", "Ann", "m4", 2), row("a", "Ann", "m8", 12.4), row("b", "Bob", "m8", 20)];
+const s = { tokens, ui: { layout: { left: ["team"], right: ["tokens"] } } };
+const cells = t => t.kids.flatMap(p => p.kids).map(r => r.kids.map(text)), body = () => shown[0].kids[1].kids;
+renderTokens(s);
+assert.deepEqual(cells(shown[0]), [["model", "in", "cached", "out", "~cost"], ["m8", "8K", "4K", "10K", "~$32.40"], ["m4", "4K", "2K", "5K", "~$2.00"],
+  ["odd", "4K", "2K", "5K", "–"], ["total", "16K", "8K", "20K", "~$34.40"]]);
+assert.equal(body()[2].kids[4].attrs.title, "no list price for this model");
+assert.equal(text(shown[1]), "Approximate: API list prices, not a bill.");
+assert.deepEqual([layoutHas.has("tokens"), button.hidden, activePopup], [true, false, "tokens"]);
+assert.deepEqual(cells(body()[0].attrs.card[1]()).slice(1), [["b/Bob", "4K", "2K", "5K", "~$20.00"], ["a/Ann", "4K", "2K", "5K", "~$12.40"]]);
+// Today, one team, and at most five members.
+ui.tokenSpan = "today"; ui.topic = "a"; renderTokens(s);
+assert.deepEqual(cells(shown[0]).slice(1), [["m8", "8K", "4K", "10K", "~$124.00"], ["m4", "8K", "4K", "10K", "~$20.00"], ["total", "16K", "8K", "20K", "~$144.00"]]);
+renderTokens({ ...s, tokens: [1, 2, 3, 4, 5, 6].map(n => row("a", "M" + n, "m8", n)) });
+assert.deepEqual(cells(body()[0].attrs.card[1]()).slice(1).map(r => r[0]), ["M6", "M5", "M4", "M3", "M2"]);
+// Nothing in the last hour: the card stays, for today's. No tokens, or not in the layout: no card.
+ui.tokenSpan = "hour"; renderTokens({ ...s, tokens: [{ ...tokens[1], hour: [0, 0, 0, 0] }] });
+assert.deepEqual([text(shown[0]), layoutHas.has("tokens")], ["no tokens in the last hour", true]);
+for (const none of [{ ...s, tokens: [] }, { ...s, tokens: undefined }, { ...s, ui: { layout: { left: ["team"] } } }]) {
+  layoutHas.add("tokens"); renderTokens(none);
+  assert.deepEqual([layoutHas.has("tokens"), button.hidden, activePopup], [false, true, null]);
+}
 """, str(PAGE)], check=True)
-
 
 if __name__ == "__main__":
     unittest.main()

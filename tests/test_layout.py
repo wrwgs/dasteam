@@ -432,7 +432,7 @@ assert.deepEqual(L.layoutLoad(JSON.stringify(bad)), { v: 2, next: 5, cols: [{ id
 // as when they open; every other card closed, without a place.
 const reset = L.layoutReset(rec, [...BASE.filter(id => id !== "alerts"), "term:t/ada"], 1600, flat);
 assert.deepEqual(cols(reset), [["team", "term:t/ada"]]);
-assert.deepEqual(reset.closed, ["queue", "machines", "prs", "messages", "tasks", "alerts"]);
+assert.deepEqual(reset.closed, ["queue", "machines", "prs", "messages", "tasks", "alerts", "tokens"]);
 assert.deepEqual([reset.open, reset.places], [["term:t/ada"], {}]);
 assert.ok(reset.cols.every(c => c.cards.every(x => x.h === null)));
 """)
@@ -521,7 +521,7 @@ layoutUpdate();
 const onPage = () => main.children.map(w => w._box.children.map(n => n.id));
 const fresh = [onPage(), used()];
 assert.deepEqual(fresh, [[["sec-team"]], 801], "the default: the Team card alone at half page width");
-assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue", "machines", "prs", "messages", "tasks", "alerts"]);
+assert.deepEqual(JSON.parse(stored["dasteam-layout:all"]).closed, ["queue", "machines", "prs", "messages", "tasks", "alerts", "tokens"]);
 layoutChange(r => ({ ...r, closed: [] }));
 assert.equal(onPage().flat().length, 6, "closed cards come back");
 layoutState.rec.cols[0].w = 1900;
@@ -562,7 +562,11 @@ assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);
 
     def test_the_default_is_the_team_card_alone(self) -> None:
         self.node(r"""
-const rest = ["queue", "machines", "prs", "messages", "tasks", "alerts"];
+// The Tokens card alone in its column: without tokens both wait off the page, and come back as they were.
+const coins = { v: 2, next: 2, places: {}, open: [], cols: [{ id: 0, w: 700, cards: [{ id: "team", h: null }] }, { id: 1, w: 420, cards: [{ id: "tokens", h: 200 }] }] };
+assert.deepEqual(L.layoutReconcile(coins, ["team"], flat), coins);
+assert.deepEqual(L.layoutPage(coins, ["team"]).map(c => c.id), [0]);
+const rest = ["queue", "machines", "prs", "messages", "tasks", "alerts", "tokens"];
 const rec = L.layoutDefault(BASE, 1600);
 assert.deepEqual([cols(rec), rec.cols[0].w, rec.closed, rec.open, rec.places], [[["team"]], 777, rest, [], {}]);
 assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);

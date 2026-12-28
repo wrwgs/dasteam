@@ -218,7 +218,7 @@ assert.deepEqual(cols(L.layoutPlaceDefault(rec, "queue", ["team"])), [["team"], 
         self.node(r"""
 let rec = L.layoutClose(L.layoutClose(twoColumns(ALL, 1600), "queue"), "alerts");
 rec = L.layoutReset(rec, ALL, 1600, flat);
-assert.deepEqual([cols(rec), rec.closed], [[["team"]], ALL.slice(1)]);
+assert.deepEqual([cols(rec), rec.closed], [[["team"]], [...ALL.slice(1), "tokens"]]);
 assert.deepEqual(L.paletteButtons(rec, HAS).map(b => b.placed), ALL.slice(1).map(() => false), "every button adds its card");
 assert.deepEqual(cols(L.layoutPlaceDefault(rec, "queue", ["team"])), [["team"], ["queue"]]);
 // The button asks with every card the settings name, not only those shown now.
@@ -228,7 +228,7 @@ assert.ok(pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/
     def test_the_palette_has_a_button_per_card_the_settings_name(self) -> None:
         self.node(r"""
 // In the palette's order, with the card's name; Team has none.
-assert.deepEqual(L.CARD_PALETTE, [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"]]);
+assert.deepEqual(L.CARD_PALETTE, [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"], ["tokens", "Tokens"]]);
 const rec = L.layoutClose(twoColumns(ALL, 1600), "tasks");
 assert.deepEqual(L.paletteButtons(rec, new Set(["team", "queue", "tasks", "alerts"])),
                  [{ id: "queue", name: "Queue", placed: true }, { id: "tasks", name: "Tasks", placed: false }, { id: "alerts", name: "Alerts", placed: true }]);
