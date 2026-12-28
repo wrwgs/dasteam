@@ -19,6 +19,8 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "reclaim": ("▤", "memory reclaim"),
     "floor": ("◔", "its host starts nothing like it yet (a writer, throttling or an exclusive job)"),
     "writes": ("✎", "write lock"),
+    "outputs-read": ("✎", "shards that run read outputs it may write"),
+    "outputs-written": ("✎", "a build that may write outputs it reads goes first"),
     "aged-hold-writes": ("✎", "write lock held for an older job"),
     "aged-hold": ("⇠", "room held for an older job"),
     "drain-for-higher-prio": ("⇡", "a higher class waits"),

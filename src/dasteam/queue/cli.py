@@ -981,8 +981,9 @@ def _capability_words(published: Any, probes: dict[str, str]) -> str:
 
 
 def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
-    """For each of the job's shards waiting on `writes`: the running shard it waits for."""
-    waiting = [sh["shard_id"] for sh in job["shards"] if sh["state"] == "ready" and sh.get("blocked_why") == "writes"]
+    """For each of the job's shards waiting for what another writes or reads: the running shard it waits for."""
+    waiting = [sh["shard_id"] for sh in job["shards"]
+               if sh["state"] == "ready" and sh.get("blocked_why") in ("writes", "outputs-read", "outputs-written")]
     out = {}
     for sid in waiting:
         words = checks.writes_holder(job, sid)

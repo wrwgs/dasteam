@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import dispatcher, scheduler
 from dasteam.queue.archive import output_bytes
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import Dispatcher
@@ -187,6 +188,20 @@ class TestArchiveTransfer(TempDirCase):
         self.worker._archives_evicted_at = 0.0
         self.c.tick()
         self.assertFalse(list(self.tmp.rglob("*.tar.zst")))
+
+    def test_the_plan_sees_what_runs_read_the_outputs_fetched_there(self) -> None:
+        # W runs on the coordinator, where B's outputs came by fetch; B itself ran on mac2.
+        seen: dict[str, tuple[int, bool]] = {}
+
+        def noting(**kw):
+            seen.update({r.shard_id: (len(r.reads), r.is_build) for r in kw["running"]})
+            return scheduler.plan(**kw)
+
+        with mock.patch.object(dispatcher, "plan", noting), \
+                mock.patch(f"{__name__}.READ", "import time; time.sleep(1)\n" + READ):
+            job = self.run_job()
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertEqual((seen["W"], seen["B"]), ((1, False), (0, True)))
 
     def test_pack_and_fetch_start_nothing_with_the_workers_secrets(self) -> None:
         # `zstd` and `ssh` here first note the names of the variables they were started with.

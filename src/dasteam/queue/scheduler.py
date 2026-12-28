@@ -105,6 +105,17 @@ def _write_sets_conflict(
     return scope_a is not None and scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
 
 
+def _files_conflict(cand: CandidateShard, scope: WriteScope, r: RunningShardView) -> bool:
+    """Whether `r`, which runs, keeps `cand` from starting where it would write and read in `scope`:
+    both write one path, or one is a build that writes what the other reads (`fetched_before`)."""
+    host = None if scope is None else scope[1]
+    writes, reads = cand.writes_on(host), cand.reads_on(host)
+    return bool(
+        (writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes))
+        or (cand.is_build and r.reads and _write_sets_conflict(scope, writes, r.write_scope(), r.reads))
+        or (reads and r.is_build and _write_sets_conflict(scope, reads, r.write_scope(), r.writes)))
+
+
 # A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name (a
 # record from before every shard ran on a worker has the dispatcher's host name alone).
 REMOTE_HOST_PREFIX = "worker:"
@@ -152,8 +163,9 @@ THROTTLE_LEAVE_CORES = 0.25
 MEM_WAITS_MAX = 50
 
 # The reasons a shard waits for that room held for it would end (`_Plan._aged_hold`).
-ROOM_WAITS = ("cpu", "mem", "writes")
-# Those it holds room for (`_Plan._aged_hold`): these, and builds that are not on its host yet.
+ROOM_WAITS = ("cpu", "mem", "writes", "outputs-read")
+# Those it holds room for (`_Plan._aged_hold`): these, and builds that are not on its host yet. Not
+# `outputs-written`: that shard waits for a build that goes before it, which the room held would refuse.
 HOLD_WAITS = (*ROOM_WAITS, "host-build")
 # The reasons a pinned shard waits for cores or memory on its host (`PlanResult.pin_waits`); `pace`
 # is one of them, as the host then starts others.
@@ -1247,6 +1259,49 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     return list(derive(manifest, ("execution_writes", declared), make))
 
 
+def fetched_builds(job: dict[str, Any]) -> dict[str, frozenset[str]]:
+    """By host, the job's builds whose outputs came there by fetch, not by a build there."""
+    got: dict[str, set[str]] = {}
+    for r in job.get("build_hosts") or []:
+        if fetch_source(r.get("via")) is not None:
+            got.setdefault(r["host"], set()).add(r["build_id"])
+    return {host: frozenset(builds) for host, builds in got.items()}
+
+
+def fetched_needed(job: dict[str, Any], spec: dict[str, Any],
+                   fetched: dict[str, frozenset[str]] | None = None) -> dict[str, frozenset[str]]:
+    """By host, the fetched builds there (`fetched`: `fetched_builds`) that the shard of `spec` comes
+    after, directly or through other shards. None for an archive row, which runs no build command,
+    and for an apply, which reads no build."""
+    fetched = fetched_builds(job) if fetched is None else fetched
+    if not fetched or spec.get("archive") or spec.get("apply"):
+        return {}
+    before = builds_upstream(job["manifest"]).get(spec.get("instance_of") or spec["id"], frozenset())
+    return {host: need for host, builds in fetched.items() if (need := before & builds)}
+
+
+def fetched_before(job: dict[str, Any], spec: dict[str, Any],
+                   fetched: dict[str, frozenset[str]] | None = None) -> dict[str, list[str]]:
+    """By host, the outputs of `fetched_needed` there, named as `execution_writes`. A build among those
+    that need them may make them again (its build tool may not take fetched outputs as its own), so
+    there they count as its writes, and as what every other shard reads."""
+    manifest = job["manifest"]
+
+    def outputs(builds: frozenset[str]) -> list[str]:
+        return sorted({w for s in manifest["shards"] if s["id"] in builds for w in execution_writes(job, s)})
+
+    return {host: derive(manifest, ("fetched_outputs", builds), functools.partial(outputs, builds))
+            for host, builds in fetched_needed(job, spec, fetched).items()}
+
+
+def run_files(job: dict[str, Any], spec: dict[str, Any], host: str) -> dict[str, Any]:
+    """What the run of `spec` on `host` writes and reads there, as the fields of its `RunningShardView`."""
+    writes, there = execution_writes(job, spec), fetched_before(job, spec).get(host, [])
+    if spec.get("kind") == "build":
+        return {"writes": [*writes, *there], "reads": [], "is_build": True}
+    return {"writes": writes, "reads": there, "is_build": False}
+
+
 def output_checkouts(manifest: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     """The checkouts a build's outputs lie in on a build server, by repository ("" the workspace's,
     else a second repository's name): those of the repositories its writes lie in (`job_roots`),
@@ -2196,6 +2251,10 @@ class RunningShardView:
     # Its key family: with the others of it on the host, its tail adds linearly (`committed_mem_gib`).
     # None: its own family.
     key_family: str | None = None
+    # What it reads in that checkout of outputs fetched there (`run_files`; a build's are among its
+    # `writes`), and whether it is a build: only a build waits for the readers of what it writes.
+    reads: list[str] = field(default_factory=list)
+    is_build: bool = False
 
     @property
     def eff_typical_gib(self) -> float:
@@ -2258,6 +2317,8 @@ class CandidateShard:
     checkout_key: str | None = None
     # The execution-write paths in that checkout (`execution_writes`), the only form the exclusion sees.
     writes: list[str] = field(default_factory=list)
+    # By host, the outputs fetched there of the builds it comes after (`fetched_before`); None: none.
+    fetched: dict[str, list[str]] | None = None
     # Its build key, when it is a build of a job that shares its checkout (`build_keys`): of the
     # ready builds of one key in one checkout the plan starts one per tick, in its own order.
     build_key: str | None = None
@@ -2267,9 +2328,6 @@ class CandidateShard:
     # Placed where build outputs it needs are not: the time until they are there. It starts nowhere
     # this tick (`host-build`), but ages and may hold room (`_aged_hold`). 0: they are there.
     builds_in_s: float = field(default=0.0, repr=False, compare=False)
-    # Where it runs once placed: `host`, its job's checkout on the worker; for an apply row
-    # (`apply_spec`), `home`: the submitter's workspace, on the worker of its machine.
-    tree: str = "host"
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
     # The estimate on each worker (by name), asked lazily at its first use and kept for the plan:
     # None, the one `est` for every worker.
@@ -2320,6 +2378,27 @@ class CandidateShard:
         job's checkout there (`checkout_key`)."""
         landing = self.target if host is None else host
         return None if landing is None else (self.checkout_key or self.job_id, landing)
+
+    @property
+    def tree(self) -> str:
+        """Where it runs once placed: `host`, its job's checkout on the worker; for an apply row
+        (`apply_spec`), `home`: the submitter's workspace, on the worker of its machine."""
+        return "home" if self.spec.get("apply") else "host"
+
+    @property
+    def is_build(self) -> bool:
+        """Whether it is a build: a job's own, an instance row, or a fetch of its outputs."""
+        return self.spec.get("kind") == "build"
+
+    def writes_on(self, host: str | None) -> list[str]:
+        """What it writes in its checkout on `host`: of a build, also the outputs fetched there that it
+        may make again (`fetched_before`)."""
+        there = self.fetched.get(host) if self.fetched and host is not None and self.is_build else None
+        return [*self.writes, *there] if there else self.writes
+
+    def reads_on(self, host: str | None) -> list[str]:
+        """The outputs fetched to `host` that it reads there; of a build they are its writes."""
+        return self.fetched.get(host, []) if self.fetched and host is not None and not self.is_build else []
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -2767,9 +2846,10 @@ def _check_admission(
     )
     if pool_why:
         return pool_why
-    if cand.writes:
+    if cand.writes or cand.fetched:
+        writes = cand.writes_on(None if cand_write_scope is None else cand_write_scope[1])
         for scope, ws in active_writes:
-            if _write_sets_conflict(cand_write_scope, cand.writes, scope, ws):
+            if _write_sets_conflict(cand_write_scope, writes, scope, ws):
                 return "writes"
     if cand_load is None:
         cand_load = load_on(cand, worker, cfg)
@@ -2822,7 +2902,8 @@ def _as_running(c: CandidateShard, worker: str, now: float) -> RunningShardView:
     est = c.est_on(worker)
     checkout, mapped_gib, _ = candidate_mapped(c, worker=worker)
     return RunningShardView(
-        job_id=c.job_id, shard_id=c.shard_id, who=c.who, team=c.team, prio=c.prio, writes=c.writes,
+        job_id=c.job_id, shard_id=c.shard_id, who=c.who, team=c.team, prio=c.prio, writes=c.writes_on(worker),
+        reads=c.reads_on(worker), is_build=c.is_build,
         pools=dict(c.spec.get("pools") or {}), bound_gib=est.bound_gib, typical_gib=est.typical_gib, mean_gib=est.mean_gib,
         combined_typical_gib=est.combined_typical_gib, combined_bound_gib=est.combined_bound_gib,
         combined_mean_gib=est.combined_mean_gib, checkout=checkout, mapped_gib=mapped_gib, mem_gib=0.0,
@@ -2849,7 +2930,6 @@ def _shadow_time(
     if not running:
         return 30.0
     pending = sorted(running, key=lambda r: r.remaining_s(now, 0.0))
-    held_writes = held.writes
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
@@ -2862,10 +2942,7 @@ def _shadow_time(
         if (
             (held.est_on(worker).cores <= cpu or held.spec.get("apply"))
             and need_committed <= room
-            and not any(
-                held_writes and _write_sets_conflict(held_write_scope, held_writes, p.write_scope(), p.writes)
-                for p in pending[i:]
-            )
+            and not any(_files_conflict(held, held_write_scope, p) for p in pending[i:])
         ):
             break
         t = r.remaining_s(now, 0.0)
@@ -3241,12 +3318,12 @@ class _Plan:
     mem_refused: list[CandidateShard] = field(default_factory=list)
     # What picking commits starts against, set up by `_admission` from what runs: the write sets
     # held (by landing tree), the build keys started (by checkout, `CandidateShard.build_key`),
-    # the pool units, the jobs and the number of shards running.
+    # the outputs fetched to a host that shards use there, the pool units and the jobs running.
     active_writes: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
+    outputs: _OutputsInUse = field(default_factory=lambda: _OutputsInUse())
     keys_started: set[tuple[str | None, str]] = field(default_factory=set)
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
-    running_count: int = 0
     # The rows there of the builds the held shard waits for (`_Placement.hold`): while they wait,
     # they are the hold (`_Hold`).
     held_builds: frozenset[str] = frozenset()
@@ -3303,6 +3380,11 @@ class _Plan:
         return cls(jobs=jobs, running=running, accounts=accounts, history=history, cfg=cfg, now=now,
                    hold_allow=hold_allow, estimate=estimate, fetch_from=fetch_from, worker_states=worker_states,
                    jobs_by_id={job["id"]: job for job in jobs}, reached=_Reached(reached or {}, hosts_away, rooms_watched))
+
+    @property
+    def running_count(self) -> int:
+        """The number of shards running, with those this plan starts."""
+        return len(self.running) + len(self.res.starts)
 
     def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
         """The estimate of `c` by worker, reserving at least what an attempt of it had reached, and
@@ -3412,6 +3494,7 @@ class _Plan:
                         self.res.blocked_reasons[(job["id"], sh["shard_id"])] = "hold"
                 continue
             spec_by_id = shard_specs(job)
+            fetched = fetched_builds(job)
             cancel_shards = set(job.get("cancel_shards") or [])
             has_commit = isinstance(job["manifest"].get("source"), dict)
             for sh in job["shards"]:
@@ -3452,6 +3535,7 @@ class _Plan:
                         tree_unusable=frozenset(job.get("tree_unusable") or ()),
                         checkout_key=self._keys(job).scope(spec),
                         writes=execution_writes(job, spec),
+                        fetched=fetched_before(job, spec, fetched) if fetched else None,
                         # A build whose checkout other jobs share (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
                                    if not spec.get("instance_of") else None),
@@ -3487,6 +3571,9 @@ class _Plan:
 
         # Track mutable global resources as we commit starts in this tick (`_no_host_reason` below reads them)
         self.active_writes = [(r.write_scope(), r.writes) for r in self.running if r.writes]
+        self.outputs = _OutputsInUse(
+            read=[(r.write_scope(), r.reads) for r in self.running if r.reads],
+            written=[(r.write_scope(), r.writes) for r in self.running if r.is_build and r.writes])
         # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
         self.keys_started = set()
         self.running_pools = {}
@@ -3494,7 +3581,6 @@ class _Plan:
             for pk, pv in r.pools.items():
                 self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs = {r.job_id for r in self.running}
-        self.running_count = len(self.running)
         self.totals = self.accounts.totals(self.now)
         self.provisional = {}
 
@@ -3592,16 +3678,42 @@ class _Plan:
         )
 
     def _writes_wait(self, cand: CandidateShard, host: str | None) -> float:
-        """How long writers in `cand`'s landing tree on `host` hold its start, by their predicted
-        remaining time. Writers in another job's tree, or in the shared workspace when `cand` writes
-        in a host tree, do not delay it."""
-        writes = cand.writes
+        """How long the shards running in `cand`'s landing tree on `host` hold its start by the files they
+        write or read (`_files_conflict`), by their predicted remaining time. Those in another job's
+        tree, or in the shared workspace when `cand` writes in a host tree, do not delay it."""
+        if not cand.writes and not cand.fetched:
+            return 0.0
         scope = cand.write_scope(host)
-        return max(
-            (r.remaining_s(self.now) for r in self.running
-             if writes and r.writes and _write_sets_conflict(scope, writes, r.write_scope(), r.writes)),
-            default=0.0,
-        )
+        return max((r.remaining_s(self.now) for r in self.running if _files_conflict(cand, scope, r)), default=0.0)
+
+    def _note_first_builds(self) -> None:
+        """Once the candidates are placed: the builds that may start on their host go before every shard
+        that reads there what they write (`_OutputsInUse.written`), so that no stream of readers keeps
+        one waiting. Not one that host refuses whatever ends there, or while it drains for another:
+        its readers would wait for a build that does not start."""
+        if not any(c.fetched for c in self.pool_cands):
+            return
+        for c in self.pool_cands:
+            if c.is_build and c.builds_in_s <= 0.0 and any(
+                    self._usable(w, c) and self._admits_when_empty(c, w) for w in self.worker_states):
+                self.outputs.written.append((c.write_scope(), c.writes_on(c.target)))
+
+    def _files_why(self, cand: CandidateShard) -> str | None:
+        """What the files `cand` writes and reads on its host wait for: a shard that writes one of its
+        paths (`writes`); of a build, the shards that read what it writes (`outputs-read`); of a reader
+        of fetched outputs, a build that writes them, running or about to (`outputs-written`). None:
+        nothing, or a reader whose builds are not there yet, which starts nowhere."""
+        if not cand.writes and not cand.fetched:  # most of a backlog
+            return None
+        scope, writes, reads = cand.write_scope(), cand.writes_on(cand.target), cand.reads_on(cand.target)
+        if writes and any(_write_sets_conflict(scope, writes, s, ws) for s, ws in self.active_writes):
+            return "writes"
+        if cand.is_build and any(_write_sets_conflict(scope, writes, s, rs) for s, rs in self.outputs.read):
+            return "outputs-read"
+        if reads and cand.builds_in_s <= 0.0 and any(
+                _write_sets_conflict(scope, reads, s, ws) for s, ws in self.outputs.written):
+            return "outputs-written"
+        return None
 
     def _pick_worker(
         self,
@@ -3634,11 +3746,9 @@ class _Plan:
         if cand.build_key is not None and (cand.checkout_key, cand.build_key) in self.keys_started:
             # Another job's build of the same key starts this tick: this one's outputs come of it.
             return None, "same-key-build"
-        if cand.writes:
-            cand_scope, cand_writes = cand.write_scope(), cand.writes
-            for scope, ws in self.active_writes:
-                if _write_sets_conflict(cand_scope, cand_writes, scope, ws):
-                    return None, "writes"
+        files_why = self._files_why(cand)
+        if files_why:
+            return None, files_why
 
         if not elig:
             return None, self._no_host_reason(cand)
@@ -3705,7 +3815,6 @@ class _Plan:
     def _commit(self, c: CandidateShard, w: _WorkerState) -> None:
         c.place(w.name)
         c.worker = w.name
-        c.tree = "home" if c.spec.get("apply") else "host"
         self.res.starts.append(c)
         if _over_cores(c, w.name, w.cpu_avail, w.running_count):
             c.est = replace(c.est_on(w.name), over_cores=True)
@@ -3716,14 +3825,15 @@ class _Plan:
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
         w.started.append(_as_running(c, w.name, self.now))
-        if c.writes:
-            self.active_writes.append((c.write_scope(w.host), c.writes))
+        if writes := c.writes_on(w.host):
+            self.active_writes.append((c.write_scope(w.host), writes))
+        if reads := c.reads_on(w.host):
+            self.outputs.read.append((c.write_scope(w.host), reads))
         for pk, pv in (c.spec.get("pools") or {}).items():
             self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs.add(c.job_id)
         if c.build_key is not None:
             self.keys_started.add((c.checkout_key, c.build_key))
-        self.running_count += 1
         # Provisional debit (~1 tick) so one member doesn't grab all slots in one tick
         c_key = f"{c.team}|{c.prio}"
         m_key = f"{c_key}|{c.who.lower()}"
@@ -3949,7 +4059,7 @@ class _Plan:
             if c.writes and not is_row and key != self.res.aged_hold_for and any(
                 PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
                 and held.writes
-                and _write_sets_conflict(c.write_scope(), c.writes, held.write_scope(), held.writes)
+                and _write_sets_conflict(c.write_scope(), c.writes_on(c.target), held.write_scope(), held.writes_on(held.target))
                 for held, _ in holds
             ):
                 self.res.blocked_reasons[key] = "aged-hold-writes"
@@ -3969,6 +4079,16 @@ class _Plan:
             if why == "mem" and len(self.mem_refused) < MEM_WAITS_MAX:
                 self.mem_refused.append(c)
         return None
+
+
+@dataclass
+class _OutputsInUse:
+    """Beside the write sets held, the outputs fetched to a host (`fetched_before`) as picking keeps
+    them, by landing tree: what the shards running read of them, and the writes of the builds their
+    readers wait for, those that run and those that may start (`_Plan._note_first_builds`)."""
+
+    read: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
+    written: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
 
 
 @dataclass
@@ -4886,6 +5006,7 @@ def plan(
     _timed(fn_ms, "drop_too_large", p._drop_too_large)
     placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, fn_ms=fn_ms)
     _timed(fn_ms, "_Placement.run", placement.run)
+    p._note_first_builds()
     held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold, last_hold)
     if held is not None:
         placement.hold(held)
