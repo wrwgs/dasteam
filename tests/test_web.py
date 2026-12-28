@@ -148,6 +148,45 @@ assert.deepEqual(shape(tt(old())), [1, [[2, []], [3, []]]]);
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_hover_card_stays_while_other_boxes_scroll(self) -> None:
+        # A chat log or a terminal that follows its output scrolls all the time: that must not close
+        # the hover card. A scroll that moves the card's entry does.
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+let scroll, hidden = 0;
+const window = { addEventListener: (type, f) => { scroll = f; } };
+const node = (...inside) => ({ contains(x) { return x === this || inside.some(n => n.contains(x)); } });
+const entry = node(), column = node(entry), doc = node(column), chatLog = node(), box = node();
+const card = { box, anchor: entry, over: false };
+const hideCard = () => { hidden++; };
+eval(page.match(/^window\.addEventListener\("scroll", ev => \{\n  if \(!card\.over.*?^}, true\);/ms)[0]);
+scroll({ target: chatLog }); scroll({ target: box });
+assert.equal(hidden, 0);
+scroll({ target: column }); scroll({ target: doc });
+assert.equal(hidden, 2);
+card.over = true; scroll({ target: doc });  // the pointer is in the card
+card.over = false; card.anchor = null; scroll({ target: doc });  // no card
+assert.equal(hidden, 2);
+// A redraw between the hover and the end of its delay: the card goes to the entry's new node (a
+// detached node has no place, and the card would open in the page's corner), and to none when gone.
+const at = (isConnected, key) => ({ isConnected, dataset: { card: key } });
+let fresh = [at(true, "member:a")], filled = [];
+const document = { querySelectorAll: () => fresh };
+Object.assign(card, { anchor: null, key: null, box: { classList: { toggle() {} } } });
+const fillCard = () => filled.push(card.anchor);
+eval(page.match(/^const cardEntry = .*$/m)[0] + "\n" + page.match(/^function showCard\(.*?^}/ms)[0] + "\nglobalThis.showCard = showCard;");
+const old = { ...at(false, "member:a"), _card: () => null };
+fresh[0]._card = () => null;
+showCard(old);
+assert.equal(filled[0], fresh[0]);
+showCard(at(false, "member:gone"));
+assert.equal(filled.length, 1);
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_roster_folds_sub_agents(self) -> None:
         # A member's sub-agents are folded unless this browser opened them; folded, the member's toggle
         # shows how many it hides (every depth, as filtered). The choice is kept in local storage, read
