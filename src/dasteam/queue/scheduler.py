@@ -4192,8 +4192,8 @@ class _Placement:
 
     asks_failed: ClassVar[bool] = False  # whether this process has said that `note_asks` left notes out
 
-    # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order, every ready shard that
-    # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
+    # Placement (docs/scheduling.md, "Placement"): each tick, in stage 3's order (`_order`), every ready
+    # shard that may start (it passed stage 1) and is not bound chooses the host where it would finish first,
     # and may start this tick only there, by the admission rules. On host h it would start at
     #   start = max(cores_wait(h), ready(h), floor(h), memory(h)),
     #   cores_wait(h) = 0 when its cores are free on h beside what runs and was placed ahead of it
@@ -4821,11 +4821,24 @@ class _Placement:
         return {"need_cores": round(row.est_on(w.name).cores, 2),
                 "need_gib": round(load_on(row, w.name, plan.cfg).committed_gib, 2), "not_now": why}
 
+    def _order(self) -> list[CandidateShard]:
+        """The candidates in the order they are placed: stage 3's, but the exclusive shard a host drains
+        for goes before those the drain holds back (its class or a lower one, `_usable`). They start
+        there only after it, so they are no work ahead of it: counted so, its start would wait for them, its
+        missing builds would never bind it, and nothing would ask for them on the empty host."""
+        order = sorted(self.plan.pool_cands, key=self.plan._fair_order)
+        lead = self.plan.drain_lead
+        at = next((i for i, c in enumerate(order) if c is lead), None)
+        if lead is not None and at is not None:
+            del order[at]
+            order.insert(next((i for i, c in enumerate(order) if PRIO_RANK[c.prio] >= PRIO_RANK[lead.prio]), len(order)), lead)
+        return order
+
     def run(self) -> None:
         """Place the candidates that may start (above): their targets, the builds they ask for,
         and those no host may run (out of `pool_cands`)."""
         unplaceable: set[tuple[str, str]] = set()
-        for c in sorted(self.plan.pool_cands, key=self.plan._fair_order):
+        for c in self._order():
             key = (c.job_id, c.shard_id)
             if key in self.targets:
                 continue
