@@ -338,6 +338,98 @@ generator = "tests"
         self.assertIn("e2e-lib", ids)
         self.assertEqual(len(ids), 7)
 
+    def test_manifest_writes_synonym_for_outputs(self) -> None:
+        raw_writes = {
+            "version": 2,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "b", "kind": "build", "cmd": ["echo", "b"], "writes": ["out"]},
+                {"id": "t", "cmd": ["echo", "t"], "after": ["b"], "writes": []},
+            ],
+        }
+        raw_outputs = {
+            "version": 2,
+            "workspace": str(self.ws),
+            "shards": [
+                {"id": "b", "kind": "build", "cmd": ["echo", "b"], "outputs": ["out"]},
+                {"id": "t", "cmd": ["echo", "t"], "after": ["b"], "outputs": []},
+            ],
+        }
+        norm_w, warns_w = validate_manifest(raw_writes, check_paths=True)
+        norm_o, warns_o = validate_manifest(raw_outputs, check_paths=True)
+        self.assertEqual(norm_w, norm_o)
+        self.assertEqual(warns_w, warns_o)
+        self.assertEqual(norm_w["shards"][0]["writes"], [str((self.ws / "out").resolve())])
+        self.assertNotIn("outputs_defaulted", norm_w["shards"][0])
+        # Normalized manifest round-trips cleanly (e.g. `queue graph --print | queue validate -`)
+        self.assertEqual(validate_manifest(norm_w, check_paths=True)[0], norm_w)
+
+        # Inferred kind='build' when writes is non-empty
+        norm_inf, _ = validate_manifest({
+            "version": 2,
+            "workspace": str(self.ws),
+            "shards": [{"id": "b", "cmd": ["echo", "b"], "writes": ["out"]}],
+        }, check_paths=True)
+        self.assertEqual(norm_inf["shards"][0]["kind"], "build")
+        self.assertEqual(norm_inf["shards"][0]["writes"], [str((self.ws / "out").resolve())])
+
+        # Invalid writes type and empty build writes=[] refused naming 'writes'
+        with self.assertRaisesRegex(UsageError, r"b.*'writes' must be list\[str\] or null"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [{"id": "b", "kind": "build", "cmd": ["true"], "writes": "out"}],
+            }, check_paths=True)
+        with self.assertRaisesRegex(UsageError, r"b.*empty writes=\[\]"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [{"id": "b", "kind": "build", "cmd": ["true"], "writes": []}],
+            }, check_paths=True)
+
+        # Concurrent overlapping writes rejected
+        with self.assertRaises(UsageError):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [
+                    {"id": "a", "kind": "build", "cmd": ["echo", "a"], "writes": ["out"]},
+                    {"id": "b", "kind": "build", "cmd": ["echo", "b"], "writes": ["out/sub"]},
+                ],
+            }, check_paths=True)
+
+        # Both 'outputs' and 'writes' on the same shard refused
+        with self.assertRaisesRegex(UsageError, r"outputs.*writes"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [{"id": "b", "kind": "build", "cmd": ["true"], "outputs": ["a"], "writes": ["b"]}],
+            }, check_paths=True)
+
+        # 'outputs' in defaults and 'writes' in shard refused
+        with self.assertRaisesRegex(UsageError, r"outputs.*writes"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "defaults": {"outputs": ["a"]},
+                "shards": [{"id": "b", "kind": "build", "cmd": ["true"], "writes": ["b"]}],
+            }, check_paths=True)
+
+    def test_manifest_refuses_unknown_shard_keys(self) -> None:
+        with self.assertRaisesRegex(UsageError, r"s1.*'writs'"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [{"id": "s1", "kind": "build", "cmd": ["true"], "writs": ["out"]}],
+            }, check_paths=True)
+
+        with self.assertRaisesRegex(UsageError, r"s2.*'bogus_key'.*'writs'"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "shards": [{"id": "s2", "cmd": ["true"], "after": [], "writs": ["out"], "bogus_key": 1}],
+            }, check_paths=True)
+
+        with self.assertRaisesRegex(UsageError, r"s3.*'unknown_default'"):
+            validate_manifest({
+                "workspace": str(self.ws),
+                "defaults": {"unknown_default": True},
+                "shards": [{"id": "s3", "cmd": ["true"], "after": []}],
+            }, check_paths=True)
+
 
 class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
     def _history(self, anon_gib: float) -> History:

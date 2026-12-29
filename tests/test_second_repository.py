@@ -427,7 +427,7 @@ class TestOutputsInTheSecondRepository(_Case):
         env = {"BUILD_LOG": str(self.root / "builds.log")}
         return [{"id": "B", "kind": "build", "after": [], "cores": 1, "expected_s": 5, "cwd": str(self.paired),
                  "outputs": [str(self.paired / "target")], "env": env, "cmd": [sys.executable, "-c", self.BUILD]},
-                {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "expected_s": 5, "no_writes": True,
+                {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "expected_s": 5,
                  "env": {"GO": str(go)} if go else {},
                  "cmd": [sys.executable, "-c", self.USE, str(self.root / f"{name}.json")]}]
 

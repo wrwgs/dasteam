@@ -73,8 +73,7 @@ class StartCase(TempDirCase):
 
     @staticmethod
     def _test(sid: str, after: str, **kw: Any) -> dict[str, Any]:
-        return {"id": sid, "after": [after], "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5,
-                "no_writes": True, **kw}
+        return {"id": sid, "after": [after], "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5, **kw}
 
     def _tick(self, *patches: Any) -> dict[str, Any]:
         """One tick of the dispatcher alone, under `patches`, with the plan's own least wait off;

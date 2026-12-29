@@ -46,7 +46,7 @@ class _Case(_BusyCase):
     def submit_shards(self, *shards: dict[str, Any]) -> str:
         path = Path(self.tmp.name) / "m.json"
         path.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": [
-            {"cores": 1, "expected_s": 5, "no_writes": True, **s} for s in shards]}))
+            {"cores": 1, "expected_s": 5, **s} for s in shards]}))
         rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(path))
         self.assertEqual(rc, 0, err)
         return out.split()[0]

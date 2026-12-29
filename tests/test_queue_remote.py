@@ -42,7 +42,7 @@ class TestQueueRemote(TempDirCase):
             (home / "config.toml").write_text(git_server_toml(self.git_root), encoding="utf-8")
         self.ws = git_workspace(self.tmp / "ws")
         self.graph = self.ws / "queue.toml"
-        self.graph.write_text('[nodes.check]\ncmd = ["true"]\nafter = []\nno_writes = true\n', encoding="utf-8")
+        self.graph.write_text('[nodes.check]\ncmd = ["true"]\nafter = []\n', encoding="utf-8")
         cfg = load_config(home=server_home)
         self.store = LocalStore(cfg)
         self.addCleanup(self.store.close)

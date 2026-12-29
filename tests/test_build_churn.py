@@ -203,7 +203,7 @@ class TestClusterCancelledPackReopen(TempDirCase):
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", "open('out', 'w')"], "outputs": ["out"],
                  "cores": 1, "mem_gib": 0.5, "expected_s": 600, "long": "slow build"},
                 {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 10,
-                 "no_writes": True, "cmd": [sys.executable, "-c", "pass"]},
+                 "cmd": [sys.executable, "-c", "pass"]},
             ],
         }
         manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)

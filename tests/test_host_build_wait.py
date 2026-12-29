@@ -317,7 +317,7 @@ class TestRowsAreAsOldAsTheirShard(TempDirCase):
         self.addCleanup(self.c.close)
         raw = {"workspace": str(ws), "shards": [
             {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "outputs": ["built"], "cores": 1},
-            {"id": "T", "after": ["B"], "cmd": [sys.executable, "-c", "pass"], "cores": 1, "no_writes": True}]}
+            {"id": "T", "after": ["B"], "cmd": [sys.executable, "-c", "pass"], "cores": 1}]}
         manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)
         self.job = "j"
         submit_commit(self.store, self.tmp / "git", manifest, job_id="j", queue_name="default", who="alice",
