@@ -219,6 +219,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/deployment.md](docs/deployment.md) | Machine and host, deployment topologies, the store server, shared installs, `[machine]`, the git server |
 | [docs/workers.md](docs/workers.md) | What a machine needs to run shards: setup, archive transfer, containment, starting, checking, draining |
 | [docs/operations.md](docs/operations.md) | `dasteam up/down/restart/status`, `dasteam serve`, what a restart interrupts, deploying a change, reboots and drains |
+| [docs/fans.md](docs/fans.md) | Fan control on Linux: the optional root service, its config and profiles, the safety rules, installing it |
 | [docs/scratch.md](docs/scratch.md) | Scratch trees and `dasteam scratch`: the report, the cleanup plans, the Lake cache plan |
 | [docs/branding.md](docs/branding.md) | Logo, visual identity rules and naming convention |
 | [skills/team](skills/team/SKILL.md), [skills/queue](skills/queue/SKILL.md) | What agents are taught |
