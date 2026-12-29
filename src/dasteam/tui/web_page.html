@@ -1033,7 +1033,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 :is(.fcard, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
 .fcard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
-.fcard :is(.filemode, .filefiles):not([hidden]) { display: inline-flex; align-items: center; justify-content: center; min-height: 22px; }
+.fcard :is(.filemode, .filefiles, .filetab):not([hidden]) { display: inline-flex; align-items: center; justify-content: center; min-height: 22px; }
+.fcard a.fbtn { text-decoration: none; }
 .fcard .fbtn:hover:not(:disabled) { border-color: var(--accent); }
 .fcard .fbtn:disabled { color: var(--muted); cursor: default; }
 .fcard .fileinfo { margin-right: auto; font-weight: 400; }
@@ -1042,6 +1043,22 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .fcard .fileactions:not([hidden]) { display: inline-flex; gap: 6px; }
 .fcard .filedirty { color: var(--text); font-weight: 500; }
 .fcard.editing .filebody { display: flex; flex-direction: column; }
+body.file-view { margin: 0; overflow: hidden; }
+body.file-view > :not(.layout):not(#file-view-closed):not(#fexp):not(#toast) { display: none !important; }
+body.file-view .layout { display: block; margin: 0; padding: 0; }
+body.file-view main { display: block; margin: 0; padding: 0; }
+body.file-view main > .lcol { width: 100% !important; min-width: 0; margin: 0; padding: 0; }
+body.file-view main > .lcol > :is(.colgrip, .colmove, .colempty) { display: none !important; }
+body.file-view main > .lcol > .col { display: block; gap: 0; }
+body.file-view main section:not(.fcard) { display: none !important; }
+body.file-view main section.fcard { position: fixed; inset: 0; z-index: 4; width: 100vw; height: 100vh; max-height: 100vh;
+  margin: 0; border: 0; border-radius: 0; display: flex; flex-direction: column; background: var(--bg); }
+body.file-view main section.fcard.ffocus { z-index: 5; }
+body.file-view main section.fcard > h2 { flex: 0 0 auto; cursor: default; }
+body.file-view main section.fcard > .filebody { flex: 1 1 auto; min-height: 0; overflow: auto; }
+body.file-view main section.fcard > .hgrip { display: none !important; }
+.file-view-closed { padding: 16px 20px; font-size: 14px; color: var(--text); }
+.file-view-closed[hidden] { display: none; }
 .fedit { display: block; box-sizing: border-box; width: 100%; flex: 1 1 auto; min-height: 12rem; resize: none;
   border: 0; padding: 10px 14px; background: var(--bg); color: var(--text); outline-offset: -2px;
   font: 14px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -4441,6 +4458,31 @@ function parseFileHash(fragment) {
   if (!path.startsWith("/") || path.startsWith("//") || /[\0\r\n]/.test(path)) return null;
   return { machine, path, line };
 }
+function formatArtifactHash(id, path) {
+  const rawId = typeof id === "number" ? (Number.isSafeInteger(id) && id > 0 ? String(id) : "") : (typeof id === "string" ? id : "");
+  if (!/^[1-9][0-9]*$/.test(rawId)) return "";
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//") || /[\0\r\n]/.test(path)) return "";
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return `#artifact=${rawId}:${encoded}`;
+}
+function parseArtifactHash(fragment) {
+  if (typeof fragment !== "string" || !fragment || /[\0\r\n]/.test(fragment)) return null;
+  const s = fragment.startsWith("#") ? fragment.slice(1) : fragment;
+  if (!s.startsWith("artifact=")) return null;
+  const body = s.slice(9);
+  const colon = body.indexOf(":");
+  if (colon <= 0) return null;
+  const rawId = body.slice(0, colon);
+  if (!/^[1-9][0-9]*$/.test(rawId)) return null;
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const rawPath = body.slice(colon + 1);
+  if (rawPath.includes("#")) return null;
+  let path;
+  try { path = decodeURIComponent(rawPath); } catch (e) { return null; }
+  if (!path.startsWith("/") || path.startsWith("//") || /[\0\r\n]/.test(path)) return null;
+  return { id, path };
+}
 // The file a dashboard URL names (`<dashboard>/#file=<machine>:<path>[#L<n>]`), or null. A dashboard is
 // at its host's root, or at this page's path. Its host and port may be any: the one who wrote it knows the dashboard as `localhost:<port>`, the browser may show it under
 // another name, and a new tab at the written address is another origin, with none of this one's
@@ -5546,6 +5588,11 @@ function cardGlyph(name) {
       ["path", { d: "M1.25 8S3.75 3.5 8 3.5 14.75 8 14.75 8 12.25 12.5 8 12.5 1.25 8 1.25 8Z" }],
       ["circle", { cx: "8", cy: "8", r: "2" }],
     ],
+    newtab: [  // a box with an arrow leaving it
+      ["path", { d: "M9.5 2.5H13.5V6.5" }],
+      ["line", { x1: "13.5", y1: "2.5", x2: "7", y2: "9" }],
+      ["path", { d: "M7 3.5H3.5a1 1 0 0 0-1 1V12.5a1 1 0 0 0 1 1H11.5a1 1 0 0 0 1-1V9" }],
+    ],
   }[name];
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -5567,6 +5614,63 @@ const FILE_POLL_MS = 2500;
 const FILE_CARDS_STORAGE_KEY = "dasteam-file-cards";
 const fileCards = new Map();
 const fileState = { activeId: null, pendingHash: null, lastHash: null, restored: false, restoring: false };
+function isFileViewMode() {
+  if (typeof location === "undefined" || !location.search) return false;
+  try { return new URLSearchParams(location.search).get("view") === "file"; }
+  catch (e) { return false; }
+}
+function applyFileViewMode() {
+  if (typeof document === "undefined" || !document.body || !document.body.classList) return false;
+  const on = isFileViewMode();
+  document.body.classList.toggle("file-view", on);
+  return on;
+}
+function fileViewSetTitle(path) {
+  if (!isFileViewMode() || typeof document === "undefined") return;
+  const name = String(path || "").split("/").filter(Boolean).pop();
+  if (name) document.title = name;
+}
+function fileViewShowClosed() {
+  if (typeof document === "undefined" || !document.body) return;
+  let note = document.getElementById("file-view-closed");
+  if (!note) {
+    const backHref = (typeof location !== "undefined" && location.pathname) ? location.pathname : "/";
+    note = el("div", { id: "file-view-closed", class: "file-view-closed" },
+      "File closed. ",
+      el("a", { class: "flink", href: backHref, text: "Back to dashboard" }));
+    document.body.appendChild(note);
+  }
+  note.hidden = false;
+}
+function fileViewHideClosed() {
+  if (typeof document === "undefined") return;
+  const note = document.getElementById("file-view-closed");
+  if (note) note.hidden = true;
+}
+function fileCardTabHref(fc) {
+  if (!fc || !fc.card) return "";
+  const path = fc.path || fc.rawPath || "";
+  const base = (typeof location !== "undefined" && location.pathname ? location.pathname : "/") + "?view=file";
+  if (fc.card.artifact) {
+    const hash = typeof formatArtifactHash === "function" ? formatArtifactHash(fc.card.artifactId, path) : "";
+    return hash ? base + hash : "";
+  }
+  if (fc.card.machine && path.startsWith("/") && !path.startsWith("//") && !/[\0\r\n]/.test(path)) {
+    return base + formatFileHash(fc.card.machine, path, fc.at || null);
+  }
+  return "";
+}
+function fileUpdateTabLink(fc) {
+  if (!fc || !fc.els || !fc.els.tab) return;
+  const href = fileCardTabHref(fc);
+  if (href) {
+    fc.els.tab.setAttribute("href", href);
+    fc.els.tab.hidden = false;
+  } else {
+    fc.els.tab.removeAttribute("href");
+    fc.els.tab.hidden = true;
+  }
+}
 function fileNormalizePath(p) {
   if (!p) return "";
   const home = p === "~" || p.startsWith("~/");
@@ -5614,7 +5718,7 @@ function fileSerializeCards() {
   return out;
 }
 function filePersist() {
-  if (fileState.restoring) return;
+  if (fileState.restoring || (typeof isFileViewMode === "function" && isFileViewMode())) return;
   try { localStorage.setItem(FILE_CARDS_STORAGE_KEY, JSON.stringify(fileSerializeCards())); } catch (e) {}
 }
 function fileLoadSavedCards() {
@@ -5686,6 +5790,7 @@ function fileApplyLine(fc, at, anchor = null) {
     if (hit) hit.scrollIntoView({ block: "center" });
   }
   fileUpdateInfo(fc);
+  if (typeof fileUpdateTabLink === "function") fileUpdateTabLink(fc);
 }
 function createFileCard(key, source, opener = null) {
   const els = {
@@ -5694,6 +5799,7 @@ function createFileCard(key, source, opener = null) {
     dirty: el("span", { class: "filedirty", role: "status", text: "Unsaved changes" }),
     mode: el("button", { type: "button", class: "fbtn filemode" }),
     files: el("button", { type: "button", class: "fbtn filefiles", "aria-label": "Files", title: "Files: show another file in this card" }, cardGlyph("files")),
+    tab: el("a", { class: "fbtn filetab", target: "_blank", rel: "noopener noreferrer", "aria-label": "Open in new tab", title: "Open in new tab" }, cardGlyph("newtab")),
     edit: el("button", { type: "button", class: "fbtn fileedit", text: "Edit" }),
     editReason: el("span", { class: "fileeditreason" }),
     save: el("button", { type: "button", class: "fbtn filesave", "aria-keyshortcuts": "Control+S Meta+S", text: "Save" }),
@@ -5702,8 +5808,8 @@ function createFileCard(key, source, opener = null) {
     body: el("div", { class: "cbody filebody" }),
   };
   els.actions = el("span", { class: "fileactions" }, els.save, els.discard);
-  for (const node of [els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions]) node.hidden = true;
-  const h2 = el("h2", {}, els.path, els.info, els.dirty, els.mode, els.files, els.edit, els.editReason, els.actions, els.close);
+  for (const node of [els.dirty, els.mode, els.files, els.tab, els.edit, els.editReason, els.actions]) node.hidden = true;
+  const h2 = el("h2", {}, els.path, els.info, els.dirty, els.mode, els.files, els.tab, els.edit, els.editReason, els.actions, els.close);
   const grip = el("div", { class: "hgrip", title: "drag to size the card" });
   const box = el("section", { class: "fcard", "data-file-card": key, "aria-label": "file", tabindex: "-1" }, h2, els.body, grip);
   const fc = {
@@ -5744,9 +5850,12 @@ function fileCardClose(fc, opts = {}) {
   Object.assign(fc, { open: false, edit: null, res: null, etag: null, diskNotice: "", seq: fc.seq + 1 });
   fileCards.delete(id);
   if (typeof fileExplorer !== "undefined" && fileExplorer.owner === id) explorerClose(false);
-  if (!opts.keepHash && typeof location !== "undefined" && location.hash && typeof parseFileHash === "function") {
-    const parsed = parseFileHash(location.hash);
-    if (parsed && keys.has(fileCardKey({ machine: parsed.machine }, parsed.path))) {
+  if (!opts.keepHash && typeof location !== "undefined" && location.hash) {
+    const parsed = typeof parseFileHash === "function" ? parseFileHash(location.hash) : null;
+    const parsedArt = !parsed && typeof parseArtifactHash === "function" ? parseArtifactHash(location.hash) : null;
+    const hashKey = parsed ? fileCardKey({ machine: parsed.machine }, parsed.path)
+      : parsedArt ? fileCardKey({ artifact: true, artifactId: parsedArt.id }, parsedArt.path) : null;
+    if (hashKey && keys.has(hashKey)) {
       fileState.lastHash = null;
       fileState.pendingHash = null;
       if (typeof history !== "undefined" && typeof history.replaceState === "function") {
@@ -5763,6 +5872,9 @@ function fileCardClose(fc, opts = {}) {
   layoutApply(r => fc.card ? layoutLeave(r, id) : layoutForget(r, [id]));
   layoutUpdate();
   if (fc.box && typeof fc.box.remove === "function") fc.box.remove();
+  if (!opts.silent && fileCards.size === 0 && typeof isFileViewMode === "function" && isFileViewMode() && typeof fileViewShowClosed === "function") {
+    fileViewShowClosed();
+  }
   if (!opts.silent && fc.card && fc.card.xt && typeof term !== "undefined" && term && term.cards && term.cards.get(fc.card.id)?.open) {
     fc.card.xt.focus();
   }
@@ -5850,6 +5962,7 @@ function layoutRec() {
 }
 function layoutStore(rec) {
   layoutState.rec = rec;
+  if (typeof isFileViewMode === "function" && isFileViewMode()) return;
   const text = JSON.stringify(rec);
   if (text === layoutState.saved) return;
   layoutState.saved = text;
@@ -6485,9 +6598,12 @@ async function openFile(c, path, at = null, opts = {}) {
   if (into) fileEditControls(fc);
   else fileCards.set(key, fc);
   if (!opts.restoring) fileCardMarkActive(fc);
+  if (typeof fileViewHideClosed === "function") fileViewHideClosed();
   filePersist();
   layoutUpdate();
   fc.els.path.textContent = c && c.artifact ? `artifact: ${path || `#${c.artifactId}`}` : c && c.machine ? `${c.machine}:${path}` : path;
+  if (typeof fileViewSetTitle === "function") fileViewSetTitle(path || (c && c.artifact && c.artifactId != null ? `artifact #${c.artifactId}` : ""));
+  if (typeof fileUpdateTabLink === "function") fileUpdateTabLink(fc);
   fc.els.info.textContent = "loading…";
   fc.els.body.replaceChildren();
   const seq = ++fc.seq;
@@ -6576,19 +6692,25 @@ function checkFileHash(fromEvent = false) {
   if (typeof location === "undefined") return;
   if (fromEvent && fileState.lastHash && location.hash === fileState.lastHash) { fileState.lastHash = null; return; }
   const parsed = parseFileHash(location.hash);
-  if (!parsed) { fileState.pendingHash = null; return; }
+  const parsedArt = !parsed && typeof parseArtifactHash === "function" ? parseArtifactHash(location.hash) : null;
+  if (!parsed && !parsedArt) { fileState.pendingHash = null; return; }
   if (!fromEvent && !fileState.pendingHash && fileState.lastHash === location.hash) return;
   if (snap && snap.token) {
     fileState.pendingHash = null;
     fileState.lastHash = location.hash;
-    openMachineFile(parsed.machine, parsed.path, parsed.line, { fromHash: true });
+    if (parsedArt) {
+      if (typeof openArtifact === "function") openArtifact({ id: parsedArt.id, path: parsedArt.path }, { fromHash: true });
+    } else {
+      openMachineFile(parsed.machine, parsed.path, parsed.line, { fromHash: true });
+    }
   } else {
-    fileState.pendingHash = parsed;
+    fileState.pendingHash = parsed || parsedArt;
   }
 }
 function fileRestoreCards() {
   if (fileState.restored || !snap || !snap.token) return [];
   fileState.restored = true;
+  if (typeof isFileViewMode === "function" && isFileViewMode()) return [];
   const saved = fileLoadSavedCards();
   if (!saved.length) return [];
   fileState.restoring = true;
@@ -7085,6 +7207,8 @@ async function renderFile(fc, anchor = null, opts = {}) {
   const lines = fc.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   fc.els.path.textContent = fc.card && fc.card.artifact ? `artifact: ${fc.path}` : fc.card && fc.card.machine ? `${fc.card.machine}:${fc.path}` : fc.path;
+  if (typeof fileViewSetTitle === "function") fileViewSetTitle(fc.path);
+  if (typeof fileUpdateTabLink === "function") fileUpdateTabLink(fc);
   fileUpdateInfo(fc);
   fc.els.mode.hidden = !md;
   const toSource = fc.mode === "rendered";  // the button shows, and names, the view a click opens
@@ -11343,6 +11467,7 @@ window.addEventListener("wheel", () => termNoteInput(), { capture: true, passive
 window.addEventListener("resize", () => { if (document.visibilityState === "visible") termNoteInput(); }, { passive: true });
 window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
 window.addEventListener("hashchange", () => checkFileHash(true));
+applyFileViewMode();
 checkFileHash(false);
 connect();
 </script>

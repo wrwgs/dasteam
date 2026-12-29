@@ -77,6 +77,7 @@ class Node {
     }
   }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
   detach() {
     if (this.parentNode) {
       this.parentNode.children = this.parentNode.children.filter(x => x !== this);
@@ -166,10 +167,14 @@ function makeEnv(initialStorage = {}) {
     removeItem: k => { delete stored[k]; },
   };
   const nodes = {};
-  const getNode = id => nodes[id] || (nodes[id] = new Node("div", id));
+  const getNode = id => id === "file-view-closed" ? (nodes[id] || null) : (nodes[id] || (nodes[id] = new Node("div", id)));
+  const body = new Node("body");
+  body.appendChild = n => { body.append(n); if (n && n.id) nodes[n.id] = n; return n; };
   const document = {
     activeElement: null,
     visibilityState: "visible",
+    title: "dasteam",
+    body,
     getElementById: getNode,
     createElement: tag => { const n = new Node(tag); n._doc = document; return n; },
     createTextNode: s => String(s),
@@ -290,8 +295,9 @@ function makeEnv(initialStorage = {}) {
     const headers = init.headers || {};
     const u = new URL("http://localhost/" + url);
     const reqPath = u.searchParams.get("path");
+    const reqId = u.searchParams.get("id");
     const asOf = u.searchParams.get("as_of");
-    const key = u.pathname + "?" + reqPath + (asOf ? "@" + asOf : "");
+    const key = reqId ? u.pathname + "?id=" + reqId : u.pathname + "?" + reqPath + (asOf ? "@" + asOf : "");
     const inm = headers["If-None-Match"] || null;
     fetchLog.push({ pathname: u.pathname, path: reqPath, inm, token: headers["X-Dasteam-Token"] });
     const entry = remoteFiles.get(key);
@@ -344,6 +350,8 @@ function makeEnv(initialStorage = {}) {
     + fn("parseFileRef") + "\n"
     + fn("formatFileHash") + "\n"
     + fn("parseFileHash") + "\n"
+    + fn("formatArtifactHash") + "\n"
+    + fn("parseArtifactHash") + "\n"
     + pick(/^const FILE_POLL_MS = .*$/m) + "\n"
     + pick(/^const FILE_CARDS_STORAGE_KEY = .*$/m) + "\n"
     + pick(/^const fileCards = .*$/m) + "\n"
@@ -362,12 +370,13 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const FILE_CONFLICT_MESSAGE = .*$/m) + "\n"
     + pick(/^const FILE_NEW = .*$/m) + "\n"
     + pick(/^const MACHINE_HOMES_KEY = .*$/m) + "\n"
-    + ["fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
+    + ["isFileViewMode", "applyFileViewMode", "fileViewSetTitle", "fileViewShowClosed", "fileViewHideClosed",
+       "fileCardTabHref", "fileUpdateTabLink", "fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
        "fileResolve", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
        "filePollSchedule", "fileConflictActions", "fileUpdateInfo", "fileSetDiskNotice",
-       "filePollNow", "fileVisibilityChanged", "fileReveal", "openFile", "openMachineFile", "checkFileHash",
+       "filePollNow", "fileVisibilityChanged", "fileReveal", "openFile", "openArtifact", "openMachineFile", "checkFileHash",
        "fileRestoreCards", "age", "popPlace", "popPosition", "popTab", "popOutside", "popShow", "popHide", "popAlone",
        "explorerPlace", "explorerPosition", "explorerCrumbs", "explorerFitCrumbs",
        "explorerRows", "explorerRender", "explorerSelect", "explorerOpenRow", "explorerUp", "explorerKeydown",
@@ -375,8 +384,9 @@ function makeEnv(initialStorage = {}) {
        "fileEditReason", "fileEditControls", "fileStartEdit", "fileEndEdit", "fileEditStatus",
        "fileCopyEdit", "fileSave", "fileToggleMode", "fileSources", "fileCardPick", "fileViewAdd", "explorerSources",
        "mdClick", "mdAnchor", "mdJump", "machineHome", "machineHomeKeep"].map(fn).join("\n")
-    + "\napi = { fileCards, fileState, fileNormalizePath, fileCardKey, filePersist, fileLoadSavedCards, "
-    + "fileCardClose, fileCloseFocused, openFile, openMachineFile, openDir, checkFileHash, fileRestoreCards, "
+    + "\napi = { fileCards, fileState, formatArtifactHash, parseArtifactHash, isFileViewMode, applyFileViewMode, "
+    + "fileCardTabHref, fileUpdateTabLink, fileNormalizePath, fileCardKey, filePersist, fileLoadSavedCards, "
+    + "fileCardClose, fileCloseFocused, openFile, openArtifact, openMachineFile, openDir, checkFileHash, fileRestoreCards, "
     + "fileExplorer, explorerPlace, explorerPosition, explorerKeydown, explorerPointer, explorerClose, explorerOpenRow, "
     + "filePollNow, fileVisibilityChanged, fileStartEdit, fileEndEdit, fileToggleMode, mdClick, mdAnchor, "
     + "fileSources, fileCardPick, fileViewAdd, explorerSources, FILE_NEW, machineHome, machineHomeKeep, "
@@ -1699,6 +1709,93 @@ class TestFileViewFromThePalette(unittest.TestCase):
   row("box-b").click();
   await flush();
   assert.deepEqual([x.error, env.fetchLog.slice(-2).map(f => f.path)], ["no such dir", ["/home/you", "/"]]);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+
+    def test_artifact_hash_roundtrip_and_refused_inputs(self) -> None:
+        self.run_js(r"""
+const env = makeEnv();
+const { formatArtifactHash, parseArtifactHash } = env.api;
+const encoded = formatArtifactHash(42, "/tmp/my report #1?x%2.md");
+assert.equal(encoded, "#artifact=42:/tmp/my%20report%20%231%3Fx%252.md");
+assert.deepEqual(parseArtifactHash(encoded), { id: 42, path: "/tmp/my report #1?x%2.md" });
+assert.deepEqual(parseArtifactHash("artifact=7:/a/b.txt"), { id: 7, path: "/a/b.txt" });
+assert.equal(formatArtifactHash("19", "/a/b.txt"), "#artifact=19:/a/b.txt");
+for (const [id, path] of [
+  [0, "/a"], [-1, "/a"], [1.5, "/a"], ["0", "/a"], ["01", "/a"], ["1a", "/a"], ["abc", "/a"], [null, "/a"],
+  [1, ""], [1, "rel/path"], [1, "//etc/passwd"], [1, "/a\nb"], [1, "/a\rb"], [1, "/a\0b"],
+]) {
+  assert.equal(formatArtifactHash(id, path), "", `format refused ${id}:${path}`);
+}
+for (const bad of [
+  "", "#", "#file=box:/a/b", "#artifact=", "#artifact=:/a", "#artifact=0:/a", "#artifact=01:/a",
+  "#artifact=-3:/a", "#artifact=1.5:/a", "#artifact=abc:/a", "#artifact=1:rel/path", "#artifact=1://host/path",
+  "#artifact=1:/a#L2", "#artifact=1:/%E0%A4%A", "#artifact=1:/a\nb", "#artifact=1:/a\rb", "#artifact=1:/a\0b",
+]) {
+  assert.equal(parseArtifactHash(bad), null, `parse refused ${bad}`);
+}
+""")
+
+    def test_file_viewer_new_tab_link_and_view_mode(self) -> None:
+        self.run_js(r"""
+(async () => {
+  const saved = JSON.stringify([
+    { key: "file:host:box:/saved.md", source: { machine: "box" }, path: "/saved.md", at: null, mode: "rendered" },
+  ]);
+  // Main dashboard tab: header link present for machine files and artifacts, absent for member terminal bridge files.
+  const main = makeEnv({ "dasteam-file-cards": saved });
+  main.api.setSnap({ token: "tok" });
+  main.location.pathname = "/dash/";
+  main.remoteFiles.set("/file/box?/tmp/my file.md", { text: "hello\nworld\n", etag: '"e1"' });
+  main.remoteFiles.set("/api/artifact/file?id=12", { resolvedPath: "/var/art/report.md", text: "# Report\n", etag: '"a1"' });
+  main.remoteFiles.set("/term/dasteam/Saturn/file?/w/a.txt", { text: "term\n", etag: '"t1"' });
+  assert.equal(main.api.applyFileViewMode(), false);
+  assert.equal(main.document.body.classes.has("file-view"), false);
+
+  const mfc = await main.api.openMachineFile("box", "/tmp/my file.md", 2);
+  assert.equal(mfc.els.tab.tag, "a");
+  assert.equal(mfc.els.tab.hidden, false);
+  assert.equal(mfc.els.tab.attrs.target, "_blank");
+  assert.equal(mfc.els.tab.attrs.rel, "noopener noreferrer");
+  assert.equal(mfc.els.tab.attrs.href, "/dash/?view=file#file=box:/tmp/my%20file.md#L2");
+
+  const afc = await main.api.openArtifact({ id: 12, path: "/var/art/report.md" });
+  assert.equal(afc.els.tab.hidden, false);
+  assert.equal(afc.els.tab.attrs.href, "/dash/?view=file#artifact=12:/var/art/report.md");
+
+  const tfc = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "/w/a.txt");
+  assert.equal(tfc.els.tab.hidden, true);
+  assert.equal(tfc.els.tab.attrs.href, undefined);
+
+  // Viewer-only tab (?view=file): body class set, no restore, no save, title=filename, #artifact opens, close leaves note.
+  const view = makeEnv({ "dasteam-file-cards": saved });
+  view.api.setSnap({ token: "tok" });
+  view.location.pathname = "/dash/";
+  view.location.search = "?view=file";
+  view.location.hash = "#artifact=12:/var/art/report.md";
+  view.remoteFiles.set("/api/artifact/file?id=12", { resolvedPath: "/var/art/report.md", text: "# Report\n", etag: '"a1"' });
+  assert.equal(view.api.applyFileViewMode(), true);
+  assert.equal(view.document.body.classes.has("file-view"), true);
+  assert.deepEqual(view.api.fileRestoreCards(), []);
+  assert.equal(view.api.fileCards.size, 0);
+
+  view.api.checkFileHash(false);
+  await flush();
+  assert.equal(view.api.fileCards.size, 1);
+  assert.equal(view.document.title, "report.md");
+  // Main tab's saved set is completely untouched.
+  assert.equal(view.stored["dasteam-file-cards"], saved);
+
+  const [onlyCard] = [...view.api.fileCards.values()];
+  assert.equal(view.api.fileCardClose(onlyCard), true);
+  assert.equal(view.stored["dasteam-file-cards"], saved);
+  const note = view.document.getElementById("file-view-closed");
+  assert.ok(note, "closed note should be created");
+  assert.equal(note.hidden, false);
+  const backLink = note.all().find(n => n.tag === "a");
+  assert.ok(backLink, "closed note should contain back link");
+  assert.equal(backLink.attrs.href, "/dash/");
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
