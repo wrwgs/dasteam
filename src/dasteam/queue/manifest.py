@@ -547,6 +547,9 @@ def normalize_cmd_keys(
 REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The manifest fields of placement that the queue accepts and ignores
 PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
+# Shard keys a live project writes and the queue does not read: accepted and dropped, never a refusal
+# (`peak_gib`: a smoke manifest generator; memory is `mem_gib`, or what the queue learns)
+IGNORED_SHARD_KEYS = ("peak_gib",)
 # Derived keys written into normalized manifests by `validate_manifest` / `size_inputs` /
 # `graph.carry_project_env`, so printed manifests round-trip cleanly.
 NORMALIZED_SHARD_KEYS = frozenset({
@@ -585,6 +588,7 @@ SHARD_KEYS = frozenset({
     "always",
     "label",
     *PLACEMENT_FIELDS,
+    *IGNORED_SHARD_KEYS,
     *NORMALIZED_SHARD_KEYS,
 })
 # The one line for a manifest that names `persistent_tree`: accepted and ignored, as a key that
