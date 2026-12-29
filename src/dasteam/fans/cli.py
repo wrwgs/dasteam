@@ -64,11 +64,20 @@ def _value(value: Any, unit: str) -> str:
     return "-" if value is None else f"{value:g}{unit}"
 
 
+def _full_speed_at(limits: dict[str, Any]) -> str:
+    """When the hot rule acts. A service installed before the rule had a delay does not report one: it
+    acts at the first reading, as `hot_after_s` = 0 does."""
+    hot_c, after = limits["hot_c"], limits.get("hot_after_s", 0)
+    if not after:
+        return f"full speed at once at {hot_c:g} C"
+    return f"full speed after {after:g} s at {hot_c:g} C, at once at {hot_c + limits['critical_over_c']:g} C"
+
+
 def render_status(st: dict[str, Any], now: float) -> str:
     temp = st["temperature"]
     head = f"profile {st['profile']}" if st["mode"] == "control" else "monitoring only"
     lines = [f"{head}  {temp['source']} {_value(temp['raw'], ' C')} (30 s mean {_value(temp['smoothed'], ' C')}, "
-             f"full speed at {st['limits']['hot_c']:g} C)"]
+             f"{_full_speed_at(st['limits'])})"]
     for ch in st["channels"]:
         mode = ch["mode"]
         if ch["hold_s"] is not None:  # not in effect before the next control step, or under a safety rule
