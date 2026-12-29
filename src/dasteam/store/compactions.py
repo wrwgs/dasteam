@@ -326,14 +326,15 @@ class CompactionsMixin:
         sid = str(session_id or "").strip()
         if not sid:
             raise UsageError("session_id must be a non-empty string")
+        cutoff = now_ts() - 3 * 86400
         with self._tx(write=False) as conn:
             hit = conn.execute(
                 """
                 SELECT 1 FROM compactions
-                WHERE session_id = ? AND metadata_json LIKE '%"pending_restore": true%'
+                WHERE created_at >= ? AND session_id = ? AND metadata_json LIKE '%"pending_restore": true%'
                 LIMIT 1
                 """,
-                (sid,),
+                (cutoff, sid),
             ).fetchone()
             if hit is None:
                 return None
@@ -341,10 +342,10 @@ class CompactionsMixin:
             rows = conn.execute(
                 """
                 SELECT * FROM compactions
-                WHERE session_id = ? AND metadata_json LIKE '%"pending_restore": true%'
+                WHERE created_at >= ? AND session_id = ? AND metadata_json LIKE '%"pending_restore": true%'
                 ORDER BY id DESC
                 """,
-                (sid,),
+                (cutoff, sid),
             ).fetchall()
             if not rows:
                 return None
