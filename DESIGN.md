@@ -82,6 +82,7 @@ src/dasteam/         the `dasteam` command, configuration, identity, levels
   subagents.py       the rule that a sub-agent has a brief and a registration
   adapters/          one adapter per CLI: hooks, transcripts, install, launch command lines
   daemon/            dasteam up/serve, the store server, monitor, GitHub watches, recovery
+  fans/              the optional fan service (one stand-alone root program), its install and `dasteam fans`
   managed/           managed teams: commands, tmux, the terminal bridge
   msg/               the mailbox command and its waiting and formatting
   platform/          metrics, containment, locks and processes per platform

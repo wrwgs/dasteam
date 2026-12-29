@@ -25,6 +25,7 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 - `src/dasteam/daemon/` — optional HTTP+SSE bridge (`server.py`), non-LLM SLA/memory `monitor.py`, zero-token Codex `watch.py`.
 - `src/dasteam/adapters/` — Claude Code, Codex (RFC 6455 WS over Unix socket), and `agy` session detection, Stop hook (`stop_hook.py`), and `install.py`.
 - `src/dasteam/tui/` — `dasteam top`: `snapshot.py` gathers the data once; `top.py` renders it for the terminal, `web.py` + `web_page.html` serve it as a live page (`--http`).
+- `src/dasteam/fans/` — the optional Linux fan service: `fand.py` (one stdlib-only file with no dasteam import; root runs an installed copy), `install.py`, and the `dasteam fans` CLI. Tests use a fake hwmon tree, never the real one.
 - `src/dasteam/managed/` — managed tmux sessions, the bridge, and team orchestration.
 - `src/dasteam/scratch/` — scratch storage, usage accounting, and cleanup.
 - `src/dasteam/train/` — optional PyTorch predictor training and evaluation.

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""`dasteam` meta-CLI: the daemons (up, down, restart, status, serve), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, install."""
+"""`dasteam` meta-CLI: the daemons (up, down, restart, status, serve), daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, fans, sql, install."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon import recovery, roles
 from .daemon.serve import serve
+from .fans import cli as fans_cli
+from .fans.install import install_fans
 from .scratch import cli as scratch_cli
 from . import github_usage, rename_machine
 from .daemon.github import QUOTA_FLOOR
@@ -196,6 +198,9 @@ def build_parser() -> StrictMetaParser:
     # managed teams
     add_managed_parser(sub)
 
+    # this machine's fans (docs/fans.md)
+    fans_cli.add_parser(sub)
+
     # machine names (docs/operations.md, "Renaming a machine")
     prm = sub.add_parser("rename-machine", help="rename machine OLD to NEW in the store, the weights and the trainer's "
                                                 "status (queue drained, daemons stopped; on the store's host)")
@@ -206,6 +211,10 @@ def build_parser() -> StrictMetaParser:
 
     # install
     pin = sub.add_parser("install", help="install tools, skills, Stop hooks & login service (supports shared --prefix)")
+    pin.add_argument("what", nargs="?", choices=("fans",),
+                     help="fans: instead, install the fan service (docs/fans.md); needs sudo, prints the steps without it")
+    pin.add_argument("--replaces", action="append", default=[], metavar="UNIT",
+                     help="with fans: a systemd unit that sets the fans now; it is stopped and disabled")
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
     pin.add_argument("--bin-dir", help="directory to symlink dasteam/msg/queue into (e.g. ~/.local/bin)")
     pin.add_argument("--editable", action="store_true", help="symlink <prefix> to this repo checkout instead of copying")
@@ -289,6 +298,18 @@ def _run(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if args.cmd == "fans":  # the service has its own config and socket; no store
+        return fans_cli.run(args)
+    if args.cmd == "install" and args.what == "fans":  # run by root, whose home has no dasteam config
+        if (args.prefix or args.bin_dir or args.editable or args.cli or args.service or args.remove_service):
+            raise UsageError("install fans takes only --replaces and --dry-run")
+        try:
+            print("\n".join(install_fans(replaces=args.replaces, dry_run=args.dry_run)))
+        except (OSError, RuntimeError) as e:
+            print(f"dasteam install fans: {e}", file=sys.stderr)
+            return 1
+        return 0
+
     config = load_config(home=args.home, url=args.url)
 
     if args.cmd in roles.ACTIONS:
@@ -316,6 +337,8 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "install":
+        if args.replaces:
+            raise UsageError("--replaces goes with `dasteam install fans`")
         if args.service and args.remove_service:
             raise UsageError("pass either --service or --remove-service, not both")
         actions: list[str] = []
