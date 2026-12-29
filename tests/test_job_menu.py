@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """The dashboard's job menu: right-click (long-press) a job to change its class or cancel it, as

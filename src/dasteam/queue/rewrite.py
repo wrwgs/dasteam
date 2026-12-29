@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """A run spec for a run in a checkout (`checkouts`): the submitter's workspace prefix replaced

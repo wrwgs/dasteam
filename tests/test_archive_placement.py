@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Archive transfer in the plan (docs/scheduling.md, "Archive transfer"): a host that lacks a build's

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """The admission of apply rows (docs/scheduling.md, "CPU budget"): one counts `APPLY_CORES`, waits

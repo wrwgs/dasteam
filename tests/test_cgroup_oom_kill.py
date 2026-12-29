@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Kernel cgroup OOM kills report exit code 3 (`MEMORY_KILL_EXIT`) and raise a `mem_kill` alert.

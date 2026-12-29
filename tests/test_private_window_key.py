@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 """The private typical window of a stored run is keyed as the readers key a shard of its profile:
 `History.row_memory_key` is the key `_exact_keys` files the run under (its last one) and the key

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """The dashboard's cards (docs/dashboard.md, "Layout"): the user's columns of cards, one saved record per browser.

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """`dasteam-fand`: a fan monitor and control service for one Linux machine (docs/fans.md).

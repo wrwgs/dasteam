@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the chat-view adapter seam (Claude Code, Codex, agy), bridge transcript tailing, and page JS."""

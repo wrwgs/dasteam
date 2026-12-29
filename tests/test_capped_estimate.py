@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """A machine's `shard_cpu_cap_factor` in the plan and in the timeout (docs/scheduling.md, "CPU budget";

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for Task #10469 Track B: framed block, creation message, mission/rules (v60), #132906 follow-ups."""

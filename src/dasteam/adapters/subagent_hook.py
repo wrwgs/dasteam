@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """SubagentStart / SubagentStop hooks (Claude Code, Codex) and SessionStart / PostToolUse hooks (agy): sub-agent registration.

@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Two-phase crash-safe attempt runner (`_run` + `_gate`) with portable nice, timeout, and containment."""
