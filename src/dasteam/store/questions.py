@@ -238,7 +238,7 @@ class QuestionsMixin:
         return self._owner_question(question_id)
 
     def discuss_owner_question(self, *, question_id: int, by: str, text: str = "") -> dict[str, Any]:
-        """Close the dashboard question and ask its original asker to discuss it in its CLI.
+        """Close the dashboard question and ask its original asker to discuss it with the owner in chat.
 
         The notification is durable and is committed in the same transaction as the close.
         A departed sub-agent or retired member is represented by a parent or manager.
@@ -250,10 +250,13 @@ class QuestionsMixin:
         note = (text or "").strip()
         self._send(
             topic=q["topic"], sender=by_disp, to_list=self._discussion_route(q), cc_list=[],
-            broadcast=False, kind="question", subject=f"Discuss question #{question_id} in your CLI",
+            broadcast=False, kind="question", subject=f"Discuss question #{question_id} in chat",
             body=(f"The owner chose Discuss for question #{question_id} from {q['asker']}. "
                   f"Read the original with `msg read {question_id}` and the exchange with `msg thread {question_id}`. "
-                  "Present the question and its options to the owner in your CLI's interactive discussion dialog. "
+                  "Write ONE plain chat message to the owner: the decision in one sentence, each option in one line with its "
+                  "consequence, and your own recommendation. Then end your turn and wait for what the owner types. "
+                  "Use no question tool (AskUserQuestion, ask_question, request_user_input, plan mode) "
+                  "and no numbered menu to pick from. "
                   "The dashboard question is closed; do not post it again. "
                   f"Options: {json.dumps(q['options'], ensure_ascii=False)}."
                   + (f"\n\nOwner's note:\n{note}" if note else "")),

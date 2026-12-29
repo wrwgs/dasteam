@@ -437,6 +437,10 @@ class TestOwnerQuestionStore(unittest.TestCase):
         [message] = self.store.read_messages([result["reply_id"]])
         self.assertEqual((message["kind"], message["to"], message["reply_to"]),
                          ("question", ["Hector.sub"], q["id"]))
+        self.assertEqual(message["subject"], f"Discuss question #{q['id']} in chat")
+        self.assertIn("plain chat message", message["body"])
+        self.assertIn("wait for what the owner types", message["body"])
+        self.assertNotIn("dialog", message["body"])
         self.assertIn(f"msg read {q['id']}", message["body"])
         self.assertIn(f"msg thread {q['id']}", message["body"])
         self.assertIn('["first", "second"]', message["body"])
@@ -470,7 +474,7 @@ class TestOwnerQuestionStore(unittest.TestCase):
         q = self.store.ask_owner(topic="t1", sender="Hector", text="Which?")
         result = self.store.discuss_owner_question(question_id=q["id"], by="Wolf", text="z" * 10000)
         [message] = self.store.read_messages([result["reply_id"]])
-        self.assertIn("interactive discussion dialog", message["body"])
+        self.assertIn("ONE plain chat message", message["body"])
         self.assertIn("full text saved to artifact", message["body"])
         self.assertIn("z" * 10000, Path(message["artifacts"][0]["resolved_path"]).read_text())
 
@@ -801,7 +805,7 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         self.assertEqual((status, result["state"]), (200, "discuss"))
         [message] = self.store.read_messages([result["reply_id"]])
         self.assertEqual((message["kind"], message["to"]), ("question", ["Hector"]))
-        self.assertIn("interactive discussion dialog", message["body"])
+        self.assertIn("ONE plain chat message", message["body"])
         self.assertIn("Please consider tomorrow", message["body"])
         unread = self.store.unread(agent="Hector", topics=["t1"], session_id="h")
         self.assertIn(message["id"], [m["id"] for m in unread["messages"]])
