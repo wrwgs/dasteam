@@ -371,7 +371,7 @@ function makeEnv(initialStorage = {}) {
     + pick(/^const FILE_NEW = .*$/m) + "\n"
     + pick(/^const MACHINE_HOMES_KEY = .*$/m) + "\n"
     + ["isFileViewMode", "applyFileViewMode", "fileViewSetTitle", "fileViewShowClosed", "fileViewHideClosed",
-       "fileCardTabHref", "fileUpdateTabLink", "fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
+       "fileCardMachine", "fileCardTabHref", "fileUpdateTabLink", "fileNormalizePath", "fileCardKey", "fileSourceSpec", "fileSerializeCards", "filePersist",
        "fileLoadSavedCards", "fileResolveSource", "fileCardMarkActive", "fileFocusCard", "fileApplyLine",
        "cardGlyph", "createFileCard", "fileCardClose", "fileCloseFocused", "fileFindOpen", "fileRekeyCard",
        "fileResolve", "fileAsOf", "fileFetch", "fileSameResponse", "fileShouldPoll", "filePollStop",
@@ -1796,6 +1796,57 @@ for (const bad of [
   const backLink = note.all().find(n => n.tag === "a");
   assert.ok(backLink, "closed note should contain back link");
   assert.equal(backLink.attrs.href, "/dash/");
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+
+    def test_terminal_bridge_card_new_tab_link_after_load(self) -> None:
+        self.run_js(r"""
+(async () => {
+  // 1. Member on a host with a reachable online file bridge gets the ?view=file#file=<machine>:<resolved abs path>#L<n> link after load.
+  const main = makeEnv();
+  main.api.setSnap({ token: "tok" });
+  main.location.pathname = "/dash/";
+  main.term.teams = [
+    { topic: "dasteam", host: "box-a", online: true, members: [{ name: "Saturn", host: null }, { name: "Remote", host: "ssh-only" }] },
+  ];
+  main.remoteFiles.set("/term/dasteam/Saturn/file?src/main.py", {
+    resolvedPath: "/repo/src/main.py",
+    text: "line1\nline2\nline3\n",
+    etag: '"t1"',
+  });
+  const tfc = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "src/main.py", 2);
+  assert.equal(tfc.els.tab.tag, "a");
+  assert.equal(tfc.els.tab.hidden, false);
+  assert.equal(tfc.els.tab.attrs.target, "_blank");
+  assert.equal(tfc.els.tab.attrs.rel, "noopener noreferrer");
+  assert.equal(tfc.els.tab.attrs.href, "/dash/?view=file#file=box-a:/repo/src/main.py#L2");
+
+  // 2. No new-tab link when the member's machine has no reachable file bridge (remote SSH host with no managed team server).
+  main.remoteFiles.set("/term/dasteam/Remote/file?src/other.py", {
+    resolvedPath: "/remote/src/other.py",
+    text: "hello\n",
+    etag: '"t2"',
+  });
+  const rfc = await main.api.openFile({ topic: "dasteam", name: "Remote" }, "src/other.py", 1);
+  assert.equal(rfc.els.tab.hidden, true);
+  assert.equal(rfc.els.tab.attrs.href, undefined);
+
+  // 3. No new-tab link when the team's host bridge is offline.
+  const off = makeEnv();
+  off.api.setSnap({ token: "tok" });
+  off.location.pathname = "/dash/";
+  off.term.teams = [
+    { topic: "dasteam", host: "box-a", online: false, members: [{ name: "Saturn", host: null }] },
+  ];
+  off.remoteFiles.set("/term/dasteam/Saturn/file?src/main.py", {
+    resolvedPath: "/repo/src/main.py",
+    text: "line1\n",
+    etag: '"t3"',
+  });
+  const ofc = await off.api.openFile({ topic: "dasteam", name: "Saturn" }, "src/main.py", 1);
+  assert.equal(ofc.els.tab.hidden, true);
+  assert.equal(ofc.els.tab.attrs.href, undefined);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 
