@@ -3037,7 +3037,12 @@ function thermalCurves(w) {
     "aria-label": `${w.name}: temperature and fan curves (${activeKey === "h24" ? "24 h" : "1 h"})`,
   });
 
-  const xAt = i => padL + (n <= 1 ? plotW : (i / (n - 1)) * plotW);
+  // A slot sits at its own time on an axis that ends at the payload's time: a short history
+  // (every worker restart empties it) fills only the right part of the window.
+  const span = activeKey === "h24" ? 86400 : 3600;
+  const from = th.t - span;
+  const timeOf = i => win.t0 + i * win.step;
+  const xAt = i => padL + Math.min(1, (timeOf(i) - from) / span) * plotW;
 
   const drawLoadArea = (yTop, pH) => {
     if (!hasLoad) return;
@@ -3056,7 +3061,7 @@ function thermalCurves(w) {
     };
     for (let i = 0; i < loadArr.length; i++) {
       const v = loadArr[i];
-      if (v == null || !Number.isFinite(v)) { flush(); continue; }
+      if (v == null || !Number.isFinite(v) || timeOf(i) < from) { flush(); continue; }
       const y = yTop + pH - (Math.max(0, Math.min(100, v)) / 100) * (pH - 2);
       pts.push([xAt(i), y]);
     }
@@ -3078,7 +3083,7 @@ function thermalCurves(w) {
       run = [];
     };
     values.forEach((v, i) => {
-      if (v == null || !Number.isFinite(v)) flush();
+      if (v == null || !Number.isFinite(v) || timeOf(i) < from) flush();
       else run.push([xAt(i), yAt(v)]);
     });
     flush();

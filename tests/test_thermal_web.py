@@ -141,6 +141,15 @@ const updated = root.children[0];
 const text24 = updated.allText();
 assert(text24.includes("-24h") && text24.includes("-12h") && text24.includes("now"), "missing 24h axis labels");
 assert.equal(updated.findAll(n => n.tag === "polyline").length, 3, "expected CPU + GPU + 1 fan in 24h");
+
+// 5. A short history sits at its own time: ten one-minute slots fill the last sixth of an hour.
+const short = thermalCurves({ queue: "default", name: "short", online: true, thermal: {
+  t: 1700000000, h1: { step: 60, t0: 1700000000 - 540, cpu: [50, 51, 52, 53, 54, 55, 56, 57, 58, 59] },
+}});
+const xs = short.findAll(n => n.tag === "polyline")[0].attrs.points.split(" ").map(p => Number(p.split(",")[0]));
+const plotLeft = 40, plotRight = 452, sixth = (plotRight - plotLeft) / 6;
+assert(xs[0] >= plotRight - sixth, "a short history must not stretch over the window: " + xs[0]);
+assert.equal(xs[xs.length - 1], plotRight);
 """
         subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 
