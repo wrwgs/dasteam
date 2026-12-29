@@ -9,7 +9,7 @@ It needs a sensor chip whose `pwmN` files under `/sys/class/hwmon` accept writes
 On the machine itself, as root or a member of the group in the service's config:
 
 ```bash
-dasteam fans status                          # temperature, duty and speed of each fan, profile, alerts
+dasteam fans status                          # temperature, duty and speed of each fan, profile, when the hot rule acts, alerts
 dasteam fans profile balanced                # quiet, balanced, cool, your own, or firmware
 dasteam fans curve quiet 45:35 65:40 80:55 84:78 87:100
 dasteam fans hold fan1 60 5m                 # a fixed duty for a time, then the curve again; 0 ends it
@@ -72,7 +72,9 @@ chip = "k10temp"         # the driver's name; hwmonN numbers change from boot to
 label = "Tctl"           # or input = N, for tempN_input
 
 [limits]
-hot_c = 88               # full speed from here on
+hot_c = 88               # full speed when the CPU stays here or above ...
+hot_after_s = 10         # ... this long; 0 to 60, 0: at the first reading, without a ramp
+critical_over_c = 5      # full speed at once this far above hot_c; 1 to 15
 hold_max_s = 600         # the longest hold
 
 [[channels]]
@@ -111,19 +113,22 @@ Every 2 seconds:
 
 ## Safety rules
 
-They override every profile and hold, `firmware` included, without smoothing or ramp:
+They override every profile and hold, `firmware` included. They use the temperature as read, not the smoothed one, and all but `Hot` set full speed at once, without a ramp:
 
 | Rule | When | What |
 |---|---|---|
-| Hot | the CPU temperature (not smoothed) reaches `hot_c` | full speed until 60 s after the last such reading |
+| Hot | every reading for `hot_after_s` (10 s) is at `hot_c` or above; one reading below it starts the count again | up to full speed at 5 % per second, there until 60 s after the last hot reading, then down by the ordinary slew limit |
+| Critical | one reading is `critical_over_c` (5 °C) or more above `hot_c` | full speed at once, until 60 s after the last critical or hot reading |
 | Blind | the temperature cannot be read, or is not between 1 and 120 °C | full speed |
 | Stall | a fan reads 0 rpm for 10 s while its duty is above its floor | full speed on that fan, until it has turned for 60 s |
 | Floor | always | no duty below the channel's floor |
 | Exit | the service ends in any way | full speed, then the board's own mode |
 
-`hot_c`, the floors and `hold_max_s` are in the root-owned config only. A request on the socket is clamped to them and cannot change them.
+The hot rule is a backstop: a CPU lowers its own clock at its own maximum, and a build brings single readings near `hot_c` that say nothing about the cooling. So a short peak changes nothing, and a CPU that stays hot gets a ramp instead of a burst. A short peak does not extend the 60 s either: only a reading that ends `hot_after_s` at `hot_c` or above does, or a critical one. With `hot_after_s = 0` the first reading at `hot_c` sets full speed at once. Both rules raise the alert `hot`.
 
-A write that fails (a driver error, a file that became read-only) is an alert for that fan; the other fans are controlled as before, and the write is tried again at every step. If another program changes a fan that the service controls, the service sets it again and raises an alert, whose detail has the values it saw (`mode`, `pwm_read` and `accepted`: the mode register, the duty read back, and the duty read back right after the service's last write), so that a false positive can be told from a real writer in the journal. A fan already in manual mode at the first start, set by something unknown, is logged.
+`hot_c`, `hot_after_s`, `critical_over_c`, the floors and `hold_max_s` are in the root-owned config only. A request on the socket is clamped to them and cannot change them.
+
+A write that fails (a driver error, a file that became read-only) is an alert for that fan; the other fans are controlled as before, and the write is tried again at every step. If another program changes a fan that the service controls, the service sets it again and raises an alert, whose detail has the values it saw (`mode`, `pwm_read` and `accepted`: the mode register, the duty read back, and the duty read back right after the service's last write), so that a false positive can be told from a real writer in the journal. `mode=0` with the duty at 255 is not another program when the service itself set 255: the kernel's `nct6775` driver shows manual mode at the highest duty that way. A fan already in manual mode at the first start, set by something unknown, is logged.
 
 **The exit rule.** Full speed in manual mode comes first, then the board's mode, because a board does not always resume control when its mode is written; if the mode does not read back, the fan stays at full speed. The service does this when it stops or fails. If it cannot (it was killed, or its loop hung for 10 s and systemd's watchdog ended it), systemd runs `dasteam-fand release`, which does the same from the modes saved at start. A config that is refused also ends this way: with nothing saved and no usable config, every writable pwm in manual mode goes to full speed. So a loud machine after a change means: read `journalctl -u dasteam-fand`.
 
@@ -133,7 +138,7 @@ One JSON object per line on `/run/dasteam-fand.sock`, one line back, with `"ok":
 
 | Request | Effect |
 |---|---|
-| `{"cmd": "status"}` | per channel duty, pwm, rpm, mode and floor; temperature raw and smoothed; profile; alerts; the last safety event |
+| `{"cmd": "status"}` | per channel duty, pwm, rpm, mode and floor; temperature raw and smoothed; the limits (`hot_c`, `hot_after_s`, `critical_over_c`, `hold_max_s`); profile; alerts; the last safety event |
 | `{"cmd": "profile", "name": "quiet"}` | switch the profile |
 | `{"cmd": "curve", "profile": "quiet", "points": [[45, 35], [87, 100]]}` | replace a profile's points; answers with the clamped ones |
 | `{"cmd": "hold", "channel": "cpu", "duty": 60, "seconds": 300}` | a fixed duty for a time; 0 seconds ends it |

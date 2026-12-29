@@ -17,7 +17,8 @@ Rules the code keeps:
 
 - The limits (`hot_c`, the floors, the longest hold) come from the root-owned config only. No request
   on the socket changes one, and every duty passes through its channel's floor.
-- The safety rules (hot, blind, stall) set full speed at once, whatever profile or hold is active.
+- The safety rules (hot, blind, stall) lead to full speed, whatever profile or hold is active: at once,
+  except that a CPU that stays hot without being critical gets a fast ramp (`HOT_SLEW_UP`).
 - However the service ends, a channel it held is at full speed before the board gets it back.
 - One thread does everything. It tells systemd's watchdog that it is alive only after a complete
   control step, so a loop that hangs anywhere is killed, and `release` runs.
@@ -58,6 +59,7 @@ HYSTERESIS_C = 4.0  # duty falls only this far under the temperature that raised
 HYSTERESIS_S = 30.0  # ... for this long
 SLEW_UP = 2.0  # percent per second
 SLEW_DOWN = 1.0
+HOT_SLEW_UP = 5.0  # percent per second to full speed when hot; a critical reading does not ramp
 HOT_HOLD_S = 60.0  # full speed this long after the last hot reading
 STALL_S = 10.0  # 0 rpm for this long above the floor is a stall
 WRITER_HOLD_S = 60.0  # another program's write is an alert until none was seen for this long
@@ -68,10 +70,12 @@ TEMP_MIN_C = 1.0
 TEMP_MAX_C = 120.0
 
 PWM_MAX = 255
-MODE_FULL = 0  # pwmN_enable: no control, the fan runs at full speed
+MODE_FULL = 0  # pwmN_enable: no control, the fan runs at full speed (see `Service._watch_writer`)
 MODE_MANUAL = 1  # pwmN_enable: the duty is what pwmN says; 2 and above are the board's own modes
 
 DEFAULT_HOT_C = 88.0
+DEFAULT_HOT_AFTER_S = 10.0
+DEFAULT_CRITICAL_OVER_C = 5.0
 DEFAULT_HOLD_MAX_S = 600.0
 
 FIRMWARE = "firmware"  # the profile without a curve: the board controls the fans
@@ -317,6 +321,8 @@ class Config:
     profile: str = DEFAULT_PROFILE
     profiles: dict[str, Points] = field(default_factory=lambda: dict(DEFAULT_PROFILES))
     hot_c: float = DEFAULT_HOT_C
+    hot_after_s: float = DEFAULT_HOT_AFTER_S  # hot when every reading for this long is at hot_c or above
+    critical_over_c: float = DEFAULT_CRITICAL_OVER_C  # one reading this far above hot_c is critical
     hold_max_s: float = DEFAULT_HOLD_MAX_S
     socket_path: Path = DEFAULT_SOCKET
     socket_group: str | None = None
@@ -428,7 +434,7 @@ def parse_config(text: str) -> Config:
         raise ConfigError(f"not valid TOML: {e}") from None
     _known(raw, {"profile", "socket", "temperature", "limits", "channels", "profiles"}, "the config")
 
-    limits = _table(raw, "limits", {"hot_c", "hold_max_s"})
+    limits = _table(raw, "limits", {"hot_c", "hot_after_s", "critical_over_c", "hold_max_s"})
     sock = _table(raw, "socket", {"path", "group"})
     temp = _table(raw, "temperature", {"chip", "device", "label", "input"})
     temp_chip = _text(temp, "chip", "[temperature]", required=True)
@@ -474,6 +480,8 @@ def parse_config(text: str) -> Config:
         channels=channels, temp_chip=temp_chip, temp_device=_text(temp, "device", "[temperature]"),
         temp_label=label, temp_input=number, profile=profile, profiles=profiles,
         hot_c=_ranged(limits, "hot_c", "[limits]", 50, 105, DEFAULT_HOT_C),
+        hot_after_s=_ranged(limits, "hot_after_s", "[limits]", 0, 60, DEFAULT_HOT_AFTER_S),
+        critical_over_c=_ranged(limits, "critical_over_c", "[limits]", 1, 15, DEFAULT_CRITICAL_OVER_C),
         hold_max_s=_ranged(limits, "hold_max_s", "[limits]", 1, 3600, DEFAULT_HOLD_MAX_S),
         socket_path=Path(path) if path else DEFAULT_SOCKET, socket_group=_text(sock, "group", "[socket]"))
 
@@ -573,10 +581,10 @@ def curve_duty(points: Points, temp: float) -> float:
     return points[-1][1]
 
 
-def slew(current: float, target: float, dt: float) -> float:
+def slew(current: float, target: float, dt: float, up: float = SLEW_UP) -> float:
     """`current` moved towards `target` by at most what the slew limits allow in `dt` seconds."""
     if target > current:
-        return min(target, current + SLEW_UP * dt)
+        return min(target, current + up * dt)
     return max(target, current - SLEW_DOWN * dt)
 
 
@@ -617,6 +625,46 @@ class Hysteresis:
 
     def clear(self) -> None:
         self.at = self._below_since = None
+
+
+class HotRule:
+    """The state of the hot rule. A reading is hot when every reading of the last `hot_after_s` seconds,
+    itself included, was at `hot_c` or above; one reading `critical_over_c` above `hot_c` is critical.
+    Only such readings start the rule or extend it: a short peak does neither, or a peak a minute
+    would keep the fans at full speed. With `hot_after_s` = 0 every hot reading acts like a critical one."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._since: float | None = None  # the first reading of the unbroken run at `hot_c` or above
+        self._hot_until: float | None = None
+        self._critical_until: float | None = None
+
+    def add(self, now: float, temp: float | None) -> str | None:
+        """Take one raw reading (None: there is none, which breaks a run). Returns what is wrong when it
+        is hot or critical."""
+        cfg = self.cfg
+        if temp is None or temp < cfg.hot_c:
+            self._since = None
+            return None
+        if self._since is None:
+            self._since = now
+        critical_c = cfg.hot_c + cfg.critical_over_c
+        if temp >= critical_c or cfg.hot_after_s == 0:
+            self._critical_until = now + HOT_HOLD_S
+        elif now - self._since < cfg.hot_after_s:
+            return None
+        self._hot_until = now + HOT_HOLD_S
+        if temp >= critical_c:
+            return f"{temp:.1f} C, the critical limit is {critical_c:g} C"
+        return f"{temp:.1f} C, the limit is {cfg.hot_c:g} C"
+
+    def hot(self, now: float) -> bool:
+        """In effect: the fans go to full speed, or stay there."""
+        return self._hot_until is not None and now < self._hot_until
+
+    def critical(self, now: float) -> bool:
+        """In effect, and without a ramp."""
+        return self._critical_until is not None and now < self._critical_until
 
 
 class Channel:
@@ -680,7 +728,7 @@ class Service:
         self.last_event: dict[str, Any] | None = None  # the last safety event
         self._smoother = Smoother()
         self._hysteresis = Hysteresis()
-        self._hot_until: float | None = None
+        self._hot = HotRule(cfg)
         self._last_tick: float | None = None
 
     @property
@@ -799,13 +847,10 @@ class Service:
         else:
             self.smoothed = self._smoother.add(now, self.raw)
             self._hysteresis.add(now, self.smoothed)
-            if self.raw >= self.cfg.hot_c:
-                self._hot_until = now + HOT_HOLD_S
-        hot = self._hot_until is not None and now < self._hot_until
-        if hot and self.raw is not None and self.raw >= self.cfg.hot_c:
-            self._alert("hot", f"{self.raw:.1f} C, the limit is {self.cfg.hot_c:g} C", safety=True)
-        elif not hot:
-            self._alert("hot", None, safety=True)
+        too_hot = self._hot.add(now, self.raw)
+        hot, critical = self._hot.hot(now), self._hot.critical(now)
+        if too_hot or not hot:
+            self._alert("hot", too_hot, safety=True)
         self._alert("blind", blind or None, safety=True)
 
         for ch in self.channels:
@@ -814,19 +859,22 @@ class Service:
             self._alert(f"stall:{ch.cfg.name}",
                         f"0 rpm for {STALL_S:g} s above the floor" if ch.stalled else None, safety=True)
             if ch.ref is not None:
-                self._control(ch, mode, now, dt, full=hot or bool(blind) or ch.stalled)
+                self._control(ch, mode, now, dt, hot=hot, full=critical or bool(blind) or ch.stalled)
 
-    def _control(self, ch: Channel, mode: int | None, now: float, dt: float, *, full: bool) -> None:
+    def _control(self, ch: Channel, mode: int | None, now: float, dt: float, *, hot: bool, full: bool) -> None:
+        """Set one fan. `full`: full speed at once; `hot`: full speed by the fast ramp."""
         assert ch.ref is not None
         if ch.hold is not None and now >= ch.hold[1]:
             ch.hold = None
-        if not full and ch.hold is None and self.profile == FIRMWARE:
+        if not (hot or full) and ch.hold is None and self.profile == FIRMWARE:
             self._to_firmware(ch, mode)
             return
         if ch.duty is None:  # the board had it: continue from the duty it left
             ch.duty = 100.0 if ch.pwm is None else duty_from_pwm(ch.pwm)
         if full:
             ch.mode, duty = "full", 100.0
+        elif hot:
+            ch.mode, duty = "full", max(ch.cfg.floor, slew(ch.duty, 100.0, dt, HOT_SLEW_UP))
         else:
             if ch.hold is not None:
                 ch.mode, target = "hold", ch.hold[0]
@@ -854,8 +902,14 @@ class Service:
 
     def _watch_writer(self, ch: Channel, mode: int | None, now: float) -> None:
         """An alert when the fan is not as this service left it: two programs that write one fan
-        disturb each other, and only the machine's owner can stop the other one."""
-        if ch.accepted is not None and mode is not None and (mode != MODE_MANUAL or ch.pwm not in (None, ch.accepted)):
+        disturb each other, and only the machine's owner can stop the other one.
+
+        The mode does not always read back as written: the kernel's nct6775 driver has no register for
+        "no control" and reports `MODE_FULL` for manual mode at the highest duty. So that mode, at the
+        highest duty this service set, is its own setting."""
+        own_full = mode == MODE_FULL and ch.pwm == ch.accepted == PWM_MAX
+        if ch.accepted is not None and mode is not None and not own_full and (
+                mode != MODE_MANUAL or ch.pwm not in (None, ch.accepted)):
             ch.other_writer_until = now + WRITER_HOLD_S
             # The three values compared above, so that a false positive can be told from a writer.
             ch.other_writer_saw = f"mode={mode} pwm_read={ch.pwm} accepted={ch.accepted}"
@@ -917,7 +971,8 @@ class Service:
                 "raw": self.raw,
                 "smoothed": None if self.smoothed is None else round(self.smoothed, 1),
             },
-            "limits": {"hot_c": self.cfg.hot_c, "hold_max_s": self.cfg.hold_max_s},
+            "limits": {"hot_c": self.cfg.hot_c, "hot_after_s": self.cfg.hot_after_s,
+                       "critical_over_c": self.cfg.critical_over_c, "hold_max_s": self.cfg.hold_max_s},
             "channels": [{
                 "name": ch.cfg.name,
                 "duty": None if ch.pwm is None else round(duty_from_pwm(ch.pwm), 1),
@@ -1416,7 +1471,9 @@ def render_config(hw: Hwmon, found: dict[PwmRef, int | None], sensor: tuple[str,
         f"label = {q(label)}" if label else f"input = {no}",
         "",
         "[limits]",
-        f"hot_c = {DEFAULT_HOT_C:g}  # full speed from here on",
+        f"hot_c = {DEFAULT_HOT_C:g}  # full speed when the CPU stays here ...",
+        f"hot_after_s = {DEFAULT_HOT_AFTER_S:g}  # ... this long",
+        f"critical_over_c = {DEFAULT_CRITICAL_OVER_C:g}  # full speed at once this far above hot_c",
         f"hold_max_s = {DEFAULT_HOLD_MAX_S:g}",
     ]
     controlled: set[tuple[str, str | None, int | None]] = set()

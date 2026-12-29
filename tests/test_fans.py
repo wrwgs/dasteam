@@ -59,6 +59,7 @@ floor = 40
 test = [[40, 20], [60, 40], [80, 80]]
 other = [[40, 50], [80, 60]]
 """
+AT_ONCE = CONFIG.replace("hot_c = 88", "hot_c = 88\nhot_after_s = 0")
 
 
 class Tree(fand.Hwmon):
@@ -94,6 +95,22 @@ class Tree(fand.Hwmon):
             raise OSError(self.fail[path.name], os.strerror(self.fail[path.name]), str(path))
         if (path.name, value) not in self.ignore:
             super().write_int(path, value)
+
+
+class Nct6775Tree(Tree):
+    """Reads back like the kernel's nct6775 driver, which derives pwmN_enable from the chip's mode bits
+    and the duty: manual mode at duty 255 reads as 0 ("off"), and writing 0 sets the duty to 255."""
+
+    def read_int(self, path: Path) -> int:
+        value = super().read_int(path)
+        if path.name.endswith("_enable") and value == fand.MODE_MANUAL:
+            if super().read_int(path.with_name(path.name.removesuffix("_enable"))) == 255:
+                return fand.MODE_FULL
+        return value
+
+    def other_program_turns_control_off(self, pwm: int) -> None:
+        self.set(f"pwm{pwm}", 255)
+        self.set(f"pwm{pwm}_enable", fand.MODE_MANUAL)
 
 
 class Case(unittest.TestCase):
@@ -246,8 +263,8 @@ class TestSafetyRules(Case):
         self.run_for(s, 120)
         return s
 
-    def test_hot_is_full_speed_at_once_and_for_60_s_after(self) -> None:
-        s = self.settled()
+    def test_hot_after_0_s_is_full_speed_at_once_and_for_60_s_after(self) -> None:
+        s = self.settled(config=AT_ONCE)
         self.temp(88)  # the raw reading; the mean is still near 51 C
         s.tick()
         self.assertEqual((self.tree.get("pwm1"), self.tree.get("pwm2")), (255, 255))
@@ -264,10 +281,148 @@ class TestSafetyRules(Case):
         self.assertEqual(s.last_event["kind"], "hot")  # still says what happened last
 
     def test_just_under_hot_is_not_hot(self) -> None:
-        s = self.settled()
+        s = self.settled(config=AT_ONCE)
         self.temp(87.9)
         s.tick()
         self.assertLess(self.tree.get("pwm1"), 255)
+
+    def step(self, s: fand.Service, temp: float) -> float:
+        """One control step at `temp`, then 2 s; returns the duty it set."""
+        self.temp(temp)
+        s.tick()
+        self.now += 2
+        return self.duty()
+
+    def test_a_peak_shorter_than_10_s_is_not_hot(self) -> None:
+        s = self.settled()
+        last = self.duty()
+        for _ in range(3):  # each reading under the limit starts the count again
+            for temp in (88, 88, 88, 88, 88, 87):  # under 10 s, and then one reading under the limit
+                duty = self.step(s, temp)
+                self.assertLessEqual(duty - last, 4 + 100 / 255)  # the curve with its ordinary slew
+                last = duty
+                self.assertEqual(s.status()["channels"][0]["mode"], "curve")
+        self.assertEqual((s.alerts, s.last_event), ({}, None))
+
+    def test_the_10_s_are_the_clocks_and_not_a_number_of_steps(self) -> None:
+        s = self.settled()
+        self.temp(88)
+        for wait, hot in ((9.5, False), (0.25, False), (0.25, True)):
+            s.tick()
+            self.assertNotIn("hot", s.alerts)
+            self.now += wait
+        s.tick()
+        self.assertIn("hot", s.alerts)
+
+    def test_an_unreadable_temperature_starts_the_count_again(self) -> None:
+        s = self.settled()
+        for temp in (88, 88, 88, 88, 0, 88, 88, 88):
+            self.step(s, temp)
+            self.assertNotIn("hot", s.alerts)
+
+    def test_hot_for_10_s_ramps_to_full_speed_at_5_percent_a_second(self) -> None:
+        s = self.settled()
+        for _ in range(5):
+            last = self.step(s, 88)
+        self.assertNotIn("hot", s.alerts)
+        one_unit = 100 / 255
+        steps = 0
+        while last < 100:
+            duty = self.step(s, 88)
+            self.assertEqual(s.status()["channels"][0]["mode"], "full")
+            self.assertLessEqual(duty - last, 10 + one_unit)  # never a jump
+            if duty < 100:
+                self.assertGreaterEqual(duty - last, 10 - one_unit)
+            last, steps = duty, steps + 1
+        self.assertGreaterEqual(steps, 5)
+        self.assertEqual(self.tree.get("pwm2"), 255)
+        self.assertEqual((s.last_event["kind"], s.last_event["detail"]), ("hot", "88.0 C, the limit is 88 C"))
+
+    def test_hot_holds_60_s_after_the_last_hot_reading_and_then_falls_by_the_ordinary_slew(self) -> None:
+        s = self.settled()
+        for _ in range(20):
+            self.step(s, 88)
+        for _ in range(15):
+            self.assertEqual(self.step(s, 50), 100)
+        for _ in range(6):  # 30 s into the hold: 10 s of hot readings start the 60 s again
+            self.step(s, 88)
+        for _ in range(29):  # 2 to 58 s after it
+            self.assertEqual(self.step(s, 50), 100)
+            self.assertIn("hot", s.alerts)
+        last = 100.0
+        for _ in range(10):  # from 60 s on
+            duty = self.step(s, 50)
+            self.assertAlmostEqual(last - duty, 2, delta=0.5)
+            last = duty
+        self.assertNotIn("hot", s.alerts)
+
+    def test_short_peaks_do_not_extend_the_hold(self) -> None:
+        s = self.settled()
+        for _ in range(20):
+            self.step(s, 88)
+        for i in range(1, 30):  # 2 to 58 s after the last hot reading, a peak every 30 s
+            self.assertEqual(self.step(s, 88 if i % 15 == 0 else 80), 100)
+            self.assertIn("hot", s.alerts)
+        for i in range(30, 60):
+            self.step(s, 88 if i % 15 == 0 else 80)
+            self.assertNotIn("hot", s.alerts)
+            self.assertEqual(s.status()["channels"][0]["mode"], "curve")
+        self.assertLess(self.duty(), 100)
+
+    def test_a_critical_reading_extends_the_hold(self) -> None:
+        s = self.settled()
+        for _ in range(20):
+            self.step(s, 88)
+        for _ in range(15):
+            self.step(s, 50)
+        self.step(s, 93)
+        for _ in range(29):
+            self.assertEqual(self.step(s, 50), 100)
+        self.assertLess(self.step(s, 50), 100)
+
+    def test_one_critical_reading_is_full_speed_at_once_and_for_60_s(self) -> None:
+        s = self.settled()
+        self.assertLess(self.step(s, 92.9), 60)
+        self.assertEqual(s.alerts, {})
+        self.step(s, 50)
+        self.assertEqual(self.step(s, 93), 100)
+        self.assertEqual(self.tree.get("pwm2"), 255)
+        self.assertEqual(s.last_event["detail"], "93.0 C, the critical limit is 93 C")
+        for _ in range(29):
+            self.assertEqual(self.step(s, 50), 100)
+        self.assertAlmostEqual(self.step(s, 50), 98, delta=0.5)
+        self.assertEqual(s.alerts, {})
+
+    def test_a_critical_reading_ends_the_ramp(self) -> None:
+        s = self.settled()
+        for _ in range(6):
+            self.step(s, 88)
+        self.assertLess(self.duty(), 80)
+        self.assertEqual(self.step(s, 93), 100)
+
+    def test_the_limits_of_the_config_are_used(self) -> None:
+        s = self.settled(config=CONFIG.replace("hot_c = 88", "hot_c = 80\nhot_after_s = 4\ncritical_over_c = 2"))
+        self.step(s, 80)
+        self.step(s, 80)
+        self.assertEqual(s.alerts, {})
+        self.step(s, 80)
+        self.assertIn("hot", s.alerts)
+        self.assertLess(self.duty(), 80)
+        self.assertEqual(self.step(s, 82), 100)
+
+    def test_the_hot_ramp_overrides_a_hold_and_the_firmware_profile(self) -> None:
+        for request in ({"cmd": "hold", "channel": "cpu", "duty": 35, "seconds": 500},
+                        {"cmd": "profile", "name": "firmware"}):
+            with self.subTest(request=request["cmd"]):
+                s = self.settled()
+                self.assertTrue(s.handle(request)["ok"])
+                self.run_for(s, 2)
+                if request["cmd"] == "profile":
+                    self.tree.set("pwm1", 100)  # the board's own duty
+                for _ in range(5):
+                    before = self.step(s, 88)
+                self.assertAlmostEqual(self.step(s, 88) - before, 10, delta=0.5)
+                self.assertEqual(self.tree.get("pwm1_enable"), fand.MODE_MANUAL)
 
     def test_blind_unreadable(self) -> None:
         s = self.settled()
@@ -398,6 +553,31 @@ class TestSafetyRules(Case):
         s.tick()
         self.assertEqual(s.alerts["writer:cpu"],
                          f"another program changes this fan (mode={fand.MODE_MANUAL} pwm_read=99 accepted={want})")
+
+    def test_full_speed_on_nct6775_is_not_another_writer(self) -> None:
+        self.tree = Nct6775Tree(self.tmp / "hwmon")
+        for temp in (93, 88):  # at once, and by the ramp
+            with self.subTest(temp=temp):
+                s = self.settled()
+                self.temp(temp)
+                self.run_for(s, 60)
+                self.assertEqual(self.tree.read_int(self.tree.root / "hwmon3" / "pwm1_enable"), fand.MODE_FULL)
+                self.assertEqual(list(s.alerts), ["hot"])
+                self.temp(50)
+                self.run_for(s, 120)  # held, and down again
+                self.assertLess(self.duty(), 60)
+                self.assertEqual(s.alerts, {})
+        self.assertEqual([m for m in self.logged if m.startswith("writer")], [])
+
+    def test_control_turned_off_by_another_program_is_another_writer(self) -> None:
+        self.tree = Nct6775Tree(self.tmp / "hwmon")
+        s = self.settled()
+        want = self.tree.get("pwm1")
+        self.tree.other_program_turns_control_off(1)
+        s.tick()
+        self.assertEqual(s.alerts["writer:cpu"],
+                         f"another program changes this fan (mode=0 pwm_read=255 accepted={want})")
+        self.assertEqual(self.tree.get("pwm1"), want)
 
     def test_a_driver_that_rounds_is_not_another_writer(self) -> None:
         write = self.tree.write_int
@@ -779,6 +959,7 @@ class TestConfig(Case):
     def test_defaults(self) -> None:
         cfg = fand.parse_config('[temperature]\nchip = "c"\ninput = 1\n[[channels]]\nname = "a"\nchip = "b"\npwm = 1\nfloor = 30\n')
         self.assertEqual((cfg.hot_c, cfg.profile, cfg.socket_path), (88, "quiet", fand.DEFAULT_SOCKET))
+        self.assertEqual((cfg.hot_after_s, cfg.critical_over_c), (10, 5))
         self.assertEqual(set(cfg.profiles), {"quiet", "balanced", "cool"})
 
     def test_the_default_profiles_are_curves_that_end_at_full_speed_before_hot(self) -> None:
@@ -792,6 +973,11 @@ class TestConfig(Case):
             ("hot_c = 88", "hot_c = 200", "hot_c must be a number from 50 to 105"),
             ("hot_c = 88", "hot_c = nan", "hot_c must be a number"),
             ("hot_c = 88", "hot = 88", r"\[limits\]: unknown key hot"),
+            ("hot_c = 88", "hot_after_s = -1", r"\[limits\]: hot_after_s must be a number from 0 to 60"),
+            ("hot_c = 88", "hot_after_s = 60.5", r"\[limits\]: hot_after_s must be a number from 0 to 60"),
+            ("hot_c = 88", "hot_after_s = true", r"\[limits\]: hot_after_s must be a number"),
+            ("hot_c = 88", "critical_over_c = 0.5", r"\[limits\]: critical_over_c must be a number from 1 to 15"),
+            ("hot_c = 88", "critical_over_c = 16", r"\[limits\]: critical_over_c must be a number from 1 to 15"),
             ("floor = 30", "", "channel cpu: a channel with a pwm needs a floor"),
             ("floor = 30", "floor = 130", "channel cpu: floor must be a number from 0 to 100"),
             ("floor = 30", "floor = true", "channel cpu: floor must be a number"),
@@ -881,6 +1067,7 @@ class TestSocket(Case):
         status, text = self.cli("status")
         self.assertEqual(status, 0)
         self.assertIn("profile other  cputemp/Tctl 50 C", text)
+        self.assertIn(", full speed after 10 s at 88 C, at once at 93 C)", text)
         self.assertRegex(text, r"cpu +\S+ % +900 rpm  (curve, )?hold \d+s left  floor 30 %")
         self.assertEqual(self.cli("hold", "cpu", "10", "0"), (0, "cpu: back to the curve\n"))
         status, text = self.cli("profile", "none")
@@ -890,7 +1077,9 @@ class TestSocket(Case):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(run_cli(["--json", "fans", "--socket", str(self.path), "status"]), 0)
-        self.assertEqual(json.loads(out.getvalue())["mode"], "control")
+        answer = json.loads(out.getvalue())
+        self.assertEqual(answer["mode"], "control")
+        self.assertEqual(answer["limits"], {"hot_c": 88, "hot_after_s": 10, "critical_over_c": 5, "hold_max_s": 600})
 
     def test_several_requests_in_pieces_on_one_connection(self) -> None:
         s = self.connect()
@@ -1186,6 +1375,18 @@ class TestCommand(unittest.TestCase):
     def test_no_service_is_one_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ServiceUnavailable, "no fan service at"):
             fans_cli.request(Path(tmp) / "none.sock", {"cmd": "status"})
+
+    def test_status_says_when_the_hot_rule_acts(self) -> None:
+        status = {"mode": "control", "profile": "quiet", "channels": [], "alerts": [], "last_event": None,
+                  "temperature": {"source": "cputemp/Tctl", "raw": 61.0, "smoothed": 60.5}}
+        for limits, text in (
+            ({"hot_c": 80.0, "hot_after_s": 4.0, "critical_over_c": 2.5}, "full speed after 4 s at 80 C, at once at 82.5 C"),
+            ({"hot_c": 88.0, "hot_after_s": 0.0, "critical_over_c": 5.0}, "full speed at once at 88 C"),
+            ({"hot_c": 88.0}, "full speed at once at 88 C"),  # a service of before these limits
+        ):
+            with self.subTest(limits=limits):
+                self.assertEqual(fans_cli.render_status({**status, "limits": limits}, 0.0),
+                                 f"profile quiet  cputemp/Tctl 61 C (30 s mean 60.5 C, {text})")
 
     def test_points(self) -> None:
         self.assertEqual(fans_cli.parse_points_args(["45:35", "87:100"]), [[45, 35], [87, 100]])
