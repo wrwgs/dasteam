@@ -7,9 +7,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 
 from dasteam.platform.thermal import ThermalHistory, read_thermal_sample
+from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.tui.snapshot import remote_machines
 
 
@@ -159,6 +162,124 @@ class ThermalHistoryTests(unittest.TestCase):
         rows = {m["name"]: m for m in remote_machines(lt, states, "default", now)}
         self.assertEqual(rows["box1"]["thermal"], thermal)
         self.assertNotIn("thermal", rows["box2"])
+
+    def test_from_payload_roundtrip_preserves_snapshot(self) -> None:
+        hist = ThermalHistory(Path("/nonexistent"), sample_interval_s=0.0)
+        base = 1_700_000_100.0
+        for i in range(5):
+            ts = base + i * 900.0
+            hist.record(
+                now=ts,
+                load_pct=20 + i * 10,
+                sample={"cpu": 50 + i, "gpu": 40 + i, "fans": {"fan1": 1000 + i * 100, "fan2": 0}},
+            )
+        end = base + 4 * 900.0
+        for m in range(1, 5):
+            ts = end + m * 60.0
+            payload = hist.record(
+                now=ts,
+                load_pct=30 + m * 5,
+                sample={"cpu": 60 + m, "gpu": 45 + m, "fans": {"fan1": 1200 + m * 50, "fan2": 0}},
+            )
+        assert payload is not None
+        now = end + 4 * 60.0
+        expected = hist.snapshot(now=now)
+        assert expected is not None
+
+        seeded = ThermalHistory.from_payload(payload, now=now, hwmon_root=Path("/nonexistent"), sample_interval_s=0.0)
+        self.assertEqual(seeded.snapshot(now=now), expected)
+
+    def test_from_payload_drops_stale_slots(self) -> None:
+        hist = ThermalHistory(Path("/nonexistent"), sample_interval_s=0.0)
+        t0 = 1_700_000_400.0  # aligned to 60s
+        for i in range(10):
+            payload = hist.record(now=t0 + i * 60.0, load_pct=50, sample={"cpu": 60 + i})
+        assert payload is not None
+
+        # Advance 55 minutes past the last sample: only the newest 5 slots remain in h1.
+        later = t0 + 9 * 60.0 + 55 * 60.0
+        seeded = ThermalHistory.from_payload(payload, now=later, hwmon_root=Path("/nonexistent"))
+        snap = seeded.snapshot(now=later)
+        assert snap is not None
+        self.assertEqual(snap["h1"]["cpu"], [65, 66, 67, 68, 69])
+        self.assertIn("h24", snap)
+
+        # Advance 25 hours past the last sample: both h1 and h24 are completely dropped.
+        much_later = t0 + 25 * 3600.0
+        empty = ThermalHistory.from_payload(payload, now=much_later, hwmon_root=Path("/nonexistent"))
+        self.assertIsNone(empty.snapshot(now=much_later))
+
+    def test_from_payload_merges_with_new_sample_in_same_bucket(self) -> None:
+        hist = ThermalHistory(Path("/nonexistent"), sample_interval_s=0.0)
+        t0 = 1_700_000_400.0
+        payload = hist.record(now=t0, load_pct=20, sample={"cpu": 60})
+        assert payload is not None
+
+        seeded = ThermalHistory.from_payload(payload, now=t0, hwmon_root=Path("/nonexistent"), sample_interval_s=0.0)
+        updated = seeded.record(now=t0 + 10.0, load_pct=40, sample={"cpu": 80})
+        assert updated is not None
+        self.assertEqual(updated["h1"]["cpu"], [70])
+        self.assertEqual(updated["h1"]["load"], [30])
+
+    def test_from_payload_malformed_returns_empty(self) -> None:
+        now = 1_700_000_400.0
+        bad_payloads = [
+            None,
+            "not-a-dict",
+            123,
+            [],
+            {},
+            {"h1": None, "h24": "bad"},
+            {"h1": {"step": 30, "t0": int(now), "cpu": [50]}},  # wrong step
+            {"h1": {"step": True, "t0": int(now), "cpu": [50]}},  # bool step
+            {"h1": {"step": 60, "t0": "bad", "cpu": [50]}},  # bad t0
+            {"h1": {"step": 60, "t0": -60, "cpu": [50]}},  # negative t0
+            {"h1": {"step": 60, "t0": int(now), "cpu": [50], "gpu": [40, 41]}},  # mismatched lengths
+            {"h1": {"step": 60, "t0": int(now), "cpu": ["hot"]}},  # bad element type
+            {"h1": {"step": 60, "t0": int(now), "cpu": [True]}},  # bool element
+            {"h1": {"step": 60, "t0": int(now), "fans": {"fan1": [1000, 1100]}, "cpu": [50]}},  # fan mismatch
+            {"h1": {"step": 60, "t0": int(now), "fans": "not-a-dict"}},  # bad fans
+            {"h1": {"step": 60, "t0": int(now), "cpu": []}},  # empty series
+            {"h1": {"step": 60, "t0": int(now)}},  # no series
+            {"h1": {"step": 60, "t0": int(now) + 3600, "cpu": [50]}},  # future slots dropped
+        ]
+        for bad in bad_payloads:
+            hist = ThermalHistory.from_payload(bad, now=now, hwmon_root=Path("/nonexistent"))
+            self.assertIsNone(hist.snapshot(now=now), f"expected empty for {bad!r}")
+
+    def test_worker_startup_seeds_thermal_history_and_handles_errors(self) -> None:
+        now = time.time()
+        hist = ThermalHistory(Path("/nonexistent"), sample_interval_s=0.0)
+        payload = hist.record(now=now, load_pct=30, sample={"cpu": 66})
+        assert payload is not None
+        expected = hist.snapshot(now=now)
+
+        seen_calls: list[tuple[str, str]] = []
+
+        class FakeStore:
+            def __init__(self, result: object = None, exc: Exception | None = None) -> None:
+                self._result = result
+                self._exc = exc
+
+            def get_queue_meta(self, queue_name: str, key: str) -> object:
+                seen_calls.append((queue_name, key))
+                if self._exc is not None:
+                    raise self._exc
+                return self._result
+
+        w_ok = SimpleNamespace(store=FakeStore({"thermal": payload}), queue_name="default", name="box1")
+        seeded = QueueWorker._load_thermal_history(w_ok)  # type: ignore[arg-type]
+        self.assertEqual(seen_calls[-1], ("default", worker_state_key("box1")))
+        self.assertEqual(seeded.snapshot(now=now), expected)
+
+        w_missing = SimpleNamespace(store=FakeStore(None), queue_name="default", name="box1")
+        self.assertIsNone(QueueWorker._load_thermal_history(w_missing).snapshot(now=now))  # type: ignore[arg-type]
+
+        w_bad = SimpleNamespace(store=FakeStore("corrupt"), queue_name="default", name="box1")
+        self.assertIsNone(QueueWorker._load_thermal_history(w_bad).snapshot(now=now))  # type: ignore[arg-type]
+
+        w_err = SimpleNamespace(store=FakeStore(exc=RuntimeError("db offline")), queue_name="default", name="box1")
+        self.assertIsNone(QueueWorker._load_thermal_history(w_err).snapshot(now=now))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

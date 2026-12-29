@@ -223,7 +223,7 @@ class QueueWorker:
         self._trash_thread: threading.Thread | None = None
 
         self.sampler = HostSampler()
-        self.thermal = ThermalHistory()
+        self.thermal = self._load_thermal_history()
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> its runner, for a unit this worker started: the attempt runs while it does, since
@@ -258,6 +258,15 @@ class QueueWorker:
         self._cg_thrash_streak = 0
         self._reclaim_streak = ReclaimStreak()
         self._throttle = ThrottleSignal()
+
+    def _load_thermal_history(self) -> ThermalHistory:
+        try:
+            prev_state = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
+        except Exception:
+            return ThermalHistory()
+        if not isinstance(prev_state, dict):
+            return ThermalHistory()
+        return ThermalHistory.from_payload(prev_state.get("thermal"))
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
