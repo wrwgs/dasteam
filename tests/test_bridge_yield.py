@@ -164,7 +164,8 @@ class TestHostBridgeYield(unittest.TestCase):
             # First team created -> served.
             store.create_managed_team(host="standalone-host", topic="alpha", socket="dasteam-alpha", bridge_token="tok-a")
             self.assertTrue(wait_until(lambda: set(hb.bridges) == {"alpha"}))
-            self.assertEqual(store.managed_team(topic="alpha")["bridge_url"], hb.url)
+            # The bridge is listed before its first refresh writes the team's URL.
+            self.assertTrue(wait_until(lambda: store.managed_team(topic="alpha")["bridge_url"] == hb.url))
 
             # Last team destroyed -> yields cleanly.
             store.delete_managed_team(host="standalone-host", topic="alpha")
