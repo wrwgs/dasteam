@@ -42,6 +42,8 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |
+| `fan_safety` | a [safety rule](fans.md#safety-rules) of a machine's fan service is in effect: too hot, no temperature, a stalled fan, or a duty that cannot be set | machine-wide |
+| `fan_service_down` | a machine has the fan service's config, and the service has not run for 60 s | machine-wide |
 | `store_ports` | a host's connections to a remote store server pass half its ephemeral ports; checked every 15 s by `dasteam serve` on that host, not by the monitor, and told late when the store cannot be reached meanwhile. On macOS it sees the sockets of its own user only | machine-wide |
 | `store_unreachable` | the store is unreachable for over `store_grace_s` (120 s): checked by `dasteam serve` on remote-store hosts, by `dasteam monitor` against a remote store or local `[daemon] listen`, and surfaced on open dashboards over SSE; clears automatically when the store answers again | owner (`[web] as` + local OS notification + dashboard banner) and managers |
 | `queue_hold` | the queue was held (`queue hold`) | machine-wide |

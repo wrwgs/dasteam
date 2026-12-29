@@ -31,6 +31,7 @@ from .machines import MachinesMixin
 from .queue import QueueMixin
 from .managed import ManagedMixin
 from .compactions import CompactionsMixin
+from .fans import FansMixin
 from .team_docs import TeamDocsMixin
 
 SCHEMA_VERSION = 61
@@ -692,7 +693,7 @@ CREATE TABLE IF NOT EXISTS {_watch_table_name} (
 
 
 class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin,
-                 MachinesMixin, CompactionsMixin, TeamDocsMixin):
+                 MachinesMixin, FansMixin, CompactionsMixin, TeamDocsMixin):
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
     def __init__(self, config: DasteamConfig) -> None:

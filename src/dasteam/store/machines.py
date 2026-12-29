@@ -23,6 +23,7 @@ from ..queue.speed import META_KEY as SPEED_KEY
 from ..util import Conflict, UsageError, now_ts
 
 WORKER_KEY_PREFIX = "worker:"
+FAN_SETTING_SUFFIX = ":fans"  # of the key of a machine's fan setting (`store/fans.py`)
 # A worker publishes its state at least this often (`queue.worker.WORKER_STALE_S`): a newer state
 # is that of a worker that runs.
 WORKER_ONLINE_S = 30.0
@@ -157,7 +158,8 @@ class MachinesMixin:
         no worker's, coordinator's or renamed machine's name (a rename's NEW whose worker has not
         published yet), OLD is one of them, and `at` is later than the
         newest rename; then it deletes OLD's worker keys (`worker:OLD:*`, every queue: the
-        worker publishes its state under NEW when it starts), resolves OLD's open cache-over-cap
+        worker publishes its state under NEW when it starts) but its fan setting, which moves to NEW
+        (`store/fans.py`), resolves OLD's open cache-over-cap
         alerts (`lake_cache_over_cap:OLD:*`: no worker of OLD resolves them any more, and the
         worker under NEW raises its own at its next pruning if its cache is still over the cap),
         renames OLD where it coordinates a queue, moves OLD's measured speed to NEW in each queue's
@@ -198,6 +200,10 @@ class MachinesMixin:
                 raise Conflict(f"rename-machine: the rename's time {at} is not after the newest rename's "
                                f"{names.newest_at()}")
             for r in old_keys:
+                if r["key"].endswith(FAN_SETTING_SUFFIX):  # a setting of the machine, not a report of its worker
+                    conn.execute("UPDATE queue_meta SET key = ? WHERE queue_name = ? AND key = ?",
+                                 (f"{WORKER_KEY_PREFIX}{new}{FAN_SETTING_SUFFIX}", r["queue_name"], r["key"]))
+                    continue
                 conn.execute("DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (r["queue_name"], r["key"]))
             # Its measured speed follows it (the timeout factor of the machine, and of every
             # machine when it is the reference).
@@ -218,7 +224,8 @@ class MachinesMixin:
             names = MachineNames((*names.renames, Rename(old, new, float(at))), coords)
             _write(conn, names)
             return {"from": old, "to": new, "at": float(at),
-                    "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in old_keys],
+                    "worker_keys_deleted": [f"{r['queue_name']}/{r['key']}" for r in old_keys
+                                            if not r["key"].endswith(FAN_SETTING_SUFFIX)],
                     "alerts_resolved": [a["dedup_key"] for a in alerts],
                     "coordinator_of": coordinated, "speed_of": speed_moved}
 

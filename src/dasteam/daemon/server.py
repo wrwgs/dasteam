@@ -43,6 +43,9 @@ INCOMING_ARTIFACT_MAX_AGE_S = 86400
 ALLOWED_RPC_METHODS = frozenset({
     "machine_names",
     "record_coordinator",
+    "fan_states",
+    "fan_setting",
+    "set_fan_setting",
     "list_attempt_files",
     "lock_holders",
     "wal_bytes",

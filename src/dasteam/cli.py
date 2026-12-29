@@ -298,7 +298,7 @@ def _run(args: argparse.Namespace) -> int:
             )
         return 0
 
-    if args.cmd == "fans":  # the service has its own config and socket; no store
+    if args.cmd == "fans" and args.host is None:  # the service has its own config and socket; no store
         return fans_cli.run(args)
     if args.cmd == "install" and args.what == "fans":  # run by root, whose home has no dasteam config
         if (args.prefix or args.bin_dir or args.editable or args.cli or args.service or args.remove_service):
@@ -398,6 +398,8 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     store = open_store(config)
+    if args.cmd == "fans":  # another machine's, through its worker
+        return fans_cli.run_host(args, store)
     if args.cmd == "recovery":
         try:
             lock = singleton.acquire(recovery.lock_path(config))

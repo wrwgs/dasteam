@@ -2,7 +2,8 @@
 # Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
-"""`dasteam fans`: talk to this machine's fan service over its socket (docs/fans.md)."""
+"""`dasteam fans`: talk to this machine's fan service over its socket (`run`), or, with `--host`, read
+and set another machine's fans through the store and its worker (`run_host`); docs/fans.md."""
 
 from __future__ import annotations
 
@@ -11,58 +12,36 @@ import grp
 import json
 import os
 import shlex
-import socket
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from ..util import ServiceUnavailable, UsageError, parse_duration
-from . import fand
-from .install import PROGRAM, PYTHON
+from ..util import NotFound, ServiceUnavailable, UsageError, fmt_age, parse_duration
+from .client import SOCKET_ENV, default_socket, format_points, request
+from .install import PROGRAM, PYTHON, START
 
-TIMEOUT_S = 5.0
+STALE_S = 30.0  # a worker that has not reported for this long is offline (`queue.worker.WORKER_STALE_S`)
 
 
 def add_parser(sub: Any) -> None:
-    p = sub.add_parser("fans", help="monitor and control this machine's fans (needs the dasteam-fand service)")
-    p.add_argument("--socket", type=Path, default=fand.DEFAULT_SOCKET, help=f"default: {fand.DEFAULT_SOCKET}")
+    p = sub.add_parser("fans", help="monitor and control a machine's fans (needs the dasteam-fand service there)")
+    p.add_argument("--socket", type=Path, default=default_socket(), help=f"default: ${SOCKET_ENV}, else %(default)s")
+    p.add_argument("--host", metavar="H", help="another machine: status as its worker reports it; profile and "
+                   "curve are written to the store, and its worker applies them (and again after a restart there)")
     cmds = p.add_subparsers(dest="fans_cmd", required=True)
     cmds.add_parser("status", help="temperature, duty and speed of each fan, profile and alerts")
-    pp = cmds.add_parser("profile", help="switch the profile until the service restarts")
+    pp = cmds.add_parser("profile", help="switch the profile: here until the service restarts, with --host for good")
     pp.add_argument("name", help="quiet, balanced, cool, one of the config's, or firmware (the board's control)")
-    pc = cmds.add_parser("curve", help="replace a profile's points until the service restarts")
+    pc = cmds.add_parser("curve", help="replace a profile's points: here until the service restarts, with --host for good")
     pc.add_argument("profile")
     pc.add_argument("points", nargs="+", metavar="C:DUTY", help="for example 45:35 65:40 80:55 87:100")
-    ph = cmds.add_parser("hold", help="keep one fan at a duty for a time, then return to the curve")
+    ph = cmds.add_parser("hold", help="keep one fan at a duty for a time, then return to the curve; for tuning, "
+                        "on the machine itself only (no --host)")
     ph.add_argument("channel")
     ph.add_argument("duty", type=float, help="percent")
     ph.add_argument("time", help="for example 90s or 5m; 0 ends a hold")
     cmds.add_parser("probe", help="find each pwm's fan by changing fan speeds (AUDIBLE; asks for sudo)")
-
-
-def request(path: Path, message: dict[str, Any]) -> dict[str, Any]:
-    """Send one request and return the answer. A refusal by the service is a `UsageError`."""
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(TIMEOUT_S)
-            s.connect(str(path))
-            s.sendall(json.dumps(message).encode("utf-8") + b"\n")
-            with s.makefile("rb") as f:
-                line = f.readline()
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise ServiceUnavailable(f"no fan service at {path} (docs/fans.md)") from None
-    except PermissionError:
-        raise ServiceUnavailable(f"{path}: only root and the group in the service's config may use it") from None
-    except OSError as e:
-        raise ServiceUnavailable(f"{path}: {e}") from None
-    try:
-        answer = json.loads(line)
-    except ValueError:
-        raise ServiceUnavailable(f"{path}: the fan service gave no answer") from None
-    if not answer.pop("ok", False):
-        raise UsageError(str(answer.get("error", "refused")))
-    return answer
 
 
 def parse_points_args(items: list[str]) -> list[list[float]]:
@@ -132,9 +111,56 @@ def run(args: argparse.Namespace) -> int:
     elif cmd == "profile":
         print(f"profile {answer['profile']}")
     elif cmd == "curve":
-        print(f"curve {answer['profile']}: " + " ".join(f"{t:g}:{d:g}" for t, d in answer["points"]))
+        print(f"curve {answer['profile']}: " + format_points(answer["points"]))
     elif answer["seconds"]:
         print(f"{answer['channel']}: {answer['duty']:g} % for {answer['seconds']:g} s")
     else:
         print(f"{answer['channel']}: back to the curve")
+    return 0
+
+
+def _report(host: str, states: list[dict[str, Any]]) -> dict[str, Any]:
+    for state in states:
+        if state["machine"] == host:
+            return state
+    raise NotFound(f"no worker reports from a machine called {host!r}; there are "
+                   + (", ".join(s["machine"] for s in states) or "none"))
+
+
+def _host_status(host: str, state: dict[str, Any], now: float) -> str:
+    fans = state["fans"]
+    if fans is None:
+        raise ServiceUnavailable(f"{host} has no fan service (docs/fans.md)")
+    if fans["running"] is False:
+        raise ServiceUnavailable(f"the fan service of {host} does not run; start it there with `{START}`")
+    if fans["running"] is None:
+        raise ServiceUnavailable(f"{host}: {fans['error']}")
+    lines = [render_status(fans, now)]
+    if fans.get("refused"):
+        lines.append(f"not in effect: {fans['refused']}")
+    elif fans.get("wanted") and fans["wanted"] != fans["profile"]:
+        lines.append(f"not in effect yet: profile {fans['wanted']}")
+    age = now - state["t"]
+    if age > STALE_S:
+        lines.insert(0, f"{host} is offline; this is its state {fmt_age(age)} ago")
+    return "\n".join(lines)
+
+
+def run_host(args: argparse.Namespace, store: Any) -> int:
+    """`dasteam fans --host H ...`, through the store."""
+    cmd, host = args.fans_cmd, args.host
+    if cmd in ("hold", "probe"):
+        raise UsageError(f"{cmd} works only on the machine itself: run `dasteam fans {cmd}` on {host}, without --host")
+    if cmd == "status":
+        state, now = _report(host, store.fan_states()), time.time()
+        print(json.dumps(state, indent=2) if args.json else _host_status(host, state, now))
+        return 0
+    if cmd == "profile":
+        setting, what = store.set_fan_setting(machine=host, profile=args.name), f"profile {args.name}"
+    else:
+        points = parse_points_args(args.points)
+        setting = store.set_fan_setting(machine=host, curve={"profile": args.profile, "points": points})
+        what = f"curve {args.profile} {format_points(points)}"
+    print(json.dumps(setting, indent=2) if args.json else
+          f"{host}: {what} is set; its worker applies it within seconds (`dasteam fans --host {host} status`)")
     return 0

@@ -483,6 +483,14 @@ class Dashboard:
         self.wake.set()
         return {**result, "label": job["label"]}
 
+    def set_fan_profile(self, *, machine: str, profile: str) -> dict[str, Any]:
+        """The person at the page sets the fan profile of `machine` from its card: as
+        `dasteam fans --host` does (`set_fan_setting`); its worker applies it. NotFound for no such machine."""
+        self._acting_owner("setting a fan profile")
+        setting = self.store.set_fan_setting(machine=machine, profile=profile)
+        self.wake.set()
+        return {"machine": machine, "profile": setting["profile"]}
+
     def managed_teams(self) -> list[dict[str, Any]]:
         """The managed teams for the Terminals section: per member its session as its host
         published it (none: the host is offline), its plain shells (`shells`), the team's first-prompt
@@ -1396,7 +1404,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel") and not any((control, save, prompt, machine_save, add, shell_open, shell_close)):
+                            "/api/jobs/cancel", "/api/fans/profile") and not any((control, save, prompt, machine_save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -1498,6 +1506,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     if not isinstance(text, (str, type(None))):
                         raise UsageError("text is a string")
                     self._json(dash.discuss_question(question_id=qid, text=text or ""))
+                    return
+                if path == "/api/fans/profile":
+                    machine, profile = req.get("machine"), req.get("profile")
+                    if not (isinstance(machine, str) and machine and isinstance(profile, str) and profile):
+                        raise UsageError("machine and profile are names")
+                    self._json(dash.set_fan_profile(machine=machine, profile=profile))
                     return
                 # What is left of the paths above: /api/jobs/prio and /api/jobs/cancel.
                 job_id = req.get("id")

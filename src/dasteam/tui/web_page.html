@@ -376,6 +376,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #card .mtherm-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 #card .mtherm-sw { width: 8px; height: 2.5px; border-radius: 2px; display: inline-block; }
 #card .mtherm-sw.area { height: 7px; opacity: .45; }
+#card .mfan-line { margin-top: 3px; font-size: 11px; overflow-wrap: anywhere; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -2973,7 +2974,7 @@ function machineCard(w) {
       j.mem_gib != null ? gib(j.mem_gib) : null].filter(x => x != null && x !== "").join(" · ");
     return el("div", {}, nameToken(j.id), j.label, j.label != null && j.label !== "" && specs ? " · " : null, valueToken(specs));
   })) : null;
-  return el("div", { class: "machine-details" }, head, workerChipMeasures(w), thermalCurves(w), rows, jobs);
+  return el("div", { class: "machine-details" }, head, workerChipMeasures(w), thermalCurves(w), fanControls(w), rows, jobs);
 }
 
 const THERMAL_WIN = {};
@@ -3020,6 +3021,9 @@ function thermalCurves(w) {
   const hasTemp = (Array.isArray(win.cpu) && win.cpu.some(v => v != null)) ||
                   (Array.isArray(win.gpu) && win.gpu.some(v => v != null));
   const hasFans = fanNames.length > 0;
+  // The duty of each channel of the fan service, where one runs (w.fans).
+  const dutyNames = Object.keys(win.duty || {}).filter(name => thermalLast(win.duty[name]) != null);
+  const hasDuty = dutyNames.length > 0;
   const loadArr = Array.isArray(win.load) ? win.load : [];
   const hasLoad = loadArr.some(v => v != null);
 
@@ -3033,7 +3037,7 @@ function thermalCurves(w) {
 
   const W = 460, padL = 40, padR = 8, plotW = W - padL - padR;
   const panelH = 52, gap = 14, padT = 6, padB = 16;
-  const panels = (hasTemp ? 1 : 0) + (hasFans ? 1 : 0);
+  const panels = (hasTemp ? 1 : 0) + (hasFans ? 1 : 0) + (hasDuty ? 1 : 0);
   const H = padT + panels * panelH + Math.max(0, panels - 1) * gap + padB;
   const svg = svgEl("svg", {
     class: "mtherm-svg",
@@ -3147,6 +3151,22 @@ function thermalCurves(w) {
     curY += panelH + gap;
   }
 
+  if (hasDuty) {
+    drawLoadArea(curY, panelH);
+    drawFrame(curY, panelH, 0, 100, "%");
+    const hint = svgEl("text", { x: padL - 4, y: curY + panelH / 2 + 3, "text-anchor": "end", "font-size": 8, style: "fill:var(--faint);font-family:var(--mono)" });
+    hint.textContent = "duty";
+    svg.append(hint);
+    const channels = (w.fans && w.fans.channels) || [];
+    dutyNames.forEach((name, idx) => {
+      const colorVar = THERMAL_FAN_COLORS[idx % THERMAL_FAN_COLORS.length];
+      drawLine(win.duty[name], curY, panelH, 0, 100, colorVar);
+      const ch = channels.find(c => c.name === name);
+      legendItems.push([colorVar, `${name} duty ${Math.round(ch && ch.duty != null ? ch.duty : thermalLast(win.duty[name]))}%`, false]);
+    });
+    curY += panelH + gap;
+  }
+
   if (hasLoad) {
     const lv = nowInfo.load != null ? nowInfo.load : thermalLast(loadArr);
     legendItems.push(["--muted", `load ${lv != null ? lv + "%" : ""}`.trim(), true]);
@@ -3206,6 +3226,62 @@ function thermalCurves(w) {
     svg,
     legend
   );
+}
+
+// The fan service of a machine (docs/fans.md): its profile as buttons (not a <select>, whose open list a
+// redraw of the card would close), what is not in effect, its alerts and its last safety event. A click
+// writes the wanted profile to the store (POST api/fans/profile, as the person at the page, `[web] as`);
+// the machine's worker applies it and reports it back.
+const FAN_WORDS = { hot: "too hot", blind: "no temperature", stall: "stalled", write: "write failed", writer: "another program writes" };
+const FAN_PENDING_MS = 15000;
+const fanPending = {};  // by machine: the profile clicked and until when it is shown before a report has it
+function fanWanted(w, now = Date.now()) {
+  const f = w.fans, p = fanPending[w.name];
+  if (p && (f.wanted === p.name || now > p.until)) delete fanPending[w.name];
+  return fanPending[w.name]?.name ?? f.wanted ?? f.profile;
+}
+function fanControls(w) {
+  const f = w.fans;
+  if (w.online === false || !f || typeof f !== "object") return null;
+  const line = (cls, text) => el("div", { class: "mfan-line " + cls, text });
+  const event = e => `${FAN_WORDS[e.kind] || e.kind}${e.channel ? ` (${e.channel})` : ""}`;
+  const title = el("span", { class: "mtherm-title", text: "Fan profile" });
+  if (!f.running) {
+    return el("div", { class: "mtherm mfans" }, el("div", { class: "mtherm-head" }, title),
+      line("red", f.running === false ? "The fan service does not run on this machine." : `The fan service does not answer: ${f.error}`));
+  }
+  const wanted = fanWanted(w), offered = Boolean(snap && snap.token && snap.ui && snap.ui.as);
+  const picker = f.mode !== "control" ? el("span", { class: "muted", text: "monitored only" })
+    : el("div", { class: "mtherm-tabs", role: "radiogroup", "aria-label": `Fan profile of ${w.name}` },
+        [...f.profiles, "firmware"].map(name => el("button", { type: "button", role: "radio",
+          class: "mtherm-tab" + (name === wanted ? " on" : ""), "aria-checked": String(name === wanted),
+          disabled: !offered || name === wanted, text: name,
+          title: name === "firmware" ? "the board controls the fans" : null,
+          onclick: ev => { ev.stopPropagation(); return fanSetProfile(w, name, ev.currentTarget); } })));
+  const last = f.last_event, live = f.alerts || [];
+  return el("div", { class: "mtherm mfans" },
+    el("div", { class: "mtherm-head" }, title, picker),
+    f.refused ? line("red", `Not in effect: ${f.refused}`)
+      : f.mode === "control" && wanted !== f.profile ? line("yellow", `Applying ${wanted}; ${f.profile} is in effect.`) : null,
+    ...live.map(a => line("red", `Fan alert: ${event(a)}: ${a.detail}`)),
+    last && !live.some(a => a.kind === last.kind && a.channel === last.channel)
+      ? line("muted", `Last safety event: ${event(last)}, ${age(Math.max(0, snap.t - last.t))} ago`) : null);
+}
+async function fanSetProfile(w, name, btn) {
+  if (!snap || !snap.token) return;
+  fanPending[w.name] = { name, until: Date.now() + FAN_PENDING_MS };
+  await runBtn(btn, async () => {
+    const r = await fetch("api/fans/profile", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+      body: JSON.stringify({ machine: w.name, profile: name }) });
+    const res = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    return res;
+  }, {
+    done: () => `${w.name}: fan profile → ${name}`,
+    fail: e => `Could not set the fan profile. ${e.message || e}`,
+    onError: () => { delete fanPending[w.name]; },
+  });
 }
 
 const MEM_WORDS = { services: "Services", local: "Servers", rest: "Rest", slab: "Slab", free: "Free" };

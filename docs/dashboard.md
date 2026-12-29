@@ -46,6 +46,7 @@ The details include the following when reported.
 - CPU history, budget and limit, measured and counted queue CPU, throttling, backpressure and exclusive shard status.
 - Memory used by services, servers and everything else, the kernel's reclaimable slab (the whole kernel's where the worker reports it, else its cgroup's; left out where neither is reported, as on a Mac), and free memory. The remainder includes queue shards, whose usage is also shown separately. The free-memory history appears beside `Free`.
 - Available memory, remaining room, disk space and average swap-out over up to 60 seconds.
+- Temperature, fan speeds and load over the last hour or day, and where the [fan service](fans.md) runs, the duty of each fan, its profile, alerts and last safety event. With `[web] as` set, a click on another profile sets it for the machine ([fans.md](fans.md#from-other-machines)): `POST /api/fans/profile` `{"machine", "profile"}`, refused with 400 or 404 as `dasteam fans --host` is.
 - Running jobs with their IDs, labels, shards, cores and memory.
 
 Offline workers keep their identity, last heartbeat age, containment and capabilities. The page hides their current measurements and histories.
