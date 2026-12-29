@@ -32,7 +32,7 @@ DasTeam in action:
 Clone the repository and start your agent CLI in it (`claude`, `codex`, `agy` or `grok`):
 
 ```bash
-git clone https://github.com/wrwgs/dasteam.git && cd dasteam
+git clone https://github.com/aptos-labs/dasteam.git && cd dasteam
 claude
 ```
 
