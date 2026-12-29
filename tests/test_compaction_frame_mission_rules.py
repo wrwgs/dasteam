@@ -32,8 +32,10 @@ from dasteam.compaction import (
 )
 from dasteam.config import DEFAULT_RESTORE_MAX_CHARS, DEFAULT_RESTORE_PARTS, load_config
 from dasteam.daemon.server import ALLOWED_RPC_METHODS
+from dasteam.msg.cli import SHELL_RULE
 from dasteam.msg.cli import run_cli as run_msg_cli
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.store.team_docs import TEAM_RULES_INLINE_LIMIT
 
 
 class TestCompactionFrameAndMissionRules(unittest.TestCase):
@@ -216,6 +218,98 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
         self.assertNotIn("SECRET_LONG_MISSION_BODY_NOT_FOR_SUBAGENT", block)
         # Venus #133762: sub-agent listener hint must include --status.
         self.assertIn('msg wait --as Saturn.child --status "<status>"', block)
+
+    MISSION = "# Mission of the team\n\n**Keep the build green.**\n\nSECOND_PARAGRAPH"
+
+    def _brief_of(self, owner: str) -> str:
+        task = self.store.add_task(
+            topic="dasteam", title="Fix the parser", owner=owner, assigner="Saturn",
+            brief={"goal": "Handle empty tokens.", "done": "Parser tests pass.", "cap": "30m"},
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(run_msg_cli(["--home", str(self.home), "brief", str(task["id"])]), 0)
+        return buf.getvalue()
+
+    def _team_docs(self, *, mission: bool, rules: bool) -> None:
+        self._join(agent="Saturn", sid="sess-parent", role="manager")
+        if mission:
+            self.store.set_team_mission(topic="dasteam", body=self.MISSION, changed_by="Saturn")
+        if rules:
+            self.store.add_team_rule(topic="dasteam", text="Strict warnings", source="#131671", added_by="Saturn")
+            self.store.add_team_rule(topic="dasteam", text="Ship on green", source="owner", added_by="Saturn")
+
+    def _rules_text(self) -> str:
+        """The rules as a member's standing context shows them (section 5, without its number)."""
+        block = build_restore_block(self.store, self.config, session_id="sess-parent", cli="claude")
+        return block.split("\n5. ", 1)[1].split("\n\n", 1)[0]
+
+    MISSION_LINE = "Team mission (v1): **Keep the build green.** (`msg team mission`)"
+    SHELL_LINE = f"- Shell: {SHELL_RULE}\n"
+
+    def test_brief_shows_mission_line_and_rules(self) -> None:
+        self._team_docs(mission=True, rules=True)
+        rules = self._rules_text()
+        self.assertRegex(rules, r"^Team rules \(2\):\n- #1 .*#131671\): Strict warnings\n- #2 .*owner\): Ship on green$")
+        for owner in ("Saturn.child", "Saturn"):
+            with self.subTest(owner=owner):
+                brief = self._brief_of(owner)
+                self.assertIn(f"{self.SHELL_LINE}\n{self.MISSION_LINE}\n{rules}\n", brief)
+                self.assertNotIn("SECOND_PARAGRAPH", brief)
+        self.assertIn(f"{rules}\n\n## Start\n", self._brief_of("Saturn.child"))
+
+    def test_brief_shows_the_mission_line_without_rules(self) -> None:
+        self._team_docs(mission=True, rules=False)
+        brief = self._brief_of("Saturn.child")
+        self.assertIn(f"{self.SHELL_LINE}\n{self.MISSION_LINE}\n\n## Start\n", brief)
+        self.assertNotIn("Team rules", brief)
+
+    def test_brief_shows_the_rules_without_a_mission(self) -> None:
+        self._team_docs(mission=False, rules=True)
+        brief = self._brief_of("Saturn.child")
+        self.assertIn(f"{self.SHELL_LINE}\n{self._rules_text()}\n\n## Start\n", brief)
+        self.assertNotIn("Team mission", brief)
+
+    def test_brief_without_mission_and_rules_is_the_task_alone(self) -> None:
+        self._team_docs(mission=False, rules=False)
+        self.assertEqual(
+            self._brief_of("Saturn"),
+            "# Saturn: task #1 on team dasteam\n\n"
+            "**Fix the parser** (task, medium priority)\n\n"
+            "- Goal: Handle empty tokens.\n"
+            "- Done when: Parser tests pass.\n"
+            "- Time cap: 30m. At the cap, stop and report what you have.\n"
+            "- Result to: Saturn\n" + self.SHELL_LINE,
+        )
+        brief = self._brief_of("Saturn.child")
+        self.assertIn(f"{self.SHELL_LINE}\n## Start\n", brief)
+
+    def test_join_shows_the_same_mission_line_as_the_brief(self) -> None:
+        self._team_docs(mission=True, rules=False)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_msg_cli(["--home", str(self.home), "join", "--as", "Newbie", "--topic", "dasteam",
+                              "--role", "developer", "--session", "sess-newbie"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn(f"  {self.MISSION_LINE}\n", buf.getvalue())
+        self.assertNotIn("# Mission of the team", buf.getvalue())
+
+    def test_brief_previews_rules_over_the_inline_limit(self) -> None:
+        self._team_docs(mission=False, rules=True)
+        self.store.add_team_rule(topic="dasteam", text="x" * 300, source="owner", added_by="Saturn")
+        for i in range(TEAM_RULES_INLINE_LIMIT // 300):
+            self.store.add_team_rule(topic="dasteam", text=f"LONG_{i} " + "y" * 300, source="owner", added_by="Saturn")
+        brief = self._brief_of("Saturn.child")
+        self.assertIn("Read full: `msg team rules`\n\n## Start\n", brief)
+        self.assertIn("Strict warnings", brief)
+        self.assertNotIn("LONG_5", brief)
+
+    def test_subagent_block_carries_the_rules(self) -> None:
+        self._team_docs(mission=True, rules=True)
+        self.store.join_session(session_id="sub-1", agent="Saturn.child", topics=[], cli="claude", host="devbox")
+        block = build_restore_block(self.store, self.config, session_id="sub-1", cli="claude")
+        self.assertIn("(sub-agent of Saturn,", block)
+        self.assertIn(f"\n\n5. {self._rules_text()}\n\n", block)
 
     def test_cut_order_never_cuts_you_or_creation(self) -> None:
         self._join(agent="Dana", sid="sess-dana", role="developer", cli="claude")
