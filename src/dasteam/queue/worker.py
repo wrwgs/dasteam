@@ -258,15 +258,6 @@ class QueueWorker:
         self._cg_thrash_streak = 0
         self._reclaim_streak = ReclaimStreak()
         self._throttle = ThrottleSignal()
-
-    def _load_thermal_history(self) -> ThermalHistory:
-        try:
-            prev_state = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
-        except Exception:
-            return ThermalHistory()
-        if not isinstance(prev_state, dict):
-            return ThermalHistory()
-        return ThermalHistory.from_payload(prev_state.get("thermal"))
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -292,6 +283,15 @@ class QueueWorker:
         # every 30 min until its end on a thread of its own; the last measurement is published in
         # the state (`bench_s`, `bench_at`, `bench_identity`).
         self._speed = SpeedProbe()
+
+    def _load_thermal_history(self) -> ThermalHistory:
+        try:
+            prev_state = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
+        except Exception:
+            return ThermalHistory()
+        if not isinstance(prev_state, dict):
+            return ThermalHistory()
+        return ThermalHistory.from_payload(prev_state.get("thermal"))
 
     def _acquire_lock(self) -> None:
         lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
