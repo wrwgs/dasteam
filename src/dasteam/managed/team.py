@@ -86,6 +86,8 @@ SSH_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ServerAliveInterva
 # The one bounded call that lists a directory on an execution host (`dasteam managed dirs`): the
 # add-member picker's Browse, and the check `add` makes of a member's working directory there.
 SSH_DIRS_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5")
+# The chat view's relay (`dasteam managed chat`) stays open, so a dead connection must end it.
+SSH_CHAT_OPTIONS = (*SSH_DIRS_OPTIONS, "ServerAliveInterval=30")
 SSH_DIRS_TIMEOUT_S = 10.0
 SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
 SSH_READ_MAX_BYTES = 16 << 20  # a 10 MiB image in base64, or a 1 MiB file with every byte escaped
@@ -655,6 +657,13 @@ class Managed:
         if kind == "raw" and isinstance(res.get("path"), str):  # older code there does not send it
             kept["path"] = res["path"]
         return kept
+
+    def chat_argv(self, topic: str, host: str, name: str) -> list[str]:
+        """The command that tails member `name`'s transcript on its execution host `host`: one
+        `ssh HOST dasteam managed chat`, which finds the session and the file itself."""
+        host = self.remote_host(topic, host)
+        options = [opt for value in SSH_CHAT_OPTIONS for opt in ("-o", value)]
+        return ["ssh", *options, host, shlex.join(["exec", "dasteam", "managed", "chat", name, "--team", topic])]
 
     def remote_limits_detail(self, topic: str, host: str, cli: str) -> tuple[list[dict[str, Any]] | None, str | None]:
         """Like `remote_limits`, also returning a sanitized failure reason when limits are not known."""
