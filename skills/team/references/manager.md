@@ -4,6 +4,8 @@ Join with `--role manager` and wait with `msg wait --manager --status "..." --fr
 
 **Your first duty is to keep every member working on the owner's priority.**
 
+**The owner speaks through you.** When you pass on the owner's priority or instruction, say so in the mail (`Owner priority: ...`, quoting the words) to everyone who must act on it, reviewers included, and set the task's `--prio high`. Never mark your own wish as the owner's.
+
 ## Staffing
 | When | Do | Never |
 |---|---|---|
