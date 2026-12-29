@@ -178,6 +178,32 @@ def _compaction_restore_event(text: str, ts: float | None) -> dict[str, Any]:
     }
 
 
+def _is_scheduled_task_user(rec: Mapping[str, Any]) -> bool:
+    return (
+        rec.get("promptSource") == "system"
+        or rec.get("turnOrigin") == "scheduled"
+        or rec.get("wakeupSource") == "schedule_wakeup"
+    )
+
+
+def _scheduled_task_fire_event(rec: Mapping[str, Any], ts: float | None) -> dict[str, Any]:
+    prompt = str(rec.get("prompt") or "").strip()
+    content = str(rec.get("content") or "").strip()
+    task_id = str(rec.get("taskId") or "").strip()
+    cron = str(rec.get("cron") or "").strip()
+    detail_lines: list[str] = []
+    if content:
+        detail_lines.append(content)
+    if task_id:
+        detail_lines.append(f"Task ID: {task_id}")
+    if cron:
+        detail_lines.append(f"Cron: {cron}")
+    if prompt:
+        detail_lines.append(prompt)
+    summary = _first_line(prompt) or content
+    return _notice_event("scheduled_task", "Scheduled task", summary, "\n".join(detail_lines), ts)
+
+
 _TASK_STATUS_LABELS = {
     "": "Background task finished",
     "completed": "Background task finished",
@@ -923,6 +949,14 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
             raw = _extract_text_content(msg.get("content")) if isinstance(msg, dict) else ""
             if _is_compaction_restore(raw):
                 return [_compaction_restore_event(raw, ts)]
+            if _is_scheduled_task_user(rec):
+                parsed = _parse_user_text(raw, ts)
+                if len(parsed) == 1 and parsed[0].get("kind") == "user":
+                    meta_events: list[dict[str, Any]] = []
+                    if rec.get("promptSource") in _TURN_START_SOURCES:
+                        meta_events.append({"kind": "turn", "state": "start", "ts": ts})
+                    meta_events.append({"kind": "queue", "op": "remove", "text": parsed[0]["text"], "ts": ts})
+                    return meta_events
         return []
     if kind == "queue-operation":
         return _parse_queue_operation(rec, ts)
@@ -932,6 +966,8 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
         subtype = rec.get("subtype")
         if subtype == "turn_duration":
             return [{"kind": "turn", "state": "end", "ts": ts}]
+        if subtype == "scheduled_task_fire":
+            return [_scheduled_task_fire_event(rec, ts)]
         if subtype == "compact_boundary":
             meta = rec.get("compactMetadata") if isinstance(rec.get("compactMetadata"), dict) else {}
             trigger = meta.get("trigger") if isinstance(meta.get("trigger"), str) else None

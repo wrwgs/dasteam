@@ -601,6 +601,74 @@ class TestChatAdapterSeam(unittest.TestCase):
             ev = claude_parse_record({"type": "user", "timestamp": ts, "message": {"content": [{"type": "text", "text": text}]}})
             self.assertEqual([(e["kind"], e["notice_kind"], e["label"]) for e in ev], [("notice", "interrupted", "Interrupted")])
 
+    def test_claude_scheduled_task_fire_records(self) -> None:
+        # Exact 4-record shape observed in Claude Code 2.1.358 when a scheduled task fires.
+        prompt = "Reminder: check whether PR #10785 is merged and report status to the team lead. " + ("x" * 180)
+        prompt_trunc = prompt[:200]
+        records = [
+            {
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "timestamp": "2026-12-29T22:58:00.169Z",
+                "sessionId": "1fb39ac6-61cd-4863-9153-d53e5427d321",
+                "content": prompt,
+            },
+            {
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "timestamp": "2026-12-29T22:58:00.325Z",
+                "sessionId": "1fb39ac6-61cd-4863-9153-d53e5427d321",
+            },
+            {
+                "isSidechain": False,
+                "type": "system",
+                "subtype": "scheduled_task_fire",
+                "content": "Running scheduled task (Dec 29 2:58pm)",
+                "isMeta": False,
+                "timestamp": "2026-12-29T22:58:00.162Z",
+                "uuid": "56287f60-f584-4f1b-84ff-0d1651615d84",
+                "taskId": "26c7a8c3",
+                "cron": "58 14 29 12 *",
+                "prompt": prompt_trunc,
+            },
+            {
+                "isSidechain": False,
+                "type": "user",
+                "message": {"role": "user", "content": prompt},
+                "isMeta": True,
+                "timestamp": "2026-12-29T22:58:00.370Z",
+                "promptSource": "system",
+                "wakeupSource": "schedule_wakeup",
+                "scheduledTaskId": "26c7a8c3",
+                "scheduledFireId": "56287f60-f584-4f1b-84ff-0d1651615d84",
+                "turnOrigin": "scheduled",
+            },
+        ]
+        events = [ev for rec in records for ev in claude_parse_record(rec)]
+        self.assertEqual([e["kind"] for e in events], ["queue", "notice", "turn", "queue"])
+        self.assertEqual((events[0]["op"], events[0]["text"]), ("enqueue", prompt))
+        notice = events[1]
+        self.assertEqual(notice["notice_kind"], "scheduled_task")
+        self.assertEqual(notice["label"], "Scheduled task")
+        self.assertTrue(notice["summary"].startswith("Reminder: check whether PR #10785 is merged"))
+        self.assertIn("Task ID: 26c7a8c3", notice["detail"])
+        self.assertIn("Cron: 58 14 29 12 *", notice["detail"])
+        self.assertIn(prompt_trunc, notice["detail"])
+        self.assertEqual(events[2]["state"], "start")
+        self.assertEqual((events[3]["op"], events[3]["text"]), ("remove", prompt))
+        self.assertFalse(any(e["kind"] == "user" for e in events))
+
+        # Minimal isMeta=True + promptSource=system user record also removes the queued prompt without creating a user bubble.
+        minimal = claude_parse_record({
+            "type": "user",
+            "isMeta": True,
+            "promptSource": "system",
+            "timestamp": "2026-12-29T22:58:00.370Z",
+            "message": {"role": "user", "content": "Scheduled check"},
+        })
+        self.assertEqual([e["kind"] for e in minimal], ["turn", "queue"])
+        self.assertEqual((minimal[1]["op"], minimal[1]["text"]), ("remove", "Scheduled check"))
+
 
 SCENE_SID = "0a1b2c3d-1111-4222-8333-444455556666"
 SCENE_ASK = "Deploy 482 once CI is green."
@@ -2072,6 +2140,22 @@ assert.equal(queued().length, 0);
 T.termChatApply(c, { events: [{ kind: "queue", op: "enqueue", text: "/model sonnet" },
   { kind: "notice", notice_kind: "command", label: "/model", summary: "sonnet", detail: "" }], waiting: false });
 assert.equal(queued().length, 0);
+// A Claude Code scheduled task firing clears its queue entry and shows as a notice (both replay and live streaming).
+const schedEvents = [
+  { kind: "queue", op: "enqueue", text: "Scheduled reminder: check PR #10785", ts: clock },
+  { kind: "notice", notice_kind: "scheduled_task", label: "Scheduled task", summary: "Scheduled reminder: check PR #10785", detail: "Task ID: 26c7a8c3\nCron: 58 14 29 12 *", ts: clock },
+  { kind: "turn", state: "start", ts: clock },
+  { kind: "queue", op: "remove", text: "Scheduled reminder: check PR #10785", ts: clock },
+];
+const usersBeforeSched = find(c, "tchat-user").length;
+T.termChatApply(c, { events: schedEvents, waiting: false });
+assert.equal(queued().length, 0);
+assert.equal(find(c, "tchat-user").length, usersBeforeSched);
+assert.equal(find(c, "tchat-notice").filter(n => n.getAttribute("data-notice-kind") === "scheduled_task").length, 1);
+for (const ev of schedEvents) T.termChatApply(c, { events: [ev], waiting: false });
+assert.equal(queued().length, 0);
+assert.equal(find(c, "tchat-user").length, usersBeforeSched);
+assert.equal(find(c, "tchat-notice").filter(n => n.getAttribute("data-notice-kind") === "scheduled_task").length, 2);
 
 // A sent message the transcript never shows says so after a while, with Edit and Dismiss.
 T.termChatApply(c, { events: [{ kind: "turn", state: "end", ts: clock }], waiting: false });
