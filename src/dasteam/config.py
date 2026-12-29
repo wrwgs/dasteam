@@ -180,6 +180,9 @@ class QueueConfig:
     # whatever the room: more than ever wait turns the bound off. None: 64, and while there is room up
     # to 4 times the cores free on all machines.
     placement_touch_cap: int | None = None
+    # Whether a machine is opened for a backlog (docs/scheduling.md, "A machine opened for a backlog").
+    # False: no machine is opened and plans are those made without the rule.
+    open_for_backlog: bool = True
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
     max_preemptions: int = 3
     # What a worker delivers of each attempt to the coordinator (docs/queue.md, "Logs and out
@@ -790,6 +793,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if type(cap) is not int or cap < 1:
             raise ValueError(f"queues.{name}.placement_touch_cap must be a whole number of shards >= 1, not {cap!r}")
         qc.placement_touch_cap = cap
+    if "open_for_backlog" in raw:
+        flag = raw["open_for_backlog"]
+        if type(flag) is not bool:
+            raise ValueError(f"queues.{name}.open_for_backlog must be true or false, not {flag!r}")
+        qc.open_for_backlog = flag
     if "job_cap" in raw:
         qc.job_cap = int(raw["job_cap"])
     if "mem_limit_gib" in raw:

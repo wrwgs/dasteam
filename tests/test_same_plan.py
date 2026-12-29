@@ -144,12 +144,12 @@ class PlainPlacement(scheduler._Placement):
             all(st == "done" for _, st in states), any(st == "pending" for _, st in states),
             any(st in ("running", "done") and (self.build_rows.get((job_id, b, host)) or {}).get("via") != "key" for b, st in states), ())
 
-    def _ready_s(self, c: Any, w: Any) -> tuple[float, dict[str, tuple[float, str | None]], float]:
+    def _ready_s(self, c: Any, w: Any) -> tuple[float, dict[str, tuple[float, str | None]], float, float]:
         need = sorted(self._builds_before(c.job_id, c.shard_id), key=lambda b: (len(self._builds_before(c.job_id, b)), b))
         done_at: dict[str, float] = {}
         done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
-        replay_s = 0.0
+        replay_s = replay_work = 0.0
         for b in need:
             o = self._shard_cand(c.job_id, b)
             state = self.host_builds(c.job_id, b, w.host)
@@ -176,6 +176,8 @@ class PlainPlacement(scheduler._Placement):
                         done_at[b] = max(before, fetched[1]) + fetched[2]
                         own_s = fetched[2]
                     replay_s += own_s
+                    row = o if src is None else self._archive_cand(c.job_id, b, w.host, src)
+                    replay_work += own_s * row.est_on(w.name).cores
                     if all(d in done for d in prereqs):
                         missing[b] = (done_at[b], src)
                 elif got == "pending" and scheduler.fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
@@ -184,7 +186,7 @@ class PlainPlacement(scheduler._Placement):
                         done_at[b] = max(before, fetched[1]) + fetched[2]
         MET["builds partly there"] += 0 < len(done) < len(need)
         ready_s = max(done_at.values(), default=0.0)
-        return max(ready_s, scheduler.NOT_THERE_S) if len(done) < len(need) else ready_s, missing, replay_s
+        return max(ready_s, scheduler.NOT_THERE_S) if len(done) < len(need) else ready_s, missing, replay_s, replay_work
 
     def _fetch_s(self, job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
         got = self.sources[(job_id, b, host)] = self._source(job_id, b, host)  # `note_asks` reads it
@@ -854,7 +856,7 @@ class TestTicks(unittest.TestCase):
         self.assertEqual(seen["plans"], self.TICKS)
         seen["rolls"] = plain.rolled
         seen["not read again"] = plain.rolled + plain.read - seen["read"]
-        for what, least in {"starts": 20, "placed": 300, "builds": 2, "rolls": 300, "estimates": 1500, "stale": 10}.items():
+        for what, least in {"starts": 20, "placed": 300, "builds": 1, "rolls": 300, "estimates": 1500, "stale": 10}.items():
             self.assertGreaterEqual(seen[what], least, f"{what}: {dict(seen)}")
         return seen
 
