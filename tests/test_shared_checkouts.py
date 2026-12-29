@@ -88,7 +88,7 @@ class SharedCheckoutCase(TempDirCase):
         if writer:  # its writes come back as a result: it changes its tree
             task.update(outputs=["result"], cmd=[sys.executable, "-c", READ + "pathlib.Path('result').write_text('r')\n"])
         else:
-            task["no_writes"] = True
+            task["outputs"] = []
         raw = {"workspace": str(self.ws), "shards": [
             {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "outputs": ["out"], "cores": 1,
              "mem_gib": 0.5, "expected_s": 5, "env": env}, task]}

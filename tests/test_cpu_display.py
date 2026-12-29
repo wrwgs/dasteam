@@ -149,7 +149,7 @@ class _QueueCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def submit(self, job_id: str, cores: int = 1, **spec: Any) -> None:
-        shard = {"id": "s", "kind": "task", "cmd": SLEEP, "cores": cores, "no_writes": True, "after": [], **spec}
+        shard = {"id": "s", "kind": "task", "cmd": SLEEP, "cores": cores, "after": [], **spec}
         m, _ = validate_manifest({"version": 2, "workspace": str(self.ws), "shards": [shard]},
                                  queue_cfg=self.cfg.queue_config("q"))
         submit_commit(self.store, self.git_root, m, job_id=job_id, queue_name="q", who="Alice", team="default",

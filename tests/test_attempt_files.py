@@ -78,7 +78,7 @@ class AttemptFilesCase(TempDirCase):
 
     def run_job(self, cmd: str = SHARD) -> dict:
         raw = {"workspace": str(self.ws), "shards": [
-            {"id": "S", "kind": "task", "after": [], "cores": 1, "mem_gib": 0.5, "expected_s": 5, "no_writes": True,
+            {"id": "S", "kind": "task", "after": [], "cores": 1, "mem_gib": 0.5, "expected_s": 5,
              "cmd": [sys.executable, "-c", cmd]}]}
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16, queue_cfg=self.qcfg)
         submit_commit(self.store, self.git_root, manifest, job_id="j", queue_name="default", who="alice",

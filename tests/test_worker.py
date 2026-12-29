@@ -700,7 +700,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 "cwd": str(work_dir),
                                 "cores": 1,
                                 "mem_gib": 0.5,
-                                "no_writes": True,
                                 "after": [],
                             },
                         ],

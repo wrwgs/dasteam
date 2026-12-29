@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import difflib
 import functools
 import hashlib
 import json
@@ -546,6 +547,46 @@ def normalize_cmd_keys(
 REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The manifest fields of placement that the queue accepts and ignores
 PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
+# Derived keys written into normalized manifests by `validate_manifest` / `size_inputs` /
+# `graph.carry_project_env`, so printed manifests round-trip cleanly.
+NORMALIZED_SHARD_KEYS = frozenset({
+    "key_exact",
+    "key_family",
+    "key_workload",
+    "outputs_defaulted",
+    "inputs_size",
+    "unset_env",
+})
+# Shard keys accepted by `validate_manifest` (on a shard or in top-level `defaults`).
+# `writes` is a synonym for `outputs`; `mem_cap` is a synonym for `mem_cap_gib`.
+SHARD_KEYS = frozenset({
+    "id",
+    "cmd",
+    "cwd",
+    "after",
+    "requires",
+    "outputs",
+    "writes",
+    "kind",
+    "inputs",
+    "cores",
+    "expected_s",
+    "long",
+    "bound_outputs",
+    "timeout_s",
+    "mem_cap_gib",
+    "mem_cap",
+    "mem_gib",
+    "pools",
+    "profile",
+    "workload",
+    "env",
+    "idempotent",
+    "always",
+    "label",
+    *PLACEMENT_FIELDS,
+    *NORMALIZED_SHARD_KEYS,
+})
 # The one line for a manifest that names `persistent_tree`: accepted and ignored, as a key that
 # lost its meaning is never a refusal (a `queue.toml` is versioned with its project, and the queue
 # runs old commits of it)
@@ -844,6 +885,25 @@ def validate_manifest(
         if sid in shards_by_id:
             raise UsageError(f"duplicate shard id {sid!r}")
 
+        unknown_keys = sorted(set(merged) - SHARD_KEYS)
+        if unknown_keys:
+            names = ", ".join(repr(k) for k in unknown_keys)
+            word = "key" if len(unknown_keys) == 1 else "keys"
+            hint = ""
+            if len(unknown_keys) == 1:
+                close = difflib.get_close_matches(unknown_keys[0], SHARD_KEYS, n=1, cutoff=0.6)
+                if close:
+                    hint = f"; did you mean {close[0]!r}?"
+            else:
+                parts = []
+                for k in unknown_keys:
+                    close = difflib.get_close_matches(k, SHARD_KEYS, n=1, cutoff=0.6)
+                    if close:
+                        parts.append(f"{close[0]!r} for {k!r}")
+                if parts:
+                    hint = f"; did you mean {', '.join(parts)}?"
+            raise UsageError(f"shard {sid}: unknown {word} {names}{hint}")
+
         cmd = merged.get("cmd")
         if isinstance(cmd, list):
             if not cmd or not all(isinstance(x, str) and x != "" for x in cmd):
@@ -877,7 +937,11 @@ def validate_manifest(
                 raise UsageError(unknown_capabilities(sid, unknown, capabilities))
 
         has_outputs_key = "outputs" in merged
-        raw_outputs = merged.get("outputs")
+        has_writes_key = "writes" in merged
+        if has_outputs_key and has_writes_key:
+            raise UsageError(f"shard {sid}: specify either 'outputs' or 'writes', not both")
+        out_key = "writes" if has_writes_key else "outputs"
+        raw_outputs = merged.get(out_key)
         kind = merged.get("kind")
         if kind is None:
             kind = "build" if raw_outputs else "task"
@@ -894,11 +958,11 @@ def validate_manifest(
             else:
                 writes = []
         elif isinstance(raw_outputs, list):
-            if kind == "build" and len(raw_outputs) == 0 and has_outputs_key:
-                raise UsageError(f"shard {sid}: kind='build' forbids empty outputs=[] (use kind='task')")
+            if kind == "build" and len(raw_outputs) == 0 and (has_outputs_key or has_writes_key):
+                raise UsageError(f"shard {sid}: kind='build' forbids empty {out_key}=[] (use kind='task')")
             writes = [norm_write(str(o), workspace) for o in raw_outputs]
         else:
-            raise UsageError(f"shard {sid}: 'outputs' must be list[str] or null")
+            raise UsageError(f"shard {sid}: {out_key!r} must be list[str] or null")
 
         raw_inputs = merged.get("inputs") or []
         if not isinstance(raw_inputs, list) or not all(isinstance(i, str) and i for i in raw_inputs):

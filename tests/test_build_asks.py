@@ -213,7 +213,7 @@ class TestWithdraw(TempDirCase):
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", "open('built', 'w')"], "outputs": ["built"],
                  "cores": 1, "mem_gib": 0.5, "expected_s": 5},
                 {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 5,
-                 "no_writes": True, "cmd": [sys.executable, "-c", "pass"]}]}
+                 "cmd": [sys.executable, "-c", "pass"]}]}
             manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)
             # Pinned to a host that is not online: no shard of it is placed anywhere.
             manifest["pin"] = {"host": "away", "reason": "a placement test"}
@@ -304,7 +304,7 @@ class TestAfterABuildWithoutOutputs(TempDirCase):
             {"id": "A", "kind": "build", "cmd": [sys.executable, "-c", "open('a', 'w')"], "outputs": ["a"], "cores": 1},
             {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", "raise SystemExit(1)"], "outputs": ["b"], "cores": 1,
              "after": ["A"]},
-            {"id": "T", "after": ["B"], "always": True, "cores": 1, "no_writes": True,
+            {"id": "T", "after": ["B"], "always": True, "cores": 1,
              "cmd": [sys.executable, "-c", "open('a')"]}]}
         manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=16, queue_cfg=qcfg)
         submit_commit(store, self.tmp / "git", manifest, job_id="j", queue_name="default", who="alice",

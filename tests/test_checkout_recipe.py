@@ -54,7 +54,7 @@ class RecipeCase(SharedCheckoutCase):
                              "env": {"SEEN": str(self.seen), "BUILD_LOG": str(self.log), **env}}
         if kind != "build":
             s["after"] = list(after)
-        s.update({"outputs": ["out"]} if kind == "build" else {"no_writes": True})
+        s.update({"outputs": ["out"]} if kind == "build" else {"outputs": []})
         return s
 
     def where(self, name: str) -> str:

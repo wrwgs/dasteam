@@ -329,7 +329,7 @@ class TestTheDispatcher(TempDirCase):
             c.tick_workers()
             for jid, cores, code in (("busy", 4, wait), ("j", 6, "pass")):
                 raw = {"workspace": str(ws), "shards": [
-                    {"id": jid, "after": [], "cmd": [sys.executable, "-c", code], "cores": cores, "expected_s": 60, "no_writes": True}]}
+                    {"id": jid, "after": [], "cmd": [sys.executable, "-c", code], "cores": cores, "expected_s": 60}]}
                 manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=8, queue_cfg=qcfg)
                 submit_commit(store, self.tmp / "git", manifest, job_id=jid, queue_name="default", who="alice", team="default",
                               prio="medium", label=jid)
@@ -359,7 +359,7 @@ class TestTheDispatcher(TempDirCase):
             c.tick_workers()
             for jid, cores, code in (("busy", 4, wait), ("j", 6, "pass")):
                 raw = {"workspace": str(ws), "shards": [
-                    {"id": jid, "after": [], "cmd": [sys.executable, "-c", code], "cores": cores, "expected_s": 60, "no_writes": True}]}
+                    {"id": jid, "after": [], "cmd": [sys.executable, "-c", code], "cores": cores, "expected_s": 60}]}
                 manifest, _ = validate_manifest(raw, base_dir=ws, cores_budget=8, queue_cfg=qcfg)
                 submit_commit(store, self.tmp / "git", manifest, job_id=jid, queue_name="default", who="alice", team="default",
                               prio="medium", label=jid)
