@@ -9392,6 +9392,9 @@ function termChatQueueOp(c, ev) {
       const at = typeof ev.ts === "number" ? ev.ts * 1000 : termChatNow(c) * 1000;
       c.chatQueued.push({ text: String(ev.text), at, since: at, state: "queued", local: false, confirmed: true, requeue: false });
     }
+  } else if (ev.op === "remove") {
+    const i = c.chatQueued.findIndex(x => x.confirmed && termChatNorm(x.text) === text);
+    if (i >= 0) c.chatQueued.splice(i, 1);
   } else if (ev.op === "popAll") {
     const i = c.chatQueued.findIndex(x => x.confirmed && termChatNorm(x.text) === text);
     if (i < 0) return;
