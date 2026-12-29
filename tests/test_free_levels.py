@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Free slots by level: `--free L7=1,L6=2` (a plain number refused, `0` valid), stored per level,

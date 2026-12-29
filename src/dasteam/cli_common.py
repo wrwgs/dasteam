@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """What the three command lines (`dasteam`, `msg`, `queue`) share: a parser whose errors are one

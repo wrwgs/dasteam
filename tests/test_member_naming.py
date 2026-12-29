@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """A blank add (docs/managed.md, "A member named by the model"): the CLI's model names the member

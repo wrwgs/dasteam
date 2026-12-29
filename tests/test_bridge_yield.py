@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for #6689: HostBridge yield on last managed team destroy and Tmux.kill_server dead socket unlink."""

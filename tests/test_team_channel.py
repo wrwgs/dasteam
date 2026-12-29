@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for the team-to-team channel: routing to managers, replies, errors, CLI, daemon, schema migration."""

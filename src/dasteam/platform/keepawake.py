@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Prevent system sleep while a daemon runs on macOS (`/usr/bin/caffeinate -i -s -w <pid>`).

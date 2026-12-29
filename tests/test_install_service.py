@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """`dasteam install --service` / `--remove-service`: LaunchAgent plist (Linux+macOS) and Linux guidance."""

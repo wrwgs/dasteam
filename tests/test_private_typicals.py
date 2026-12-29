@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 """The private typicals and fits of a history that moves with its window: equal to those of a history
 of the same runs built anew, after every step, and made again only as far as the runs that left the

@@ -16,7 +16,7 @@
 - Optionally, use virtual Linux docker machines (OrbStack recommended on Mac) for cgroup controlled build and YOLO CLI operation.
 - Control DasTeam operation across your devices (computers, tablets, phones) via tailscale.
 
-**DasTeam** was developed by @wrwg as a side project at Aptos Labs, simply because he could not found any other solution satisfying the requirement for a heavy agent based and compute development.
+**DasTeam** was developed by @wrwg as a side project at [Aptos Labs](https://aptoslabs.com), simply because he could not found any other solution satisfying the requirement for a heavy agent based and compute development.
 
 DasTeam in action:
 
@@ -223,3 +223,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/scratch.md](docs/scratch.md) | Scratch trees and `dasteam scratch`: the report, the cleanup plans, the Lake cache plan |
 | [docs/branding.md](docs/branding.md) | Logo, visual identity rules and naming convention |
 | [skills/team](skills/team/SKILL.md), [skills/queue](skills/queue/SKILL.md) | What agents are taught |
+
+## License
+
+DasTeam is licensed under the [Apache License, Version 2.0](LICENSE). Copyright (c) 2026 Aptos Foundation. DasTeam was created at [Aptos Labs](https://aptoslabs.com). The libraries shipped under `src/dasteam/tui/static/` keep their own licenses; see [NOTICE](NOTICE).

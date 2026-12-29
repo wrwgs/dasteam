@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Each event that consumes an attempt's receipt (`end`, and `kill`, `preempt`, `tree_unusable`

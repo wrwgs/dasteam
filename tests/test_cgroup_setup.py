@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """`bin/dasteam-cgroup-setup` on fake cgroup and proc trees: a delegated systemd unit and a host

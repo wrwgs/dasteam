@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """SubagentStop keeps a sub-agent registered that ends its turn to wait on its own queue job or PR/run watch."""

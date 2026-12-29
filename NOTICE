@@ -1,7 +1,38 @@
 DasTeam
 Copyright (c) 2026 Aptos Foundation
-Copyright (c) 2026 Wolfgang Grieskamp
 
-DasTeam was created at Aptos Labs.
+DasTeam was created at Aptos Labs (https://aptoslabs.com).
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party software
+
+DasTeam ships the following libraries unmodified under src/dasteam/tui/static/.
+Each keeps its own license, whose text is in the file named below.
+
+xterm.js (@xterm/xterm), version 5.5.0 (xterm.js, xterm.css)
+  Copyright (c) 2017-2019, The xterm.js authors; (c) 2014-2016, SourceLair Private Company; (c) 2012-2013, Christopher Jeffrey
+  License: MIT (LICENSE-xterm.txt)
+
+@xterm/addon-fit, version 0.10.0 (addon-fit.js)
+  Copyright (c) 2019, The xterm.js authors
+  License: MIT (LICENSE-xterm.txt)
+
+@xterm/addon-web-links (addon-web-links.js)
+  Its version, copyright holder and license text are not recorded in the
+  repository; LICENSE-xterm.txt names only @xterm/xterm and @xterm/addon-fit.
+
+markdown-it, version 14.3.4 (markdown-it.js)
+  Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin
+  License: MIT (LICENSE-markdown-it.txt)
+
+highlight.js, version 11.13.0 (highlight.js)
+  Copyright (c) 2006, Ivan Sagalaev; (c) 2006-2026 Josh Goebel and other contributors
+  License: BSD-3-Clause (LICENSE-highlight.js.txt)
+
+DOMPurify, version 3.5.1 (purify.js)
+  Copyright (c) Cure53 and other contributors
+  License: Apache-2.0 or MPL-2.0 (LICENSE-dompurify.txt holds the Apache-2.0 text)
+
+Colour palettes adapted from published sources are attributed in
+docs/dashboard.md, section "Palette sources and licenses".

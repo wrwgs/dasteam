@@ -1,5 +1,4 @@
 # Copyright (c) 2026 Aptos Foundation
-# Copyright (c) 2026 Wolfgang Grieskamp
 # SPDX-License-Identifier: Apache-2.0
 
 """Every tracked first-party source file carries the Apache-2.0 header, and NOTICE stays intact."""
@@ -19,19 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 HEADER_LINES = (
     "Copyright (c) 2026 Aptos Foundation",
-    "Copyright (c) 2026 Wolfgang Grieskamp",
     "SPDX-License-Identifier: Apache-2.0",
 )
 
-EXPECTED_NOTICE = (
+EXPECTED_NOTICE_HEAD = (
     "DasTeam\n"
     "Copyright (c) 2026 Aptos Foundation\n"
-    "Copyright (c) 2026 Wolfgang Grieskamp\n"
     "\n"
-    "DasTeam was created at Aptos Labs.\n"
+    "DasTeam was created at Aptos Labs (https://aptoslabs.com).\n"
     "\n"
     "Licensed under the Apache License, Version 2.0 (see LICENSE).\n"
 )
+
+NOTICE_THIRD_PARTY_HEADING = "\nThird-party software\n"
 
 VENDORED_FILES = (
     "src/dasteam/tui/static/addon-fit.js",
@@ -266,17 +265,26 @@ class TestLicenseHeaders(unittest.TestCase):
     def test_notice_exists_with_exact_required_content(self) -> None:
         notice = ROOT / "NOTICE"
         self.assertTrue(notice.is_file(), "NOTICE must exist at repository root")
-        self.assertEqual(notice.read_text(encoding="utf-8"), EXPECTED_NOTICE)
+        text = notice.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(EXPECTED_NOTICE_HEAD), "NOTICE must start with the Aptos Foundation notice")
+        self.assertNotIn("Grieskamp", text)
+        head, sep, third_party = text.partition(NOTICE_THIRD_PARTY_HEADING)
+        self.assertEqual(head, EXPECTED_NOTICE_HEAD.rstrip("\n") + "\n", "the third-party section follows the notice")
+        self.assertTrue(sep, "NOTICE must have the 'Third-party software' section")
+        for name in ("xterm.js", "addon-fit", "addon-web-links", "markdown-it", "highlight.js", "DOMPurify"):
+            self.assertIn(name, third_party, f"NOTICE third-party section must name {name}")
+        for license_file in sorted((ROOT / "src/dasteam/tui/static").glob("LICENSE-*.txt")):
+            self.assertIn(license_file.name, third_party, f"NOTICE must name {license_file.name}")
 
-    def test_pyproject_toml_parses_and_keeps_license_field(self) -> None:
+    def test_pyproject_toml_parses_and_keeps_license_expression_and_files(self) -> None:
         pyproject = ROOT / "pyproject.toml"
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        self.assertEqual(data["project"]["license"], {"file": "LICENSE"})
+        self.assertEqual(data["project"]["license"], "Apache-2.0")
+        self.assertEqual(data["project"]["license-files"], ["LICENSE", "NOTICE"])
 
     def test_validator_rules_for_js_css_and_placement_edge_cases(self) -> None:
         js_slash = (
             "// Copyright (c) 2026 Aptos Foundation\n"
-            "// Copyright (c) 2026 Wolfgang Grieskamp\n"
             "// SPDX-License-Identifier: Apache-2.0\n\n"
             "console.log(1);\n"
         )
@@ -285,7 +293,6 @@ class TestLicenseHeaders(unittest.TestCase):
         js_block = (
             "/*\n"
             " * Copyright (c) 2026 Aptos Foundation\n"
-            " * Copyright (c) 2026 Wolfgang Grieskamp\n"
             " * SPDX-License-Identifier: Apache-2.0\n"
             " */\n"
             "console.log(1);\n"
@@ -296,7 +303,6 @@ class TestLicenseHeaders(unittest.TestCase):
         css_block = (
             "/*\n"
             "Copyright (c) 2026 Aptos Foundation\n"
-            "Copyright (c) 2026 Wolfgang Grieskamp\n"
             "SPDX-License-Identifier: Apache-2.0\n"
             "*/\n"
             "body { color: inherit; }\n"
@@ -308,7 +314,6 @@ class TestLicenseHeaders(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "# -*- coding: utf-8 -*-\n"
             "# Copyright (c) 2026 Aptos Foundation\n"
-            "# Copyright (c) 2026 Wolfgang Grieskamp\n"
             "# SPDX-License-Identifier: Apache-2.0\n\n"
             '"""Docstring preserved."""\n'
         )
@@ -318,7 +323,6 @@ class TestLicenseHeaders(unittest.TestCase):
         py_bad_docstring_before_header = (
             '"""Docstring before header."""\n'
             "# Copyright (c) 2026 Aptos Foundation\n"
-            "# Copyright (c) 2026 Wolfgang Grieskamp\n"
             "# SPDX-License-Identifier: Apache-2.0\n"
         )
         self.assertNotEqual(validate_source_header("bad.py", py_bad_docstring_before_header, "py"), [])
@@ -326,7 +330,6 @@ class TestLicenseHeaders(unittest.TestCase):
         html_bad_before_doctype = (
             "<!--\n"
             "Copyright (c) 2026 Aptos Foundation\n"
-            "Copyright (c) 2026 Wolfgang Grieskamp\n"
             "SPDX-License-Identifier: Apache-2.0\n"
             "-->\n"
             "<!doctype html>\n<html></html>\n"
@@ -337,16 +340,32 @@ class TestLicenseHeaders(unittest.TestCase):
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             "<!--\n"
             "Copyright (c) 2026 Aptos Foundation\n"
-            "Copyright (c) 2026 Wolfgang Grieskamp\n"
             "SPDX-License-Identifier: Apache-2.0\n"
             "-->\n"
             '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n'
         )
         self.assertEqual(validate_source_header("icon.svg", svg_with_xml_decl, "svg"), [])
 
-        dockerfile_bad_directive = (
+        py_old_three_line_header = (
             "# Copyright (c) 2026 Aptos Foundation\n"
             "# Copyright (c) 2026 Wolfgang Grieskamp\n"
+            "# SPDX-License-Identifier: Apache-2.0\n"
+        )
+        self.assertNotEqual(validate_source_header("old.py", py_old_three_line_header, "py"), [])
+        py_missing_spdx = "# Copyright (c) 2026 Aptos Foundation\n"
+        self.assertNotEqual(validate_source_header("short.py", py_missing_spdx, "py"), [])
+        css_old_three_line_header = (
+            "/*\n"
+            "Copyright (c) 2026 Aptos Foundation\n"
+            "Copyright (c) 2026 Wolfgang Grieskamp\n"
+            "SPDX-License-Identifier: Apache-2.0\n"
+            "*/\n"
+            "body {}\n"
+        )
+        self.assertNotEqual(validate_source_header("old.css", css_old_three_line_header, "css"), [])
+
+        dockerfile_bad_directive = (
+            "# Copyright (c) 2026 Aptos Foundation\n"
             "# SPDX-License-Identifier: Apache-2.0\n"
             "# syntax=docker/dockerfile:1\n"
             "FROM scratch\n"
