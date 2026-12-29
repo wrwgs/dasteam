@@ -410,6 +410,11 @@ generator = "tests"
                 "shards": [{"id": "b", "kind": "build", "cmd": ["true"], "writes": ["b"]}],
             }, check_paths=True)
 
+    def test_a_key_a_live_generator_writes_is_accepted_and_dropped(self) -> None:
+        shard = {"id": "s1", "kind": "build", "cmd": ["true"], "peak_gib": 4}
+        manifest = validate_manifest({"shards": [shard]})[0]
+        self.assertNotIn("peak_gib", manifest["shards"][0])
+
     def test_manifest_refuses_unknown_shard_keys(self) -> None:
         with self.assertRaisesRegex(UsageError, r"s1.*'writs'.*did you mean 'writes'\?"):
             validate_manifest({
