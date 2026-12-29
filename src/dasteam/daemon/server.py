@@ -77,6 +77,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "record_compaction",
     "list_compactions",
     "update_compaction_restore",
+    "claim_pending_compaction_restore",
     "get_team_mission",
     "set_team_mission",
     "team_mission_history",

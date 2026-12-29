@@ -21,6 +21,7 @@ from .util import flatten_one_line, host_name, mailbox_command
 
 HOOK_STORE_TIMEOUT_S = 0.4
 COMPACT_HOOK_TIMEOUT_S = 2.0
+CODEX_MAX_RESTORE_CHARS = 6_000
 
 COMPACTION_FRAME_START = (
     "== DasTeam: your standing context (from the team's store, not from the conversation) =="
