@@ -28,7 +28,13 @@ from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..adapters.transcript import agy_session_model_effort, codex_session_model_effort
 from ..config import DasteamConfig, load_config
-from ..compaction import build_restore_block, open_store_fast, render_team_mission_line, render_team_rules
+from ..compaction import (
+    CODEX_MAX_RESTORE_CHARS,
+    build_restore_block,
+    open_store_fast,
+    render_team_mission_line,
+    render_team_rules,
+)
 from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
@@ -2069,6 +2075,68 @@ def run_cli(argv: list[str] | None = None) -> int:
     return run("msg", lambda: _run(args))
 
 
+_PENDING_RESTORE_SKIP_CMDS = frozenset({"join", "resume"})
+
+
+def _resolve_pending_restore_session_id(store: Any, args: argparse.Namespace) -> str | None:
+    """Resolve the session whose pending compaction restore should be checked (fail-open)."""
+    explicit_session = getattr(args, "session", None)
+    if explicit_session:
+        return str(explicit_session).strip() or None
+    agent = getattr(args, "agent", None) or os.environ.get("DASTEAM_AS")
+    if agent:
+        sess = store.get_session(agent=agent)
+        if sess and sess.get("session_id"):
+            return str(sess["session_id"])
+    ctx = detect_cli_session()
+    return ctx.session_id or None
+
+
+def _emit_pending_compaction_restore(store: Any, config: DasteamConfig, args: argparse.Namespace) -> None:
+    """If this session has a pending post-compact restore mark, print it once and clear it.
+
+    Strictly fail-open: never breaks a `msg` command on store or rendering errors, and never
+    modifies `--json` output or sessions without a mark.
+    """
+    if args.cmd in _PENDING_RESTORE_SKIP_CMDS:
+        return
+    if getattr(args, "json", False):
+        return
+    try:
+        sid = _resolve_pending_restore_session_id(store, args)
+        if not sid:
+            return
+        pending = store.claim_pending_compaction_restore(session_id=sid)
+        if not pending:
+            return
+        started = time.monotonic()
+        cli = str(pending.get("cli") or "").strip().lower() or None
+        max_chars = CODEX_MAX_RESTORE_CHARS if cli == "codex" else None
+        block = build_restore_block(
+            store,
+            config,
+            session_id=sid,
+            cli=cli,
+            max_chars=max_chars,
+        )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if block:
+            print(block, flush=True)
+            print(flush=True)
+        try:
+            store.update_compaction_restore(
+                session_id=sid,
+                compaction_id=int(pending["id"]),
+                restore_size=len(block) if block else 0,
+                elapsed_ms=elapsed_ms,
+                timed_out=False,
+            )
+        except Exception:
+            pass
+    except Exception:
+        return
+
+
 def _run(args: argparse.Namespace) -> int:
     config = load_config(home=args.home, url=args.url)
     store = open_store(config)
@@ -2077,6 +2145,7 @@ def _run(args: argparse.Namespace) -> int:
     if getattr(args, "free", None) is not None:
         # Free slots by level (`L7=1,L6=2`, `0`): a plain number is refused before anything starts.
         args.free = config.levels.parse_free(args.free)
+    _emit_pending_compaction_restore(store, config, args)
     return COMMANDS[cmd](args=args, cmd=cmd, config=config, store=store, tz=tz) or 0
 
 

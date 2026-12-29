@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..compaction import (
+    CODEX_MAX_RESTORE_CHARS,
     COMPACT_HOOK_TIMEOUT_S,
     DEFAULT_SUMMARY_INSTRUCTIONS_TEXT,
     HOOK_STORE_TIMEOUT_S,
@@ -44,7 +45,7 @@ from ..util import atomic_write_text, host_name
 
 COMPACTION_HOOK_CLIS = ("claude", "codex", "agy")
 MAX_SUMMARY_INSTRUCTIONS_CHARS = 10_000
-CODEX_MAX_RESTORE_CHARS = 6_000
+MAX_COMPACT_TRACE_BYTES = 262_144
 AGY_TRANSCRIPT_TAIL_BYTES = 65_536
 AGY_FULL_TRANSCRIPT_TAIL_BYTES = 262_144
 _SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
@@ -335,6 +336,50 @@ def evaluate_compact_agy(
     return {"injectSteps": [{"systemMessage": {"systemMessage": block}}]}
 
 
+def _compact_trace_path(config: DasteamConfig) -> Path:
+    return config.home / "compaction_state" / "compact-trace.jsonl"
+
+
+def _trace_compact_skip(
+    config: DasteamConfig,
+    *,
+    cli: str,
+    reason: str,
+    payload: dict[str, Any],
+    sess: dict[str, Any] | None = None,
+) -> None:
+    """Append a metadata-only early-return record for `evaluate_compact()` (fail-open).
+
+    Records only names and boolean flags — never session ids, tokens, prompts, or bodies.
+    """
+    try:
+        agent_id, agent_type = _extract_subagent_fields(payload)
+        raw_sid = _extract_session_id(cli, payload)
+        rec: dict[str, Any] = {
+            "ts": round(time.time(), 3),
+            "cli": cli,
+            "reason": reason,
+            "has_sid": bool(raw_sid),
+            "has_agent_id": bool(agent_id),
+            "has_agent_type": bool(agent_type),
+            "has_session": sess is not None,
+            "is_subagent": bool(sess and sess.get("parent_agent")),
+            "session_active": bool(sess and sess.get("state") == "active"),
+            "payload_keys": sorted(str(k) for k in payload.keys()),
+        }
+        path = _compact_trace_path(config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.is_file() and path.stat().st_size > MAX_COMPACT_TRACE_BYTES:
+                path.unlink()
+        except OSError:
+            pass
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
 def evaluate_compact(
     cli: str,
     payload: dict[str, Any],
@@ -351,6 +396,7 @@ def evaluate_compact(
         return None
     sid = _resolve_lookup_session_id(cli, payload)
     if not sid:
+        _trace_compact_skip(config, cli=cli, reason="no_lookup_sid", payload=payload)
         return None
     transcript_path = _extract_transcript_path(payload)
     max_chars = CODEX_MAX_RESTORE_CHARS if cli == "codex" else None
@@ -359,6 +405,12 @@ def evaluate_compact(
     store = open_store_fast(config, timeout_s=timeout_s)
     try:
         sess = store.get_session(session_id=sid)
+        if not sess:
+            _trace_compact_skip(config, cli=cli, reason="session_not_found", payload=payload, sess=None)
+            return None
+        if sess.get("state") != "active":
+            _trace_compact_skip(config, cli=cli, reason="session_inactive", payload=payload, sess=sess)
+            return None
         block = build_restore_block(
             store,
             config,
@@ -368,7 +420,7 @@ def evaluate_compact(
             max_chars=max_chars,
         )
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        if config.compaction.for_cli(cli).record and sess and sess.get("state") == "active":
+        if config.compaction.for_cli(cli).record:
             try:
                 store.update_compaction_restore(
                     session_id=sid,
@@ -385,6 +437,7 @@ def evaluate_compact(
         if isinstance(store, LocalStore):
             store.close()
     if not block:
+        _trace_compact_skip(config, cli=cli, reason="empty_block", payload=payload, sess=sess)
         return None
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": block}}
 
@@ -450,16 +503,24 @@ def evaluate_postcompact(cli: str, payload: dict[str, Any], config: DasteamConfi
         member = str(sess.get("agent_disp") or sess.get("agent") or "")
         if not member:
             return None
+        restore_size = _extract_int_field(payload, "restore_size", "restoreSize")
+        meta: dict[str, Any] = {"source": "post-compact"}
+        if (
+            sess.get("parent_agent")
+            and restore_size is None
+            and config.compaction.for_cli(cli).restore
+        ):
+            meta["pending_restore"] = True
         return store.record_compaction(
             member=member,
             cli=cli,
             trigger=_extract_trigger(payload),
             summary_size=_extract_summary_size(payload),
-            restore_size=_extract_int_field(payload, "restore_size", "restoreSize"),
+            restore_size=restore_size,
             tokens_before=_extract_int_field(payload, "tokens_before", "tokensBefore", "pre_compact_tokens"),
             tokens_after=_extract_int_field(payload, "tokens_after", "tokensAfter", "post_compact_tokens"),
             session_id=sid,
-            metadata={"source": "post-compact"},
+            metadata=meta,
         )
     finally:
         if isinstance(store, LocalStore):

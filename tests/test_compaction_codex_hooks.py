@@ -18,12 +18,14 @@ from unittest import mock
 from dasteam import cli as dasteam_cli
 from dasteam.adapters.compaction_hook import (
     CODEX_MAX_RESTORE_CHARS,
+    _compact_trace_path,
     evaluate_compact,
     evaluate_postcompact,
 )
 from dasteam.adapters.install import install_cli_integrations
-from dasteam.compaction import COMPACTION_FOOTER_LINE, COMPACTION_FRAME_END
+from dasteam.compaction import COMPACTION_FOOTER_LINE, COMPACTION_FRAME_END, COMPACTION_FRAME_START
 from dasteam.config import load_config
+from dasteam.msg import cli as msg_cli
 from dasteam.store.db import LocalStore
 
 
@@ -303,6 +305,179 @@ class CompactionCodexSubagentTests(unittest.TestCase):
             evaluate_postcompact("codex", {"session_id": "sess-mars", "agent_id": "no-such-agent"}, self.cfg)
         )
         self.assertEqual(self.store.list_compactions(member="Mars"), [])
+
+    def _run_msg_cli(self, argv: list[str], *, env_extra: dict[str, str] | None = None) -> tuple[int, str]:
+        buf = io.StringIO()
+        patch_env = env_extra or {}
+        with mock.patch.dict(os.environ, patch_env), contextlib.redirect_stdout(buf):
+            rc = msg_cli.run_cli(["--home", str(self.home), *argv])
+        return rc, buf.getvalue()
+
+    def test_postcompact_marks_pending_restore_for_subagent_only(self) -> None:
+        sub_ev = evaluate_postcompact(
+            "codex",
+            {"session_id": "codex-agent-1", "trigger": "auto"},
+            self.cfg,
+        )
+        self.assertIsNotNone(sub_ev)
+        self.assertTrue(sub_ev["metadata"].get("pending_restore"))
+
+        main_ev = evaluate_postcompact(
+            "codex",
+            {"session_id": "sess-mars", "trigger": "auto"},
+            self.cfg,
+        )
+        self.assertIsNotNone(main_ev)
+        self.assertNotIn("pending_restore", main_ev["metadata"] or {})
+
+    def test_next_msg_command_prints_restore_once_and_records_metrics(self) -> None:
+        sub_task = self.store.add_task(
+            topic="core",
+            title="Subagent task title",
+            owner="Mars.helper",
+            assigner="Mars",
+            brief={"goal": "Finish fix.", "done": "Green.", "cap": "30m"},
+        )
+        ev = evaluate_postcompact("codex", {"session_id": "codex-agent-1", "trigger": "auto"}, self.cfg)
+        self.assertIsNotNone(ev)
+        self.assertTrue(ev["metadata"].get("pending_restore"))
+
+        # `--json` must not be corrupted and must leave the pending mark intact.
+        rc_j, out_j = self._run_msg_cli(["check", "--as", "Mars.helper", "--json"])
+        self.assertEqual(rc_j, 0)
+        json.loads(out_j)  # valid JSON
+        self.assertNotIn(COMPACTION_FRAME_START, out_j)
+
+        # First text `msg` command prints the standing-context block ahead of its own output.
+        rc1, out1 = self._run_msg_cli(["check", "--as", "Mars.helper"])
+        self.assertEqual(rc1, 0)
+        self.assertTrue(out1.startswith(COMPACTION_FRAME_START))
+        self.assertIn("1. You: Mars.helper (sub-agent of Mars,", out1)
+        self.assertIn(f"#{sub_task['id']}", out1)
+        self.assertIn(COMPACTION_FRAME_END, out1)
+        frame_end_pos = out1.index(COMPACTION_FRAME_END)
+        self.assertGreater(len(out1[frame_end_pos + len(COMPACTION_FRAME_END):].strip()), 0)
+
+        # The compaction row itself now records restore_size and restore_elapsed_ms, mark cleared.
+        rows = self.store.list_compactions(member="Mars.helper")
+        self.assertEqual(len(rows), 1)
+        self.assertIsInstance(rows[0]["restore_size"], int)
+        self.assertGreater(rows[0]["restore_size"], 0)
+        self.assertIsInstance(rows[0]["metadata"]["restore_elapsed_ms"], int)
+        self.assertFalse(rows[0]["metadata"]["restore_timed_out"])
+        self.assertNotIn("pending_restore", rows[0]["metadata"])
+
+        # Second `msg` command prints NO standing-context block (byte-identical to baseline).
+        rc2, out2 = self._run_msg_cli(["check", "--as", "Mars.helper"])
+        self.assertEqual(rc2, 0)
+        self.assertNotIn(COMPACTION_FRAME_START, out2)
+
+    def test_first_msg_brief_also_delivers_pending_restore(self) -> None:
+        sub_task = self.store.add_task(
+            topic="core",
+            title="Subagent brief task",
+            owner="Mars.helper",
+            assigner="Mars",
+            brief={"goal": "Check brief.", "done": "Verified.", "cap": "15m"},
+        )
+        evaluate_postcompact("codex", {"session_id": "codex-agent-1", "trigger": "auto"}, self.cfg)
+        rc, out = self._run_msg_cli(
+            ["brief", str(sub_task["id"])],
+            env_extra={
+                "GROK_SESSION_ID": "",
+                "CLAUDE_CODE_SESSION_ID": "",
+                "ANTIGRAVITY_CONVERSATION_ID": "",
+                "DASTEAM_AS": "",
+                "DASTEAM_SESSION_ID": "",
+                "CODEX_SESSION_ID": "codex-agent-1",
+            },
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith(COMPACTION_FRAME_START))
+        self.assertIn(f"# Mars.helper: task #{sub_task['id']}", out)
+        # Second brief has no frame.
+        rc2, out2 = self._run_msg_cli(
+            ["brief", str(sub_task["id"])],
+            env_extra={
+                "GROK_SESSION_ID": "",
+                "CLAUDE_CODE_SESSION_ID": "",
+                "ANTIGRAVITY_CONVERSATION_ID": "",
+                "DASTEAM_AS": "",
+                "DASTEAM_SESSION_ID": "",
+                "CODEX_SESSION_ID": "codex-agent-1",
+            },
+        )
+        self.assertEqual(rc2, 0)
+        self.assertNotIn(COMPACTION_FRAME_START, out2)
+
+    def test_session_start_restore_clears_pending_mark_no_double_delivery(self) -> None:
+        ev = evaluate_postcompact("codex", {"session_id": "codex-agent-1", "trigger": "auto"}, self.cfg)
+        self.assertTrue(ev["metadata"].get("pending_restore"))
+
+        # SessionStart(compact) runs and restores the session -> clears pending_restore.
+        res = evaluate_compact("codex", {"session_id": "codex-agent-1"}, self.cfg)
+        self.assertIsNotNone(res)
+        self.assertIn(COMPACTION_FRAME_START, res["hookSpecificOutput"]["additionalContext"])
+
+        rows = self.store.list_compactions(member="Mars.helper")
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("pending_restore", rows[0]["metadata"])
+
+        # Subsequent `msg` command must NOT print the standing-context block again.
+        rc, out = self._run_msg_cli(["check", "--as", "Mars.helper"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(COMPACTION_FRAME_START, out)
+
+    def test_msg_without_pending_mark_is_byte_identical(self) -> None:
+        rc1, out1 = self._run_msg_cli(["check", "--as", "Mars.helper"])
+        rc2, out2 = self._run_msg_cli(["check", "--as", "Mars.helper"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out1, out2)
+        self.assertNotIn(COMPACTION_FRAME_START, out1)
+
+    def test_evaluate_compact_trace_is_metadata_only(self) -> None:
+        secret_sid = "SECRET_SESSION_ID_XYZ"
+        secret_agent = "SECRET_AGENT_ID_ABC"
+        secret_body = "SECRET_BODY_DO_NOT_LEAK"
+
+        # Case 1: agent_type without agent_id -> no_lookup_sid
+        self.assertIsNone(
+            evaluate_compact(
+                "codex",
+                {"session_id": secret_sid, "agent_type": "worker", "summary": secret_body},
+                self.cfg,
+            )
+        )
+        # Case 2: unknown agent_id -> session_not_found
+        self.assertIsNone(
+            evaluate_compact(
+                "codex",
+                {"session_id": secret_sid, "agent_id": secret_agent, "summary": secret_body},
+                self.cfg,
+            )
+        )
+
+        trace_path = _compact_trace_path(self.cfg)
+        self.assertTrue(trace_path.is_file())
+        raw = trace_path.read_text(encoding="utf-8")
+        self.assertNotIn(secret_sid, raw)
+        self.assertNotIn(secret_agent, raw)
+        self.assertNotIn(secret_body, raw)
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["reason"], "no_lookup_sid")
+        self.assertTrue(records[0]["has_sid"])
+        self.assertFalse(records[0]["has_agent_id"])
+        self.assertTrue(records[0]["has_agent_type"])
+        self.assertFalse(records[0]["has_session"])
+        self.assertEqual(records[0]["payload_keys"], ["agent_type", "session_id", "summary"])
+
+        self.assertEqual(records[1]["reason"], "session_not_found")
+        self.assertTrue(records[1]["has_sid"])
+        self.assertTrue(records[1]["has_agent_id"])
+        self.assertFalse(records[1]["has_agent_type"])
+        self.assertFalse(records[1]["has_session"])
 
 
 class CompactionCodexInstallTests(unittest.TestCase):
