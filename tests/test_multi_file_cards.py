@@ -322,9 +322,11 @@ function makeEnv(initialStorage = {}) {
       };
     }
     if (entry.bytes != null) {
+      const hdrs = { etag: entry.etag, "x-file-path": encodeURIComponent(entry.resolvedPath || reqPath) };
+      if (entry.in_read_root !== undefined) hdrs["x-file-in-read-root"] = entry.in_read_root ? "1" : "0";
       return {
         ok: true, status: 200, statusText: "OK",
-        headers: { get: k => ({ etag: entry.etag, "x-file-path": encodeURIComponent(entry.resolvedPath || reqPath) })[k.toLowerCase()] ?? null },
+        headers: { get: k => hdrs[k.toLowerCase()] ?? null },
         blob: async () => ({ size: entry.bytes }),
       };
     }
@@ -336,6 +338,7 @@ function makeEnv(initialStorage = {}) {
     };
     if (entry.version) payload.version = entry.version;
     if (entry.edit_error) payload.edit_error = entry.edit_error;
+    if (entry.in_read_root !== undefined) payload.in_read_root = entry.in_read_root;
     return {
       ok: true, status: 200, statusText: "OK",
       headers: { get: k => k.toLowerCase() === "etag" ? entry.etag : null },
@@ -1846,6 +1849,48 @@ for (const bad of [
   const ofc = await off.api.openFile({ topic: "dasteam", name: "Saturn" }, "src/main.py", 1);
   assert.equal(ofc.els.tab.hidden, true);
   assert.equal(ofc.els.tab.attrs.href, undefined);
+
+  // 4. Bridge reports in_read_root: true -> shown; false -> omitted.
+  main.remoteFiles.set("/term/dasteam/Saturn/file?in_root.md", {
+    resolvedPath: "/repo/in_root.md",
+    text: "ok\n",
+    in_read_root: true,
+    etag: '"r1"',
+  });
+  const irfc = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "in_root.md", 1);
+  assert.equal(irfc.els.tab.hidden, false);
+  assert.equal(irfc.els.tab.attrs.href, "/dash/?view=file#file=box-a:/repo/in_root.md#L1");
+
+  main.remoteFiles.set("/term/dasteam/Saturn/file?/etc/hosts", {
+    resolvedPath: "/etc/hosts",
+    text: "127.0.0.1 localhost\n",
+    in_read_root: false,
+    etag: '"r2"',
+  });
+  const orfc = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "/etc/hosts", 1);
+  assert.equal(orfc.els.tab.hidden, true);
+  assert.equal(orfc.els.tab.attrs.href, undefined);
+
+  // 5. Image cards honor X-File-In-Read-Root header (1 -> shown, 0 -> omitted).
+  main.remoteFiles.set("/term/dasteam/Saturn/raw?ok.png", {
+    resolvedPath: "/repo/ok.png",
+    bytes: 64,
+    in_read_root: true,
+    etag: '"i1"',
+  });
+  const iok = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "ok.png");
+  assert.equal(iok.els.tab.hidden, false);
+  assert.equal(iok.els.tab.attrs.href, "/dash/?view=file#file=box-a:/repo/ok.png");
+
+  main.remoteFiles.set("/term/dasteam/Saturn/raw?/etc/no.png", {
+    resolvedPath: "/etc/no.png",
+    bytes: 64,
+    in_read_root: false,
+    etag: '"i2"',
+  });
+  const ino = await main.api.openFile({ topic: "dasteam", name: "Saturn" }, "/etc/no.png");
+  assert.equal(ino.els.tab.hidden, true);
+  assert.equal(ino.els.tab.attrs.href, undefined);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
 

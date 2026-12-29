@@ -2185,6 +2185,7 @@ class Bridge:
             result["version"] = digest
         if grammar is not None:
             result["highlight"] = grammar
+        result["in_read_root"] = self._in_host_read_roots(str(p))
         return etag, result
 
     def file(self, name: str, path: str) -> dict[str, Any]:
@@ -2417,6 +2418,10 @@ class Bridge:
     def _host_readable_path(self, path: str) -> Path:
         """Resolve `path` strictly and verify its real path lies strictly inside `_host_read_roots()`."""
         return _resolve_host_readable_path(self.config, self._host_read_roots(), path, host_label=self.mg.host)
+
+    def _in_host_read_roots(self, path: str) -> bool:
+        """Whether `path` would be readable via this host's `/host/file` and `/host/raw` endpoints."""
+        return _path_in_host_read_roots(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
     @staticmethod
     def _read_real_file(target: Path, limit: int) -> tuple[os.stat_result, bytes]:
@@ -2941,6 +2946,17 @@ def _resolve_host_readable_path(
     return target
 
 
+def _path_in_host_read_roots(
+    config: DasteamConfig, roots: list[Path], path: str, *, host_label: str | None = None
+) -> bool:
+    """Whether `_resolve_host_readable_path` allows reading `path` under `roots`."""
+    try:
+        _resolve_host_readable_path(config, roots, path, host_label=host_label)
+    except (PermissionError, UsageError, NotFound):
+        return False
+    return True
+
+
 def _read_real_file(target: Path, limit: int) -> tuple[os.stat_result, bytes]:
     """Read a strictly resolved real file without following symlinks on any component."""
     parent_fd: int | None = None
@@ -3437,7 +3453,15 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 self.send_header("X-File-Identity", identity)
             self.end_headers()
 
-        def _image(self, ctype: str, data: bytes, path: str, *, identity: str | None = None) -> None:
+        def _image(
+            self,
+            ctype: str,
+            data: bytes,
+            path: str,
+            *,
+            identity: str | None = None,
+            in_read_root: bool | None = None,
+        ) -> None:
             """An image with its ETag and, percent-encoded in `X-File-Path`, its path; a 304 when the client has it."""
             etag = _image_etag(path, data)
             if _etag_matches(self.headers.get("If-None-Match"), etag):
@@ -3446,6 +3470,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
             self.send_response(200)
             if identity:
                 self.send_header("X-File-Identity", identity)
+            if in_read_root is not None:
+                self.send_header("X-File-In-Read-Root", "1" if in_read_root else "0")
             for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
                          ("ETag", etag), ("X-File-Path", urllib.parse.quote(path, errors="surrogateescape")),
                          ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
@@ -3557,7 +3583,10 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                     elif m.group(1) == "list":
                         self._json(bridge.listing(m.group(2), want, as_of=as_of))
                     else:
-                        self._image(*bridge.raw(m.group(2), want, as_of=as_of))
+                        ctype, data, real = bridge.raw(m.group(2), want, as_of=as_of)
+                        member = bridge.mg.member(m.group(2))
+                        in_read_root = None if member.get("host") else bridge._in_host_read_roots(real)
+                        self._image(ctype, data, real, in_read_root=in_read_root)
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:

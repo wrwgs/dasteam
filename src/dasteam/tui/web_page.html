@@ -5710,6 +5710,7 @@ function fileCardTabHref(fc) {
     const hash = typeof formatArtifactHash === "function" ? formatArtifactHash(fc.card.artifactId, path) : "";
     return hash ? base + hash : "";
   }
+  if (!fc.card.machine && fc.res && fc.res.in_read_root === false) return "";
   const rawPath = fc.card.machine ? (fc.path || fc.rawPath || "") : ((fc.res && fc.res.path) || fc.path || "");
   const path = fc.card.machine ? rawPath : (rawPath.startsWith("//") ? rawPath : fileNormalizePath(rawPath));
   const machine = fileCardMachine(fc);
@@ -6445,7 +6446,10 @@ async function fileFetch(c, path, etag = null, asOf = null) {
   if (r.status === 304) return { notModified: true, etag: nextEtag || etag };
   if (image && r.ok) {
     const real = r.headers.get("X-File-Path");
-    return { notModified: false, etag: nextEtag, res: { image: nextEtag || "", path: real ? decodeURIComponent(real) : path, size: (await r.blob()).size, text: "" } };
+    const rawInRoot = r.headers.get("X-File-In-Read-Root");
+    const res = { image: nextEtag || "", path: real ? decodeURIComponent(real) : path, size: (await r.blob()).size, text: "" };
+    if (rawInRoot === "1" || rawInRoot === "0") res.in_read_root = rawInRoot === "1";
+    return { notModified: false, etag: nextEtag, res };
   }
   const res = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status, res });
@@ -6453,7 +6457,8 @@ async function fileFetch(c, path, etag = null, asOf = null) {
 }
 function fileSameResponse(a, b) {
   return Boolean(a && b && a.image === b.image && a.text === b.text && a.size === b.size && Boolean(a.truncated) === Boolean(b.truncated)
-                 && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null));
+                 && (a.version || null) === (b.version || null) && (a.edit_error || null) === (b.edit_error || null)
+                 && (a.in_read_root ?? null) === (b.in_read_root ?? null));
 }
 function fileShouldPoll(fc) {
   return Boolean(fc && fc.open && fc.card && !fc.card.artifact && fc.res

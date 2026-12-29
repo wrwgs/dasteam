@@ -1152,6 +1152,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             self.send_response(200)
             for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
                          ("ETag", etag), ("X-File-Path", hdrs.get("X-File-Path")),
+                         ("X-File-In-Read-Root", hdrs.get("X-File-In-Read-Root")),
                          ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
                 if v:
                     self.send_header(k, v)
