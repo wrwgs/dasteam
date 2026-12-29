@@ -400,7 +400,7 @@ class TestBridgeAnswerGuard(unittest.TestCase):
             with mock.patch("dasteam.managed.bridge.time.sleep") as sleep_mock:
                 ok = b._handle_chat_answer(ws, "sess", adapter, pending_asks, threading.Lock(), {"id": "q1", "answers": [1, 0]})
             self.assertTrue(ok)
-            sleep_mock.assert_called_once_with(0.3)
+            self.assertEqual(sleep_mock.call_args_list, [mock.call(0.3)] * (len(expected_calls) - 1))
             tmux.leave_copy_mode.assert_called_once_with("sess")
             self.assertEqual(tmux.send_answer_keys.call_args_list, expected_calls)
             self.assertEqual(ws.answer_frames, [])

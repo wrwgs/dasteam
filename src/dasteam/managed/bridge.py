@@ -2568,6 +2568,7 @@ class Bridge:
             if not self.mg.tmux.send_answer_keys(session, steps[i]):
                 return refuse("failed to send keys to pane")
         for extra in steps[len(ask):]:
+            time.sleep(CHAT_ANSWER_REDRAW_DELAY_S)
             if not self.mg.tmux.send_answer_keys(session, extra):
                 return refuse("failed to send keys to pane")
         return True
