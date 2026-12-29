@@ -450,23 +450,35 @@ const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms
 const el = (tag, attrs) => attrs;
 eval(["age", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark"].map(fn).join("\\n") + "\\nglobalThis.F = { limitFigure, limitMark };");
 const l = (window, used_percent, scope = null, resets = "Tue Jan 1 09:00") => ({ window, used_percent, scope, resets });
+// One weekly: percentage only; resets and other windows live in the tooltip, one per line.
 const f = F.limitFigure([l("5h", 10), l("week", 82.4)]);
-assert.deepEqual([f.text, f.class], ["week 82 % · resets Tue Jan 1 09:00", "limit yellow"]);
-assert.ok(f.title.includes("5h 10 %"));
+assert.deepEqual([f.text, f.class], ["82%", "limit yellow"]);
+assert.equal(f.title, "account limits:\\n5h 10 % · resets Tue Jan 1 09:00\\nweek 82 % · resets Tue Jan 1 09:00");
+// Two weeklies (unscoped + scoped): unscoped percentage, then each scoped weekly as '<scope> N%'.
+const two = F.limitFigure([l("5h", 10), l("week", 8.9), l("week", 5.2, "Fable", "Wed Jan 2 10:00")]);
+assert.deepEqual([two.text, two.class], ["8% (Fable 5%)", "limit"]);
+assert.equal(two.title, "account limits:\\n5h 10 % · resets Tue Jan 1 09:00\\nweek 8 % · resets Tue Jan 1 09:00\\nweek (Fable) 5 % · resets Wed Jan 2 10:00");
+// A scoped weekly at amber colours the line without adding a duplicate '▲' marker.
+const scopedAmber = F.limitFigure([l("week", 8), l("week", 85, "Fable")]);
+assert.deepEqual([scopedAmber.text, scopedAmber.class], ["8% (Fable 85%)", "limit yellow"]);
 // A stale reading (> 20m) is shown greyed with its age instead of hidden.
 const st = F.limitFigure([l("5h", 10), l("week", 82.4)], 2340, true);
-assert.deepEqual([st.text, st.class], ["week 82 % · resets Tue Jan 1 09:00 (39m old)", "limit stale"]);
-assert.ok(st.title.includes("stale, 39m old"));
+assert.deepEqual([st.text, st.class], ["82% (39m old)", "limit stale"]);
+assert.ok(st.title.startsWith("account limits (stale, 39m old):\\n"));
 assert.equal(F.limitMark([l("week", 82.4)], true).class, "limitmark stale");
-// The figure is the weekly window also when a shorter one is used more; the tooltip lists all.
+// Only scoped weeklies (no unscoped week): top scoped first, remaining in parens; tooltip lists all.
 const agy = F.limitFigure([l("5h", 29, "Gemini Models"), l("week", 27, "Gemini Models", "Sat Jan 2 09:00"), l("week", 3, "Other")]);
-assert.deepEqual([agy.text, agy.class], ["week (Gemini Models) 27 % · resets Sat Jan 2 09:00", "limit"]);
-assert.ok(agy.title.includes("5h (Gemini Models) 29 %"));
-// A shorter window near its limit still colours it, and is named.
+assert.deepEqual([agy.text, agy.class], ["Gemini Models 27% (Other 3%)", "limit"]);
+assert.ok(agy.title.includes("\\n5h (Gemini Models) 29 % · resets Tue Jan 1 09:00\\n"));
+// A shorter window near its limit (amber/red) still colours it, and is named with '▲'.
+const amber5h = F.limitFigure([l("5h", 85), l("week", 27)]);
+assert.deepEqual([amber5h.text, amber5h.class], ["27% · ▲ 5h 85%", "limit yellow"]);
 const near = F.limitFigure([l("5h", 96), l("week", 27)]);
-assert.deepEqual([near.text, near.class], ["week 27 % · resets Tue Jan 1 09:00 · ▲ 5h 96 %", "limit red"]);
+assert.deepEqual([near.text, near.class], ["27% · ▲ 5h 96%", "limit red"]);
 assert.deepEqual([79.9, 80, 94.9, 95].map(p => F.limitFigure([l("5h", p, "Big", null)]).class), ["limit", "limit yellow", "limit yellow", "limit red"]);
-assert.equal(F.limitFigure([l("5h", 1, "Big", null)]).text, "5h (Big) 1 %");
+// No week window at all: show the top window as '<window> N%' (with scope if present).
+assert.equal(F.limitFigure([l("5h", 1, "Big", null)]).text, "5h (Big) 1%");
+assert.equal(F.limitFigure([l("5h", 42)]).text, "5h 42%");
 assert.deepEqual([F.limitFigure([]), F.limitFigure(undefined), F.limitMark([l("5h", 79)])], [null, null, null]);
 assert.equal(F.limitMark([l("5h", 96)]).class, "limitmark red");
 """
