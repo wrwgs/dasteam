@@ -2164,7 +2164,13 @@ function el(tag, attrs, ...kids) {
     if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
     else if (k === "card") {
       e.dataset.card = v[0]; e._card = v[1]; e._cardOpt = v[2] || null;
-      e.addEventListener("mouseenter", () => { if (!isTouch) armCard(e); });
+      const hot = e._cardOpt && e._cardOpt.hot;  // the part of the entry whose hover shows the card
+      if (!hot) e.addEventListener("mouseenter", () => { if (!isTouch) armCard(e); });
+      else {
+        const at = n => Boolean(n && n.closest && n.closest(hot) && e.contains(n));
+        e.addEventListener("mouseover", ev => { if (!isTouch && at(ev.target) && !at(ev.relatedTarget)) armCard(e); });
+        e.addEventListener("mouseout", ev => { if (!isTouch && at(ev.target) && !at(ev.relatedTarget)) leaveCard(); });
+      }
       e.addEventListener("mouseleave", () => { if (!isTouch) leaveCard(); });
       if (tag !== "a") {
         e.addEventListener("click", ev => {
@@ -2474,7 +2480,8 @@ function renderModelCard(s) {
 
 // Hover cards (desktop) / tap cards (touch). An entry built with `card: [key, fn]` shows fn()'s
 // nodes (or a promise of them); the card follows the entry with the same key on redraws. A third
-// item is the entry's options: `delay` (ms of hover before it shows, 350 otherwise) and `beside`
+// item is the entry's options: `delay` (ms of hover before it shows, 350 otherwise), `hot` (a
+// selector: only hovering that part of the entry shows the card) and `beside`
 // (placed right of the entry's page card when there is room, and given the class `mhover`).
 let isTouch = window.matchMedia && window.matchMedia("(hover: none)").matches;
 window.addEventListener("touchstart", () => { isTouch = true; }, { passive: true, once: true });
@@ -3794,11 +3801,11 @@ function memberLineText(r) {
     r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFreeChip(r), r.status || ""]
     .filter(Boolean).join(" · ");
 }
-// What every row has: its hover card (memberHover) after 150 ms of hover, on keyboard focus and, on
+// What every row has: its hover card (memberHover) after 150 ms of hover on its name, on keyboard focus and, on
 // touch, on a tap (a second tap or one outside closes it: `el`'s `card`); Escape closes it. The row
 // has no tooltip of its own: the hover card says it all.
 function memberRowAttrs(r, c, s, whole) {
-  return { tabindex: "0", "aria-label": whole, card: ["member:" + (c ? c.id : r.agent_key), () => memberHover(r, c, s), { delay: 150, beside: true }],
+  return { tabindex: "0", "aria-label": whole, card: ["member:" + (c ? c.id : r.agent_key), () => memberHover(r, c, s), { delay: 150, beside: true, hot: ".mname" }],
     onfocus: ev => { const e = ev.currentTarget; if (e.matches && e.matches(":focus-visible")) { clearTimeout(card.timer); showCard(e); } },
     onblur: () => leaveCard(),
     onkeydown: ev => {

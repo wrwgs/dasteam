@@ -339,13 +339,27 @@ const hector = entries[0];
 assert.equal(hector.attrs.title, undefined);
 assert.equal(hector.attrs["aria-label"], "Hector · manager · listening · claude/fable · seen 5s ago · status ≥25m older than the work · free L7=1, L6=2 · building the thing");
 assert.equal(hector.attrs.tabindex, "0");
-// The hover card: the row is its entry, shown after 150 ms beside the team card; it shows on keyboard
+// The hover card: the row is its entry, shown after 150 ms on the name only, beside the team card; it shows on keyboard
 // focus and goes on blur and on Escape.
 assert.equal(hector.dataset.card, "member:hector");
-assert.deepEqual(hector._cardOpt, { delay: 150, beside: true });
+assert.deepEqual(hector._cardOpt, { delay: 150, beside: true, hot: ".mname" });
 assert.ok(/\(e\._cardOpt && e\._cardOpt\.delay\) \|\| 350/.test(fn("armCard")));
 assert.ok(fn("placeCard").includes('card.anchor.closest("section")'));
 assert.ok(/#card\.mhover \{ max-width: min\(420px, calc\(100vw - 32px\)\);/.test(page));
+// Only the name shows the card on hover: the pointer elsewhere on the row does nothing.
+assert.equal(hector.on.mouseenter, undefined);
+const hovered = [];
+globalThis.isTouch = false;
+globalThis.armCard = () => hovered.push("arm"); globalThis.leaveCard = () => hovered.push("leave");
+const named = { closest: q => q === ".mname" ? named : null }, elsewhere = { closest: () => null };
+hector.contains = n => n === named || n === elsewhere;
+hector.on.mouseover({ target: elsewhere, relatedTarget: null });
+hector.on.mouseout({ target: elsewhere, relatedTarget: null });
+assert.deepEqual(hovered, []);
+hector.on.mouseover({ target: named, relatedTarget: elsewhere });
+hector.on.mouseover({ target: named, relatedTarget: named });
+hector.on.mouseout({ target: named, relatedTarget: elsewhere });
+assert.deepEqual(hovered, ["arm", "leave"]);
 const calls = [];
 globalThis.showCard = e => calls.push(["show", e]); globalThis.leaveCard = () => calls.push(["leave"]); globalThis.hideCard = () => calls.push(["hide"]);
 card.timer = 0;
