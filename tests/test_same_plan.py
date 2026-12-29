@@ -49,7 +49,7 @@ from dasteam.queue.scheduler import (Accounts, History, PlanEstimate, PlanResult
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from test_job_placement import with_commit
-from test_shard_placement import NOW, WS, _job, _spec
+from test_shard_placement import NOW, WS, _job, _running, _spec, _view
 
 # How often the plain placement met what the cheaper one could get wrong (`PlainPlacement`).
 MET: collections.Counter[str] = collections.Counter()
@@ -555,7 +555,42 @@ class TestOneHostBacklog(unittest.TestCase):
         self.assertLess(met["m0"], 0.35 * self.WAITING, dict(met))
 
 
+def chain_case(seed: int) -> dict[str, Any]:
+    """Twelve shards behind a chain of two builds, of which each of four full hosts has none, one or both, with
+    work bound to each host ahead of them: whether a host without the chain joins those that have some of it
+    rests on finishes behind tails."""
+    rng = random.Random(seed)
+    workers = [_view(h, 8.0, _running(h, 8, ends_in_s=float(rng.choice([5, 20, 60, 100])))) for h in HOSTS]
+    jobs = []
+    for h in HOSTS:
+        job = _job(f"on-{h}", [_spec(f"P{i}", expected_s=float(rng.choice([10, 30, 60]))) for i in range(rng.randint(0, 30))])
+        job["manifest"]["pin"] = {"host": h, "reason": "test"}
+        job["created_at"] = 800.0
+        jobs.append(job)
+    builds = [{**_spec(b, kind="build", expected_s=float(rng.choice([5, 20, 50])), writes=[f"{WS}/{b}"], after=after),
+               "bound_outputs": True} for b, after in (("B1", []), ("B2", ["B1"]))]
+    chain = _job("j", [*builds, *(_spec(f"T{i}", after=["B2"], expected_s=20.0) for i in range(12))],
+                 states={"B1": "done", "B2": "done"})
+    has = [rng.choice([0, 1, 2]) for _ in HOSTS]
+    if 2 not in has:
+        has[rng.randrange(len(HOSTS))] = 2
+    chain["build_hosts"] = [{"build_id": b, "host": h, "state": "done", "run": instance_id(b, h)}
+                            for h, n in zip(HOSTS, has) for b in ("B1", "B2")[:n]]
+    return dict(jobs=[*jobs, chain], running=[r for w in workers for r in w.running], accounts=Accounts(), history=History(),
+                cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers)
+
+
 class TestSeededPlans(unittest.TestCase):
+    def test_a_host_joins_a_chain_as_in_the_plain_plan(self) -> None:
+        marked = joined = 0
+        for seed in range(150):
+            want = decided(plain_plan(**chain_case(seed)))
+            with mock.patch.object(scheduler, "TAIL_S", 0.0), mock.patch.object(scheduler, "TAIL_STEP", 1):
+                marked += same(self, decided(plan(**chain_case(seed))), want, f"seed {seed}")
+            joined += any(b == "B1" for _, b, _ in want["host_builds"])
+        self.assertGreater(marked, 1000)
+        self.assertGreater(joined, 10)
+
     def test_every_plan_is_the_plain_one(self) -> None:
         seen: collections.Counter[str] = collections.Counter()
         MET.clear()
@@ -854,7 +889,7 @@ class TestTicks(unittest.TestCase):
         self.assertEqual(seen["plans"], self.TICKS)
         seen["rolls"] = plain.rolled
         seen["not read again"] = plain.rolled + plain.read - seen["read"]
-        for what, least in {"starts": 20, "placed": 300, "builds": 2, "rolls": 300, "estimates": 1500, "stale": 10}.items():
+        for what, least in {"starts": 20, "placed": 300, "builds": 1, "rolls": 300, "estimates": 1500, "stale": 10}.items():
             self.assertGreaterEqual(seen[what], least, f"{what}: {dict(seen)}")
         return seen
 

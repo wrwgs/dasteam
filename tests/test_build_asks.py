@@ -10,6 +10,7 @@ a build whose own run made no outputs is asked for nowhere: an `always` shard af
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import sys
@@ -23,9 +24,11 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
     CandidateShard,
     Accounts,
+    AgedHold,
     History,
     PlanResult,
     RunningShardView,
+    WorkerView,
     instance_id,
     pack_id,
     plan,
@@ -120,8 +123,8 @@ class TestAskWhenTheOutputsBind(unittest.TestCase):
 
 
 class TestReplayCost(unittest.TestCase):
-    """The host comparison adds the replay a placement would still have to ask for, so a build once
-    asked for holds the shards that wait for it (docs/scheduling.md, "Placement")."""
+    """The host comparison charges `JOIN_GAIN_S` for a placement that would still have to ask for a
+    build, so a build once asked for holds the shards that wait for it (docs/scheduling.md, "Placement")."""
 
     @staticmethod
     def _at(home_s: float, *rows: dict[str, Any], jobs: list[dict[str, Any]] | None = None,
@@ -139,14 +142,15 @@ class TestReplayCost(unittest.TestCase):
     def _row(state: str) -> dict[str, Any]:
         return {"build_id": "B", "host": "mac2", "state": state, "run": instance_id("B", "mac2")}
 
-    def test_a_new_replay_must_save_more_than_it_takes(self) -> None:
-        # mac2 would finish T0 in 230 s, 70 s sooner than the coordinator, by 200 s of replay.
-        res = self._at(270.0)
+    def test_a_new_build_must_save_more_than_its_charge(self) -> None:
+        # mac2 would finish T0 in 230 s, its 200 s build there included, 20 s sooner than the coordinator.
+        res = self._at(220.0)
         placed = res.placed[("j", "T0")]
         self.assertEqual((placed["host"], placed["finish_s"], placed["replay_s"]),
-                         (COORDINATOR, {COORDINATOR: 300.0, "mac2": 230.0}, {"mac2": 200.0}))
+                         (COORDINATOR, {COORDINATOR: 250.0, "mac2": 230.0}, {"mac2": 200.0}))
         self.assertEqual((res.host_builds, res.wanted), ([], set()))
-        self.assertEqual(self._at(450.0).host_builds, [("j", "B", "mac2")])
+        # 40 s sooner: the build's own time, which the start there waits for, is not charged again.
+        self.assertEqual(self._at(240.0).host_builds, [("j", "B", "mac2")])
 
     def test_a_build_asked_for_or_running_keeps_the_placement(self) -> None:
         # The same loads once B was asked for on mac2, or runs there: the shard stays, B is still wanted.
@@ -154,7 +158,7 @@ class TestReplayCost(unittest.TestCase):
                                pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
                                expected_s=200.0, worker="mac2")
         for state, running in (("pending", None), ("running", [run])):
-            res = self._at(270.0, self._row(state), mac2=running)
+            res = self._at(220.0, self._row(state), mac2=running)
             self.assertEqual(res.placed[("j", "T0")]["host"], "mac2", state)
             self.assertNotIn("replay_s", res.placed[("j", "T0")], state)
             self.assertEqual((res.host_builds, res.wanted), ([], {("j", "B", "mac2")}), state)
@@ -176,14 +180,14 @@ class TestReplayCost(unittest.TestCase):
             res = self._at(home_s, *rows, planned={key: last})
             return res.replans, res.replans_other
 
-        res = self._at(270.0)
+        res = self._at(220.0)
         self.assertEqual((res.replans, res.replans_other), ([], {}))  # planned nowhere before
-        self.assertEqual(moves(270.0, COORDINATOR), ([], {}))
+        self.assertEqual(moves(220.0, COORDINATOR), ([], {}))
         # B is done on the coordinator, not on mac2: neither way is a build asked for or running left.
         self.assertEqual(moves(450.0, COORDINATOR), ([], {"cpu": 1}))
-        self.assertEqual(moves(270.0, "mac2"), ([], {"replay": 1}))
-        self.assertEqual(moves(270.0, "mac2", self._row("failed")), ([], {"host-build-failed": 1}))
-        self.assertEqual(moves(270.0, "away"), ([], {"gone": 1}))
+        self.assertEqual(moves(220.0, "mac2"), ([], {"replay": 1}))
+        self.assertEqual(moves(220.0, "mac2", self._row("failed")), ([], {"host-build-failed": 1}))
+        self.assertEqual(moves(220.0, "away"), ([], {"gone": 1}))
 
     def test_a_move_from_an_asked_or_running_build_is_named_though_the_new_host_has_it(self) -> None:
         key = ("j", "T0")
@@ -566,7 +570,9 @@ class TestFrontierBuildAsks(unittest.TestCase):
 
 class TestStartedChainStickiness(unittest.TestCase):
     """Cause 2 (#6105): keep started build chains on `built U started` hosts unless every started
-    host is lost, and prefer a host with a pending build on an exact `finish_s` tie."""
+    host is lost or a host without the chain finishes the shard sooner by more than `JOIN_GAIN_S`, and
+    prefer a host with a pending build on an exact `finish_s` tie. In the dips here the unbuilt host
+    is ahead by 20 s."""
 
     @staticmethod
     def _chain_job(*, build_hosts: list[dict[str, Any]], shards_extra: list[dict[str, Any]] | None = None,
@@ -595,7 +601,7 @@ class TestStartedChainStickiness(unittest.TestCase):
                         writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
                         started_at=NOW - 5.0, expected_s=20.0, worker="h1",
                     ),
-                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                    *_running("h1", 2, ends_in_s=60.0, cores=1.0),
                 ]),
             ),
             (
@@ -607,7 +613,7 @@ class TestStartedChainStickiness(unittest.TestCase):
                         writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
                         started_at=NOW - 50.0, expected_s=20.0, worker="h1",
                     ),
-                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                    *_running("h1", 2, ends_in_s=60.0, cores=1.0),
                 ], backpressure="cpu_throttled"),
             ),
             (
@@ -619,7 +625,7 @@ class TestStartedChainStickiness(unittest.TestCase):
                         writes=[], pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0,
                         started_at=NOW - 5.0, expected_s=20.0, worker="h1",
                     ),
-                    *_running("h1", 2, ends_in_s=180.0, cores=1.0),
+                    *_running("h1", 2, ends_in_s=60.0, cores=1.0),
                 ]),
             ),
         ):
@@ -642,8 +648,8 @@ class TestStartedChainStickiness(unittest.TestCase):
         # B1 is done on h1 (via=None), B2 still needed; h1 dips below idle unbuilt h2
         # (both via services_busy budget collapse and via cpu_throttled backpressure).
         for label, h1_view in (
-            ("budget_collapse", _view("h1", 1.0, _running("h1", 3, ends_in_s=180.0, cores=1.0))),
-            ("cpu_throttled", _view("h1", 16.0, _running("h1", 2, ends_in_s=180.0, cores=1.0), backpressure="cpu_throttled")),
+            ("budget_collapse", _view("h1", 1.0, _running("h1", 3, ends_in_s=60.0, cores=1.0))),
+            ("cpu_throttled", _view("h1", 16.0, _running("h1", 2, ends_in_s=60.0, cores=1.0), backpressure="cpu_throttled")),
         ):
             with self.subTest(case=label):
                 job = self._chain_job(
@@ -671,7 +677,7 @@ class TestStartedChainStickiness(unittest.TestCase):
             started_at=NOW - 100.0, expected_s=10.0, worker="h1",
         )
         workers = [
-            _view("h1", 1.0, [overrunning, *_running("h1", 2, ends_in_s=180.0, cores=1.0)]),
+            _view("h1", 1.0, [overrunning, *_running("h1", 2, ends_in_s=30.0, cores=1.0)]),
             _view("h2", 16.0),
         ]
         res = TestFrontierBuildAsks._plan_raw([job], workers)
@@ -697,7 +703,7 @@ class TestStartedChainStickiness(unittest.TestCase):
             started_at=NOW - 5.0, expected_s=20.0, worker="h1",
         )
         workers = [
-            _view("h1", 1.0, [b2_rv, *_running("h1", 2, ends_in_s=180.0, cores=1.0)]),
+            _view("h1", 1.0, [b2_rv, *_running("h1", 2, ends_in_s=40.0, cores=1.0)]),
             _view("h2", 16.0),
         ]
         res = TestFrontierBuildAsks._plan_raw([job], workers)
@@ -831,6 +837,13 @@ class TestStartedChainStickiness(unittest.TestCase):
         self.assertEqual(res_tie.host_builds, [])
         self.assertEqual(res_tie.wanted, {("j", "B1", "h1")})
 
+        # The same with B2 after B1, still to be asked for on both, so that both are charged for a new build.
+        chain = self._chain_job(build_hosts=[{"build_id": "B1", "host": "h1", "state": "pending", "run": b1_i, "via": None}],
+                                shards_extra=[{"shard_id": b1_i, "instance_of": "B1", "state": "ready", "ready_at": 900.0}])
+        res_chain = TestFrontierBuildAsks._plan_raw([chain], workers_tie)
+        self.assertEqual(res_chain.placed[("j", "T")]["finish_s"], {"h1": 55.0, "h2": 55.0})
+        self.assertEqual(res_chain.placed[("j", "T")]["host"], "h1")
+
         # When h1 is genuinely slower (full for 60 s -> finish_s 75.0 > 35.0), T moves to h2.
         workers_slow = [
             _view("h1", 8.0, _running("h1", 8, ends_in_s=60.0)),
@@ -845,6 +858,80 @@ class TestStartedChainStickiness(unittest.TestCase):
         no_build_job = _job("j2", [_spec("T0", expected_s=15.0)])
         res_plain = TestFrontierBuildAsks._plan_raw([no_build_job], workers_tie)
         self.assertEqual(res_plain.placed[("j2", "T0")]["host"], "h2")
+
+
+class TestIdleHostJoinsAChain(unittest.TestCase):
+    """A host with none of a started chain takes its shards once it finishes them sooner, its builds
+    there included, by more than `JOIN_GAIN_S`: an idle machine beside long tails is not left idle."""
+
+    BUILT, IDLE = ("h1", "h2", "h3"), "idle"
+
+    def _backlog_plan(self, n: int, *, there: int = 3, idle: WorkerView | None = None, build_s: float = 160.0,
+                      busy_s: float = 0.0, more: tuple[WorkerView, ...] = (), **kw: Any) -> PlanResult:
+        """`n` shards of 30 s need B2, after B1 (`build_s` each). The first `there` of `BUILT` (16 cores each)
+        have both, the others B1 alone, with nothing running or asked for, and all three are full for `busy_s`;
+        `idle` (32 cores) has neither."""
+        specs = [{**_spec("B1", kind="build", expected_s=build_s, writes=[f"{WS}/out1"]), "bound_outputs": True},
+                 {**_spec("B2", kind="build", expected_s=build_s, writes=[f"{WS}/out2"], after=["B1"]), "bound_outputs": True},
+                 *(_spec(f"T{i}", after=["B2"]) for i in range(n))]
+        job = _job("j", specs, states={"B1": "done", "B2": "done"})
+        job["build_hosts"] = [{"build_id": b, "host": h, "state": "done", "run": b if h == "h1" else instance_id(b, h)}
+                              for i, h in enumerate(self.BUILT) for b in ("B1", "B2") if b == "B1" or i < there]
+        workers = [*(_view(h, 16.0, _running(h, 16 if busy_s else 0, ends_in_s=busy_s)) for h in self.BUILT),
+                   idle or _view(self.IDLE, 32.0), *more]
+        return plan(jobs=[job], running=[r for w in workers for r in w.running], accounts=Accounts(), history=History(),
+                    cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers, **kw)
+
+    def _on(self, res: PlanResult) -> dict[str, int]:
+        return dict(collections.Counter(res.placed[key]["host"] for key in res.placed if key[1].startswith("T")))
+
+    def test_an_idle_host_takes_part_of_a_long_backlog(self) -> None:
+        # The builds are there on three hosts, or on one with the others at a finished part of the chain,
+        # which holds that chain started with nothing in flight. 1,000 shards of 30 s keep the three busy
+        # for 10 minutes; the idle host has made both builds in half of that.
+        for there in (3, 1):
+            with self.subTest(there=there):
+                res = self._backlog_plan(1000, there=there)
+                self.assertGreater(self._on(res).get(self.IDLE, 0), 100)
+                self.assertIn(("j", "B1", self.IDLE), res.host_builds)
+
+    def test_no_shard_moves_for_a_gain_under_the_margin(self) -> None:
+        # The three hosts are full for 240 s: they finish the shard in 270 s. The idle one makes both
+        # builds first and finishes it in 2 x `build_s` + 30 s: 20 s, 30 s or 40 s sooner.
+        for there in (3, 1, 0):
+            for build_s, moved in ((110.0, False), (105.0, False), (100.0, True)):
+                with self.subTest(there=there, build_s=build_s):
+                    if there == 3 and build_s == 105.0:
+                        continue  # no chain only started: at exactly the margin the free cores decide
+                    res = self._backlog_plan(1, there=there, busy_s=240.0, build_s=build_s)
+                    self.assertEqual(res.placed[("j", "T0")]["finish_s"]["h1"], 270.0)
+                    self.assertEqual(self._on(res).get(self.IDLE, 0) > 0, moved)
+                    self.assertEqual(res.host_builds, [("j", "B1", self.IDLE)] if moved else [])
+
+    def test_a_host_that_never_takes_the_shard_never_joins(self) -> None:
+        # Too little memory for the shard even when empty; pressure from outside with nothing running there.
+        for label, idle in (("memory", _view(self.IDLE, 32.0, avail_room_gib=0.2)),
+                            ("floor", _view(self.IDLE, 32.0, backpressure="cpu_throttled"))):
+            for there in (3, 1):
+                with self.subTest(case=label, there=there):
+                    res = self._backlog_plan(1000, there=there, idle=idle)
+                    self.assertEqual(self._on(res).get(self.IDLE, 0), 0)
+                    self.assertFalse([a for a in res.host_builds if a[2] == self.IDLE])
+
+    def test_the_shard_room_is_held_for_stays_though_a_host_would_join(self) -> None:
+        free = self._backlog_plan(1000, there=1)
+        key = max((k for k in free.placed if free.placed[k]["host"] == self.IDLE), key=lambda k: int(k[1][1:]))
+        held = self._backlog_plan(1000, there=1, last_hold=AgedHold(*key, "h1", NOW, NOW))
+        self.assertEqual(held.placed[key]["host"], "h1")
+
+    def test_a_move_between_hosts_that_join_is_not_logged_as_barred(self) -> None:
+        # Both hosts without the chain finish the shard far sooner than the others; the one it was planned on
+        # is full for longer than the other makes the builds.
+        idle = _view(self.IDLE, 32.0, _running(self.IDLE, 32, ends_in_s=500.0))
+        res = self._backlog_plan(1, there=1, busy_s=2000.0, idle=idle, more=(_view("idle2", 32.0),),
+                                 planned={("j", "T0"): self.IDLE})
+        self.assertEqual(res.placed[("j", "T0")]["host"], "idle2")
+        self.assertEqual(res.replans_other, {"cpu": 1})
 
 
 if __name__ == "__main__":
