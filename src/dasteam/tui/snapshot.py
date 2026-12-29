@@ -303,7 +303,7 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
         for k in ("host", "machine", "cores_effective", "cpu_busy_pct", "runq", "busy_cores",
               "mem_used_gib", "mem_total_gib", "mem_slab_gib", "mem_kernel_slab_gib", "disk_free_bytes", "disk_total_bytes", "disk_summary",
               "swap_out_mib_s",
-              "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
+              "throttled_cores", "queue_priv_gib", "mem_headroom_gib", "thermal"):
             if state.get(k) is not None:
                 entry[k] = state[k]
         if entry.get("containment") is None and state.get("containment") is not None:
