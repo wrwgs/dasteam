@@ -541,7 +541,7 @@ const ctx = {
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
-vm.runInContext(process.env.PAGE_JS, ctx);
+vm.runInContext(require("fs").readFileSync(process.env.PAGE_JS_PATH, "utf8"), ctx);
 
 function makeCard() {
   const sent = [];
@@ -641,8 +641,11 @@ function makeCard() {
 }
 console.log("OK");
 """
-        env = dict(os.environ, PAGE_JS=js_src)
-        res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            js_path = Path(tmpdir) / "page.js"
+            js_path.write_text(js_src, encoding="utf-8")
+            env = dict(os.environ, PAGE_JS_PATH=str(js_path))
+            res = subprocess.run(["node", "-"], input=harness, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("OK", res.stdout)
 
