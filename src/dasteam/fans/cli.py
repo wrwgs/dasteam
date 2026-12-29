@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """`dasteam fans`: talk to this machine's fan service over its socket (`run`), or, with `--host`, read
-and set another machine's fans through the store and its worker (`run_host`); docs/fans.md."""
+and set or withdraw another machine's setting through the store and its worker (`run_host`); docs/fans.md.
+`clear` always goes through the store, here without `--host` for this machine's name."""
 
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ def add_parser(sub: Any) -> None:
     pc = cmds.add_parser("curve", help="replace a profile's points: here until the service restarts, with --host for good")
     pc.add_argument("profile")
     pc.add_argument("points", nargs="+", metavar="C:DUTY", help="for example 45:35 65:40 80:55 87:100")
+    cmds.add_parser("clear", help="withdraw the team's setting of this machine (or of --host): its config profile and "
+                    "its own commands hold again; the service keeps its current profile until it restarts")
     ph = cmds.add_parser("hold", help="keep one fan at a duty for a time, then return to the curve; for tuning, "
                         "on the machine itself only (no --host)")
     ph.add_argument("channel")
@@ -127,7 +130,7 @@ def _report(host: str, states: list[dict[str, Any]]) -> dict[str, Any]:
                    + (", ".join(s["machine"] for s in states) or "none"))
 
 
-def _host_status(host: str, state: dict[str, Any], now: float) -> str:
+def _host_status(host: str, state: dict[str, Any], now: float, has_setting: bool) -> str:
     fans = state["fans"]
     if fans is None:
         raise ServiceUnavailable(f"{host} has no fan service (docs/fans.md)")
@@ -136,7 +139,9 @@ def _host_status(host: str, state: dict[str, Any], now: float) -> str:
     if fans["running"] is None:
         raise ServiceUnavailable(f"{host}: {fans['error']}")
     lines = [render_status(fans, now)]
-    if fans.get("refused"):
+    if not has_setting:  # the worker's `wanted` may be older than a clear, by up to its read interval
+        lines.append("no team setting")
+    elif fans.get("refused"):
         lines.append(f"not in effect: {fans['refused']}")
     elif fans.get("wanted") and fans["wanted"] != fans["profile"]:
         lines.append(f"not in effect yet: profile {fans['wanted']}")
@@ -153,7 +158,14 @@ def run_host(args: argparse.Namespace, store: Any) -> int:
         raise UsageError(f"{cmd} works only on the machine itself: run `dasteam fans {cmd}` on {host}, without --host")
     if cmd == "status":
         state, now = _report(host, store.fan_states()), time.time()
-        print(json.dumps(state, indent=2) if args.json else _host_status(host, state, now))
+        print(json.dumps(state, indent=2) if args.json else
+              _host_status(host, state, now, store.fan_setting(machine=host) is not None))
+        return 0
+    if cmd == "clear":
+        was = store.clear_fan_setting(machine=host)
+        print(json.dumps(was, indent=2) if args.json else
+              f"{host}: the team's setting is withdrawn; the service keeps its profile until it restarts" if was else
+              f"{host}: no team setting")
         return 0
     if cmd == "profile":
         setting, what = store.set_fan_setting(machine=host, profile=args.name), f"profile {args.name}"

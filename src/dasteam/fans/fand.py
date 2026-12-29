@@ -135,6 +135,7 @@ class Hwmon:
     def __init__(self, root: str | Path = DEFAULT_HWMON_ROOT) -> None:
         self.root = Path(root)
         self._found: dict[tuple[str, str | None], Path] = {}
+        self._resolved: dict[tuple[str, str | None, str], Path] = {}  # files found in a chip's directory
 
     def chips(self) -> list[tuple[str, str, Path]]:
         """(chip name, device name, directory) of every chip, in the kernel's order."""
@@ -168,8 +169,21 @@ class Hwmon:
         return hits[0][1]
 
     def forget(self, chip: str, device: str | None = None) -> None:
-        """Look the chip up again next time: its driver may have been loaded anew."""
+        """Look the chip up again next time, and every file found in its directory (`resolve`): its
+        driver may have been loaded anew."""
         self._found.pop((chip, device), None)
+        for key in [k for k in self._resolved if k[:2] == (chip, device)]:
+            del self._resolved[key]
+
+    def resolve(self, chip: str, device: str | None, what: str, find: Callable[[Path], Path]) -> Path:
+        """The file `find(directory of the chip)` names, looked up once: a steady control step then lists
+        no directory. It is looked up again after `forget` of the chip, which every failed read does.
+        A `find` that raises remembers nothing."""
+        key = (chip, device, what)
+        path = self._resolved.get(key)
+        if path is None:
+            path = self._resolved[key] = find(self.find(chip, device))
+        return path
 
     def read_int(self, path: Path) -> int:
         """The number in `path`; raises `OSError`, also for a file that holds no number."""
@@ -617,6 +631,7 @@ class Channel:
         self.pwm: int | None = None  # as read back
         self.accepted: int | None = None  # what `pwm` read right after the last write
         self.other_writer_until: float | None = None
+        self.other_writer_saw = ""  # the values of the latest step that found another writer
         self.mode = "monitor"  # monitor, curve, hold, firmware or full
         self.hold: tuple[float, float] | None = None  # (duty, end on the monotonic clock)
         self.stalled = False
@@ -711,9 +726,11 @@ class Service:
     # The control step
 
     def _temp_file(self) -> Path:
-        d = self.hw.find(self.cfg.temp_chip, self.cfg.temp_device)
         if self.cfg.temp_input is not None:
-            return d / f"temp{self.cfg.temp_input}_input"
+            return self.hw.find(self.cfg.temp_chip, self.cfg.temp_device) / f"temp{self.cfg.temp_input}_input"
+        return self.hw.resolve(self.cfg.temp_chip, self.cfg.temp_device, f"temp:{self.cfg.temp_label}", self._labelled_temp)
+
+    def _labelled_temp(self, d: Path) -> Path:
         for no in _numbers(d, r"temp(\d+)_label"):
             try:
                 if (d / f"temp{no}_label").read_text(encoding="utf-8", errors="replace").strip() == self.cfg.temp_label:
@@ -840,8 +857,11 @@ class Service:
         disturb each other, and only the machine's owner can stop the other one."""
         if ch.accepted is not None and mode is not None and (mode != MODE_MANUAL or ch.pwm not in (None, ch.accepted)):
             ch.other_writer_until = now + WRITER_HOLD_S
+            # The three values compared above, so that a false positive can be told from a writer.
+            ch.other_writer_saw = f"mode={mode} pwm_read={ch.pwm} accepted={ch.accepted}"
         seen = ch.other_writer_until is not None and now < ch.other_writer_until
-        self._alert(f"writer:{ch.cfg.name}", "another program changes this fan" if seen else None, safety=False)
+        self._alert(f"writer:{ch.cfg.name}",
+                    f"another program changes this fan ({ch.other_writer_saw})" if seen else None, safety=False)
 
     def _to_firmware(self, ch: Channel, mode: int | None) -> None:
         assert ch.ref is not None
