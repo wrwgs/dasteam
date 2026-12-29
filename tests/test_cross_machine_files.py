@@ -361,6 +361,36 @@ class TestCrossMachineFileBridgeAndProxy(unittest.TestCase):
         code, _, _ = self.dash_get(f"/file/machine-a?{q}", with_token=False)
         self.assertEqual(code, 403)
 
+    def test_terminal_file_and_raw_report_in_read_root(self) -> None:
+        outside_txt = self.outside_dir / "outside.txt"
+        outside_txt.write_text("outside text\n", encoding="utf-8")
+        outside_png = self.outside_dir / "outside.png"
+        outside_png.write_bytes(PNG_1X1)
+        inside_png = self.member_cwd / "shot.png"
+        inside_png.write_bytes(PNG_1X1)
+
+        # Text files via /term/alpha/Ada/file:
+        q_in = urllib.parse.urlencode({"path": "plan.md"})
+        code, _, body = self.dash_get(f"/term/alpha/Ada/file?{q_in}")
+        self.assertEqual(code, 200, body)
+        self.assertIs(json.loads(body).get("in_read_root"), True)
+
+        q_out = urllib.parse.urlencode({"path": str(outside_txt)})
+        code, _, body = self.dash_get(f"/term/alpha/Ada/file?{q_out}")
+        self.assertEqual(code, 200, body)
+        self.assertIs(json.loads(body).get("in_read_root"), False)
+
+        # Images via /term/alpha/Ada/raw:
+        q_img_in = urllib.parse.urlencode({"path": "shot.png"})
+        code, hdrs, _ = self.dash_get(f"/term/alpha/Ada/raw?{q_img_in}")
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("X-File-In-Read-Root"), "1")
+
+        q_img_out = urllib.parse.urlencode({"path": str(outside_png)})
+        code, hdrs, _ = self.dash_get(f"/term/alpha/Ada/raw?{q_img_out}")
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("X-File-In-Read-Root"), "0")
+
     def test_live_etag_304_and_200_on_disk_change(self) -> None:
         target = self.member_cwd / "plan.md"
         q = urllib.parse.urlencode({"path": str(target)})
