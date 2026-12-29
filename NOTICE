@@ -18,9 +18,9 @@ xterm.js (@xterm/xterm), version 5.5.0 (xterm.js, xterm.css)
   Copyright (c) 2019, The xterm.js authors
   License: MIT (LICENSE-xterm.txt)
 
-@xterm/addon-web-links (addon-web-links.js)
-  Its version, copyright holder and license text are not recorded in the
-  repository; LICENSE-xterm.txt names only @xterm/xterm and @xterm/addon-fit.
+@xterm/addon-web-links, version 0.11.0 (addon-web-links.js)
+  Copyright (c) 2017, The xterm.js authors
+  License: MIT (LICENSE-xterm.txt)
 
 markdown-it, version 14.3.4 (markdown-it.js)
   Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin
@@ -32,7 +32,7 @@ highlight.js, version 11.13.0 (highlight.js)
 
 DOMPurify, version 3.5.1 (purify.js)
   Copyright (c) Cure53 and other contributors
-  License: Apache-2.0 or MPL-2.0 (LICENSE-dompurify.txt holds the Apache-2.0 text)
+  License: Apache-2.0 or MPL-2.0; used here under Apache-2.0 (LICENSE-dompurify.txt holds the Apache-2.0 text)
 
 Colour palettes adapted from published sources are attributed in
 docs/dashboard.md, section "Palette sources and licenses".

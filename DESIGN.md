@@ -215,7 +215,7 @@ Details: [docs/monitor.md](docs/monitor.md), [docs/dashboard.md](docs/dashboard.
 | The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
 | The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `daemon/roles.py` |
 | `managed_session_exited` | `daemon/monitor.py` |
-| The relay, the terminal cards, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
+| The relay, the terminal cards, xterm.js 5.5.0 with its fit (0.10.0) and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt` with a part for each package), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
 
 Details the design left open, as built:
 
