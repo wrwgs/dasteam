@@ -1527,6 +1527,9 @@ def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, sr
 
 # The least a shard waits for a build whose outputs are not on its host (`_Placement._ready_s`).
 NOT_THERE_S = 1.0
+# What a host is charged beside the finish of a shard there while a build the shard needs is still to be
+# asked for there (`_Placement.run`): a second build is worth its time, but not for a passing dip.
+JOIN_GAIN_S = 30.0
 # The work placed on a host and not started, in seconds of the whole host, from which a shard that only
 # that host may run joins its tail, and how many shards of a tail are simulated at a time (`_Placement`).
 TAIL_S = 600.0
@@ -4244,16 +4247,16 @@ class _Placement:
     # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
     # It finishes at start + its predicted duration there; once a job's build chain has started
     # (`running` or `done`, excluding shared-key rows) on an eligible host that can still finish
-    # it, a shard needing that chain chooses only among `built + started` hosts unless every
-    # started host is lost. The least finish wins; an exact tie goes first to a host with a
+    # it, a shard needing that chain chooses among `built + started` hosts, and a host with none of
+    # it joins them when, charged (below), it would still finish the shard sooner than each of them.
+    # The least finish wins; an exact tie goes first to a host with a
     # `pending` build of the chain, then to the host with more remaining free cores (cpu_avail
     # less cores placed earlier in this pass).
-    # To the finish the comparison adds the replay the placement would still have to ask for there:
-    # the predicted time of each build the shard needs that h neither has nor runs nor was asked for
-    # (`_ready_s`), beside the wait for it that the start may hold already: a replay takes the
-    # host's time as well as the shard's. So a host without the builds must finish the shard sooner by
-    # more than it would replay, and once they are asked for the charge is gone: the placement stands
-    # until another host is ahead by as much.
+    # To the finish the comparison adds `JOIN_GAIN_S` on a host where a build the shard needs is still
+    # to be asked for: one h neither has nor runs nor was asked for (`_ready_s`). Its start waits for
+    # the builds already, so their time is not charged again: a build made twice costs less than a
+    # host that stands idle. Once they are asked for the charge is gone: the placement stands until
+    # another host is ahead by as much.
     # Nothing else is kept: an unstarted shard is placed again, next tick or in its turn (`run`), a
     # started one never moves.
     # But the shard room is held for (`_Plan._aged_hold`) stays on the host it is held on, whatever the
@@ -4818,9 +4821,10 @@ class _Placement:
         """Why `c`, last placed on `last`, is now placed on `host`, for the log: `gone` (`last` is
         offline or may not run it), `host-build-failed` (a build it needs failed there), `mem-never`
         (its memory does not fit there), `builds-elsewhere` (its builds have started on other hosts,
-        not there); else what its start there waits for: `cpu`, `host-build`, `mem` or `floor` (a
-        writer, backpressure, an exclusive shard); `replay` when it would finish there no later than
-        on `host`, but for the replay it would ask for; `sooner` when it could start there at once."""
+        not there, and it would not finish there sooner by `JOIN_GAIN_S`); else what its start there
+        waits for: `cpu`, `host-build`, `mem` or `floor` (a writer, backpressure, an exclusive shard);
+        `replay` when it would finish there no later than on `host`, but for the charge of a build to
+        ask for (`JOIN_GAIN_S`); `sooner` when it could start there at once."""
         if last not in options:
             return "gone"
         start_s, run_s, ready_s, _ = options[last]
@@ -5063,6 +5067,7 @@ class _Placement:
             if any(v[1] == math.inf for v in options.values()):  # not where its memory does not fit
                 pick_from = [w for w in hosts if options[w.host][1] != math.inf] or hosts
             pending_hosts: set[str] = set()
+            newcomers: list[_WorkerState] = []  # they join `pick_from` by their gain
             if need:
                 built: list[_WorkerState] = []
                 started: list[_WorkerState] = []
@@ -5076,29 +5081,43 @@ class _Placement:
                         built.append(w)
                     elif on.started:
                         started.append(w)
+                    else:
+                        newcomers.append(w)
                 if started:
                     pick_from = built + started
+                else:
+                    newcomers = []  # all hosts are in `pick_from`
             holder = self.plan.holder
             if holder.last is not None and key == (holder.last.job_id, holder.last.shard_id):
                 holder.lost_why = self._hold_lost_why(c, holder.last.host, options)
                 if holder.lost_why is None:
-                    pick_from = [self.workers_by_host[holder.last.host]]
+                    pick_from, newcomers = [self.workers_by_host[holder.last.host]], []
                     holder.others = [w for w in hosts if w.host != holder.last.host and options[w.host][2] <= 0.0]
             while True:
-                cost = {h: v[0] + v[1] + replay[h] for h, v in options.items()}
-                best = self._best(pick_from, cost, pending_hosts)
-                if in_tail or not self.tails.get(best.host):
+                # The start waits for the builds already: the charge is no second price of them.
+                finish = {h: v[0] + v[1] for h, v in options.items()}
+                cost = {h: f + (JOIN_GAIN_S if replay[h] > 0.0 else 0.0) for h, f in finish.items()}
+                soonest = min(pick_from, key=lambda w: finish[w.host])
+                may_take = pick_from + [w for w in newcomers if cost[w.host] < finish[soonest.host]]
+                best = self._best(may_take, cost, pending_hosts)
+                if in_tail:
                     break
+                bound = best
+                if not self.tails.get(best.host):
+                    # Exact, but a host ahead of it may be kept out by a finish that is a lower bound.
+                    if all(cost[w.host] > cost[best.host] for w in newcomers) or not self.tails.get(soonest.host):
+                        break
+                    bound = soonest
                 # The least cost is a lower bound: simulate more of the tail there, until another
                 # host is ahead of the bound or it is exact.
-                self._simulate(best, TAIL_STEP)
-                options[best.host] = self._option(best, c, *options[best.host][2:])
+                self._simulate(bound, TAIL_STEP)
+                options[bound.host] = self._option(bound, c, *options[bound.host][2:])
             start_s, run_s, ready_s, missing = options[best.host]
             last = self.planned.get(key)
             if last is not None and last != best.host:
                 if last in options and self.tails.get(last):  # the log names what its start there waits for
                     options[last] = self._option(self.workers_by_host[last], c, *options[last][2:], exact=True)
-                why = self._left_why(c, last, best.host, options, pick_from)
+                why = self._left_why(c, last, best.host, options, may_take)
                 if self._leaves_build(c, last):
                     self.plan.res.replans.append((*key, last, best.host, why))
                 else:

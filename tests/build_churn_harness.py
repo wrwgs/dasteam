@@ -697,7 +697,7 @@ def scenario_s3(sched: Any = default_scheduler) -> dict[str, Any]:
     def workers_fn(tick: int, now: float) -> tuple[list[Any], list[Any]]:
         if tick < 6:
             w1_run = make_running(
-                sched, "w1", 6, ends_in_s=max(5.0, 35.0 - tick * 5.0), cores=2.1, now=now, prefix="w1bg",
+                sched, "w1", 6, ends_in_s=max(5.0, 55.0 - tick * 5.0), cores=2.1, now=now, prefix="w1bg",
             )
             w1_bp = "cpu_throttled"
         else:
@@ -771,7 +771,8 @@ def scenario_s5(sched: Any = default_scheduler) -> dict[str, Any]:
     Ticks 0-1: w1 and w3 are saturated while w2 is idle, so T places on w2 and asks + starts B1@w2.
     Ticks 2-15: unbuilt w1 and w3 become idle while w2 suffers alternating `services_busy` budget
     collapses (cpu_budget=1.0 with running work) and `cpu_throttled` backpressure dips beside
-    normal recovery ticks as the 5-build chain progresses.
+    normal recovery ticks as the 5-build chain progresses. In a dip T would finish 110 s from now on
+    w2 and in 90 s on w1 or w3: sooner, but by less than the 30 s a new build is charged.
     Before Cause 2: T repeatedly flips off w2 onto unbuilt w1/w3, asking and withdrawing builds there.
     With Cause 2: 0 flips off w2, 0 withdrawals, and 0 asks on unbuilt w1/w3.
     """
@@ -794,11 +795,11 @@ def scenario_s5(sched: Any = default_scheduler) -> dict[str, Any]:
             w3_run = []
             if tick in (2, 5, 9, 13):
                 # services_busy / outside_busy collapses cpu_budget while background shards run
-                w2_run = make_running(sched, "w2", 3, ends_in_s=180.0, cores=1.0, now=now, prefix="w2bg")
+                w2_run = make_running(sched, "w2", 3, ends_in_s=95.0, cores=1.0, now=now, prefix="w2bg")
                 w2_budget, w2_bp = 1.0, None
             elif tick in (3, 7, 11):
                 # cpu_throttled backpressure while shards run (finish < inf)
-                w2_run = make_running(sched, "w2", 3, ends_in_s=180.0, cores=1.0, now=now, prefix="w2bg")
+                w2_run = make_running(sched, "w2", 3, ends_in_s=95.0, cores=1.0, now=now, prefix="w2bg")
                 w2_budget, w2_bp = 12.0, "cpu_throttled"
             else:
                 w2_run = []
@@ -860,7 +861,7 @@ def scenario_trace(
     j_direct = make_job(
         "j_direct",
         [
-            make_spec("BD", kind="build", expected_s=15.0, bound_outputs=True),
+            make_spec("BD", kind="build", expected_s=10.0, bound_outputs=True),
             make_spec("Td", after=["BD"], expected_s=15.0),
         ],
         done_on={"BD": "w2"},
@@ -871,7 +872,7 @@ def scenario_trace(
         "k:Tc": 12.0,
         "k:BF": 60.0,
         "k:Tf": 15.0,
-        "k:BD": 15.0,
+        "k:BD": 10.0,
         "k:Td": 15.0,
         "queue-archive:pack": 4.0,
         "queue-archive:fetch": 4.0,
