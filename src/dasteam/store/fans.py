@@ -56,6 +56,20 @@ class FansMixin:
         with self._tx(write=False) as conn:  # type: ignore[attr-defined]
             return _setting(conn, machine)
 
+    def clear_fan_setting(self, machine: str) -> dict[str, Any] | None:
+        """Withdraw the team's setting of `machine` (`set_fan_setting`): its worker then applies nothing,
+        and the machine's config profile and its own commands hold again. The service keeps the profile
+        it has now until it restarts. Only the key of `machine` goes. Returns the setting that was there,
+        None when there was none. NotFound for a machine that has neither a worker nor a setting."""
+        with self._tx(write=True) as conn:  # type: ignore[attr-defined]
+            value = _setting(conn, machine)
+            if value is None:
+                if machine not in _reports(conn):
+                    raise NotFound(f"no worker reports from a machine called {machine!r}")
+                return None
+            conn.execute("DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (NO_QUEUE, _setting_key(machine)))
+            return value
+
     def set_fan_setting(self, machine: str, profile: str | None = None,
                         curve: dict[str, Any] | None = None) -> dict[str, Any]:
         """Set the fan `profile` of `machine`, or the points of one of its profiles (`curve`:

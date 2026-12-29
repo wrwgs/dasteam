@@ -23,6 +23,7 @@ from .install import START
 SOCKET_ENV = "DASTEAM_FAN_SOCKET"  # the socket of a service whose config names another path
 TIMEOUT_S = 5.0
 HEARTBEAT_TIMEOUT_S = 1.0  # a heartbeat does not wait longer for a service that hangs
+SETTING_READ_S = 10.0  # the store's setting is read at most this often; a change takes up to this long
 
 
 class NotRunning(ServiceUnavailable):
@@ -77,10 +78,15 @@ class FanLink:
         self._trouble: str | None = None  # the last one logged; a new one is logged once
         # By profile, the points last sent and what the service made of them (it clamps to its limits).
         self._sent: dict[str, tuple[list[list[float]], list[list[float]]]] = {}
+        # The setting last read (None: there was none) and when; between reads it is what the heartbeats apply.
+        self._setting: dict[str, Any] | None = None
+        self._read_at: float | None = None
 
     def poll(self, now: float, setting: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
         """The `fans` block of the worker's state, after the store's `setting` (read only when the
-        service controls fans) is applied where it differs from what the service reports:
+        service controls fans, and at most every `SETTING_READ_S`; in between, the last one read holds,
+        so a service that restarted still gets it) is applied where it differs from what the service
+        reports:
 
         - None: this machine has no fan service;
         - `{"running": False, "since"}`: it has the service's config, and nothing listens;
@@ -104,7 +110,7 @@ class FanLink:
             want: dict[str, Any] = {}
             refused: list[str] = []
             if status["mode"] == "control":
-                want = self._read(setting) or {}
+                want = self._read(now, setting) or {}
                 refused = self._apply(status, want)
             out = {
                 "running": True,
@@ -128,11 +134,17 @@ class FanLink:
         self._note(out.get("refused"))
         return out
 
-    def _read(self, setting: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
+    def _read(self, now: float, setting: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
+        """The store's setting as of the last read, read again when `SETTING_READ_S` has passed (or the
+        clock went back). A read that fails leaves the last one and is tried again at the next heartbeat."""
+        if self._read_at is not None and 0 <= now - self._read_at < SETTING_READ_S:
+            return self._setting
         try:
-            return setting()
+            self._setting = setting()
         except UnknownMethod:  # a store server older than this worker, until its restart
-            return None
+            self._setting = None
+        self._read_at = now
+        return self._setting
 
     def _failed(self, error: str) -> dict[str, Any]:
         self._note(error)

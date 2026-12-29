@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -382,6 +383,22 @@ class TestSafetyRules(Case):
         self.run_for(s, 64)
         self.assertEqual(s.alerts, {})
 
+    def test_the_writer_alert_carries_the_values_it_compared(self) -> None:
+        s = self.settled()
+        want = self.tree.get("pwm1")
+        self.tree.set("pwm1_enable", BOARD)  # the mode changed
+        s.tick()
+        self.assertEqual(s.alerts["writer:cpu"],
+                         f"another program changes this fan (mode={BOARD} pwm_read={want} accepted={want})")
+        self.assertEqual([m for m in self.logged if m.startswith("writer:cpu")], [f"writer:cpu: {s.alerts['writer:cpu']}"])
+        self.run_for(s, 64)
+        self.assertEqual(s.alerts, {})
+        want = self.tree.get("pwm1")
+        self.tree.set("pwm1", 99)  # the duty differs from what was accepted
+        s.tick()
+        self.assertEqual(s.alerts["writer:cpu"],
+                         f"another program changes this fan (mode={fand.MODE_MANUAL} pwm_read=99 accepted={want})")
+
     def test_a_driver_that_rounds_is_not_another_writer(self) -> None:
         write = self.tree.write_int
         with mock.patch.object(self.tree, "write_int", lambda p, v: write(p, v if p.name.endswith("enable") else v // 8 * 8)):
@@ -396,6 +413,101 @@ class TestSafetyRules(Case):
             self.logged.clear()
             self.service().tick()
             self.assertEqual(len([m for m in self.logged if m.startswith("cpu: already in manual mode")]), expected)
+
+
+class Listings:
+    """Counts the directory listings and the file reads of a stretch of control steps."""
+
+    def __init__(self) -> None:
+        self.listed: list[str] = []
+        self.read: list[str] = []
+
+    @contextlib.contextmanager
+    def counting(self) -> Any:
+        iterdir, read_text = Path.iterdir, Path.read_text
+
+        def counted_iterdir(path: Path) -> Any:
+            self.listed.append(path.name)
+            return iterdir(path)
+
+        def counted_read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            self.read.append(path.name)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "iterdir", counted_iterdir), mock.patch.object(Path, "read_text", counted_read_text):
+            yield self
+
+
+class TestSteadyStep(Case):
+    """A steady control step reads the files it needs and lists no directory, also when the config
+    selects the temperature by label (one lookup, until a read fails)."""
+
+    def test_a_steady_step_reads_one_temperature_file_and_lists_nothing(self) -> None:
+        s = self.service()
+        s.tick()
+        self.now += 2
+        with Listings().counting() as seen:
+            for _ in range(5):
+                s.tick()
+                self.now += 2
+        self.assertEqual(seen.listed, [])
+        self.assertEqual([n for n in seen.read if n.startswith("temp")], ["temp1_input"] * 5)  # one a step, no label
+        self.assertEqual(s.raw, 50.0)
+
+    def test_after_a_failed_read_the_next_step_looks_the_label_up_again(self) -> None:
+        s = self.service()
+        s.tick()
+        (self.tree.root / "hwmon0" / "temp1_input").unlink()
+        self.now += 2
+        s.tick()
+        self.assertIsNone(s.raw)
+        self.assertIn("blind", s.alerts)
+        self.tree.set("temp1_input", 61000, "hwmon0")
+        self.now += 2
+        with Listings().counting() as seen:
+            s.tick()
+        self.assertEqual(s.raw, 61.0)
+        self.assertIsNone(s.alerts.get("blind"))
+        self.assertIn("hwmon0", seen.listed)
+        self.assertIn("temp1_label", seen.read)
+
+    def test_a_chip_directory_that_is_replaced_is_found_again(self) -> None:
+        s = self.service()
+        s.tick()
+        shutil.rmtree(self.tree.root / "hwmon0")  # the driver is loaded anew, its sensors numbered differently
+        self.tree.chip("hwmon5", "cputemp", temp1_label="Tdie", temp1_input=40000, temp2_label="Tctl", temp2_input=70000)
+        self.now += 2
+        s.tick()
+        self.assertIsNone(s.raw)
+        self.now += 2
+        s.tick()
+        self.assertEqual(s.raw, 70.0)
+        self.assertIsNone(s.alerts.get("blind"))
+        self.now += 2
+        with Listings().counting() as seen:
+            s.tick()
+        self.assertEqual((s.raw, seen.listed), (70.0, []))
+
+    def test_a_failing_channel_does_not_make_the_temperature_look_up_its_label_again(self) -> None:
+        s = self.service()
+        s.tick()
+        (self.tree.root / "hwmon3" / "fan1_input").unlink()  # each step forgets the chip of the channel
+        self.now += 2
+        with Listings().counting() as seen:
+            for _ in range(3):
+                s.tick()
+                self.now += 2
+        self.assertEqual(s.raw, 50.0)
+        self.assertNotIn("hwmon0", seen.listed)
+        self.assertNotIn("temp1_label", seen.read)
+
+    def test_a_temperature_chosen_by_number_lists_nothing_either(self) -> None:
+        s = self.service(CONFIG.replace('label = "Tctl"', "input = 1"))
+        s.tick()
+        self.now += 2
+        with Listings().counting() as seen:
+            s.tick()
+        self.assertEqual((seen.listed, s.raw), ([], 50.0))
 
 
 class TestFailedWrites(Case):

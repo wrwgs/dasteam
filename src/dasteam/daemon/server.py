@@ -46,6 +46,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "fan_states",
     "fan_setting",
     "set_fan_setting",
+    "clear_fan_setting",
     "list_attempt_files",
     "lock_holders",
     "wal_bytes",

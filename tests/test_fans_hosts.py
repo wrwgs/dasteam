@@ -166,7 +166,89 @@ class TestLink(_Service):
             self.assertRegex(fans["refused"], "^curve gone: no such profile")
             self.assertEqual(fans["profile"], "other")
         self.assertEqual([s for s in self.said if "gone" in s], [fans["refused"]])
-        self.assertNotIn("refused", self.poll({"profile": "other", "curves": {}}) or {})
+        self.assertNotIn("refused", self.poll({"profile": "other", "curves": {}}, now=100.0 + client.SETTING_READ_S) or {})
+
+    def test_the_setting_is_read_once_per_interval_and_a_change_or_a_clear_is_applied_at_the_next_read(self) -> None:
+        service = self.serve()
+        every = client.SETTING_READ_S
+        self.assertEqual(every, 10.0)
+        current: dict[str, Any] | None = None
+        reads: list[float] = []
+        clock = 100.0
+
+        def read() -> dict[str, Any] | None:
+            reads.append(clock)
+            return current
+
+        def beat(at: float) -> dict[str, Any] | None:
+            nonlocal clock
+            clock = at
+            return self.link.poll(at, read)
+
+        for at in (100.0, 102.0, 104.0, 106.0, 108.0, 109.9):  # one window: one read
+            beat(at)
+        self.assertEqual(reads, [100.0])
+        current = {"profile": "other", "curves": {}}  # set during the window
+        fans = beat(110.0)  # the first read after it
+        self.assertEqual(reads, [100.0, 110.0])
+        assert fans is not None
+        self.assertEqual((fans["profile"], fans["wanted"], service.profile), ("other", "other", "other"))
+        self.assertEqual(self.sent(), [{"cmd": "profile", "name": "other"}])
+        service.profile = "test"  # a restart inside the window: the setting read last is applied again
+        fans = beat(112.0)
+        assert fans is not None
+        self.assertEqual((fans["profile"], reads), ("other", [100.0, 110.0]))
+        self.assertEqual(self.sent(), [{"cmd": "profile", "name": "other"}])
+        current = None  # cleared during the window: still the setting until the next read
+        beat(114.0)
+        self.assertEqual(reads, [100.0, 110.0])
+        fans = beat(120.0)
+        self.assertEqual(reads, [100.0, 110.0, 120.0])
+        assert fans is not None
+        self.assertNotIn("wanted", fans)
+        self.assertEqual(self.sent(), [])
+        service.profile = "test"  # the service restarts after the clear: nothing is applied again
+        for at in (122.0, 124.0, 130.0, 140.0):
+            fans = beat(at)
+            assert fans is not None
+            self.assertEqual(fans["profile"], "test")
+            self.assertNotIn("wanted", fans)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(reads, [100.0, 110.0, 120.0, 130.0, 140.0])
+
+    def test_a_service_that_keeps_the_profile_after_a_clear_is_left_alone(self) -> None:
+        service = self.serve()
+        self.poll({"profile": "other", "curves": {}}, now=100.0)
+        self.sent()
+        for at in (110.0, 120.0, 130.0):
+            fans = self.poll(None, now=at)
+            assert fans is not None
+            self.assertEqual((fans["profile"], service.profile), ("other", "other"))  # not reset, not set again
+            self.assertNotIn("wanted", fans)
+        self.assertEqual(self.sent(), [])
+
+    def test_a_read_that_fails_is_tried_again_at_the_next_heartbeat_and_a_clock_that_goes_back_reads(self) -> None:
+        self.serve()
+        reads: list[float] = []
+        broken = True
+
+        def read() -> dict[str, Any] | None:
+            reads.append(1.0)
+            if broken:
+                raise client.ServiceUnavailable("store down")
+            return {"profile": "other", "curves": {}}
+
+        fans = self.link.poll(100.0, read)
+        assert fans is not None
+        self.assertEqual((fans["running"], fans["error"]), (None, "store down"))
+        broken = False
+        fans = self.link.poll(102.0, read)  # not 10 s later
+        assert fans is not None
+        self.assertEqual((len(reads), fans["profile"]), (2, "other"))
+        self.link.poll(103.0, read)
+        self.assertEqual(len(reads), 2)
+        self.link.poll(50.0, read)  # the clock went back: not 'recently read' for a long time
+        self.assertEqual(len(reads), 3)
 
     def test_a_monitor_only_service_gets_no_setting(self) -> None:
         self.serve("".join(CONFIG.replace("pwm = 1\n", "").replace("pwm = 2\n", "")
@@ -264,7 +346,8 @@ class TestWorker(_Service):
         self.assertEqual(len(state["fans"]["channels"]), 2)
         self.assertEqual(worker.store.fan_states()[0]["fans"], state["fans"])
         worker.store.set_fan_setting(machine="box", profile="other")
-        self.assertEqual(worker.tick()["fans"]["profile"], "other")
+        with mock.patch("dasteam.queue.worker.now_ts", return_value=now_ts() + client.SETTING_READ_S):
+            self.assertEqual(worker.tick()["fans"]["profile"], "other")
         worker.tick()
         self.assertEqual(self.sent(), [{"cmd": "profile", "name": "other"}])
 
@@ -377,6 +460,37 @@ class TestStore(_Store):
         self.store.forget_machine("crate")
         self.assertIsNone(self.store.fan_setting("crate"))
 
+    def test_a_clear_withdraws_the_setting_of_that_machine_alone(self) -> None:
+        self.publish("box", report())
+        self.publish("crate", report())
+        self.store.set_fan_setting("box", profile="loud")
+        self.store.set_fan_setting("crate", profile="loud")
+        before = self.store.fan_states()
+        self.assertEqual((self.store.clear_fan_setting("box") or {})["profile"], "loud")
+        self.assertIsNone(self.store.fan_setting("box"))
+        self.assertEqual((self.store.fan_setting("crate") or {})["profile"], "loud")
+        self.assertEqual(self.store.fan_states(), before)  # its worker's report stays
+        self.assertIsNone(self.store.clear_fan_setting("box"))  # nothing to withdraw, and no error
+        self.store.set_fan_setting("box", profile="quiet")  # a new setting starts empty: no curve of the old one
+        self.assertEqual((self.store.fan_setting("box") or {})["curves"], {})
+
+    def test_a_clear_of_a_machine_nobody_knows_is_refused(self) -> None:
+        self.publish("box", report())
+        with self.assertRaisesRegex(NotFound, "no worker reports from a machine called 'nobody'"):
+            self.store.clear_fan_setting("nobody")
+        self.assertIsNone(self.store.clear_fan_setting("box"))  # known, without a setting
+
+    def test_a_clear_after_a_rename_is_of_the_new_name(self) -> None:
+        self.publish("box", report())
+        self.store.set_fan_setting("box", profile="loud")
+        self.publish("box", report(), age=3600)
+        self.store.rename_machine("box", "crate", now_ts())
+        with self.assertRaises(NotFound):
+            self.store.clear_fan_setting("box")
+        self.assertEqual((self.store.fan_setting("crate") or {})["profile"], "loud")
+        self.assertEqual((self.store.clear_fan_setting("crate") or {})["profile"], "loud")
+        self.assertIsNone(self.store.fan_setting("crate"))
+
     def test_the_methods_answer_over_the_store_server(self) -> None:
         self.publish("box", report())
         server, _ = start_daemon(self.cfg, host="127.0.0.1", port=0, token="tok")
@@ -388,6 +502,9 @@ class TestStore(_Store):
             remote.config.daemon_token = "tok"
             remote.set_fan_setting(machine="box", profile="loud")
             self.assertEqual(remote.fan_setting(machine="box"), self.store.fan_setting("box"))
+            self.assertEqual((remote.clear_fan_setting(machine="box") or {})["profile"], "loud")
+            self.assertIsNone(self.store.fan_setting("box"))
+            remote.set_fan_setting(machine="box", profile="loud")
             self.assertEqual(remote.fan_states(), self.store.fan_states())
         finally:
             server.shutdown()
@@ -404,6 +521,7 @@ class TestCommand(_Store):
 
     def test_status_of_another_machine(self) -> None:
         self.publish("box", report(wanted="loud", alerts=[{"kind": "stall", "channel": "case", "detail": "0 rpm"}]))
+        self.store.set_fan_setting("box", profile="loud")
         status, text = self.cli("--host", "box", "status")
         self.assertEqual(status, 0)
         self.assertIn("profile quiet  cputemp/Tctl 61 C", text)
@@ -437,6 +555,41 @@ class TestCommand(_Store):
         got = self.store.fan_setting("box") or {}
         self.assertEqual((got["profile"], got["curves"]), ("loud", {"quiet": [[45, 35], [87, 100]]}))
         self.assertEqual(self.cli("--host", "box", "profile", "none")[0], 64)
+
+    def test_a_clear_withdraws_the_setting_and_status_says_so(self) -> None:
+        self.publish("box", report(wanted="loud"))
+        self.publish("crate", report())
+        self.store.set_fan_setting("box", profile="loud")
+        self.store.set_fan_setting("crate", profile="loud")
+        self.assertNotIn("no team setting", self.cli("--host", "box", "status")[1])
+        status, text = self.cli("--host", "box", "clear")
+        self.assertEqual((status, text.partition(";")[0]), (0, "box: the team's setting is withdrawn"))
+        self.assertIn("the service keeps its profile until it restarts", text)
+        self.assertIsNone(self.store.fan_setting("box"))
+        self.assertEqual((self.store.fan_setting("crate") or {})["profile"], "loud")
+        status, text = self.cli("--host", "box", "status")  # the worker's `wanted` is older than the clear
+        self.assertEqual(status, 0)
+        self.assertTrue(text.endswith("\nno team setting\n"), text)
+        self.assertNotIn("not in effect", text)
+        self.assertEqual(self.cli("--host", "box", "clear"), (0, "box: no team setting\n"))
+        status, text = self.cli("--host", "nobody", "clear")
+        self.assertEqual(status, 64)
+        self.assertIn("no worker reports from a machine called 'nobody'", text)
+
+    def test_a_clear_without_host_is_of_this_machine(self) -> None:
+        (self.home / "config.toml").write_text('[machine]\nname = "box"\n[web]\nas = "Wolf"\n', encoding="utf-8")
+        self.publish("box", report())
+        self.publish("crate", report())
+        self.store.set_fan_setting("box", profile="loud")
+        self.store.set_fan_setting("crate", profile="loud")
+        status, text = self.cli("--socket", str(self.home / "none.sock"), "clear")  # no service is asked
+        self.assertEqual((status, text.partition(";")[0]), (0, "box: the team's setting is withdrawn"))
+        self.assertIsNone(self.store.fan_setting("box"))
+        self.assertEqual((self.store.fan_setting("crate") or {})["profile"], "loud")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_cli(["--home", str(self.home), "--json", "fans", "clear"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), None)
 
     def test_hold_and_probe_stay_on_the_machine(self) -> None:
         self.publish("box", report())
