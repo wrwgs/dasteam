@@ -363,6 +363,19 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 #card .mfree { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
 .mslab::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; background: var(--slab); }
 #card .machine-details :is(.kv dd, .hist div) { overflow-wrap: normal; }
+#card .mtherm { margin: 8px 0 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+#card .mtherm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+#card .mtherm-title { font-size: 10.5px; font-weight: 650; letter-spacing: .5px; text-transform: uppercase; color: var(--muted); }
+#card .mtherm-tabs { display: inline-flex; gap: 2px; }
+#card .mtherm-tab { border: 1px solid var(--line); background: none; color: var(--muted); font: inherit; font-size: 10.5px;
+  padding: 1px 6px; border-radius: 4px; cursor: pointer; }
+#card .mtherm-tab.on { border-color: var(--accent); color: var(--accent); background: var(--chip); font-weight: 600; }
+#card .mtherm-tab:disabled { opacity: .45; cursor: default; }
+#card .mtherm-svg { display: block; width: 100%; max-width: 460px; height: auto; }
+#card .mtherm-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 3px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+#card .mtherm-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+#card .mtherm-sw { width: 8px; height: 2.5px; border-radius: 2px; display: inline-block; }
+#card .mtherm-sw.area { height: 7px; opacity: .45; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -2953,7 +2966,239 @@ function machineCard(w) {
       j.mem_gib != null ? gib(j.mem_gib) : null].filter(x => x != null && x !== "").join(" · ");
     return el("div", {}, nameToken(j.id), j.label, j.label != null && j.label !== "" && specs ? " · " : null, valueToken(specs));
   })) : null;
-  return el("div", { class: "machine-details" }, head, workerChipMeasures(w), rows, jobs);
+  return el("div", { class: "machine-details" }, head, workerChipMeasures(w), thermalCurves(w), rows, jobs);
+}
+
+const THERMAL_WIN = {};
+const THERMAL_FAN_COLORS = ["--cyan", "--accent", "--green", "--slab"];
+
+function thermalHasData(win) {
+  if (!win || typeof win !== "object") return false;
+  const has = arr => Array.isArray(arr) && arr.some(v => v != null && Number.isFinite(v));
+  if (has(win.cpu) || has(win.gpu)) return true;
+  if (win.fans && typeof win.fans === "object") {
+    return Object.values(win.fans).some(has);
+  }
+  return false;
+}
+
+function thermalLast(arr) {
+  if (!Array.isArray(arr)) return null;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    if (arr[i] != null && Number.isFinite(arr[i])) return arr[i];
+  }
+  return null;
+}
+
+function thermalCurves(w) {
+  if (w.online === false || !w.thermal || typeof w.thermal !== "object") return null;
+  const th = w.thermal;
+  const avail = ["h1", "h24"].filter(k => thermalHasData(th[k]));
+  if (!avail.length) return null;
+
+  const machineKey = `${w.queue}:${w.name}`;
+  const activeKey = avail.includes(THERMAL_WIN[machineKey]) ? THERMAL_WIN[machineKey] : avail[0];
+  const win = th[activeKey];
+  const nowInfo = th.now && typeof th.now === "object" ? th.now : {};
+
+  const ns = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs = {}) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) if (v != null) node.setAttribute(k, String(v));
+    return node;
+  };
+
+  const fanNames = Object.keys(win.fans || {}).filter(name =>
+    Array.isArray(win.fans[name]) && win.fans[name].some(v => v != null && v > 0));
+  const hasTemp = (Array.isArray(win.cpu) && win.cpu.some(v => v != null)) ||
+                  (Array.isArray(win.gpu) && win.gpu.some(v => v != null));
+  const hasFans = fanNames.length > 0;
+  const loadArr = Array.isArray(win.load) ? win.load : [];
+  const hasLoad = loadArr.some(v => v != null);
+
+  const n = Math.max(
+    Array.isArray(win.cpu) ? win.cpu.length : 0,
+    Array.isArray(win.gpu) ? win.gpu.length : 0,
+    loadArr.length,
+    ...fanNames.map(name => win.fans[name].length),
+    1
+  );
+
+  const W = 460, padL = 40, padR = 8, plotW = W - padL - padR;
+  const panelH = 52, gap = 14, padT = 6, padB = 16;
+  const panels = (hasTemp ? 1 : 0) + (hasFans ? 1 : 0);
+  const H = padT + panels * panelH + Math.max(0, panels - 1) * gap + padB;
+  const svg = svgEl("svg", {
+    class: "mtherm-svg",
+    width: W,
+    height: H,
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": `${w.name}: temperature and fan curves (${activeKey === "h24" ? "24 h" : "1 h"})`,
+  });
+
+  // A slot sits at its own time on an axis that ends at the payload's time: a short history
+  // (every worker restart empties it) fills only the right part of the window.
+  const span = activeKey === "h24" ? 86400 : 3600;
+  const from = th.t - span;
+  const timeOf = i => win.t0 + i * win.step;
+  const xAt = i => padL + Math.min(1, (timeOf(i) - from) / span) * plotW;
+
+  const drawLoadArea = (yTop, pH) => {
+    if (!hasLoad) return;
+    const pts = [];
+    const flush = () => {
+      if (!pts.length) return;
+      const base = yTop + pH;
+      const d = `M ${pts[0][0].toFixed(1)} ${base.toFixed(1)} ` +
+        pts.map(p => `L ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ") +
+        ` L ${pts[pts.length - 1][0].toFixed(1)} ${base.toFixed(1)} Z`;
+      svg.append(svgEl("path", {
+        d,
+        style: "fill:color-mix(in srgb, var(--muted) 16%, transparent);stroke:none",
+      }));
+      pts.length = 0;
+    };
+    for (let i = 0; i < loadArr.length; i++) {
+      const v = loadArr[i];
+      if (v == null || !Number.isFinite(v) || timeOf(i) < from) { flush(); continue; }
+      const y = yTop + pH - (Math.max(0, Math.min(100, v)) / 100) * (pH - 2);
+      pts.push([xAt(i), y]);
+    }
+    flush();
+  };
+
+  const drawLine = (values, yTop, pH, yMin, yMax, colorVar) => {
+    if (!Array.isArray(values)) return;
+    const span = Math.max(1, yMax - yMin);
+    const yAt = v => yTop + pH - ((Math.max(yMin, Math.min(yMax, v)) - yMin) / span) * (pH - 2) - 1;
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const pts = run.length === 1 ? [[Math.max(padL, run[0][0] - 2), run[0][1]], [Math.min(W - padR, run[0][0] + 2), run[0][1]]] : run;
+      svg.append(svgEl("polyline", {
+        points: pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "),
+        style: `fill:none;stroke:var(${colorVar});stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round`,
+      }));
+      run = [];
+    };
+    values.forEach((v, i) => {
+      if (v == null || !Number.isFinite(v) || timeOf(i) < from) flush();
+      else run.push([xAt(i), yAt(v)]);
+    });
+    flush();
+  };
+
+  const drawFrame = (yTop, pH, yMin, yMax, unit) => {
+    svg.append(svgEl("line", { x1: padL, x2: W - padR, y1: yTop, y2: yTop, style: "stroke:var(--line);stroke-width:0.8" }));
+    svg.append(svgEl("line", { x1: padL, x2: W - padR, y1: yTop + pH, y2: yTop + pH, style: "stroke:var(--line);stroke-width:0.8" }));
+    const lblAttrs = { x: padL - 4, "text-anchor": "end", "font-size": 9, style: "fill:var(--muted);font-family:var(--mono)" };
+    const topTxt = svgEl("text", { ...lblAttrs, y: yTop + 8 });
+    topTxt.textContent = `${Math.round(yMax)}${unit}`;
+    const botTxt = svgEl("text", { ...lblAttrs, y: yTop + pH - 1 });
+    botTxt.textContent = `${Math.round(yMin)}${unit}`;
+    svg.append(topTxt, botTxt);
+  };
+
+  let curY = padT;
+  const legendItems = [];
+
+  if (hasTemp) {
+    const tVals = [...(win.cpu || []), ...(win.gpu || [])].filter(v => v != null && Number.isFinite(v));
+    const tMin = Math.floor(Math.min(...tVals) / 5) * 5 - 5;
+    const tMax = Math.ceil(Math.max(...tVals) / 5) * 5 + 5;
+    drawLoadArea(curY, panelH);
+    drawFrame(curY, panelH, Math.max(0, tMin), Math.max(tMin + 10, tMax), "°C");
+    if (Array.isArray(win.gpu) && win.gpu.some(v => v != null)) {
+      drawLine(win.gpu, curY, panelH, Math.max(0, tMin), Math.max(tMin + 10, tMax), "--yellow");
+      const gv = nowInfo.gpu ?? thermalLast(win.gpu);
+      legendItems.push(["--yellow", `GPU ${gv != null ? gv + "°C" : ""}`.trim(), false]);
+    }
+    if (Array.isArray(win.cpu) && win.cpu.some(v => v != null)) {
+      drawLine(win.cpu, curY, panelH, Math.max(0, tMin), Math.max(tMin + 10, tMax), "--red");
+      const cv = nowInfo.cpu ?? thermalLast(win.cpu);
+      legendItems.unshift(["--red", `CPU ${cv != null ? cv + "°C" : ""}`.trim(), false]);
+    }
+    curY += panelH + gap;
+  }
+
+  if (hasFans) {
+    const fVals = fanNames.flatMap(name => win.fans[name]).filter(v => v != null && Number.isFinite(v));
+    const fMin = Math.max(0, Math.floor(Math.min(...fVals) / 100) * 100 - 100);
+    const fMax = Math.max(fMin + 200, Math.ceil(Math.max(...fVals) / 100) * 100 + 100);
+    drawLoadArea(curY, panelH);
+    drawFrame(curY, panelH, fMin, fMax, "");
+    const unitHint = svgEl("text", { x: padL - 4, y: curY + panelH / 2 + 3, "text-anchor": "end", "font-size": 8, style: "fill:var(--faint);font-family:var(--mono)" });
+    unitHint.textContent = "rpm";
+    svg.append(unitHint);
+    fanNames.forEach((name, idx) => {
+      const colorVar = THERMAL_FAN_COLORS[idx % THERMAL_FAN_COLORS.length];
+      drawLine(win.fans[name], curY, panelH, fMin, fMax, colorVar);
+      const fv = (nowInfo.fans && nowInfo.fans[name] != null) ? nowInfo.fans[name] : thermalLast(win.fans[name]);
+      legendItems.push([colorVar, `${name} ${fv != null ? fv + " rpm" : ""}`.trim(), false]);
+    });
+    curY += panelH + gap;
+  }
+
+  if (hasLoad) {
+    const lv = nowInfo.load != null ? nowInfo.load : thermalLast(loadArr);
+    legendItems.push(["--muted", `load ${lv != null ? lv + "%" : ""}`.trim(), true]);
+  }
+
+  // Shared time axis labels.
+  const axisY = H - 3;
+  const xLabels = activeKey === "h24" ? ["-24h", "-12h", "now"] : ["-1h", "-30m", "now"];
+  const xCoords = [padL, padL + plotW / 2, W - padR];
+  const anchors = ["start", "middle", "end"];
+  xLabels.forEach((txt, i) => {
+    const node = svgEl("text", {
+      x: xCoords[i],
+      y: axisY,
+      "text-anchor": anchors[i],
+      "font-size": 9,
+      style: "fill:var(--muted);font-family:var(--mono)",
+    });
+    node.textContent = txt;
+    svg.append(node);
+  });
+
+  const switchWin = nextKey => ev => {
+    ev.stopPropagation();
+    THERMAL_WIN[machineKey] = nextKey;
+    const host = ev.currentTarget.closest(".mtherm");
+    const fresh = thermalCurves(w);
+    if (host && fresh) host.replaceWith(fresh);
+  };
+
+  const tabs = el("div", { class: "mtherm-tabs", role: "tablist", "aria-label": "Thermal history range" },
+    ["h1", "h24"].map(k => el("button", {
+      type: "button",
+      role: "tab",
+      class: "mtherm-tab" + (activeKey === k ? " on" : ""),
+      "aria-selected": activeKey === k ? "true" : "false",
+      disabled: !avail.includes(k),
+      text: k === "h24" ? "24 h" : "1 h",
+      onclick: avail.includes(k) ? switchWin(k) : null,
+    }))
+  );
+
+  const legend = el("div", { class: "mtherm-legend" },
+    legendItems.map(([colorVar, text, isArea]) =>
+      el("span", { class: "mtherm-item" },
+        el("i", { class: "mtherm-sw" + (isArea ? " area" : ""), style: `background:var(${colorVar})` }),
+        text
+      )
+    )
+  );
+
+  return el("div", { class: "mtherm" },
+    el("div", { class: "mtherm-head" },
+      el("span", { class: "mtherm-title", text: "Thermal & fans" }),
+      tabs
+    ),
+    svg,
+    legend
+  );
 }
 
 const MEM_WORDS = { services: "Services", local: "Servers", rest: "Rest", slab: "Slab", free: "Free" };

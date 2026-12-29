@@ -37,6 +37,7 @@ from ..platform.containment import ContainmentBackend, backend_for_unit, select_
 from ..platform.metrics import (DiskSpace, HostSampler, boot_id, cpu_seconds_readable, machine_metric_fields,
                                 mapped_file_sample, platform_id, process_table)
 from ..platform.process import started as process_started
+from ..platform.thermal import ThermalHistory
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
@@ -222,6 +223,7 @@ class QueueWorker:
         self._trash_thread: threading.Thread | None = None
 
         self.sampler = HostSampler()
+        self.thermal = ThermalHistory()
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> its runner, for a unit this worker started: the attempt runs while it does, since
@@ -1171,6 +1173,9 @@ class QueueWorker:
         speed = self._speed.result()
         if speed is not None:  # its timeout factor's input (`speed.py`); absent until measured
             state["bench_s"], state["bench_at"], state["bench_identity"] = speed
+        thermal = self.thermal.record(now, load_pct=metrics.cpu_busy_pct)
+        if thermal is not None:
+            state["thermal"] = thermal
         self._receipts_published.intersection_update(self._receipts)
         publish_at = now_ts()
         for tok, rec in self._receipts.items():
