@@ -295,8 +295,12 @@ def _render_mission_section(
     return full_text, short_text
 
 
-def _render_rules_section(store: Any, topic: str, *, short: bool = False) -> tuple[str, str]:
-    """Return `(preferred_text, shortened_text)` for `5. Team rules`."""
+def render_team_rules(store: Any, topic: str, *, short: bool = False) -> tuple[str, str]:
+    """Return `(preferred_text, shortened_text)` of a team's active rules, or two empty strings.
+
+    The one rendering of the rules for a fresh context: section 5 of the standing context and
+    `msg brief` both print it.
+    """
     if not topic:
         return "", ""
     try:
@@ -314,11 +318,26 @@ def _render_rules_section(store: Any, topic: str, *, short: bool = False) -> tup
         lines.append(f"- #{r['rule_num']}{meta}: {r['text']}")
     body = "\n".join(lines)
     preview = _short_preview(body)
-    short_text = f"5. Team rules ({len(rules)}):\n{preview}\nRead full: `msg team rules`"
+    short_text = f"Team rules ({len(rules)}):\n{preview}\nRead full: `msg team rules`"
     if short or len(body) >= TEAM_RULES_INLINE_LIMIT:
         return short_text, short_text
-    full_text = f"5. Team rules ({len(rules)}):\n{body}"
+    full_text = f"Team rules ({len(rules)}):\n{body}"
     return full_text, short_text
+
+
+def render_team_mission_line(store: Any, topic: str) -> str:
+    """The mission in one line with the command that prints it: its first line that is no Markdown
+    heading (a heading only names the document), or `""` without a mission."""
+    try:
+        mission = store.get_team_mission(topic=topic)
+    except Exception:
+        return ""
+    body = str((mission or {}).get("body") or "").strip()
+    if not body:
+        return ""
+    text = "\n".join(ln for ln in body.splitlines() if not re.match(r"\s*#{1,6}\s", ln))
+    line = _short_preview(text, max_lines=1) or _short_preview(body, max_lines=1)
+    return f"Team mission (v{mission['version']}): {line.strip()} (`msg team mission`)"
 
 
 def find_project_rule_files(cwd: str | Path | None = None) -> list[str]:
@@ -588,7 +607,10 @@ def build_restore_block(
                     short=short_docs,
                 )
             elif part == "rules":
-                rules_full, rules_short = _render_rules_section(store, primary_topic, short=short_docs)
+                rules_full, rules_short = (
+                    f"5. {text}" if text else ""
+                    for text in render_team_rules(store, primary_topic, short=short_docs)
+                )
             elif part == "project":
                 project_text = _render_project_section(effective_cwd)
             elif part == "tasks":

@@ -28,7 +28,7 @@ from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..adapters.transcript import agy_session_model_effort, codex_session_model_effort
 from ..config import DasteamConfig, load_config
-from ..compaction import build_restore_block, open_store_fast
+from ..compaction import build_restore_block, open_store_fast, render_team_mission_line, render_team_rules
 from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..levels import EFFORTS, level_fields
 from ..managed.team import join_refusal
@@ -302,15 +302,17 @@ def _brief_args(args: argparse.Namespace) -> dict[str, str]:
 SHELL_RULE = ("One purpose per shell call. `rm` alone in its call, with absolute paths, never after `cd`. "
               "A script goes in a file that you run, not inline.")
 
-# A sub-agent starts with a fresh context: the rules are in the skills, not in its brief.
+# A sub-agent starts with a fresh context: how to work is in the skills; its brief holds the task,
+# the team's mission and its rules.
 LOAD_FIRST = ("**Before anything else, load the `team` skill, and the skill of the repository you work in "
               "when it has one**: with the Skill tool, or by reading its SKILL.md. The rules are there; "
               "this brief holds your task.")
 
 
 def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
-    """The brief of a task, as the text its owner starts from: the task and its brief fields,
-    for a sub-agent (`<Parent>.<name>`) the worker card, then the project's cards."""
+    """The brief of a task, as the text its owner starts from: the task and its brief fields, the
+    mission (one line) and the rules of the task's team, for a sub-agent (`<Parent>.<name>`) the
+    worker card, then the project's cards."""
     t = store.get_task(task_id=task_id)
     if not t["owner"]:
         raise UsageError(f"task #{task_id} has no owner: assign it with `msg task update {task_id} --owner NAME`")
@@ -337,6 +339,8 @@ def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     lines += [f"- Tree: {brief['tree']}"] if brief.get("tree") else []
     lines += [f"- Checks: {brief['checks']}"] if brief.get("checks") else []
     lines += [f"- Result to: {result_to}", f"- Shell: {SHELL_RULE}"]
+    team_docs = [d for d in (render_team_mission_line(store, t["topic"]), render_team_rules(store, t["topic"])[0]) if d]
+    lines += ["", *team_docs] if team_docs else []
     if sub:
         card = (Path(__file__).parent / "worker_card.md").read_text(encoding="utf-8")
         scratch_s = f" under `{config.scratch_root}`" if config.scratch_root else ""
@@ -989,10 +993,9 @@ def _print_join_team_docs(store: Any, topic: str, *, is_sub: bool) -> None:
         if mission:
             print(f"  mission: `msg team mission` (v{mission['version']})")
     elif mission:
-        first_line = next((ln.strip() for ln in str(mission["body"]).splitlines() if ln.strip()), "")
-        if len(first_line) > 100:
-            first_line = first_line[:97] + "..."
-        print(f"  mission (v{mission['version']}): {first_line} (`msg team mission`)")
+        line = render_team_mission_line(store, topic)
+        if line:
+            print(f"  {line}")
     if rules:
         print(f"  rules: {len(rules)} active (`msg team rules`)")
 
