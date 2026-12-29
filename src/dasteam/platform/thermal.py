@@ -12,6 +12,7 @@ and no thermal state is published.
 from __future__ import annotations
 
 from collections import deque
+import math
 from pathlib import Path
 import re
 import time
@@ -290,6 +291,110 @@ class _WindowBuffer:
             out["load"] = [by_step.get(s, {}).get("load") for s in steps]
         return out
 
+    def load(self, data: Any, now: float) -> bool:
+        """Seed this buffer from a compact columnar window snapshot.
+
+        Validates all fields before mutating the buffer and drops slots outside
+        ``[cur_step - self.slots + 1, cur_step]``. Returns ``True`` when at
+        least one bucket was loaded.
+        """
+        if not isinstance(data, dict):
+            return False
+        step = data.get("step")
+        if type(step) is not int or step != self.step_s:
+            return False
+        t0 = data.get("t0")
+        if isinstance(t0, bool) or not isinstance(t0, (int, float)) or not math.isfinite(t0) or t0 < 0:
+            return False
+
+        def _valid_series(val: Any) -> list[int | None] | None:
+            if not isinstance(val, list):
+                return None
+            for item in val:
+                if item is not None and type(item) is not int:
+                    return None
+            return val
+
+        series_lengths: set[int] = set()
+        cpu_vals: list[int | None] | None = None
+        gpu_vals: list[int | None] | None = None
+        load_vals: list[int | None] | None = None
+        fans_map: dict[str, list[int | None]] | None = None
+
+        if "cpu" in data and data["cpu"] is not None:
+            cpu_vals = _valid_series(data["cpu"])
+            if cpu_vals is None:
+                return False
+            series_lengths.add(len(cpu_vals))
+        if "gpu" in data and data["gpu"] is not None:
+            gpu_vals = _valid_series(data["gpu"])
+            if gpu_vals is None:
+                return False
+            series_lengths.add(len(gpu_vals))
+        if "load" in data and data["load"] is not None:
+            load_vals = _valid_series(data["load"])
+            if load_vals is None:
+                return False
+            series_lengths.add(len(load_vals))
+        if "fans" in data and data["fans"] is not None:
+            raw_fans = data["fans"]
+            if not isinstance(raw_fans, dict):
+                return False
+            fans_map = {}
+            for name, vals in raw_fans.items():
+                if not isinstance(name, str) or not name:
+                    return False
+                parsed = _valid_series(vals)
+                if parsed is None:
+                    return False
+                fans_map[name] = parsed
+                series_lengths.add(len(parsed))
+
+        if len(series_lengths) != 1:
+            return False
+        n = next(iter(series_lengths))
+        if n <= 0:
+            return False
+
+        first_step = int(t0 // self.step_s)
+        cur_step = int(now // self.step_s)
+        min_step = cur_step - self.slots + 1
+
+        loaded: list[tuple[int, dict[str, int]]] = []
+        for i in range(n):
+            s = first_step + i
+            if s < min_step or s > cur_step:
+                continue
+            bucket: dict[str, int] = {}
+            if cpu_vals is not None and cpu_vals[i] is not None:
+                bucket["cpu"] = cpu_vals[i]
+            if gpu_vals is not None and gpu_vals[i] is not None:
+                bucket["gpu"] = gpu_vals[i]
+            if load_vals is not None and load_vals[i] is not None:
+                bucket["load"] = max(0, min(100, load_vals[i]))
+            if fans_map is not None:
+                for name, vals in fans_map.items():
+                    if vals[i] is not None:
+                        bucket[f"fan:{name}"] = vals[i]
+            if bucket:
+                loaded.append((s, bucket))
+
+        if not loaded:
+            return False
+
+        self._ring.clear()
+        self._cur_step = None
+        self._cur = {}
+        if loaded[-1][0] == cur_step:
+            for s, bucket in loaded[:-1]:
+                self._ring.append((s, bucket))
+            self._cur_step = cur_step
+            self._cur = {k: [float(v), 1.0] for k, v in loaded[-1][1].items()}
+        else:
+            for s, bucket in loaded:
+                self._ring.append((s, bucket))
+        return True
+
 
 class ThermalHistory:
     """Bounded 1 h (60s x 60) and 24 h (900s x 96) thermal & fan ring buffer."""
@@ -312,6 +417,44 @@ class ThermalHistory:
         self._has_sensors: bool | None = None
         self._h1 = _WindowBuffer(self.H1_STEP_S, self.H1_SLOTS)
         self._h24 = _WindowBuffer(self.H24_STEP_S, self.H24_SLOTS)
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: Any,
+        now: float | None = None,
+        hwmon_root: str | Path = DEFAULT_HWMON_ROOT,
+        *,
+        sample_interval_s: float = DEFAULT_SAMPLE_INTERVAL_S,
+    ) -> ThermalHistory:
+        """Build a ``ThermalHistory`` seeded from a previously published payload.
+
+        Drops slots older than each ring's window (relative to ``now``) and
+        returns an empty ``ThermalHistory`` on missing or malformed input.
+        """
+        hist = cls(hwmon_root=hwmon_root, sample_interval_s=sample_interval_s)
+        if not isinstance(payload, dict):
+            return hist
+        ts = time.time() if now is None else float(now)
+        if not math.isfinite(ts):
+            return hist
+        hist._h1.load(payload.get("h1"), ts)
+        hist._h24.load(payload.get("h24"), ts)
+        return hist
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any] | None:
+        """Return compact columnar window snapshots for ``h1``/``h24``, or ``None`` if empty."""
+        ts = time.time() if now is None else float(now)
+        h1 = self._h1.snapshot(ts)
+        h24 = self._h24.snapshot(ts)
+        if h1 is None and h24 is None:
+            return None
+        out: dict[str, Any] = {}
+        if h1 is not None:
+            out["h1"] = h1
+        if h24 is not None:
+            out["h24"] = h24
+        return out
 
     def record(
         self,

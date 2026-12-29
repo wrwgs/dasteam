@@ -223,7 +223,7 @@ class QueueWorker:
         self._trash_thread: threading.Thread | None = None
 
         self.sampler = HostSampler()
-        self.thermal = ThermalHistory()
+        self.thermal = self._load_thermal_history()
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> its runner, for a unit this worker started: the attempt runs while it does, since
@@ -283,6 +283,15 @@ class QueueWorker:
         # every 30 min until its end on a thread of its own; the last measurement is published in
         # the state (`bench_s`, `bench_at`, `bench_identity`).
         self._speed = SpeedProbe()
+
+    def _load_thermal_history(self) -> ThermalHistory:
+        try:
+            prev_state = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
+        except Exception:
+            return ThermalHistory()
+        if not isinstance(prev_state, dict):
+            return ThermalHistory()
+        return ThermalHistory.from_payload(prev_state.get("thermal"))
 
     def _acquire_lock(self) -> None:
         lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
