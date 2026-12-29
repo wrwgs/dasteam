@@ -79,7 +79,7 @@ class TestTmuxScreen(unittest.TestCase):
         tmux_src = (ROOT / "src/dasteam/managed/tmux.py").read_text(encoding="utf-8")
         lines = tmux_src.splitlines()
         tree = ast.parse(tmux_src)
-        allowed = {"leave_copy_mode", "scroll"}
+        allowed = {"leave_copy_mode", "scroll", "send_answer_keys"}
         checked = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "screen":

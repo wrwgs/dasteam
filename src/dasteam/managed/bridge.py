@@ -1000,13 +1000,25 @@ def _chat_mail_rows(msgs: list[dict[str, Any]], member: str) -> list[dict[str, A
     return rows
 
 
-def _update_pending_questions(pending: set[str], events: list[dict[str, Any]]) -> None:
-    """Track unresolved `AskUserQuestion` tool call IDs across streamed events."""
+def _update_pending_questions(
+    pending: set[str],
+    events: list[dict[str, Any]],
+    asks: dict[str, list[dict[str, Any]]] | None = None,
+) -> None:
+    """Track unresolved `AskUserQuestion`/`ask_question` tool call IDs (and optional `ask` payloads)."""
     for ev in events:
         if ev.get("kind") == "tool_call" and ev.get("waiting") and ev.get("id"):
-            pending.add(str(ev["id"]))
+            tid = str(ev["id"])
+            pending.add(tid)
+            if asks is not None:
+                raw_ask = ev.get("ask")
+                if isinstance(raw_ask, list) and raw_ask:
+                    asks[tid] = raw_ask
         elif ev.get("kind") == "tool_result" and ev.get("tool_use_id"):
-            pending.discard(str(ev["tool_use_id"]))
+            tid = str(ev["tool_use_id"])
+            pending.discard(tid)
+            if asks is not None:
+                asks.pop(tid, None)
 
 
 def _session_of(store: Any, agent: str) -> tuple[str | None, str | None]:
@@ -2451,6 +2463,70 @@ class Bridge:
                 sent = rows
             stop.wait(poll_s)
 
+    def _handle_chat_answer(
+        self,
+        ws: websocket.WebSocket,
+        session: str,
+        adapter: ChatAdapter,
+        pending_asks: dict[str, list[dict[str, Any]]],
+        pending_lock: threading.Lock,
+        payload: Any,
+    ) -> bool:
+        """Turn a page's `{"chat_answer": {"id": ..., "answers": [...]}}` into pane keys when safe.
+
+        Sends keys only if (a) the tool id is still pending in the transcript at this moment,
+        (b) the pane's current screen shows the first option's label with the CLI's selection
+        marker on that line, and (c) for multi-select questions, no checkbox is ticked yet on the
+        dialog. Otherwise sends nothing and replies `{"chat_answer": {"id": ..., "refused": "<why>"}}`.
+        """
+        if not isinstance(payload, dict):
+            return False
+        tool_id = payload.get("id")
+        answers = payload.get("answers")
+        if not isinstance(tool_id, str) or not tool_id:
+            return False
+
+        def refuse(reason: str) -> bool:
+            try:
+                ws.send_text(json.dumps({"chat_answer": {"id": tool_id, "refused": reason}}))
+            except OSError:
+                pass
+            return False
+
+        with pending_lock:
+            ask = pending_asks.get(tool_id)
+        if not ask:
+            return refuse("question is no longer pending")
+        keys = adapter.answer_keys(ask, answers)
+        if keys is None:
+            return refuse("unsupported question shape")
+        screen = self.mg.tmux.screen(session)
+        first_opts = ask[0].get("options") if isinstance(ask[0], dict) else None
+        first_label = first_opts[0].get("label") if isinstance(first_opts, list) and first_opts and isinstance(first_opts[0], dict) else ""
+        if not isinstance(screen, str) or not first_label or first_label not in screen:
+            return refuse("question dialog is not on screen")
+        spec = adapter.ask_key_spec or {}
+        markers = tuple(spec.get("selection_markers") or ())
+        ticked_markers = tuple(spec.get("ticked_markers") or ())
+        stripped_lines = [ln.lstrip() for ln in screen.splitlines()]
+        candidate_idxs = [i for i, s in enumerate(stripped_lines) if first_label in s]
+        if not candidate_idxs:
+            return refuse("question dialog is not on screen")
+        opt1_idxs = [
+            i for i in candidate_idxs
+            if (markers and stripped_lines[i].startswith(markers)) or re.match(r"^1\.\s", stripped_lines[i])
+        ]
+        first_idx = opt1_idxs[-1] if opt1_idxs else candidate_idxs[-1]
+        if markers and not stripped_lines[first_idx].startswith(markers):
+            return refuse("the dialog was moved: answer in the terminal")
+        if ask[0].get("multi") and ticked_markers:
+            if any(tm in ln for ln in stripped_lines[first_idx:] for tm in ticked_markers):
+                return refuse("the dialog was moved: answer in the terminal")
+        self.mg.tmux.leave_copy_mode(session)
+        if not self.mg.tmux.send_answer_keys(session, keys):
+            return refuse("failed to send keys to pane")
+        return True
+
     def _tail_chat(
         self,
         ws: websocket.WebSocket,
@@ -2462,6 +2538,8 @@ class Bridge:
         *,
         remote: tuple[str, str] | None = None,
         poll_s: float = CHAT_POLL_S,
+        pending_asks: dict[str, list[dict[str, Any]]] | None = None,
+        pending_lock: threading.Lock | None = None,
     ) -> None:
         """Tail the attached member's transcript, here or (`remote`: its team and execution host) on
         its host, and push safe common events over `ws`."""
@@ -2477,6 +2555,7 @@ class Bridge:
                                   show_notice=_compaction_notice(getattr(self, "config", None), adapter.cli))
         offered = remote is None  # `attach` has offered a local member's already
         question = False
+        tracked_pending: set[str] = set()
         last_waiting: tuple[bool, str | None] | None = None if offered else (False, None)
         try:
             while not stop.is_set() and not ws.ended.is_set():
@@ -2485,6 +2564,31 @@ class Bridge:
                         offered = frame["available"]
                         ws.send_text(json.dumps({"chat": _chat_offer(adapter) if offered else {"available": False}}))
                         continue
+                    events = frame.get("events")
+                    if isinstance(events, list):
+                        for ev in events:
+                            if isinstance(ev, dict) and ev.get("kind") == "tool_call" and ev.get("waiting") and isinstance(ev.get("ask"), list) and ev["ask"]:
+                                ev["ask_ok"] = adapter.supports_ask(ev["ask"])
+                        if pending_asks is not None:
+                            if pending_lock is not None:
+                                with pending_lock:
+                                    if frame.get("reset"):
+                                        tracked_pending.clear()
+                                        pending_asks.clear()
+                                    _update_pending_questions(tracked_pending, events, pending_asks)
+                            else:
+                                if frame.get("reset"):
+                                    tracked_pending.clear()
+                                    pending_asks.clear()
+                                _update_pending_questions(tracked_pending, events, pending_asks)
+                    elif frame.get("reset") and pending_asks is not None:
+                        if pending_lock is not None:
+                            with pending_lock:
+                                tracked_pending.clear()
+                                pending_asks.clear()
+                        else:
+                            tracked_pending.clear()
+                            pending_asks.clear()
                     question = frame.pop("question", question)
                     # What the pane shows is seen here, on the team's host, for every member.
                     waiting = ((True, "permission") if self._chat_pane_waiting(member_name)
@@ -2584,6 +2688,8 @@ class Bridge:
         chat_target = self._chat_target(member_name)
         chat_stop = threading.Event()
         chat_open = threading.Event()  # set while the card shows its chat view
+        pending_asks: dict[str, list[dict[str, Any]]] = {}
+        pending_lock = threading.Lock()
         chat_thread: threading.Thread | None = None
         mail_thread: threading.Thread | None = None
         if chat_target is not None:
@@ -2596,7 +2702,7 @@ class Bridge:
             chat_thread = threading.Thread(
                 target=self._tail_chat,
                 args=(ws, chat_stop, str(member_name), adapter, sid, tpath),
-                kwargs={"remote": remote},
+                kwargs={"remote": remote, "pending_asks": pending_asks, "pending_lock": pending_lock},
                 name=f"chat-{session}",
                 daemon=True,
             )
@@ -2652,6 +2758,12 @@ class Bridge:
                             chat_open.set()
                         else:
                             chat_open.clear()
+                        continue
+                    if "chat_answer" in ctl:
+                        if chat_target is not None:
+                            self._handle_chat_answer(
+                                ws, session, chat_target.adapter, pending_asks, pending_lock, ctl["chat_answer"],
+                            )
                         continue
                     if "scroll" in ctl:
                         lines = ctl["scroll"]
